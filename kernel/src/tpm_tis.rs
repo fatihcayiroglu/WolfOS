@@ -67,18 +67,23 @@ pub trait TisBus {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TisError {
     /// ACCESS never reported its valid bit.
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     AccessInvalid,
     /// Locality 0 did not become active within the budget.
     LocalityTimeout,
     /// The TPM did not reach command-ready within the budget.
     NotReady,
     /// A status read never set its valid bit within the budget.
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     StatusTimeout,
     /// The burst count stayed zero within the budget.
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     NoBurst,
     /// The TPM stopped expecting data before the command was complete.
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     ExpectDroppedEarly { written: usize },
     /// The TPM still expected data after the last command byte.
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     ExpectAfterLastByte,
     /// No response became available within the budget.
     ResponseTimeout,
@@ -86,6 +91,7 @@ pub enum TisError {
     /// this kernel accepts.
     ResponseSize(u32),
     /// More data was available after the declared response size.
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     TrailingData,
     /// Locality 0 was still active after it was released.
     ReleaseTimeout,
@@ -94,15 +100,20 @@ pub enum TisError {
     CommandSize,
     /// CRB (ADR-0163): `INTF_ID.InterfaceType` is not "CRB active". The
     /// CRB variants are built only where `tpm_crb` is.
+    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
     CrbInterface(u8),
     /// CRB: a command or response buffer lies outside the owned locality-0
     /// page, cannot hold a header, or overlaps the other buffer.
+    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
     CrbBuffer,
     /// CRB: `CTRL_STS.tpmSts` reports the TPM in an unrecoverable state.
+    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
     CrbFatal,
     /// CRB: a previous start was still pending.
+    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
     CrbBusy,
     /// CRB: goIdle was not acknowledged within the budget.
+    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
     CrbIdleTimeout,
 }
 

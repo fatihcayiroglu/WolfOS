@@ -579,8 +579,8 @@ qemu-virtio-gpu-edid-live-smoke:
 .PHONY: qemu-virtio-gpu-resource2d-smoke
 qemu-virtio-gpu-resource2d-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-resource2d
-	rustc --edition=2024 --test kernel/src/virtio_gpu_resource2d_contract.rs -o $(OUT)/virtio_gpu_resource2d_contract_tests
-	$(OUT)/virtio_gpu_resource2d_contract_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_resource2d_contract::
 	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_resource2d_smoke.py
 	python3 scripts/qemu_virtio_gpu_resource2d_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-resource2d.iso
 
@@ -603,8 +603,8 @@ qemu-virtio-gpu-transfer2d-smoke:
 .PHONY: qemu-virtio-gpu-scanout-live-smoke
 qemu-virtio-gpu-scanout-live-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-scanout-live
-	rustc --edition=2024 --test kernel/src/virtio_gpu_scanout_contract.rs -o $(OUT)/virtio_gpu_scanout_contract_tests
-	$(OUT)/virtio_gpu_scanout_contract_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_scanout_contract::
 	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_scanout_live_smoke.py
 	python3 scripts/qemu_virtio_gpu_scanout_live_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-scanout-live.iso
 
@@ -617,18 +617,16 @@ qemu-virtio-gpu-scanout-reset-smoke:
 .PHONY: qemu-virtio-gpu-native-rollback-smoke
 qemu-virtio-gpu-native-rollback-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-native-rollback
-	rustc --edition=2024 --test kernel/src/virtio_gpu_scanout_contract.rs -o $(OUT)/virtio_gpu_native_rollback_contract_tests
-	$(OUT)/virtio_gpu_native_rollback_contract_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_scanout_contract::
 	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_native_rollback_smoke.py
 	python3 scripts/qemu_virtio_gpu_scanout_live_smoke.py --native-rollback $(OUT)/wolfos-qemu-virtio-gpu-native-rollback.iso
 
 .PHONY: qemu-virtio-gpu-desktop-scanout-smoke
 qemu-virtio-gpu-desktop-scanout-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-desktop-scanout
-	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
-	$(OUT)/virtio_gpu_desktop_wire_tests
-	rustc --edition=2024 --test kernel/src/virtio_gpu_damage.rs -o $(OUT)/virtio_gpu_damage_tests
-	$(OUT)/virtio_gpu_damage_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_desktop_wire::
 	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_desktop_scanout.py
 	python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-desktop-scanout.iso
 
@@ -636,8 +634,8 @@ qemu-virtio-gpu-desktop-scanout-smoke:
 .PHONY: qemu-virtio-gpu-damage-live-smoke
 qemu-virtio-gpu-damage-live-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-damage-live
-	rustc --edition=2024 --test kernel/src/virtio_gpu_damage.rs -o $(OUT)/virtio_gpu_damage_tests
-	$(OUT)/virtio_gpu_damage_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_desktop_wire::damage::
 	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_damage_live_smoke.py
 	WOLFOS_DAMAGE_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-damage-live.iso
 
@@ -645,8 +643,8 @@ qemu-virtio-gpu-damage-live-smoke:
 .PHONY: qemu-virtio-gpu-two-dirty-rects-smoke
 qemu-virtio-gpu-two-dirty-rects-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-two-dirty-rects
-	rustc --edition=2024 --test kernel/src/virtio_gpu_damage.rs -o $(OUT)/virtio_gpu_damage_tests
-	$(OUT)/virtio_gpu_damage_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_desktop_wire::damage::
 	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_two_dirty_rects_smoke.py
 	WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-two-dirty-rects.iso
 
@@ -654,8 +652,8 @@ qemu-virtio-gpu-two-dirty-rects-smoke:
 .PHONY: qemu-virtio-gpu-window-move-smoke
 qemu-virtio-gpu-window-move-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-window-move
-	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
-	$(OUT)/virtio_gpu_desktop_wire_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_desktop_wire::
 	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_window_move_smoke.py
 	WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-window-move.iso
 
@@ -663,8 +661,8 @@ qemu-virtio-gpu-window-move-smoke:
 .PHONY: qemu-virtio-gpu-opaque-occlusion-smoke
 qemu-virtio-gpu-opaque-occlusion-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-opaque-occlusion
-	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
-	$(OUT)/virtio_gpu_desktop_wire_tests
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests virtio_gpu_desktop_wire::
 	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 WOLFOS_OCCLUSION_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_occlusion_smoke.py
 	WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 WOLFOS_OCCLUSION_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-opaque-occlusion.iso
 
@@ -1204,6 +1202,11 @@ p3-ring3-four-live-smoke:
 
 test:
 	mkdir -p $(OUT)
+	# The pure models (ADR-0379): every model test once, and the library the
+	# kernel host tests link against.
+	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
+	$(OUT)/wolfos_model_tests
+	rustc --edition=2024 --crate-type lib --crate-name wolfos_model model/src/lib.rs -o $(OUT)/libwolfos_model.rlib
 	rustc --edition=2024 --test kernel/src/boot_slots.rs -o $(OUT)/boot_slots_tests
 	$(OUT)/boot_slots_tests
 	rustc --edition=2024 --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
@@ -1242,8 +1245,6 @@ test:
 	$(OUT)/virtio_gpu_bank1_tx_contract_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_feature_neg_contract.rs -o $(OUT)/virtio_gpu_feature_neg_contract_tests
 	$(OUT)/virtio_gpu_feature_neg_contract_tests
-	rustc --edition=2024 --test kernel/src/virtio_gpu_controlq_ro_contract.rs -o $(OUT)/virtio_gpu_controlq_ro_contract_tests
-	$(OUT)/virtio_gpu_controlq_ro_contract_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_controlq_tx_contract.rs -o $(OUT)/virtio_gpu_controlq_tx_contract_tests
 	$(OUT)/virtio_gpu_controlq_tx_contract_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_notify_contract.rs -o $(OUT)/virtio_gpu_notify_contract_tests
@@ -1265,8 +1266,6 @@ test:
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests
 	$(OUT)/prefixed_lines_tests
-	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
-	$(OUT)/display_edid_policy_tests
 	rustc --edition=2024 --test kernel/src/display_scale.rs -o $(OUT)/display_scale_tests
 	$(OUT)/display_scale_tests
 	rustc --edition=2024 --test kernel/src/terminal.rs -o $(OUT)/terminal_tests
@@ -1275,8 +1274,6 @@ test:
 	$(OUT)/terminal_render_tests --skip terminal::
 	rustc --edition=2024 --test kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
 	$(OUT)/terminal_keys_tests --skip terminal::
-	rustc --edition=2024 --test kernel/src/display_multi_host.rs -o $(OUT)/display_multi_tests
-	$(OUT)/display_multi_tests
 	rustc --edition=2024 --test kernel/src/qxl_rom_contract.rs -o $(OUT)/qxl_rom_contract_tests
 	$(OUT)/qxl_rom_contract_tests
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
@@ -1354,8 +1351,6 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_tis_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_crb_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_qxl_rom_smoke.py' -v
-	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
-	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_surface_writer_display_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_display_driver_evidence.py' -v
@@ -1432,7 +1427,7 @@ test:
 	$(OUT)/retirement_tlb_round_tests
 	rustc --edition=2024 --test kernel/src/saved_context_retirement.rs -o $(OUT)/saved_context_retirement_tests
 	$(OUT)/saved_context_retirement_tests
-	rustc --edition=2024 --test tests/active_address_space.rs -o $(OUT)/active_address_space_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/active_address_space.rs -o $(OUT)/active_address_space_tests
 	$(OUT)/active_address_space_tests
 	rustc --edition=2024 --test kernel/src/acpi_layout.rs -o $(OUT)/acpi_layout_tests
 	$(OUT)/acpi_layout_tests
@@ -1533,16 +1528,8 @@ test:
 	$(OUT)/kernel_half_shadow_tests
 	rustc --edition=2024 --test kernel/src/user_ring_entry.rs -o $(OUT)/user_ring_entry_tests
 	$(OUT)/user_ring_entry_tests
-	rustc --edition=2024 --test kernel/src/vfs.rs -o $(OUT)/vfs_tests
-	$(OUT)/vfs_tests
-	rustc --edition=2024 --test kernel/src/ramfs.rs -o $(OUT)/ramfs_tests
-	$(OUT)/ramfs_tests
 	rustc --edition=2024 --test kernel/src/user_xapic_high.rs -o $(OUT)/user_xapic_high_tests
 	$(OUT)/user_xapic_high_tests
-	rustc --edition=2024 --test kernel/src/ring3_runqueue.rs -o $(OUT)/ring3_runqueue_tests
-	$(OUT)/ring3_runqueue_tests
-	rustc --edition=2024 --test kernel/src/ring3_event_wait_gate.rs -o $(OUT)/ring3_event_wait_gate_tests
-	$(OUT)/ring3_event_wait_gate_tests
 	rustc --edition=2024 --test kernel/src/ring3_irq_eoi_ledger.rs -o $(OUT)/ring3_irq_eoi_ledger_tests
 	$(OUT)/ring3_irq_eoi_ledger_tests
 	rustc --edition=2024 --test kernel/src/user_irq_preempt_contract.rs -o $(OUT)/user_irq_preempt_contract_tests
@@ -1557,12 +1544,12 @@ test:
 	$(OUT)/kernel_stack_guard_tests
 	rustc --edition=2024 --test kernel/src/kernel_stack_lease.rs -o $(OUT)/kernel_stack_lease_tests
 	$(OUT)/kernel_stack_lease_tests
-	rustc --edition=2024 --test kernel/src/user_context_bank.rs -o $(OUT)/user_context_bank_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/user_context_bank.rs -o $(OUT)/user_context_bank_tests
 	$(OUT)/user_context_bank_tests
-	rustc --edition=2024 --test kernel/src/process_table.rs -o $(OUT)/process_table_tests
-	$(OUT)/process_table_tests
-	rustc --edition=2024 --test kernel/src/process_lifecycle.rs -o $(OUT)/process_lifecycle_tests
-	$(OUT)/process_lifecycle_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/process_table_cell.rs -o $(OUT)/process_table_cell_tests
+	$(OUT)/process_table_cell_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/virtio_gpu_user_surface_copy.rs -o $(OUT)/virtio_gpu_user_surface_copy_tests
+	$(OUT)/virtio_gpu_user_surface_copy_tests
 	rustc --edition=2024 --test kernel/src/user_copy.rs -o $(OUT)/user_copy_tests
 	$(OUT)/user_copy_tests
 	rustc --edition=2024 --test kernel/src/app_files.rs -o $(OUT)/app_files_tests
@@ -1591,12 +1578,10 @@ test:
 	$(OUT)/wolfshader_tests
 	rustc --edition=2024 --test tests/wolfshader_wolfir_contract.rs -o $(OUT)/wolfshader_wolfir_contract_tests
 	$(OUT)/wolfshader_wolfir_contract_tests
-	rustc --edition=2024 --test tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
 	$(OUT)/user_file_io_contract_tests
-	rustc --edition=2024 --test tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests
 	$(OUT)/data_file_io_contract_tests
-	rustc --edition=2024 --test kernel/src/app_permissions.rs -o $(OUT)/app_permissions_tests
-	$(OUT)/app_permissions_tests
 	rustc --edition=2024 --test kernel/src/user_syscall_abi.rs -o $(OUT)/user_syscall_abi_tests
 	$(OUT)/user_syscall_abi_tests
 	rustc --edition=2024 --test tests/elf64_page_image.rs -o $(OUT)/elf64_page_image_tests

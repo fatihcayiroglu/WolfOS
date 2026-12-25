@@ -354,6 +354,17 @@ pub mod scene {
         Read,
     }
 
+    impl SceneError {
+        /// The layer that refused and its own error, for a failure line.
+        pub fn cause(&self) -> (&'static str, &dyn core::fmt::Debug) {
+            match self {
+                Self::Compositor(error) => ("compositor", error),
+                Self::Route(error) => ("route", error),
+                Self::Read => ("read", &()),
+            }
+        }
+    }
+
     impl From<Error> for SceneError {
         fn from(error: Error) -> Self {
             Self::Compositor(error)
@@ -494,6 +505,7 @@ pub mod scene {
         }
 
         /// The window that keys go to.
+        #[cfg(any(test, feature = "usb-desktop-pointer-smoke", wolfos_desktop))]
         pub fn focused(&self) -> Option<u32> {
             self.desktop.focused()
         }

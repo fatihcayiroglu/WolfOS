@@ -5,10 +5,9 @@
 use x86_64::registers::control::Cr3;
 use crate::{
     pmm, serial,
-    process_table::{ProcessTable, TableError, GuardedBatchError},
     user_context_bank::{UserContextBank, KernelStack, KSTACK_BYTES, ContextError, ElfAdmissionError},
-    user_syscall_abi::UserSyscallFrame,
-};
+    user_syscall_abi::UserSyscallFrame};
+use wolfos_model::process_table::{ProcessTable, TableError, GuardedBatchError};
 
 const GROUPS: usize = 4;
 const FRAMES: usize = 7;
@@ -251,12 +250,12 @@ fn verify_owned_pmm_pixels(
     hhdm: u64,
     frames: &[u64; 4],
     processes: &ProcessTable<2, 2>,
-    surfaces: &crate::virtio_gpu_desktop_wire::surface_ledger::SurfaceLedger<2>,
-    a: crate::virtio_gpu_desktop_wire::surface_pixels::Identity,
-    b: crate::virtio_gpu_desktop_wire::surface_pixels::Identity,
+    surfaces: &wolfos_model::virtio_gpu_desktop_wire::surface_ledger::SurfaceLedger<2>,
+    a: wolfos_model::virtio_gpu_desktop_wire::surface_pixels::Identity,
+    b: wolfos_model::virtio_gpu_desktop_wire::surface_pixels::Identity,
     expect_live: bool,
 ) {
-    use crate::virtio_gpu_desktop_wire::{
+    use wolfos_model::virtio_gpu_desktop_wire::{
         damage::Rect,
         surface_ledger::Error as LedgerError,
         surface_pixels::{CompositionReport, Error as PixelError, Identity, SurfacePixels},
@@ -370,10 +369,10 @@ fn verify_owned_pmm_pixels(
 /// No real DMA or CPL3 claim is made by this separate feature.
 #[cfg(feature = "qemu-surface-reap-pmm-smoke")]
 pub fn verify_surface_reap_pmm(hhdm: u64) {
-    use crate::virtio_gpu_desktop_wire::surface_ledger::{
+    use wolfos_model::virtio_gpu_desktop_wire::surface_ledger::{
         SurfaceLedger, Error as GpuError, State as SurfaceState,
     };
-    use crate::virtio_gpu_desktop_wire::surface_process_bridge::{
+    use wolfos_model::virtio_gpu_desktop_wire::surface_process_bridge::{
         open_registered, cancel_ready_counted_guarded, Error as BridgeError,
     };
 

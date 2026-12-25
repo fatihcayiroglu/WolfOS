@@ -9,11 +9,17 @@
 //! cancellation. A separate per-process owner must be used for each PID.
 
 use crate::{
-    active_address_space::{ActiveAddressSpace, ResumeError},
+    active_address_space::ActiveAddressSpace,
     pmm_frame_batch::FrameSource,
-    process_table::{ProcessTable, TableError},
+    saved_context_retirement::{ContextTicket, Error as ContextError}};
+// Only the dispatch and registry paths report these.
+#[cfg(any(test, wolfos_desktop))]
+use crate::active_address_space::ResumeError;
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::process_table::TableError;
+use wolfos_model::{
+    process_table::ProcessTable,
     ring3_runqueue::{Error as QueueError, Handle, Ring3RunQueue, State, WaitTicket},
-    saved_context_retirement::{ContextTicket, Error as ContextError},
 };
 // Only the desktop's dispatch path hands out a CPU ticket.
 #[cfg(any(test, wolfos_desktop))]
@@ -29,11 +35,15 @@ pub enum Error {
     WrongHandle,
     Queue(QueueError),
     Context(ContextError),
+    #[cfg(any(test, wolfos_desktop))]
     Reserve(ResumeError),
+    #[cfg(any(test, wolfos_desktop))]
     Quiesce(crate::address_space_retirement::Error),
     RegistryMismatch,
+    #[cfg(any(test, wolfos_desktop))]
     RegistryTransition(TableError),
     OwnerMismatch,
+    #[cfg(any(test, wolfos_desktop))]
     WrongSupervisorRoot,
     #[cfg(not(test))]
     FrameEvidence(FrameEvidenceError),

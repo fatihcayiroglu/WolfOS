@@ -24,31 +24,19 @@ use crate::user_syscall_abi::{valid_user_rflags, UserSyscallFrame};
     ),
 ))]
 use crate::user_syscall_abi::FRAME_BYTES;
-#[cfg(test)]
-#[path = "process_table.rs"]
-mod standalone_table;
-#[cfg(test)]
-use standalone_table::{ProcessTable, GuardedBatchError};
-#[cfg(not(test))]
-use crate::process_table::ProcessTable;
+use wolfos_model::process_lifecycle::ProcessState;
+use wolfos_model::process_table::ProcessTable;
 // Only the process-table proof batches guarded admissions.
-#[cfg(all(not(test), feature = "process-table-smoke"))]
-use crate::process_table::GuardedBatchError;
-#[cfg(test)]
-#[path = "ring3_runqueue.rs"]
-mod standalone_runqueue;
-#[cfg(test)]
-use standalone_runqueue::{Handle as RunHandle, Ring3RunQueue, State as RunState, Error as RunError};
-#[cfg(not(test))]
+#[cfg(any(test, feature = "process-table-smoke"))]
+use wolfos_model::process_table::GuardedBatchError;
 #[cfg(any(
+    test,
     feature = "p3-ring3-four-elf-preflight-smoke",
     feature = "smp-address-space-retirement-smoke",
 ))]
-use crate::ring3_runqueue::{Handle as RunHandle, Ring3RunQueue, State as RunState};
+use wolfos_model::ring3_runqueue::{Handle as RunHandle, Ring3RunQueue, State as RunState};
 #[cfg(test)]
-use standalone_table::standalone_process::ProcessState;
-#[cfg(not(test))]
-use crate::process_lifecycle::ProcessState;
+use wolfos_model::ring3_runqueue::Error as RunError;
 
 // Reuse the strict allocation-free ET_EXEC validator directly so this
 // policy module remains independently rustc --test-able across QEMU flavors.
@@ -103,18 +91,45 @@ const PHYS_END: u64 = 1 << 52;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextError {
-    InvalidPid, NotResident, WrongState, BadCr3,
-    BadUserPointer, BadSelectors, BadFlags,
-    BadKernelStack, KernelStackOverlap, FrameOutsideKernelStack,
-    AlreadyPrepared, Full, NotPrepared, OnlyOnePrepared, ActiveUserCr3,
-    StaleProcess, NotRetired, SchedulerMismatch, NotHardwareTrap,
+    InvalidPid,
+    NotResident,
+    WrongState,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
+    BadCr3,
+    BadUserPointer,
+    BadSelectors,
+    BadFlags,
+    BadKernelStack,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
+    KernelStackOverlap,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
+    FrameOutsideKernelStack,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
+    AlreadyPrepared,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
+    Full,
+    NotPrepared,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-context-smoke"))]
+    OnlyOnePrepared,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-context-smoke"))]
+    ActiveUserCr3,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke"))]
+    StaleProcess,
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
+    NotRetired,
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke"))]
+    SchedulerMismatch,
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
+    NotHardwareTrap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameOrigin {
     /// Kernel-created initial frame, NOT captured from actual user execution.
+    #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
     Bootstrap,
     /// Real, checked TSS.RSP0 interrupt stack copy; PID is RUNNING under CR3.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     HardwareTrap,
 }
 
@@ -211,7 +226,9 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
         // hardware IRQ can save IF=1; permitting that bit must NEVER make
         // IOPL, TF, DF, AC, VM or any reserved RFLAGS bit acceptable.
         let allowed = match origin {
+            #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
             FrameOrigin::Bootstrap => valid_user_rflags(frame.hardware.rflags),
+            #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
             FrameOrigin::HardwareTrap =>
                 valid_user_rflags(frame.hardware.rflags & !(1 << 9)),
         };
@@ -238,7 +255,9 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
             || root >= PHYS_END
         { return Err(ContextError::BadCr3) }
         if process.state != (match origin {
+            #[cfg(any(test, feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke"))]
             FrameOrigin::Bootstrap => ProcessState::Ready,
+            #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
             FrameOrigin::HardwareTrap => ProcessState::Running,
         }) { return Err(ContextError::WrongState) }
         if !stack.valid() { return Err(ContextError::BadKernelStack) }
@@ -1001,7 +1020,7 @@ mod tests {
             (leases[0], k[0], good[0]),
             (alias, k[1], good[1]),
         ]), Err(GuardedBatchError::Table(
-            standalone_table::TableError::PhysicalAlias,
+            wolfos_model::process_table::TableError::PhysicalAlias,
         )));
         assert_eq!((table.occupied(), bank.count()), (0, 0));
 

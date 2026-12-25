@@ -276,7 +276,7 @@ pub use kernel::run;
 
 #[cfg(not(test))]
 mod kernel {
-    use super::{Expected, Live, Step};
+    use super::{Expected, Live, SceneError, Step};
     // The pointer flavor checks its own expectation, not the typed line.
     #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
     use super::LIVE;
@@ -304,6 +304,16 @@ mod kernel {
 
     fn fail(stage: &str) -> ! {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_LIVE_FAIL stage={}\n", stage));
+        crate::halt_forever()
+    }
+
+    /// Like `fail`, naming the layer that refused and its error.
+    fn refused(stage: &str, error: &SceneError) -> ! {
+        let (layer, cause) = error.cause();
+        serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_LIVE_FAIL stage={} layer={} error={:?}\n",
+            stage, layer, cause
+        ));
         crate::halt_forever()
     }
 
@@ -356,7 +366,7 @@ mod kernel {
         }
         let live = match Live::open(&mut buffers.panel, &mut buffers.terminal, &mut buffers.screen) {
             Ok(live) => live,
-            Err(_) => fail("open"),
+            Err(error) => refused("open", &error),
         };
         let out = Shown { framebuffer, stride };
         out.show(&buffers.screen);
@@ -384,7 +394,7 @@ mod kernel {
         pub fn byte(&mut self, byte: u8) -> Step {
             match self.live.byte(byte, self.screen) {
                 Ok(step) => self.after(step),
-                Err(_) => fail("key"),
+                Err(error) => refused("key", &error),
             }
         }
 
@@ -394,7 +404,7 @@ mod kernel {
         pub fn hid(&mut self, usage: u16, down: bool) -> Step {
             match self.live.hid(usage, down, self.screen) {
                 Ok(step) => self.after(step),
-                Err(_) => fail("key"),
+                Err(error) => refused("key", &error),
             }
         }
 
@@ -411,7 +421,7 @@ mod kernel {
                     }
                     focus
                 }
-                Err(_) => fail("pointer"),
+                Err(error) => refused("pointer", &error),
             }
         }
 
@@ -452,7 +462,7 @@ mod kernel {
             let Desk { live, screen, saved, out, reads } = self;
             let played = match live.finish(screen) {
                 Ok(played) => played,
-                Err(_) => fail("finish"),
+                Err(error) => refused("finish", &error),
             };
             out.show(saved);
             let mut restored = true;

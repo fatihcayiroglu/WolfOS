@@ -65,7 +65,8 @@ pub struct PciSummary {
     pub virtio_gpu_caps_verified: usize,
     #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
     pub virtio_gpu_bar_size_verified: usize,
-    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+    /// The measured common BAR, handed to the stages that map it.
+    #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
     pub common_window: Option<QemuBarWindow>,
     #[cfg(feature = "qemu-virtio-gpu-notify-ro-smoke")]
     pub notify_window: Option<QemuNotifyWindow>,
@@ -367,7 +368,9 @@ pub(crate) fn qemu_iommu_quiesce_boot_devices(summary: PciSummary) -> bool {
     enabled == 0
 }
 
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+// Built only where a later stage maps the measured BAR; the sizing stage
+// alone proves the measurement and hands nothing on.
+#[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QemuBarWindow {
     pub physical_base: u64,
@@ -403,12 +406,10 @@ pub(crate) struct QemuDeviceWindow {
 /// cap, page-aligned). Sized here with the same decode-off/all-ones/
 /// restore transaction as the VirtIO proof; no MMIO read in this stage.
 #[cfg(feature = "qemu-qxl-rom-smoke")]
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QemuQxlRomWindow {
     pub physical_base: u64,
     pub aperture_bytes: u64,
-    pub is_memory_64: bool,
 }
 
 #[cfg(feature = "qemu-qxl-rom-smoke")]
@@ -429,8 +430,8 @@ fn prove_qemu_qxl_rom_bar(bus: u8, slot: u8, function: u8) -> Option<QemuQxlRomW
     // QEMU registers the ROM as PCI_BASE_ADDRESS_SPACE_MEMORY (32-bit,
     // no MEM_TYPE_64), capped at QXL_ROM_SZ=8192. A 64-bit or I/O BAR
     // at index 2 is a different device/BAR and refuses before probing.
-    let kind = match original_low & 0x7 {
-        0 => BarKind::Memory32,
+    let kind = match BarKind::from_low(original_low) {
+        Some(BarKind::Memory32) => BarKind::Memory32,
         _ => {
             serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL bar_kind");
             return None;
@@ -495,7 +496,6 @@ fn prove_qemu_qxl_rom_bar(bus: u8, slot: u8, function: u8) -> Option<QemuQxlRomW
     Some(QemuQxlRomWindow {
         physical_base: base,
         aperture_bytes: bytes,
-        is_memory_64: wide,
     })
 }
 
@@ -504,7 +504,7 @@ fn prove_qemu_common_bar_aperture(
     bus:u8,slot:u8,function:u8,bar:u8,
     bar_kind:virtio_gpu_pci_bars::BarKind,
     region_offset:u32,region_length:u32,
-) -> Option<QemuBarWindow> {
+) -> Option<(u64, u64)> {
     use crate::virtio_gpu_bar_size_contract::{BarKind, aperture_size, validate_window};
 
     let kind=match bar_kind {
@@ -580,13 +580,7 @@ fn prove_qemu_common_bar_aperture(
         "WOLFOS_VIRTIO_GPU_BAR_SIZE_OK kind={} bytes={} common_offset={} common_length={} command_writes=2 bar_writes={} restored=1 decode_stopped=1 mmio=0 dma=0\n",
         kind.label(),bytes,region_offset,region_length,bar_writes,
     ));
-    Some(QemuBarWindow {
-        physical_base: base,
-        aperture_bytes: bytes,
-        common_offset: region_offset,
-        common_length: region_length,
-        is_memory: kind != BarKind::Io,
-    })
+    Some((base, bytes))
 }
 
 /// Visit every present function in the same order as `discover`: 256 buses,
@@ -641,12 +635,12 @@ fn probe(bus: u8, slot: u8, function: u8) -> Option<(u16, u16)> {
 }
 
 #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
-// Only the BAR-size stage and later record windows in the summary.
+// Only the stages that map a measured BAR record windows in the summary.
 fn inspect_qemu_virtio_gpu(
     bus: u8,
     slot: u8,
     function: u8,
-    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")] summary: &mut PciSummary,
+    #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")] summary: &mut PciSummary,
 ) -> bool {
     // Exactly 64 read-only PCI configuration dwords. CF8 selector writes
     // are NOT writes to any PCI device configuration register.
@@ -675,12 +669,29 @@ fn inspect_qemu_virtio_gpu(
                             bars.common.label(), bars.notify.label(),
                             bars.isr.label(), bars.device.label(),
                         ));
-                        #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+                        #[cfg(all(
+                            feature = "qemu-virtio-gpu-bar-size-smoke",
+                            not(feature = "qemu-virtio-gpu-common-mmio-smoke"),
+                        ))]
+                        if prove_qemu_common_bar_aperture(
+                            bus,slot,function,caps.common_bar,bars.common,
+                            caps.common_offset,caps.common_length,
+                        ).is_none() {
+                            return false;
+                        }
+                        #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
                         {
-                            let Some(window) = prove_qemu_common_bar_aperture(
+                            let Some((physical_base, aperture_bytes)) = prove_qemu_common_bar_aperture(
                                 bus,slot,function,caps.common_bar,bars.common,
                                 caps.common_offset,caps.common_length,
                             ) else { return false; };
+                            let window = QemuBarWindow {
+                                physical_base,
+                                aperture_bytes,
+                                common_offset: caps.common_offset,
+                                common_length: caps.common_length,
+                                is_memory: bars.common != virtio_gpu_pci_bars::BarKind::Io,
+                            };
                             summary.common_window = Some(window);
                             #[cfg(feature = "qemu-virtio-gpu-notify-ro-smoke")]
                             {
@@ -879,9 +890,9 @@ fn record(
                 vendor, device, class, subclass,
             ) {
                 if !probe.permits_device_writes() && {
-                    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+                    #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
                     let inspected = inspect_qemu_virtio_gpu(bus, slot, function, summary);
-                    #[cfg(not(feature = "qemu-virtio-gpu-bar-size-smoke"))]
+                    #[cfg(not(feature = "qemu-virtio-gpu-common-mmio-smoke"))]
                     let inspected = inspect_qemu_virtio_gpu(bus, slot, function);
                     inspected
                 } {
@@ -917,7 +928,7 @@ pub fn discover() -> PciSummary {
         virtio_gpu_caps_verified: 0,
         #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
         virtio_gpu_bar_size_verified: 0,
-        #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+        #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
         common_window: None,
         #[cfg(feature = "qemu-virtio-gpu-notify-ro-smoke")]
         notify_window: None,

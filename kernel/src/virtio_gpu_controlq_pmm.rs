@@ -1,7 +1,8 @@
 //! QEMU-only PMM ownership test for a future VirtIO-GPU controlq.
 //! Allocates three real, independent RAM frames and frees all of them.
 //! It NEVER submits frame addresses to the GPU or enables DMA/queues.
-use crate::{pmm, serial, virtio_gpu_controlq_ro_contract as controlq};
+use crate::{pmm, serial};
+use wolfos_model::virtio_gpu_controlq_ro_contract as controlq;
 use x86_64::VirtAddr;
 
 pub fn verify(hhdm:u64, layout:controlq::Layout)->bool {

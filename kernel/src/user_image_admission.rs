@@ -12,19 +12,22 @@ use crate::elf64_page_image::{
     audit_materialized_batch, audit_zeroed_stack, PageAuditError, PAGE_SIZE,
 };
 use crate::user_vm_layout::ENTRY_COUNT;
-use crate::user_vm_multi::{ElfBindingError, UserPage};
+use crate::user_vm_multi::UserPage;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+use crate::user_vm_multi::ElfBindingError;
 // Only the shadow-VM proof binds a whole image plan.
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 use crate::elf64_preflight::ImagePlan;
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 use crate::user_vm_multi::{self, TABLE_FRAMES};
 
+/// A one-PT shadow admission failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub enum AdmissionError {
     Mapping(ElfBindingError),
     BackingCount,
     BackingMismatch,
-    HhdmMismatch,
     FileBytes(PageAuditError),
     StackBytes(usize),
 }
@@ -113,7 +116,7 @@ pub enum TwoPtAdmissionError {
 ///
 /// Verifies the full five-table hierarchy and every ELF-derived RX/RW/NX
 /// leaf, then demands exactly one distinct immutable backing per LOAD page
-/// and a separate zeroed stack. Call audit_hhdm_backings on the SAME borrowed
+/// and a separate zeroed stack. Call hhdm_backings_match on the SAME borrowed
 /// frames before accepting any HHDM/PMM provenance claim. After an optional
 /// high-half graft the PML4 differs by design; this entire strict check
 /// must be rerun on a new ungrafted root, not on a live CR3.
@@ -250,17 +253,16 @@ fn matches_hhdm(hhdm: u64, frame: u64, pointer: u64) -> bool {
         && hhdm.checked_add(frame) == Some(pointer)
 }
 
-pub fn audit_hhdm_backings(
+/// Whether every backing view's pointer is exactly HHDM + its physical
+/// frame. The check is separate from both admissions.
+pub fn hhdm_backings_match(
     hhdm: u64,
     files: &[BackingPage<'_>],
     stack: BackingPage<'_>,
-) -> Result<(), AdmissionError> {
-    if files.iter().chain(core::iter::once(&stack)).any(|backing|
-        !matches_hhdm(hhdm, backing.physical_frame, backing.bytes.as_ptr() as u64)
-    ) {
-        return Err(AdmissionError::HhdmMismatch);
-    }
-    Ok(())
+) -> bool {
+    files.iter().chain(core::iter::once(&stack)).all(|backing|
+        matches_hhdm(hhdm, backing.physical_frame, backing.bytes.as_ptr() as u64)
+    )
 }
 
 #[cfg(test)]

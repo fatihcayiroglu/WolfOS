@@ -3,10 +3,6 @@
 mod active_address_space;
 #[path = "../kernel/src/ring3_context_retirement.rs"]
 mod ring3_context_retirement;
-#[path = "../kernel/src/ring3_runqueue.rs"]
-mod ring3_runqueue;
-#[path = "../kernel/src/process_table.rs"]
-mod process_table;
 #[path = "../kernel/src/saved_context_retirement.rs"]
 mod saved_context_retirement;
 #[path = "../kernel/src/address_space_retirement.rs"]
@@ -21,10 +17,10 @@ mod pmm_frame_batch;
 use active_address_space::{ActiveAddressSpace, PublishError, ResumeError};
 use saved_context_retirement::{Error as ContextError, Phase as ContextPhase};
 use ring3_context_retirement::{Error as BindError, Ring3SavedBinding};
-use ring3_runqueue::{Error as QueueError, Ring3RunQueue, State as QueueState};
+use wolfos_model::ring3_runqueue::{Error as QueueError, Ring3RunQueue, State as QueueState};
 use address_space_retirement::{Error, Phase};
 use pmm_frame_batch::{AcquireError, FrameBatch, FrameSource, ReleaseReport};
-use process_table::ProcessTable;
+use wolfos_model::process_table::ProcessTable;
 use retirement_tlb_round::Error as RoundError;
 use tlb_shootdown::{Error as BarrierError, Phase as BarrierPhase, ShootdownBarrier};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
@@ -744,7 +740,7 @@ fn registry_bound_admission_rejects_wrong_state_stale_handle_and_wrong_owner() {
     let mut queue = Ring3RunQueue::<1>::new();
     let handle = queue.admit(pid).unwrap();
 
-    let forged = ring3_runqueue::Handle { pid, generation: handle.generation + 1 };
+    let forged = wolfos_model::ring3_runqueue::Handle { pid, generation: handle.generation + 1 };
     assert!(matches!(
         Ring3SavedBinding::attach_from_process_table(&mut owner, &registry, &queue, forged, 0),
         Err(BindError::StaleHandle)
@@ -1008,8 +1004,8 @@ fn bound_wake_rechecks_live_registry_and_atomically_updates_both_ledgers() {
             &mut queue, &mut alias_registry, &owner, 0x9000, wait, 0xabc,
         ),
         Err(BindError::RegistryTransition(
-            process_table::TableError::Process(
-                process_table::standalone_process::ProcessError::ActiveCr3,
+            wolfos_model::process_table::TableError::Process(
+                wolfos_model::process_lifecycle::ProcessError::ActiveCr3,
             ),
         )),
     );
@@ -1021,7 +1017,7 @@ fn bound_wake_rechecks_live_registry_and_atomically_updates_both_ledgers() {
     ).unwrap();
     assert_eq!(queue.slots()[0].state, QueueState::Ready);
     assert_eq!(registry.snapshot(pid).unwrap().state,
-               process_table::standalone_process::ProcessState::Ready);
+               wolfos_model::process_lifecycle::ProcessState::Ready);
     assert_eq!(queue.wake_for_event(wait, 0xabc), Err(QueueError::WrongState));
 
     // A registry with the right PID/root but a changed frame lease cannot

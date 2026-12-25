@@ -23,7 +23,8 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
+// Only the dispatch path reserves a CPU for a saved resume.
+#[cfg(any(test, wolfos_contract, wolfos_desktop))]
 pub enum ResumeError {
     Context(ContextError),
     Cpu(Error),

@@ -12,7 +12,11 @@ pub const PAGE_SIZE: usize = PAGE_BYTES as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaterializeError {
-    InvalidPage, InvalidSegment, InvalidFile, InvalidPermissions,
+    InvalidPage,
+    InvalidSegment,
+    InvalidFile,
+    InvalidPermissions,
+    #[cfg(any(test, wolfos_contract, wolfos_desktop, feature = "ap-ring3-elf-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-vm-shadow-smoke"))]
     DuplicateVirtualPage,
 }
 

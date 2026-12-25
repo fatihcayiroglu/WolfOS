@@ -5,10 +5,10 @@
 //! This feature NEVER claims two actual CPL3 tasks were scheduled.
 use x86_64::registers::control::Cr3;
 use crate::{
-    pmm, serial, process_table::ProcessTable,
+    pmm, serial,
     user_context_bank::{KernelStack, UserContextBank, KSTACK_BYTES},
-    user_syscall_abi::UserSyscallFrame,
-};
+    user_syscall_abi::UserSyscallFrame};
+use wolfos_model::process_table::ProcessTable;
 
 const FRAMES: usize = 7;
 const USERS: usize = 2;

@@ -20,7 +20,6 @@
 //! these entry points are currently exercised by the host unit tests and the
 //! QEMU native-rollback scenario only; dead-code warnings would otherwise
 //! report this staged API as broken.
-#![allow(dead_code)]
 
 use crate::display_mode_policy::{RefreshChoice, ResolutionChoice, UserChoice};
 

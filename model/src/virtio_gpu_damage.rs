@@ -6,61 +6,19 @@
 //! A failed or missing reply leaves the backing/resource pinned: never free
 //! anything based on a merely submitted request.
 
-#[cfg(any(
-    test,
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-))]
 pub const WIDTH: u32 = 1024;
-#[cfg(any(
-    test,
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-))]
 pub const HEIGHT: u32 = 768;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const BYTES_PER_PIXEL: u64 = 4;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const STRIDE_BYTES: u64 = WIDTH as u64 * BYTES_PER_PIXEL;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-#[cfg(any(
-    test,
-    all(
-        any(
-            feature = "qemu-surface-reap-pmm-smoke",
-            feature = "qemu-virtio-gpu-display-info-smoke",
-            feature = "user-surface-copy-hardware-smoke",
-            feature = "user-surface-exit-smoke",
-            feature = "user-surface-fault-recovery-smoke",
-            feature = "user-surface-pf-retire-smoke",
-            feature = "user-surface-ud-retire-smoke",
-        ),
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const RESOURCE_BYTES: u64 = STRIDE_BYTES * HEIGHT as u64;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const RESOURCE_ID: u32 = 1;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const TRANSFER_BYTES: usize = 56;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const FLUSH_BYTES: usize = 48;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 const FLAG_FENCE: u32 = 1;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(
-    test,
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-))]
 pub enum Error {
     Empty,
     OutOfBounds,
@@ -75,12 +33,6 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(
-    test,
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-))]
 pub struct Rect {
     pub x: u32,
     pub y: u32,
@@ -88,19 +40,7 @@ pub struct Rect {
     pub height: u32,
 }
 
-#[cfg(any(
-    test,
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-))]
 impl Rect {
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-        feature = "user-surface-copy-hardware-smoke",
-    ))]
     pub fn checked(x: u32, y: u32, width: u32, height: u32) -> Result<Self, Error> {
         if width == 0 || height == 0 {
             return Err(Error::Empty);
@@ -113,14 +53,12 @@ impl Rect {
         Ok(Self { x, y, width, height })
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     fn validate(self) -> Result<(), Error> {
         Self::checked(self.x, self.y, self.width, self.height).map(|_| ())
     }
 
     /// Offset is the first pixel's position in the *full-resource* stride.
     /// Never multiply by the width of a smaller scanout rectangle.
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub fn offset(self) -> u64 {
         self.y as u64 * STRIDE_BYTES + self.x as u64 * BYTES_PER_PIXEL
     }
@@ -129,7 +67,6 @@ impl Rect {
     /// the bounding box, but must never omit a changed pixel.
     // Only the single-rectangle tracker merges damage; the queue keeps
     // each rectangle apart.
-    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn union(self, other: Self) -> Result<Self, Error> {
         self.validate()?;
         other.validate()?;
@@ -140,19 +77,16 @@ impl Rect {
         Self::checked(x0, y0, x1 - x0, y1 - y0)
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn overlaps(self, other: Self) -> bool {
         self.x < other.x + other.width && other.x < self.x + self.width
             && self.y < other.y + other.height && other.y < self.y + self.height
     }
 
-    #[cfg(any(test, all(any(feature = "qemu-virtio-gpu-display-info-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke"), not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
     pub fn pixels(self) -> u64 {
         self.width as u64 * self.height as u64
     }
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn header(command: u32, fence: u64, out: &mut [u8]) -> Result<(), Error> {
     if fence == 0 { return Err(Error::InvalidFence); }
     out[0..4].copy_from_slice(&command.to_le_bytes());
@@ -162,7 +96,6 @@ fn header(command: u32, fence: u64, out: &mut [u8]) -> Result<(), Error> {
 }
 
 /// Exactly 56 wire bytes: x/y/w/h, offset, resource id and zero padding.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn encode_transfer(rect: Rect, fence: u64) -> Result<[u8; TRANSFER_BYTES], Error> {
     rect.validate()?;
     let mut bytes = [0u8; TRANSFER_BYTES];
@@ -177,7 +110,6 @@ pub fn encode_transfer(rect: Rect, fence: u64) -> Result<[u8; TRANSFER_BYTES], E
 }
 
 /// Exactly 48 wire bytes: matching x/y/w/h, resource id and zero padding.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn encode_flush(rect: Rect, fence: u64) -> Result<[u8; FLUSH_BYTES], Error> {
     rect.validate()?;
     let mut bytes = [0u8; FLUSH_BYTES];
@@ -191,11 +123,6 @@ pub fn encode_flush(rect: Rect, fence: u64) -> Result<[u8; FLUSH_BYTES], Error> 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(
-    test,
-    feature = "qemu-virtio-gpu-damage-live-smoke",
-    feature = "qemu-virtio-gpu-two-dirty-rects-smoke",
-))]
 pub struct Submission {
     pub rect: Rect,
     pub transfer_fence: u64,
@@ -205,7 +132,6 @@ pub struct Submission {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
 struct InFlight {
     transfer_fence: u64,
     flush_fence: u64,
@@ -216,18 +142,14 @@ struct InFlight {
 /// caller must validate used-index/head/length/type/fence from hardware before
 /// calling ack_transfer or ack_flush. Unsettled submissions keep their damage.
 #[derive(Default, Debug)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
 pub struct DamageTracker {
     pending: Option<Rect>,
     in_flight: Option<InFlight>,
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
 impl DamageTracker {
-    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn new() -> Self { Self::default() }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub fn mark(&mut self, rect: Rect) -> Result<(), Error> {
         rect.validate()?;
         if self.in_flight.is_some() { return Err(Error::InFlight); }
@@ -238,14 +160,10 @@ impl DamageTracker {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn pending(&self) -> Option<Rect> { self.pending }
-    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn must_keep_resource_pinned(&self) -> bool { self.in_flight.is_some() }
 
     /// Returns both immutable commands; does not submit either one.
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn begin(&mut self, transfer_fence: u64, flush_fence: u64)
         -> Result<Submission, Error>
     {
@@ -261,7 +179,6 @@ impl DamageTracker {
     }
 
     /// Call only after a genuine, validated transfer reply from the device.
-    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn ack_transfer(&mut self, fence: u64) -> Result<(), Error> {
         let state = self.in_flight.as_mut().ok_or(Error::UnexpectedAck)?;
         if state.transfer_fence != fence || state.transfer_acked {
@@ -272,7 +189,6 @@ impl DamageTracker {
     }
 
     /// Clear damage only after *both* distinct hardware fence completions.
-    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn ack_flush(&mut self, fence: u64) -> Result<(), Error> {
         let state = self.in_flight.ok_or(Error::UnexpectedAck)?;
         if state.flush_fence != fence { return Err(Error::UnexpectedAck); }
@@ -288,7 +204,6 @@ impl DamageTracker {
 /// retires one rectangle after *two* separately validated GPU completions.
 /// No heap, implicit retry or DMA access happens here.
 #[derive(Debug)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
 pub struct DamageQueue<const N: usize> {
     slots: [Option<Rect>; N],
     head: usize,
@@ -296,21 +211,16 @@ pub struct DamageQueue<const N: usize> {
     active: DamageTracker,
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
 impl<const N: usize> DamageQueue<N> {
-    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn new() -> Self {
         Self { slots: [None; N], head: 0, count: 0, active: DamageTracker::new() }
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn count(&self) -> usize { self.count }
-    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn must_keep_resource_pinned(&self) -> bool {
         self.count != 0 || self.active.must_keep_resource_pinned()
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub fn push(&mut self, rect: Rect) -> Result<(), Error> {
         rect.validate()?;
         if self.active.must_keep_resource_pinned() { return Err(Error::InFlight); }
@@ -324,7 +234,6 @@ impl<const N: usize> DamageQueue<N> {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub fn begin(&mut self, transfer_fence:u64, flush_fence:u64)
         ->Result<Submission,Error>
     {
@@ -335,12 +244,10 @@ impl<const N: usize> DamageQueue<N> {
         self.active.begin(transfer_fence,flush_fence)
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn ack_transfer(&mut self, fence:u64)->Result<(),Error>{
         self.active.ack_transfer(fence)
     }
 
-    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn ack_flush(&mut self,fence:u64)->Result<(),Error>{
         self.active.ack_flush(fence)?;
         self.slots[self.head]=None;

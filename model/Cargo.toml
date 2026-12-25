@@ -1,0 +1,10 @@
+[package]
+name = "wolfos-model"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "Pure, hardware-free WolfOS models the kernel's proofs build on (ADR-0379)"
+
+[lib]
+path = "src/lib.rs"

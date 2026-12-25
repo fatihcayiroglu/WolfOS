@@ -5,12 +5,6 @@
 //! read/write/close; each descriptor keeps an independent cursor.
 //! File unlink blocked while open. Sealed files stay immutable.
 //! No concurrency, on-disk persistence, generic mount graph or user pointers.
-#[cfg(test)]
-#[path = "ramfs.rs"]
-mod standalone_ramfs;
-#[cfg(test)]
-use standalone_ramfs::{FileId, FsError, RamFs};
-#[cfg(not(test))]
 use crate::ramfs::{FileId, FsError, RamFs};
 
 pub const MAX_OPEN: usize = 8;
@@ -125,7 +119,6 @@ impl<const FILES: usize, const CAP: usize> Vfs<FILES, CAP> {
     }
     /// Resolve a validated PID-owned descriptor back to the underlying
     /// canonical path. Authorization is checked again on *each* READ.
-    #[cfg(any(test, feature = "user-file-io-smoke"))]
     pub fn descriptor_path(&self, pid: u64, token: Descriptor)
         -> Result<&str, VfsError>
     {
@@ -164,7 +157,6 @@ impl<const FILES: usize, const CAP: usize> Vfs<FILES, CAP> {
             fd.cursor.checked_add(n).ok_or(VfsError::InvalidSeek)?;
         Ok(n)
     }
-    #[cfg(any(test, feature = "user-vfs-smoke"))]
     pub fn write(&mut self, pid: u64, token: Descriptor, src: &[u8])
         -> Result<usize, VfsError>
     {
@@ -175,7 +167,6 @@ impl<const FILES: usize, const CAP: usize> Vfs<FILES, CAP> {
             fd.cursor.checked_add(n).ok_or(VfsError::InvalidSeek)?;
         Ok(n)
     }
-    #[cfg(any(test, feature = "user-vfs-smoke"))]
     pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
         let vol = Self::volume(path)?;
         let id = self.backend(vol).open(path)?;

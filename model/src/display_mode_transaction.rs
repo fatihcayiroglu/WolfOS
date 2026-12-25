@@ -38,7 +38,6 @@ use crate::display_mode_policy::UserChoice;
 
 /// One confirmation window, shared with the catalog so the two can never
 /// disagree about how long a user has to keep a new mode.
-#[cfg(test)]
 pub const CONFIRM_WINDOW_MS: u64 = crate::display_mode_catalog::CONFIRM_WINDOW_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +66,6 @@ impl State {
     }
 
     /// An open transaction keeps its scanout resources owned.
-    #[cfg(test)]
     pub const fn open(self) -> bool {
         matches!(self, Self::Pending | Self::RollingBack)
     }
@@ -176,7 +174,6 @@ impl ModeChangeTransaction {
         }
     }
 
-    #[cfg(test)]
     pub const fn plan(&self) -> ModeChangePlan {
         self.plan
     }
@@ -193,7 +190,6 @@ impl ModeChangeTransaction {
         self.plan.previous
     }
 
-    #[cfg(test)]
     pub const fn token(&self) -> u64 {
         self.plan.confirmation_token
     }
@@ -208,7 +204,6 @@ impl ModeChangeTransaction {
     }
 
     /// The scanout geometry the device itself reported, when it reports one.
-    #[cfg(test)]
     pub const fn readback(&self) -> Option<ModeEntry> {
         match self.readback {
             Some(Applied::Geometry(entry)) => Some(entry),
@@ -347,7 +342,6 @@ impl ModeChangeTransaction {
     /// Abandons the change for a reason the state machine does not grade
     /// (peer refusal, hotplug, readback mismatch) and returns the proven
     /// previous mode that must be restored.
-    #[cfg(test)]
     pub fn rollback(&mut self) -> Result<ModeEntry, TxError> {
         match self.state {
             State::Pending => {}

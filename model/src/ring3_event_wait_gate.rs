@@ -11,26 +11,11 @@
 //! The caller MUST independently authenticate interrupt/event provenance and
 //! captured CPL3 GPR/IRET/FX/CR3/RSP0. This code performs NO hardware work,
 //! IRQ EOI, CR3/TSS/FX/IRET switch, PMM release or physical disk I/O.
-#[cfg(test)]
-#[path = "ring3_runqueue.rs"]
-mod standalone_queue;
-#[cfg(test)]
-use standalone_queue::{Error as QueueError, Handle, Ring3RunQueue, WaitTicket};
-#[cfg(not(test))]
 use crate::ring3_runqueue::{Error as QueueError, Handle, Ring3RunQueue, WaitTicket};
 
 // The process ownership ledger is intentionally separate from the IRQ gate.
 // Only the BSP caller may combine them, with interrupts/preemption excluded.
-#[cfg(test)]
-#[path = "process_table.rs"]
-mod standalone_process_table;
-#[cfg(test)]
-use standalone_process_table::{ProcessTable, TableError};
-#[cfg(test)]
-use standalone_process_table::standalone_process::ProcessState;
-#[cfg(not(test))]
 use crate::process_table::{ProcessTable, TableError};
-#[cfg(not(test))]
 use crate::process_lifecycle::ProcessState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +246,6 @@ impl<const N: usize> EventWaitGate<N> {
 
     /// Abort only a not-yet-parked registration. A parked user needs
     /// coordinated ProcessTable, saved-stack and PMM teardown instead.
-    #[cfg(test)]
     pub fn disarm_unparked(&mut self, token: EventToken) -> Result<(), Error> {
         let i = self.locate(token)?;
         if !matches!(self.records[i].phase, Phase::Armed | Phase::Pending) {
@@ -274,7 +258,6 @@ impl<const N: usize> EventWaitGate<N> {
     /// Cancel a parked queue task without resurrecting an old notification.
     /// Caller remains responsible for separately coordinated ProcessTable
     /// cancellation and quiesced physical resource retirement.
-    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn retire_parked(
         &mut self, queue: &mut Ring3RunQueue<N>, token: EventToken,
     ) -> Result<(), Error> {
@@ -299,7 +282,6 @@ impl<const N: usize> EventWaitGate<N> {
     ///
     /// The returned frames are still the caller's PMM lease. The queue's
     /// Exited tombstone must not be reaped until PMM reclamation succeeds.
-    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn retire_parked_with_process<const FRAMES: usize>(
         &mut self, queue: &mut Ring3RunQueue<N>,
         table: &mut ProcessTable<N, FRAMES>,
@@ -331,18 +313,15 @@ impl<const N: usize> EventWaitGate<N> {
 /// Opaque receipt for exactly one independently authenticated BSP device IRQ.
 /// Its private identity prevents replaying an earlier callback's EOI marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub struct IrqEventReceipt { sequence: u64, vector: u8 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub enum IrqEventError {
     WrongVector, InvalidEvent, Busy, Stale, WrongPhase, Overflow,
     NotDrained, Event(Error), Coordinated(CoordinatedError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub struct IrqEventTotals {
     pub entered: u64,
     pub acknowledged: u64,
@@ -350,10 +329,8 @@ pub struct IrqEventTotals {
     pub discarded: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 enum IrqPhase { Entered, EoiAcknowledged }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 struct InFlightIrq {
     receipt: IrqEventReceipt,
     token: EventToken,
@@ -372,7 +349,6 @@ struct InFlightIrq {
 /// EventWaitGate. Replayed, mismatched and nested IRQ receipts fail closed.
 /// This is BSP policy/evidence plumbing ONLY, not general IF=1 device wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub struct BspIrqEventBridge {
     active: Option<InFlightIrq>,
     next_sequence: u64,
@@ -381,7 +357,6 @@ pub struct BspIrqEventBridge {
     delivered: u64,
     discarded: u64,
 }
-#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 impl BspIrqEventBridge {
     pub const fn new() -> Self {
         Self {
@@ -393,7 +368,6 @@ impl BspIrqEventBridge {
     /// The caller guarantees that the observed vector and pending token were
     /// independently authenticated; this rejects mismatches but cannot
     /// authenticate physical APIC ISR or its MMIO mapping by itself.
-    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn capture<const N: usize>(
         &mut self, gate: &EventWaitGate<N>, token: EventToken,
         observed_vector: u8, expected_vector: u8, delivered_event: u64,
@@ -426,7 +400,6 @@ impl BspIrqEventBridge {
 
     /// Must be called ONLY AFTER the trusted handler writes real xAPIC EOI.
     /// This is evidence bookkeeping, never hardware access.
-    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn acknowledge_physical_eoi(
         &mut self, receipt: IrqEventReceipt,
     ) -> Result<(), IrqEventError> {
@@ -446,7 +419,6 @@ impl BspIrqEventBridge {
     /// Deliver only an acknowledged IRQ. An invalid event/ticket leaves the
     /// IRQ envelope and both scheduler structures unchanged; its owner may
     /// explicitly discard the acknowledged envelope before processing more.
-    #[cfg(test)]
     pub fn deliver_after_eoi<const N: usize>(
         &mut self, gate: &mut EventWaitGate<N>,
         queue: &mut Ring3RunQueue<N>, receipt: IrqEventReceipt,
@@ -474,7 +446,6 @@ impl BspIrqEventBridge {
     /// This is BSP policy plumbing ONLY. The caller must validate the physical
     /// IRQ source, saved frame, CPU/CR3/TSS/FX and actual EOI independently,
     /// and serialize all operations under the same IRQ-disabled section.
-    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn deliver_after_eoi_with_process<const N: usize, const FRAMES: usize>(
         &mut self, gate: &mut EventWaitGate<N>,
         queue: &mut Ring3RunQueue<N>,
@@ -499,7 +470,6 @@ impl BspIrqEventBridge {
     /// An already acknowledged IRQ can be explicitly discarded if its wait
     /// was canceled or its event was rejected. The caller retains responsibility
     /// for safely handling the originating physical device interrupt.
-    #[cfg(test)]
     pub fn discard_after_eoi(
         &mut self, receipt: IrqEventReceipt,
     ) -> Result<(), IrqEventError> {
@@ -517,7 +487,6 @@ impl BspIrqEventBridge {
 
     /// Source/EOI/finalization accounting. This cannot prove the trusted
     /// caller actually wrote EOI; QEMU hardware must separately test that.
-    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn verify_drained(&self) -> Result<IrqEventTotals, IrqEventError> {
         if self.active.is_some() || self.entered != self.acknowledged {
             return Err(IrqEventError::NotDrained)
@@ -536,7 +505,7 @@ impl BspIrqEventBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use standalone_queue::State;
+    use crate::ring3_runqueue::State;
 
     #[test]
     fn idle_irq_bridge_corruption_rejects_capture_without_mutation() {
@@ -868,7 +837,7 @@ mod tests {
         let original = (gate, queue, table.snapshot(a_pid));
         assert_eq!(gate.signal_with_process(&mut queue, &mut table, token, 77, a_frames[0]),
             Err(CoordinatedError::Process(TableError::Process(
-                standalone_process_table::standalone_process::ProcessError::ActiveCr3))));
+                crate::process_lifecycle::ProcessError::ActiveCr3))));
         assert_eq!((gate, queue, table.snapshot(a_pid)), original);
         assert_eq!(gate.signal_with_process(&mut queue, &mut table, token, 77, 0x90000),
             Ok(Delivery::Woken(a)));
@@ -952,7 +921,7 @@ mod tests {
             &mut gate, &mut queue, &mut table, receipt, a_frames[0],
         ), Err(IrqEventError::Coordinated(CoordinatedError::Process(
             TableError::Process(
-                standalone_process_table::standalone_process::ProcessError::ActiveCr3
+                crate::process_lifecycle::ProcessError::ActiveCr3
             ),
         ))));
         assert_eq!((irq, gate, queue, table.snapshot(a_pid), table.snapshot(b_pid)), before);
@@ -1036,7 +1005,7 @@ mod tests {
             assert_eq!(gate.retire_parked_with_process(
                 &mut queue, &mut table, &irq, token, wrong_root,
             ), Err(CoordinatedError::Process(TableError::Process(
-                standalone_process_table::standalone_process::ProcessError::ActiveCr3,
+                crate::process_lifecycle::ProcessError::ActiveCr3,
             ))));
             assert_eq!((gate, queue, table.snapshot(a_pid), table.snapshot(b_pid)), before);
         }
@@ -1221,7 +1190,7 @@ mod tests {
                 ),
                 Err(IrqEventError::Coordinated(CoordinatedError::Process(
                     TableError::Process(
-                        standalone_process_table::standalone_process::ProcessError::ActiveCr3,
+                        crate::process_lifecycle::ProcessError::ActiveCr3,
                     ),
                 ))),
             );

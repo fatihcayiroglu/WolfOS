@@ -32,15 +32,14 @@ use crate::{
     user_elf_launch_layout::plan_bounded_with_budget,
     user_elf_page_tables::TableBuffers,
     interrupts, kernel_half_shadow, pmm, serial,
-    process_lifecycle::ProcessState,
-    process_table::{ProcessTableCell, TableError},
     user_ring_entry::{self, Ring3Entry},
-    user_syscall_abi::{self, Outcome, UserSyscallFrame},
-};
+    user_syscall_abi::{self, Outcome, UserSyscallFrame}};
+use crate::process_table_cell::ProcessTableCell;
+use wolfos_model::{process_lifecycle::ProcessState, process_table::TableError};
 #[cfg(feature = "user-elf-two-pt-run-smoke")]
 use crate::{user_vm_two_pt, user_image_admission::{self, BackingPage}};
 #[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
-use crate::virtio_gpu_desktop_wire::{
+use wolfos_model::virtio_gpu_desktop_wire::{
     surface_ledger::{Error as SurfaceError, SurfaceLedger, State as SurfaceState},
     surface_pixels::Identity,
     surface_process_bridge::{open_registered, reap_counted_guarded, Error as SurfaceBridgeError},
@@ -720,9 +719,9 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
             ) else { fail("two_pt_exact_elf_and_frame_admission") };
             if admitted.entry != code || admitted.stack_page != stack_va
                 || admitted.source != launch
-                || user_image_admission::audit_hhdm_backings(
+                || !user_image_admission::hhdm_backings_match(
                     hhdm, &file_backings, stack_backing,
-                ).is_err()
+                )
             { fail("two_pt_entry_or_hhdm_provenance") }
             // Both 2-MiB regions MUST be reached via separate actual PTs.
             if pd.iter().filter(|entry| **entry != 0).count() != 2
@@ -913,7 +912,7 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
             t.snapshot(pid), t.occupied(), t.running(),
             t.reap_with_status_counted(pid, frames[0]),
         )), Ok((Some(record), 1, 1, Err(TableError::Process(
-            crate::process_lifecycle::ProcessError::ActiveCr3
+            wolfos_model::process_lifecycle::ProcessError::ActiveCr3
         )))) if record.state == ProcessState::Running
             && record.cr3_root == frames[0]
             && record.frame_count == prepared.frames.total_frames
@@ -1343,12 +1342,14 @@ fn finish_exited(pid: u64, exit_status: u32, active: u64) -> ! {
 /// not DMA, and not an SMP-safe production compositor.
 #[cfg(feature = "user-surface-copy-hardware-smoke")]
 fn verify_live_user_surface_pointer(pid:u64, active:u64, guest_ptr:u64) {
-    use crate::virtio_gpu_desktop_wire::{
+    use wolfos_model::virtio_gpu_desktop_wire::{
         damage::Rect,
         surface_ledger::{SurfaceLedger,Error as LedgerError},
         surface_pixels::{CompositionReport,Identity},
         surface_process_bridge,
-        user_surface_copy::{self,UserSurface,Error as SurfaceCopyError},
+    };
+    use crate::virtio_gpu_user_surface_copy::{
+        self as user_surface_copy, UserSurface, Error as SurfaceCopyError,
     };
     require_serial_bsp();
     let (cr3,_) = Cr3::read();
@@ -1439,12 +1440,14 @@ fn verify_live_user_surface_pointer(pid:u64, active:u64, guest_ptr:u64) {
 fn verify_guest_written_surface_stack(
     pid:u64, active:u64, rsp:u64, first_va:u64, second_va:u64,
 ) {
-    use crate::virtio_gpu_desktop_wire::{
+    use wolfos_model::virtio_gpu_desktop_wire::{
         damage::Rect,
         surface_ledger::{SurfaceLedger,Error as LedgerError},
         surface_pixels::CompositionReport,
         surface_process_bridge,
-        user_surface_copy::{self,UserSurface,Error as SurfaceCopyError},
+    };
+    use crate::virtio_gpu_user_surface_copy::{
+        self as user_surface_copy, UserSurface, Error as SurfaceCopyError,
     };
     require_serial_bsp();
     let (real_cr3,_) = Cr3::read();

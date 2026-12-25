@@ -9,21 +9,8 @@
 //! This contract is NOT a thread-safe lock or userspace capability table.
 //! Callers must serialize all entrypoints with process teardown and rendering.
 
-#[cfg(any(
-    test,
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-    feature = "user-surface-fault-recovery-smoke",
-))]
-#[cfg(any(
-    test,
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-))]
 use super::damage::Rect;
 use super::surface_pixels::{Error as PixelError, Identity};
-#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 use super::surface_pixels::{compose, CompositionReport, SurfacePixels};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,14 +52,6 @@ struct Entry {
     generation: u64,
     // Fences exist only where begin_submit does: the writer and copy
     // proofs never submit through the ledger.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     last_fence: u64,
     transfer_fence: u64,
     flush_fence: u64,
@@ -82,14 +61,6 @@ impl Entry {
     const fn empty() -> Self {
         Self {
             identity: None, state: None, generation: 0,
-            #[cfg(any(
-                test,
-                feature = "qemu-surface-reap-pmm-smoke",
-                feature = "user-surface-exit-smoke",
-                feature = "user-surface-fault-recovery-smoke",
-                feature = "user-surface-pf-retire-smoke",
-                feature = "user-surface-ud-retire-smoke",
-            ))]
             last_fence: 0,
             transfer_fence: 0, flush_fence: 0,
         }
@@ -103,14 +74,6 @@ pub struct SurfaceLedger<const N: usize> {
     entries: [Entry; N],
     /// Global monotonically increasing GPU fence high watermark. A fence
     /// issued to surface A cannot be reused for surface B, even when A exits.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     last_fence: u64,
 }
 
@@ -122,14 +85,6 @@ impl<const N: usize> SurfaceLedger<N> {
     pub const fn new() -> Self {
         Self {
             entries: [Entry::empty(); N],
-            #[cfg(any(
-                test,
-                feature = "qemu-surface-reap-pmm-smoke",
-                feature = "user-surface-exit-smoke",
-                feature = "user-surface-fault-recovery-smoke",
-                feature = "user-surface-pf-retire-smoke",
-                feature = "user-surface-ud-retire-smoke",
-            ))]
             last_fence: 0,
         }
     }
@@ -175,14 +130,6 @@ impl<const N: usize> SurfaceLedger<N> {
         Ok(entry)
     }
 
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     fn entry_mut(&mut self, identity: Identity) -> Result<&mut Entry, Error> {
         if identity.slot == 0 { return Err(Error::InvalidHandle); }
         let Some(entry) = self.entries.get_mut(identity.slot as usize - 1) else {
@@ -198,12 +145,6 @@ impl<const N: usize> SurfaceLedger<N> {
 
     /// A pure authorization gate, NOT proof that a userspace address remains
     /// mapped or that an underlying GPU command has completed.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-copy-hardware-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-    ))]
     pub fn require_live(&self, identity: Identity) -> Result<(), Error> {
         if self.state(identity)? != State::Live {
             return Err(Error::NotLive);
@@ -214,14 +155,6 @@ impl<const N: usize> SurfaceLedger<N> {
     /// Remaining logical surface handles, including closing and in-flight
     /// entries, for one exact process generation. This is a conservative
     /// retirement barrier, not proof of CPU/DMA quiescence.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     pub fn owner_remaining(&self, pid: u64, process_generation: u64) -> usize {
         self.entries.iter().filter(|entry| matches!(entry.identity,
             Some(identity) if identity.pid == pid
@@ -233,14 +166,6 @@ impl<const N: usize> SurfaceLedger<N> {
     /// commands, preserve backing pages and validate both hardware replies.
     /// Fence numbers strictly increase globally across ALL surface slots,
     /// including after any of those slots are recycled for another owner.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     pub fn begin_submit(&mut self, identity: Identity,
                         transfer_fence: u64, flush_fence: u64)
         -> Result<(), Error>
@@ -266,14 +191,6 @@ impl<const N: usize> SurfaceLedger<N> {
 
     /// Must be invoked only by a trusted driver after the genuine transfer
     /// used-ring entry, response code and echoed fence were verified.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     pub fn ack_transfer(&mut self, identity: Identity, fence: u64)
         -> Result<(), Error>
     {
@@ -292,14 +209,6 @@ impl<const N: usize> SurfaceLedger<N> {
 
     /// Must follow a separately verified RESOURCE_FLUSH used-ring reply.
     /// Completion alone does not authorize freeing a *live* surface.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     pub fn ack_flush(&mut self, identity: Identity, fence: u64)
         -> Result<(), Error>
     {
@@ -358,14 +267,6 @@ impl<const N: usize> SurfaceLedger<N> {
     /// Produces a *logical* release permission only after explicit closure
     /// and all fenced replies. The caller is responsible for confirming no
     /// CPU references or outstanding DMA remain before actual PMM retirement.
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-exit-smoke",
-        feature = "user-surface-fault-recovery-smoke",
-        feature = "user-surface-pf-retire-smoke",
-        feature = "user-surface-ud-retire-smoke",
-    ))]
     pub fn release(&mut self, identity: Identity) -> Result<Identity, Error> {
         let entry = self.entry_mut(identity)?;
         match entry.state {
@@ -388,11 +289,6 @@ impl<const N: usize> SurfaceLedger<N> {
     /// process teardown cannot invalidate backing while these slices are read.
     /// No GPU submission or hardware visibility is implied.
     #[allow(clippy::too_many_arguments)]
-    #[cfg(any(
-        test,
-        feature = "qemu-surface-reap-pmm-smoke",
-        feature = "user-surface-copy-hardware-smoke",
-    ))]
     pub fn compose_live(
         &self,
         destination: &mut [u32],

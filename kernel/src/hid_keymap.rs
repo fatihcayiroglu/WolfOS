@@ -32,8 +32,12 @@ use terminal_keys::{Key, Mods};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
+    /// Only the desktop shell switches layouts; the keyboard smokes type
+    /// Turkish Q.
+    #[cfg(any(test, wolfos_desktop))]
     Us,
     TurkishQ,
+    #[cfg(any(test, wolfos_desktop))]
     German,
 }
 
@@ -168,6 +172,7 @@ fn turkish_q(usage: u16) -> Option<Entry> {
 /// German QWERTZ (DIN 2137 T1): Y and Z swapped, the umlauts and ß, and
 /// AltGr's symbols. The dead keys (0x35 and 0x2e) are handled by `dead`;
 /// with Shift, 0x35 types `°`.
+#[cfg(any(test, wolfos_desktop))]
 fn german(usage: u16) -> Option<Entry> {
     match usage {
         0x1c => l('z', 'Z'),
@@ -276,7 +281,9 @@ pub struct Keymap {
 /// Turkish Q's dead circumflex: Shift+3.
 const DEAD_CIRCUMFLEX: u16 = 0x20;
 /// German's dead keys: `^` left of 1, and acute/grave left of Backspace.
+#[cfg(any(test, wolfos_desktop))]
 const GERMAN_CIRCUMFLEX: u16 = 0x35;
+#[cfg(any(test, wolfos_desktop))]
 const GERMAN_ACUTE: u16 = 0x2e;
 const SPACE: u16 = 0x2c;
 const BACKSPACE: u16 = 0x2a;
@@ -286,7 +293,10 @@ const ESCAPE: u16 = 0x29;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
     Circumflex,
+    /// Only German types acute and grave.
+    #[cfg(any(test, wolfos_desktop))]
     Acute,
+    #[cfg(any(test, wolfos_desktop))]
     Grave,
 }
 
@@ -295,49 +305,75 @@ impl Accent {
     const fn sign(self) -> char {
         match self {
             Self::Circumflex => '^',
+            #[cfg(any(test, wolfos_desktop))]
             Self::Acute => '´',
+            #[cfg(any(test, wolfos_desktop))]
             Self::Grave => '`',
         }
     }
 
     /// The letter with this accent, where Latin-1 or Latin-5 has one.
     fn compose(self, c: char) -> Option<char> {
-        Some(match (self, c) {
-            (Self::Circumflex, 'a') => 'â',
-            (Self::Circumflex, 'e') => 'ê',
-            (Self::Circumflex, 'i') => 'î',
-            (Self::Circumflex, 'o') => 'ô',
-            (Self::Circumflex, 'u') => 'û',
-            (Self::Circumflex, 'A') => 'Â',
-            (Self::Circumflex, 'E') => 'Ê',
-            (Self::Circumflex, 'I' | 'İ') => 'Î',
-            (Self::Circumflex, 'O') => 'Ô',
-            (Self::Circumflex, 'U') => 'Û',
-            (Self::Acute, 'a') => 'á',
-            (Self::Acute, 'e') => 'é',
-            (Self::Acute, 'i') => 'í',
-            (Self::Acute, 'o') => 'ó',
-            (Self::Acute, 'u') => 'ú',
-            (Self::Acute, 'y') => 'ý',
-            (Self::Acute, 'A') => 'Á',
-            (Self::Acute, 'E') => 'É',
-            (Self::Acute, 'I') => 'Í',
-            (Self::Acute, 'O') => 'Ó',
-            (Self::Acute, 'U') => 'Ú',
-            (Self::Acute, 'Y') => 'Ý',
-            (Self::Grave, 'a') => 'à',
-            (Self::Grave, 'e') => 'è',
-            (Self::Grave, 'i') => 'ì',
-            (Self::Grave, 'o') => 'ò',
-            (Self::Grave, 'u') => 'ù',
-            (Self::Grave, 'A') => 'À',
-            (Self::Grave, 'E') => 'È',
-            (Self::Grave, 'I') => 'Ì',
-            (Self::Grave, 'O') => 'Ò',
-            (Self::Grave, 'U') => 'Ù',
-            _ => return None,
-        })
+        match self {
+            Self::Circumflex => circumflex(c),
+            #[cfg(any(test, wolfos_desktop))]
+            Self::Acute => acute(c),
+            #[cfg(any(test, wolfos_desktop))]
+            Self::Grave => grave(c),
+        }
     }
+}
+
+fn circumflex(c: char) -> Option<char> {
+    Some(match c {
+        'a' => 'â',
+        'e' => 'ê',
+        'i' => 'î',
+        'o' => 'ô',
+        'u' => 'û',
+        'A' => 'Â',
+        'E' => 'Ê',
+        'I' | 'İ' => 'Î',
+        'O' => 'Ô',
+        'U' => 'Û',
+        _ => return None,
+    })
+}
+
+#[cfg(any(test, wolfos_desktop))]
+fn acute(c: char) -> Option<char> {
+    Some(match c {
+        'a' => 'á',
+        'e' => 'é',
+        'i' => 'í',
+        'o' => 'ó',
+        'u' => 'ú',
+        'y' => 'ý',
+        'A' => 'Á',
+        'E' => 'É',
+        'I' => 'Í',
+        'O' => 'Ó',
+        'U' => 'Ú',
+        'Y' => 'Ý',
+        _ => return None,
+    })
+}
+
+#[cfg(any(test, wolfos_desktop))]
+fn grave(c: char) -> Option<char> {
+    Some(match c {
+        'a' => 'à',
+        'e' => 'è',
+        'i' => 'ì',
+        'o' => 'ò',
+        'u' => 'ù',
+        'A' => 'À',
+        'E' => 'È',
+        'I' => 'Ì',
+        'O' => 'Ò',
+        'U' => 'Ù',
+        _ => return None,
+    })
 }
 
 impl Keymap {
@@ -391,7 +427,14 @@ impl Keymap {
     }
 
     fn altgr(&self) -> bool {
-        matches!(self.layout, Layout::TurkishQ | Layout::German) && self.holds(RIGHT_ALT)
+        let has_altgr = match self.layout {
+            Layout::TurkishQ => true,
+            #[cfg(any(test, wolfos_desktop))]
+            Layout::German => true,
+            #[cfg(any(test, wolfos_desktop))]
+            Layout::Us => false,
+        };
+        has_altgr && self.holds(RIGHT_ALT)
     }
 
     /// The modifiers a key is sent with. AltGr is not Alt.
@@ -405,8 +448,10 @@ impl Keymap {
 
     fn entry(&self, usage: u16) -> Option<Entry> {
         match self.layout {
+            #[cfg(any(test, wolfos_desktop))]
             Layout::Us => us(usage),
             Layout::TurkishQ => turkish_q(usage),
+            #[cfg(any(test, wolfos_desktop))]
             Layout::German => german(usage),
         }
     }
@@ -468,8 +513,11 @@ impl Keymap {
         }
         match (self.layout, usage, mods.shift) {
             (Layout::TurkishQ, DEAD_CIRCUMFLEX, true) => Some(Accent::Circumflex),
+            #[cfg(any(test, wolfos_desktop))]
             (Layout::German, GERMAN_CIRCUMFLEX, false) => Some(Accent::Circumflex),
+            #[cfg(any(test, wolfos_desktop))]
             (Layout::German, GERMAN_ACUTE, false) => Some(Accent::Acute),
+            #[cfg(any(test, wolfos_desktop))]
             (Layout::German, GERMAN_ACUTE, true) => Some(Accent::Grave),
             _ => None,
         }

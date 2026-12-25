@@ -38,7 +38,9 @@ pub enum Error {
     DuplicateId,
     UnknownId,
     Full,
-    /// The window was added read-only.
+    /// The window was added read-only. Only the flavors that edit or
+    /// resize windows report it.
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
     NotEditable,
     WrongTarget,
     Draw(gfx_raster::Error),
@@ -52,6 +54,7 @@ pub enum Error {
 enum Pixels<'a> {
     #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
     Shared(&'a [u32]),
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
     Editable(&'a mut [u32]),
 }
 
@@ -60,6 +63,7 @@ impl Pixels<'_> {
         match self {
             #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
             Pixels::Shared(pixels) => pixels,
+            #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
             Pixels::Editable(pixels) => pixels,
         }
     }

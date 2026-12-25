@@ -38,8 +38,10 @@ pub enum Error {
     WrongCr3,
     EpochExhausted,
     OutstandingCpus,
+    #[cfg(any(test, wolfos_contract, wolfos_desktop, feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
     OutstandingContexts,
     /// An owner-bound shootdown round exists but has not been certified closed.
+    #[cfg(any(test, wolfos_contract, wolfos_desktop, feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
     OutstandingShootdown,
 }
 

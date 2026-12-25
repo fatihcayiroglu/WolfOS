@@ -5,10 +5,8 @@ use x86_64::registers::control::Cr3;
 use x86_64::instructions::interrupts;
 use crate::{
     fx_state, pmm, serial,
-    process_table::ProcessTable,
-    process_lifecycle::ProcessState,
-    user_fx_bank::{FxImage,UserFxBank,IMAGE_BYTES},
-};
+    user_fx_bank::{FxImage,UserFxBank,IMAGE_BYTES}};
+use wolfos_model::{process_table::ProcessTable, process_lifecycle::ProcessState};
 
 const PIDS:usize=2;
 const FRAMES:usize=7;

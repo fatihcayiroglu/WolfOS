@@ -5,12 +5,10 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::{
-    app_permissions::{AppPermissions, Permission, PermissionError},
     serial,
     user_elf_run_smoke::{private_byte, private_pte, private_rw_byte},
-    user_file_io::{self, SYS_OPEN_RO, SYS_READ, SYS_CLOSE},
-    vfs::Vfs,
-};
+    user_file_io::{self, SYS_OPEN_RO, SYS_READ, SYS_CLOSE}};
+use wolfos_model::{app_permissions::{AppPermissions, Permission, PermissionError}, vfs::Vfs};
 
 const PID: u64 = 1;
 const CONTENT: &[u8; 8] = b"FILE_OK\n";

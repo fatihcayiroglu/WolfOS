@@ -26,6 +26,7 @@ pub enum TwoPtError {
     TooManyPageTables,
     DuplicateVirtualPage,
     WriteExecute,
+    #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
     DirtyDestination,
     MismatchedLayout,
 }

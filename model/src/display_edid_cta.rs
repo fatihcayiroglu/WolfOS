@@ -43,7 +43,6 @@ pub struct ConnectorModes {
 }
 impl ConnectorModes {
     pub fn modes(&self) -> &[DisplayMode] { &self.modes[..self.len] }
-    #[cfg(test)]
     pub fn len(&self) -> usize { self.len }
     fn insert(&mut self, mode: DisplayMode) -> Result<(), FullEdidError> {
         for existing in &mut self.modes[..self.len] {

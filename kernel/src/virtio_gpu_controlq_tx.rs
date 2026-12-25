@@ -16,10 +16,9 @@ use x86_64::{PhysAddr,VirtAddr};
 use crate::{
     pci,pmm,serial,
     virtio_gpu_mmio_contract as mmio,
-    virtio_gpu_controlq_ro_contract as queue,
     virtio_gpu_controlq_tx_contract as tx,
-    virtio_gpu_transport_preflight_contract as offsets,
-};
+    virtio_gpu_transport_preflight_contract as offsets};
+use wolfos_model::virtio_gpu_controlq_ro_contract as queue;
 const TEST_SLOT:u64=0x0000_4000_0000_9000;
 struct TableAllocator;
 unsafe impl FrameAllocator<Size4KiB> for TableAllocator {

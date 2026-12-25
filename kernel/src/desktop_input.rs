@@ -31,7 +31,9 @@ pub enum Event {
         x: i32,
         y: i32,
     },
-    /// A relative motion, as from a mouse.
+    /// A relative motion, as from a mouse. Only the desktop's mouse
+    /// path sends one; the smokes point with a tablet.
+    #[cfg(any(test, wolfos_desktop))]
     PointerBy {
         dx: i32,
         dy: i32,
@@ -204,6 +206,7 @@ impl Router {
                 (self.x, self.y) = clamp(x.into(), y.into());
                 self.moved(c)
             }
+            #[cfg(any(test, wolfos_desktop))]
             Event::PointerBy { dx, dy } => {
                 (self.x, self.y) = clamp(
                     i64::from(self.x) + i64::from(dx),
