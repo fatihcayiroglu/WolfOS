@@ -14,7 +14,6 @@
 //! `Volume::verify` (ADR-0207) and reports each one that fails.
 //!
 //! No allocation, no unsafe.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "boot_image_check.rs"]
@@ -81,11 +80,15 @@ impl<D: BlockDevice> Disk for Partition<'_, D> {
             .map_err(|_| wolffs::IoError)
     }
 
+    // The kernel's Recovery build has no WolfFS write path at all; the host
+    // tests keep it, so these must refuse.
+    #[cfg(test)]
     fn write(&mut self, _lba: u64, _block: &[u8]) -> Result<(), wolffs::IoError> {
         self.writes_refused += 1;
         Err(wolffs::IoError)
     }
 
+    #[cfg(test)]
     fn flush(&mut self) -> Result<(), wolffs::IoError> {
         self.writes_refused += 1;
         Err(wolffs::IoError)

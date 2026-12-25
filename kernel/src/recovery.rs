@@ -17,7 +17,6 @@
 //! view and always identify older data.
 //!
 //! No allocation; output goes to any `core::fmt::Write`.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "boot_image_check.rs"]
@@ -289,12 +288,15 @@ pub trait UserFiles {
     fn export_part_in(&mut self, view: DataView, name: &str, index: u64, expected: Option<ExportInfo>,
         emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<(ExportInfo, u32), FilesError>;
 
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
     fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
         self.each_in(DataView::Current, visit)
     }
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
     fn read(&mut self, name: &str) -> Result<&[u8], FilesError> {
         self.read_in(DataView::Current, name).map(|(_, bytes)| bytes)
     }
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
     fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
         self.check_in(DataView::Current, bad)
     }
@@ -751,6 +753,7 @@ impl Console {
     }
 
     /// `handle` on a disk without a data partition.
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
     pub fn handle(&mut self, line: &str, out: &mut impl Write) -> Result<Reply, fmt::Error> {
         self.handle_with(line, out, None)
     }
