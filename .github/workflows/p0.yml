@@ -369,6 +369,8 @@ jobs:
         run: make xhci-smoke
       - name: USB stick through the native xHCI driver at SuperSpeed; bulk endpoints, INQUIRY, READ CAPACITY, first and last blocks read, block 1 written; host checks the disk image
         run: make xhci-storage-smoke
+      - name: USB stick unplugged and plugged in again through QMP; the xHCI driver sees both port changes, addresses and configures it again and reads and writes it; host checks the disk image
+        run: make xhci-hotplug-smoke
       - name: Native AHCI driver core resets QEMU's ICH9 AHCI, reads, writes, flushes, has a read past the end refused, recovers the port and stops it; host checks the disk image
         run: make ahci-driver-smoke
       - name: WolfFS formats, changes and remounts a SATA disk through the native AHCI driver across three boots; host checks every file on the image

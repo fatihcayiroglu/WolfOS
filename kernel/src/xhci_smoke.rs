@@ -1382,6 +1382,8 @@ fn run(
     if controller.port_event_count != 0 {
         return Err("port_event_during_enumeration");
     }
+    #[cfg(feature = "xhci-hotplug-smoke")]
+    hotplug(&mut controller, &map, &devices, max_slots)?;
     // Nothing further may be pending.
     if controller
         .events
@@ -1419,6 +1421,97 @@ fn run(
         devices,
         registers_cleared,
     })
+}
+
+/// Wait for the next Port Status Change event, which must be for `port`,
+/// and clear the port's change bits.
+#[cfg(feature = "xhci-hotplug-smoke")]
+fn port_change(controller: &mut Controller<'_>, port: u8) -> Result<layout::PortStatus, &'static str> {
+    // The host acts when it reads the stage line: allow it seconds.
+    match layout::parse_event(&controller.next_trb_within(WAIT_SPINS * 64)?) {
+        Event::PortStatusChange { port: reported, code } => {
+            if code != layout::CC_SUCCESS || reported != port {
+                return Err("port_change_for_other_port");
+            }
+        }
+        _ => return Err("expected_port_change"),
+    }
+    let caps = controller.caps;
+    let status = layout::port_status(controller.regs.portsc(&caps, port));
+    let value = layout::port_write(controller.regs.portsc(&caps, port), status.changes);
+    controller.regs.portsc_write(&caps, port, value);
+    if layout::port_status(controller.regs.portsc(&caps, port)).changes != 0 {
+        return Err("port_change_bits_left_set");
+    }
+    Ok(status)
+}
+
+/// The USB stick is unplugged and plugged in again (QMP `device_del` and
+/// `device_add`): the port reports the disconnect, then the connect; a
+/// USB 2 port is reset, and the device is addressed, configured and read
+/// and written again in a new slot (ADR-0393).
+#[cfg(feature = "xhci-hotplug-smoke")]
+fn hotplug(
+    controller: &mut Controller<'_>,
+    map: &layout::PortMap,
+    devices: &[Option<DeviceEvidence>; MAX_RESET_PORTS],
+    max_slots: u32,
+) -> Result<(), &'static str> {
+    let first = devices.iter().flatten().find(|d| d.storage.is_some()).ok_or("no_storage_to_unplug")?;
+    let (port, first_slot) = (first.port, first.slot);
+    let major = map.major_of(port).ok_or("port_without_protocol")?;
+    serial::write_fmt(format_args!("WOLFOS_XHCI_HOTPLUG stage=detach port={port}\n"));
+    let gone = port_change(controller, port)?;
+    if gone.connected || gone.enabled || gone.changes & layout::PORTSC_CSC == 0 {
+        return Err("detach_not_reported");
+    }
+    serial::write_fmt(format_args!("WOLFOS_XHCI_HOTPLUG stage=attach port={port}\n"));
+    let back = port_change(controller, port)?;
+    if !back.connected || back.changes & layout::PORTSC_CSC == 0 {
+        return Err("attach_not_reported");
+    }
+    let caps = controller.caps;
+    let regs = controller.regs;
+    if major == 2 {
+        let value = layout::port_write(regs.portsc(&caps, port), layout::PORTSC_PR);
+        regs.portsc_write(&caps, port, value);
+        let reset = port_change(controller, port)?;
+        if reset.changes & layout::PORTSC_PRC == 0 {
+            return Err("port_reset_not_reported");
+        }
+    }
+    let after = layout::port_status(regs.portsc(&caps, port));
+    if !after.connected || !after.enabled || after.link_state != layout::PLS_U0 {
+        return Err("port_not_enabled_after_attach");
+    }
+    let mut ports: [Option<PortEvidence>; MAX_RESET_PORTS] = [None, None, None, None];
+    ports[0] = Some(PortEvidence {
+        port,
+        major,
+        speed: after.speed,
+        enabled_before: back.enabled,
+        enabled_after: after.enabled,
+        link_after: after.link_state,
+        event_port: port,
+    });
+    // The first slot is disabled, so the controller no longer reads its
+    // contexts or rings: clear them, as a new device's are at boot, so no
+    // old TRB with a matching cycle bit is taken as a new one.
+    fence(Ordering::SeqCst);
+    for frame in 0..DEVICE_FRAMES {
+        controller.frames.page(device_role(0, frame)).fill(0);
+    }
+    fence(Ordering::SeqCst);
+    let again = enumerate(controller, &ports, max_slots)?;
+    let device = again[0].as_ref().ok_or("not_enumerated_again")?;
+    let disk = device.storage.as_ref().ok_or("storage_not_found_again")?;
+    report_storage(device, disk);
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_HOTPLUG_OK port={port} detached=1 attached=1 speed={} first_slot={first_slot} slot={} reenumerated=1 storage=1\n",
+        layout::speed_name(after.speed),
+        device.slot,
+    ));
+    Ok(())
 }
 
 /// Address every reset port's device in a slot of its own, read its device

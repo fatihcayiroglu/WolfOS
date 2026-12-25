@@ -206,6 +206,8 @@ nvme-wolffs-smoke = ["smoke-exit"]
 nvme-iommu-smoke = ["smoke-exit"]
 vtd-ir-smoke = ["smoke-exit"]
 xhci-smoke = ["smoke-exit"]
+# The xHCI proof with its USB stick unplugged and plugged in again (ADR-0393).
+xhci-hotplug-smoke = ["xhci-smoke"]
 ahci-driver-smoke = ["smoke-exit"]
 ahci-wolffs-smoke = ["smoke-exit"]
 # QEMU-only: the desktop terminal typed on the USB keyboard, served for good

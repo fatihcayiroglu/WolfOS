@@ -167,6 +167,8 @@ else ifeq ($(FLAVOR),vtd-ir)
 FEATURES := --features vtd-ir-smoke
 else ifeq ($(FLAVOR),xhci)
 FEATURES := --features xhci-smoke
+else ifeq ($(FLAVOR),xhci-hotplug)
+FEATURES := --features xhci-hotplug-smoke
 else ifeq ($(FLAVOR),ahci-driver)
 FEATURES := --features ahci-driver-smoke
 else ifeq ($(FLAVOR),ahci-wolffs)
@@ -890,6 +892,13 @@ xhci-smoke:
 xhci-storage-smoke:
 	$(MAKE) iso FLAVOR=xhci
 	python3 scripts/xhci_storage_smoke.py $(OUT)/wolfos-xhci.iso
+
+# The USB stick unplugged and plugged in again (ADR-0393).
+.PHONY: xhci-hotplug-smoke
+xhci-hotplug-smoke:
+	$(MAKE) iso FLAVOR=xhci-hotplug
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_xhci_hotplug_smoke.py
+	python3 scripts/xhci_hotplug_smoke.py $(OUT)/wolfos-xhci-hotplug.iso
 
 # ADR-0384: the native AHCI driver core on QEMU's ICH9 AHCI.
 ahci-driver-smoke:
