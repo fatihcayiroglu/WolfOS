@@ -38,8 +38,10 @@ pub mod virtio_gpu_edid_wire;
 pub mod virtio_gpu_resource2d_contract;
 pub mod virtio_gpu_scanout_contract;
 
-// WolfGPU's device-independent core: resources, owners and fences.
+// WolfGPU's device-independent core: resources, owners and fences, and
+// where a hardware backend reaches them by DMA.
 pub mod wolfgpu;
+pub mod wolfgpu_residency;
 
 // Files and permissions: the RAM file system, the VFS over it and the
 // default-deny application permissions.
