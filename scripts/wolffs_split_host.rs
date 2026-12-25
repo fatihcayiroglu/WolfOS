@@ -5,8 +5,6 @@
 //! QEMU. Usage: wolffs_split_host IMAGE (the plan in its last block); it
 //! prints the lines and writes the image back. Its constants must match
 //! the kernel's, which the validator's tests check.
-#[path = "../kernel/src/wolffs.rs"]
-mod wolffs;
 use wolffs::*;
 use std::fmt::Write as _;
 

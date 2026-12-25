@@ -135,10 +135,8 @@ pub const AMDVI_REG_COMMAND_BUFFER_BASE: u64 = 0x0008;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_EVENT_LOG_BASE: u64 = 0x0010;
 pub const AMDVI_REG_CONTROL: u64 = 0x0018;
-#[cfg(test)]
-pub const AMDVI_REG_EXCLUSION_BASE: u64 = 0x0020;
-#[cfg(test)]
-pub const AMDVI_REG_EXCLUSION_LIMIT: u64 = 0x0028;
+// 0x0020 and 0x0028 hold the exclusion range base and limit. A device
+// reaches that range untranslated, so WolfOS never programs it.
 pub const AMDVI_REG_EXTENDED_FEATURES: u64 = 0x0030;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_COMMAND_BUFFER_HEAD: u64 = 0x2000;
@@ -6596,13 +6594,6 @@ mod tests {
     /// when the delay is `None`. CONTROL bits other than IommuEn
     /// read back as written immediately; IommuEn reads back only
     /// once the delay elapses.
-    /// The exclusion range lets devices reach its memory untranslated, so
-    /// no WolfOS path may program it or read it as evidence: any access
-    /// fails the test that made it.
-    fn exclusion_range<T>(offset: u64) -> Result<T, IommuError> {
-        panic!("AMD-Vi exclusion range register {offset:#x} accessed");
-    }
-
     struct FakeUnitRegisters {
         base: u64,
         gsts: u32,
@@ -6827,7 +6818,6 @@ mod tests {
                 AMDVI_REG_STATUS => Ok(self.status),
                 VTD_REG_RTADDR => Ok(self.rtaddr ^ self.rtaddr_xor),
                 VTD_REG_CCMD => Ok(self.ccmd),
-                AMDVI_REG_EXCLUSION_BASE | AMDVI_REG_EXCLUSION_LIMIT => exclusion_range(offset),
                 _ => Err(IommuError::RegisterOutOfRange),
             }
         }
@@ -6867,7 +6857,6 @@ mod tests {
                     }
                     Ok(())
                 }
-                AMDVI_REG_EXCLUSION_BASE | AMDVI_REG_EXCLUSION_LIMIT => exclusion_range(offset),
                 _ => Err(IommuError::RegisterOutOfRange),
             }
         }

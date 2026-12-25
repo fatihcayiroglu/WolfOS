@@ -3976,6 +3976,40 @@ mod tests {
         assert_eq!(unit.contains_device(0x4002), Ok(false));
     }
 
+    #[test]
+    fn the_fixtures_other_modules_test_with_are_what_the_parsers_make() {
+        let bytes = dmar_bytes(&[(0, 0xfed9_0000, false, &[(1, 0x40, &[(3, 1)][..]), (1, 0x40, &[(3, 2)][..])])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let mut members = [(u8::MAX, u8::MAX, u8::MAX); MAX_DMAR_GROUP_DEVICES];
+        members[..2].copy_from_slice(&[(0x40, 3, 1), (0x40, 3, 2)]);
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1).unwrap(),
+            Some(DmarIsolationGroup::for_test(
+                DmarClaim::for_test(0, 0xfed9_0000, DmarClaimKind::Endpoint), members, 2, true)),
+        );
+        // The endpoint fixtures leave out only the diagnostic group count.
+        let endpoint = dmar_translated_endpoint(dmar_units(&table).unwrap(), 0, 0x40, 3, 1).unwrap();
+        assert_eq!(
+            TranslatedEndpoint { firmware_group: (false, 0), ..endpoint },
+            TranslatedEndpoint::host_test_fixture(0, 0x40, 3, 1, 0xfed9_0000),
+        );
+
+        let bytes = ivrs_bytes(&[(0, 0x2000, &[0x02, 0x34, 0x12, 0])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let mut members = [u16::MAX; MAX_IVRS_GROUP_DEVICES];
+        members[0] = 0x1234;
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234).unwrap(),
+            Some(IvrsIsolationGroup::for_test(
+                IvrsClaim::for_test(0, 0x2000, IvrsClaimKind::Specific), members, 1, true)),
+        );
+        let endpoint = ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, 6, 4).unwrap();
+        assert_eq!(
+            TranslatedEndpoint { firmware_group: (false, 0), ..endpoint },
+            TranslatedEndpoint::host_test_fixture_amdvi(0, 0x12, 6, 4, 0x2000),
+        );
+    }
+
     fn ivrs_bytes(blocks: &[(u16, u64, &[u8])]) -> Vec<u8> {
         let total = 48 + blocks.iter().map(|b| 24 + b.2.len()).sum::<usize>();
         let mut bytes = vec![0u8; total];

@@ -59,7 +59,7 @@ use crate::acpi_tables::{
 };
 use super::PciLocation;
 use super::pcie_acs::{
-    AcsRefusal, ExtConfigRead, LinkActivity, PathOrder, PendingTransactions, PhantomFunctions, SlotEvidence,
+    AcsRefusal, ExtConfigRead, LinkActivity, PathOrder, PendingTransactions, PhantomFunctions,
     SlotPresence, audit_hop, pending_transactions, phantom_functions, slot_evidence,
 };
 #[cfg(test)]
@@ -877,7 +877,7 @@ pub(super) fn port_slot_evidence(
     bus: u8,
     device: u8,
     function: u8,
-) -> Option<Result<SlotEvidence, AcsRefusal>> {
+) -> Option<Result<super::pcie_acs::SlotEvidence, AcsRefusal>> {
     config.with_port(segment, bus, device, function, |port| slot_evidence(port))
 }
 
