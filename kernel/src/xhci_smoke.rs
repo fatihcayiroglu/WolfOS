@@ -180,9 +180,10 @@ const TAG_FIRST: &[u8; 16] = b"WOLFOS-USB-HEAD.";
 const TAG_LAST: &[u8; 16] = b"WOLFOS-USB-TAIL.";
 const TAG_WRITE: &[u8; 16] = b"WOLFOS-USB-WROT.";
 const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES;
-/// Entries in each transfer ring; five descriptor reads of three TRBs and
-/// three requests of two fit in endpoint 0's without a Link TRB.
-const TRANSFER_ENTRIES: u16 = 32;
+/// Entries in endpoint 0's transfer ring: its whole page, so a hub's
+/// requests (a descriptor, power and status for every port, the resets)
+/// fit after the descriptor reads without a Link TRB.
+const TRANSFER_ENTRIES: u16 = (PAGE_BYTES / 16) as u16;
 /// Spins to wait for a key: the report arrives only once QEMU's monitor
 /// presses one, after the WOLFOS_XHCI_HID_WAIT line reaches the host.
 const KEY_WAIT_SPINS: u64 = 40 * WAIT_SPINS;
@@ -1029,7 +1030,9 @@ impl Controller<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct PortEvidence {
+    /// The root hub port the device is reached through.
     port: u8,
     major: u8,
     speed: u32,
@@ -1037,6 +1040,9 @@ struct PortEvidence {
     enabled_after: bool,
     link_after: u32,
     event_port: u8,
+    /// Its route string: 0 on a root hub port, the hub ports down to it
+    /// behind hubs (xHCI 8.9).
+    route: u32,
 }
 
 struct DeviceEvidence {
@@ -1050,9 +1056,22 @@ struct DeviceEvidence {
     transfers: u32,
     hid: Option<HidEvidence>,
     storage: Option<StorageEvidence>,
+    hub: Option<HubEvidence>,
     /// Endpoint 0's max packet size was not the speed's default and went
     /// to the controller by Evaluate Context.
     ep0_evaluated: bool,
+    route: u32,
+}
+
+/// A hub taken to Configured, its ports powered and the connected ones
+/// reset and enabled (ADR-0398).
+struct HubEvidence {
+    ports: u8,
+    power_on_ms: u16,
+    dci: u8,
+    /// The status-change endpoint's first report: bit n for port n.
+    changed: u16,
+    connected: u8,
 }
 
 /// A Bulk-Only mass storage device configured and read from (ADR-0388).
@@ -1363,6 +1382,7 @@ fn run(
             enabled_after: after.enabled,
             link_after: after.link_state,
             event_port,
+            route: 0,
         });
         connected += 1;
     }
@@ -1493,6 +1513,7 @@ fn hotplug(
         enabled_after: after.enabled,
         link_after: after.link_state,
         event_port: port,
+        route: 0,
     });
     // The first slot is disabled, so the controller no longer reads its
     // contexts or rings: clear them, as a new device's are at boot, so no
@@ -1531,8 +1552,11 @@ fn enumerate(
         return Err("64_byte_contexts_unsupported");
     }
     let mut devices: [Option<DeviceEvidence>; MAX_RESET_PORTS] = [None, None, None, None];
-    for (index, port) in ports.iter().enumerate() {
-        let Some(port) = port else { continue };
+    // Devices found behind a hub join the list after it.
+    let mut ports = *ports;
+    for index in 0..MAX_RESET_PORTS {
+        let Some(port) = ports[index] else { continue };
+        let port = &port;
         let (enable_cc, slot) = controller.execute(|cycle| Ok(layout::enable_slot(cycle)))?;
         if enable_cc != layout::CC_SUCCESS || slot == 0 || u32::from(slot) > max_slots {
             return Err("enable_slot_for_device_failed");
@@ -1553,8 +1577,9 @@ fn enumerate(
             .reachable(frames.phys[device_role(index, RING)])
             .map_err(error)?;
         frames.write_u64(DCBAA, 8 * usize::from(slot), output);
-        let context =
+        let mut context =
             device::input_context(port.port, port.speed, ring_base, true).map_err(reason)?;
+        device::route_context(&mut context, port.route).map_err(reason)?;
         frames.write_u32s(device_role(index, INPUT), &context);
         let (address_cc, addressed) = controller.execute(|cycle| {
             device::address_device(input, slot, false, cycle)
@@ -1652,6 +1677,18 @@ fn enumerate(
         } else {
             None
         };
+        let hub = if config.interface_class == device::HUB_CLASS {
+            let (hub, children) = configure_hub(controller, index, slot, port, &config, &mut ring)?;
+            for child in children.into_iter().flatten() {
+                let free = (index + 1..MAX_RESET_PORTS)
+                    .find(|&at| ports[at].is_none())
+                    .ok_or("too_many_devices_behind_hub")?;
+                ports[free] = Some(child);
+            }
+            Some(hub)
+        } else {
+            None
+        };
         let storage = match bulk {
             Some(pair)
                 if config.interface_subclass == device::MASS_STORAGE_SCSI
@@ -1674,7 +1711,9 @@ fn enumerate(
             transfers: descriptor_reads,
             hid,
             storage,
+            hub,
             ep0_evaluated,
+            route: port.route,
         });
     }
     // Every device keeps its slot while the others are enumerated, as a
@@ -1778,8 +1817,9 @@ fn configure_storage(
     let caps = controller.caps;
     let reachable = |role: usize| caps.reachable(frames.phys[device_role(index, role)]).map_err(|error| error.reason());
     let (ring_in, ring_out, input) = (reachable(INTERRUPT_RING)?, reachable(BULK_OUT_RING)?, reachable(INPUT)?);
-    let (context, dci_in, dci_out) =
+    let (mut context, dci_in, dci_out) =
         device::configure_bulk_input(port.port, port.speed, pair, ring_in, ring_out, true).map_err(reason)?;
+    device::route_context(&mut context, port.route).map_err(reason)?;
     frames.write_u32s(device_role(index, INPUT), &context);
     let (configure_cc, configured) = controller.execute(|cycle| {
         device::configure_endpoint(input, slot, cycle).map(Trb::from_words).map_err(reason)
@@ -1883,6 +1923,124 @@ fn configure_storage(
 /// keyboard SET_PROTOCOL(boot) and SET_IDLE(0) and two reports, one key
 /// down and all keys up, and for any other HID interface SET_IDLE with a
 /// period and the report that period produces.
+/// Polls of a hub port's status while it resets.
+const HUB_RESET_POLLS: u32 = 1000;
+
+/// Take a hub from Addressed to Configured and find what is plugged into
+/// it (USB 2.0 11.24, xHCI 4.3.5 and 6.2.2): read its hub descriptor,
+/// configure its status-change interrupt endpoint with the slot marked as
+/// a hub with its port count, set its configuration, power every port,
+/// take the status-change endpoint's report of which ports changed, then
+/// reset and enable each connected port. Each device found is returned as
+/// a port to enumerate, reached by its route string.
+fn configure_hub(
+    controller: &mut Controller<'_>,
+    index: usize,
+    slot: u8,
+    port: &PortEvidence,
+    config: &ConfigSummary,
+    ep0: &mut TransferRing,
+) -> Result<(HubEvidence, [Option<PortEvidence>; MAX_RESET_PORTS]), &'static str> {
+    let reason = |error: device::DeviceError| error.reason();
+    let frames = controller.frames;
+    let caps = controller.caps;
+    let bytes = controller.control_in(slot, index, ep0, device::get_hub_descriptor())?;
+    let hub = device::parse_hub_descriptor(bytes).map_err(reason)?;
+    let ring_base = caps
+        .reachable(frames.phys[device_role(index, INTERRUPT_RING)])
+        .map_err(|error| error.reason())?;
+    let input = caps.reachable(frames.phys[device_role(index, INPUT)]).map_err(|error| error.reason())?;
+    if config.endpoint_address & 0x80 == 0 {
+        return Err("hub_endpoint_not_in");
+    }
+    let (mut context, dci) =
+        device::configure_interrupt_input(port.port, port.speed, config, ring_base, true).map_err(reason)?;
+    device::route_context(&mut context, port.route).map_err(reason)?;
+    device::hub_context(&mut context, hub.ports).map_err(reason)?;
+    frames.write_u32s(device_role(index, INPUT), &context);
+    let (configure_cc, configured) = controller.execute(|cycle| {
+        device::configure_endpoint(input, slot, cycle).map(Trb::from_words).map_err(reason)
+    })?;
+    if configure_cc != layout::CC_SUCCESS || configured != slot {
+        return Err("hub_configure_endpoint_failed");
+    }
+    fence(Ordering::Acquire);
+    let (slot_state, _) = device::slot_output(frames.read_u32(device_role(index, OUTPUT), 3));
+    if slot_state != device::SLOT_STATE_CONFIGURED {
+        return Err("hub_slot_not_configured");
+    }
+    controller.control_no_data(slot, index, ep0, device::set_configuration(config.value))?;
+    for downstream in 1..=hub.ports {
+        controller.control_no_data(slot, index, ep0, device::hub_port_feature(true, device::PORT_POWER, downstream))?;
+    }
+    for _ in 0..SETTLE_SPINS * u64::from(hub.power_on_ms.max(1)) {
+        core::hint::spin_loop();
+    }
+    // The status-change endpoint: one bit for the hub, one for each port.
+    let mut ring = TransferRing::new(INTERRUPT_ENTRIES);
+    let length = (u16::from(hub.ports) + 1).div_ceil(8);
+    let trb = controller.queue_interrupt_in(slot, index, dci, &mut ring, length)?;
+    let report = controller.interrupt_report(slot, index, dci, trb, length, WAIT_SPINS)?;
+    let changed = report.iter().take(2).enumerate().fold(0u16, |bits, (at, byte)| bits | u16::from(*byte) << (8 * at));
+    let mut children: [Option<PortEvidence>; MAX_RESET_PORTS] = [None, None, None, None];
+    let mut connected = 0u8;
+    for downstream in 1..=hub.ports {
+        let status = |controller: &mut Controller<'_>, ep0: &mut TransferRing| -> Result<(u16, u16), &'static str> {
+            let bytes = controller.control_in(slot, index, ep0, device::hub_port_status(downstream))?;
+            device::parse_hub_port_status(bytes).map_err(reason)
+        };
+        let (before, _) = status(controller, ep0)?;
+        if before & device::PORT_STATUS_POWER == 0 {
+            return Err("hub_port_not_powered");
+        }
+        if before & device::PORT_STATUS_CONNECTION == 0 {
+            continue;
+        }
+        if changed & (1 << downstream) == 0 {
+            return Err("hub_did_not_report_connected_port");
+        }
+        controller.control_no_data(slot, index, ep0, device::hub_port_feature(false, device::C_PORT_CONNECTION, downstream))?;
+        controller.control_no_data(slot, index, ep0, device::hub_port_feature(true, device::PORT_RESET, downstream))?;
+        let mut after = None;
+        for _ in 0..HUB_RESET_POLLS {
+            let (now, change) = status(controller, ep0)?;
+            if change & (1 << 4) != 0 && now & device::PORT_STATUS_RESET == 0 {
+                after = Some(now);
+                break;
+            }
+        }
+        let after = after.ok_or("hub_port_reset_timeout")?;
+        controller.control_no_data(slot, index, ep0, device::hub_port_feature(false, device::C_PORT_RESET, downstream))?;
+        if after & device::PORT_STATUS_ENABLE == 0 {
+            return Err("hub_port_not_enabled_after_reset");
+        }
+        let speed = device::hub_port_speed(after);
+        // A full- or low-speed device behind a high-speed hub needs the
+        // hub's transaction translator in its slot context; not done yet.
+        if port.speed == device::SPEED_HIGH && speed != device::SPEED_HIGH {
+            return Err("transaction_translator_unsupported");
+        }
+        let route = device::child_route(port.route, downstream).map_err(reason)?;
+        let free = children.iter().position(Option::is_none).ok_or("too_many_devices_behind_hub")?;
+        children[free] = Some(PortEvidence {
+            port: port.port,
+            major: port.major,
+            speed,
+            enabled_before: before & device::PORT_STATUS_ENABLE != 0,
+            enabled_after: true,
+            link_after: 0,
+            event_port: 0,
+            route,
+        });
+        connected += 1;
+        serial::write_fmt(format_args!(
+            "WOLFOS_XHCI_HUB_PORT hub_slot={} port={} status_before={:#06x} status_after={:#06x} speed={} route={:#x}\n",
+            slot, downstream, before, after, layout::speed_name(speed), route,
+        ));
+    }
+    Ok((HubEvidence { ports: hub.ports, power_on_ms: hub.power_on_ms, dci, changed, connected }, children))
+}
+
 fn configure_hid(
     controller: &mut Controller<'_>,
     index: usize,
@@ -1900,9 +2058,10 @@ fn configure_hid(
     let input = caps
         .reachable(frames.phys[device_role(index, INPUT)])
         .map_err(|error| error.reason())?;
-    let (context, dci) =
+    let (mut context, dci) =
         device::configure_interrupt_input(port.port, port.speed, config, ring_base, true)
             .map_err(reason)?;
+    device::route_context(&mut context, port.route).map_err(reason)?;
     if config.endpoint_address & 0x80 == 0 {
         return Err("hid_endpoint_not_in");
     }
@@ -3600,6 +3759,18 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         }
         if let Some(disk) = &device.storage {
             report_storage(device, disk);
+        }
+        if let Some(hub) = &device.hub {
+            serial::write_fmt(format_args!(
+                "WOLFOS_XHCI_HUB slot={} root_port={} ports={} power_on_ms={} dci={} changed={:#06x} connected={} configured=1\n",
+                device.slot, device.port, hub.ports, hub.power_on_ms, hub.dci, hub.changed, hub.connected,
+            ));
+        }
+        if device.route != 0 {
+            serial::write_fmt(format_args!(
+                "WOLFOS_XHCI_ROUTED slot={} root_port={} route={:#x} speed={}\n",
+                device.slot, device.port, device.route, layout::speed_name(device.speed),
+            ));
         }
     }
     serial::write_fmt(format_args!(
