@@ -11,6 +11,8 @@ pub const TARGET_WIDTH: u16 = 1024;
 pub const TARGET_HEIGHT: u16 = 768;
 pub const DEPTH: u16 = 32;
 pub const TEMP_ENABLE: u16 = 0x00c1;
+// Only the rollback proof compares against it; the host checks do not.
+#[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
 pub const RESTORE_ENABLE: u16 = 0x0041;
 
 pub fn may_attempt(original: DispiObservation, full: FullVbeState) -> bool {

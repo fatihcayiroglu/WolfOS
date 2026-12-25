@@ -45,8 +45,9 @@ pub struct Sdt<'a> {
     bytes: &'a [u8],
 }
 
-// Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
+// Read by the boot walk, which the host checks do not build; they read
+// the fields directly.
+#[cfg(not(test))]
 impl Sdt<'_> {
     pub const fn signature(&self) -> [u8; 4] {
         self.signature
@@ -603,7 +604,6 @@ pub struct DmarUnit<'a> {
 }
 
 // Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
 impl DmarUnit<'_> {
     pub const fn segment(&self) -> u16 {
         self.segment
@@ -613,6 +613,8 @@ impl DmarUnit<'_> {
         self.register_base
     }
 
+    // Only the boot walk asks; the host checks read the field.
+    #[cfg(not(test))]
     pub const fn include_all_pci_devices(&self) -> bool {
         self.include_all_pci_devices
     }
@@ -1408,8 +1410,9 @@ pub enum TpmOwnership {
     Unlisted,
 }
 
-#[cfg_attr(test, allow(dead_code))]
 impl TpmOwnership {
+    /// The boot walk's report word; the host checks compare the values.
+    #[cfg(not(test))]
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -2054,29 +2057,35 @@ fn ivrs_push_member(
     }
 }
 
-// Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
+// The accessors are read by the boot walk, which the host checks do not
+// build; they read the fields directly.
 impl IvrsHardwareBlock<'_> {
+    #[cfg(not(test))]
     pub const fn kind(&self) -> u8 {
         self.kind
     }
 
+    #[cfg(not(test))]
     pub const fn flags(&self) -> u8 {
         self.flags
     }
 
+    #[cfg(not(test))]
     pub const fn device_id(&self) -> u16 {
         self.device_id
     }
 
+    #[cfg(not(test))]
     pub const fn capability_offset(&self) -> u16 {
         self.capability_offset
     }
 
+    #[cfg(not(test))]
     pub const fn register_base(&self) -> u64 {
         self.register_base
     }
 
+    #[cfg(not(test))]
     pub const fn segment(&self) -> u16 {
         self.segment
     }
@@ -3965,6 +3974,40 @@ mod tests {
         assert_eq!(unit.contains_device(0x3001), Ok(true));
         assert_eq!(unit.contains_device(0x4001), Ok(true));
         assert_eq!(unit.contains_device(0x4002), Ok(false));
+    }
+
+    #[test]
+    fn the_fixtures_other_modules_test_with_are_what_the_parsers_make() {
+        let bytes = dmar_bytes(&[(0, 0xfed9_0000, false, &[(1, 0x40, &[(3, 1)][..]), (1, 0x40, &[(3, 2)][..])])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let mut members = [(u8::MAX, u8::MAX, u8::MAX); MAX_DMAR_GROUP_DEVICES];
+        members[..2].copy_from_slice(&[(0x40, 3, 1), (0x40, 3, 2)]);
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1).unwrap(),
+            Some(DmarIsolationGroup::for_test(
+                DmarClaim::for_test(0, 0xfed9_0000, DmarClaimKind::Endpoint), members, 2, true)),
+        );
+        // The endpoint fixtures leave out only the diagnostic group count.
+        let endpoint = dmar_translated_endpoint(dmar_units(&table).unwrap(), 0, 0x40, 3, 1).unwrap();
+        assert_eq!(
+            TranslatedEndpoint { firmware_group: (false, 0), ..endpoint },
+            TranslatedEndpoint::host_test_fixture(0, 0x40, 3, 1, 0xfed9_0000),
+        );
+
+        let bytes = ivrs_bytes(&[(0, 0x2000, &[0x02, 0x34, 0x12, 0])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let mut members = [u16::MAX; MAX_IVRS_GROUP_DEVICES];
+        members[0] = 0x1234;
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234).unwrap(),
+            Some(IvrsIsolationGroup::for_test(
+                IvrsClaim::for_test(0, 0x2000, IvrsClaimKind::Specific), members, 1, true)),
+        );
+        let endpoint = ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, 6, 4).unwrap();
+        assert_eq!(
+            TranslatedEndpoint { firmware_group: (false, 0), ..endpoint },
+            TranslatedEndpoint::host_test_fixture_amdvi(0, 0x12, 6, 4, 0x2000),
+        );
     }
 
     fn ivrs_bytes(blocks: &[(u16, u64, &[u8])]) -> Vec<u8> {

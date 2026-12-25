@@ -1,10 +1,8 @@
 //! WolfShader (the Rust SDK) and WolfIR (the kernel) agree (ADR-0359):
 //! what the compiler makes, the kernel's check takes and runs as written.
 #[path = "../user/sdk/rust/wolfshader.rs"]
-#[allow(dead_code)]
 mod wolfshader;
 #[path = "../kernel/src/wolfir.rs"]
-#[allow(dead_code)]
 mod wolfir;
 
 const NONE: [wolfir::Texture<'static>; wolfir::TEXTURES] =
@@ -29,5 +27,22 @@ fn every_statement_the_compiler_takes_the_kernel_takes() {
     ] {
         let program = wolfshader::compile(&format!("{statement}\nout r0 r1 r2")).unwrap();
         assert_eq!(wolfir::check(program.as_bytes()), Ok(2), "{statement}");
+    }
+}
+
+#[test]
+fn each_input_the_compiler_names_is_the_kernels_input_of_that_name() {
+    let inputs = [
+        ("r", wolfir::IN_R), ("g", wolfir::IN_G), ("b", wolfir::IN_B), ("a", wolfir::IN_A), ("u", wolfir::IN_U),
+        ("v", wolfir::IN_V), ("x", wolfir::IN_X), ("y", wolfir::IN_Y), ("z", wolfir::IN_Z),
+    ];
+    assert_eq!(inputs.len(), wolfir::INPUTS);
+    let mut fragment = wolfir::Fragment::default();
+    for (index, input) in fragment.inputs.iter_mut().enumerate() {
+        *input = 10 + index as i32;
+    }
+    for (name, index) in inputs {
+        let program = wolfshader::compile(&format!("r0 = in {name}\nr1 = 256\nr0 = mul r0 r1\nout r0 r0 r0")).unwrap();
+        assert_eq!(wolfir::run(program.as_bytes(), &fragment, &NONE) & 0xff, 10 + u32::from(index), "{name}");
     }
 }

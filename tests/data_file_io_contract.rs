@@ -1,14 +1,7 @@
 //! Host proof that user file calls reach `/data/` (WolfFS) through the
 //! routed descriptor table, beside the in-memory VFS, with the same real
 //! four-level page-table copies as `user_file_io_contract.rs`.
-#[path = "../kernel/src/user_copy.rs"]
-mod user_copy;
-#[path = "../kernel/src/user_file_io.rs"]
-mod user_file_io;
-#[path = "../kernel/src/vfs_data.rs"]
-mod vfs_data;
-#[path = "../kernel/src/data_file_io.rs"]
-mod data_file_io;
+use crate::{user_file_io, vfs_data, data_file_io};
 
 use data_file_io::{errno, with_data, DataFiles};
 use user_file_io::*;

@@ -273,6 +273,16 @@ mod tests {
 
     const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
+    #[test]
+    fn the_memory_calls_are_the_c_sdks_numbers_and_nothing_beside_them() {
+        let header = std::fs::read_to_string("user/sdk/c/wolfos.h").unwrap();
+        for (name, number) in [("SYS_MEM_MAP", SYS_MEM_MAP), ("SYS_MEM_UNMAP", SYS_MEM_UNMAP), ("SYS_MEM_PROTECT", SYS_MEM_PROTECT)] {
+            assert!(header.contains(&format!(" {name} = {number},")), "{name}");
+            assert!(is_memory_call(number), "{name}");
+        }
+        assert!(!is_memory_call(SYS_MEM_MAP - 1) && !is_memory_call(SYS_MEM_PROTECT + 1));
+    }
+
     /// The frame a leaf entry names.
     const fn frame_of(entry: u64) -> u64 {
         entry & ADDRESS

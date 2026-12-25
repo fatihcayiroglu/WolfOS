@@ -522,6 +522,21 @@ mod tests {
     }
 
     #[test]
+    fn an_amdvi_unit_seen_translating_is_verified_but_still_permits_no_dma() {
+        use crate::iommu_backend::{FirmwareIommuBackend, IommuDetection, LiveUnit, LiveUnitState};
+        let mut detection = IommuDetection::new(FirmwareIommuBackend::AmdVi, 1);
+        detection.record_live(LiveUnit { segment: 0, register_base: 0xfeb8_0000,
+            state: LiveUnitState::AmdVi { translation_enabled: true } });
+        let live = live_for_claim(&detection, AT, AMD);
+        assert_eq!(live, Live::AmdVi { translation_enabled: true });
+        let entry = classify(AT, AMD, live);
+        assert!(entry.unit_verified && entry.translating);
+        assert!(!entry.evidence.permits_dma());
+        let elsewhere = Claim::AmdVi { register_base: 0xfeb9_0000, specific: true, group_complete: false, members: 1 };
+        assert_eq!(live_for_claim(&detection, AT, elsewhere), Live::Unverified);
+    }
+
+    #[test]
     fn bounded_classification_never_counts_omitted_devices_as_unclaimed() {
         let mut map = SegmentTally::default();
         assert_eq!(map.status("none"), "none");

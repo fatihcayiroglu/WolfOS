@@ -1,18 +1,5 @@
 //! Exercise the exact no_std shadow-image admission path under host Rust.
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/elf64_page_image.rs"]
-mod elf64_page_image;
-#[path = "../kernel/src/user_vm_layout.rs"]
-mod user_vm_layout;
-#[path = "../kernel/src/user_vm_multi.rs"]
-mod user_vm_multi;
-#[path = "../kernel/src/user_elf_launch_layout.rs"]
-mod user_elf_launch_layout;
-#[path = "../kernel/src/user_vm_two_pt.rs"]
-mod user_vm_two_pt;
-#[path = "../kernel/src/user_image_admission.rs"]
-mod user_image_admission;
+use crate::{elf64_preflight, elf64_page_image, user_vm_layout, user_vm_multi, user_image_admission};
 
 use elf64_page_image::{materialize, PageAuditError, PAGE_SIZE};
 use user_image_admission::{audit_staged_image, AdmissionError, BackingPage};

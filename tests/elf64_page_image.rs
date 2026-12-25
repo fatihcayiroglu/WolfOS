@@ -1,8 +1,5 @@
 //! Host contract for exact WolfOS no_std ELF64 admission + page copying.
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/elf64_page_image.rs"]
-mod elf64_page_image;
+use crate::{elf64_preflight, elf64_page_image};
 
 use elf64_preflight::{preflight, LoadSegment};
 use elf64_page_image::{audit_materialized_bounded, materialize, MaterializeError, PageAuditError, PAGE_SIZE};

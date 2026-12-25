@@ -460,6 +460,25 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// The number after `name = ` in the C SDK's header.
+    fn c_sdk_number(name: &str) -> i64 {
+        let header = std::fs::read_to_string("user/sdk/c/wolfos.h").unwrap();
+        let at = header.find(&format!(" {name} = ")).unwrap_or_else(|| panic!("{name} is not in wolfos.h"));
+        let digits: String = header[at + name.len() + 4..].chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap()
+    }
+
+    #[test]
+    fn every_error_is_the_negated_number_the_c_sdk_gives_it() {
+        for (name, value) in [
+            ("ENOENT", ENOENT), ("EIO", EIO), ("EBADF", EBADF), ("ENOMEM", ENOMEM), ("EACCES", EACCES),
+            ("EFAULT", EFAULT), ("EISDIR", EISDIR), ("EINVAL", EINVAL), ("EMFILE", EMFILE), ("EFBIG", EFBIG),
+            ("ENOSPC", ENOSPC), ("ENOSYS", ENOSYS),
+        ] {
+            assert_eq!(value, (-c_sdk_number(name)) as u64, "{name}");
+        }
+    }
+
     /// A program's memory: one page at 0x40_0000; only its second half is
     /// writable.
     struct Page([u8; 4096]);

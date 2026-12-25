@@ -1137,7 +1137,15 @@ class SplitSession(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix="wolffs-split-")
         cls.host = Path(cls.tmp.name) / "host"
         source = Path(__file__).with_name("wolffs_split_host.rs")
-        subprocess.run(["rustc", "--edition=2024", "-O", str(source), "-o", str(cls.host)],
+        # WolfFS is built as the WolfFS smoke builds it, as the library the
+        # stand-in uses.
+        wolffs = Path(__file__).parent.parent / "kernel" / "src" / "wolffs.rs"
+        library = Path(cls.tmp.name) / "libwolffs.rlib"
+        subprocess.run(["rustc", "--edition=2024", "-O", "--crate-type", "lib", "--crate-name", "wolffs",
+                        "--cfg", 'feature="nvme-wolffs-smoke"', str(wolffs), "-o", str(library)],
+                       check=True)
+        subprocess.run(["rustc", "--edition=2024", "-O", "--extern", f"wolffs={library}", str(source),
+                        "-o", str(cls.host)],
                        check=True)
 
     @classmethod

@@ -140,14 +140,17 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     }
 
     /// Every CPU ever granted this root: the CPUs a retirement TLB round
-    /// must cover. Metadata only, as the gate's own.
-    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
+    /// must cover. Metadata only, as the gate's own. Only the desktop's
+    /// retirement path reads it through this type; the host contracts read it
+    /// on the gate.
+    #[cfg(any(wolfos_contract, wolfos_desktop))]
     pub fn potential_tlb_users(&self) -> u64 {
         self.gate.potential_tlb_users()
     }
 
     /// The address-space generation a retirement barrier is minted for.
-    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
+    /// Only the desktop's retirement path mints one from this type.
+    #[cfg(any(wolfos_contract, wolfos_desktop))]
     pub fn generation(&self) -> u64 {
         self.gate.generation()
     }

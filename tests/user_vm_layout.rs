@@ -1,13 +1,6 @@
 //! Compile the EXACT WolfOS no_std preflight and 4-level page table
 //! layout under the host Rust test harness. Neither module executes images.
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/elf64_page_image.rs"]
-mod elf64_page_image;
-#[path = "../kernel/src/user_vm_layout.rs"]
-mod user_vm_layout;
-#[path = "../kernel/src/user_vm_multi.rs"]
-mod user_vm_multi;
+use crate::{elf64_preflight, user_vm_layout, user_vm_multi};
 
 #[test]
 fn p2_page_geometry_and_address_policy_agree() {

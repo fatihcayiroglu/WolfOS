@@ -2502,6 +2502,14 @@ mod tests {
     }
 
     #[test]
+    fn priorities_double_their_slices_and_every_core_state_has_a_name() {
+        // ADR-0346: each step up runs twice the slices in a round.
+        assert_eq!([Priority::Low, Priority::Normal, Priority::High].map(Priority::weight), [1, 2, 4]);
+        let states = [CoreState::Absent, CoreState::Boot, CoreState::Online, CoreState::Parked, CoreState::Quarantined];
+        assert_eq!(states.map(CoreState::name), ["-", "boot", "online", "parked", "fault"]);
+    }
+
+    #[test]
     fn smp_shows_each_processor_and_what_moved() {
         let mut shell = Shell::new();
         let mut procs = Fake::new();

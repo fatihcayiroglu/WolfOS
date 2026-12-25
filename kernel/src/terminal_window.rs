@@ -4575,6 +4575,28 @@ pub mod desk {
         }
 
         #[test]
+        fn programs_list_folders_first_and_disk_format_moves_wolffiles_to_the_spare_disk() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.make_folder("data").unwrap();
+            desk.make_folder("data/zeta").unwrap();
+            desk.write_file("data/alpha.txt", b"a").unwrap();
+            desk.make_folder("data/beta").unwrap();
+            let mut listed = Vec::new();
+            desk.list_folder("data", &mut |name, dir| listed.push((name.to_string(), dir))).unwrap();
+            assert_eq!(listed, [("beta".into(), true), ("zeta".into(), true), ("alpha.txt".into(), false)]);
+            assert!(desk.list_folder("data/alpha.txt", &mut |_, _| panic!("a file has no entries")).is_err());
+            // WolfFiles starts in memory; `disk format` takes the blank disk.
+            assert!(!desk.files_on_disk());
+            let bytes: &'static mut [u8] = Box::leak(vec![0u8; 4096 * 512].into_boxed_slice());
+            desk.set_spare_disk(Box::leak(Box::new(wolf_files::RamDisk::new(bytes))));
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            type_us(&mut desk, "disk format\r", &mut b.screen);
+            assert!(desk.files_on_disk());
+        }
+
+        #[test]
         fn ctrl_v_in_wolfterminal_pastes_wolfeditors_clipboard_without_running_it() {
             let mut b = bufs();
             let mut desk = open!(800, 600, b).unwrap();

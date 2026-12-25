@@ -278,7 +278,9 @@ impl Slot {
         Self { caps, state, pending: None }
     }
 
-    /// Whether the slot has a power controller (ADR-0317).
+    /// Whether the slot has a power controller (ADR-0317), for the
+    /// smoke's PCI reader.
+    #[cfg(feature = "pcie-hotplug-smoke")]
     pub(crate) fn has_power_controller(&self) -> bool {
         self.caps.power_controller
     }

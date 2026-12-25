@@ -59,7 +59,7 @@ use crate::acpi_tables::{
 };
 use super::PciLocation;
 use super::pcie_acs::{
-    AcsRefusal, ExtConfigRead, LinkActivity, PathOrder, PendingTransactions, PhantomFunctions, SlotEvidence,
+    AcsRefusal, ExtConfigRead, LinkActivity, PathOrder, PendingTransactions, PhantomFunctions,
     SlotPresence, audit_hop, pending_transactions, phantom_functions, slot_evidence,
 };
 #[cfg(test)]
@@ -869,13 +869,15 @@ pub(super) fn function_removal(
 }
 
 /// What the removal check would read at a port, for boot diagnostics.
+/// Only the kernel's PCI reader, which the host checks do not build, asks.
+#[cfg(not(test))]
 pub(super) fn port_slot_evidence(
     config: &impl PciConfigRead,
     segment: u16,
     bus: u8,
     device: u8,
     function: u8,
-) -> Option<Result<SlotEvidence, AcsRefusal>> {
+) -> Option<Result<super::pcie_acs::SlotEvidence, AcsRefusal>> {
     config.with_port(segment, bus, device, function, |port| slot_evidence(port))
 }
 
@@ -1207,8 +1209,9 @@ fn function_quiet(config: &impl PciConfigRead, segment: u16, bus: u8, device: u8
     bus_master_state(config, segment, bus, device, function) == BusMasterState::Disabled
 }
 
-/// A port's slot registers as [`slot_capability`] finds them.
-#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
+/// A port's slot registers as [`slot_capability`] finds them, for the
+/// hot-plug smoke's PCI reader.
+#[cfg(feature = "pcie-hotplug-smoke")]
 pub(super) fn port_slot_capability(
     config: &impl PciConfigRead,
     segment: u16,

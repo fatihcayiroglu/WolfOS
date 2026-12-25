@@ -198,9 +198,8 @@ mod tests {
     fn refusing_live_stack_retirement_and_stale_token_after_reuse() {
         let mut t=StackLeaseTable::<1>::new();
         let a=t.admit(1,pages(0x1000),HHDM).unwrap();
-        let mut g=gate();
         for n in 0..6 {
-            g=gate();
+            let mut g=gate();
             match n {
                 0=>g.interrupts_disabled=false,
                 1=>g.scheduler_stopped=false,
