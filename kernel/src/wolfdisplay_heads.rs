@@ -5,9 +5,13 @@
 //! with its part of one extended desktop picture
 //! (`virtio_gpu_heads::scene`). The host screendumps each head and
 //! checks every pixel. Then scanout 1 is pointed at scanout 0's resource,
-//! which mirrors the desktop, and checked again. Both scanouts are turned
-//! off and both resources detached and released before the caller resets
-//! the device and frees the pages.
+//! which mirrors the desktop, and checked again. When the host changes the
+//! second monitor's size, the head is turned off, its resource released,
+//! and a new resource at the new size drawn and shown at the head's new
+//! place in the layout; when it changes back, the same again at the old
+//! size (ADR-0396). Both scanouts are turned off and every resource
+//! detached and released before the caller resets the device and frees
+//! the pages.
 //!
 //! Every command is fenced and its answer checked before the next one is
 //! queued, on the same control queue pages GET_DISPLAY_INFO used.
@@ -17,7 +21,7 @@ use core::sync::atomic::{Ordering, fence};
 use wolfos_model::display_layout::{Arrangement, Layout, Rect};
 use wolfos_model::display_mode_policy::DisplayMode;
 use wolfos_model::virtio_gpu_edid_wire as edid;
-use wolfos_model::virtio_gpu_heads::{self as heads, Head};
+use wolfos_model::virtio_gpu_heads::{self as heads, Head, Mode};
 
 use crate::{serial, virtio_gpu_device_mmio_contract as config, virtio_gpu_display_info_contract as display};
 
@@ -203,6 +207,8 @@ pub struct Drawn {
     pub commands: u64,
     pub captures: u32,
     pub pixels: u64,
+    /// Resources created, each released again.
+    pub resources: u32,
     /// Display-change events handled and the connector generation after
     /// them.
     pub changes: u32,
@@ -318,6 +324,66 @@ fn paint(queue: &Queue<'_>, index: usize, area: Rect) -> u64 {
     u64::from(heads::WIDTH) * u64::from(heads::HEIGHT)
 }
 
+/// Fill the first pages of head `index`'s backing with its part of the
+/// extended desktop at `mode`, rows packed.
+fn paint_mode(queue: &Queue<'_>, index: usize, area: Rect, mode: Mode) -> u64 {
+    let first = BACKING + index * heads::PAGES;
+    for y in 0..mode.height() {
+        for x in 0..mode.width() {
+            let (page, offset) = mode.at(x, y);
+            let pixel = heads::scene((area.x as u32) + x, (area.y as u32) + y);
+            // SAFETY: page `page` of this head's PMM-owned backing, which
+            // has `heads::PAGES` pages, at least `mode.pages()`; `offset`
+            // is 4-aligned and below 4096.
+            unsafe { ((queue.vas[first + page] + offset as u64) as *mut u32).write_volatile(pixel) };
+        }
+    }
+    fence(Ordering::SeqCst);
+    u64::from(mode.width()) * u64::from(mode.height())
+}
+
+/// Give the second head a new resource at its new size, drawn at its new
+/// place, after taking down the one it showed. A size no resource here can
+/// take leaves the head off.
+fn redraw_second(queue: &mut Queue<'_>, old: Head, new: Head, area: Rect) -> Result<Option<u64>, &'static str> {
+    queue.send(|f| heads::disable(1, f))?;
+    queue.send(|f| heads::detach(old, f))?;
+    queue.send(|f| heads::unref(old, f))?;
+    let Ok(mode) = Mode::new(area.w, area.h) else {
+        return Ok(None);
+    };
+    let pixels = if mode == Mode::new(heads::WIDTH, heads::HEIGHT).map_err(|_| "mode")? {
+        // The desktop wire's own size: its rows are a page each, sent in
+        // its bands.
+        let pixels = paint(queue, 1, area);
+        queue.send(|f| heads::create(new, f))?;
+        let first = BACKING + heads::PAGES;
+        let mut request = [0u8; heads::REQUEST_LIMIT];
+        let fence_id = 0x574f_4c46_4448_0000 + queue.sent() + 1;
+        let plan = heads::attach(new, &queue.frames[first..first + heads::PAGES], &mut request, fence_id)
+            .map_err(|_| "attach_wire")?;
+        queue.send_bytes(&request[..plan.len], fence_id)?;
+        for band in 0..heads::BANDS {
+            queue.send(|f| heads::transfer(new, band, f))?;
+        }
+        pixels
+    } else {
+        let pixels = paint_mode(queue, 1, area, mode);
+        queue.send(|f| heads::create_mode(new, mode, f))?;
+        let first = BACKING + heads::PAGES;
+        let mut request = [0u8; heads::REQUEST_LIMIT];
+        let fence_id = 0x574f_4c46_4448_0000 + queue.sent() + 1;
+        let plan = heads::attach_mode(new, mode, &queue.frames[first..first + mode.pages()], &mut request, fence_id)
+            .map_err(|_| "attach_wire")?;
+        queue.send_bytes(&request[..plan.len], fence_id)?;
+        queue.send(|f| heads::transfer_mode(new, mode, f))?;
+        pixels
+    };
+    queue.send(|f| heads::show_mode(1, new.resource(), mode, f))?;
+    queue.send(|f| heads::flush_mode(new, mode, f))?;
+    Ok(Some(pixels))
+}
+
 /// Draw the extended desktop across both heads, mirror it, and take both
 /// down again. `areas` are the heads' places in the extended layout; both
 /// must be 1024x768, the one size this wire presents.
@@ -354,27 +420,32 @@ pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2], events: Events, scanouts
     layout.attach(0, areas[0].w, areas[0].h).map_err(|_| "attach")?;
     layout.attach(1, areas[1].w, areas[1].h).map_err(|_| "attach")?;
     let mut generation = 1;
-    // The second monitor changes size. The resource it showed no longer
-    // fits it, so it is turned off rather than shown wrongly, and the
-    // first head keeps its picture.
+    // The second monitor changes size: the resource it showed no longer
+    // fits it, so the head is turned off, that resource released, and a
+    // new one at the new size drawn at the head's place in the new layout.
+    // The first head keeps its picture throughout.
     let resized = display_change(queue, events, scanouts, &mut generation, "resize")?;
     relayout(&mut layout, &resized)?;
     let fits = |c: &Change| c.enabled == 1 && (c.width, c.height) == (heads::WIDTH, heads::HEIGHT);
     if fits(&resized) {
         return Err("resize_did_not_change_the_size");
     }
-    queue.send(|f| heads::disable(1, f))?;
-    report("resized", &resized, generation, &layout, false);
+    let third = Head::new(1, 3).map_err(|_| "head")?;
+    let area = layout.area(1).ok_or("resized_head_not_in_layout")?;
+    let drawn = redraw_second(queue, both[1], third, area)?;
+    pixels += drawn.unwrap_or(0);
+    report("resized", &resized, generation, &layout, drawn.is_some());
     capture("resized", b'R')?;
-    // It comes back at the size its resource has: shown again, at its
-    // place in the extended layout.
+    // It comes back at its old size: the same again, back on a resource
+    // of the desktop wire's size, at its old place.
     let restored = display_change(queue, events, scanouts, &mut generation, "restore")?;
     relayout(&mut layout, &restored)?;
     if !fits(&restored) || layout.area(1) != Some(areas[1]) {
         return Err("restore_did_not_return_the_head");
     }
-    queue.send(|f| heads::show(1, both[1].resource(), f))?;
-    queue.send(|f| heads::flush(both[1], f))?;
+    let shown = drawn.is_some();
+    let drawn = redraw_second(queue, third, both[1], areas[1])?.ok_or("restored_head_not_drawn")?;
+    pixels += drawn;
     report("restored", &restored, generation, &layout, true);
     capture("restored", b'S')?;
     for head in both.iter().rev() {
@@ -384,5 +455,6 @@ pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2], events: Events, scanouts
         queue.send(|f| heads::detach(head, f))?;
         queue.send(|f| heads::unref(head, f))?;
     }
-    Ok(Drawn { commands: queue.sent(), captures: 4, pixels, changes: 2, generation })
+    let resources = 3 + u32::from(shown);
+    Ok(Drawn { commands: queue.sent(), captures: 4, pixels, resources, changes: 2, generation })
 }

@@ -110,6 +110,84 @@ pub fn unref(head: Head, fence: u64) -> Result<[u8; UNREF_BYTES], Error> {
     Ok(bytes)
 }
 
+/// A head's size after a mode change, up to the desktop wire's 1024x768:
+/// its resource's rows are packed, `width * 4` bytes apart, across as many
+/// backing pages as they need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    width: u32,
+    height: u32,
+}
+
+impl Mode {
+    pub const fn new(width: u32, height: u32) -> Result<Self, Error> {
+        if width == 0 || height == 0 || width > WIDTH || height > HEIGHT {
+            return Err(Error::ExtentMismatch);
+        }
+        Ok(Self { width, height })
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+
+    /// Backing pages the packed rows take.
+    pub const fn pages(self) -> usize {
+        (self.width as usize * self.height as usize * 4).div_ceil(4096)
+    }
+
+    /// Where pixel `(x, y)` lies in the backing: page and byte in it.
+    pub const fn at(self, x: u32, y: u32) -> (usize, usize) {
+        let byte = (y as usize * self.width as usize + x as usize) * 4;
+        (byte / 4096, byte % 4096)
+    }
+}
+
+fn sized(bytes: &mut [u8], at: usize, mode: Mode) {
+    put(bytes, at, mode.width);
+    put(bytes, at + 4, mode.height);
+}
+
+/// CREATE_2D of the head's resource at `mode`.
+pub fn create_mode(head: Head, mode: Mode, fence: u64) -> Result<[u8; CREATE_BYTES], Error> {
+    let mut bytes = create(head, fence)?;
+    sized(&mut bytes, 32, mode);
+    Ok(bytes)
+}
+
+/// ATTACH_BACKING of the `mode.pages()` pages of a resource at `mode`.
+pub fn attach_mode(head: Head, mode: Mode, addrs: &[u64], out: &mut [u8], fence: u64) -> Result<AttachPlan, Error> {
+    let plan = desk::attach_pages(addrs, mode.pages(), out, fence)?;
+    put(out, 24, head.resource);
+    Ok(plan)
+}
+
+/// The whole resource at `mode`, from its backing to the host, in one
+/// transfer: its rows start at offset 0 and are packed, as the host's copy
+/// of the resource is.
+pub fn transfer_mode(head: Head, mode: Mode, fence: u64) -> Result<[u8; TRANSFER_BYTES], Error> {
+    let mut bytes = desk::damage_transfer(0, 0, mode.width, mode.height, fence)?;
+    put(&mut bytes, 48, head.resource);
+    Ok(bytes)
+}
+
+/// `scanout` shows the whole of `resource` at `mode`.
+pub fn show_mode(scanout: u32, resource: u32, mode: Mode, fence: u64) -> Result<[u8; RECT_BYTES], Error> {
+    let mut bytes = show(scanout, resource, fence)?;
+    sized(&mut bytes, 32, mode);
+    Ok(bytes)
+}
+
+pub fn flush_mode(head: Head, mode: Mode, fence: u64) -> Result<[u8; RECT_BYTES], Error> {
+    let mut bytes = desk::damage_flush(0, 0, mode.width, mode.height, fence)?;
+    put(&mut bytes, 40, head.resource);
+    Ok(bytes)
+}
+
 /// A fenced no-data answer for exactly `fence` (VirtIO 1.2 5.7.6.7).
 pub fn check_nodata(response: &[u8], fence: u64) -> Result<(), Error> {
     if response.len() < RESPONSE_BYTES || fence == 0 {
@@ -185,6 +263,37 @@ mod tests {
         let mut doubled = addrs;
         doubled[5] = doubled[4];
         assert_eq!(attach(Head::new(1, 2).unwrap(), &doubled, &mut out, FENCE), Err(Error::DuplicateFrame));
+    }
+
+    #[test]
+    fn a_mode_change_sizes_every_command() {
+        let second = Head::new(1, 3).unwrap();
+        let mode = Mode::new(800, 600).unwrap();
+        assert_eq!(mode.pages(), 469);
+        assert_eq!(mode.at(0, 1), (0, 3200));
+        assert_eq!(mode.at(799, 599), (468, 3068));
+        let create = create_mode(second, mode, FENCE).unwrap();
+        assert_eq!((word(&create, 24), word(&create, 32), word(&create, 36)), (3, 800, 600));
+        let transfer = transfer_mode(second, mode, FENCE).unwrap();
+        assert_eq!((word(&transfer, 24), word(&transfer, 28), word(&transfer, 32), word(&transfer, 36)), (0, 0, 800, 600));
+        assert_eq!(u64::from_le_bytes(transfer[40..48].try_into().unwrap()), 0);
+        assert_eq!(word(&transfer, 48), 3);
+        let set = show_mode(1, 3, mode, FENCE).unwrap();
+        assert_eq!((word(&set, 32), word(&set, 36), word(&set, 40), word(&set, 44)), (800, 600, 1, 3));
+        let flush = flush_mode(second, mode, FENCE).unwrap();
+        assert_eq!((word(&flush, 32), word(&flush, 36), word(&flush, 40)), (800, 600, 3));
+        let addrs: [u64; 469] = core::array::from_fn(|i| 0x10_0000 + i as u64 * 4096);
+        let mut out = [0u8; REQUEST_LIMIT];
+        let plan = attach_mode(second, mode, &addrs, &mut out, FENCE).unwrap();
+        assert_eq!((plan.entries, word(&out, 24)), (1, 3));
+        assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 469 * 4096);
+        // Too few pages for the mode, or a mode larger than one head's
+        // backing, is refused.
+        assert_eq!(attach_mode(second, mode, &addrs[..468], &mut out, FENCE), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::new(1280, 720), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::new(0, 600), Err(Error::ExtentMismatch));
+        // The full mode is the desktop wire's own resource.
+        assert_eq!(Mode::new(WIDTH, HEIGHT).unwrap().pages(), PAGES);
     }
 
     #[test]

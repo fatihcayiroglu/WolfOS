@@ -37,9 +37,13 @@ SECOND = (1024, 768)
 RESIZED = (800, 600)
 # Commands per head: create, attach, 12 transfer bands, set scanout, flush;
 # the mirror's set and flush; for each of the two display changes a
-# GET_DISPLAY_INFO and a GET_EDID, then scanout 1 off, and on again with a
-# flush; at the end two scanouts off, two detach and unref.
-DRAW_COMMANDS = 2 * 16 + 2 + 2 * 2 + 1 + 2 + 2 + 4
+# GET_DISPLAY_INFO and a GET_EDID. On the resize scanout 1 goes off, its
+# resource is detached and released, and an 800x600 one is created,
+# attached, sent in one transfer, shown and flushed; on the restore the same
+# with a 1024x768 one in its 12 bands. At the end two scanouts off, two
+# detach and unref.
+DRAW_COMMANDS = 2 * 16 + 2 + 2 * 2 + (3 + 3 + 2) + (3 + 14 + 2) + 2 + 4
+DRAW_PIXELS = 2 * 1024 * 768 + RESIZED[0] * RESIZED[1] + 1024 * 768
 # The pointer moves 5 pixels right from scanout 0's last column, 10 down.
 POINTER_STEP = 5
 POINTER_Y = 10
@@ -62,9 +66,9 @@ LAYOUT = re.compile(
     r"extended_bounds=([0-9]+)x([0-9]+) mirrored_bounds=([0-9]+)x([0-9]+) "
     r"pointer_to=([0-9]+):([0-9]+),([0-9]+) drawn=1"
 )
-DRAWN = (f"WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=2 width=1024 height=768 pixels={2 * 1024 * 768} "
+DRAWN = (f"WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=4 width=1024 height=768 pixels={DRAW_PIXELS} "
          f"commands={DRAW_COMMANDS} captures=4 extended=1 mirrored=1 display_changes=2 generation=3 "
-         f"scanouts_disabled=2 resources_released=2 "
+         f"scanouts_disabled=2 resources_released=4 "
          f"frames_allocated={DUAL_HEAD_FRAMES} frames_released={DUAL_HEAD_FRAMES}")
 STAGES = ["extended", "mirrored", "resized", "restored"]
 HOTPLUG = {"resize": RESIZED, "restore": SECOND}
@@ -98,16 +102,12 @@ def ppm(path: Path) -> tuple[int, int, bytes]:
 
 def check_capture(stage: str, shots: list[tuple[int, int, bytes]]) -> str | None:
     """None when each head shows its part of the picture for `stage`."""
-    origins = {"extended": [0, FIRST[0]], "mirrored": [0, 0], "resized": [0, None], "restored": [0, FIRST[0]]}[stage]
-    for head, ((width, height, pixels), origin) in enumerate(zip(shots, origins)):
-        if origin is None:
-            # Turned off: whatever QEMU shows for an inactive head, it is
-            # not this head's old picture.
-            if (width, height) == (1024, 768) and pixels == expected_head(FIRST[0], width, height):
-                return f"{stage}: head {head} still shows its old picture"
-            continue
-        if (width, height) != (1024, 768):
-            return f"{stage}: head {head} is {width}x{height}"
+    origins = {"extended": [0, FIRST[0]], "mirrored": [0, 0], "resized": [0, FIRST[0]], "restored": [0, FIRST[0]]}[stage]
+    # On the resize the second head is drawn again at its new size.
+    sizes = [FIRST, RESIZED if stage == "resized" else SECOND]
+    for head, ((width, height, pixels), origin, size) in enumerate(zip(shots, origins, sizes)):
+        if (width, height) != size:
+            return f"{stage}: head {head} is {width}x{height}, want {size[0]}x{size[1]}"
         if pixels != expected_head(origin, width, height):
             return f"{stage}: head {head} does not show the desktop from x={origin}"
     return None
@@ -146,7 +146,7 @@ def check_dual(output: str) -> str | None:
     changes = [RECONFIGURED.fullmatch(line) for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_RECONFIGURED ")]
     if len(changes) != 2 or None in changes:
         return "the two reconfigurations are missing or malformed"
-    for change, (stage, size, generation, shown) in zip(changes, (("resized", RESIZED, 2, 0), ("restored", SECOND, 3, 1))):
+    for change, (stage, size, generation, shown) in zip(changes, (("resized", RESIZED, 2, 1), ("restored", SECOND, 3, 1))):
         got = (change.group(1), int(change.group(2)), *map(int, change.groups()[2:6]))
         if got != (stage, generation, *size, *size) or not 1000 <= int(change.group(7)) <= 1_000_000:
             return f"{stage}: the device reported {got}, expected {size[0]}x{size[1]} at generation {generation}"
@@ -335,9 +335,9 @@ def main() -> int:
         if len(verdicts) != len(STAGES) or any(verdicts):
             print(f"FAIL: screendumps: {[v for v in verdicts if v] or 'missing'}")
             return 1
-        print("PASS: WolfDisplay drew one extended desktop across QEMU's two heads and mirrored it, turned the "
-              "second head off when its monitor changed size and on again when it came back; every pixel of "
-              "the screendumps at all four stages matched")
+        print("PASS: WolfDisplay drew one extended desktop across QEMU's two heads and mirrored it, drew the "
+              "second head again at 800x600 when its monitor changed size and at 1024x768 when it came back; "
+              "every pixel of the screendumps at all four stages matched")
         return 0
 
 

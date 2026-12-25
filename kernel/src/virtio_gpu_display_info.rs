@@ -2637,8 +2637,8 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
     if let Some(done)=drawn{
         serial::write_fmt(format_args!(
-            "WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=2 width=1024 height=768 pixels={} commands={} captures={} extended=1 mirrored=1 display_changes={} generation={} scanouts_disabled=2 resources_released=2 frames_allocated={FRAMES} frames_released={FRAMES}\n",
-            done.pixels,done.commands,done.captures,done.changes,done.generation,
+            "WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources={} width=1024 height=768 pixels={} commands={} captures={} extended=1 mirrored=1 display_changes={} generation={} scanouts_disabled=2 resources_released={} frames_allocated={FRAMES} frames_released={FRAMES}\n",
+            done.resources,done.pixels,done.commands,done.captures,done.changes,done.generation,done.resources,
         ));
     }
     #[cfg(all(feature="qemu-virtio-gpu-resource2d-smoke",
