@@ -18,6 +18,9 @@ pub mod process_table;
 pub mod ring3_event_wait_gate;
 pub mod ring3_runqueue;
 
+// Storage proofs: the page patterns host validators write and drivers read.
+pub mod disk_pattern;
+
 // Display selection: policy, EDID parsing, verified mode catalogs and
 // mode-change transactions.
 pub mod display_edid_base;

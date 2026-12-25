@@ -545,18 +545,7 @@ pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
     feature = "nvme-msix-ap-smoke",
 ))]
 pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
-    out[..16].copy_from_slice(tag);
-    out[16..24].copy_from_slice(&seed.to_le_bytes());
-    let mut state = (seed as u32).wrapping_mul(0x9e37_79b9) ^ 0x7f4a_7c15;
-    if state == 0 {
-        state = 1;
-    }
-    for byte in &mut out[24..] {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        *byte = state as u8;
-    }
+    wolfos_model::disk_pattern::fill(tag, seed, out);
 }
 
 #[cfg(any(

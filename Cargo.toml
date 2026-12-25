@@ -202,6 +202,7 @@ nvme-wolffs-smoke = ["smoke-exit"]
 nvme-iommu-smoke = ["smoke-exit"]
 vtd-ir-smoke = ["smoke-exit"]
 xhci-smoke = ["smoke-exit"]
+ahci-driver-smoke = ["smoke-exit"]
 # QEMU-only: the desktop terminal typed on the USB keyboard, served for good
 # from xHCI MSI-X (no teardown of the keyboard service).
 usb-desktop-terminal-smoke = ["xhci-smoke"]
