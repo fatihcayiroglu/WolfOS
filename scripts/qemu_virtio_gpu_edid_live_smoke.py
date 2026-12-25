@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from qemu_virtio_gpu_pci_smoke import DISPLAY_INFO, DISPLAY_INFO_NINE, validate as validate_gpu
+from qemu_virtio_gpu_pci_smoke import DUAL_HEAD_FRAMES, display_info_pattern, validate as validate_gpu
 
 EDID = re.compile(
     r"WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size=([0-9]{1,4}) "
@@ -29,9 +29,11 @@ MONITOR_NAME = "WOLFOS_VIRTIO_GPU_MONITOR_NAME scanout=0 name=QEMU Monitor"
 
 def validate_edid_marker(output: str, frame_count: int = 5, notify_writes: int = 2) -> bool:
     """`notify_writes` is 3 where a second scanout's GET_EDID follows."""
-    if frame_count not in (5,9) or notify_writes not in (2,3):
+    if frame_count not in (5,9,DUAL_HEAD_FRAMES) or notify_writes not in (2,3):
         return False
-    pattern = EDID if frame_count == 5 else EDID_NINE
+    pattern = EDID if frame_count == 5 else EDID_NINE if frame_count == 9 else re.compile(
+        EDID.pattern.replace("frames_allocated=5", f"frames_allocated={frame_count}")
+        .replace("frames_released=5", f"frames_released={frame_count}"))
     if notify_writes != 2:
         pattern = re.compile(pattern.pattern.replace("notify_writes=2", f"notify_writes={notify_writes}"))
     lines = output.splitlines()
@@ -126,7 +128,7 @@ def validate_scale_preview(output: str, frame_count: int = 5, notify_writes: int
     if not validate_edid_marker(output, frame_count, notify_writes):
         return False
     lines = output.splitlines()
-    display_pattern = DISPLAY_INFO if frame_count == 5 else DISPLAY_INFO_NINE
+    display_pattern = display_info_pattern(frame_count)
     displays = [(i, display_pattern.fullmatch(line))
                 for i, line in enumerate(lines)
                 if line.startswith("WOLFOS_VIRTIO_GPU_DISPLAY_INFO_OK ")]

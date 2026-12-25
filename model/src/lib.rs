@@ -35,6 +35,7 @@ pub mod display_multi_connector;
 // model with its damage, surface and scene parts.
 pub mod virtio_gpu_controlq_ro_contract;
 pub mod virtio_gpu_desktop_wire;
+pub mod virtio_gpu_heads;
 pub mod virtio_gpu_edid_wire;
 pub mod virtio_gpu_resource2d_contract;
 pub mod virtio_gpu_scanout_contract;

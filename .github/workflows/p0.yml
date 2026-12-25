@@ -93,7 +93,7 @@ jobs:
         run: make qemu-virtio-gpu-display-info-smoke
       - name: QEMU-only real GET_EDID with negotiated feature, second used ring and reset-before-free
         run: make qemu-virtio-gpu-edid-live-smoke
-      - name: WolfDisplay finds QEMU's second VirtIO-GPU head (enabled over loopback VNC at 1024x768), reads its EDID as a third completion and lays both outputs out
+      - name: WolfDisplay finds QEMU's second VirtIO-GPU head (enabled over loopback VNC at 1024x768), reads its EDID, lays both out and draws one extended then mirrored desktop on both; host checks every pixel
         run: make wolfdisplay-dual-head-smoke
       - name: QEMU-only real 64x64 VirtIO-GPU resource create/unref, four completions, reset-before-free
         run: make qemu-virtio-gpu-resource2d-smoke

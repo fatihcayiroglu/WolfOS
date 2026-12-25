@@ -801,6 +801,8 @@ mod virtio_gpu_notify_ro;
 mod virtio_gpu_display_info_contract;
 #[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
 mod virtio_gpu_display_info;
+#[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
+mod wolfdisplay_heads;
 #[cfg(feature = "qemu-stdvga-dispi-smoke")]
 mod qemu_dispi_contract;
 #[cfg(feature = "qemu-stdvga-dispi-smoke")]

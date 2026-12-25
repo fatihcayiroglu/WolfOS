@@ -23,6 +23,7 @@ unsafe fn port_in(port: u16) -> u8 {
     feature = "nvme-boot-volume-smoke",
     // The scanout proofs wait for the host to capture and attest frames.
     feature = "qemu-virtio-gpu-scanout-live-smoke",
+    feature = "qemu-virtio-gpu-dual-head-smoke",
     feature = "user-surface-writer-display-smoke",
 ))]
 pub fn read_byte_nonblocking() -> Option<u8> {

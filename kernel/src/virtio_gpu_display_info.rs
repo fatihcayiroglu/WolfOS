@@ -1963,8 +1963,12 @@ const FRAMES:usize=5+wolfos_model::virtio_gpu_desktop_wire::PAGES;
 #[cfg(all(feature="qemu-virtio-gpu-attach-backing-smoke",
           not(feature="qemu-virtio-gpu-desktop-scanout-smoke")))]
 const FRAMES:usize=9;
+// Two heads, each with its own 1024x768 resource (ADR-0391).
+#[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+const FRAMES:usize=crate::wolfdisplay_heads::BACKING+crate::wolfdisplay_heads::PAGES;
 #[cfg(all(not(feature="qemu-virtio-gpu-attach-backing-smoke"),
-          not(feature="qemu-virtio-gpu-desktop-scanout-smoke")))]
+          not(feature="qemu-virtio-gpu-desktop-scanout-smoke"),
+          not(feature="qemu-virtio-gpu-dual-head-smoke")))]
 const FRAMES:usize=5;
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -2183,6 +2187,8 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     let mut scanouts_all:Option<display::DisplayInfoAll>=None;
     #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
     let mut dual:Option<DualHeads>=None;
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    let mut drawn:Option<crate::wolfdisplay_heads::Drawn>=None;
     #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
     let mut resource_done=false;
     #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
@@ -2325,7 +2331,17 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                     if let (Some(_),Some(port),Some(all),Some(first))=
                         (edid_info.as_ref(),notify_register,scanouts_all.as_ref(),display_info.as_ref()){
                         match dual_heads(&vas,&frames,port,layout.selected,all,first){
-                            Ok(found)=>dual=Some(found),
+                            Ok(found)=>{
+                                let mut heads_queue=crate::wolfdisplay_heads::Queue::new(
+                                    &vas,&frames,port,layout.selected,4);
+                                match crate::wolfdisplay_heads::present(&mut heads_queue,found.extended){
+                                    Ok(done)=>{drawn=Some(done);dual=Some(found);}
+                                    Err(e)=>serial::write_fmt(format_args!(
+                                        "WOLFOS_WOLFDISPLAY_DRAW_FAIL stage={e} commands={}\n",
+                                        heads_queue.sent()
+                                    )),
+                                }
+                            }
                             Err(e)=>serial::write_fmt(format_args!(
                                 "WOLFOS_WOLFDISPLAY_DUAL_HEAD_FAIL stage={e}\n"
                             )),
@@ -2570,9 +2586,16 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
         let [a,b]=found.extended;
         let (e,m)=(found.extended_bounds,found.mirrored_bounds);
         serial::write_fmt(format_args!(
-            "WOLFOS_WOLFDISPLAY_LAYOUT outputs=2 primary={} extended0={},{},{}x{} extended1={},{},{}x{} extended_bounds={}x{} mirrored_bounds={}x{} pointer_to={}:{},{} drawn=0\n",
+            "WOLFOS_WOLFDISPLAY_LAYOUT outputs=2 primary={} extended0={},{},{}x{} extended1={},{},{}x{} extended_bounds={}x{} mirrored_bounds={}x{} pointer_to={}:{},{} drawn={}\n",
             found.primary,a.x,a.y,a.w,a.h,b.x,b.y,b.w,b.h,e.w,e.h,m.w,m.h,
-            found.crossed.0,found.crossed.1,found.crossed.2,
+            found.crossed.0,found.crossed.1,found.crossed.2,u8::from(drawn.is_some()),
+        ));
+    }
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    if let Some(done)=drawn{
+        serial::write_fmt(format_args!(
+            "WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=2 width=1024 height=768 pixels={} commands={} captures={} extended=1 mirrored=1 scanouts_disabled=2 resources_released=2 frames_allocated={FRAMES} frames_released={FRAMES}\n",
+            done.pixels,done.commands,done.captures,
         ));
     }
     #[cfg(all(feature="qemu-virtio-gpu-resource2d-smoke",
