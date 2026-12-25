@@ -142,6 +142,14 @@ int main(void) {
     gfx_triangle(&l, 0, v);
     gfx_texture(&l, 0, 17, 1, texels);
     assert(l.len == sizeof l.bytes - 30);
+    /* An image (ADR-0382): id, part and place, byte for byte. */
+    gfx_reset(&l);
+    gfx_image(&l, 0x10002, 1, 2, 30, 40, -5, 6);
+    const u8 pic[] = { 15, 2, 0, 1, 0, 1, 0, 2, 0, 30, 0, 40, 0, 0xfb, 0xff, 6, 0 };
+    assert(l.len == sizeof pic && !memcmp(l.bytes, pic, sizeof pic));
+    l.len = sizeof l.bytes - 16;
+    gfx_image(&l, 1, 0, 0, 1, 1, 0, 0);
+    assert(l.len == sizeof l.bytes - 16);
     /* CPU affinity (ADR-0365): the calls and their arguments. */
     assert(wolf_affinity() == 0xffff && wolf_cpu() == 3);
     assert(wolf_set_affinity(0x6) == 0 && wolf_affinity() == 0x6);

@@ -24,6 +24,7 @@
 //! | 12 | VIEW | cx i16, cy i16, focal u16 |
 //! | 13 | TRIANGLE3D | 3 vertices: x i16, y i16, z i16, colour u32, u u8, v u8 |
 //! | 14 | RASTER | flags u8: bit 0 clip, bit 1 perspective, bit 2 blend |
+//! | 15 | IMAGE | id u32, sx u16, sy u16, w u16, h u16, x i16, y i16 |
 //!
 //! 3D (ADR-0359): triangles are filled with colour, depth and texture
 //! coordinates interpolated across them. With DEPTH on, a pixel is drawn
@@ -46,6 +47,12 @@
 //! perspective, weighting each vertex by 1 / z. `RASTER_BLEND` draws
 //! triangles source-over with their vertices' interpolated alpha; blended
 //! pixels are depth-tested but leave the depth buffer as it was.
+//!
+//! IMAGE (ADR-0382) draws the `w` x `h` part at (`sx`, `sy`) of one of the
+//! drawing program's own WolfGPU images at (`x`, `y`), source-over with
+//! each pixel's alpha. The caller says which images the program has
+//! ([`Images`]); a list that names any other image, or a part outside
+//! one, draws nothing.
 //!
 //! Every pixel a command writes is inside the clip and the surface; text
 //! uses WolfOS's own glyphs (`terminal_render`). Nothing here touches a
@@ -76,6 +83,7 @@ pub const MATRIX: u8 = 11;
 pub const VIEW: u8 = 12;
 pub const TRIANGLE3D: u8 = 13;
 pub const RASTER: u8 = 14;
+pub const IMAGE: u8 = 15;
 
 /// RASTER flags.
 pub const RASTER_CLIP: u8 = 1;
@@ -105,6 +113,14 @@ pub enum Error {
     Operand { at: usize },
     TooLong,
     TooMany,
+}
+
+/// The images a list's IMAGE commands may draw from: the drawing
+/// program's own.
+pub trait Images {
+    /// Image `id`'s width, height and pixels, row by row, or `None` if the
+    /// program has no image `id`.
+    fn image(&self, id: u32) -> Option<(u32, u32, &[u32])>;
 }
 
 /// A pixel rectangle: x, y, width, height.
@@ -194,6 +210,13 @@ fn length(list: &[u8], at: usize) -> Result<usize, Error> {
         }
         MATRIX => need(49),
         VIEW => need(7),
+        IMAGE => {
+            let n = need(17)?;
+            if u16_at(list, at + 9) == 0 || u16_at(list, at + 11) == 0 {
+                return Err(Error::Operand { at });
+            }
+            Ok(n)
+        }
         RASTER => {
             let n = need(2)?;
             if list[at + 1] & !(RASTER_CLIP | RASTER_PERSPECTIVE | RASTER_BLEND) != 0 {
@@ -548,12 +571,38 @@ impl Canvas<'_, '_> {
     }
 }
 
+/// Every IMAGE in `list` names an image in `images` and a part inside it;
+/// otherwise where the first one that does not is.
+fn check_images(list: &[u8], images: &dyn Images) -> Result<(), Error> {
+    let mut at = 0;
+    while at < list.len() {
+        let n = length(list, at)?;
+        if list[at] == IMAGE {
+            let b = &list[at..at + n];
+            let (sx, sy, w, h) = (u16_at(b, 5), u16_at(b, 7), u16_at(b, 9), u16_at(b, 11));
+            match images.image(u32_at(b, 1)) {
+                Some((iw, ih, pixels))
+                    if sx + w <= iw && sy + h <= ih && pixels.len() >= (iw * ih) as usize => {}
+                _ => return Err(Error::Operand { at }),
+            }
+        }
+        at += n;
+    }
+    Ok(())
+}
+
 /// Run a checked list on `surface`, with `depth`: a buffer at least as
 /// large as the surface whose contents last only for this list, or none
-/// (DEPTH then has no effect). Nothing changes if the list fails the
-/// check.
-pub fn run(list: &[u8], surface: &mut Surface<'_>, depth: Option<&mut [u16]>) -> Result<Drawn, Error> {
+/// (DEPTH then has no effect), and `images`: the ones its IMAGE commands
+/// may draw from. Nothing changes if the list fails the check.
+pub fn run_with(
+    list: &[u8],
+    surface: &mut Surface<'_>,
+    depth: Option<&mut [u16]>,
+    images: &dyn Images,
+) -> Result<Drawn, Error> {
     let commands = check(list)?;
+    check_images(list, images)?;
     let pixels = (surface.width * surface.height) as usize;
     if surface.pixels.len() < pixels {
         return Err(Error::TooLong);
@@ -591,6 +640,18 @@ pub fn run(list: &[u8], surface: &mut Surface<'_>, depth: Option<&mut [u16]>) ->
                 for (i, px) in b[7..].chunks_exact(4).enumerate() {
                     let color = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
                     canvas.plot(x + (i % w) as i32, y + (i / w) as i32, color);
+                }
+            }
+            IMAGE => {
+                let (sx, sy, w, h) = (u16_at(b, 5), u16_at(b, 7), u16_at(b, 9), u16_at(b, 11));
+                let (x, y) = (i16_at(b, 13), i16_at(b, 15));
+                if let Some((iw, _, pixels)) = images.image(u32_at(b, 1)) {
+                    for row in 0..h {
+                        let from = ((sy + row) * iw + sx) as usize;
+                        for (col, &color) in pixels[from..from + w as usize].iter().enumerate() {
+                            canvas.plot(x + col as i32, y + row as i32, color);
+                        }
+                    }
                 }
             }
             DEPTH => {
@@ -756,6 +817,15 @@ impl<const N: usize> List<N> {
         self.put(&[RASTER, flags])
     }
 
+    /// Draw `part` (sx, sy, w, h) of image `id` with its corner at `at`.
+    pub fn image(&mut self, id: u32, part: (u16, u16, u16, u16), at: (i16, i16)) -> &mut Self {
+        self.put(&[IMAGE]).put(&id.to_le_bytes());
+        for value in [part.0, part.1, part.2, part.3] {
+            self.put(&value.to_le_bytes());
+        }
+        self.put(&at.0.to_le_bytes()).put(&at.1.to_le_bytes())
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
@@ -764,6 +834,20 @@ impl<const N: usize> List<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program with no images: every IMAGE refers to nothing.
+    struct NoImages;
+
+    impl Images for NoImages {
+        fn image(&self, _: u32) -> Option<(u32, u32, &[u32])> {
+            None
+        }
+    }
+
+    /// The lists here name no images unless they say so.
+    fn run(list: &[u8], surface: &mut Surface<'_>, depth: Option<&mut [u16]>) -> Result<Drawn, Error> {
+        run_with(list, surface, depth, &NoImages)
+    }
 
     const W: u32 = 40;
     const H: u32 = 30;
@@ -790,6 +874,56 @@ mod tests {
         assert_eq!(at(&pixels, 12, 7), blend(0x8000_00ff, 0xffff_0000));
         assert_eq!(blend(0x8000_00ff, 0xffff_0000), 0xff7f_0080);
         assert!(pixels.iter().all(|p| p >> 24 == 0xff));
+    }
+
+    /// Image 7: 4 x 3, each pixel its own colour, the last row half clear.
+    struct Gallery([u32; 12]);
+
+    impl Images for Gallery {
+        fn image(&self, id: u32) -> Option<(u32, u32, &[u32])> {
+            (id == 7).then_some((4, 3, &self.0[..]))
+        }
+    }
+
+    fn gallery() -> Gallery {
+        Gallery(core::array::from_fn(|i| if i < 8 { 0xff00_0000 | i as u32 } else { 0x8000_00ff }))
+    }
+
+    #[test]
+    fn images_draw_the_part_asked_for_blended_and_clipped() {
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut list = List::<256>::new();
+        list.image(7, (1, 0, 3, 3), (10, 5)).image(7, (0, 1, 4, 2), (W as i16 - 2, -1)).image(7, (0, 0, 4, 1), (0, 0));
+        let drawn = run_with(list.as_bytes(), &mut surface(&mut pixels), None, &gallery()).unwrap();
+        assert_eq!(drawn.commands, 3);
+        // Rows 0 and 1 come over as they are; row 2 blends at half alpha.
+        assert_eq!([at(&pixels, 10, 5), at(&pixels, 12, 5), at(&pixels, 10, 6)], [0xff00_0001, 0xff00_0003, 0xff00_0005]);
+        assert_eq!(at(&pixels, 11, 7), blend(0x8000_00ff, 0xff00_0000));
+        // Off the top and the right edge, only what lies on the surface.
+        assert_eq!(at(&pixels, W - 1, 0), blend(0x8000_00ff, 0xff00_0000));
+        assert_eq!(at(&pixels, W - 1, 1), 0xff00_0000);
+        assert_eq!(at(&pixels, 3, 0), 0xff00_0003);
+        assert_eq!(drawn.damage, Some(Rect { x: 0, y: 0, w: W, h: 8 }));
+    }
+
+    #[test]
+    fn a_list_naming_an_image_it_does_not_have_draws_nothing() {
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let images = gallery();
+        for (id, sx, sy, w, h) in [(8, 0, 0, 1, 1), (7, 1, 0, 4, 1), (7, 0, 3, 1, 1), (7, 3, 2, 1, 2)] {
+            let mut list = List::<256>::new();
+            list.clear(0xff12_3456).image(id, (sx, sy, w, h), (0, 0));
+            assert_eq!(run_with(list.as_bytes(), &mut surface(&mut pixels), None, &images), Err(Error::Operand { at: 5 }));
+            assert!(pixels.iter().all(|&p| p == 0xff00_0000), "{id} {sx} {sy} {w} {h}");
+        }
+        // Without images every IMAGE names nothing; an empty part never checks.
+        let mut list = List::<256>::new();
+        list.image(7, (0, 0, 1, 1), (0, 0));
+        assert_eq!(run(list.as_bytes(), &mut surface(&mut pixels), None), Err(Error::Operand { at: 0 }));
+        let mut list = List::<256>::new();
+        list.image(7, (0, 0, 0, 1), (0, 0));
+        assert_eq!(check(list.as_bytes()), Err(Error::Operand { at: 0 }));
+        assert_eq!(check(&list.as_bytes()[..10]), Err(Error::Truncated { at: 0 }));
     }
 
     #[test]

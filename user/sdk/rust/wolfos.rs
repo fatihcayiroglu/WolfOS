@@ -32,6 +32,9 @@ pub mod sys {
     pub const WIN_DRAW: u64 = 31;
     pub const WIN_EVENT: u64 = 32;
     pub const WIN_DESTROY: u64 = 33;
+    pub const IMAGE_CREATE: u64 = 34;
+    pub const IMAGE_WRITE: u64 = 35;
+    pub const IMAGE_DESTROY: u64 = 36;
     pub const MEM_MAP: u64 = 40;
     pub const MEM_UNMAP: u64 = 41;
     pub const MEM_PROTECT: u64 = 42;
@@ -243,6 +246,36 @@ impl Drop for Window {
     fn drop(&mut self) { call(sys::WIN_DESTROY, self.0, 0, 0); }
 }
 
+/// An image the program keeps in WolfGPU (ADR-0382), up to 256 x 256,
+/// clear until written. Its lists draw it with [`Gfx::image`]; no other
+/// program can.
+pub struct Image {
+    id: u64,
+    width: u32,
+}
+
+impl Image {
+    pub fn new(width: u32, height: u32) -> Result<Self, u64> {
+        check(call(sys::IMAGE_CREATE, ((width as u64) << 16) | height as u64, 0, 0)).map(|id| Image { id, width })
+    }
+    /// Whole rows from row `y`, 0xAARRGGBB, at most 1024 pixels a call.
+    pub fn write(&self, y: u32, rows: &[u32]) -> Result<(), u64> {
+        check(call(sys::IMAGE_WRITE, self.id, rows.as_ptr() as u64, ((y as u64) << 16) | rows.len() as u64)).map(|_| ())
+    }
+    /// Every row from `pixels`, `width` to a row, as many calls as it takes.
+    pub fn fill(&self, pixels: &[u32]) -> Result<(), u64> {
+        let rows = (1024 / self.width.max(1)).max(1) as usize;
+        for (n, part) in pixels.chunks(rows * self.width as usize).enumerate() {
+            self.write((n * rows) as u32, part)?;
+        }
+        Ok(())
+    }
+    pub fn id(&self) -> u32 { self.id as u32 }
+}
+impl Drop for Image {
+    fn drop(&mut self) { call(sys::IMAGE_DESTROY, self.id, 0, 0); }
+}
+
 /// A WolfGFX command list (ADR-0348).
 pub struct Gfx {
     bytes: [u8; 4096],
@@ -330,6 +363,18 @@ impl Gfx {
     /// or'ed together; 0 draws as ADR-0359 does.
     pub fn raster(&mut self, flags: u8) -> &mut Self {
         if self.room(2) { self.put(&[14, flags]); }
+        self
+    }
+    /// ADR-0382: the `w` x `h` part at (`sx`, `sy`) of `image`, drawn at
+    /// (`x`, `y`) over what is there with each pixel's alpha.
+    pub fn image(&mut self, image: &Image, part: (u16, u16, u16, u16), at: (i16, i16)) -> &mut Self {
+        if self.room(17) {
+            self.put(&[15]).put(&image.id().to_le_bytes());
+            for v in [part.0, part.1, part.2, part.3] {
+                self.put(&v.to_le_bytes());
+            }
+            self.put(&at.0.to_le_bytes()).put(&at.1.to_le_bytes());
+        }
         self
     }
 }

@@ -684,6 +684,14 @@ pub mod desk {
     /// whatever size the window shows.
     const SURFACE: wolfgpu::Kind =
         wolfgpu::Kind::Surface { width: app_windows::MAX_W as u16, height: app_windows::MAX_H as u16 };
+    /// Images programs keep in WolfGPU (ADR-0382): this many at once among
+    /// all programs, each at most `IMAGE_SIDE` on a side.
+    pub const IMAGES: usize = 4;
+    pub const IMAGE_SIDE: u32 = 256;
+    pub const IMAGE_PIXELS: usize = (IMAGE_SIDE * IMAGE_SIDE) as usize;
+    /// What one process may hold in WolfGPU: a surface for each window
+    /// slot and every image.
+    const GPU_QUOTA: u64 = SURFACE.bytes() * app_windows::SLOTS as u64 + 4 * IMAGE_PIXELS as u64 * IMAGES as u64;
     const PROGRAM_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(app_windows::MAX_W, app_windows::MAX_H);
     pub const PROGRAM_FRAME_PIXELS: usize = (PROGRAM_FRAME_MAX.0 * PROGRAM_FRAME_MAX.1) as usize;
     /// What a program window shows before it draws.
@@ -841,6 +849,8 @@ pub mod desk {
         /// The depth buffer a program's list draws with (ADR-0359),
         /// `PROGRAM_PIXELS` long; it holds only one list's depths at a time.
         pub program_depth: &'a mut [u16],
+        /// The programs' images (ADR-0382): `IMAGES` x `IMAGE_PIXELS`.
+        pub program_images: &'a mut [u32],
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -950,8 +960,39 @@ pub mod desk {
         /// WolfGPU (ADR-0380): each program window's pixels are a surface
         /// its process owns, and every list drawn on it is a fenced
         /// submission the software renderer finishes at once.
-        gpu: wolfgpu::Gpu<{ app_windows::SLOTS }, 1>,
+        gpu: wolfgpu::Gpu<{ app_windows::SLOTS + IMAGES }, 1>,
         surfaces: [Option<wolfgpu::Handle>; app_windows::SLOTS],
+        /// Programs' images (ADR-0382): WolfGPU textures, each in its own
+        /// `IMAGE_PIXELS` part of `image_pixels`.
+        images: [Option<Image>; IMAGES],
+        image_pixels: &'a mut [u32],
+    }
+
+    /// One program image: its WolfGPU texture, owner and size.
+    #[derive(Clone, Copy, Debug)]
+    struct Image {
+        handle: wolfgpu::Handle,
+        pid: u64,
+        width: u32,
+        height: u32,
+    }
+
+    /// The images `pid` may draw from, for WolfGFX's IMAGE.
+    struct OwnImages<'i> {
+        pid: u64,
+        images: &'i [Option<Image>; IMAGES],
+        pixels: &'i [u32],
+    }
+
+    impl wolfgfx::Images for OwnImages<'_> {
+        fn image(&self, id: u32) -> Option<(u32, u32, &[u32])> {
+            let slot = self.images.iter().position(|image| {
+                image.is_some_and(|image| image.pid == self.pid && image.handle.raw() == id)
+            })?;
+            let image = self.images[slot]?;
+            let start = slot * IMAGE_PIXELS;
+            Some((image.width, image.height, &self.pixels[start..start + (image.width * image.height) as usize]))
+        }
     }
 
     /// Why a program's window call failed.
@@ -959,8 +1000,12 @@ pub mod desk {
     pub enum ProgramError {
         Window(app_windows::Fail),
         List(wolfgfx::Error),
-        /// WolfGPU refused the window's surface or the draw.
+        /// WolfGPU refused the window's surface, an image or the draw.
         Gpu(wolfgpu::Error),
+        /// No image of this process has this handle.
+        NoImage,
+        /// An image size, or rows that don't fit the image.
+        ImageSize,
         /// The desktop could not take the change.
         Desk,
     }
@@ -1179,7 +1224,11 @@ pub mod desk {
                 programs,
                 program_frames,
                 program_depth,
+                program_images,
             } = buffers;
+            if program_images.len() < IMAGES * IMAGE_PIXELS {
+                return Err(Error::InvalidImage.into());
+            }
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
             for (app, pixels) in [
@@ -1325,8 +1374,10 @@ pub mod desk {
                 program_keys: Keymap::new(Layout::TurkishQ),
                 program_restore: [None; app_windows::SLOTS],
                 program_depth,
-                gpu: wolfgpu::Gpu::new(SURFACE.bytes() * app_windows::SLOTS as u64),
+                gpu: wolfgpu::Gpu::new(GPU_QUOTA),
                 surfaces: [None; app_windows::SLOTS],
+                images: [None; IMAGES],
+                image_pixels: program_images,
             })
         }
 
@@ -2502,12 +2553,13 @@ pub mod desk {
             wolfgfx::check(list).map_err(ProgramError::List)?;
             let mut outcome = Err(ProgramError::Desk);
             let (gpu, desktop, depth) = (&mut self.gpu, &mut self.desktop, &mut *self.program_depth);
+            let own = OwnImages { pid, images: &self.images, pixels: &*self.image_pixels };
             let (edited, _fence) = gpu
                 .run_now(owner, &[surface], || {
                     desktop.edit(PROGRAM_IDS[slot], |pixels, width| {
                         let height = (pixels.len() as u32).checked_div(width)?;
                         let mut surface = wolfgfx::Surface { pixels, width, height };
-                        let drawn = wolfgfx::run(list, &mut surface, Some(&mut *depth));
+                        let drawn = wolfgfx::run_with(list, &mut surface, Some(&mut *depth), &own);
                         let damage = drawn.as_ref().ok().and_then(|d| d.damage);
                         outcome = drawn.map_err(ProgramError::List);
                         damage.map(|d| Rect { x: d.x, y: d.y, width: d.w, height: d.h })
@@ -2516,6 +2568,56 @@ pub mod desk {
                 .map_err(ProgramError::Gpu)?;
             edited.map_err(|_| ProgramError::Desk)?;
             outcome
+        }
+
+        /// A `width` x `height` image for `pid` (ADR-0382), clear until
+        /// written: a WolfGPU texture its lists draw with IMAGE. Its handle.
+        pub fn image_create(&mut self, pid: u64, width: u32, height: u32) -> Result<u64, ProgramError> {
+            let owner = wolfgpu::Pid::try_from(pid).map_err(|_| ProgramError::Desk)?;
+            if !(1..=IMAGE_SIDE).contains(&width) || !(1..=IMAGE_SIDE).contains(&height) {
+                return Err(ProgramError::ImageSize);
+            }
+            let slot = self.images.iter().position(Option::is_none).ok_or(ProgramError::Gpu(wolfgpu::Error::Full))?;
+            let kind = wolfgpu::Kind::Texture { width: width as u16, height: height as u16 };
+            let handle = self.gpu.create(owner, kind).map_err(ProgramError::Gpu)?;
+            self.image_pixels[slot * IMAGE_PIXELS..(slot + 1) * IMAGE_PIXELS].fill(0);
+            self.images[slot] = Some(Image { handle, pid, width, height });
+            Ok(u64::from(handle.raw()))
+        }
+
+        fn image_slot(&self, pid: u64, handle: u64) -> Result<usize, ProgramError> {
+            self.images
+                .iter()
+                .position(|image| image.is_some_and(|image| image.pid == pid && u64::from(image.handle.raw()) == handle))
+                .ok_or(ProgramError::NoImage)
+        }
+
+        /// Write whole rows of `pid`'s image `handle` from row `y`, as a
+        /// fenced WolfGPU submission on the image.
+        pub fn image_write(&mut self, pid: u64, handle: u64, y: u32, rows: &[u32]) -> Result<(), ProgramError> {
+            let slot = self.image_slot(pid, handle)?;
+            let owner = wolfgpu::Pid::try_from(pid).map_err(|_| ProgramError::Desk)?;
+            let image = self.images[slot].ok_or(ProgramError::NoImage)?;
+            let count = rows.len() as u32;
+            if count == 0 || count % image.width != 0 || y + count / image.width > image.height {
+                return Err(ProgramError::ImageSize);
+            }
+            let start = slot * IMAGE_PIXELS + (y * image.width) as usize;
+            let pixels = &mut self.image_pixels[start..start + rows.len()];
+            self.gpu.run_now(owner, &[image.handle], || pixels.copy_from_slice(rows)).map_err(ProgramError::Gpu)?;
+            Ok(())
+        }
+
+        /// Give `pid`'s image `handle` back to WolfGPU.
+        pub fn image_destroy(&mut self, pid: u64, handle: u64) -> Result<(), ProgramError> {
+            let slot = self.image_slot(pid, handle)?;
+            self.release_image(slot)
+        }
+
+        fn release_image(&mut self, slot: usize) -> Result<(), ProgramError> {
+            let image = self.images[slot].take().ok_or(ProgramError::NoImage)?;
+            let owner = wolfgpu::Pid::try_from(image.pid).map_err(|_| ProgramError::Desk)?;
+            self.gpu.destroy(owner, image.handle).map_err(ProgramError::Gpu)
         }
 
         /// The next input event for `pid`'s window `handle`, if one waits.
@@ -2548,6 +2650,12 @@ pub mod desk {
             }
             for &slot in &slots[..count] {
                 self.drop_program_window(slot)?;
+            }
+            // Its images go with it.
+            for slot in 0..IMAGES {
+                if self.images[slot].is_some_and(|image| image.pid == pid) {
+                    let _ = self.release_image(slot);
+                }
             }
             Ok(count)
         }
@@ -3135,6 +3243,7 @@ pub mod desk {
             programs: [Vec<u32>; app_windows::SLOTS],
             program_frames: [Vec<u32>; app_windows::SLOTS],
             program_depth: Vec<u16>,
+            program_images: Vec<u32>,
         }
 
         fn bufs() -> Bufs {
@@ -3160,6 +3269,7 @@ pub mod desk {
                 programs: core::array::from_fn(|_| vec![0; PROGRAM_PIXELS]),
                 program_frames: core::array::from_fn(|_| vec![0; PROGRAM_FRAME_PIXELS]),
                 program_depth: vec![0; PROGRAM_PIXELS],
+                program_images: vec![0; IMAGES * IMAGE_PIXELS],
             }
         }
 
@@ -3196,6 +3306,7 @@ pub mod desk {
                             [a.as_mut_slice(), b.as_mut_slice()]
                         },
                         program_depth: &mut $b.program_depth,
+                        program_images: &mut $b.program_images,
                     },
                 )
             };
@@ -3776,6 +3887,51 @@ pub mod desk {
             let again = desk.program_create(6, 100, 80, b"Again").unwrap();
             desk.program_draw(6, again, list.as_bytes()).unwrap();
             assert_eq!(desk.gpu.in_use(), 1);
+        }
+
+        #[test]
+        fn programs_draw_their_own_images_and_lose_them_when_they_end() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let window = desk.program_create(6, 100, 80, b"Pics").unwrap();
+            let image = desk.image_create(6, 2, 2).unwrap();
+            desk.image_write(6, image, 0, &[0xff11_1111, 0xff22_2222]).unwrap();
+            desk.image_write(6, image, 1, &[0xff33_3333, 0x0000_0000]).unwrap();
+            assert_eq!(desk.gpu.held(6), SURFACE.bytes() + 16);
+            let mut list = wolfgfx::List::<64>::new();
+            list.clear(0xff00_0080).image(image as u32, (0, 0, 2, 2), (10, 10));
+            desk.program_draw(6, window, list.as_bytes()).unwrap();
+            let shown = |desk: &mut Desk<'_>, x: u32, y: u32| {
+                let mut seen = 0;
+                desk.desktop.edit(PROGRAM_IDS[0], |pixels, width| {
+                    seen = pixels[(y * width + x) as usize];
+                    None
+                }).unwrap();
+                seen
+            };
+            assert_eq!([shown(&mut desk, 10, 10), shown(&mut desk, 11, 10), shown(&mut desk, 10, 11)], [0xff11_1111, 0xff22_2222, 0xff33_3333]);
+            // The clear pixel lets the window show through.
+            assert_eq!(shown(&mut desk, 11, 11), 0xff00_0080);
+            // Another process can neither write nor draw this image.
+            let other = desk.program_create(7, 100, 80, b"Other").unwrap();
+            assert_eq!(desk.image_write(7, image, 0, &[0, 0]), Err(ProgramError::NoImage));
+            assert_eq!(desk.program_draw(7, other, list.as_bytes()), Err(ProgramError::List(wolfgfx::Error::Operand { at: 5 })));
+            // Rows must be whole and inside the image; sizes are bounded.
+            assert_eq!(desk.image_write(6, image, 1, &[0, 0, 0, 0]), Err(ProgramError::ImageSize));
+            assert_eq!(desk.image_write(6, image, 0, &[0]), Err(ProgramError::ImageSize));
+            assert_eq!(desk.image_create(6, IMAGE_SIDE + 1, 1), Err(ProgramError::ImageSize));
+            // Every image slot can be taken, by one process or several.
+            let more = [desk.image_create(7, 1, 1).unwrap(), desk.image_create(7, 1, 1).unwrap(), desk.image_create(7, 1, 1).unwrap()];
+            assert_eq!(desk.image_create(7, 1, 1), Err(ProgramError::Gpu(wolfgpu::Error::Full)));
+            desk.image_destroy(7, more[0]).unwrap();
+            assert_eq!(desk.image_destroy(7, more[0]), Err(ProgramError::NoImage));
+            // A process that ends gives its images back with its windows.
+            assert_eq!(desk.programs_ended(6).unwrap(), 1);
+            assert_eq!(desk.gpu.held(6), 0);
+            assert_eq!(desk.image_destroy(6, image), Err(ProgramError::NoImage));
+            assert_eq!(desk.gpu.in_use(), 1 + 2);
+            assert!(desk.image_create(6, IMAGE_SIDE, IMAGE_SIDE).is_ok());
         }
 
         fn taskbar_button(desk: &mut Desk<'_>, index: i32, screen: &mut [u32]) {

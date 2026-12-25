@@ -58,7 +58,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 18] = [
+pub static PROGRAMS: [(&str, &str); 19] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -77,10 +77,11 @@ pub static PROGRAMS: [(&str, &str); 18] = [
     ("peek", "reads board's page, read-only (Rust)"),
     ("cube", "a textured cube turning in 3D (Rust)"),
     ("simd", "checks its SSE and AVX registers stay its own"),
+    ("gallery", "an image kept in WolfGPU, drawn three times (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 18] = [
+static IMAGES: [&[u8]; 19] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -99,6 +100,7 @@ static IMAGES: [&[u8]; 18] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-peek.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cube.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-simd.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-gallery.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -2228,7 +2230,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
         | app_files::SYS_SEEK | app_files::SYS_LIST
-        | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_DESTROY
+        | win_calls::SYS_WIN_CREATE..=win_calls::SYS_IMAGE_DESTROY
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE => {
