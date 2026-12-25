@@ -206,6 +206,7 @@ nvme-wolffs-smoke = ["smoke-exit"]
 nvme-iommu-smoke = ["smoke-exit"]
 ahci-iommu-smoke = ["smoke-exit"]
 ahci-fault-smoke = ["smoke-exit"]
+nvme-fault-smoke = ["smoke-exit"]
 vtd-ir-smoke = ["smoke-exit"]
 xhci-smoke = ["smoke-exit"]
 # The xHCI proof with its USB stick unplugged and plugged in again (ADR-0393).

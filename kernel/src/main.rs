@@ -394,7 +394,7 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "virtio-net-smoke",
@@ -491,7 +491,8 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-iommu-smoke",
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-wolffs-smoke"
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-fault-smoke"
 ))]
 mod nvme_driver_smoke;
 #[cfg(any(
@@ -499,9 +500,27 @@ mod nvme_driver_smoke;
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-iommu-smoke",
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-wolffs-smoke"
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-fault-smoke"
 ))]
 mod nvme_layout;
+// The NVMe fault proof drives the driver's error paths with faults the
+// host injects; it owns the NVMe function as the driver proof does.
+#[cfg(all(
+    feature = "nvme-fault-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-fault-smoke must be built without the other NVMe, PCI and IOMMU proofs: it owns the NVMe function and its bus mastering");
 #[cfg(feature = "nvme-iommu-smoke")]
 mod nvme_iommu_smoke;
 // The VT-d translation proof shared by the NVMe and AHCI drivers (ADR-0395).
@@ -2143,6 +2162,11 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "ahci-driver-smoke")]
     if !ahci_driver_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_AHCI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-fault-smoke")]
+    if !nvme_driver_smoke::verify_faults(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_NVME_FAULT_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "ahci-fault-smoke")]

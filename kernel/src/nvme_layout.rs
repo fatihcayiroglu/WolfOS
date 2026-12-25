@@ -540,7 +540,7 @@ pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
 /// validator writes and checks the same pattern in the disk image.
 #[cfg(any(
     test,
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-iommu-smoke",
     feature = "nvme-msix-ap-smoke",
 ))]
@@ -550,7 +550,7 @@ pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
 
 #[cfg(any(
     test,
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-iommu-smoke",
     feature = "nvme-msix-ap-smoke",
 ))]

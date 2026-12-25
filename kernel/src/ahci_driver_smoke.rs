@@ -805,18 +805,6 @@ mod faults {
         pub(super) reads_after: u32,
     }
 
-    /// Say where the driver is and wait for the host's byte.
-    fn ack(stage: &str, byte: u8) -> Result<(), &'static str> {
-        serial::write_fmt(format_args!("WOLFOS_AHCI_FAULT stage={stage}\n"));
-        for _ in 0..1_000_000_000u32 {
-            if let Some(got) = serial::read_byte_nonblocking() {
-                return if got == byte { Ok(()) } else { Err("unexpected_host_ack") };
-            }
-            core::hint::spin_loop();
-        }
-        Err("host_ack_timeout")
-    }
-
     /// The first sector, which the host patterned, read into DATA_A.
     fn good_read(p: &mut Port, reason: &'static str) -> Result<(), &'static str> {
         p.frames.page(DATA_A).fill(MARK);
@@ -858,7 +846,7 @@ mod faults {
         // A command that never completes: the host holds the read back.
         // The driver gives up, stops the command engine, and must not
         // touch the buffer until the HBA is reset.
-        ack("hold", b'H')?;
+        serial::await_host("WOLFOS_AHCI_FAULT stage=hold", b'H')?;
         p.frames.page(DATA_A).fill(MARK);
         let timeout = match p.one(0, layout::ATA_READ_DMA_EXT, 0, 1, Some((DATA_A, 0))) {
             Ok(()) => return Err("held_read_completed"),
@@ -868,7 +856,7 @@ mod faults {
             return Err("held_read_reported_an_error");
         }
         let stopped = read32(p.register(layout::PX_CMD)) & layout::CMD_CR == 0;
-        ack("timed_out", b'L')?;
+        serial::await_host("WOLFOS_AHCI_FAULT stage=timed_out", b'L')?;
         // The host has let the read go. Whatever it does now lands in a
         // buffer the driver has not reused.
         for _ in 0..SETTLE_SPINS {
