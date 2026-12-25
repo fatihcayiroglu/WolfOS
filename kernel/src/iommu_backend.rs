@@ -27,6 +27,7 @@ const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
 const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_BYTES: usize = 32;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTES_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_DTE_BYTES;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMAND_BYTES: usize = 16;
