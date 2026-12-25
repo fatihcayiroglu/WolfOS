@@ -668,12 +668,6 @@ mod user_file_io;
 // (tests/data_file_io_contract.rs) builds it.
 #[cfg(feature = "user-file-io-smoke")]
 mod user_file_io_smoke;
-#[cfg(feature = "user-file-io-smoke")]
-mod app_permissions;
-#[cfg(any(feature = "smp-address-space-retirement-smoke", feature = "p3-ring3-event-wait-hardware-smoke", any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-fx-smoke", any(feature = "kernel-stack-lease-smoke", any(feature = "user-context-smoke", any(feature = "process-table-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))))))))]
-mod process_lifecycle;
-#[cfg(any(feature = "user-elf-run-smoke", feature = "user-process-smoke", feature = "user-copy-smoke", feature = "user-file-io-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "smp-address-space-retirement-smoke", feature = "p3-ring3-event-wait-hardware-smoke", any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-fx-smoke", any(feature = "kernel-stack-lease-smoke", any(feature = "process-table-smoke", feature = "user-context-smoke")))))))]
-mod process_table;
 #[cfg(any(feature = "smp-address-space-retirement-smoke", feature = "process-table-smoke", any(feature = "p3-ring3-four-elf-preflight-smoke", feature = "p2-handoff-preflight-smoke", any(feature = "kernel-stack-lease-smoke", feature = "user-context-smoke"))))]
 mod user_context_bank;
 #[cfg(feature = "user-context-smoke")]
@@ -692,10 +686,19 @@ mod high_half_stack_arena;
 mod high_half_stack_arena_smoke;
 #[cfg(feature = "process-table-smoke")]
 mod process_table_smoke;
-#[cfg(any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
-mod ramfs;
-#[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
-mod vfs;
+// The lock the user-program stages keep their process table in (ADR-0379).
+#[cfg(any(
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
+mod process_table_cell;
+// Ring-3 pixel snapshots into the desktop presentation model.
+#[cfg(feature = "user-surface-copy-hardware-smoke")]
+mod virtio_gpu_user_surface_copy;
 #[cfg(feature = "user-vfs-smoke")]
 mod vfs_smoke;
 #[cfg(feature = "user-ramfs-smoke")]
@@ -704,8 +707,6 @@ mod pci;
 mod display_driver_policy;
 mod driver_security;
 mod driver_boot_admission;
-#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
-mod display_mode_policy;
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_scale;
 // WolfTerminal core and its renderer: the desktop's terminal window, and
@@ -730,46 +731,19 @@ mod desktop_terminal_smoke;
 mod desktop_terminal_live;
 #[cfg(feature = "usb-desktop-terminal-smoke")]
 mod usb_boot_hid;
-#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
-mod display_mode_catalog;
-#[cfg(test)]
-mod display_multi_connector;
 #[cfg(any(test, feature = "qemu-qxl-rom-smoke"))]
 mod qxl_rom_contract;
 #[cfg(feature = "qemu-qxl-rom-smoke")]
 mod qxl_rom_live;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-mod display_mode_transaction;
 mod hpet_clock;
-#[cfg(any(
-    test,
-    feature = "qemu-virtio-gpu-display-info-smoke",
-    feature = "qemu-surface-reap-pmm-smoke",
-    feature = "user-surface-copy-hardware-smoke",
-    feature = "user-surface-exit-smoke",
-    feature = "user-surface-ud-retire-smoke",
-    feature = "user-surface-pf-retire-smoke",
-    feature = "user-surface-fault-recovery-smoke",
-))]
-mod virtio_gpu_desktop_wire;
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-mod display_edid_base;
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-mod display_edid_cta;
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-mod virtio_gpu_edid_wire;
 #[cfg(feature = "qemu-virtio-gpu-edid-live-smoke")]
 mod virtio_gpu_edid_live_contract;
-#[cfg(feature = "qemu-virtio-gpu-resource2d-smoke")]
-mod virtio_gpu_resource2d_contract;
 #[cfg(feature = "qemu-virtio-gpu-attach-backing-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 mod virtio_gpu_backing_contract;
 #[cfg(feature = "qemu-virtio-gpu-transfer2d-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 mod virtio_gpu_transfer2d_contract;
-#[cfg(feature = "qemu-virtio-gpu-scanout-live-smoke")]
-mod virtio_gpu_scanout_contract;
 #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
 mod virtio_gpu_pci_caps;
 #[cfg(feature = "qemu-virtio-gpu-bars-smoke")]
@@ -799,8 +773,6 @@ mod virtio_gpu_bank1_tx;
 mod virtio_gpu_feature_neg_contract;
 #[cfg(feature = "qemu-virtio-gpu-negotiate-smoke")]
 mod virtio_gpu_feature_neg;
-#[cfg(feature = "qemu-virtio-gpu-controlq-ro-smoke")]
-mod virtio_gpu_controlq_ro_contract;
 #[cfg(feature = "qemu-virtio-gpu-controlq-ro-smoke")]
 mod virtio_gpu_controlq_ro;
 #[cfg(feature = "qemu-virtio-gpu-controlq-pmm-smoke")]
@@ -1068,20 +1040,9 @@ mod user_yield_switch_smoke;
 mod user_saved_frame_ledger;
 // Generation-safe N-task policy is shared by Ring3 IRQ smoke and standalone
 // context-preflight flavors. It never performs hardware state transitions.
-#[cfg(any(feature = "p2-ring3-timer-nonyield-smoke",
-          feature = "p2-ring3-timer-preempt-smoke",
-          feature = "p3-ring3-event-wait-hardware-smoke",
-          feature = "p2-handoff-preflight-smoke",
-          feature = "kernel-stack-lease-smoke",
-          feature = "user-context-smoke",
-          feature = "process-table-smoke",
-          feature = "smp-address-space-retirement-smoke"))]
-mod ring3_runqueue;
 // A no-heap event registration/notification gate for the isolated real
 // two-ELF WAIT/SIGNAL QEMU feature. The caller must serialize it against
 // BSP interrupts and independently authenticate producer provenance.
-#[cfg(feature = "p3-ring3-event-wait-hardware-smoke")]
-mod ring3_event_wait_gate;
 // Only the real four-user BSP QEMU IRQ acceptance uses this EOI audit;
 // legacy two-user and simulated policy paths are left unchanged.
 #[cfg(feature = "p3-ring3-four-elf-live-smoke")]
@@ -1264,6 +1225,14 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "exception-smoke")]
     interrupts::trigger_invalid_opcode();
 
+    // A fault-injection flavor ends its boot at the fault: its handler
+    // reports and halts, so the rest of `kmain` is unreachable there by
+    // design. `expect` fails the build's warning gate if that ever stops
+    // being true.
+    #[cfg_attr(
+        feature = "exception-smoke",
+        expect(unreachable_code, reason = "the #UD smoke ends its boot at the fault")
+    )]
     let hhdm_offset = HHDM_REQUEST.response().map(|response| response.offset);
     // ADR-0180: the page under the BSP's #DF IST stack leaves the live
     // mapping before anything can overflow that stack.
@@ -1319,6 +1288,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         bsp_stack::overflow::run();
     }
 
+    #[cfg_attr(
+        any(feature = "bsp-stack-guard-overflow-smoke", feature = "bsp-ist-guard-overflow-smoke"),
+        expect(unreachable_code, reason = "the overflow smokes end their boot at the #DF")
+    )]
     let Some(memmap) = MEMMAP_REQUEST.response() else {
         serial::write_line("WOLFOS_ERROR: memory map unavailable");
         halt_forever();
@@ -1594,7 +1567,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
                         let desktop_fb = FRAMEBUFFER_REQUEST
                             .response()
                             .and_then(|response| response.framebuffers().first())
-                            .map(|fb| virtio_gpu_desktop_wire::Framebuffer {
+                            .map(|fb| wolfos_model::virtio_gpu_desktop_wire::Framebuffer {
                                 address: fb.address() as usize as u64,
                                 width: fb.width as u32,
                                 height: fb.height as u32,
@@ -1604,9 +1577,9 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
                                 green_shift: u32::from(fb.green_mask_shift),
                                 blue_shift: u32::from(fb.blue_mask_shift),
                             })
-                            .unwrap_or(virtio_gpu_desktop_wire::Framebuffer::NONE);
+                            .unwrap_or(wolfos_model::virtio_gpu_desktop_wire::Framebuffer::NONE);
                         #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-                        let desktop_fb = virtio_gpu_desktop_wire::Framebuffer::NONE;
+                        let desktop_fb = wolfos_model::virtio_gpu_desktop_wire::Framebuffer::NONE;
                         // The confirmation window is enforced by the guest's own
                         // validated clock, not by the peer that answers it.
                         #[cfg(feature = "qemu-virtio-gpu-desktop-scanout-smoke")]
@@ -1718,7 +1691,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     }
 
 
-
+    #[cfg_attr(
+        feature = "paging-fault-smoke",
+        expect(unreachable_code, reason = "the paging smoke ends its boot at the #PF")
+    )]
     let Some(fb_response) = FRAMEBUFFER_REQUEST.response() else {
         serial::write_line("WOLFOS_ERROR: framebuffer unavailable");
         halt_forever();

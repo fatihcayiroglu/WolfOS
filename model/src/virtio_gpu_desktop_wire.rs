@@ -12,50 +12,28 @@
 
 #[path = "virtio_gpu_damage.rs"]
 pub mod damage;
-// Each scene is compiled for the stages that draw it (ADR-0374): windows
-// from the window move on, opaque windows for occlusion only.
-#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 #[path = "virtio_gpu_window_scene.rs"]
 pub mod window_scene;
-#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 #[path = "virtio_gpu_opaque_scene.rs"]
 pub mod opaque_scene;
-#[cfg(not(feature = "qemu-virtio-gpu-display-info-smoke"))]
 #[path = "virtio_gpu_surface_pixels.rs"]
 pub mod surface_pixels;
-#[cfg(not(feature = "qemu-virtio-gpu-display-info-smoke"))]
 #[path = "virtio_gpu_surface_ledger.rs"]
 pub mod surface_ledger;
-// The production process registry is feature-gated; never force it into
-// ordinary GPU/boot flavors merely by compiling this pure contract.
-#[cfg(any(test, feature = "process-table-smoke", feature = "user-copy-smoke", any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke")))]
 #[path = "virtio_gpu_surface_process_bridge.rs"]
 pub mod surface_process_bridge;
-// User virtual-memory snapshots remain isolated from normal boot.
-#[cfg(any(test, feature = "user-copy-smoke"))]
-#[path = "virtio_gpu_user_surface_copy.rs"]
-pub mod user_surface_copy;
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const WIDTH: u32 = 1024;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const HEIGHT: u32 = 768;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const BYTES_PER_PIXEL: u32 = 4;
 /// One scanline of a 1024-pixel B8G8R8X8 row. The backing page index of a
 /// row is therefore exactly its y coordinate.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const ROW_BYTES: usize = (WIDTH as usize) * (BYTES_PER_PIXEL as usize);
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const RESOURCE_BYTES: usize = ROW_BYTES * (HEIGHT as usize);
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const PAGES: usize = RESOURCE_BYTES / 4096;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const FRAME_BYTES: u64 = 4096;
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const BAND_ROWS: u32 = 64;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const BANDS: usize = (HEIGHT / BAND_ROWS) as usize;
 
 // ---- second native scanout geometry -------------------------------------
@@ -67,86 +45,43 @@ pub const BANDS: usize = (HEIGHT / BAND_ROWS) as usize;
 // Any other width would make the transfer window and the resource layout
 // disagree, and a silently resampled or re-strided image is precisely what
 // the host digest is there to catch.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const ALT_WIDTH: u32 = WIDTH;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const ALT_HEIGHT: u32 = 384;
 /// Scanlines above this row are the only ones a 1024x384 presentation can
 /// overwrite, so restoring the desktop re-uploads exactly these bands.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const ALT_BANDS: usize = (ALT_HEIGHT / BAND_ROWS) as usize;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-#[cfg(any(
-    test,
-    all(
-        any(
-            feature = "qemu-surface-reap-pmm-smoke",
-            feature = "qemu-virtio-gpu-display-info-smoke",
-            feature = "user-surface-copy-hardware-smoke",
-            feature = "user-surface-exit-smoke",
-            feature = "user-surface-fault-recovery-smoke",
-            feature = "user-surface-pf-retire-smoke",
-            feature = "user-surface-ud-retire-smoke",
-        ),
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const ALT_PAGES: usize = ALT_HEIGHT as usize;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const REQUEST_LIMIT: usize = 4096;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const ATTACH_HEADER_BYTES: usize = 32;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const ENTRY_BYTES: usize = 16;
 /// ATTACH_BACKING carries every entry inside ONE page-sized control request.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const MAX_ENTRIES: usize = (REQUEST_LIMIT - ATTACH_HEADER_BYTES) / ENTRY_BYTES;
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CMD_RESOURCE_UNREF: u32 = 0x0102;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CMD_SET_SCANOUT: u32 = 0x0103;
-#[cfg(test)]
 pub const CMD_RESOURCE_FLUSH: u32 = 0x0104;
-#[cfg(test)]
 pub const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const FLAG_FENCE: u32 = 1;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const FORMAT_B8G8R8X8_UNORM: u32 = 2;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const SCANOUT_ID: u32 = 0;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const RESOURCE_ID: u32 = 1;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CREATE_BYTES: usize = 40;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const RECT_BYTES: usize = 48;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const TRANSFER_BYTES: usize = 56;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const DETACH_BYTES: usize = 32;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const UNREF_BYTES: usize = 32;
 
 /// Standard xRGB8888 channel placement. The attestation digest maps the
 /// guest's memory bytes to canonical RGB, so any other layout would make the
 /// host comparison meaningless and is refused instead of guessed.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const RED_SHIFT: u32 = 16;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const GREEN_SHIFT: u32 = 8;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const BLUE_SHIFT: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub enum Error {
     InvalidResource,
     InvalidFence,
@@ -163,7 +98,6 @@ pub enum Error {
 /// The real framebuffer the driver is allowed to present. Field values come
 /// from the bootloader response and are re-validated here, never trusted.
 #[derive(Clone, Copy)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 pub struct Framebuffer {
     pub address: u64,
     pub width: u32,
@@ -175,9 +109,7 @@ pub struct Framebuffer {
     pub blue_shift: u32,
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 impl Framebuffer {
-    #[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
     pub const NONE: Self = Self {
         address: 0,
         width: 0,
@@ -191,7 +123,6 @@ impl Framebuffer {
 
     /// Exactly one geometry is presented: 1024x768 xRGB8888 with a pitch
     /// covering a full row. Anything else must be refused, not resampled.
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub fn supported(&self) -> Result<(), Error> {
         if self.address == 0
             || self.address % 4 != 0
@@ -215,7 +146,6 @@ impl Framebuffer {
     }
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn header(command: u32, fence: u64, bytes: &mut [u8]) -> Result<(), Error> {
     if fence == 0 {
         return Err(Error::InvalidFence);
@@ -229,7 +159,6 @@ fn header(command: u32, fence: u64, bytes: &mut [u8]) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn create(fence: u64) -> Result<[u8; CREATE_BYTES], Error> {
     let mut bytes = [0u8; CREATE_BYTES];
     header(CMD_RESOURCE_CREATE_2D, fence, &mut bytes)?;
@@ -242,7 +171,6 @@ pub fn create(fence: u64) -> Result<[u8; CREATE_BYTES], Error> {
 
 /// `(y, rows, byte offset)` of one transfer band. The bands cover the whole
 /// resource exactly once: no gap, no overlap, no out-of-bounds rectangle.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn band(index: usize) -> Result<(u32, u32, u64), Error> {
     if index >= BANDS {
         return Err(Error::InvalidBand);
@@ -261,7 +189,6 @@ pub fn band(index: usize) -> Result<(u32, u32, u64), Error> {
     Ok((y, rows, offset))
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn damage_error(err: damage::Error) -> Error {
     match err {
         damage::Error::InvalidFence => Error::InvalidFence,
@@ -269,14 +196,12 @@ fn damage_error(err: damage::Error) -> Error {
     }
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn damage_rect(x: u32, y: u32, width: u32, height: u32) -> Result<damage::Rect, Error> {
     damage::Rect::checked(x, y, width, height).map_err(damage_error)
 }
 
 /// A partial-row damage command uses the full resource stride, not the
 /// cropped scanout width. The caller must fence the completion before flush.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn damage_transfer(x: u32, y: u32, width: u32, height: u32, fence: u64)
     -> Result<[u8; TRANSFER_BYTES], Error>
 {
@@ -285,7 +210,6 @@ pub fn damage_transfer(x: u32, y: u32, width: u32, height: u32, fence: u64)
 }
 
 /// The matching exact rectangle to flush after a fenced transfer.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn damage_flush(x: u32, y: u32, width: u32, height: u32, fence: u64)
     -> Result<[u8; RECT_BYTES], Error>
 {
@@ -293,7 +217,6 @@ pub fn damage_flush(x: u32, y: u32, width: u32, height: u32, fence: u64)
         .map_err(damage_error)
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn transfer(index: usize, fence: u64) -> Result<[u8; TRANSFER_BYTES], Error> {
     let (y, rows, offset) = band(index)?;
     let bytes = damage_transfer(0, y, WIDTH, rows, fence)?;
@@ -303,7 +226,6 @@ pub fn transfer(index: usize, fence: u64) -> Result<[u8; TRANSFER_BYTES], Error>
     Ok(bytes)
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn set_scanout(fence: u64) -> Result<[u8; RECT_BYTES], Error> {
     let mut bytes = [0u8; RECT_BYTES];
     header(CMD_SET_SCANOUT, fence, &mut bytes)?;
@@ -314,14 +236,12 @@ pub fn set_scanout(fence: u64) -> Result<[u8; RECT_BYTES], Error> {
     Ok(bytes)
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn flush(fence: u64) -> Result<[u8; RECT_BYTES], Error> {
     damage_flush(0, 0, WIDTH, HEIGHT, fence)
 }
 
 /// `(y, rows, byte offset)` of one 1024x384 transfer band. Same stride as the
 /// full desktop, so the whole band is a contiguous run of resource pages.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn alt_band(index: usize) -> Result<(u32, u32, u64), Error> {
     if index >= ALT_BANDS {
         return Err(Error::InvalidBand);
@@ -340,7 +260,6 @@ pub fn alt_band(index: usize) -> Result<(u32, u32, u64), Error> {
     Ok((y, rows, offset))
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn alt_transfer(index: usize, fence: u64) -> Result<[u8; TRANSFER_BYTES], Error> {
     let (y, rows, offset) = alt_band(index)?;
     let bytes = damage_transfer(0, y, ALT_WIDTH, rows, fence)?;
@@ -350,7 +269,6 @@ pub fn alt_transfer(index: usize, fence: u64) -> Result<[u8; TRANSFER_BYTES], Er
     Ok(bytes)
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn alt_set_scanout(fence: u64) -> Result<[u8; RECT_BYTES], Error> {
     let mut bytes = [0u8; RECT_BYTES];
     header(CMD_SET_SCANOUT, fence, &mut bytes)?;
@@ -361,12 +279,10 @@ pub fn alt_set_scanout(fence: u64) -> Result<[u8; RECT_BYTES], Error> {
     Ok(bytes)
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn alt_flush(fence: u64) -> Result<[u8; RECT_BYTES], Error> {
     damage_flush(0, 0, ALT_WIDTH, ALT_HEIGHT, fence)
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn detach(fence: u64) -> Result<[u8; DETACH_BYTES], Error> {
     let mut bytes = [0u8; DETACH_BYTES];
     header(CMD_RESOURCE_DETACH_BACKING, fence, &mut bytes)?;
@@ -374,7 +290,6 @@ pub fn detach(fence: u64) -> Result<[u8; DETACH_BYTES], Error> {
     Ok(bytes)
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn unref(fence: u64) -> Result<[u8; UNREF_BYTES], Error> {
     let mut bytes = [0u8; UNREF_BYTES];
     header(CMD_RESOURCE_UNREF, fence, &mut bytes)?;
@@ -383,7 +298,6 @@ pub fn unref(fence: u64) -> Result<[u8; UNREF_BYTES], Error> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub struct AttachPlan {
     pub len: usize,
     pub entries: usize,
@@ -396,7 +310,6 @@ pub struct AttachPlan {
 /// bytes `i*4096..(i+1)*4096`. Runs are only merged when the *pixel* order
 /// and the physical order agree, so a fragmented allocation still maps every
 /// resource byte to the page that really contains it.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn attach(addrs: &[u64], out: &mut [u8], fence: u64) -> Result<AttachPlan, Error> {
     if addrs.len() != PAGES {
         return Err(Error::ExtentMismatch);
@@ -457,7 +370,6 @@ pub fn attach(addrs: &[u64], out: &mut [u8], fence: u64) -> Result<AttachPlan, E
 /// Deterministic desktop-wide test image in canonical RGB order.
 /// Every pixel differs from its left, right, upper and lower neighbour, so a
 /// stride error, row shift, band overlap or channel swap cannot survive.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn pixel_rgb(x: u32, y: u32) -> [u8; 3] {
     [
         (x.wrapping_mul(3).wrapping_add(y.wrapping_mul(7)).wrapping_add(29) & 0xff) as u8,
@@ -467,7 +379,6 @@ pub fn pixel_rgb(x: u32, y: u32) -> [u8; 3] {
 }
 
 /// The exact 32-bit xRGB8888 word the driver stores in real framebuffer VRAM.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn pixel_word(x: u32, y: u32) -> u32 {
     let [r, g, b] = pixel_rgb(x, y);
     ((r as u32) << RED_SHIFT) | ((g as u32) << GREEN_SHIFT) | (b as u32) << BLUE_SHIFT
@@ -476,7 +387,6 @@ pub fn pixel_word(x: u32, y: u32) -> u32 {
 /// The 1024x384 image. It must be visually different from the desktop image at
 /// the very same coordinate, so a device that kept showing the old scanout (or
 /// a host that compared the wrong capture) cannot pass the digest check.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn alt_pixel_rgb(x: u32, y: u32) -> [u8; 3] {
     [
         255u8.wrapping_sub((x.wrapping_mul(5).wrapping_add(y.wrapping_mul(3)).wrapping_add(11) & 0xff) as u8),
@@ -485,7 +395,6 @@ pub fn alt_pixel_rgb(x: u32, y: u32) -> [u8; 3] {
     ]
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn alt_pixel_word(x: u32, y: u32) -> u32 {
     let [r, g, b] = alt_pixel_rgb(x, y);
     ((r as u32) << RED_SHIFT) | ((g as u32) << GREEN_SHIFT) | (b as u32) << BLUE_SHIFT

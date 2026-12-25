@@ -65,13 +65,11 @@ pub fn verify(s:Snapshot)->Result<Layout,Error>{
     }
     Ok(proposed)
 }
-#[cfg(any(test, feature = "qemu-virtio-gpu-controlq-pmm-smoke"))]
 fn separate(a:u64,alen:u64,b:u64,blen:u64)->bool {
     let Some(aend)=a.checked_add(alen) else {return false;};
     let Some(bend)=b.checked_add(blen) else {return false;};
     aend<=b || bend<=a
 }
-#[cfg(any(test, feature = "qemu-virtio-gpu-controlq-pmm-smoke"))]
 pub fn validate_future_regions(l:Layout,desc:u64,avail:u64,used:u64)->Result<(),Error>{
     if desc==0 || avail==0 || used==0 {return Err(Error::NullAddress);}
     if [desc,avail,used].iter().any(|a| *a%PAGE_BYTES!=0) {

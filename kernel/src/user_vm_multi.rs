@@ -9,11 +9,10 @@
 //! ALL 2048 entries, including every unused PT leaf and the high half.
 //! This is not a general multi-PT VMM, a runnable CR3, or Ring 3 execution.
 
-use crate::elf64_preflight::ElfError;
-// Only the shadow-VM proof builds and audits the tables here; the ELF run
-// flavors use the binding types alone.
+// Only the shadow-VM proof builds and audits the tables here, so it alone
+// reports their errors; the ELF run flavors use the page type alone.
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
-use crate::elf64_preflight::{preflight, ImagePlan, PAGE_BYTES, USER_MIN, USER_END};
+use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_MIN, USER_END};
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 use crate::elf64_page_image::{audit_materialized_batch, audit_zeroed_stack, PageAuditError, PAGE_SIZE};
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
@@ -37,6 +36,7 @@ pub struct UserPage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub enum MultiError {
     EmptyOrOversized,
     InvalidPhysicalFrame,
@@ -133,6 +133,7 @@ fn expected(table: usize, index: usize, indices: Indices,
 /// No extra user virtual pages, permission upgrades, frame/table aliases
 /// or cross-PT roots are accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub enum ElfBindingError {
     Image(ElfError),
     TooManyPages,

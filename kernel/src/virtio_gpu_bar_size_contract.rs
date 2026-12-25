@@ -2,17 +2,30 @@
 //! Pure functions here never touch PCI config, map MMIO, allocate DMA or
 //! authorize a real device driver; caller must restore all probe writes.
 
-// Shared pure contract for the VirtIO and QXL BAR-size stages; not
-// every variant is constructed in every feature flavor.
-#[allow(dead_code)]
+// Shared pure contract for the VirtIO and QXL BAR-size stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarKind { Io, Memory32, Memory64 }
 impl BarKind {
     pub const fn label(self) -> &'static str {
         match self { Self::Io=>"io", Self::Memory32=>"mem32", Self::Memory64=>"mem64" }
     }
+
+    /// The kind a BAR's low dword declares (PCI Local Bus 3.0, 6.2.5.1):
+    /// bit 0 set is I/O space; otherwise bits 2:1 are 00 for a 32-bit and
+    /// 10 for a 64-bit memory BAR. 01 and 11 are reserved. The VirtIO
+    /// stage gets its kinds from the capability walk instead.
+    #[cfg(any(test, feature = "qemu-qxl-rom-smoke"))]
+    pub const fn from_low(low: u32) -> Option<Self> {
+        if low & 1 == 1 {
+            return Some(Self::Io);
+        }
+        match (low >> 1) & 3 {
+            0 => Some(Self::Memory32),
+            2 => Some(Self::Memory64),
+            _ => None,
+        }
+    }
 }
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError { BadType, BadSize, BadAlignment, OutsideAperture, Overflow }
 
@@ -60,6 +73,15 @@ pub fn validate_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bar_kind_follows_the_low_dword_type_bits() {
+        assert_eq!(BarKind::from_low(0xfebd_1000), Some(BarKind::Memory32));
+        assert_eq!(BarKind::from_low(0xfebd_1008), Some(BarKind::Memory32));
+        assert_eq!(BarKind::from_low(0xfe00_000c), Some(BarKind::Memory64));
+        assert_eq!(BarKind::from_low(0x0000_c041), Some(BarKind::Io));
+        assert_eq!(BarKind::from_low(0xfebd_1002), None);
+        assert_eq!(BarKind::from_low(0xfebd_1006), None);
+    }
     #[test]
     fn decode_io_mask() {
         assert_eq!(aperture_size(BarKind::Io,0xffff_ff01,0),Ok(256));

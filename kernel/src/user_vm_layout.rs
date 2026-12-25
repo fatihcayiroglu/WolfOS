@@ -24,8 +24,18 @@ const PHYSICAL_END: u64 = 1 << 52;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootError {
-    UnalignedVirtual, OutOfUserRange, InvalidPhysicalFrame,
-    AliasedFrame, WriteExecute, DirtyDestination, MismatchedLayout,
+    UnalignedVirtual,
+    OutOfUserRange,
+    #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+    InvalidPhysicalFrame,
+    #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+    AliasedFrame,
+    #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+    WriteExecute,
+    #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+    DirtyDestination,
+    #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+    MismatchedLayout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

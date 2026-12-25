@@ -12,10 +12,14 @@
 //! the process page tables and data frames, and forbid remap/reap throughout
 //! the complete copy and composition. No GPU command is submitted here.
 
-use super::damage::Rect;
-use super::surface_ledger::{Error as LedgerError, SurfaceLedger};
-use super::surface_pixels::{CompositionReport, Error as PixelError, Identity, SurfacePixels};
-use super::surface_process_bridge::{self, Error as BridgeError};
+use wolfos_model::process_lifecycle::ProcessState;
+use wolfos_model::process_table::ProcessTable;
+use wolfos_model::virtio_gpu_desktop_wire::damage::Rect;
+use wolfos_model::virtio_gpu_desktop_wire::surface_ledger::{Error as LedgerError, SurfaceLedger};
+use wolfos_model::virtio_gpu_desktop_wire::surface_pixels::{
+    CompositionReport, Error as PixelError, Identity, SurfacePixels,
+};
+use wolfos_model::virtio_gpu_desktop_wire::surface_process_bridge::{self, Error as BridgeError};
 
 #[cfg(test)]
 #[path = "user_copy.rs"]
@@ -24,15 +28,6 @@ mod standalone_copy;
 use standalone_copy::{self as user_copy, CopyError};
 #[cfg(not(test))]
 use crate::user_copy::{self, CopyError};
-
-#[cfg(test)]
-use super::surface_process_bridge::standalone_registry::ProcessTable;
-#[cfg(test)]
-use super::surface_process_bridge::standalone_registry::standalone_process::ProcessState;
-#[cfg(not(test))]
-use crate::process_table::ProcessTable;
-#[cfg(not(test))]
-use crate::process_lifecycle::ProcessState;
 
 /// Bounded pixel snapshot. With xRGB8888, at most one 256-byte syscall-sized
 /// copy can be made for each of the two immutable source surfaces.

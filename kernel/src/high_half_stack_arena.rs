@@ -75,9 +75,23 @@ fn at(slot: usize) -> usize { slot * (STACK_PAGES+2) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArenaError {
-    BadRoot, BadFrame, DuplicateFrame, DuplicatePid, Capacity,
-    RootOccupied, DirtyTables, MissingPid, StaleHandle,
-    Published, NotPublished, BadTable, BadGuard, WrongLeaf, Busy,
+    BadRoot,
+    BadFrame,
+    DuplicateFrame,
+    DuplicatePid,
+    Capacity,
+    RootOccupied,
+    DirtyTables,
+    MissingPid,
+    #[cfg(any(test, feature = "high-half-stack-arena-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"))]
+    StaleHandle,
+    Published,
+    NotPublished,
+    BadTable,
+    BadGuard,
+    WrongLeaf,
+    #[cfg(any(test, feature = "high-half-stack-arena-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"))]
+    Busy,
     GenerationExhausted,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

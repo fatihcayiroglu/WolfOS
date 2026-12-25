@@ -247,9 +247,9 @@ fn prove(hhdm: u64, frames: &[u64; FRAME_TOTAL]) -> bool {
         ];
         let stack_backing = BackingPage { virtual_address: STACK,
             physical_frame: frames[7], bytes: &*fourth };
-        if user_image_admission::audit_hhdm_backings(
+        if !user_image_admission::hhdm_backings_match(
             hhdm, &file_backings, stack_backing,
-        ).is_err() || user_image_admission::audit_staged_image(
+        ) || user_image_admission::audit_staged_image(
             &file, STACK, [frames[0], frames[1], frames[2], frames[3]],
             &pages, root, pdpt, pd, pt,
             &file_backings, stack_backing,
@@ -433,9 +433,9 @@ fn prove_two_pt(hhdm: u64, frames: &[u64; FRAME_TOTAL]) -> bool {
             root, pdpt, pd, pt0, pt1,
             &file_backings, stack_backing,
         ) == Ok(layout)
-            && user_image_admission::audit_hhdm_backings(
+            && user_image_admission::hhdm_backings_match(
                 hhdm, &file_backings, stack_backing,
-            ).is_ok();
+            );
 
         if !ready || !admission_tamper_denied
             || user_image_admission::audit_two_pt_staged_image(
@@ -606,9 +606,9 @@ fn prove_relocated_two_pt(hhdm: u64, frames: &[u64; FRAME_TOTAL]) -> bool {
             &file, slot, table_frames, &pages,
             root, pdpt, pd, pt0, pt1, &files, stack,
         ) == Ok(layout)
-            && user_image_admission::audit_hhdm_backings(
+            && user_image_admission::hhdm_backings_match(
                 hhdm, &files, stack,
-            ).is_ok();
+            );
         if !admitted || !rejected || root[0] != 0
             || root[slot] & (kernel_half_shadow::PTE_USER | 1)
                 != (kernel_half_shadow::PTE_USER | 1)

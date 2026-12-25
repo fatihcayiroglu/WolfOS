@@ -17,19 +17,17 @@ use x86_64::{PhysAddr,VirtAddr};
 use crate::{
     pci,pmm,serial,
     virtio_gpu_mmio_contract as mmio,
-    virtio_gpu_controlq_ro_contract as queue,
     virtio_gpu_transport_preflight_contract as off,
     virtio_gpu_notify_contract as notify,
-    virtio_gpu_display_info_contract as display,
-};
+    virtio_gpu_display_info_contract as display};
+use wolfos_model::virtio_gpu_controlq_ro_contract as queue;
 
 #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
-use crate::{
-    virtio_gpu_edid_wire as edid,virtio_gpu_edid_live_contract as live,
-    display_mode_policy as mode_policy,
-};
+use crate::{virtio_gpu_edid_live_contract as live};
+#[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
+use wolfos_model::{virtio_gpu_edid_wire as edid, display_mode_policy as mode_policy};
 #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
-use crate::virtio_gpu_resource2d_contract as resource;
+use wolfos_model::virtio_gpu_resource2d_contract as resource;
 #[cfg(feature="qemu-virtio-gpu-attach-backing-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 use crate::virtio_gpu_backing_contract as backing;
@@ -37,33 +35,47 @@ use crate::virtio_gpu_backing_contract as backing;
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 use crate::virtio_gpu_transfer2d_contract as transfer;
 #[cfg(feature="qemu-virtio-gpu-scanout-live-smoke")]
-use crate::virtio_gpu_scanout_contract as scanout;
+use wolfos_model::virtio_gpu_scanout_contract as scanout;
 #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
 #[derive(Clone,Copy)]
 struct EdidProof{
     size:u32,modes:usize,width:u32,height:u32,refresh_millihz:u32,
-    monitor: crate::display_edid_base::MonitorIdentity,
+    monitor: wolfos_model::display_edid_base::MonitorIdentity,
     base_edid: [u8; crate::display_scale::EDID_BYTES],
     // Every advertised connector geometry, retained only so the display mode
-    // catalog can prove each one is refused without host-verified GPU proof.
-    geometries:[(u32,u32);crate::display_mode_catalog::MAX_CATALOG_ENTRIES],
+    // catalog can prove each one is refused without host-verified GPU proof;
+    // kept only where that catalog stage runs.
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+    geometries:[(u32,u32);wolfos_model::display_mode_catalog::MAX_CATALOG_ENTRIES],
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
     geometry_len:usize,
 }
 /// Real driver observations handed to the display mode catalog stage. None of
 /// these fields is GPU timing evidence by itself; the catalog grades each one.
+/// Built for the two stages that grade them: the desktop catalog reads the
+/// device geometry and EDID refresh, the native catalog also every EDID mode.
 #[derive(Clone,Copy)]
-#[allow(dead_code)]
+#[cfg(any(feature="qemu-virtio-gpu-native-rollback-smoke",feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
 struct CatalogFacts{
     device_width:u32, device_height:u32,
-    edid_mode_count:usize, edid_refresh_millihz:u32,
-    edid_geometries:[(u32,u32);crate::display_mode_catalog::MAX_CATALOG_ENTRIES],
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+    edid_mode_count:usize,
+    edid_refresh_millihz:u32,
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+    edid_geometries:[(u32,u32);wolfos_model::display_mode_catalog::MAX_CATALOG_ENTRIES],
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
     edid_geometry_len:usize,
 }
+#[cfg(any(feature="qemu-virtio-gpu-native-rollback-smoke",feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
 impl CatalogFacts{
-    #[cfg(any(test, feature = "qemu-virtio-gpu-resource2d-smoke"))]
     const EMPTY:Self=Self{
-        device_width:0,device_height:0,edid_mode_count:0,edid_refresh_millihz:0,
-        edid_geometries:[(0,0);crate::display_mode_catalog::MAX_CATALOG_ENTRIES],
+        device_width:0,device_height:0,
+        #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+        edid_mode_count:0,
+        edid_refresh_millihz:0,
+        #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+        edid_geometries:[(0,0);wolfos_model::display_mode_catalog::MAX_CATALOG_ENTRIES],
+        #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
         edid_geometry_len:0,
     };
 }
@@ -146,8 +158,11 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
     for m in verified.modes(){
         if m.preferred{preferred=*m;break;}
     }
-    let mut geometries=[(0u32,0u32);crate::display_mode_catalog::MAX_CATALOG_ENTRIES];
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+    let mut geometries=[(0u32,0u32);wolfos_model::display_mode_catalog::MAX_CATALOG_ENTRIES];
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
     let mut geometry_len=0usize;
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
     for m in verified.modes().iter().copied(){
         if geometry_len==geometries.len(){return Err("edid_geometry_overflow");}
         geometries[geometry_len]=(m.width,m.height);
@@ -163,7 +178,10 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
         size,modes:verified.modes().len(),width:preferred.width,
         height:preferred.height,refresh_millihz:preferred.refresh_millihz,
         monitor: verified.monitor(),
-        geometries,geometry_len,
+        #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+        geometries,
+        #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
+        geometry_len,
     })
 }
 
@@ -372,7 +390,7 @@ const REEXPANDED_NONCE:u64=0x574f_4158_0003;
 /// transfer, wrong stride or swapped channel order cannot match.
 #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
 fn source_digest(width:u32,height:u32)->Result<u32,&'static str>{
-    use crate::display_mode_catalog::rgb_digest;
+    use wolfos_model::display_mode_catalog::rgb_digest;
     let byte=|index:usize|->Result<u8,&'static str>{
         let page=index/transfer::PAGE_BYTES;
         if page>=transfer::BACKING_PAGES{return Err("source_index");}
@@ -456,7 +474,7 @@ fn settle_display(){
           feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn await_host_attestation(
     token:u8,nonce:u64,width:u32,height:u32,digest:u32,
-)->Result<crate::display_mode_catalog::Attestation,&'static str>{
+)->Result<wolfos_model::display_mode_catalog::Attestation,&'static str>{
     #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
     settle_display();
     let stale=drain_stale_input();
@@ -466,7 +484,7 @@ fn await_host_attestation(
             stale,token as char
         ));
     }
-    use crate::display_mode_catalog::{
+    use wolfos_model::display_mode_catalog::{
         StageChallenge,MAX_REPLY_BYTES,decode_attestation_reply,
     };
     let challenge=StageChallenge::new(token,nonce,width,height,digest)
@@ -492,7 +510,7 @@ fn await_host_attestation(
         // A verdict line that shows up after the window closed is a late
         // decision, not evidence about pixels; it must not be mistaken for the
         // attestation this stage is waiting for.
-        if len>1&&crate::display_mode_catalog::is_elapsed_verdict_line(&line[..len])&&late<MAX_LATE_VERDICTS{
+        if len>1&&wolfos_model::display_mode_catalog::is_elapsed_verdict_line(&line[..len])&&late<MAX_LATE_VERDICTS{
             late+=1;
             serial::write_fmt(format_args!(
                 "WOLFOS_GPU_STALE_REPLY_DROPPED lines={} late_verdict=1 before_stage_token={}\n",
@@ -608,8 +626,8 @@ enum Image{Desktop,Reduced}
 #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
 impl Image{
     const fn height(self)->u32{
-        match self{Self::Desktop=>crate::virtio_gpu_desktop_wire::HEIGHT,
-                   Self::Reduced=>crate::virtio_gpu_desktop_wire::ALT_HEIGHT}
+        match self{Self::Desktop=>wolfos_model::virtio_gpu_desktop_wire::HEIGHT,
+                   Self::Reduced=>wolfos_model::virtio_gpu_desktop_wire::ALT_HEIGHT}
     }
     #[cfg(any(
         test,
@@ -619,16 +637,16 @@ impl Image{
         ),
     ))]
     const fn bands(self)->usize{
-        match self{Self::Desktop=>crate::virtio_gpu_desktop_wire::BANDS,
-                   Self::Reduced=>crate::virtio_gpu_desktop_wire::ALT_BANDS}
+        match self{Self::Desktop=>wolfos_model::virtio_gpu_desktop_wire::BANDS,
+                   Self::Reduced=>wolfos_model::virtio_gpu_desktop_wire::ALT_BANDS}
     }
     fn rgb(self,x:u32,y:u32)->[u8;3]{
-        use crate::virtio_gpu_desktop_wire as desk;
+        use wolfos_model::virtio_gpu_desktop_wire as desk;
         match self{Self::Desktop=>desk::pixel_rgb(x,y),
                    Self::Reduced=>desk::alt_pixel_rgb(x,y)}
     }
     fn word(self,x:u32,y:u32)->u32{
-        use crate::virtio_gpu_desktop_wire as desk;
+        use wolfos_model::virtio_gpu_desktop_wire as desk;
         match self{Self::Desktop=>desk::pixel_word(x,y),
                    Self::Reduced=>desk::alt_pixel_word(x,y)}
     }
@@ -640,9 +658,9 @@ impl Image{
 /// intended image, so a copy bug cannot become a self-consistent wrong frame.
 #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
 fn stage_image(
-    fb:&crate::virtio_gpu_desktop_wire::Framebuffer,vas:&[u64;FRAMES],image:Image,
+    fb:&wolfos_model::virtio_gpu_desktop_wire::Framebuffer,vas:&[u64;FRAMES],image:Image,
 )->Result<u32,&'static str>{
-    use crate::virtio_gpu_desktop_wire as desk;
+    use wolfos_model::virtio_gpu_desktop_wire as desk;
     let height=image.height();
     let base=fb.address as *mut u8;
     for y in 0..height{
@@ -665,7 +683,7 @@ fn stage_image(
     }
     fence(Ordering::SeqCst);
     let digest=page_digest(vas,height);
-    if digest!=crate::display_mode_catalog::rgb_digest(
+    if digest!=wolfos_model::display_mode_catalog::rgb_digest(
         desk::WIDTH,height,&|x,y| image.rgb(x,y)
     ){
         return Err("framebuffer_copy_mismatch");
@@ -677,8 +695,8 @@ fn stage_image(
 /// device will read. Row stride is one page, so row y lives in page y.
 #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
 fn page_digest(vas:&[u64;FRAMES],height:u32)->u32{
-    use crate::virtio_gpu_desktop_wire as desk;
-    crate::display_mode_catalog::rgb_digest(
+    use wolfos_model::virtio_gpu_desktop_wire as desk;
+    wolfos_model::display_mode_catalog::rgb_digest(
         desk::WIDTH,height,
         &|x,y|{
             let page=vas[5+y as usize] as *const u8;
@@ -700,7 +718,7 @@ fn upload_bands(
     vas:&[u64;FRAMES],frames:&[u64;FRAMES],notify_port:u64,selected:u16,
     first:u16,bands:usize,image:Image,fence_base:u64,
 )->Result<u16,&'static str>{
-    use crate::virtio_gpu_desktop_wire as desk;
+    use wolfos_model::virtio_gpu_desktop_wire as desk;
     let mut next=first;
     for band in 0..bands{
         let request_fence=fence_base+band as u64;
@@ -717,12 +735,12 @@ fn upload_bands(
 
 #[cfg(feature="qemu-virtio-gpu-damage-live-smoke")]
 fn paint_partial_damage(
-    fb:&crate::virtio_gpu_desktop_wire::Framebuffer,
+    fb:&wolfos_model::virtio_gpu_desktop_wire::Framebuffer,
     vas:&[u64;FRAMES],
-    rect:crate::virtio_gpu_desktop_wire::damage::Rect,
+    rect:wolfos_model::virtio_gpu_desktop_wire::damage::Rect,
     altered:bool,
 )->Result<(),&'static str>{
-    use crate::virtio_gpu_desktop_wire as desk;
+    use wolfos_model::virtio_gpu_desktop_wire as desk;
     fb.supported().map_err(|_|"damage_framebuffer")?;
     // A partial change MUST retain the full 4096-byte row stride. Do not
     // repaint the rest of the row, any other backing page, or another frame.
@@ -758,8 +776,8 @@ fn paint_partial_damage(
 /// cannot clear pending damage and therefore cannot authorize resource reuse.
 #[cfg(feature="qemu-virtio-gpu-damage-live-smoke")]
 fn commit_partial_damage(
-    tracker:&mut crate::virtio_gpu_desktop_wire::damage::DamageTracker,
-    rect:crate::virtio_gpu_desktop_wire::damage::Rect,
+    tracker:&mut wolfos_model::virtio_gpu_desktop_wire::damage::DamageTracker,
+    rect:wolfos_model::virtio_gpu_desktop_wire::damage::Rect,
     vas:&[u64;FRAMES],frames:&[u64;FRAMES],notify_port:u64,selected:u16,
     first:u16,transfer_fence:u64,flush_fence:u64,
 )->Result<u16,&'static str>{
@@ -786,11 +804,11 @@ fn commit_partial_damage(
 #[cfg(feature="qemu-virtio-gpu-two-dirty-rects-smoke")]
 fn submit_two_dirty_regions(
     vas:&[u64;FRAMES],frames:&[u64;FRAMES],notify_port:u64,selected:u16,
-    mut next:u16,first:crate::virtio_gpu_desktop_wire::damage::Rect,
-    second:crate::virtio_gpu_desktop_wire::damage::Rect,
+    mut next:u16,first:wolfos_model::virtio_gpu_desktop_wire::damage::Rect,
+    second:wolfos_model::virtio_gpu_desktop_wire::damage::Rect,
     fence_base:u64,
 )->Result<u16,&'static str>{
-    use crate::virtio_gpu_desktop_wire::damage::DamageQueue;
+    use wolfos_model::virtio_gpu_desktop_wire::damage::DamageQueue;
     let mut queue=DamageQueue::<2>::new();
     queue.push(first).map_err(|_|"multi_queue_first")?;
     queue.push(second).map_err(|_|"multi_queue_second")?;
@@ -817,12 +835,12 @@ fn submit_two_dirty_regions(
 /// A 32-bit pixel is never read-modify-written from host VGA state.
 #[cfg(feature="qemu-virtio-gpu-opaque-occlusion-smoke")]
 fn paint_opaque_region(
-    fb:&crate::virtio_gpu_desktop_wire::Framebuffer,
+    fb:&wolfos_model::virtio_gpu_desktop_wire::Framebuffer,
     vas:&[u64;FRAMES],
-    rect:crate::virtio_gpu_desktop_wire::damage::Rect,
+    rect:wolfos_model::virtio_gpu_desktop_wire::damage::Rect,
     rgb_mask:u32,
 )->Result<(),&'static str>{
-    use crate::virtio_gpu_desktop_wire as desk;
+    use wolfos_model::virtio_gpu_desktop_wire as desk;
     fb.supported().map_err(|_|"occlusion_framebuffer")?;
     for y in rect.y..rect.y+rect.height{
         let row=vas[5+y as usize] as *mut u8;
@@ -853,9 +871,9 @@ fn paint_opaque_region(
 #[cfg(feature="qemu-virtio-gpu-opaque-occlusion-smoke")]
 fn submit_opaque_dirty(
     vas:&[u64;FRAMES],frames:&[u64;FRAMES],notify_port:u64,selected:u16,
-    next:u16,rect:crate::virtio_gpu_desktop_wire::damage::Rect,base:u64,
+    next:u16,rect:wolfos_model::virtio_gpu_desktop_wire::damage::Rect,base:u64,
 )->Result<u16,&'static str>{
-    let mut damage=crate::virtio_gpu_desktop_wire::damage::DamageTracker::new();
+    let mut damage=wolfos_model::virtio_gpu_desktop_wire::damage::DamageTracker::new();
     commit_partial_damage(&mut damage,rect,vas,frames,notify_port,
                           selected,next,base+1,base+2)
 }
@@ -878,7 +896,7 @@ fn query_display_now(
             display::CMD_GET_DISPLAY_INFO.to_le()
         );
         (request_ptr.add(4) as *mut u32).write_volatile(
-            crate::virtio_gpu_desktop_wire::FLAG_FENCE.to_le());
+            wolfos_model::virtio_gpu_desktop_wire::FLAG_FENCE.to_le());
         (request_ptr.add(8) as *mut u64).write_volatile(TX_READBACK_FENCE.to_le());
         let desc=vas[0] as *mut Desc;
         desc.write_volatile(Desc{
@@ -926,7 +944,7 @@ fn query_display_now(
 /// graded against, plus -- only inside the window -- the attestation itself.
 /// The guest never invents the elapsed number.
 #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
-use crate::display_mode_catalog::Attestation;
+use wolfos_model::display_mode_catalog::Attestation;
 
 /// Who measured the elapsed time that ended the window. A deadline the peer
 /// alone measures is not a deadline, so this is carried in the evidence.
@@ -1013,7 +1031,7 @@ fn read_reply(capture:&mut [u8])->Result<usize,&'static str>{
 fn await_stage_verdict(
     token:u8,nonce:u64,width:u32,height:u32,digest:u32,
 )->Result<StageVerdict,&'static str>{
-    use crate::display_mode_catalog::{
+    use wolfos_model::display_mode_catalog::{
         StageChallenge,MAX_REPLY_BYTES,decode_attestation_reply,CONFIRM_WINDOW_MS,
     };
     let challenge=StageChallenge::new(token,nonce,width,height,digest)
@@ -1121,12 +1139,12 @@ pub(crate) struct DesktopEvidence{
 #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
 fn present_desktop(
     vas:&[u64;FRAMES],frames:&[u64;FRAMES],notify_port:u64,selected:u16,
-    fb:&crate::virtio_gpu_desktop_wire::Framebuffer,facts:CatalogFacts,
+    fb:&wolfos_model::virtio_gpu_desktop_wire::Framebuffer,facts:CatalogFacts,
 )->Result<DesktopEvidence,&'static str>{
-    use crate::virtio_gpu_desktop_wire as desk;
-    use crate::display_mode_catalog::{ModeCatalog,ModeEntry,RefreshEvidence};
-    use crate::display_mode_policy::{RefreshChoice,ResolutionChoice,UserChoice};
-    use crate::display_mode_transaction::ModeChangeTransaction;
+    use wolfos_model::virtio_gpu_desktop_wire as desk;
+    use wolfos_model::display_mode_catalog::{ModeCatalog,ModeEntry,RefreshEvidence};
+    use wolfos_model::display_mode_policy::{RefreshChoice,ResolutionChoice,UserChoice};
+    use wolfos_model::display_mode_transaction::ModeChangeTransaction;
     const CREATE_FENCE:u64=0x574f_4c46_4444_4352;
     const ATTACH_FENCE:u64=0x574f_4c46_4444_4154;
     const SET_FENCE:u64=0x574f_4c46_4444_5343;
@@ -1375,7 +1393,7 @@ fn present_desktop(
     }
     // 3. The catalog only ever contains what the host proved. The device's own
     //    GET_DISPLAY_INFO geometry and the EDID refresh stay refused.
-    let selection=crate::display_mode_catalog::prove_desktop_selection(
+    let selection=wolfos_model::display_mode_catalog::prove_desktop_selection(
         DESKTOP_GENERATION,0,desktop,Some(reduced),
         Some((facts.device_width,facts.device_height)),
         facts.edid_refresh_millihz,
@@ -1564,9 +1582,9 @@ fn present_desktop(
 #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
 fn verify_mode_catalog(
     vas:&[u64;FRAMES],facts:CatalogFacts,
-    attestations:&[Option<crate::display_mode_catalog::Attestation>;3],
+    attestations:&[Option<wolfos_model::display_mode_catalog::Attestation>;3],
 )->Result<(),&'static str>{
-    use crate::display_mode_catalog::{
+    use wolfos_model::display_mode_catalog::{
         CatalogError,ModeCatalog,ModeEntry,RefreshEvidence,
     };
     const GENERATION:u64=1;
@@ -1681,7 +1699,7 @@ fn verify_mode_catalog(
         facts.edid_mode_count,edid_refused,
         CatalogError::RefreshNotProgrammable.label(),
         CatalogError::DeviceDidNotApply.label(),
-        crate::display_mode_catalog::CONFIRM_WINDOW_MS,before,after
+        wolfos_model::display_mode_catalog::CONFIRM_WINDOW_MS,before,after
     ));
     Ok(())
 }
@@ -1697,7 +1715,7 @@ fn verify_mode_catalog(
 ))]
 fn query_resource2d(
     vas:&[u64;FRAMES], frames:&[u64;FRAMES], notify_port:u64, selected:u16,
-    _facts:CatalogFacts,
+    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")] facts:CatalogFacts,
 ) -> Result<(),&'static str> {
     const CREATE_FENCE:u64=0x574f_4c46_3244_4352;
     const UNREF_FENCE:u64=0x574f_4c46_3244_5552;
@@ -1823,7 +1841,7 @@ fn query_resource2d(
                 )?);
                 // Pure-policy catalog evidence: refuses every EDID-only and
                 // device-reported geometry, and must not alter the display.
-                verify_mode_catalog(vas,_facts,&attestations)?;
+                verify_mode_catalog(vas,facts,&attestations)?;
                 await_host_capture("refused",b'F')?;
             }
             let clear=scanout::disable(true,CLEAR_FENCE)
@@ -1878,7 +1896,7 @@ const SLOT:u64=0x0000_4000_0000_b000;
 // Desktop scanout pins a real 3 MiB resource: 5 controlq pages plus the 768
 // backing pages that hold the framebuffer rows.
 #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
-const FRAMES:usize=5+crate::virtio_gpu_desktop_wire::PAGES;
+const FRAMES:usize=5+wolfos_model::virtio_gpu_desktop_wire::PAGES;
 #[cfg(all(feature="qemu-virtio-gpu-attach-backing-smoke",
           not(feature="qemu-virtio-gpu-desktop-scanout-smoke")))]
 const FRAMES:usize=9;
@@ -1926,7 +1944,7 @@ fn owned_frames_valid(l:queue::Layout,f:&[u64;FRAMES])->bool{
 pub fn verify(hhdm:u64,entries:&[&Entry],
     common:pci::QemuBarWindow,
     cap:pci::QemuNotifyWindow, layout:queue::Layout,
-    fb:&crate::virtio_gpu_desktop_wire::Framebuffer)->bool{
+    fb:&wolfos_model::virtio_gpu_desktop_wire::Framebuffer)->bool{
     #[cfg(not(feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
     let _=fb;
     let mut witness=[0u64;FRAMES];
@@ -2246,13 +2264,17 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                     "WOLFOS_VIRTIO_GPU_SCANOUT_FAIL stage=disabled_scanout"
                                 );
                             } else {
+                            #[cfg(any(feature="qemu-virtio-gpu-native-rollback-smoke",feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
                             let facts=match (display_info.as_ref(),edid_info.as_ref()){
                                 (Some(display),Some(edid))=>CatalogFacts{
                                     device_width:display.width,
                                     device_height:display.height,
+                                    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
                                     edid_mode_count:edid.modes,
                                     edid_refresh_millihz:edid.refresh_millihz,
+                                    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
                                     edid_geometries:edid.geometries,
+                                    #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
                                     edid_geometry_len:edid.geometry_len,
                                 },
                                 _=>CatalogFacts::EMPTY,
@@ -2279,9 +2301,9 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                     evidence.second_width,evidence.second_height,
                                     evidence.device_claim,
                                     evidence.edid_millihz,
-                                    crate::display_mode_catalog::CatalogError::
+                                    wolfos_model::display_mode_catalog::CatalogError::
                                         RefreshNotProgrammable.label(),
-                                    crate::display_mode_catalog::CatalogError::
+                                    wolfos_model::display_mode_catalog::CatalogError::
                                         NoSelectableMode.label()
                                 ));
                                 serial::write_fmt(format_args!(
@@ -2298,8 +2320,13 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                 ));
                             });
                             #[cfg(not(feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
+                            #[cfg(feature="qemu-virtio-gpu-native-rollback-smoke")]
                             let outcome=query_resource2d(
                                 &vas,&frames,port,layout.selected,facts
+                            );
+                            #[cfg(not(any(feature="qemu-virtio-gpu-desktop-scanout-smoke",feature="qemu-virtio-gpu-native-rollback-smoke")))]
+                            let outcome=query_resource2d(
+                                &vas,&frames,port,layout.selected
                             );
                             match outcome {
                                 Ok(())=>resource_done=true,
@@ -2312,7 +2339,7 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                         // the absence of evidence unstated.
                                         serial::write_fmt(format_args!(
                                             "WOLFOS_VIRTIO_GPU_DESKTOP_CATALOG_FAIL stage={e} entries=0 selectable=0 mode={}\n",
-                                            crate::display_mode_catalog::CatalogError::
+                                            wolfos_model::display_mode_catalog::CatalogError::
                                                 NoSelectableMode.label()
                                         ));
                                         serial::write_fmt(format_args!(

@@ -3,8 +3,6 @@
 //! four-level page-table copies as `user_file_io_contract.rs`.
 #[path = "../kernel/src/user_copy.rs"]
 mod user_copy;
-#[path = "../kernel/src/vfs.rs"]
-mod vfs;
 #[path = "../kernel/src/user_file_io.rs"]
 mod user_file_io;
 #[path = "../kernel/src/vfs_data.rs"]
@@ -14,7 +12,7 @@ mod data_file_io;
 
 use data_file_io::{errno, with_data, DataFiles};
 use user_file_io::*;
-use vfs::Vfs;
+use wolfos_model::vfs::Vfs;
 use vfs_data::wolffs::{format, IoError};
 use vfs_data::{DataError, DataMount, Disk, FsError, Mode};
 

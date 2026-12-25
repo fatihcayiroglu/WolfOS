@@ -2,63 +2,14 @@
 //! QEMU-only 64x64 probe: no backing attachment, set-scanout or mode writes.
 //! All commands are bounded and require a real used-ring completion/fence.
 
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const CMD_RESOURCE_UNREF: u32 = 0x0102;
 pub const RESP_OK_NODATA: u32 = 0x1100;
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const FORMAT_B8G8R8X8_UNORM: u32 = 2;
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const CREATE_BYTES: usize = 40;
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const UNREF_BYTES: usize = 32;
 pub const RESPONSE_BYTES: usize = 24;
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const MAX_PROBE_SIDE: u32 = 64;
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const RESOURCE_ID: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,26 +28,12 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub struct Request {
     pub bytes: [u8; CREATE_BYTES],
     pub len: usize,
     pub fence: u64,
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 fn header(command: u32, fence: u64) -> Result<[u8; CREATE_BYTES], Error> {
     if fence == 0 { return Err(Error::InvalidFence); }
     let mut out = [0u8; CREATE_BYTES];
@@ -106,13 +43,6 @@ fn header(command: u32, fence: u64) -> Result<[u8; CREATE_BYTES], Error> {
     Ok(out)
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub fn create(resource: u32, width: u32, height: u32, fence: u64)
     -> Result<Request, Error>
 {
@@ -128,13 +58,6 @@ pub fn create(resource: u32, width: u32, height: u32, fence: u64)
     Ok(Request { bytes, len: CREATE_BYTES, fence })
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub fn unref(resource: u32, created_acknowledged: bool, fence: u64)
     -> Result<Request, Error>
 {
@@ -165,67 +88,23 @@ fn u64le(data: &[u8], at: usize) -> u64 {
 }
 
 /// Highest controlq command index the bounded 64x64 probes may ever reach.
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
 pub const PROBE_MAX_INDEX: u16 = 14;
 /// Highest controlq index of the real desktop presentation (21 commands), the
 /// second-geometry discovery (8), the transactional change (8 + readback) and,
 /// when the confirmation window really elapsed, the verified rollback (8).
 /// 46 is the worst case; anything above it is not a legal desktop command.
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-desktop-scanout-smoke",
-        not(feature = "qemu-virtio-gpu-damage-live-smoke"),
-    ),
-))]
 pub const DESKTOP_MAX_INDEX: u16 = 46;
 /// 32x32 changed and restored: two fenced transfer/flush pairs (four extra).
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-damage-live-smoke",
-        not(feature = "qemu-virtio-gpu-two-dirty-rects-smoke"),
-    ),
-))]
 pub const DAMAGE_LIVE_MAX_INDEX: u16 = 50;
 /// Two disjoint dirty rectangles + exact restoration: 8 fenced commands.
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-two-dirty-rects-smoke",
-        not(feature = "qemu-virtio-gpu-window-move-smoke"),
-    ),
-))]
 pub const TWO_DIRTY_MAX_INDEX: u16 = 58;
 /// Three two-window surface states, 12 additional distinct fenced commands.
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-window-move-smoke",
-        not(feature = "qemu-virtio-gpu-opaque-occlusion-smoke"),
-    ),
-))]
 pub const WINDOW_MOVE_MAX_INDEX: u16 = 70;
 /// Five opaque z-order frames, 7 bounded transfer+flush pairs.
-#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 pub const OPAQUE_OCCLUSION_MAX_INDEX: u16 = 84;
 
 /// A sent request or plausible 24-byte DMA buffer is never completion.
 /// Require exact used idx/head/len plus the echoed nonzero request fence.
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-resource2d-smoke",
-        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
-    ),
-))]
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn validate_completion(
     expected_index: u16, used_index: u16, used_id: u32, used_len: u32,
     response: &[u8], expected_fence: u64,

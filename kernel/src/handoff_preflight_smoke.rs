@@ -9,12 +9,11 @@ use crate::{
         GuardedArena,PT_ENTRIES,OWNED as ARENA_FRAMES,
         PAGE,BASE,ROOT_INDEX,
     },
-    process_table::ProcessTable,process_lifecycle::ProcessState,
     user_context_bank::{UserContextBank,KernelStack},
     user_syscall_abi::UserSyscallFrame,
     user_fx_bank::{FxImage,UserFxBank},fx_state,
-    interrupts,kernel_half_shadow,pmm,serial,
-};
+    interrupts,kernel_half_shadow,pmm,serial};
+use wolfos_model::{process_table::ProcessTable, process_lifecycle::ProcessState};
 const PIDS:usize=2;
 const PROCESS_PAGES:usize=7;
 const ALL_PAGES:usize=ARENA_FRAMES+PIDS*PROCESS_PAGES;

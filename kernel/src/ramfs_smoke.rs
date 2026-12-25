@@ -12,7 +12,8 @@
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::{ramfs::{FileInfo, FsError, RamFs, MAX_FILE_BYTES}, serial};
+use crate::serial;
+use wolfos_model::ramfs::{FileInfo, FsError, RamFs, MAX_FILE_BYTES};
 
 const CAP: usize = MAX_FILE_BYTES;
 const FILES: usize = 2;

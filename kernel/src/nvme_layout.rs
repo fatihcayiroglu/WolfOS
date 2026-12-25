@@ -9,6 +9,8 @@
 
 /// Controller register offsets inside BAR0.
 pub const REG_CAP: usize = 0x00;
+/// Read only by the proofs that report the controller's version.
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 pub const REG_VS: usize = 0x08;
 pub const REG_INTMS: usize = 0x0c;
 #[cfg(test)]

@@ -19,8 +19,8 @@
 //! operation is checked again by the table that owns it.
 #[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop))]
 use crate::user_copy::{self, MAX_COPY};
-use crate::vfs::{Mode, Vfs, VfsError, MAX_OPEN};
-pub use crate::vfs::Descriptor;
+use wolfos_model::vfs::{Mode, Vfs, VfsError, MAX_OPEN};
+pub use wolfos_model::vfs::Descriptor;
 
 pub const SYS_OPEN_RO: u64 = 6;
 pub const SYS_READ: u64 = 7;

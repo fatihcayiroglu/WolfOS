@@ -10,14 +10,14 @@
 use core::{arch::asm,cell::UnsafeCell};
 #[cfg(any(feature = "p2-ring3-timer-preempt-smoke",
           feature = "p3-ring3-event-wait-hardware-smoke"))]
-use crate::ring3_runqueue::{Handle as RunHandle,Ring3RunQueue,State as RrState};
+use wolfos_model::ring3_runqueue::{Handle as RunHandle,Ring3RunQueue,State as RrState};
 #[cfg(feature = "p3-ring3-event-wait-hardware-smoke")]
-use crate::ring3_event_wait_gate::{
+use wolfos_model::ring3_event_wait_gate::{
     Commit as EventCommit, Delivery as EventDelivery,
     EventToken, EventWaitGate,
 };
 #[cfg(feature="p3-ring3-irq-event-wake-smoke")]
-use crate::ring3_event_wait_gate::{BspIrqEventBridge, IrqEventTotals};
+use wolfos_model::ring3_event_wait_gate::{BspIrqEventBridge, IrqEventTotals};
 #[cfg(feature="p3-ring3-four-elf-live-smoke")]
 use crate::ring3_irq_eoi_ledger::Ring3IrqEoiLedger;
 use x86_64::{VirtAddr,instructions::{interrupts as cpu_interrupts,tlb},
@@ -31,13 +31,12 @@ use crate::{
 use crate::{
     elf64_preflight::preflight,elf64_page_image::{materialize,PAGE_SIZE},
     high_half_stack_arena::{Stack,ROOT_INDEX,BASE,PAGE},
-    process_table::ProcessTable,process_lifecycle::ProcessState,
     user_syscall_abi::{self,UserSyscallFrame},
     user_ring_entry::{self,Ring3Entry},
     user_fx_bank::{FxImage,FxHandle},
     user_saved_frame_ledger::{Binding as SavedBinding,SavedFrameLedger},
-    fx_state,kernel_half_shadow,interrupts,pmm,serial,
-};
+    fx_state,kernel_half_shadow,interrupts,pmm,serial};
+use wolfos_model::{process_table::ProcessTable, process_lifecycle::ProcessState};
 #[cfg(any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
 use crate::user_irq_preempt_contract::{self,Evidence};
 
@@ -1452,7 +1451,7 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(
         let saved_frame_before=s.frames[0];
         let fx_before=s.fx.active_pid();
         if s.event_gate.signal(&mut s.rr,ticket,f.registers.rdi)
-                !=Err(crate::ring3_event_wait_gate::Error::WrongEvent)
+                !=Err(wolfos_model::ring3_event_wait_gate::Error::WrongEvent)
             || s.rr!=queue_before
             || s.event_gate!=gate_before
             || s.processes.snapshot(1)!=blocked_before

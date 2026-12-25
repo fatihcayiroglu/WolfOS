@@ -61,9 +61,10 @@ pub(crate) fn prove(width: u64, height: u64, pitch: u64, pointer: *mut u8) -> bo
     ) {
         Ok(played) => played,
         Err(error) => {
+            let (layer, cause) = error.cause();
             serial::write_fmt(format_args!(
-                "WOLFOS_DESKTOP_TERMINAL_FAIL stage=play error={:?}\n",
-                error
+                "WOLFOS_DESKTOP_TERMINAL_FAIL stage=play layer={} error={:?}\n",
+                layer, cause
             ));
             return false;
         }

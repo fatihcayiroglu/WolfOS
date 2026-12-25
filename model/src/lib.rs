@@ -1,0 +1,42 @@
+//! WolfOS models: pure, allocation-free state machines, ledgers, wire
+//! contracts and policies that the kernel's stages check their evidence
+//! against (ADR-0379).
+//!
+//! Nothing here touches hardware: no MMIO, port I/O, inline assembly,
+//! page tables, interrupts or global state. The kernel owns every runtime
+//! piece, including the locks around these models, and builds the models it
+//! needs from this one copy. Every model is built here whole and tested on
+//! the host, whatever subset a single kernel stage uses.
+// Host tests build with std, as the files did when each was its own test crate.
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
+// Ring-3 processes: ownership, the multi-resident table, the ready queue
+// and the event wait gate built on them.
+pub mod process_lifecycle;
+pub mod process_table;
+pub mod ring3_event_wait_gate;
+pub mod ring3_runqueue;
+
+// Display selection: policy, EDID parsing, verified mode catalogs and
+// mode-change transactions.
+pub mod display_edid_base;
+pub mod display_edid_cta;
+pub mod display_mode_catalog;
+pub mod display_mode_policy;
+pub mod display_mode_transaction;
+pub mod display_multi_connector;
+
+// VirtIO-GPU wire and completion contracts, and the desktop presentation
+// model with its damage, surface and scene parts.
+pub mod virtio_gpu_controlq_ro_contract;
+pub mod virtio_gpu_desktop_wire;
+pub mod virtio_gpu_edid_wire;
+pub mod virtio_gpu_resource2d_contract;
+pub mod virtio_gpu_scanout_contract;
+
+// Files and permissions: the RAM file system, the VFS over it and the
+// default-deny application permissions.
+pub mod app_permissions;
+pub mod ramfs;
+pub mod vfs;

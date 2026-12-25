@@ -5,7 +5,6 @@
 //! NOT a VFS, directory manager, access-control or persistent filesystem.
 
 pub const MAX_NAME: usize = 63;
-#[cfg(any(test, feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
 pub const MAX_FILE_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
@@ -97,7 +96,6 @@ impl<const N: usize, const CAP: usize> RamFs<N, CAP> {
         Ok(node)
     }
     /// Canonical path of a live generation-checked file, for security policy.
-    #[cfg(any(test, feature = "user-file-io-smoke"))]
     pub fn name(&self, id: FileId) -> Result<&str, FsError> {
         let node = self.get(id)?;
         // Node names only enter through strict ASCII path validation.

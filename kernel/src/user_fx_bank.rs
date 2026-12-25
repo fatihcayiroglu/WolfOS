@@ -67,8 +67,16 @@ impl FxImage{
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum FxError{
-    BadPid, DuplicatePid, Capacity, BadBaseline, StaleHandle,
-    ActiveSlot, NotActive, AlreadyActive, RetirementWhileActive,
+    BadPid,
+    DuplicatePid,
+    Capacity,
+    BadBaseline,
+    StaleHandle,
+    #[cfg(any(test, feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-fx-smoke"))]
+    ActiveSlot,
+    NotActive,
+    AlreadyActive,
+    RetirementWhileActive,
     GenerationOverflow,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

@@ -27,7 +27,9 @@ pub struct DisplayOne {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{
     QueueTooSmall,BadUsedIndex,BadUsedHead,BadUsedLength,
-    BadResponseType,BadResponseFlags,BadDimensions,BadEnabled,BadFence,
+    BadResponseType,BadResponseFlags,BadDimensions,BadEnabled,
+    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+    BadFence,
 }
 fn u32le(bytes:&[u8;RESPONSE_BYTES],offset:usize)->u32{
     u32::from_le_bytes([
@@ -76,7 +78,7 @@ fn check_plain_header(selected:u16,used_idx:u16,head:u32,written:u32,
 }
 // Legacy scanout-0 API retained for contract completeness and host
 // tests; the live path uses validate_all / validate_index_fenced_all.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES])->Result<DisplayOne,Error>{
     check_plain_header(selected,used_idx,head,written,response)?;
@@ -92,14 +94,14 @@ pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
 /// path consumes `primary()`/`enabled_count()`; full enumeration
 /// accessors are exercised by host contract tests until the
 /// multi-head consumer lands.
-#[allow(dead_code)]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct DisplayInfoAll{
     entries:[DisplayOne;MAX_SCANOUTS],
 }
-#[allow(dead_code)]
 impl DisplayInfoAll{
+    #[cfg(test)]
     pub fn entries(&self)->&[DisplayOne;MAX_SCANOUTS]{&self.entries}
+    #[cfg(test)]
     pub fn entry(&self,index:usize)->Option<DisplayOne>{
         self.entries.get(index).copied()
     }
@@ -107,6 +109,7 @@ impl DisplayInfoAll{
     pub fn enabled_count(&self)->usize{
         self.entries.iter().filter(|e|e.enabled==1).count()
     }
+    #[cfg(test)]
     pub fn enabled_indices(&self)->[Option<u8>;MAX_SCANOUTS]{
         let mut out=[None;MAX_SCANOUTS];
         for (i,e) in self.entries.iter().enumerate(){
@@ -127,12 +130,13 @@ fn validate_entries(response:&[u8;RESPONSE_BYTES])->Result<DisplayInfoAll,Error>
 /// Plain (unfenced) all-scanout validation with the same header gates as
 /// `validate`, applied to every entry. Consumed live by the
 /// GET_DISPLAY_INFO stage.
-#[allow(dead_code)]
 pub fn validate_all(selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES])->Result<DisplayInfoAll,Error>{
     check_plain_header(selected,used_idx,head,written,response)?;
     validate_entries(response)
 }
+// Fenced readbacks start with the desktop scanout's mode transaction.
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn u64le(bytes:&[u8;RESPONSE_BYTES],offset:usize)->u64{
     u64::from_le_bytes([
         bytes[offset],bytes[offset+1],bytes[offset+2],bytes[offset+3],
@@ -144,6 +148,7 @@ fn u64le(bytes:&[u8;RESPONSE_BYTES],offset:usize)->u64{
 /// request's own command index (not 1) and the fence must echo this request.
 /// Without that binding an old completion could be read as "the device really
 /// switched to the new geometry".
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn check_fenced_header(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,
@@ -163,7 +168,7 @@ fn check_fenced_header(
 }
 // Legacy scanout-0 API retained for contract completeness and host
 // tests; the live desktop chain uses validate_index_fenced_all.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn validate_index_fenced(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,
@@ -178,7 +183,7 @@ pub fn validate_index_fenced(
 /// `validate_index_fenced`, plus every entry validated. A mode switch
 /// readback for scanout 0 therefore cannot pass on a response whose
 /// other scanouts are malformed.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn validate_index_fenced_all(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,

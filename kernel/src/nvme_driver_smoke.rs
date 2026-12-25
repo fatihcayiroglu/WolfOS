@@ -29,7 +29,6 @@
 //! register code here, with completions reaped by an AP's interrupt handler.
 
 // Shared with the MSI-X flavor, which does not use the polled proof itself.
-#![cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 
 use core::sync::atomic::{Ordering, fence};
 // Only the polled session below maps the controller; the IOMMU and MSI-X
@@ -50,9 +49,10 @@ use limine::memmap::Entry;
 ))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::nvme_layout::{
-    self as layout, Command, Completion, ControllerIdentity, LayoutError, NamespaceIdentity,
-    PAGE_BYTES, QueuePair,
+    self as layout, Command, Completion, LayoutError, NamespaceIdentity, PAGE_BYTES, QueuePair,
 };
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+use crate::nvme_layout::ControllerIdentity;
 use crate::pci::{PciAddress, config_read_u32};
 #[cfg(any(
     test,
@@ -374,6 +374,8 @@ pub(crate) struct Evidence {
     pub(crate) version: u32,
     pub(crate) controller: ControllerIdentity,
     pub(crate) namespace: NamespaceIdentity,
+    /// Printed by the polled proof's namespace line.
+    #[cfg(any(test, feature = "nvme-driver-smoke"))]
     pub(crate) blocks_per_page: u32,
     pub(crate) tail_lba: u64,
     pub(crate) write_lba: u64,
@@ -432,12 +434,18 @@ pub(crate) fn check_pattern(
 }
 
 /// A reset, enabled and identified controller with its admin queue.
+/// The version and identity are kept for the proofs that report them, and
+/// the blocks per page for the proofs that size their own transfers; the
+/// block-device proofs use the queues and namespace only.
 pub(crate) struct Controller {
     pub(crate) regs: Regs,
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
     pub(crate) version: u32,
     pub(crate) admin: Queue,
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
     pub(crate) controller: ControllerIdentity,
     pub(crate) namespace: NamespaceIdentity,
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke"))]
     pub(crate) blocks: u32,
 }
 
@@ -457,6 +465,7 @@ pub(crate) fn bring_up(
     let regs = Regs {
         stride: caps.doorbell_stride,
     };
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
     let version = Regs::read32(layout::REG_VS);
 
     // Reset whatever firmware left running before pointing the controller
@@ -489,19 +498,31 @@ pub(crate) fn bring_up(
     admin.require(regs, "identify_controller_failed", |cid| {
         layout::identify(cid, 0, layout::CNS_CONTROLLER, identify)
     })?;
+    // Every flavor refuses a malformed identify page; only the reporting
+    // proofs keep what it says.
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
     let controller = layout::parse_controller(frames.page(IDENTIFY)).map_err(layout_error)?;
+    #[cfg(not(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+    layout::parse_controller(frames.page(IDENTIFY)).map_err(layout_error)?;
     frames.page(IDENTIFY).fill(0);
     admin.require(regs, "identify_namespace_failed", |cid| {
         layout::identify(cid, NSID, layout::CNS_NAMESPACE, identify)
     })?;
     let namespace = layout::parse_namespace(frames.page(IDENTIFY)).map_err(layout_error)?;
+    // Every flavor refuses a namespace whose blocks cannot fill the pages.
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke"))]
     let blocks = namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
+    #[cfg(not(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
+    namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
     Ok(Controller {
         regs,
+        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
         version,
         admin,
+        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
         controller,
         namespace,
+        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke"))]
         blocks,
     })
 }
@@ -773,6 +794,7 @@ pub(crate) fn run_with(
         version,
         controller,
         namespace,
+        #[cfg(any(test, feature = "nvme-driver-smoke"))]
         blocks_per_page: blocks,
         tail_lba,
         write_lba,

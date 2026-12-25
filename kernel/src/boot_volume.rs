@@ -36,7 +36,6 @@
 //! system started from as Good and raises the anti-rollback floor.
 //!
 //! No allocation: the caller supplies one scratch block.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "boot_image_check.rs"]
@@ -430,12 +429,18 @@ pub fn load_record(
         return Err(VolumeError::RecordTooSmall);
     }
     let mut copies = [[0u8; RECORD_BYTES]; 2];
+    let mut read = 0;
     for (index, copy) in copies.iter_mut().enumerate() {
         let block = &mut scratch[..size];
         // An unreadable copy counts as damaged; the other may still load.
         if dev.read(layout.record.first + index as u64, block).is_ok() {
             copy.copy_from_slice(&block[..RECORD_BYTES]);
+            read += 1;
         }
+    }
+    // With neither copy read, the disk failed, not the record.
+    if read == 0 {
+        return Err(VolumeError::RecordIo);
     }
     slots::load([&copies[0], &copies[1]]).ok_or(VolumeError::NoRecord)
 }
@@ -1300,6 +1305,39 @@ mod tests {
         assert!(disk.writes.is_empty());
         disk.bytes[RECORD.first as usize * BS + 30] ^= 1;
         assert_eq!(prepare(&mut disk), Err(VolumeError::NoRecord));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_at_all_is_an_io_failure() {
+        // Reads of both record copies fail; everything else reads.
+        struct Unreadable(Disk);
+        impl BlockDevice for Unreadable {
+            fn block_size(&self) -> usize {
+                self.0.block_size()
+            }
+            fn blocks(&self) -> u64 {
+                self.0.blocks()
+            }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+                if lba == RECORD.first || lba == RECORD.first + 1 {
+                    return Err(IoError);
+                }
+                self.0.read(lba, block)
+            }
+            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+                self.0.write(lba, block)
+            }
+        }
+        let mut unreadable = Unreadable(disk());
+        let mut scratch = [0u8; 4096];
+        assert_eq!(
+            prepare_boot_with_keys(&mut unreadable, &mut scratch, &test_keys()),
+            Err(VolumeError::RecordIo)
+        );
+        // One readable copy is still enough to boot.
+        let mut disk = disk();
+        disk.fail_read = Some(RECORD.first + 1);
+        assert!(prepare(&mut disk).is_ok());
     }
 
     #[test]

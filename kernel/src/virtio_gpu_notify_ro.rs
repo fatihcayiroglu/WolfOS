@@ -13,9 +13,9 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr,VirtAddr};
 use crate::{pci,pmm,serial,virtio_gpu_mmio_contract as mmio,
-    virtio_gpu_controlq_ro_contract as q,
     virtio_gpu_transport_preflight_contract as preflight,
     virtio_gpu_notify_contract as notify};
+use wolfos_model::virtio_gpu_controlq_ro_contract as q;
 const TEST_SLOT:u64=0x0000_4000_0000_a000;
 struct TableAllocator;
 unsafe impl FrameAllocator<Size4KiB> for TableAllocator{

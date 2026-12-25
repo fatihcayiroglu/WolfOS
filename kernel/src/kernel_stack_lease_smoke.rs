@@ -8,10 +8,9 @@ use crate::{
     kernel_stack_lease::{
         StackLeaseTable, RetirementGate, StackError, STACK_PAGES, STACK_BYTES,
     },
-    process_table::ProcessTable,
     user_context_bank::{KernelStack, UserContextBank},
-    user_syscall_abi::UserSyscallFrame,
-};
+    user_syscall_abi::UserSyscallFrame};
+use wolfos_model::process_table::ProcessTable;
 
 const USERS: usize = 2;
 const USER_FRAMES: usize = 7;

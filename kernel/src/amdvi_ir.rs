@@ -114,8 +114,8 @@ mod msi_address;
 use crate::msi_address;
 /// A compatibility-format (non-remappable) MSI to one xAPIC; the AMD-Vi
 /// smoke uses it to show that such a message is dropped by the blocking
-/// table.
-#[allow(unused_imports)]
+/// table. Host test crates that include this file may not use it.
+#[cfg_attr(test, allow(unused_imports))]
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub(crate) use msi_address::fixed_physical as compat_msi;
 /// QEMU reads the delivery mode from MSI data bits 10:8, which overlap

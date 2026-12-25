@@ -243,8 +243,13 @@ dependencies = [
  "ed25519-dalek",
  "limine",
  "sha2",
+ "wolfos-model",
  "x86_64",
 ]
+
+[[package]]
+name = "wolfos-model"
+version = "0.1.0"
 
 [[package]]
 name = "x86_64"

@@ -9,15 +9,13 @@ use crate::{
     active_address_space::ActiveAddressSpace,
     address_space_retirement::{Error, Phase},
     ring3_context_retirement::{Error as BindError, Ring3SavedBinding},
-    ring3_runqueue::{Error as QueueError, Ring3RunQueue},
-    process_table::ProcessTable,
     user_context_bank::{ContextError as FrameError, UserContextBank},
     saved_context_retirement::Error as ContextError,
     tlb_shootdown::{Error as TlbError, Round, ShootdownBarrier},
     pmm,
     pmm_frame_batch::{FrameBatch, FrameSource, ReleaseReport},
-    serial,
-};
+    serial};
+use wolfos_model::{ring3_runqueue::{Error as QueueError, Ring3RunQueue}, process_table::ProcessTable};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use limine::mp::MpInfo;

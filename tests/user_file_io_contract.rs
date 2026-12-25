@@ -2,13 +2,11 @@
 //! Keep these tests inside 'make test' before enabling a new CPL3 QEMU gate.
 #[path = "../kernel/src/user_copy.rs"]
 mod user_copy;
-#[path = "../kernel/src/vfs.rs"]
-mod vfs;
 #[path = "../kernel/src/user_file_io.rs"]
 mod user_file_io;
 
 use user_file_io::*;
-use vfs::{Mode, Vfs};
+use wolfos_model::vfs::{Mode, Vfs};
 
 const ROOT: u64 = 0x1000;
 const PATH_VA: u64 = 0x403000;
@@ -134,7 +132,7 @@ fn Vfs_is_not_exposed_as_readwrite_to_user_processes() {
     let fd = open(&mut fs, &guest, 2);
     assert!(fd > 0);
     let writer = fs.open(3, "/tmp/msg.txt", Mode::ReadWrite).unwrap();
-    assert_eq!(fs.write(2, writer, b"NO"), Err(vfs::VfsError::PermissionDenied));
+    assert_eq!(fs.write(2, writer, b"NO"), Err(wolfos_model::vfs::VfsError::PermissionDenied));
     assert_eq!(fs.close_all(2), Ok(1));
     assert_eq!(fs.close_all(3), Ok(1));
 }

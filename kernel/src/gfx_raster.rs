@@ -71,8 +71,9 @@ pub enum Cull {
     None,
     /// Discard triangles that run clockwise on screen (y grows downwards).
     /// Culling and depth testing serve 3D meshes: today the rasterizer
-    /// smoke and the host tests; the compositor draws flat quads.
-    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+    /// smoke and the host tests; the compositor draws flat quads. The
+    /// smoke culls counter-clockwise triangles only.
+    #[cfg(test)]
     Clockwise,
     #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     CounterClockwise,
@@ -80,6 +81,8 @@ pub enum Cull {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepthTest {
+    /// The compositor's flat quads; the rasterizer smoke always tests depth.
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
     Off,
     #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     Less { write: bool },
@@ -101,7 +104,8 @@ pub enum Blend {
     Replace,
     /// Premultiplied-alpha "over": `src + dst * (255 - src_alpha) / 255`
     /// per channel, rounded to nearest. A channel that is not premultiplied
-    /// (larger than its alpha) saturates at 255.
+    /// (larger than its alpha) saturates at 255. Only the compositor blends.
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
     SourceOver,
 }
 
@@ -117,7 +121,8 @@ pub enum Blend {
 ))]
 pub enum Wrap {
     Clamp,
-    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+    // No drawing path tiles a texture yet; the rasterizer tests do.
+    #[cfg(test)]
     Repeat,
 }
 
@@ -206,7 +211,7 @@ impl Texture<'_> {
         let pick = |t: i64, size: u32| {
             let texel = t.div_euclid(1 << UV_BITS);
             match self.wrap {
-                #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+                #[cfg(test)]
                 Wrap::Repeat => texel.rem_euclid(size as i64),
                 Wrap::Clamp => texel.clamp(0, size as i64 - 1),
             }
@@ -217,6 +222,14 @@ impl Texture<'_> {
 }
 
 /// `round(t / 255)` for `t` in `0..=255 * 255`, without a division.
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub fn div255(t: u32) -> u32 {
     let t = t + 128;
     (t + (t >> 8)) >> 8
@@ -240,6 +253,14 @@ pub fn modulate(a: u32, b: u32) -> u32 {
 }
 
 /// Premultiplied source over destination; see `Blend::SourceOver`.
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub fn over(src: u32, dst: u32) -> u32 {
     let keep = 255 - (src >> 24);
     let mut out = 0;
@@ -261,11 +282,15 @@ pub enum Error {
     ScissorOutside,
     CoordinateRange,
     IndexRange,
+    /// Texture errors come only from the textured draws the compositor uses.
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
     InvalidTexture,
     /// Fewer texture coordinates than vertices, or one out of range.
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
     UvRange,
-    /// Fewer perspective weights than vertices, or a zero one.
-    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+    /// Fewer perspective weights than vertices, or a zero one. Only the
+    /// host tests draw with perspective so far.
+    #[cfg(test)]
     WRange,
 }
 
@@ -374,7 +399,7 @@ fn visit(
     let [mut a, mut b, c] = *triangle;
     let mut area = edge(&a, &b, c.x as i64, c.y as i64);
     match cull {
-        #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+        #[cfg(test)]
         Cull::Clockwise if area > 0 => return,
         #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
         Cull::CounterClockwise if area < 0 => return,
@@ -633,6 +658,7 @@ fn raster(
                 stats.covered += 1;
                 let at = fragment.y as usize * pitch + fragment.x as usize;
                 let (pass, write) = match (state.depth, surface.depth.as_deref()) {
+                    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
                     (DepthTest::Off, _) => (true, false),
                     #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
                     (DepthTest::Less { write }, Some(depth)) => (fragment.z < depth[at], write),
@@ -655,6 +681,7 @@ fn raster(
                 let color = shade(*triangle, &fragment, weights, area);
                 surface.color[at] = match state.blend {
                     Blend::Replace => color,
+                    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
                     Blend::SourceOver => over(color, surface.color[at]),
                 };
                 stats.written += 1;

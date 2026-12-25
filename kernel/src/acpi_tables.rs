@@ -168,10 +168,8 @@ pub fn parse_tpm2(table: &Sdt<'_>) -> Result<Tpm2Interface, TableError> {
 }
 
 /// Fixed length of the ACPI HPET description table (IA-PC HPET 1.0a, 3.2.4).
-#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
 pub const HPET_TABLE_LEN: usize = 56;
 
-#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
 /// One event timer block as the firmware declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HpetTable {

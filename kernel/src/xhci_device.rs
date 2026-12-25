@@ -8,8 +8,6 @@
 //! USB 2.0 specification, chapter 9 (setup packets and standard
 //! descriptors). Only 32-byte contexts (HCCPARAMS1.CSZ = 0) are built.
 
-#![allow(dead_code)]
-
 pub const TRB_SETUP_STAGE: u32 = 2;
 pub const TRB_DATA_STAGE: u32 = 3;
 pub const TRB_STATUS_STAGE: u32 = 4;
@@ -18,7 +16,6 @@ pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_SHIFT: u32 = 10;
-const TRB_CYCLE: u32 = 1 << 0;
 pub const TRB_ISP: u32 = 1 << 2;
 pub const TRB_IOC: u32 = 1 << 5;
 pub const TRB_IDT: u32 = 1 << 6;
@@ -52,8 +49,8 @@ pub const MAX_DCI: u8 = 31;
 pub const CONFIGURE_DWORDS: usize = (MAX_DCI as usize + 2) * CONTEXT_BYTES / 4;
 const CERR_MAX: u32 = 3;
 
-pub const SLOT_STATE_DISABLED_OR_ENABLED: u32 = 0;
-pub const SLOT_STATE_DEFAULT: u32 = 1;
+// Slot State (xHCI 1.2, 6.2.2): 0 is Disabled/Enabled and 1 is Default.
+// Only the states this driver checks for are named.
 pub const SLOT_STATE_ADDRESSED: u32 = 2;
 pub const SLOT_STATE_CONFIGURED: u32 = 3;
 pub const EP_STATE_RUNNING: u32 = 1;
@@ -771,7 +768,9 @@ pub fn parse_boot_keyboard(report: &[u8]) -> Result<BootKeyboardReport, DeviceEr
 }
 
 /// A lower-case letter for usages 0x04..=0x1d (a..z), the only ones this
-/// layer names.
+/// layer names. The boot-keyboard proof prints them; the desktop flavors
+/// type through the keymap instead.
+#[cfg(any(test, not(feature = "usb-desktop-terminal-smoke")))]
 pub fn usage_letter(usage: u8) -> Option<char> {
     (0x04..=0x1d)
         .contains(&usage)

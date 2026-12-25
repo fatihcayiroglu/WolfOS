@@ -11,9 +11,8 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool,Ordering};
 use crate::{
-    serial, vfs::{Mode,Vfs,VfsError},
-    ramfs::{FsError, MAX_FILE_BYTES},
-};
+    serial};
+use wolfos_model::{vfs::{Mode,Vfs,VfsError}, ramfs::{FsError, MAX_FILE_BYTES}};
 
 const ELF_PATH: &str = "/bin/hello.elf";
 const TMP_PATH: &str = "/tmp/session.log";
