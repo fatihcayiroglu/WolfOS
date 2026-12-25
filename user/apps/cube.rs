@@ -4,7 +4,7 @@
 //! The cube's six faces are twelve TRIANGLE3D commands through a rotation
 //! MATRIX and a VIEW, with the depth buffer on, shaded by a WolfIR
 //! program compiled with WolfShader: a checkered texture lit by each
-//! face's brightness. Space pauses, Q or the close button quits; it prints
+//! face's brightness, mixed correctly for perspective. Space pauses, Q or the close button quits; it prints
 //! how many frames it drew and exits 0.
 #![no_std]
 #![no_main]
@@ -59,6 +59,9 @@ fn frame(list: &mut Gfx, program: &[u8], turn: usize) {
         *texel = if (i / 4 + i % 4) % 2 == 0 { 0xff4a_90d9 } else { 0xffe8_e8f0 };
     }
     list.reset().clear(0x0016_1a24).depth(true).texture(0, 4, 4, &checks).shader(program);
+    // The checks keep their shape in perspective, and a face that reaches
+    // past the eye would be cut, not lost (ADR-0380).
+    list.raster(wolfos::RASTER_CLIP | wolfos::RASTER_PERSPECTIVE);
     list.matrix(matrix(turn, turn / 2 + 8)).view(120, 104, 150);
     for (corners, light) in FACES {
         let colour = light << 16 | light << 8 | light;

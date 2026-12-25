@@ -326,7 +326,21 @@ impl Gfx {
         if self.room(7) { self.put(&[12]).put(&cx.to_le_bytes()).put(&cy.to_le_bytes()).put(&focal.to_le_bytes()); }
         self
     }
+    /// ADR-0380: how triangles are drawn from now on, `RASTER_*` flags
+    /// or'ed together; 0 draws as ADR-0359 does.
+    pub fn raster(&mut self, flags: u8) -> &mut Self {
+        if self.room(2) { self.put(&[14, flags]); }
+        self
+    }
 }
+
+/// Cut model-space triangles at the eye's near plane, drawing what is in
+/// front, instead of skipping any that reach behind it.
+pub const RASTER_CLIP: u8 = 1;
+/// Mix colours, texture coordinates and depth correctly for perspective.
+pub const RASTER_PERSPECTIVE: u8 = 2;
+/// Draw triangles over what is behind them with their vertices' alpha.
+pub const RASTER_BLEND: u8 = 4;
 
 /// WolfShader: fragment programs from a readable form (ADR-0359).
 #[path = "wolfshader.rs"]
