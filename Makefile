@@ -161,6 +161,8 @@ else ifeq ($(FLAVOR),virtio-net)
 FEATURES := --features virtio-net-smoke
 else ifeq ($(FLAVOR),virtio-net-msix)
 FEATURES := --features virtio-net-msix-smoke
+else ifeq ($(FLAVOR),virtio-net-link)
+FEATURES := --features virtio-net-link-smoke
 else ifeq ($(FLAVOR),vtd-ir)
 FEATURES := --features vtd-ir-smoke
 else ifeq ($(FLAVOR),xhci)
@@ -855,6 +857,13 @@ virtio-net-smoke:
 virtio-net-msix-smoke:
 	$(MAKE) iso FLAVOR=virtio-net-msix
 	python3 scripts/qemu_virtio_net_smoke.py --msix $(OUT)/wolfos-virtio-net-msix.iso
+
+# The same proof with the cable pulled and put back (ADR-0392).
+.PHONY: virtio-net-link-smoke
+virtio-net-link-smoke:
+	$(MAKE) iso FLAVOR=virtio-net-link
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_virtio_net_link_smoke.py
+	python3 scripts/qemu_virtio_net_link_smoke.py $(OUT)/wolfos-virtio-net-link.iso
 
 nvme-msix-ap-smoke:
 	$(MAKE) iso FLAVOR=nvme-msix-ap

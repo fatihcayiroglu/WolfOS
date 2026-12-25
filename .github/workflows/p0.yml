@@ -353,6 +353,8 @@ jobs:
         run: make virtio-net-smoke
       - name: virtio-net path driven by MSI-X (receive and transmit entries aimed at the BSP), not polling; same exchange and packet-capture checks, every register put back
         run: make virtio-net-msix-smoke
+      - name: virtio-net with its link pulled and put back through QMP; no ping reaches the wire while down, the DHCP lease is confirmed by INIT-REBOOT before a ping is answered again
+        run: make virtio-net-link-smoke
       - name: NVMe I/O completions reaped by an MSI-X handler on a chosen AP, vector moved while masked, admin completions signalled (3 and 4 vCPUs)
         run: make nvme-msix-ap-smoke
       - name: A/B boot decision on a real disk; the NVMe driver core reads a GPT boot volume, both images are measured and, with no provisioned keys, refused (Recovery, nothing written)

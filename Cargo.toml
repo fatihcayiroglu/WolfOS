@@ -194,6 +194,8 @@ hpet-ap-timer-smoke = ["smoke-exit"]
 nvme-driver-smoke = ["smoke-exit"]
 virtio-net-smoke = ["smoke-exit"]
 virtio-net-msix-smoke = ["virtio-net-smoke"]
+# The virtio-net proof with its cable pulled and put back (ADR-0392).
+virtio-net-link-smoke = ["virtio-net-smoke"]
 nvme-msix-ap-smoke = ["smoke-exit"]
 # QEMU-only: the NVMe driver core reads a GPT boot volume; boot_volume
 # measures both A/B images and, with no provisioned keys, decides Recovery.
