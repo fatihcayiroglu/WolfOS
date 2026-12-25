@@ -11,14 +11,17 @@ REAL = [
     "WOLFOS_WOLFDISPLAY_HOTPLUG stage=resize",
     "WOLFOS_WOLFDISPLAY_RECONFIGURED stage=resized events=1 generation=2 scanout1=800x600 enabled=1 edid_preferred=800x600 refresh_millihz=74999 extended1=1024,0,800x600 bounds=1824x768 shown=1",
     "WOLFOS_WOLFDISPLAY_CAPTURE stage=resized",
+    "WOLFOS_WOLFDISPLAY_HOTPLUG stage=grow",
+    "WOLFOS_WOLFDISPLAY_RECONFIGURED stage=grown events=1 generation=3 scanout1=1600x900 enabled=1 edid_preferred=1600x900 refresh_millihz=74999 extended1=1024,0,1600x900 bounds=2624x900 shown=1",
+    "WOLFOS_WOLFDISPLAY_CAPTURE stage=grown",
     "WOLFOS_WOLFDISPLAY_HOTPLUG stage=restore",
-    "WOLFOS_WOLFDISPLAY_RECONFIGURED stage=restored events=1 generation=3 scanout1=1024x768 enabled=1 edid_preferred=1024x768 refresh_millihz=74993 extended1=1024,0,1024x768 bounds=2048x768 shown=1",
+    "WOLFOS_WOLFDISPLAY_RECONFIGURED stage=restored events=1 generation=4 scanout1=1024x768 enabled=1 edid_preferred=1024x768 refresh_millihz=74993 extended1=1024,0,1024x768 bounds=2048x768 shown=1",
     "WOLFOS_WOLFDISPLAY_CAPTURE stage=restored",
-    "WOLFOS_VIRTIO_GPU_DISPLAY_INFO_OK req=256 resp=4353 used_idx=1 used_head=0 used_len=408 scanout0_enabled=1 width=1024 height=768 notify_writes=1 driver_ok=15 reset=0 queue_disabled=1 frames_allocated=1541 frames_released=1541 response_dma_verified=1 pmm_leak=0 qemu_only=1",
-    "WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size=1024 modes=7 preferred_width=1024 preferred_height=768 refresh_millihz=74993 gpu_timing_proof_required=1 mode_writes=0 used_idx=2 used_head=0 used_len=1056 fence_verified=1 negotiated_edid=1 notify_writes=3 driver_ok=15 reset=0 queue_disabled=1 frames_allocated=1541 frames_released=1541 pmm_leak=0 qemu_only=1",
+    "WOLFOS_VIRTIO_GPU_DISPLAY_INFO_OK req=256 resp=4353 used_idx=1 used_head=0 used_len=408 scanout0_enabled=1 width=1024 height=768 notify_writes=1 driver_ok=15 reset=0 queue_disabled=1 frames_allocated=2798 frames_released=2798 response_dma_verified=1 pmm_leak=0 qemu_only=1",
+    "WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size=1024 modes=7 preferred_width=1024 preferred_height=768 refresh_millihz=74993 gpu_timing_proof_required=1 mode_writes=0 used_idx=2 used_head=0 used_len=1056 fence_verified=1 negotiated_edid=1 notify_writes=3 driver_ok=15 reset=0 queue_disabled=1 frames_allocated=2798 frames_released=2798 pmm_leak=0 qemu_only=1",
     "WOLFOS_WOLFDISPLAY_HEAD scanout=1 device_scanouts=2 enabled=1 width=1024 height=768 edid_size=1024 modes=7 preferred_width=1024 preferred_height=768 refresh_millihz=74993 manufacturer=RHT product=1234 used_idx=3 used_len=1056 mode_writes=0",
     "WOLFOS_WOLFDISPLAY_LAYOUT outputs=2 primary=0 extended0=0,0,1024x768 extended1=1024,0,1024x768 extended_bounds=2048x768 mirrored_bounds=1024x768 pointer_to=1:4,10 drawn=1",
-    "WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=4 width=1024 height=768 pixels=2839296 commands=71 captures=4 extended=1 mirrored=1 display_changes=2 generation=3 scanouts_disabled=2 resources_released=4 frames_allocated=1541 frames_released=1541",
+    "WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=5 width=1024 height=768 pixels=4279296 commands=81 captures=5 extended=1 mirrored=1 display_changes=3 generation=4 scanouts_disabled=2 resources_released=5 frames_allocated=2798 frames_released=2798",
     "WOLFOS_VIRTIO_GPU_DISPLAY_INFO_TEST_OK",
     "WOLFOS_VIRTIO_GPU_EDID_LIVE_TEST_OK",
 ]
@@ -58,10 +61,10 @@ class DualHeadTests(unittest.TestCase):
             self.assertIsNotNone(check_dual(log(change)), msg=change)
 
     def test_the_drawing_must_be_whole(self):
-        for change in (("commands=71", "commands=70"), ("captures=4 extended", "captures=2 extended"),
-                       ("display_changes=2 generation=3", "display_changes=1 generation=2"),
-                       ("pixels=2839296", "pixels=1572864"), ("resources_released=4", "resources_released=3"),
-                       ("resources=4 width", "resources=2 width"),
+        for change in (("commands=81", "commands=80"), ("captures=5 extended", "captures=4 extended"),
+                       ("display_changes=3 generation=4", "display_changes=2 generation=3"),
+                       ("pixels=4279296", "pixels=2839296"), ("resources_released=5", "resources_released=4"),
+                       ("resources=5 width", "resources=4 width"),
                        ("stage=mirrored", "stage=extended")):
             self.assertIsNotNone(check_dual(log(change)), msg=change)
         self.assertIsNotNone(check_dual(log(drop="WOLFOS_WOLFDISPLAY_DRAWN")))
@@ -75,7 +78,10 @@ class DualHeadTests(unittest.TestCase):
                        ("bounds=1824x768 shown=1", "bounds=1824x768 shown=0"),
                        ("bounds=2048x768 shown=1", "bounds=2048x768 shown=0"),
                        ("HOTPLUG stage=restore", "HOTPLUG stage=resize"),
-                       ("events=1 generation=3", "events=0 generation=3")):
+                       ("events=1 generation=3", "events=0 generation=3"),
+                       ("scanout1=1600x900 enabled=1", "scanout1=1280x720 enabled=1"),
+                       ("bounds=2624x900", "bounds=2624x768"),
+                       ("HOTPLUG stage=grow", "HOTPLUG stage=restore")):
             self.assertIsNotNone(check_dual(log(change)), msg=change)
         self.assertIsNotNone(check_dual(log(drop="WOLFOS_WOLFDISPLAY_RECONFIGURED stage=restored")))
 
@@ -99,6 +105,9 @@ class DualHeadTests(unittest.TestCase):
         self.assertIsNotNone(check_capture("resized", [shot(first), (640, 480, bytes(640 * 480 * 3))]))
         self.assertIsNotNone(check_capture("resized", [shot(first), shot(second)]))
         self.assertIsNotNone(check_capture("resized", [shot(first), (800, 600, expected_head(0, 800, 600))]))
+        # Larger than the first resource after the grow.
+        self.assertIsNone(check_capture("grown", [shot(first), (1600, 900, expected_head(1024, 1600, 900))]))
+        self.assertIsNotNone(check_capture("grown", [shot(first), shot(second)]))
         self.assertIsNone(check_capture("restored", [shot(first), shot(second)]))
         self.assertEqual(scene(1024, 0)[0], 128)
 

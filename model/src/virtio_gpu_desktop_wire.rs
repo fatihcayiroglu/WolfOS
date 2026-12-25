@@ -315,9 +315,10 @@ pub fn attach(addrs: &[u64], out: &mut [u8], fence: u64) -> Result<AttachPlan, E
 }
 
 /// ATTACH_BACKING of exactly `pages` frames, `addrs` in resource order,
-/// for a resource of another size (`virtio_gpu_heads::Mode`).
+/// for a resource of another size (`virtio_gpu_heads::Mode`); the runs
+/// still have to fit one request.
 pub fn attach_pages(addrs: &[u64], pages: usize, out: &mut [u8], fence: u64) -> Result<AttachPlan, Error> {
-    if addrs.len() != pages || pages == 0 || pages > PAGES {
+    if addrs.len() != pages || pages == 0 {
         return Err(Error::ExtentMismatch);
     }
     if out.len() < REQUEST_LIMIT {

@@ -110,9 +110,15 @@ pub fn unref(head: Head, fence: u64) -> Result<[u8; UNREF_BYTES], Error> {
     Ok(bytes)
 }
 
-/// A head's size after a mode change, up to the desktop wire's 1024x768:
-/// its resource's rows are packed, `width * 4` bytes apart, across as many
-/// backing pages as they need.
+/// The largest head size a mode change takes, and the backing pages a
+/// head needs to show it.
+pub const MAX_MODE_WIDTH: u32 = 1920;
+pub const MAX_MODE_HEIGHT: u32 = 1080;
+pub const MODE_PAGES: usize = (MAX_MODE_WIDTH as usize * MAX_MODE_HEIGHT as usize * 4).div_ceil(4096);
+
+/// A head's size after a mode change, up to 1920x1080: its resource's
+/// rows are packed, `width * 4` bytes apart, across as many backing pages
+/// as they need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mode {
     width: u32,
@@ -121,7 +127,7 @@ pub struct Mode {
 
 impl Mode {
     pub const fn new(width: u32, height: u32) -> Result<Self, Error> {
-        if width == 0 || height == 0 || width > WIDTH || height > HEIGHT {
+        if width == 0 || height == 0 || width > MAX_MODE_WIDTH || height > MAX_MODE_HEIGHT {
             return Err(Error::ExtentMismatch);
         }
         Ok(Self { width, height })
@@ -168,10 +174,11 @@ pub fn attach_mode(head: Head, mode: Mode, addrs: &[u64], out: &mut [u8], fence:
 
 /// The whole resource at `mode`, from its backing to the host, in one
 /// transfer: its rows start at offset 0 and are packed, as the host's copy
-/// of the resource is.
+/// of the resource is. The desktop wire's first band is the template: the
+/// same command at offset 0, with the rectangle made the whole mode.
 pub fn transfer_mode(head: Head, mode: Mode, fence: u64) -> Result<[u8; TRANSFER_BYTES], Error> {
-    let mut bytes = desk::damage_transfer(0, 0, mode.width, mode.height, fence)?;
-    put(&mut bytes, 48, head.resource);
+    let mut bytes = transfer(head, 0, fence)?;
+    sized(&mut bytes, 32, mode);
     Ok(bytes)
 }
 
@@ -183,8 +190,8 @@ pub fn show_mode(scanout: u32, resource: u32, mode: Mode, fence: u64) -> Result<
 }
 
 pub fn flush_mode(head: Head, mode: Mode, fence: u64) -> Result<[u8; RECT_BYTES], Error> {
-    let mut bytes = desk::damage_flush(0, 0, mode.width, mode.height, fence)?;
-    put(&mut bytes, 40, head.resource);
+    let mut bytes = flush(head, fence)?;
+    sized(&mut bytes, 32, mode);
     Ok(bytes)
 }
 
@@ -287,11 +294,20 @@ mod tests {
         let plan = attach_mode(second, mode, &addrs, &mut out, FENCE).unwrap();
         assert_eq!((plan.entries, word(&out, 24)), (1, 3));
         assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 469 * 4096);
-        // Too few pages for the mode, or a mode larger than one head's
-        // backing, is refused.
+        // Too few pages for the mode, or a mode larger than a head's
+        // mode backing, is refused.
         assert_eq!(attach_mode(second, mode, &addrs[..468], &mut out, FENCE), Err(Error::ExtentMismatch));
-        assert_eq!(Mode::new(1280, 720), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::new(2560, 1440), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::new(1920, 1200), Err(Error::ExtentMismatch));
         assert_eq!(Mode::new(0, 600), Err(Error::ExtentMismatch));
+        // A mode larger than the desktop wire's resource.
+        let wide = Mode::new(1600, 900).unwrap();
+        assert_eq!(wide.pages(), 1407);
+        let transfer = transfer_mode(second, wide, FENCE).unwrap();
+        assert_eq!((word(&transfer, 32), word(&transfer, 36), word(&transfer, 48)), (1600, 900, 3));
+        let flush = flush_mode(second, wide, FENCE).unwrap();
+        assert_eq!((word(&flush, 24), word(&flush, 28), word(&flush, 32), word(&flush, 36)), (0, 0, 1600, 900));
+        assert_eq!(Mode::new(MAX_MODE_WIDTH, MAX_MODE_HEIGHT).unwrap().pages(), MODE_PAGES);
         // The full mode is the desktop wire's own resource.
         assert_eq!(Mode::new(WIDTH, HEIGHT).unwrap().pages(), PAGES);
     }

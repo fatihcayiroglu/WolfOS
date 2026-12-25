@@ -8,8 +8,8 @@
 //! which mirrors the desktop, and checked again. When the host changes the
 //! second monitor's size, the head is turned off, its resource released,
 //! and a new resource at the new size drawn and shown at the head's new
-//! place in the layout; when it changes back, the same again at the old
-//! size (ADR-0396). Both scanouts are turned off and every resource
+//! place in the layout: smaller, then larger than the first resource, then
+//! back at the old size (ADR-0396). Both scanouts are turned off and every resource
 //! detached and released before the caller resets the device and frees
 //! the pages.
 //!
@@ -33,8 +33,10 @@ const USED: usize = 2;
 const REQUEST: usize = 3;
 const RESPONSE: usize = 4;
 pub const BACKING: usize = 5;
-/// Pages the two heads' backing takes after the queue's five.
-pub const PAGES: usize = 2 * heads::PAGES;
+/// Pages the two heads' backing takes after the queue's five: the first
+/// head's 1024x768 resource, then enough for the second head's largest
+/// mode (ADR-0396).
+pub const PAGES: usize = heads::PAGES + heads::MODE_PAGES;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -332,9 +334,9 @@ fn paint_mode(queue: &Queue<'_>, index: usize, area: Rect, mode: Mode) -> u64 {
         for x in 0..mode.width() {
             let (page, offset) = mode.at(x, y);
             let pixel = heads::scene((area.x as u32) + x, (area.y as u32) + y);
-            // SAFETY: page `page` of this head's PMM-owned backing, which
-            // has `heads::PAGES` pages, at least `mode.pages()`; `offset`
-            // is 4-aligned and below 4096.
+            // SAFETY: page `page` of the second head's PMM-owned backing,
+            // which has `heads::MODE_PAGES` pages, at least `mode.pages()`;
+            // `offset` is 4-aligned and below 4096.
             unsafe { ((queue.vas[first + page] + offset as u64) as *mut u32).write_volatile(pixel) };
         }
     }
@@ -434,8 +436,23 @@ pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2], events: Events, scanouts
     let area = layout.area(1).ok_or("resized_head_not_in_layout")?;
     let drawn = redraw_second(queue, both[1], third, area)?;
     pixels += drawn.unwrap_or(0);
+    let mut resources = 2 + u32::from(drawn.is_some());
     report("resized", &resized, generation, &layout, drawn.is_some());
     capture("resized", b'R')?;
+    // Then larger than the desktop wire's resource: a new resource again,
+    // on the rest of the head's mode backing.
+    let grown = display_change(queue, events, scanouts, &mut generation, "grow")?;
+    relayout(&mut layout, &grown)?;
+    if grown.enabled != 1 || grown.width <= heads::WIDTH {
+        return Err("grow_did_not_enlarge_the_head");
+    }
+    let fourth = Head::new(1, 4).map_err(|_| "head")?;
+    let area = layout.area(1).ok_or("grown_head_not_in_layout")?;
+    let shown = redraw_second(queue, third, fourth, area)?;
+    pixels += shown.unwrap_or(0);
+    resources += u32::from(shown.is_some());
+    report("grown", &grown, generation, &layout, shown.is_some());
+    capture("grown", b'G')?;
     // It comes back at its old size: the same again, back on a resource
     // of the desktop wire's size, at its old place.
     let restored = display_change(queue, events, scanouts, &mut generation, "restore")?;
@@ -443,9 +460,9 @@ pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2], events: Events, scanouts
     if !fits(&restored) || layout.area(1) != Some(areas[1]) {
         return Err("restore_did_not_return_the_head");
     }
-    let shown = drawn.is_some();
-    let drawn = redraw_second(queue, third, both[1], areas[1])?.ok_or("restored_head_not_drawn")?;
+    let drawn = redraw_second(queue, fourth, both[1], areas[1])?.ok_or("restored_head_not_drawn")?;
     pixels += drawn;
+    resources += 1;
     report("restored", &restored, generation, &layout, true);
     capture("restored", b'S')?;
     for head in both.iter().rev() {
@@ -455,6 +472,5 @@ pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2], events: Events, scanouts
         queue.send(|f| heads::detach(head, f))?;
         queue.send(|f| heads::unref(head, f))?;
     }
-    let resources = 3 + u32::from(shown);
-    Ok(Drawn { commands: queue.sent(), captures: 4, pixels, resources, changes: 2, generation })
+    Ok(Drawn { commands: queue.sent(), captures: 5, pixels, resources, changes: 3, generation })
 }

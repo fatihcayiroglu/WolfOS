@@ -103,7 +103,9 @@ DISPLAY_INFO_NINE = re.compile(DISPLAY_INFO.pattern.replace(
 
 # The dual-head drawing proof (ADR-0391): 5 queue pages and two heads' 768
 # backing pages each.
-DUAL_HEAD_FRAMES = 5 + 2 * 768
+# Five queue pages, the first head's 1024x768 backing, the second head's
+# backing for its largest mode, 1920x1080 (ADR-0396).
+DUAL_HEAD_FRAMES = 5 + 768 + 2025
 
 
 def display_info_pattern(frames: int) -> re.Pattern:
