@@ -18,10 +18,11 @@ pub mod process_table;
 pub mod ring3_event_wait_gate;
 pub mod ring3_runqueue;
 
-// Display selection: policy, EDID parsing, verified mode catalogs and
-// mode-change transactions.
+// Display selection: policy, EDID parsing, verified mode catalogs,
+// mode-change transactions and the multi-output layout.
 pub mod display_edid_base;
 pub mod display_edid_cta;
+pub mod display_layout;
 pub mod display_mode_catalog;
 pub mod display_mode_policy;
 pub mod display_mode_transaction;
