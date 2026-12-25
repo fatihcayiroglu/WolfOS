@@ -649,7 +649,7 @@ pub mod desk {
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
     use super::{Keymap, encode};
-    use wolfos_model::wolfgpu;
+    use wolfos_model::{wolfgpu, wolfgpu_memory};
 
     /// The desktop never grows past this; a larger screen shows it centred.
     pub const MAX_WIDTH: u32 = 800;
@@ -686,12 +686,21 @@ pub mod desk {
         wolfgpu::Kind::Surface { width: app_windows::MAX_W as u16, height: app_windows::MAX_H as u16 };
     /// Images programs keep in WolfGPU (ADR-0382): this many at once among
     /// all programs, each at most `IMAGE_SIDE` on a side.
-    pub const IMAGES: usize = 4;
+    pub const IMAGES: usize = 16;
     pub const IMAGE_SIDE: u32 = 256;
-    pub const IMAGE_PIXELS: usize = (IMAGE_SIDE * IMAGE_SIDE) as usize;
+    /// WolfGPU graphics memory for images (ADR-0389): one pool every image
+    /// takes a range of, as large as four of the largest images.
+    pub const IMAGE_POOL: usize = 4 * (IMAGE_SIDE * IMAGE_SIDE) as usize;
+    /// Image ranges start on 64-pixel (256-byte) boundaries.
+    pub const IMAGE_ALIGN: u32 = 64;
+    /// Blocks the pool can be in: every image's range with a free one on
+    /// each side at worst.
+    pub const IMAGE_BLOCKS: usize = 2 * IMAGES + 1;
+    /// The image pool's ledger, kept beside its pixels.
+    pub type ImageMemory = wolfgpu_memory::Memory<IMAGE_BLOCKS>;
     /// What one process may hold in WolfGPU: a surface for each window
-    /// slot and every image.
-    const GPU_QUOTA: u64 = SURFACE.bytes() * app_windows::SLOTS as u64 + 4 * IMAGE_PIXELS as u64 * IMAGES as u64;
+    /// slot and the whole image pool.
+    const GPU_QUOTA: u64 = SURFACE.bytes() * app_windows::SLOTS as u64 + 4 * IMAGE_POOL as u64;
     const PROGRAM_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(app_windows::MAX_W, app_windows::MAX_H);
     pub const PROGRAM_FRAME_PIXELS: usize = (PROGRAM_FRAME_MAX.0 * PROGRAM_FRAME_MAX.1) as usize;
     /// What a program window shows before it draws.
@@ -849,8 +858,11 @@ pub mod desk {
         /// The depth buffer a program's list draws with (ADR-0359),
         /// `PROGRAM_PIXELS` long; it holds only one list's depths at a time.
         pub program_depth: &'a mut [u16],
-        /// The programs' images (ADR-0382): `IMAGES` x `IMAGE_PIXELS`.
+        /// The programs' images (ADR-0382, ADR-0389): `IMAGE_POOL` pixels.
         pub program_images: &'a mut [u32],
+        /// Which ranges of `program_images` each image holds; reset when
+        /// the desktop opens.
+        pub image_memory: &'a mut ImageMemory,
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -962,10 +974,11 @@ pub mod desk {
         /// submission the software renderer finishes at once.
         gpu: wolfgpu::Gpu<{ app_windows::SLOTS + IMAGES }, 1>,
         surfaces: [Option<wolfgpu::Handle>; app_windows::SLOTS],
-        /// Programs' images (ADR-0382): WolfGPU textures, each in its own
-        /// `IMAGE_PIXELS` part of `image_pixels`.
+        /// Programs' images (ADR-0382): WolfGPU textures, each in the range
+        /// of `image_pixels` that `image_memory` gave it (ADR-0389).
         images: [Option<Image>; IMAGES],
         image_pixels: &'a mut [u32],
+        image_memory: &'a mut ImageMemory,
     }
 
     /// One program image: its WolfGPU texture, owner and size.
@@ -975,6 +988,8 @@ pub mod desk {
         pid: u64,
         width: u32,
         height: u32,
+        /// Its first pixel in the image pool.
+        offset: usize,
     }
 
     /// The images `pid` may draw from, for WolfGFX's IMAGE.
@@ -990,7 +1005,7 @@ pub mod desk {
                 image.is_some_and(|image| image.pid == self.pid && image.handle.raw() == id)
             })?;
             let image = self.images[slot]?;
-            let start = slot * IMAGE_PIXELS;
+            let start = image.offset;
             Some((image.width, image.height, &self.pixels[start..start + (image.width * image.height) as usize]))
         }
     }
@@ -1004,6 +1019,8 @@ pub mod desk {
         Gpu(wolfgpu::Error),
         /// No image of this process has this handle.
         NoImage,
+        /// The image pool has no free range that large (ADR-0389).
+        Memory(wolfgpu_memory::Error),
         /// An image size, or rows that don't fit the image.
         ImageSize,
         /// The desktop could not take the change.
@@ -1225,8 +1242,9 @@ pub mod desk {
                 program_frames,
                 program_depth,
                 program_images,
+                image_memory,
             } = buffers;
-            if program_images.len() < IMAGES * IMAGE_PIXELS {
+            if program_images.len() < IMAGE_POOL {
                 return Err(Error::InvalidImage.into());
             }
             // Frames and the taskbar are drawn before they are added: a
@@ -1378,6 +1396,10 @@ pub mod desk {
                 surfaces: [None; app_windows::SLOTS],
                 images: [None; IMAGES],
                 image_pixels: program_images,
+                image_memory: {
+                    *image_memory = ImageMemory::new(IMAGE_POOL as u32, IMAGE_ALIGN);
+                    image_memory
+                },
             })
         }
 
@@ -2579,9 +2601,19 @@ pub mod desk {
             }
             let slot = self.images.iter().position(Option::is_none).ok_or(ProgramError::Gpu(wolfgpu::Error::Full))?;
             let kind = wolfgpu::Kind::Texture { width: width as u16, height: height as u16 };
+            self.reclaim_image_memory();
             let handle = self.gpu.create(owner, kind).map_err(ProgramError::Gpu)?;
-            self.image_pixels[slot * IMAGE_PIXELS..(slot + 1) * IMAGE_PIXELS].fill(0);
-            self.images[slot] = Some(Image { handle, pid, width, height });
+            let range = match self.image_memory.alloc(handle.raw(), width * height) {
+                Ok(range) => range,
+                Err(error) => {
+                    // No room in the pool: the texture never held memory.
+                    let _ = self.gpu.destroy(owner, handle);
+                    return Err(ProgramError::Memory(error));
+                }
+            };
+            let offset = range.offset as usize;
+            self.image_pixels[offset..offset + range.len as usize].fill(0);
+            self.images[slot] = Some(Image { handle, pid, width, height, offset });
             Ok(u64::from(handle.raw()))
         }
 
@@ -2602,7 +2634,7 @@ pub mod desk {
             if count == 0 || count % image.width != 0 || y + count / image.width > image.height {
                 return Err(ProgramError::ImageSize);
             }
-            let start = slot * IMAGE_PIXELS + (y * image.width) as usize;
+            let start = image.offset + (y * image.width) as usize;
             let pixels = &mut self.image_pixels[start..start + rows.len()];
             self.gpu.run_now(owner, &[image.handle], || pixels.copy_from_slice(rows)).map_err(ProgramError::Gpu)?;
             Ok(())
@@ -2617,7 +2649,17 @@ pub mod desk {
         fn release_image(&mut self, slot: usize) -> Result<(), ProgramError> {
             let image = self.images[slot].take().ok_or(ProgramError::NoImage)?;
             let owner = wolfgpu::Pid::try_from(image.pid).map_err(|_| ProgramError::Desk)?;
-            self.gpu.destroy(owner, image.handle).map_err(ProgramError::Gpu)
+            self.gpu.destroy(owner, image.handle).map_err(ProgramError::Gpu)?;
+            // Its pixels wait until WolfGPU has finished every submission
+            // that writes them.
+            self.image_memory.retire(image.handle.raw()).map_err(ProgramError::Memory)?;
+            self.reclaim_image_memory();
+            Ok(())
+        }
+
+        fn reclaim_image_memory(&mut self) {
+            let gpu = &self.gpu;
+            self.image_memory.reclaim(|raw| gpu.released(wolfgpu::Handle::from_raw(raw)));
         }
 
         /// The next input event for `pid`'s window `handle`, if one waits.
@@ -3244,6 +3286,7 @@ pub mod desk {
             program_frames: [Vec<u32>; app_windows::SLOTS],
             program_depth: Vec<u16>,
             program_images: Vec<u32>,
+            image_memory: ImageMemory,
         }
 
         fn bufs() -> Bufs {
@@ -3269,7 +3312,9 @@ pub mod desk {
                 programs: core::array::from_fn(|_| vec![0; PROGRAM_PIXELS]),
                 program_frames: core::array::from_fn(|_| vec![0; PROGRAM_FRAME_PIXELS]),
                 program_depth: vec![0; PROGRAM_PIXELS],
-                program_images: vec![0; IMAGES * IMAGE_PIXELS],
+                program_images: vec![0; IMAGE_POOL],
+                // Stale on purpose: opening the desktop must reset it.
+                image_memory: ImageMemory::new(IMAGE_ALIGN, IMAGE_ALIGN),
             }
         }
 
@@ -3307,6 +3352,7 @@ pub mod desk {
                         },
                         program_depth: &mut $b.program_depth,
                         program_images: &mut $b.program_images,
+                        image_memory: &mut $b.image_memory,
                     },
                 )
             };
@@ -3922,7 +3968,7 @@ pub mod desk {
             assert_eq!(desk.image_write(6, image, 0, &[0]), Err(ProgramError::ImageSize));
             assert_eq!(desk.image_create(6, IMAGE_SIDE + 1, 1), Err(ProgramError::ImageSize));
             // Every image slot can be taken, by one process or several.
-            let more = [desk.image_create(7, 1, 1).unwrap(), desk.image_create(7, 1, 1).unwrap(), desk.image_create(7, 1, 1).unwrap()];
+            let more: Vec<u64> = (1..IMAGES).map(|_| desk.image_create(7, 1, 1).unwrap()).collect();
             assert_eq!(desk.image_create(7, 1, 1), Err(ProgramError::Gpu(wolfgpu::Error::Full)));
             desk.image_destroy(7, more[0]).unwrap();
             assert_eq!(desk.image_destroy(7, more[0]), Err(ProgramError::NoImage));
@@ -3930,8 +3976,40 @@ pub mod desk {
             assert_eq!(desk.programs_ended(6).unwrap(), 1);
             assert_eq!(desk.gpu.held(6), 0);
             assert_eq!(desk.image_destroy(6, image), Err(ProgramError::NoImage));
-            assert_eq!(desk.gpu.in_use(), 1 + 2);
+            assert_eq!(desk.gpu.in_use(), 1 + (IMAGES - 2));
             assert!(desk.image_create(6, IMAGE_SIDE, IMAGE_SIDE).is_ok());
+        }
+
+        #[test]
+        fn images_share_one_pool_and_get_its_ranges_back() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let side = IMAGE_SIDE;
+            let whole = [0; 4].map(|_| desk.image_create(6, side, side).unwrap());
+            // The pool holds four of the largest images and nothing more.
+            assert_eq!(desk.image_create(6, 1, 1), Err(ProgramError::Memory(wolfgpu_memory::Error::NoRoom)));
+            // A refused image holds nothing in WolfGPU either.
+            assert_eq!(desk.gpu.held(6), 4 * 4 * u64::from(side * side));
+            let pixel = 0xff40_4040;
+            desk.image_write(6, whole[2], side - 1, &vec![pixel; side as usize]).unwrap();
+            desk.image_destroy(6, whole[1]).unwrap();
+            // Two half images fit where one whole one was, cleared, and
+            // writing them leaves the neighbours alone.
+            let halves = [0; 2].map(|_| desk.image_create(6, side, side / 2).unwrap());
+            assert_eq!(desk.image_create(6, 1, 1), Err(ProgramError::Memory(wolfgpu_memory::Error::NoRoom)));
+            let range = |desk: &Desk<'_>, handle: u64| desk.image_memory.range(handle as u32).unwrap();
+            assert_eq!(range(&desk, halves[0]).offset, range(&desk, whole[0]).end());
+            assert_eq!(range(&desk, halves[1]).end(), range(&desk, whole[2]).offset);
+            let at = |desk: &Desk<'_>, handle: u64| range(desk, handle).offset as usize;
+            assert!(desk.image_pixels[at(&desk, halves[0])..at(&desk, whole[2])].iter().all(|&p| p == 0));
+            desk.image_write(6, halves[1], side / 2 - 1, &vec![0xff00_ff00; side as usize]).unwrap();
+            let last = at(&desk, whole[2]) + (side * side) as usize;
+            assert!(desk.image_pixels[last - side as usize..last].iter().all(|&p| p == pixel));
+            // Ending the process returns the whole pool in one piece.
+            assert_eq!(desk.programs_ended(6).unwrap(), 0);
+            assert_eq!((desk.image_memory.free(), desk.image_memory.largest_free()), (IMAGE_POOL as u32, IMAGE_POOL as u32));
+            assert_eq!(desk.gpu.in_use(), 0);
         }
 
         fn taskbar_button(desk: &mut Desk<'_>, index: i32, screen: &mut [u32]) {
