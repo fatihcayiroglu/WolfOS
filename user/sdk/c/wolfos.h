@@ -23,6 +23,7 @@ enum {
     SYS_YIELD = 20, SYS_GETPID = 21, SYS_TICKS = 22, SYS_SLEEP = 23,
     SYS_CREATE = 24, SYS_WRITE = 25, SYS_SEEK = 26, SYS_LIST = 27,
     SYS_WIN_CREATE = 30, SYS_WIN_DRAW = 31, SYS_WIN_EVENT = 32, SYS_WIN_DESTROY = 33,
+    SYS_IMAGE_CREATE = 34, SYS_IMAGE_WRITE = 35, SYS_IMAGE_DESTROY = 36,
     SYS_MEM_MAP = 40, SYS_MEM_UNMAP = 41, SYS_MEM_PROTECT = 42,
     SYS_SHM_CREATE = 43, SYS_SHM_GRANT = 44, SYS_SHM_ATTACH = 45, SYS_SHM_DETACH = 46,
     SYS_PORT_CREATE = 50, SYS_PORT_LOOKUP = 51, SYS_PORT_SEND = 52,
@@ -101,6 +102,14 @@ static inline i64 wolf_win_create(u32 w, u32 h, const char *title, size_t len) {
 static inline i64 wolf_win_draw(i64 win, const void *list, size_t len) { return wolf_call(SYS_WIN_DRAW, (u64)win, (u64)list, len); }
 static inline i64 wolf_win_event(i64 win, void *record16, u64 timeout) { return wolf_call(SYS_WIN_EVENT, (u64)win, (u64)record16, timeout); }
 static inline i64 wolf_win_destroy(i64 win) { return wolf_call(SYS_WIN_DESTROY, (u64)win, 0, 0); }
+/* Images kept in WolfGPU (ADR-0382): up to 256x256, clear until written,
+ * whole rows at a time (at most 1024 pixels a call); only the program's
+ * own lists draw them, with gfx_image. */
+static inline i64 wolf_image_create(u32 w, u32 h) { return wolf_call(SYS_IMAGE_CREATE, ((u64)w << 16) | h, 0, 0); }
+static inline i64 wolf_image_write(i64 image, u32 y, const u32 *rows, u32 count) {
+    return wolf_call(SYS_IMAGE_WRITE, (u64)image, (u64)rows, ((u64)y << 16) | count);
+}
+static inline i64 wolf_image_destroy(i64 image) { return wolf_call(SYS_IMAGE_DESTROY, (u64)image, 0, 0); }
 static inline i64 wolf_port_create(const char *name, size_t len) { return wolf_call(SYS_PORT_CREATE, (u64)name, len, 0); }
 static inline i64 wolf_port_lookup(const char *name, size_t len) { return wolf_call(SYS_PORT_LOOKUP, (u64)name, len, 0); }
 static inline i64 wolf_port_send(i64 port, const void *msg, size_t len) { return wolf_call(SYS_PORT_SEND, (u64)port, (u64)msg, len); }
@@ -187,6 +196,8 @@ void gfx_view(struct gfx_list *l, int cx, int cy, int focal);
 #define GFX_RASTER_PERSPECTIVE 2
 #define GFX_RASTER_BLEND 4
 void gfx_raster(struct gfx_list *l, int flags);
+/* ADR-0382: the w x h part at (sx, sy) of an image, drawn at (x, y). */
+void gfx_image(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int x, int y);
 
 /* An event record (WIN_EVENT) and its kinds. */
 struct wolf_event {

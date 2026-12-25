@@ -74,7 +74,9 @@ mouse, never writing to serial:
    and the page goes back at its end (ADR-0357); `run cube` (Rust) turns
    a textured cube with WolfGFX's 3D commands, its depth buffer and a
    WolfIR shader (a screendump must show its lit faces) and quits on Q
-   (ADR-0359). Every C and Rust program runs at the offset the kernel
+   (ADR-0359); `run gallery` (Rust) makes one WolfGPU image and draws it
+   three times (a screendump must show the three discs over its window's
+   background) and quits on Q (ADR-0382). Every C and Rust program runs at the offset the kernel
    placed it at (ADR-0358);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
@@ -282,6 +284,34 @@ def cube_colours() -> dict[tuple[int, int, int], int]:
     return {tuple(shade(t, light, s) for s in (16, 8, 0)): light for t in CUBE_TEXELS for light in CUBE_LIGHTS}
 
 
+# `run gallery` (ADR-0382): a Rust program that keeps one 32x32 image in
+# WolfGPU and draws it three times a frame; Q ends it.
+GALLERY_COMMAND = ("r", "u", "n", "spc", "g", "a", "l", "l", "e", "r", "y", "ret")
+# CREATE, IMAGE_CREATE, one IMAGE_WRITE, a DRAW and an EVENT, the image's
+# and the window's DESTROY, a PUTC per byte of its line, EXIT.
+GALLERY_CALLS = 1 + 1 + 1 + 1 + 1 + 2 + len("gallery drew 1 frames\n") + 1
+GALLERY_WINDOW = "WOLFOS_APP_WINDOW pid=21 handle="
+GALLERY_DISC = (0xD9, 0x90, 0x4A)
+GALLERY_RING = (0xF0, 0xF0, 0xF0)
+GALLERY_BACKGROUND = (0x10, 0x30, 0x40)
+
+
+def check_gallery_screen(image: bytes, r: "Ready") -> str:
+    """gallery's window on top: its background, and three discs drawn from
+    the one image, each orange inside a white ring, whose clear corners show
+    the background."""
+    width, height, pixels = ppm(image)
+    if width < r.x0 + r.width or height < r.y0 + r.height:
+        raise ValueError("screendump smaller than the desktop")
+    colours = [tuple(pixels[i:i + 3]) for i in range(0, len(pixels), 3)]
+    disc, ring, background = (colours.count(GALLERY_DISC), colours.count(GALLERY_RING),
+                              colours.count(GALLERY_BACKGROUND))
+    # Each disc covers about 380 pixels and its ring about 230.
+    if not (3 * 300 <= disc <= 3 * 460) or ring < 3 * 150 or background < 240 * 160 // 2:
+        raise ValueError(f"gallery not shown: disc {disc}, ring {ring}, background {background} pixels")
+    return f"screendump: gallery's three discs from one image ({disc} disc, {ring} ring pixels)"
+
+
 def check_cube_screen(image: bytes, r: "Ready") -> str:
     """cube's window on top: its background, and textured faces lit at two
     brightnesses or more, as only its depth-tested, shaded triangles make."""
@@ -332,10 +362,10 @@ RUNS = (
 )
 # reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube|gallery) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=(\d+) pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube) pid=(\d+) frames=(\d+)")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube|gallery) pid=(\d+) frames=(\d+)")
 # The assembly programs (user/hello.ld) lease seven frames; C and Rust
 # programs as many as their ELF needs (ADR-0355), all returned at exit.
 ASSEMBLY = {"hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping"}
@@ -477,7 +507,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5"),
                        ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10"), ("heap", "11"),
                        ("pingd", "12"), ("ping", "13"), ("cinfo", "14"), ("ls", "15"), ("rinfo", "16"),
-                       ("plot", "17"), ("board", "18"), ("peek", "19"), ("cube", "20")]
+                       ("plot", "17"), ("board", "18"), ("peek", "19"), ("cube", "20"), ("gallery", "21")]
     if not all(spawns) or [m.groups()[:2] for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
     leased = {m.group(2): int(m.group(3)) for m in spawns}
@@ -499,7 +529,8 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
         raise ValueError(f"heap run wrong: {by_pid['11'].group(0)}")
     for pid, name, least in (("14", "cinfo", CINFO_CALLS), ("15", "ls", LS_CALLS), ("16", "rinfo", RINFO_CALLS),
                              ("17", "plot", PLOT_CALLS), ("12", "pingd", PINGD_CALLS), ("13", "ping", PING_CALLS),
-                             ("18", "board", BOARD_CALLS), ("19", "peek", PEEK_CALLS), ("20", "cube", CUBE_CALLS)):
+                             ("18", "board", BOARD_CALLS), ("19", "peek", PEEK_CALLS), ("20", "cube", CUBE_CALLS),
+                             ("21", "gallery", GALLERY_CALLS)):
         match = by_pid[pid]
         if match.groups()[:3] != (name, pid, "0") or int(match.group(4)) < least:
             raise ValueError(f"{name} run wrong: {match.group(0)}")
@@ -513,6 +544,11 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             or not re.fullmatch(r"WOLFOS_APP_WINDOW pid=20 handle=0x[0-9a-f]+ width=240 height=208 title=Cube",
                                 cube_windows[0])):
         raise ValueError(f"expected one 240x208 Cube window from pid 20, got {cube_windows}")
+    gallery_windows = [row for row in rows if row.startswith(GALLERY_WINDOW)]
+    if (len(gallery_windows) != 1
+            or not re.fullmatch(r"WOLFOS_APP_WINDOW pid=21 handle=0x[0-9a-f]+ width=240 height=160 title=Gallery",
+                                gallery_windows[0])):
+        raise ValueError(f"expected one 240x160 Gallery window from pid 21, got {gallery_windows}")
     if leased["17"] <= 7:
         raise ValueError(f"plot's segments span pages: it must lease more than 7 frames, got {leased['17']}")
     closed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_PORTS_CLOSED ")]
@@ -565,7 +601,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             f"ping found pingd's port by name and got its pong, cinfo and ls ran in C, rinfo in Rust, "
             f"plot ran from WolfFS with {leased['17']} frames, every leased frame freed, "
             f"peek (Rust) read board's (C) shared page read-only, was refused write access, and the page went back, "
-            f"cube (Rust) drew in 3D")
+            f"cube (Rust) drew in 3D, gallery (Rust) drew one WolfGPU image three times")
 
 
 def check_paint(rows: list[str], exits: list[re.Match]) -> str:
@@ -849,6 +885,12 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=run",
         # cube's window, seen at the screendump's wait; closed by Q.
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        # gallery's window, the same way.
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_FOCUS window=9",
         "WOLFOS_DESKTOP_WINDOW app=9 state=open",
@@ -1489,6 +1531,24 @@ def main() -> int:
             qmp.keys("q")
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=cube ", deadline, start=begin)
             print("PASS: cube, a Rust program, drew a textured cube in 3D and quit on Q")
+            begin = len(output)
+            qmp.keys(*GALLERY_COMMAND)
+            wait_for(proc, output, GALLERY_WINDOW.encode(), deadline, start=begin)
+            for _ in range(20):
+                time.sleep(0.5)
+                qmp.execute("screendump", filename=str(shot))
+                try:
+                    seen = check_gallery_screen(shot.read_bytes(), r)
+                    break
+                except ValueError as exc:
+                    seen = exc
+            if isinstance(seen, ValueError):
+                raise seen
+            print("PASS: " + seen)
+            begin = len(output)
+            qmp.keys("q")
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=gallery ", deadline, start=begin)
+            print("PASS: gallery, a Rust program, drew its WolfGPU image three times and quit on Q")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()
