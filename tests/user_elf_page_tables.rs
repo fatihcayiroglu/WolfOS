@@ -1,14 +1,5 @@
 //! Exact no_std mapper, checked with independent page walks and corruptions.
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/user_elf_launch_layout.rs"]
-mod user_elf_launch_layout;
-#[path = "../kernel/src/elf64_page_image.rs"]
-mod elf64_page_image;
-#[path = "../kernel/src/pmm_frame_batch.rs"]
-mod pmm_frame_batch;
-#[path = "../kernel/src/user_elf_page_tables.rs"]
-mod user_elf_page_tables;
+use crate::{elf64_preflight, user_elf_launch_layout, elf64_page_image, pmm_frame_batch, user_elf_page_tables};
 
 use user_elf_launch_layout::{LaunchError, plan_bounded_with_budget};
 use user_elf_page_tables::{ElfPageTables, MappingError, OwnedLeafPage, StageError, TableBuffers};

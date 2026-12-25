@@ -49,7 +49,7 @@ pub struct TabNavigation {
 impl TabNavigation {
     pub fn new() -> Result<Self, NavigationError> {
         let tab = NEXT_TAB
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| NavigationError::IdExhausted)?;
         Ok(Self {
             tab,

@@ -1,22 +1,5 @@
 //! Compile the actual no_std two-PT PTE and ELF layout modules on the host.
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/elf64_page_image.rs"]
-mod elf64_page_image;
-#[path = "../kernel/src/user_vm_layout.rs"]
-mod user_vm_layout;
-#[path = "../kernel/src/user_vm_multi.rs"]
-mod user_vm_multi;
-#[path = "../kernel/src/user_elf_launch_layout.rs"]
-mod user_elf_launch_layout;
-#[path = "../kernel/src/user_vm_two_pt.rs"]
-mod user_vm_two_pt;
-#[path = "../kernel/src/user_elf_two_pt_stager.rs"]
-mod user_elf_two_pt_stager;
-#[path = "../kernel/src/user_elf_page_tables.rs"]
-mod user_elf_page_tables;
-#[path = "../kernel/src/user_image_admission.rs"]
-mod user_image_admission;
+use crate::{elf64_preflight, elf64_page_image, user_vm_layout, user_vm_multi, user_elf_launch_layout, user_vm_two_pt, user_elf_two_pt_stager, user_elf_page_tables, user_image_admission};
 
 use user_vm_multi::UserPage;
 use user_vm_layout::{ENTRY_COUNT, NX, PRESENT, USER, WRITABLE};

@@ -124,6 +124,8 @@ impl PortType {
         }
     }
 
+    /// The boot report's word for the port, from the kernel's PCI reader.
+    #[cfg(not(test))]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Endpoint => "endpoint",

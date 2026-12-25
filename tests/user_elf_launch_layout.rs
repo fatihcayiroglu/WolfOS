@@ -1,8 +1,5 @@
 //! Host tests for byte-derived, bounded, allocation-free static ELF launch layout.
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/user_elf_launch_layout.rs"]
-mod user_elf_launch_layout;
+use crate::{elf64_preflight, user_elf_launch_layout};
 
 use elf64_preflight::{ElfError, PAGE_BYTES, USER_END};
 use user_elf_launch_layout::{plan_static_image, plan_two_pt_image, plan_one_pt_with_budget, plan_two_pt_with_budget, plan_bounded_with_budget, LaunchError, LaunchLeaf, MAX_BOUNDED_LOAD_PAGES};

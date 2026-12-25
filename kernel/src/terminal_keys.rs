@@ -228,6 +228,20 @@ mod tests {
     }
 
     #[test]
+    fn encodings_join_in_order_only_while_they_fit() {
+        let a = encode(Key::Char('a'), NONE, false);
+        let up = encode(Key::Up, NONE, false);
+        assert_eq!(a.then(&up).unwrap().as_bytes(), b"a\x1b[A");
+        let mut full = a;
+        for _ in 1..MAX_BYTES {
+            full = full.then(&a).unwrap();
+        }
+        assert_eq!(full.as_bytes(), [b'a'; MAX_BYTES]);
+        assert_eq!(full.then(&a), None);
+        assert_eq!(full.then(&Encoded::EMPTY), Some(full));
+    }
+
+    #[test]
     fn characters_are_utf8_and_turkish_letters_arrive_as_typed() {
         assert_eq!(bytes(Key::Char('a'), NONE), b"a");
         assert_eq!(

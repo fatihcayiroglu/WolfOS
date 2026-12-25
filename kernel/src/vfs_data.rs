@@ -606,6 +606,19 @@ mod tests {
     }
 
     #[test]
+    fn the_mount_reports_the_generation_of_the_volume_it_holds() {
+        let mut dev = Mem::formatted(512, 40);
+        let mut mount = Box::new(Mount::new());
+        assert_eq!(mount.generation(), None);
+        let first = mount.mount(&mut dev).unwrap();
+        assert_eq!(mount.generation(), Some(first));
+        put(&mut mount, &mut dev, 1, "/data/a", b"abc");
+        let after = mount.generation().unwrap();
+        assert!(after > first);
+        assert_eq!(Volume::mount(&mut dev, &mut [0; 512]).unwrap().generation(), after);
+    }
+
+    #[test]
     fn descriptors_belong_to_one_process_and_one_generation() {
         let mut dev = Mem::formatted(512, 40);
         let mut mount = mounted(&mut dev);

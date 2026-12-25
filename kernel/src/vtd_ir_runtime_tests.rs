@@ -459,6 +459,20 @@ fn refusals_before_any_register_access() {
 }
 
 #[test]
+fn the_table_stays_in_xapic_mode_when_the_unit_also_offers_x2apic() {
+    let _guard = amdvi_state_guard();
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let mut fake = Fake::new();
+    fake.gsts = VTD_GSTS_RTPS;
+    fake.ecap = ECAP | crate::vtd_ir::VTD_ECAP_EIM;
+    let token = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert_eq!(fake.irta & crate::vtd_ir::VTD_IRTA_EIME, 0);
+    assert_eq!(token.irta(), fake.irta);
+    assert_eq!((owner.register_base(), token.register_base()), (BASE, BASE));
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+}
+
+#[test]
 fn capability_and_starting_status_must_allow_an_observed_enable() {
     let _guard = amdvi_state_guard();
     let mut owner = claim_vtd_unit(unit()).unwrap();

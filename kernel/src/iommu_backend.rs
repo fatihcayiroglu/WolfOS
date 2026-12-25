@@ -27,7 +27,7 @@ const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
 const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_BYTES: usize = 32;
-#[cfg(test)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTES_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_DTE_BYTES;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMAND_BYTES: usize = 16;
@@ -115,6 +115,8 @@ fn amdvi_installed_translation_words(entry: &[u64], physical_width: u8) -> bool 
         && entry[3] == 0
 }
 
+// Only the kernel's unit probes read it; the host fakes model no version.
+#[cfg(not(test))]
 pub const VTD_REG_VERSION: u64 = 0x0000;
 pub const VTD_REG_CAP: u64 = 0x0008;
 pub const VTD_REG_ECAP: u64 = 0x0010;
@@ -134,10 +136,8 @@ pub const AMDVI_REG_COMMAND_BUFFER_BASE: u64 = 0x0008;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_EVENT_LOG_BASE: u64 = 0x0010;
 pub const AMDVI_REG_CONTROL: u64 = 0x0018;
-#[cfg(test)]
-pub const AMDVI_REG_EXCLUSION_BASE: u64 = 0x0020;
-#[cfg(test)]
-pub const AMDVI_REG_EXCLUSION_LIMIT: u64 = 0x0028;
+// 0x0020 and 0x0028 hold the exclusion range base and limit. A device
+// reaches that range untranslated, so WolfOS never programs it.
 pub const AMDVI_REG_EXTENDED_FEATURES: u64 = 0x0030;
 #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_COMMAND_BUFFER_HEAD: u64 = 0x2000;
@@ -2009,20 +2009,16 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
 
 #[path = "vtd_ir_runtime.rs"]
 mod vtd_ir_runtime;
-// The host test crates that path-include this file use only some of these
-// re-exports; kernel builds still report any that go unused.
-#[cfg_attr(test, allow(unused_imports))]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+// The kernel smokes reach the runtime through these re-exports; the host
+// checks use the module itself.
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
-#[cfg_attr(test, allow(unused_imports))]
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(feature = "qemu-iommu-smoke")]
 pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, attach_vtd_domain_queued};
-#[cfg_attr(test, allow(unused_imports))]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub use vtd_ir_runtime::VTD_IR_TABLE_ENTRIES;
-#[allow(unused_imports)]
 #[cfg(test)]
-pub use vtd_ir_runtime::{OsRemappedInterrupts, vtd_interrupt_remapping_evidence};
+pub use vtd_ir_runtime::OsRemappedInterrupts;
 
 #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_owner_binds<R: IommuUnitRegisters>(
@@ -3875,7 +3871,7 @@ impl<'a> AmdViDeviceTable<'a> {
 
     /// Device ids this table covers: 128 entries per 4-KiB page.
     pub fn covered_device_ids(&self) -> usize {
-        self.pages.len() * (PAGE_SIZE as usize / AMDVI_DTE_BYTES)
+        self.pages.len() * AMDVI_DTES_PER_PAGE
     }
 
     /// Audit readback: every entry in the table is either exactly the
@@ -4188,10 +4184,9 @@ impl<'a> AmdViDeviceTable<'a> {
             }
         }
         let mut blocked = 0usize;
-        let entries_per_page = PAGE_SIZE as usize / AMDVI_DTE_BYTES;
         for (page_index, page) in self.pages.iter_mut().enumerate() {
             for (slot, entry) in page.entries.chunks_exact_mut(4).enumerate() {
-                let device_id = page_index * entries_per_page + slot;
+                let device_id = page_index * AMDVI_DTES_PER_PAGE + slot;
                 if exempt.iter().any(|&id| usize::from(id) == device_id) {
                     continue;
                 }
@@ -6291,6 +6286,23 @@ mod tests {
     }
 
     #[test]
+    fn detection_reports_the_backend_and_counts_the_qemu_smokes_read() {
+        use FirmwareIommuBackend::*;
+        assert_eq!(
+            [Unavailable, IntelVtd, AmdVi, Ambiguous].map(FirmwareIommuBackend::name),
+            ["unavailable", "intel_vtd", "amd_vi", "ambiguous"]
+        );
+        let mut amd = IommuDetection::new(AmdVi, 3);
+        amd.record_verified(true);
+        amd.record_verified(false);
+        amd.record_rejected();
+        assert_eq!(
+            (amd.backend(), amd.declared(), amd.verified(), amd.rejected(), amd.firmware_enabled()),
+            (AmdVi, 3, 2, 1, 1)
+        );
+    }
+
+    #[test]
     fn boot_detection_is_ready_only_when_every_declared_unit_verifies() {
         use FirmwareIommuBackend::*;
 
@@ -7019,7 +7031,7 @@ mod tests {
         let unit = declared_vtd(0xfed9_0000);
         let other = declared_vtd(0xfed9_1000);
         let mut first = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
-        let mut second = FakeUnitRegisters::vtd(0xfed9_1000, 0, Some(0));
+        let second = FakeUnitRegisters::vtd(0xfed9_1000, 0, Some(0));
 
         // Empty declared set.
         assert_eq!(
@@ -7418,6 +7430,10 @@ mod tests {
                 })
                 .unwrap(),
             );
+        }
+        // Each owner holds the unit it claimed.
+        for (index, owner) in held.iter().enumerate() {
+            assert_eq!(owner.register_base(), 0xfeda_0000 + index as u64 * 0x1000);
         }
         assert_eq!(
             claim_amdvi_unit(DeclaredUnit {
@@ -8891,6 +8907,13 @@ mod tests {
             window.write64(8192 - 4, 0),
             Err(IommuError::RegisterOutOfRange),
         );
+    }
+
+    #[test]
+    fn mmio_window_keeps_the_physical_base_and_size_it_was_given() {
+        let mut backing = MockMmio([0; 8192]);
+        let window = mock_window(&mut backing);
+        assert_eq!((window.physical_base(), window.mapped_bytes()), (0xfed9_0000, 8192));
     }
 
     #[test]

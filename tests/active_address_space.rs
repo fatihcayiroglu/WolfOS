@@ -1,18 +1,5 @@
 //! Exact production ownership/ledger code with observable allocator effects.
-#[path = "../kernel/src/active_address_space.rs"]
-mod active_address_space;
-#[path = "../kernel/src/ring3_context_retirement.rs"]
-mod ring3_context_retirement;
-#[path = "../kernel/src/saved_context_retirement.rs"]
-mod saved_context_retirement;
-#[path = "../kernel/src/address_space_retirement.rs"]
-mod address_space_retirement;
-#[path = "../kernel/src/tlb_shootdown.rs"]
-mod tlb_shootdown;
-#[path = "../kernel/src/retirement_tlb_round.rs"]
-mod retirement_tlb_round;
-#[path = "../kernel/src/pmm_frame_batch.rs"]
-mod pmm_frame_batch;
+use crate::{active_address_space, ring3_context_retirement, saved_context_retirement, address_space_retirement, tlb_shootdown, retirement_tlb_round, pmm_frame_batch};
 
 use active_address_space::{ActiveAddressSpace, PublishError, ResumeError};
 use saved_context_retirement::{Error as ContextError, Phase as ContextPhase};

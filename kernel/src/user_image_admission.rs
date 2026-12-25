@@ -254,7 +254,9 @@ fn matches_hhdm(hhdm: u64, frame: u64, pointer: u64) -> bool {
 }
 
 /// Whether every backing view's pointer is exactly HHDM + its physical
-/// frame. The check is separate from both admissions.
+/// frame. The check is separate from both admissions. Only the kernel smokes
+/// hold real HHDM views, so a host build never has a caller for it.
+#[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub fn hhdm_backings_match(
     hhdm: u64,
     files: &[BackingPage<'_>],

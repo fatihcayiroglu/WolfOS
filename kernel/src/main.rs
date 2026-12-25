@@ -243,7 +243,9 @@ mod boot_volume;
 mod recovery;
 #[cfg(any(test, feature = "nvme-boot-volume-smoke"))]
 mod recovery_data;
-// WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
+// WolfFS v0 crash-consistent file store: the desktop's RAM-disk volume
+// (ADR-0335), the NVMe WolfFS runtime and Recovery's data view use it.
+#[cfg(any(wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
 mod wolffs;
 // The VFS /data/ mount over WolfFS. Only the NVMe WolfFS runtime mounts it;
 // the host tests build it directly.

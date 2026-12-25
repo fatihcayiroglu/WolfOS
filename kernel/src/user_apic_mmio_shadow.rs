@@ -10,7 +10,7 @@ pub const ROOT_INDEX:usize=((TIMER_VA>>39)&511) as usize;
 pub const STACK_ROOT_INDEX:usize=((0xffff_d000_0000_0000u64>>39)&511) as usize;
 const PRESENT:u64=1;const RW:u64=2;const USER:u64=4;
 const PWT:u64=8;const PCD:u64=16;const LARGE:u64=128;
-const NX:u64=1<<63;const ADDRESS:u64=0x000f_ffff_ffff_f000;
+const NX:u64=1<<63;
 const A:u64=1<<5;const D:u64=1<<6;
 const PHYS_LIMIT:u64=1<<52;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

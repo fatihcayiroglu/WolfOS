@@ -1,7 +1,6 @@
 //! Host tests run the exact no_std frame-ownership contract with a
 //! deterministic fake provider (no physical memory or disk touched).
-#[path = "../kernel/src/pmm_frame_batch.rs"]
-mod pmm_frame_batch;
+use crate::{pmm_frame_batch};
 use pmm_frame_batch::{AcquireError, AdoptError, FrameBatch, FrameSource, ReleaseReport};
 
 struct MockFrames {

@@ -106,7 +106,6 @@ const _: () = assert!(AMDVI_MSI_ADDRESS & 0b100 == 0, "destination mode must be 
 
 // The one MSI address encoder (ADR-0202), shared with msi_layout,
 // hpet_timer_plan and the VT-d layouts.
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
@@ -114,9 +113,8 @@ mod msi_address;
 use crate::msi_address;
 /// A compatibility-format (non-remappable) MSI to one xAPIC; the AMD-Vi
 /// smoke uses it to show that such a message is dropped by the blocking
-/// table. Host test crates that include this file may not use it.
-#[cfg_attr(test, allow(unused_imports))]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+/// table. Only that smoke sends one.
+#[cfg(feature = "qemu-amdvi-smoke")]
 pub(crate) use msi_address::fixed_physical as compat_msi;
 /// QEMU reads the delivery mode from MSI data bits 10:8, which overlap
 /// the index; only fixed (0) and arbitrated (1) are remapped. WolfOS
@@ -252,6 +250,19 @@ pub const fn amdvi_cmd_invalidate_interrupt_table(device_id: u16) -> [u64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupt_control_reads_remap_and_the_msi_data_holds_only_the_index() {
+        for len_field in 0..=AMDVI_IRT_MAX_LEN_FIELD {
+            let quad = amdvi_dte_interrupt_quad(AMDVI_IRT_ALIGNMENT * 3, len_field).unwrap();
+            assert_eq!(quad & AMDVI_DTE2_INTCTL_MASK, AMDVI_DTE2_INTCTL_REMAP, "{len_field}");
+            let entries = amdvi_irt_entries(len_field).min(AMDVI_MSI_FIXED_INDEX_LIMIT);
+            for index in [0, entries / 2, entries - 1] {
+                let (_, data) = amdvi_remappable_msi(index, len_field).unwrap();
+                assert_eq!((data & AMDVI_MSI_INDEX_MASK, data & !AMDVI_MSI_INDEX_MASK), (index, 0));
+            }
+        }
+    }
 
     /// QEMU `__amdvi_int_remap_msi` + `amdvi_get_irte` decoding of a
     /// DTE quadword 2 and an MSI: (IV, IntCtl, IRT root, IRTE offset).

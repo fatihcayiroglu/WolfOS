@@ -29,22 +29,18 @@ mod dma_protection;
 #[cfg(test)]
 #[path = "acpi_tables.rs"]
 mod acpi_tables;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "iommu_backend.rs"]
 mod iommu_backend;
 #[cfg(test)]
 #[path = "iommu_probe_plan.rs"]
 mod iommu_probe_plan;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "vtd_ir.rs"]
 mod vtd_ir;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "amdvi_ir.rs"]
 mod amdvi_ir;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "ioapic_rte.rs"]
 mod ioapic_rte;
@@ -608,11 +604,10 @@ impl DeviceBinding {
 /// detection-only state — never passes; see
 /// [`DmaIsolationEvidence::from_detection_facts`]).
 /// Authorization is still not binding: production registries are empty
-/// and no loader is wired in. Unused by the kernel bin until that
-/// lifecycle exists, hence the staged-API dead-code allowance (same
-/// pattern as the display catalog).
+/// and no loader is wired in. Until that lifecycle exists only the host
+/// checks call it, so it is built for them alone.
 #[cfg(test)]
-pub fn authorize_selected_driver<const N: usize>(
+pub(crate) fn authorize_selected_driver<const N: usize>(
     registry: &[TrustedDriver],
     binding: &DeviceBinding,
     package: &VerifiedDriverPackage<'_>,
@@ -2144,18 +2139,6 @@ mod rollback_ledger_tests {
         TrustedDriver {
             manifest,
             pinned_manifest_sha256: manifest.manifest_sha256,
-        }
-    }
-
-    fn complete_dma_evidence() -> DmaIsolationEvidence {
-        DmaIsolationEvidence {
-            remapping_table_valid: true,
-            iommu_unit_enabled: true,
-            interrupt_remapping_enabled: true,
-            device_group_isolated: true,
-            device_domain_attached: true,
-            mappings_validated: true,
-            subject: Some(PciLocation { segment: 0, bus: 0, device: 2, function: 0 }),
         }
     }
 
