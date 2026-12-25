@@ -57,6 +57,8 @@ else ifeq ($(FLAVOR),qemu-virtio-gpu-display-info)
 FEATURES := --features qemu-virtio-gpu-display-info-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-edid-live)
 FEATURES := --features qemu-virtio-gpu-edid-live-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-dual-head)
+FEATURES := --features qemu-virtio-gpu-dual-head-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-resource2d)
 FEATURES := --features qemu-virtio-gpu-resource2d-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-attach-backing)
@@ -579,6 +581,14 @@ qemu-virtio-gpu-edid-live-smoke:
 	$(OUT)/edid_live_contract_test
 	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_edid_live_smoke.py
 	python3 scripts/qemu_virtio_gpu_edid_live_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-edid-live.iso
+
+.PHONY: wolfdisplay-dual-head-smoke
+wolfdisplay-dual-head-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-dual-head
+	rustc --edition=2021 --test kernel/src/virtio_gpu_edid_live_contract.rs -o $(OUT)/edid_live_contract_test
+	$(OUT)/edid_live_contract_test
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_wolfdisplay_dual_head_smoke.py
+	python3 scripts/qemu_wolfdisplay_dual_head_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-dual-head.iso
 
 .PHONY: qemu-virtio-gpu-resource2d-smoke
 qemu-virtio-gpu-resource2d-smoke:

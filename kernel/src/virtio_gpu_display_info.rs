@@ -83,10 +83,20 @@ impl CatalogFacts{
 fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
     ->Result<EdidProof,&'static str>{
     // Prior QEMU device MMIO probe proved a minimum of one scanout.
-    const FENCE:u64=0x574f_4c46_4544_4944;
+    query_edid_on(vas,frames,port,1,0,2,0x574f_4c46_4544_4944)
+}
+
+/// GET_EDID for `scanout` of `scanouts` as completion `next_idx` of the
+/// control queue, on the same request and response pages.
+#[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
+fn query_edid_on(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64,
+    scanouts:u32,scanout:u32,next_idx:u16,request_fence:u64)
+    ->Result<EdidProof,&'static str>{
     let request=edid::encode_get_edid(
-        edid::VIRTIO_GPU_F_EDID,1,0,1,FENCE
+        edid::VIRTIO_GPU_F_EDID,scanouts,scanout,1,request_fence
     ).map_err(|_|"request_contract")?;
+    // Completions so far are next_idx - 1; this one takes the next slot.
+    let slot=u64::from(next_idx-1);
     let request_ptr=vas[3] as *mut u8;
     let response_ptr=vas[4] as *mut u8;
     // First DMA has completed. Scrub the old response before reuse.
@@ -109,23 +119,23 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
             addr:frames[4].to_le(),len:(edid::RESPONSE_LEN as u32).to_le(),
             flags:2u16.to_le(),next:0,
         });
-        ((vas[1]+6)as *mut u16).write_volatile(0u16.to_le());
+        ((vas[1]+4+slot*2)as *mut u16).write_volatile(0u16.to_le());
     }
     fence(Ordering::SeqCst);
-    unsafe{((vas[1]+2)as *mut u16).write_volatile(2u16.to_le());}
+    unsafe{((vas[1]+2)as *mut u16).write_volatile(next_idx.to_le());}
     fence(Ordering::SeqCst);
     unsafe{(port as *mut u16).write_volatile(0u16.to_le());}
     for _ in 0..2_000_000u32{
         if u16::from_le(unsafe{
             ((vas[2]+2)as *const u16).read_volatile()
-        })>=2{break;}
+        })>=next_idx{break;}
         core::hint::spin_loop();
     }
     fence(Ordering::SeqCst);
     let idx=u16::from_le(unsafe{((vas[2]+2)as *const u16).read_volatile()});
-    let head=u32::from_le(unsafe{((vas[2]+12)as *const u32).read_volatile()});
-    let len=u32::from_le(unsafe{((vas[2]+16)as *const u32).read_volatile()});
-    if let Err(e)=live::validate(true,idx,head,len){
+    let head=u32::from_le(unsafe{((vas[2]+4+slot*8)as *const u32).read_volatile()});
+    let len=u32::from_le(unsafe{((vas[2]+8+slot*8)as *const u32).read_volatile()});
+    if let Err(e)=live::validate_at(true,next_idx,idx,head,len){
         serial::write_fmt(format_args!(
             "WOLFOS_VIRTIO_GPU_EDID_LIVE_FAIL second_used={e:?} idx={idx} head={head} len={len}\n"
         ));
@@ -136,6 +146,7 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
         *b=unsafe{response_ptr.add(i).read_volatile()};
     }
     let verified=match edid::decode_get_edid(request,1,&data){
+        Ok(v) if v.scanout!=scanout=>return Err("edid_for_another_scanout"),
         Ok(v)=>v,
         Err(e)=>{
             let t=u32::from_le_bytes([data[0],data[1],data[2],data[3]]);
@@ -185,6 +196,58 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
     })
 }
 
+
+/// What the dual-head proof found on the second scanout and how WolfDisplay
+/// laid both out.
+#[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+struct DualHeads{
+    scanouts:u32,
+    second:display::DisplayOne,
+    edid:EdidProof,
+    extended:[wolfos_model::display_layout::Rect;2],
+    extended_bounds:wolfos_model::display_layout::Rect,
+    mirrored_bounds:wolfos_model::display_layout::Rect,
+    /// Where the pointer lands, moved right from scanout 0's last column:
+    /// the output and the pixel on it.
+    crossed:(u8,u32,u32),
+    primary:u8,
+}
+
+/// The second head (ADR-0390): the device must say it has two scanouts and
+/// GET_DISPLAY_INFO must show scanout 1 enabled. Then its EDID is read as
+/// the queue's third completion, and WolfDisplay's layout places both
+/// outputs from what the device reported. Nothing is drawn or set.
+#[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+fn dual_heads(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64,selected:u16,
+    all:&display::DisplayInfoAll,first:&display::DisplayOne)->Result<DualHeads,&'static str>{
+    use wolfos_model::display_layout::{Arrangement,Layout};
+    const FENCE:u64=0x574f_4c46_4544_4931;
+    let scanouts=crate::virtio_gpu_device_mmio::SCANOUTS.load(Ordering::Acquire);
+    if scanouts<2{return Err("one_scanout");}
+    // Three completions must fit in the ring without wrapping onto the
+    // first one's slot.
+    if selected<3{return Err("queue_too_small");}
+    let second=all.entry(1).ok_or("no_entry")?;
+    if first.enabled!=1||second.enabled!=1{return Err("second_head_disabled");}
+    let edid=query_edid_on(vas,frames,port,scanouts,1,3,FENCE)?;
+    let mut layout=Layout::new(Arrangement::Extended);
+    let a=layout.attach(0,first.width,first.height).map_err(|_|"attach_first")?;
+    let b=layout.attach(1,second.width,second.height).map_err(|_|"attach_second")?;
+    let extended=[layout.area(0).ok_or("area_first")?,layout.area(1).ok_or("area_second")?];
+    let extended_bounds=layout.bounds().ok_or("bounds")?;
+    let edge=(extended[0].x+extended[0].w as i32-1,extended[0].y+10);
+    let to=layout.pointer(edge,(edge.0+5,edge.1)).ok_or("pointer")?;
+    let landed=layout.locate(to.0,to.1).ok_or("pointer_lost")?;
+    let crossed=(landed.connector,landed.x,landed.y);
+    layout.arrange(Arrangement::Mirrored);
+    let mirrored_bounds=layout.bounds().ok_or("mirror_bounds")?;
+    layout.arrange(Arrangement::Extended);
+    if (a.w,a.h,b.w,b.h)!=(first.width,first.height,second.width,second.height){
+        return Err("attached_size");
+    }
+    let primary=layout.primary().ok_or("no_primary")?;
+    Ok(DualHeads{scanouts,second,edid,extended,extended_bounds,mirrored_bounds,crossed,primary})
+}
 
 /// Report a recommendation, not a mode set or an applied desktop scale.
 #[cfg(feature = "qemu-virtio-gpu-edid-live-smoke")]
@@ -2116,6 +2179,10 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     let mut display_info:Option<display::DisplayOne>=None;
     #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
     let mut edid_info:Option<EdidProof>=None;
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    let mut scanouts_all:Option<display::DisplayInfoAll>=None;
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    let mut dual:Option<DualHeads>=None;
     #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
     let mut resource_done=false;
     #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
@@ -2235,6 +2302,8 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                         ){
                             completed=true;
                             display_info=Some(all.primary());
+                            #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+                            {scanouts_all=Some(all);}
                             serial::write_fmt(format_args!(
                                 "WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled={} total={}\n",
                                 all.enabled_count(),display::MAX_SCANOUTS,
@@ -2250,6 +2319,16 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                     "WOLFOS_VIRTIO_GPU_EDID_LIVE_FAIL stage={e}\n"
                                 )),
                             }
+                        }
+                    }
+                    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+                    if let (Some(_),Some(port),Some(all),Some(first))=
+                        (edid_info.as_ref(),notify_register,scanouts_all.as_ref(),display_info.as_ref()){
+                        match dual_heads(&vas,&frames,port,layout.selected,all,first){
+                            Ok(found)=>dual=Some(found),
+                            Err(e)=>serial::write_fmt(format_args!(
+                                "WOLFOS_WOLFDISPLAY_DUAL_HEAD_FAIL stage={e}\n"
+                            )),
                         }
                     }
                     #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
@@ -2422,8 +2501,10 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     let reset_capture_proven=reset_capture_ok;
     #[cfg(not(feature="qemu-virtio-gpu-scanout-reset-smoke"))]
     let reset_capture_proven=true;
-    #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
+    #[cfg(all(feature="qemu-virtio-gpu-edid-live-smoke",not(feature="qemu-virtio-gpu-dual-head-smoke")))]
     let edid_ok=edid_info.is_some();
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    let edid_ok=edid_info.is_some()&&dual.is_some();
     #[cfg(not(feature="qemu-virtio-gpu-edid-live-smoke"))]
     let edid_ok=true;
     #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
@@ -2448,6 +2529,11 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
         "WOLFOS_VIRTIO_GPU_DISPLAY_INFO_OK req=256 resp=4353 used_idx=1 used_head=0 used_len=408 scanout0_enabled={} width={} height={} notify_writes=1 driver_ok=15 reset=0 queue_disabled=1 frames_allocated={} frames_released={} response_dma_verified=1 pmm_leak=0 qemu_only=1\n",
         mode.enabled,mode.width,mode.height,FRAMES,FRAMES
     ));
+    // Each GET_EDID is one more notify; the dual-head proof sends two.
+    #[cfg(all(feature="qemu-virtio-gpu-edid-live-smoke",not(feature="qemu-virtio-gpu-dual-head-smoke")))]
+    let notify_writes=2;
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    let notify_writes=3;
     #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
     if let Some(edid)=edid_info{
         if !report_display_scale(mode.width, mode.height, mode.enabled == 1, &edid.base_edid) {
@@ -2466,8 +2552,27 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
             ));
         }
         serial::write_fmt(format_args!(
-            "WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size={} modes={} preferred_width={} preferred_height={} refresh_millihz={} gpu_timing_proof_required=1 mode_writes=0 used_idx=2 used_head=0 used_len=1056 fence_verified=1 negotiated_edid=1 notify_writes=2 driver_ok=15 reset=0 queue_disabled=1 frames_allocated={} frames_released={} pmm_leak=0 qemu_only=1\n",
-            edid.size,edid.modes,edid.width,edid.height,edid.refresh_millihz,FRAMES,FRAMES
+            "WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size={} modes={} preferred_width={} preferred_height={} refresh_millihz={} gpu_timing_proof_required=1 mode_writes=0 used_idx=2 used_head=0 used_len=1056 fence_verified=1 negotiated_edid=1 notify_writes={} driver_ok=15 reset=0 queue_disabled=1 frames_allocated={} frames_released={} pmm_leak=0 qemu_only=1\n",
+            edid.size,edid.modes,edid.width,edid.height,edid.refresh_millihz,notify_writes,FRAMES,FRAMES
+        ));
+    }
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    if let Some(found)=dual{
+        let monitor=found.edid.monitor;
+        let manufacturer=monitor.manufacturer.as_ref()
+            .and_then(|code|core::str::from_utf8(code).ok()).unwrap_or("unknown");
+        serial::write_fmt(format_args!(
+            "WOLFOS_WOLFDISPLAY_HEAD scanout=1 device_scanouts={} enabled={} width={} height={} edid_size={} modes={} preferred_width={} preferred_height={} refresh_millihz={} manufacturer={} product={:04x} used_idx=3 used_len=1056 mode_writes=0\n",
+            found.scanouts,found.second.enabled,found.second.width,found.second.height,
+            found.edid.size,found.edid.modes,found.edid.width,found.edid.height,
+            found.edid.refresh_millihz,manufacturer,monitor.product_code,
+        ));
+        let [a,b]=found.extended;
+        let (e,m)=(found.extended_bounds,found.mirrored_bounds);
+        serial::write_fmt(format_args!(
+            "WOLFOS_WOLFDISPLAY_LAYOUT outputs=2 primary={} extended0={},{},{}x{} extended1={},{},{}x{} extended_bounds={}x{} mirrored_bounds={}x{} pointer_to={}:{},{} drawn=0\n",
+            found.primary,a.x,a.y,a.w,a.h,b.x,b.y,b.w,b.h,e.w,e.h,m.w,m.h,
+            found.crossed.0,found.crossed.1,found.crossed.2,
         ));
     }
     #[cfg(all(feature="qemu-virtio-gpu-resource2d-smoke",

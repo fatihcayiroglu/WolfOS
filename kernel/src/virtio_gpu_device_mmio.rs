@@ -48,6 +48,10 @@ fn disjoint_from_ram_and_framebuffer(base: u64, entries: &[&Entry]) -> bool {
     true
 }
 
+/// num_scanouts as the device's configuration read it, once verified.
+#[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
+pub static SCANOUTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 pub fn verify(hhdm: u64, entries: &[&Entry], window: pci::QemuDeviceWindow) -> bool {
     let contract_window = contract::Window {
         bar_base: window.physical_base,
@@ -153,6 +157,10 @@ pub fn verify(hhdm: u64, entries: &[&Entry], window: pci::QemuDeviceWindow) -> b
         return false;
     }
 
+    // The dual-head proof asks for a second scanout's EDID only when the
+    // device itself said it has one (VirtIO 1.2 5.7.4).
+    #[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
+    SCANOUTS.store(scanouts, core::sync::atomic::Ordering::Release);
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_GPU_DEVICE_MMIO_OK scanouts={} capsets={} events={} ro=1 uc=1 pages=1 writes=0 dma=0\n",
         scanouts, capsets, events_read

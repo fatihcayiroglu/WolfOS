@@ -105,6 +105,8 @@ qemu-virtio-gpu-display-info-smoke = ["qemu-virtio-gpu-notify-ro-smoke"]
 # QEMU-only second real controlq command with EDID feature negotiated, strict response and reset.
 qemu-virtio-gpu-edid-live-smoke = ["qemu-virtio-gpu-display-info-smoke"]
 # QEMU-only real 64x64 2D resource create + unref, without backing or scanout.
+# A second scanout found, its EDID read and both laid out (ADR-0390).
+qemu-virtio-gpu-dual-head-smoke = ["qemu-virtio-gpu-edid-live-smoke"]
 qemu-virtio-gpu-resource2d-smoke = ["qemu-virtio-gpu-edid-live-smoke"]
 # Isolated QEMU-only four-page backing attach/detach then UNREF, no scanout.
 qemu-virtio-gpu-attach-backing-smoke = ["qemu-virtio-gpu-resource2d-smoke"]
