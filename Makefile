@@ -1227,6 +1227,8 @@ test:
 	$(OUT)/wolffs_tests
 	rustc --edition=2024 --test kernel/src/net.rs -o $(OUT)/net_tests
 	$(OUT)/net_tests
+	rustc --edition=2024 --test kernel/src/tcp.rs -o $(OUT)/tcp_tests
+	$(OUT)/tcp_tests
 	rustc --edition=2024 --test kernel/src/dhcp.rs -o $(OUT)/dhcp_tests
 	$(OUT)/dhcp_tests
 	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests

@@ -4,21 +4,27 @@ import unittest
 
 from qemu_virtio_net_smoke import (
     timed_packets, BROADCAST, COOKIE, DATAGRAMS, DHCP_DNS, DNS_PORT, DNS_PORT_HIGH, DNS_PORT_LOW, NETMASK, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
-    PING_DATA, PING_ID, PINGS, check_capture, check_evidence, dns_query, dns_response, frames_from_pcap,
-    ones_complement, reply, request,
+    PING_DATA, PING_ID, PINGS, TCP_BYTES, TCP_PORT, check_capture, check_evidence, dns_query, dns_response,
+    frames_from_pcap, ones_complement, reply, request, tcp_payload,
 )
 
 # What a run's kernel drew from its generator, as its lines name them.
 DHCP_XID = 0x9E3779B9
 DNS_ID = 0xC0DE
 DNS_LOCAL_PORT = 51871
+TCP_LOCAL_PORT = 50123
+TCP_ISS = 0xFFFFF000
+TCP_IRS = 0x00001000
+# The guest's segments (SYN, the handshake's ACK, three of data, FIN and the
+# ACK of the server's FIN) and the server's (SYN-ACK, three of data, FIN).
+TCP_OUT, TCP_IN = 7, 5
 ENTROPY = "WOLFOS_ENTROPY source=rdseed fallback=rdrand self_test=8 seeded_bits=256 fallbacks=0"
 
 
 def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         accepted="0x0000000100000020", queues=3, size=8, gateway="52:55:0a:00:02:02",
         pings=4, datagrams=24, replies=24, batch=4, rx=36, tx=39, answered=0, dropped=0,
-        in_flight=2, boot=True, extra="", msix=None, dhcp=None, dns=None, entropy=ENTROPY):
+        in_flight=2, boot=True, extra="", msix=None, dhcp=None, dns=None, entropy=ENTROPY, tcp=None):
     lines = [
         "WOLFOS_SMP_OK cpus=2",
         entropy,
@@ -31,8 +37,9 @@ def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         dhcp if dhcp is not None else dhcp_line(),
         "WOLFOS_DNS_TIMED clock=hpet retry=2 timeout=2 cancelled=1 late_rejected=1",
         dns if dns is not None else dns_line(),
+        tcp if tcp is not None else tcp_line(),
         f"WOLFOS_VIRTIO_NET_OK gateway={gateway} pings={pings} datagrams={datagrams} "
-        f"replies={replies} batch={batch} rx_frames={rx} tx_frames={tx} answered={answered} "
+        f"replies={replies} batch={batch} rx_frames={rx + TCP_IN} tx_frames={tx + TCP_OUT} answered={answered} "
         f"ignored=0 dropped={dropped} max_tx_in_flight={in_flight} reset=1 bus_master_left=0 "
         "frames_returned=1 unmapped=1",
     ]
@@ -57,6 +64,45 @@ def dns_line(id=DNS_ID, port=DNS_LOCAL_PORT, name="wolfos.test", server="10.0.2.
              address="192.0.2.10", addresses=1, aliases=1, ttl=60):
     return (f"WOLFOS_VIRTIO_NET_DNS id={id:#06x} local_port={port} name={name} server={server} address={address} "
             f"addresses={addresses} aliases={aliases} ttl={ttl}")
+
+
+def tcp_line(port=TCP_LOCAL_PORT, iss=TCP_ISS, server="10.0.2.2:47012", mss=1460, sent=3000, echoed=3000,
+             segments=TCP_OUT, taken=6, dropped=0, retransmitted=0, state="TimeWait"):
+    return (f"WOLFOS_VIRTIO_NET_TCP local_port={port} iss={iss:#010x} server={server} mss={mss} sent_bytes={sent} "
+            f"echoed_bytes={echoed} segments_sent={segments} segments_taken={taken} dropped={dropped} "
+            f"retransmitted={retransmitted} state={state}")
+
+
+def tcp(src, dst, sport, dport, seq, ack, flags, data=b"", mss=None):
+    options = struct.pack("!BBH", 2, 4, mss) if mss else b""
+    body = bytearray(struct.pack("!HHIIBBHHH", sport, dport, seq % 2**32, ack % 2**32,
+                                 (20 + len(options)) // 4 << 4, flags, 8192, 0, 0) + options + data)
+    pseudo = src + dst + struct.pack("!BBH", 0, 6, len(body))
+    body[16:18] = struct.pack("!H", checksum(pseudo + bytes(body)))
+    return bytes(body)
+
+
+def tcp_frames(payload=None, echo=None, fin_seq=None):
+    """A connection as the kernel and QEMU carry it: handshake, the data in
+    MSS-sized segments, the echo, then a FIN each way."""
+    payload = tcp_payload() if payload is None else payload
+    echo = payload if echo is None else echo
+    out = lambda seq, ack, flags, data=b"", mss=None: ethernet(
+        GATEWAY_MAC, GUEST_MAC, b"\x08\x00",
+        ipv4(GUEST_IP, GATEWAY_IP, 6, tcp(GUEST_IP, GATEWAY_IP, TCP_LOCAL_PORT, TCP_PORT, seq, ack, flags, data, mss)))
+    back = lambda seq, ack, flags, data=b"", mss=None: ethernet(
+        GUEST_MAC, GATEWAY_MAC, b"\x08\x00",
+        ipv4(GATEWAY_IP, GUEST_IP, 6, tcp(GATEWAY_IP, GUEST_IP, TCP_PORT, TCP_LOCAL_PORT, seq, ack, flags, data, mss)))
+    iss, irs = TCP_ISS, TCP_IRS
+    frames = [out(iss, 0, 0x02, mss=1460), back(irs, iss + 1, 0x12, mss=1460), out(iss + 1, irs + 1, 0x10)]
+    for at in range(0, len(payload), 1460):
+        frames.append(out(iss + 1 + at, irs + 1, 0x18, payload[at:at + 1460]))
+    frames.append(out(iss + 1 + len(payload) if fin_seq is None else fin_seq, irs + 1, 0x11))
+    for at in range(0, len(echo), 1460):
+        frames.append(back(irs + 1 + at, iss + 2 + len(payload), 0x18, echo[at:at + 1460]))
+    frames.append(back(irs + 1 + len(echo), iss + 2 + len(payload), 0x11))
+    frames.append(out(iss + 2 + len(payload), irs + 2 + len(echo), 0x10))
+    return frames
 
 
 def checksum(data):
@@ -152,6 +198,7 @@ def exchange():
                                ipv4(GUEST_IP, GATEWAY_IP, 17, udp(GUEST_IP, GATEWAY_IP, LOCAL_PORT, ECHO_PORT, request(n)))))
         frames.append(ethernet(GUEST_MAC, GATEWAY_MAC, b"\x08\x00",
                                ipv4(GATEWAY_IP, GUEST_IP, 17, udp(GATEWAY_IP, GUEST_IP, ECHO_PORT, LOCAL_PORT, reply(n)))))
+    frames += tcp_frames()
     for _, src, dst, sport, dport, data in timed_packets(DNS_ID, DNS_LOCAL_PORT):
         macs = (GATEWAY_MAC, GUEST_MAC) if src == GUEST_IP else (GUEST_MAC, GATEWAY_MAC)
         frames.append(ethernet(*macs, b"\x08\x00", ipv4(src, dst, 17, udp(src, dst, sport, dport, data))))
@@ -177,8 +224,9 @@ def pcap(frames):
     return out
 
 
-COUNTS = {"rx": 36, "tx": 39, "answered": 0, "entropy": "rdseed", "fallback": "rdrand", "fallbacks": 0,
-          "xid": DHCP_XID, "dns_id": DNS_ID, "dns_port": DNS_LOCAL_PORT}
+COUNTS = {"rx": 36 + TCP_IN, "tx": 39 + TCP_OUT, "answered": 0, "entropy": "rdseed", "fallback": "rdrand",
+          "fallbacks": 0, "xid": DHCP_XID, "dns_id": DNS_ID, "dns_port": DNS_LOCAL_PORT,
+          "tcp_port": TCP_LOCAL_PORT, "tcp_iss": TCP_ISS, "tcp_segments": TCP_OUT, "tcp_retransmitted": 0}
 RECEIVED = [request(n) for n in range(DATAGRAMS)]
 QUERIES = [dns_query(DNS_ID)]
 
@@ -345,16 +393,69 @@ class MsixTests(unittest.TestCase):
         self.rejected(log(msix=msix_line(), extra=msix_line()))
 
 
+class TcpTests(unittest.TestCase):
+    def check(self, tcp=None, counts=COUNTS, tcp_received=None):
+        frames = exchange()
+        if tcp is not None:
+            start = D + 2 + 2 * PINGS + 2 * DATAGRAMS
+            frames[start:start + TCP_OUT + TCP_IN] = tcp
+        tcp_received = [tcp_payload()] if tcp_received is None else tcp_received
+        return check_capture(frames_from_pcap(pcap(frames)), counts, RECEIVED, QUERIES, tcp_received)
+
+    def test_the_line(self):
+        rejected = lambda **change: self.assertIsNotNone(check_evidence(log(tcp=tcp_line(**change)))[0])
+        rejected(port=40000)
+        rejected(port=DNS_LOCAL_PORT)
+        rejected(server="10.0.2.2:47013")
+        rejected(mss=536)
+        rejected(sent=2999)
+        rejected(echoed=1460)
+        rejected(state="FinWait2")
+        rejected(segments=TCP_OUT + 1)
+        self.assertIsNotNone(check_evidence(log(tcp=""))[0])
+        lines = log().splitlines()
+        tcp = next(n for n, line in enumerate(lines) if "_TCP " in line)
+        lines[tcp], lines[tcp + 1] = lines[tcp + 1], lines[tcp]
+        self.assertIsNotNone(check_evidence("\n".join(lines) + "\n")[0])
+
+    def test_good_connection(self):
+        self.assertIsNone(self.check())
+
+    def test_the_bytes_both_ways(self):
+        wrong = bytearray(tcp_payload())
+        wrong[2000] ^= 1
+        self.assertIsNotNone(self.check(tcp_frames(payload=bytes(wrong))))
+        self.assertIsNotNone(self.check(tcp_frames(echo=bytes(wrong))))
+        self.assertIsNotNone(self.check(tcp_received=[tcp_payload()[:1460]]))
+        self.assertIsNotNone(self.check(tcp_received=[tcp_payload(), tcp_payload()]))
+
+    def test_sequence_numbers_and_flags(self):
+        self.assertIsNotNone(self.check(counts=dict(COUNTS, tcp_iss=TCP_ISS + 1)))
+        self.assertIsNotNone(self.check(counts=dict(COUNTS, tcp_port=TCP_LOCAL_PORT + 1)))
+        self.assertIsNotNone(self.check(tcp_frames(fin_seq=TCP_ISS + 1 + TCP_BYTES + 1)))
+        frames = tcp_frames()
+        # No FIN from the server.
+        del frames[-2]
+        self.assertIsNotNone(self.check(frames, counts=dict(COUNTS, rx=COUNTS["rx"] - 1)))
+        # A damaged checksum.
+        frames = tcp_frames()
+        damaged = bytearray(frames[3])
+        damaged[-1] ^= 1
+        frames[3] = bytes(damaged)
+        self.assertIsNotNone(self.check(frames))
+
+
 class CaptureTests(unittest.TestCase):
-    def check(self, frames, counts=COUNTS, received=RECEIVED, queries=QUERIES):
-        return check_capture(frames_from_pcap(pcap(frames)), counts, received, queries)
+    def check(self, frames, counts=COUNTS, received=RECEIVED, queries=QUERIES, tcp_received=None):
+        tcp_received = [tcp_payload()] if tcp_received is None else tcp_received
+        return check_capture(frames_from_pcap(pcap(frames)), counts, received, queries, tcp_received)
 
     def test_good_capture(self):
         self.assertIsNone(self.check(exchange()))
 
     def test_counts_must_match(self):
         self.assertIsNotNone(self.check(exchange()[:-1]))
-        self.assertIsNotNone(self.check(exchange(), dict(COUNTS, rx=36, tx=40)))
+        self.assertIsNotNone(self.check(exchange(), dict(COUNTS, rx=36 + TCP_IN, tx=40 + TCP_OUT)))
         frames = exchange()
         del frames[D + 2]
         self.assertIsNotNone(self.check(frames))
@@ -380,7 +481,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_dhcp_capture(self):
         frames = exchange()
-        self.assertIsNotNone(self.check(frames[1:], dict(COUNTS, rx=36, tx=38)))
+        self.assertIsNotNone(self.check(frames[1:], dict(COUNTS, rx=36 + TCP_IN, tx=38 + TCP_OUT)))
         # The ACK before the OFFER, or a second OFFER.
         swapped = list(frames)
         swapped[1], swapped[3] = swapped[3], swapped[1]
@@ -424,10 +525,10 @@ class CaptureTests(unittest.TestCase):
         # A renewal or rebinding QEMU did not answer.
         frames = exchange()
         del frames[D - 1]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=39)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35 + TCP_IN, tx=39 + TCP_OUT)))
         frames = exchange()
         del frames[5]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=39)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35 + TCP_IN, tx=39 + TCP_OUT)))
         # The rebinding sent before the renewal was answered.
         frames = exchange()
         frames[5], frames[6] = frames[6], frames[5]
@@ -435,7 +536,7 @@ class CaptureTests(unittest.TestCase):
         # Only three DHCP messages from the guest.
         frames = exchange()
         del frames[D - 2:D]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=38)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35 + TCP_IN, tx=38 + TCP_OUT)))
 
     def test_capture_must_use_the_drawn_values(self):
         # A capture is checked against the values the kernel's lines name: the
@@ -462,7 +563,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_missing_answers(self):
         frames = [f for f in exchange() if not (f[6:12] == GATEWAY_MAC and f[12:14] == b"\x08\x06")]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=39)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35 + TCP_IN, tx=39 + TCP_OUT)))
 
     def test_timed_wire_counts_and_port_wrap(self):
         packets = list(timed_packets(65535, 65535))
@@ -489,7 +590,7 @@ class CaptureTests(unittest.TestCase):
         # Another id, or the answer missing.
         other = dns_query(DNS_ID)[:1] + b"\x45" + dns_query(DNS_ID)[2:]
         self.assertIsNotNone(self.check(good[:-2] + dns_frames(query=other)))
-        self.assertIsNotNone(self.check(good[:-1], dict(COUNTS, rx=35, tx=39)))
+        self.assertIsNotNone(self.check(good[:-1], dict(COUNTS, rx=35 + TCP_IN, tx=39 + TCP_OUT)))
         # An answer that is not the responder's.
         wrong = dns_response(dns_query(DNS_ID))[:-1] + b"\x0b"
         self.assertIsNotNone(self.check(good[:-2] + dns_frames(answer=wrong)))

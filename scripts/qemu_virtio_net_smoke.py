@@ -13,14 +13,20 @@ server and renew and rebind that lease on its own clock, ask the gateway's
 Ethernet address
 with ARP, ping the gateway four times, and send 24 UDP datagrams to the
 gateway's port 47011, which QEMU forwards to the echo server; the last
-four go out before any answer is read. Every answer must come back. The
+four go out before any answer is read. Every answer must come back. It
+then opens a TCP connection to the gateway's port 47012, which QEMU
+forwards to the validator's TCP echo server, sends 3000 bytes, reads them
+back, closes its side and takes the server's close (ADR-0386). The
 kernel then resets the device, clears bus mastering, unmaps its pages and
 returns its frames.
 
 After QEMU exits the validator checks, without trusting anything the
 kernel printed, that the capture holds exactly the frames the kernel says
 it sent and received, with valid IPv4, ICMP and UDP checksums, and that
-the echo server received the 24 datagrams in order.
+the echo server received the 24 datagrams in order. Every TCP segment in
+the capture has a valid checksum; the guest's SYN, data and FIN, and the
+host's, follow the sequence numbers the kernel named; and the TCP echo
+server received exactly the 3000 bytes.
 
 This shows the driver works with QEMU's model of the device. It says
 nothing about physical network hardware.
@@ -82,6 +88,18 @@ DNS_TARGET = "host.wolfos.test"
 DNS_ADDRESS = bytes([192, 0, 2, 10])
 DNS_CNAME_TTL = 300
 DNS_A_TTL = 60
+# The TCP echo server (ADR-0386), reached through the gateway like the UDP
+# one; the kernel draws its port and initial sequence number.
+TCP_PORT = 47012
+TCP_BYTES = 3000
+TCP_LOCAL_MSS = 1460
+TCP_SYN, TCP_FIN, TCP_RST, TCP_ACK = 0x02, 0x01, 0x04, 0x10
+
+
+def tcp_payload() -> bytes:
+    """`WOLFOS-TCP-` and then bytes counting up, as the kernel sends."""
+    tag = b"WOLFOS-TCP-"
+    return tag + bytes(n % 251 for n in range(TCP_BYTES - len(tag)))
 
 FORBIDDEN = (
     "WOLFOS_VIRTIO_NET_ERROR",
@@ -131,6 +149,13 @@ DHCP = re.compile(
     r"netmask=([0-9.]+|none) router=([0-9.]+|none) dns=([0-9.]+|none) lease=([0-9]+) "
     r"t1=([0-9]+) t2=([0-9]+) renewed_at=([0-9]+) rebound_at=([0-9]+) extended=([0-9]+) "
     r"sent=([0-9]+)\r?$"
+)
+
+
+TCP = re.compile(
+    r"(?m)^WOLFOS_VIRTIO_NET_TCP local_port=([0-9]+) iss=(0x[0-9a-f]{8}) server=([0-9.]+):([0-9]+) "
+    r"mss=([0-9]+) sent_bytes=([0-9]+) echoed_bytes=([0-9]+) segments_sent=([0-9]+) "
+    r"segments_taken=([0-9]+) dropped=([0-9]+) retransmitted=([0-9]+) state=(\w+)\r?$"
 )
 
 
@@ -295,7 +320,21 @@ def check_evidence(output: str, msix: bool = False):
     timed, problem = one(TIMED, output, "timed DNS")
     if problem or output.count("WOLFOS_DNS_TIMED") != 1:
         return "missing or duplicate timed DNS proof", None
-    lines = [entropy, begin, device, dhcp, timed, dns, ok]
+    tcp, problem = one(TCP, output, "TCP")
+    if problem:
+        return problem, None
+    tcp_port, tcp_iss, segments = int(tcp.group(1)), int(tcp.group(2), 16), int(tcp.group(8))
+    if not DNS_PORT_LOW <= tcp_port <= DNS_PORT_HIGH or tcp_port == int(dns.group(2)):
+        return f"TCP local port {tcp_port} is not a dynamic port of its own", None
+    if (tcp.group(3), int(tcp.group(4))) != ("10.0.2.2", TCP_PORT):
+        return "the TCP server is not the gateway's echo port", None
+    if int(tcp.group(5)) != TCP_LOCAL_MSS:
+        return f"TCP MSS {tcp.group(5)}, want {TCP_LOCAL_MSS}, which QEMU and the guest both take", None
+    if (int(tcp.group(6)), int(tcp.group(7))) != (TCP_BYTES, TCP_BYTES):
+        return f"TCP sent {tcp.group(6)} and had {tcp.group(7)} echoed, want {TCP_BYTES}", None
+    if tcp.group(12) != "TimeWait":
+        return f"TCP ended in {tcp.group(12)}, want TimeWait after both closes", None
+    lines = [entropy, begin, device, dhcp, timed, dns, tcp, ok]
     if msix:
         interrupts, problem = one(MSIX, output, "MSIX")
         if problem:
@@ -340,9 +379,12 @@ def check_evidence(output: str, msix: bool = False):
     rx, tx, answered = (int(ok.group(i)) for i in (6, 7, 8))
     if int(ok.group(10)) != 0:
         return f"{ok.group(10)} received frames dropped as malformed", None
-    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + 6 + answered:
-        return f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, six DNS queries and answers", None
-    if rx < DHCP_SENT + 1 + PINGS + DATAGRAMS + 3:
+    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + 6 + answered + segments:
+        return (f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, six DNS queries, "
+                "answers and TCP segments"), None
+    # The server's SYN-ACK, its echo in MSS-sized segments and its FIN.
+    tcp_least = 1 + -(-TCP_BYTES // TCP_LOCAL_MSS) + 1
+    if rx < DHCP_SENT + 1 + PINGS + DATAGRAMS + 3 + tcp_least:
         return f"rx_frames={rx}, fewer than the replies needed", None
     if rx < 3 * QUEUE_SIZE:
         return "the receive ring did not wrap", None
@@ -355,6 +397,8 @@ def check_evidence(output: str, msix: bool = False):
     return None, {
         "rx": rx, "tx": tx, "answered": answered, "entropy": source, "fallback": fallback, "fallbacks": fallbacks,
         "xid": int(dhcp.group(1), 16), "dns_id": int(dns.group(1), 16), "dns_port": int(dns.group(2)),
+        "tcp_port": tcp_port, "tcp_iss": tcp_iss, "tcp_segments": segments,
+        "tcp_retransmitted": int(tcp.group(11)),
     }
 
 
@@ -435,6 +479,15 @@ def classify(frame: bytes):
             if ones_complement(pseudo + payload) != 0xFFFF:
                 return None
         return ("udp", source, destination, sport, dport, payload[8:])
+    if protocol == 6:
+        if len(payload) < 20:
+            return None
+        header = (payload[12] >> 4) * 4
+        pseudo = source + destination + struct.pack("!BBH", 0, 6, len(payload))
+        if header < 20 or header > len(payload) or ones_complement(pseudo + payload) != 0xFFFF:
+            return None
+        sport, dport, seq, ack = struct.unpack("!HHII", payload[:12])
+        return ("tcp", source, destination, sport, dport, seq, ack, payload[13] & 0x3F, payload[header:])
     return None
 
 
@@ -509,7 +562,61 @@ def check_dhcp_capture(sent, out, back, ordered, want_xid):
     return None
 
 
-def check_capture(frames, counts, received, queries):
+def check_tcp_capture(sent, out, back, counts, tcp_received):
+    """The guest's segments: SYN from its port and initial sequence number
+    with the MSS option, then data and FIN at the sequence numbers that
+    follow, all to the gateway's MAC; QEMU's SYN-ACK, the echoed bytes and
+    its FIN reach the guest; the echo server got the bytes, once."""
+    port, iss = counts["tcp_port"], counts["tcp_iss"]
+    mine = [(frame, item) for frame, item in zip(sent, out) if item[0] == "tcp"]
+    if len(mine) != counts["tcp_segments"]:
+        return f"capture holds {len(mine)} TCP segments from the guest, the kernel sent {counts['tcp_segments']}"
+    if any(frame[0:6] != GATEWAY_MAC or item[1:5] != (GUEST_IP, GATEWAY_IP, port, TCP_PORT) for frame, item in mine):
+        return "a TCP segment from the guest is not from its port to the echo port through the gateway"
+    segments = [item for _, item in mine]
+    if not segments or segments[0][7] != TCP_SYN or segments[0][5] != iss:
+        return "the guest's first TCP segment is not its SYN at the sequence number it named"
+    if any(s[7] & TCP_RST for s in segments):
+        return "the guest reset the connection"
+    data, fins = {}, []
+    for s in segments[1:]:
+        if s[8]:
+            data.setdefault((s[5] - iss - 1) % 2**32, s[8])
+        if s[7] & TCP_FIN:
+            # FIN takes the sequence number after the segment's data.
+            fins.append((s[5] + len(s[8])) % 2**32)
+    stream, at = b"", 0
+    while at in data:
+        stream += data[at]
+        at += len(data[at])
+    if stream != tcp_payload() or at != TCP_BYTES:
+        return "the guest's TCP data is not the 3000 bytes, in order from its initial sequence number"
+    if not fins or any(f != (iss + 1 + TCP_BYTES) % 2**32 for f in fins):
+        return "the guest's FIN is missing or not right after its data"
+    if counts["tcp_retransmitted"] == 0 and len(fins) != 1:
+        return "the guest sent its FIN more than once without a retransmission"
+    theirs = [b for b in back if b and b[0] == "tcp" and b[3:5] == (TCP_PORT, port)]
+    if not theirs or theirs[0][7] & (TCP_SYN | TCP_ACK) != TCP_SYN | TCP_ACK or theirs[0][6] != (iss + 1) % 2**32:
+        return "QEMU's SYN-ACK for the guest's SYN did not reach it first"
+    irs = theirs[0][5]
+    echoed, at = {}, 0
+    for b in theirs[1:]:
+        if b[8]:
+            echoed.setdefault((b[5] - irs - 1) % 2**32, b[8])
+    stream = b""
+    while at in echoed:
+        stream += echoed[at]
+        at += len(echoed[at])
+    if stream != tcp_payload():
+        return "the echoed TCP bytes did not reach the guest whole and in order"
+    if not any(b[7] & TCP_FIN and (b[5] + len(b[8])) % 2**32 == (irs + 1 + TCP_BYTES) % 2**32 for b in theirs):
+        return "QEMU's FIN for the connection did not reach the guest"
+    if tcp_received != [tcp_payload()]:
+        return "the TCP echo server did not receive the 3000 bytes on one connection"
+    return None
+
+
+def check_capture(frames, counts, received, queries, tcp_received):
     sent = [f for f in frames if f[6:12] == GUEST_MAC]
     # QEMU starts virtio-net promiscuous, so every frame the network
     # sends reaches the guest.
@@ -532,6 +639,12 @@ def check_capture(frames, counts, received, queries):
     want_pings = [("icmp", 8, GUEST_IP, GATEWAY_IP, PING_ID, n, PING_DATA) for n in range(1, PINGS + 1)]
     if pings != want_pings:
         return "the guest's echo requests are not the four expected"
+    problem = check_tcp_capture(sent, out, back, counts, tcp_received)
+    if problem:
+        return problem
+    # The rest of the guest's frames, in order, without its TCP segments.
+    keep = [n for n, item in enumerate(out) if item[0] != "tcp"]
+    sent, out = [sent[n] for n in keep], [out[n] for n in keep]
     datagrams = [o for o in out[DHCP_SENT:] if o[0] == "udp" and o[4] == ECHO_PORT]
     want = [("udp", GUEST_IP, GATEWAY_IP, LOCAL_PORT, ECHO_PORT, request(n)) for n in range(DATAGRAMS)]
     if datagrams != want:
@@ -571,6 +684,47 @@ def check_capture(frames, counts, received, queries):
     if queries != [query]:
         return f"the DNS responder received {len(queries)} queries, not the one expected"
     return None
+
+
+class TcpEchoServer:
+    """Accepts connections on 127.0.0.1:`TCP_PORT` and echoes what each
+    sends until it closes, then closes too; records each connection's bytes."""
+
+    def __init__(self, port=TCP_PORT):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(1)
+        self.sock.settimeout(0.2)
+        self.received = []
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+
+    def serve(self):
+        while not self.stopping.is_set():
+            try:
+                connection, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            data = b""
+            with connection:
+                connection.settimeout(10)
+                try:
+                    while chunk := connection.recv(4096):
+                        data += chunk
+                        connection.sendall(chunk)
+                except OSError:
+                    pass
+            self.received.append(data)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stopping.set()
+        self.thread.join()
+        self.sock.close()
 
 
 class EchoServer:
@@ -636,10 +790,11 @@ def run(iso: Path, msix: bool = False) -> bool:
                 return direct_answer(data) if len(direct.received) in (2, 5) else None
 
             with (EchoServer() as server, EchoServer(DNS_PORT, dns_response) as resolver,
-                  EchoServer(DIRECT_PORT, respond) as direct):
+                  EchoServer(DIRECT_PORT, respond) as direct, TcpEchoServer() as tcp_server):
                 result = subprocess.run(cmd, capture_output=True, timeout=90, check=False)
                 received = list(server.received)
                 queries = list(resolver.received)
+                tcp_received = list(tcp_server.received)
         except OSError as error:
             print(f"FAIL: could not start the echo server, the DNS responder or QEMU: {error}")
             return False
@@ -666,7 +821,7 @@ def run(iso: Path, msix: bool = False) -> bool:
             except (OSError, ValueError) as error:
                 problem = f"capture unreadable: {error}"
             else:
-                problem = check_capture(frames, counts, received, queries)
+                problem = check_capture(frames, counts, received, queries, tcp_received)
                 expected_queries = [item[5] for item in timed_packets(counts["dns_id"], counts["dns_port"])
                                     if item[1] == GUEST_IP]
                 if direct.received != expected_queries:
@@ -679,7 +834,7 @@ def run(iso: Path, msix: bool = False) -> bool:
         print(
             f"PASS: WolfOS seeded its generator from {counts['entropy']}; its virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
             "virtio-net device, leased 10.0.2.15 from QEMU's DHCP server, renewed and rebound the lease, learned the gateway by ARP, had 4 pings answered and 24 UDP "
-            "datagrams echoed by the host, checked HPET retry, timeout and cancellation, resolved wolfos.test through a CNAME to 192.0.2.10, with the DHCP "
+            "datagrams echoed by the host, sent 3000 bytes over TCP and had them echoed before both sides closed, checked HPET retry, timeout and cancellation, resolved wolfos.test through a CNAME to 192.0.2.10, with the DHCP "
             "transaction id and the DNS id and source port it drew, all confirmed in QEMU's packet capture, then reset "
             "the device and returned its frames"
         )

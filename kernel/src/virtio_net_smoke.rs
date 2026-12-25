@@ -20,6 +20,10 @@
 //!   pings the gateway, and sends UDP datagrams to the gateway's port that
 //!   QEMU forwards to the host, each answered by the validator's echo
 //!   server; the last few are sent before any answer is read,
+//! - opens a TCP connection (`tcp::Connection`, ADR-0386) to the gateway's
+//!   port that QEMU forwards to the validator's TCP echo server, sends 3000
+//!   bytes in MSS-sized segments, reads the same bytes back, closes its side
+//!   and takes the server's FIN,
 //! - answers ARP and ping for its own address through `net::Host`.
 //!
 //! It then resets the device so it stops using the rings, clears bus
@@ -52,6 +56,7 @@ use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
+use crate::tcp::{self, Connection};
 use crate::virtio_pci::{self, Capabilities, Region, common, feature, status};
 use crate::virtqueue::{self, Buffer, Queue};
 use crate::{pmm, serial};
@@ -113,6 +118,13 @@ const DNS_NAME: &str = "wolfos.test";
 /// `host.wolfos.test`, and one A record for it.
 const DNS_ADDRESS: Ipv4Addr = Ipv4Addr([192, 0, 2, 10]);
 const DNS_ALIASES: usize = 1;
+/// The validator's TCP echo server, reached through the gateway (ADR-0386).
+const TCP_PORT: u16 = 47012;
+const TCP_BYTES: usize = 3000;
+/// Retransmission timing for a link inside one machine: short, so a lost
+/// segment costs little.
+const TCP_TIMING: tcp::Timing = tcp::Timing { rto_ms: 200, max_rto_ms: 1600, retries: 4, time_wait_ms: 1000 };
+type Tcp = Connection<4096, 4096>;
 
 /// Polls per wait. QEMU answers from its main loop, so the polling CPU
 /// only waits for another host thread.
@@ -411,6 +423,18 @@ struct Evidence {
     dns_id: u16,
     dns_port: u16,
     dns: Option<dns::Answer>,
+    /// The TCP connection: its local port and initial sequence number, both
+    /// drawn from the generator, the MSS agreed, the segments sent and
+    /// taken, the bytes echoed back and its last state.
+    tcp_port: u16,
+    tcp_iss: u32,
+    tcp_mss: u16,
+    tcp_sent: u32,
+    tcp_accepted: u32,
+    tcp_dropped: u32,
+    tcp_retransmitted: u32,
+    tcp_echoed: usize,
+    tcp_state: Option<tcp::State>,
     /// Waits that ended because an MSI-X message arrived.
     #[cfg(feature = "virtio-net-msix-smoke")]
     wakeups: u64,
@@ -439,6 +463,9 @@ struct Driver<'a> {
     pinged: [bool; PINGS as usize + 1],
     /// UDP answers seen, by datagram number.
     answered: [bool; DATAGRAMS],
+    tcp: Option<Tcp>,
+    /// What the echo server sent back so far.
+    tcp_echo: [u8; TCP_BYTES],
 }
 
 impl Driver<'_> {
@@ -590,6 +617,20 @@ impl Driver<'_> {
                     buffer[..length].copy_from_slice(&out[..length]);
                     Ok(length)
                 })?;
+            }
+            Handled::Segment { from, bytes } => {
+                if from != GATEWAY_IP {
+                    return Err("tcp_from_elsewhere");
+                }
+                let connection = self.tcp.as_mut().ok_or("tcp_segment_without_connection")?;
+                let segment = tcp::Segment::parse(bytes, from, self.host.ip).map_err(|_| "tcp_segment_refused")?;
+                connection.input(from, &segment, now).map_err(|_| "tcp_segment_not_ours")?;
+                let echoed = self.evidence.tcp_echoed;
+                let got = connection.read(&mut self.tcp_echo[echoed..]);
+                self.evidence.tcp_echoed += got;
+                if connection.read(&mut [0u8; 1]) != 0 {
+                    return Err("tcp_echo_too_long");
+                }
             }
             Handled::Datagram { from, udp }
                 if from == GATEWAY_IP && udp.source_port == DNS_PORT && udp.destination_port == self.evidence.dns_port =>
@@ -769,6 +810,43 @@ impl Driver<'_> {
         })
     }
 
+    /// Send every segment the TCP connection has for now.
+    fn tcp_output(&mut self, gateway: Mac) -> Result<(), &'static str> {
+        let mac = self.host.mac;
+        loop {
+            let now = guest_ms()?;
+            let mut segment = [0u8; net::ETH_MAX_FRAME - net::ETH_HEADER - net::IPV4_HEADER];
+            let connection = self.tcp.as_mut().ok_or("tcp_no_connection")?;
+            let Some(length) = connection.output(now, &mut segment).map_err(|_| "tcp_output")? else {
+                return Ok(());
+            };
+            self.evidence.tcp_sent += 1;
+            let identification = 0x200 + self.evidence.tcp_sent as u16;
+            self.send(|out| {
+                let start = net::ETH_HEADER + net::IPV4_HEADER;
+                out[start..start + length].copy_from_slice(&segment[..length]);
+                let length = net::write_ipv4(&mut out[net::ETH_HEADER..], GUEST_IP, GATEWAY_IP, net::PROTO_TCP, identification, length)?;
+                net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
+            })?;
+        }
+    }
+
+    /// Send what the connection has, then wait until `done` holds or the
+    /// connection has more to send; again until `done` holds.
+    fn tcp_until(&mut self, gateway: Mac, done: impl Fn(&Self) -> bool, reason: &'static str) -> Result<(), &'static str> {
+        loop {
+            self.tcp_output(gateway)?;
+            if done(self) {
+                return Ok(());
+            }
+            if self.tcp.as_ref().is_some_and(|c| c.ended().is_some()) {
+                return Err("tcp_connection_ended");
+            }
+            let now = guest_ms()?;
+            self.wait(|d| done(d) || d.tcp.as_ref().is_some_and(|c| c.wants_output(now)), reason)?;
+        }
+    }
+
     fn send_datagram(&mut self, gateway: Mac, number: usize) -> Result<(), &'static str> {
         let mac = self.host.mac;
         self.send(|out| {
@@ -792,6 +870,15 @@ impl Driver<'_> {
             )?;
             net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
         })
+    }
+}
+
+/// What the TCP proof sends: `WOLFOS-TCP-` and then bytes counting up.
+fn tcp_payload(out: &mut [u8; TCP_BYTES]) {
+    const TAG: &[u8] = b"WOLFOS-TCP-";
+    out[..TAG.len()].copy_from_slice(TAG);
+    for (n, byte) in out[TAG.len()..].iter_mut().enumerate() {
+        *byte = (n % 251) as u8;
     }
 }
 
@@ -904,6 +991,37 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
     }
     driver.wait(|d| d.answered.iter().all(|seen| *seen), "no_udp_batch_answer")?;
 
+    // TCP to the validator's echo server: connect, send, read the echo,
+    // close, and take the server's close.
+    let local = (GUEST_IP, driver.evidence.tcp_port);
+    driver.tcp = Some(Tcp::open(local, (GATEWAY_IP, TCP_PORT), driver.evidence.tcp_iss, TCP_TIMING));
+    let state = |d: &Driver<'_>| d.tcp.as_ref().map(Tcp::state);
+    driver.tcp_until(gateway, |d| state(d) == Some(tcp::State::Established), "no_tcp_connection")?;
+    let mut payload = [0u8; TCP_BYTES];
+    tcp_payload(&mut payload);
+    let connection = driver.tcp.as_mut().ok_or("tcp_no_connection")?;
+    if connection.write(&payload) != TCP_BYTES {
+        return Err("tcp_write_short");
+    }
+    connection.close();
+    driver.tcp_until(
+        gateway,
+        |d| d.evidence.tcp_echoed == TCP_BYTES && state(d) == Some(tcp::State::TimeWait),
+        "no_tcp_echo_or_close",
+    )?;
+    if driver.tcp_echo != payload {
+        return Err("tcp_echo_differs");
+    }
+    let connection = driver.tcp.as_ref().ok_or("tcp_no_connection")?;
+    driver.evidence.tcp_mss = connection.mss();
+    driver.evidence.tcp_accepted = connection.accepted;
+    driver.evidence.tcp_dropped = connection.dropped;
+    driver.evidence.tcp_retransmitted = connection.retransmitted;
+    driver.evidence.tcp_state = Some(connection.state());
+    if connection.unacknowledged() != 0 {
+        return Err("tcp_data_unacknowledged");
+    }
+
     driver.check_direct_dns(gateway)?;
     if !driver.host.neighbours.advance(guest_ms()?)
         || driver.host.neighbours.lookup(GATEWAY_IP) != Some(gateway) {
@@ -971,6 +1089,13 @@ fn run(
     evidence.dhcp_xid = random.u32().map_err(|_| "entropy_not_seeded")?;
     evidence.dns_id = random.u16().map_err(|_| "entropy_not_seeded")?;
     evidence.dns_port = random.u16_in(DNS_PORT_LOW, DNS_PORT_HIGH).map_err(|_| "entropy_not_seeded")?;
+    // RFC 9293 section 3.4.1 and RFC 6056: an unpredictable initial
+    // sequence number and an ephemeral port, apart from the DNS one.
+    evidence.tcp_iss = random.u32().map_err(|_| "entropy_not_seeded")?;
+    evidence.tcp_port = evidence.dns_port;
+    while evidence.tcp_port == evidence.dns_port {
+        evidence.tcp_port = random.u16_in(DNS_PORT_LOW, DNS_PORT_HIGH).map_err(|_| "entropy_not_seeded")?;
+    }
     #[cfg(feature = "virtio-net-msix-smoke")]
     if !msix.unmask() {
         return Err("msix_unmask_readback");
@@ -995,6 +1120,8 @@ fn run(
         evidence: core::mem::take(evidence),
         pinged: [false; PINGS as usize + 1],
         answered: [false; DATAGRAMS],
+        tcp: None,
+        tcp_echo: [0; TCP_BYTES],
     };
     let outcome = exchange(&mut driver);
     if driver.device.status() & (status::NEEDS_RESET | status::FAILED) != 0 && outcome.is_ok() {
@@ -1284,6 +1411,24 @@ pub fn verify(
         answer.count,
         answer.aliases,
         answer.ttl,
+    ));
+    let Some(tcp_state) = evidence.tcp_state else {
+        return fail("no_tcp_connection");
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_VIRTIO_NET_TCP local_port={} iss={:#010x} server={}:{} mss={} sent_bytes={} echoed_bytes={} segments_sent={} segments_taken={} dropped={} retransmitted={} state={:?}\n",
+        evidence.tcp_port,
+        evidence.tcp_iss,
+        Dotted(Some(GATEWAY_IP)),
+        TCP_PORT,
+        evidence.tcp_mss,
+        TCP_BYTES,
+        evidence.tcp_echoed,
+        evidence.tcp_sent,
+        evidence.tcp_accepted,
+        evidence.tcp_dropped,
+        evidence.tcp_retransmitted,
+        tcp_state,
     ));
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_NET_OK gateway={} pings={} datagrams={} replies={} batch={} rx_frames={} tx_frames={} answered={} ignored={} dropped={} max_tx_in_flight={} reset=1 bus_master_left=0 frames_returned=1 unmapped=1\n",

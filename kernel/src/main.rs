@@ -418,6 +418,8 @@ mod net;
 #[cfg(feature = "virtio-net-smoke")]
 mod dhcp;
 #[cfg(feature = "virtio-net-smoke")]
+mod tcp;
+#[cfg(feature = "virtio-net-smoke")]
 mod dns;
 #[cfg(feature = "virtio-net-smoke")]
 mod entropy;
