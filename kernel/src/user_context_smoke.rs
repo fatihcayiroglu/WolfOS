@@ -25,7 +25,7 @@ fn fail(reason: &str) -> ! {
 }
 
 fn stack(id: usize) -> KernelStack {
-    let base = core::ptr::addr_of!(KERNEL_STACKS[id]) as u64;
+    let base = core::ptr::addr_of!(KERNEL_STACKS[id].0) as u64;
     KernelStack { bottom: base, top: base + KSTACK_BYTES }
 }
 

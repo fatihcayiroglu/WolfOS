@@ -300,6 +300,7 @@ pub mod scene {
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
 
     const MOVE_KEY: u32 = 0xe3;
+    #[cfg(any(test, feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop))]
     const SHIFT: u32 = 0xe1;
     const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:~$ ";
     /// What the program says once it has read a line.

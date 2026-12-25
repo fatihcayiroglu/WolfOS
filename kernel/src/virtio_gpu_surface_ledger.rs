@@ -63,6 +63,16 @@ struct Entry {
     identity: Option<Identity>,
     state: Option<State>,
     generation: u64,
+    // Fences exist only where begin_submit does: the writer and copy
+    // proofs never submit through the ledger.
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-exit-smoke",
+        feature = "user-surface-fault-recovery-smoke",
+        feature = "user-surface-pf-retire-smoke",
+        feature = "user-surface-ud-retire-smoke",
+    ))]
     last_fence: u64,
     transfer_fence: u64,
     flush_fence: u64,
@@ -71,7 +81,16 @@ struct Entry {
 impl Entry {
     const fn empty() -> Self {
         Self {
-            identity: None, state: None, generation: 0, last_fence: 0,
+            identity: None, state: None, generation: 0,
+            #[cfg(any(
+                test,
+                feature = "qemu-surface-reap-pmm-smoke",
+                feature = "user-surface-exit-smoke",
+                feature = "user-surface-fault-recovery-smoke",
+                feature = "user-surface-pf-retire-smoke",
+                feature = "user-surface-ud-retire-smoke",
+            ))]
+            last_fence: 0,
             transfer_fence: 0, flush_fence: 0,
         }
     }
@@ -84,6 +103,14 @@ pub struct SurfaceLedger<const N: usize> {
     entries: [Entry; N],
     /// Global monotonically increasing GPU fence high watermark. A fence
     /// issued to surface A cannot be reused for surface B, even when A exits.
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-exit-smoke",
+        feature = "user-surface-fault-recovery-smoke",
+        feature = "user-surface-pf-retire-smoke",
+        feature = "user-surface-ud-retire-smoke",
+    ))]
     last_fence: u64,
 }
 
@@ -93,7 +120,18 @@ impl<const N: usize> Default for SurfaceLedger<N> {
 
 impl<const N: usize> SurfaceLedger<N> {
     pub const fn new() -> Self {
-        Self { entries: [Entry::empty(); N], last_fence: 0 }
+        Self {
+            entries: [Entry::empty(); N],
+            #[cfg(any(
+                test,
+                feature = "qemu-surface-reap-pmm-smoke",
+                feature = "user-surface-exit-smoke",
+                feature = "user-surface-fault-recovery-smoke",
+                feature = "user-surface-pf-retire-smoke",
+                feature = "user-surface-ud-retire-smoke",
+            ))]
+            last_fence: 0,
+        }
     }
 
     /// The PID and its generation must come from the authenticated process

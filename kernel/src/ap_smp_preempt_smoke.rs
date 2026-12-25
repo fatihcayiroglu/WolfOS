@@ -136,8 +136,9 @@ static GATES: [PreemptDepth; CPU_SLOTS] =
     [const { PreemptDepth::new() }; CPU_SLOTS];
 
 fn bottom(cpu: usize, task: usize) -> usize {
-    // SAFETY: caller has checked cpu < 4 and task < 2; raw address only.
-    let raw = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[cpu][task]) };
+    // SAFETY: caller has checked cpu < 4 and task < 2; raw address of the
+    // stack bytes only, no reference is created.
+    let raw = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[cpu][task].0) };
     raw.cast::<u8>() as usize
 }
 fn top(cpu: usize, task: usize) -> usize { bottom(cpu, task) + STACK_BYTES }

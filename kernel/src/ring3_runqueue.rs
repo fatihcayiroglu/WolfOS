@@ -54,9 +54,23 @@ impl WaitTicket {
     pub fn handle(self) -> Handle { self.handle }
 }
 
+// The proofs that only borrow queue handles (ADR-0377) build no states.
+#[cfg(any(
+    test,
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p3-ring3-event-wait-hardware-smoke",
+    feature = "smp-address-space-retirement-smoke",
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State { Empty, Ready, Running, Blocked, Exited }
 
+// The proofs that only borrow queue handles (ADR-0377) build no states.
+#[cfg(any(
+    test,
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p3-ring3-event-wait-hardware-smoke",
+    feature = "smp-address-space-retirement-smoke",
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { InvalidPid, DuplicatePid, InvalidQuantum, InvalidEvent, WrongEvent, Full, Stale, WrongState, NoRunnable, Overflow }
 

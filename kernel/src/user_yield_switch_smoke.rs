@@ -199,7 +199,9 @@ struct Runtime{
     yields:[u64;COUNT],
     exits:[bool;COUNT],
     hardware_traps:usize,
-    #[cfg(any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+    // The timer flavors hand PIC restore to apic_timer_smoke, which saved
+    // the masks before this proof started (USER_PIC_MASKS).
+    #[cfg(feature = "p2-ring3-irq-ready-smoke")]
     pic_before:[u8;2],
     #[cfg(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))]
     timer_irqs:[u64;COUNT],
@@ -1186,7 +1188,7 @@ pub fn enter(hhdm:u64)->!{
     // CPU modifies accessed/dirty PTE bits during these stack accesses,
     // which the audited arena already tolerates, while still denying U/S.
     let first=stacks[0].unwrap_or_else(||fail("pid1_missing_stack"));
-    #[cfg(any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+    #[cfg(feature = "p2-ring3-irq-ready-smoke")]
     let pic_before=[pic_read(0x21),pic_read(0xa1)];
     #[cfg(any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
     {
@@ -1258,7 +1260,7 @@ pub fn enter(hhdm:u64)->!{
         fx_tokens:tokens.map(|x|x.unwrap_or_else(||fail("missing_fx_image"))),
         control,frames:saved_frames,saved,current:0,
         yields:[0;COUNT],exits:[false;COUNT],hardware_traps:0,
-        #[cfg(any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+        #[cfg(feature = "p2-ring3-irq-ready-smoke")]
         pic_before,
         #[cfg(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))]
         timer_irqs:[0;COUNT],

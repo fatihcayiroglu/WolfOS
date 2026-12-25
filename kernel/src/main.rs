@@ -854,7 +854,7 @@ mod desktop_input;
 mod hid_keymap;
 // PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
 // layouts as USB.
-#[cfg(any(wolfos_desktop, feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "ps2-desktop-terminal-smoke"))]
 mod ps2_set1_hid;
 // WolfTerminal as an editable desktop window, and the desktop around it.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
