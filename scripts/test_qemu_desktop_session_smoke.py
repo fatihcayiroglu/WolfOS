@@ -141,7 +141,8 @@ def with_placement(rows):
 
 
 def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None, files_line=FILES_LINE):
-    rows = ["WOLFOS_PMM_AUDIT_OK total_frames=1", "WOLFOS_BOOT_OK"] + ([files_line] if files_line else []) + [ready_line]
+    rows = ["WOLFOS_PMM_AUDIT_OK total_frames=1", "WOLFOS_PCI_OK devices=6 displays=1 networks=1 storage=1",
+            "WOLFOS_NETWORK_OFFLINE adapters=1 drivers=0", "WOLFOS_BOOT_OK"] + ([files_line] if files_line else []) + [ready_line]
     rows += events if events is not None else [
         "WOLFOS_DESKTOP_COMMAND name=mem",
         "WOLFOS_DESKTOP_COMMAND name=cpu",
@@ -359,6 +360,21 @@ def image(width=1024, height=768, paint=None):
 
 
 class DesktopSessionEvidenceTests(unittest.TestCase):
+    def test_the_desktop_boots_offline_with_or_without_an_adapter(self):
+        validate(log(), SHUTDOWN, 0)
+        none = log().replace("networks=1", "networks=0").replace("adapters=1", "adapters=0")
+        validate(none, SHUTDOWN, 0, "none")
+        for bad, adapters in ((none, "some"), (log(), "none"),
+                              (log().replace("adapters=1", "adapters=2"), "some"),
+                              (log().replace("drivers=0", "drivers=1"), "some"),
+                              (log().replace("WOLFOS_NETWORK_OFFLINE adapters=1 drivers=0\r\n", ""), "some")):
+            with self.assertRaises(ValueError):
+                validate(bad, SHUTDOWN, 0, adapters)
+        late = log().replace("WOLFOS_NETWORK_OFFLINE adapters=1 drivers=0\r\n", "").replace(
+            "WOLFOS_BOOT_OK\r\n", "WOLFOS_BOOT_OK\r\nWOLFOS_NETWORK_OFFLINE adapters=1 drivers=0\r\n")
+        with self.assertRaises(ValueError):
+            validate(late, SHUTDOWN, 0)
+
     def test_realistic_success(self):
         summary = validate(log(), SHUTDOWN, 0)
         self.assertIn("terminal dragged to 60,100", summary)

@@ -757,7 +757,27 @@ def plan(r: Ready) -> list[tuple[str, int, int]]:
     return [("status", 0, STATUS_Y - cy), ("terminal", 0, cy - STATUS_Y)]
 
 
-def validate(output: str, events: list[dict], returncode: int) -> str:
+PCI_LINE = re.compile(r"WOLFOS_PCI_OK devices=[0-9]+ displays=[0-9]+ networks=([0-9]+) storage=[0-9]+")
+OFFLINE_LINE = re.compile(r"WOLFOS_NETWORK_OFFLINE adapters=([0-9]+) drivers=0")
+
+
+def check_offline(rows: list[str], adapters: str) -> None:
+    """The desktop boots with no network driver (ADR-0391): one offline line
+    before WOLFOS_BOOT_OK naming the adapters PCI found. `adapters` is
+    "none" when QEMU had no network adapter, "some" when it had its default."""
+    pci = [PCI_LINE.fullmatch(row) for row in rows if row.startswith("WOLFOS_PCI_OK ")]
+    offline = [(i, OFFLINE_LINE.fullmatch(row)) for i, row in enumerate(rows)
+               if row.startswith("WOLFOS_NETWORK_OFFLINE ")]
+    if len(pci) != 1 or pci[0] is None or len(offline) != 1 or offline[0][1] is None:
+        raise ValueError("expected one PCI summary and one WOLFOS_NETWORK_OFFLINE line")
+    at, line = offline[0]
+    if at > rows.index("WOLFOS_BOOT_OK") or line.group(1) != pci[0].group(1):
+        raise ValueError("the offline line must come before boot and match PCI's network count")
+    if (int(line.group(1)) == 0) != (adapters == "none"):
+        raise ValueError(f"{line.group(1)} network adapters, expected {adapters}")
+
+
+def validate(output: str, events: list[dict], returncode: int, adapters: str = "some") -> str:
     """Check the serial log and the QMP events of one run."""
     for flag in FORBIDDEN:
         if flag in output:
@@ -765,6 +785,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     rows = [row.rstrip("\r") for row in output.splitlines()]
     if rows.count("WOLFOS_BOOT_OK") != 1:
         raise ValueError("expected one WOLFOS_BOOT_OK")
+    check_offline(rows, adapters)
     r = ready(output)
     boot = rows.index("WOLFOS_BOOT_OK")
     at = next(i for i, row in enumerate(rows) if row.startswith("WOLFOS_DESKTOP_READY"))
@@ -1181,8 +1202,11 @@ def wait_for(proc: subprocess.Popen, output: bytearray, marker: bytes, deadline:
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
-        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO")
+    # --no-network-adapter: QEMU gets no network adapter at all, and the
+    # desktop must run just the same.
+    no_adapter = sys.argv[2:] == ["--no-network-adapter"]
+    if len(sys.argv) - no_adapter != 2 or not Path(sys.argv[1]).is_file():
+        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO [--no-network-adapter]")
         return 2
     with tempfile.TemporaryDirectory(prefix="wolfos-desktop-session-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
@@ -1191,6 +1215,8 @@ def main() -> int:
                "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
                "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
                "-action", "panic=shutdown", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+        if no_adapter:
+            cmd += ["-nic", "none"]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, bufsize=0)
@@ -1567,7 +1593,7 @@ def main() -> int:
         for event in qmp.events:
             print(f"QMP {json.dumps(event, sort_keys=True)}")
         try:
-            print("PASS: " + validate(text, qmp.events, proc.returncode))
+            print("PASS: " + validate(text, qmp.events, proc.returncode, "none" if no_adapter else "some"))
         except ValueError as exc:
             print(f"FAIL: {exc}")
             print(proc.stderr.read().decode(errors="replace"))

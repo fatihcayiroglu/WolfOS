@@ -957,6 +957,11 @@ pub fn discover() -> PciSummary {
         "WOLFOS_PCI_OK devices={} displays={} networks={} storage={}\n",
         summary.devices, summary.displays, summary.networks, summary.storage
     ));
+    // The desktop needs no network (ADR-0391). It starts no network
+    // driver, since production DMA stays off, so any adapter found is
+    // left alone and boot goes on offline either way.
+    #[cfg(wolfos_desktop)]
+    serial::write_fmt(format_args!("WOLFOS_NETWORK_OFFLINE adapters={} drivers=0\n", summary.networks));
     #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
     serial::write_fmt(format_args!(
         "WOLFOS_QEMU_IOMMU_PCI_INITIAL bus_master_enabled={}\n",

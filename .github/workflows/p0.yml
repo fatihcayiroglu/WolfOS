@@ -155,6 +155,8 @@ jobs:
         run: make ps2-desktop-terminal-smoke
       - name: Normal boot ends in the desktop; QEMU PS/2 keyboard and mouse type, click and drag a window, screendump, poweroff
         run: make desktop-session-smoke
+      - name: The same desktop session in a machine with no network adapter; boot and every program run offline
+        run: make desktop-offline-smoke
       - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
         run: make desktop-smp-smoke
       - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot

@@ -404,6 +404,12 @@ desktop-session-smoke:
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
 
+# The same session with no network adapter in the machine (ADR-0391).
+.PHONY: desktop-offline-smoke
+desktop-offline-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso --no-network-adapter
+
 # The desktop's programs on 1, 2, 4, 8 and 16 CPUs (ADR-0363 to ADR-0369),
 # with XSAVE and AVX (-cpu max), then FXSAVE only (-cpu qemu64); then the
 # stall test's flavor, whose AP 2 stops answering (ADR-0367).
