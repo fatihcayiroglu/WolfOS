@@ -17,7 +17,10 @@ concurrency:
 jobs:
   build-and-boot:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The whole gate runs in one required job: about 40 minutes on a
+    # typical runner, with each QEMU step bounded by its own timeout. This
+    # limit only stops a job that hangs between them.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - name: Install VM build tools
