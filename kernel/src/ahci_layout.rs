@@ -61,7 +61,7 @@ pub const IS_IFS: u32 = 1 << 27;
 pub const IS_FATAL: u32 = IS_TFES | IS_HBFS | IS_HBDS | IS_IFS;
 
 /// ATA status bits in PxTFD.STS.
-#[cfg(any(test, feature = "ahci-driver-smoke"))]
+#[cfg(any(test, feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
 pub const STS_ERR: u8 = 1 << 0;
 pub const STS_DRQ: u8 = 1 << 3;
 pub const STS_BSY: u8 = 1 << 7;
@@ -136,7 +136,7 @@ pub const fn idle(tfd: u32) -> bool {
 }
 
 /// PxTFD's ATA status and error registers.
-#[cfg(any(test, feature = "ahci-driver-smoke"))]
+#[cfg(any(test, feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
 pub const fn task_file(tfd: u32) -> (u8, u8) {
     (tfd as u8, (tfd >> 8) as u8)
 }

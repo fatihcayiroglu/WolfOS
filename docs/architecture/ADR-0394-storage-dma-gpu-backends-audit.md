@@ -30,15 +30,11 @@ requirement that QEMU can check.
    `qemu-amdvi-smoke` (AMD-Vi, stale translation shown and then denied after
    a sealed invalidation) pass on this branch. The AMD-Vi proof uses QEMU's
    EDU device, not a storage controller.
-4. **AHCI behind VT-d is not done.** The VT-d proof's domain lifecycle
-   (unit claim, root and context tables, pinned second-level tables, the
-   isolation gate, queued invalidation and revocation) lives inside the
-   NVMe proof, and the AHCI driver hands its device physical addresses
-   from its own frames. Doing it right means moving that lifecycle into a
-   module both drivers share and giving the AHCI driver an I/O-virtual
-   address for each frame, not copying 900 lines; that is the next step.
-   NVMe behind AMD-Vi is the same work on the AMD-Vi side. Production DMA
-   stays off for every driver meanwhile.
+4. **AHCI behind VT-d** is done in ADR-0395: the VT-d lifecycle moved
+   into a proof both storage drivers share, and the AHCI driver now gives
+   the HBA I/O virtual addresses. NVMe behind AMD-Vi is the same work on
+   the AMD-Vi side and is not done. Production DMA stays off for every
+   driver.
 
 ### Storage errors and integrity (audited)
 

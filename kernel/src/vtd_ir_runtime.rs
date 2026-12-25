@@ -14,27 +14,27 @@
 //! caller: QEMU passes compatibility-format interrupts through while
 //! IR is on, but hardware with CFI clear blocks them.
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 use super::{DeclaredUnit, IommuError, VTD_REG_ECAP, VTD_REG_GSTS, VTD_REG_RTADDR};
 #[cfg(test)]
 use super::{DeclaredUnits, FirmwareIommuBackend, MAX_DETECTED_IOMMU_UNITS};
-#[cfg(any(test, feature = "nvme-iommu-smoke", feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, vtd_driver_proof, feature = "qemu-iommu-smoke"))]
 use super::{IommuUnitRegisters, check_unit_identity, DmaTablesApplied, VtdDmaDrain, VtdDomainIotlbFlushed, VtdIotlbGranularity, VtdDomainDetached, VtdContextCacheGranularity};
 #[cfg(test)]
 use super::{OsEnabledUnits, UNBOUND_UNIT, UnitBinding, materialize_declared};
 #[cfg(test)]
 use super::VTD_OWNERSHIP;
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 use super::{VtdUnitOwner, vtd_owner_binds, vtd_owner_is_live, VTD_CAP_DRAIN_READ, VTD_CAP_DRAIN_WRITE, VtdContextTable, VtdRootTable, VtdRootTableVerified, VtdUnitState, poll_vtd_enabled, vtd_cap_bounds_domain, vtd_flush_preflight, vtd_token_binds, vtd_detach_preflight, vtd_source_id};
-#[cfg(any(test, feature = "nvme-iommu-smoke", feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, vtd_driver_proof, feature = "qemu-iommu-smoke"))]
 use super::{VTD_REG_FSTS, VTD_REG_GCMD};
-#[cfg(any(test, feature = "nvme-iommu-smoke", feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, vtd_driver_proof, feature = "qemu-iommu-smoke"))]
 use crate::dma_protection::DetachTarget;
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 use core::sync::atomic::{Ordering, fence};
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 use crate::vtd_ir::{VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_TE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_QIES, VTD_IRTE_NOT_PRESENT, VTD_REG_IQA, VTD_REG_IQH, VTD_REG_IQT, VTD_REG_IRTA, vtd_cc_device, vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iqa, vtd_iotlb_domain, vtd_irta, vtd_queue_offset, vtd_wait_status};
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_RTPS, VTD_GSTS_TES};
 use crate::vtd_ir::{vtd_iqa_entries, vtd_irta_entries};
 #[cfg(any(test, feature = "qemu-iommu-smoke"))]
@@ -48,12 +48,12 @@ const IQA_QUEUE_SIZE: u8 = 0;
 pub const VTD_IR_TABLE_ENTRIES: usize = 256;
 const QUEUE_SLOTS: u16 = 256;
 /// FSTS Invalidation Queue Error (QEMU `VTD_FSTS_IQE`).
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 const FSTS_IQE: u32 = 1 << 4;
 /// IQH queue-head field for 128-bit descriptors (`VTD_IQH_QH_MASK`).
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 const IQH_MASK: u64 = 0x7fff0;
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 const PAGE: u64 = 4096;
 
 const _: () = assert!(vtd_irta_entries(IRTA_SIZE_FIELD) == VTD_IR_TABLE_ENTRIES as u64);
@@ -63,7 +63,7 @@ const _: () = assert!(vtd_iqa_entries(IQA_QUEUE_SIZE) == QUEUE_SLOTS as u64);
 /// the remapping table, the invalidation queue, and a word the
 /// unit writes to report a completed wait descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub struct VtdIrFrames {
     pub table: u64,
     pub queue: u64,
@@ -76,7 +76,7 @@ pub struct VtdIrFrames {
 /// before it returns (on x86: a volatile store, then CLFLUSH of the
 /// line and a fence). No coherency capability bit is relied on, so
 /// the flush is unconditional.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub trait VtdIrPlatform: IommuUnitRegisters {
     fn ir_frames(&self) -> VtdIrFrames;
     fn write_irte(&mut self, index: usize, entry: [u64; 2]);
@@ -96,7 +96,7 @@ pub trait VtdIrPlatform: IommuUnitRegisters {
 /// up, no queue error). Fields are private; the only constructor is
 /// [`enable_vtd_interrupt_remapping`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub struct VtdIrEnabled {
     register_base: u64,
     segment: u16,
@@ -106,7 +106,7 @@ pub struct VtdIrEnabled {
     iqa: u64,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 impl VtdIrEnabled {
     #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn register_base(&self) -> u64 {
@@ -129,7 +129,7 @@ impl VtdIrEnabled {
 /// this owner's interrupt remapping, and that every IR token of the
 /// owner was revoked. IRTPS stays set: QEMU never clears it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub struct VtdIrShutdownVerified {
     register_base: u64,
     segment: u16,
@@ -137,7 +137,7 @@ pub struct VtdIrShutdownVerified {
     gsts: u32,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 impl VtdIrShutdownVerified {
     #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn register_base(&self) -> u64 {
@@ -149,7 +149,7 @@ impl VtdIrShutdownVerified {
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 fn frames_valid(frames: VtdIrFrames, width: u8) -> Result<(u64, u64), IommuError> {
     let irta = vtd_irta(frames.table, IRTA_SIZE_FIELD, width).map_err(|_| IommuError::InvalidPage)?;
     let iqa = vtd_iqa(frames.queue, IQA_QUEUE_SIZE, width).map_err(|_| IommuError::InvalidPage)?;
@@ -163,7 +163,7 @@ fn frames_valid(frames: VtdIrFrames, width: u8) -> Result<(u64, u64), IommuError
     Ok((irta, iqa))
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 fn read_gsts<P: IommuUnitRegisters>(regs: &mut P) -> Result<u32, IommuError> {
     let gsts = regs.read32(VTD_REG_GSTS)?;
     if gsts == u32::MAX {
@@ -174,7 +174,7 @@ fn read_gsts<P: IommuUnitRegisters>(regs: &mut P) -> Result<u32, IommuError> {
 
 /// Bounded poll until GSTS shows `want` set (or clear) on two
 /// consecutive reads. Any bit in `forbidden` refuses at once.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 fn poll_gsts<P: IommuUnitRegisters>(
     regs: &mut P,
     want: u32,
@@ -204,7 +204,7 @@ fn poll_gsts<P: IommuUnitRegisters>(
 
 /// Queue `descriptors` followed by a status-write wait, advance IQT,
 /// and wait for the status word, the head and a clean FSTS.IQE.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 fn submit_and_wait<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -268,7 +268,7 @@ fn submit_and_wait<P: VtdIrPlatform>(
 /// after the first write runs the rollback in
 /// [`disable_vtd_interrupt_remapping`] and still returns the
 /// original error; the owner stays IR-live unless rollback verified.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub fn enable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -339,7 +339,7 @@ pub fn enable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 fn enable_steps<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -400,7 +400,7 @@ fn enable_steps<P: VtdIrPlatform>(
     Ok(())
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 fn token_binds(owner: &VtdUnitOwner, token: &VtdIrEnabled) -> Result<(), IommuError> {
     vtd_owner_is_live(owner)?;
     if token.register_base != owner.register_base || token.segment != owner.segment {
@@ -441,7 +441,7 @@ pub fn recheck_vtd_ir_enabled<P: VtdIrPlatform>(
 
 /// GSTS this OS's producers leave on a unit that translates with a
 /// verified root table and has interrupt remapping live (ADR-0164).
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 const TRANSLATING_UNDER_IR: u32 =
     VTD_GSTS_TES | VTD_GSTS_RTPS | VTD_GSTS_QIES | VTD_GSTS_IRTPS | VTD_GSTS_IRES;
 
@@ -460,7 +460,7 @@ const TRANSLATING_UNDER_IR: u32 =
 /// held, and the final GSTS must be the starting value plus TES.
 /// On a refusal after the write the caller must treat the unit as
 /// possibly translating and keep DMA denied.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub fn enable_vtd_translation_under_ir<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -525,7 +525,7 @@ pub fn enable_vtd_translation_under_ir<P: VtdIrPlatform>(
 /// On a refusal after IQT was written the caller must record the
 /// invalidation as failed.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub fn flush_vtd_domain_iotlb_queued<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -601,7 +601,7 @@ pub fn flush_vtd_domain_iotlb_queued<P: VtdIrPlatform>(
 /// cleared leaves the device blocked and returns no evidence, so the
 /// id stays leased.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub fn detach_vtd_domain_queued<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -677,7 +677,7 @@ pub fn detach_vtd_domain_queued<P: VtdIrPlatform>(
 
 /// GSTS of a unit whose interrupt remapping this OS enabled, with a
 /// verified root table and translation off (ADR-0166).
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 const IR_LIVE_UNTRANSLATED: u32 = TRANSLATING_UNDER_IR & !VTD_GSTS_TES;
 
 /// Sealed proof that one device's absent context entry was installed
@@ -819,7 +819,7 @@ pub fn attach_vtd_domain_queued<P: VtdIrPlatform>(
 /// TE clear and QIE and IRE set; TES must then read clear on two
 /// consecutive polls, and the final GSTS must be exactly RTPS, QIES,
 /// IRTPS and IRES. Returns that GSTS.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub fn disable_vtd_translation_under_ir<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -860,7 +860,7 @@ pub fn disable_vtd_translation_under_ir<P: VtdIrPlatform>(
 /// two further reads; only then is the owner marked not IR-live, so
 /// the frames may be released. Zero budget or an unbound owner
 /// refuse before any register access.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub fn disable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,

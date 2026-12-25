@@ -287,6 +287,11 @@ fn main() {
     {
         println!("cargo::rustc-cfg=wolffs_writer");
     }
+    // The VT-d translation proof (ADR-0395): one driver behind the unit.
+    println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=vtd_driver_proof");
+    }
     if env::var_os("CARGO_FEATURE_AP_RING3_ELF_SMOKE").is_some() {
         // Separate, independently linked secondary-CPU Ring3 guest.
         // Do not silently reuse the BSP's multi-syscall hello workload.
