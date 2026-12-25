@@ -129,7 +129,7 @@ pub(crate) fn qemu_single_function_on_bus0(identity: u32) -> Option<PciAddress> 
 /// QEMU-only driver proofs: the single function on bus 0 whose class,
 /// subclass and programming interface are `class` (as the top 24 bits of
 /// configuration dword 0x08). None if absent or if more than one matches.
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", vtd_driver_proof, feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", vtd_driver_proof, amdvi_driver_proof, feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
 pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
     let mut found = None;
     for device in 0..32u8 {
@@ -150,6 +150,53 @@ pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
 
 /// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
 /// None if absent or if more than one is present.
+#[cfg(any(vtd_driver_proof, amdvi_driver_proof))]
+/// Clear bus mastering on every bus-0 function except `keep`. Returns how
+/// many had it on. Bridges would put functions out of reach of this scan,
+/// so one is refused rather than skipped.
+pub(crate) fn qemu_quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, &'static str> {
+    const BUS_MASTER: u16 = 1 << 2;
+    const BRIDGE_CLASS: u32 = 0x06_04;
+    let mut cleared = 0;
+    for device in 0..32u8 {
+        let multi = config_read_u32(
+            PciAddress {
+                bus: 0,
+                device,
+                function: 0,
+            },
+            0x0c,
+        ) >> 16
+            & 0x80
+            != 0;
+        for function in 0..if multi { 8u8 } else { 1 } {
+            let address = PciAddress {
+                bus: 0,
+                device,
+                function,
+            };
+            if config_read_u32(address, 0x00) == u32::MAX {
+                continue;
+            }
+            if config_read_u32(address, 0x08) >> 16 == BRIDGE_CLASS {
+                return Err("pci_bridge_present");
+            }
+            if address == keep {
+                continue;
+            }
+            let command = config_read_u32(address, 0x04) as u16;
+            if command & BUS_MASTER != 0 {
+                crate::qemu_pci_write::config_write_u16(address, 0x04, command & !BUS_MASTER);
+                if config_read_u32(address, 0x04) as u16 & BUS_MASTER != 0 {
+                    return Err("bus_master_stuck_on");
+                }
+                cleared += 1;
+            }
+        }
+    }
+    Ok(cleared)
+}
+
 #[cfg(any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
 pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
     qemu_single_function_on_bus0(0x11e8_1234)
@@ -157,7 +204,7 @@ pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
 
 /// QEMU-only interrupt proofs: the function's whole legacy configuration
 /// header.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", vtd_driver_proof, feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", vtd_driver_proof, amdvi_driver_proof, feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
 pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
     let mut config = [0u8; 256];
     for offset in (0..256).step_by(4) {
@@ -168,7 +215,7 @@ pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
 }
 
 /// QEMU-only interrupt proofs: read one aligned dword of configuration space.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", vtd_driver_proof, feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", vtd_driver_proof, amdvi_driver_proof, feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
 pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
     read_u32(address.bus, address.device, address.function, offset)
 }
@@ -334,6 +381,19 @@ pub(crate) fn qemu_iommu_quiesce_boot_devices(summary: PciSummary) -> bool {
     {
         serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL command");
         return false;
+    }
+    // ADR-0399: the NVMe proof's controller, which firmware leaves
+    // mastering the bus, is stopped too before any unit is touched.
+    #[cfg(feature = "nvme-amdvi-smoke")]
+    {
+        let Some(nvme) = qemu_single_class_on_bus0(crate::nvme_driver_smoke::NVME_CLASS) else {
+            serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL nvme_count");
+            return false;
+        };
+        if !qemu_iommu_disable_bus_master(nvme, 0x1b36, 0x0010) {
+            serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL command");
+            return false;
+        }
     }
 
     let mut enabled = 0usize;

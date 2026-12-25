@@ -43,7 +43,7 @@ use crate::pci::{PciAddress, config_read_u32};
 use crate::pci::{self, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 use crate::{pmm, serial};
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
 use wolfos_model::disk_pattern;
 
 /// ABAR's first page; distinct from every other proof slot.
@@ -64,14 +64,14 @@ const MARK: u8 = 0xee;
 const TABLE_STRIDE: usize = 256;
 const MAX_SLOTS: u32 = (PAGE_BYTES / TABLE_STRIDE) as u32;
 const SECTOR: usize = layout::SECTOR_BYTES as usize;
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
 const SECTORS_PER_PAGE: u16 = (PAGE_BYTES / SECTOR) as u16;
 const BATCH: u32 = 4;
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated, feature = "ahci-fault-smoke"))]
 const TAG_FIRST: &[u8; 16] = b"WOLFOS-AHCI-HEAD";
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
 const TAG_LAST: &[u8; 16] = b"WOLFOS-AHCI-TAIL";
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
 const TAG_WRITE: &[u8; 16] = b"WOLFOS-AHCI-WROT";
 
 /// Frame roles.
@@ -160,7 +160,7 @@ impl Frames {
 pub(crate) struct Port<'a> {
     port: usize,
     /// Command slots with a table: the driver proof uses every one.
-    #[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+    #[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
     slots: u32,
     frames: &'a Frames,
     commands: u32,
@@ -387,7 +387,7 @@ fn run<T>(frames: &Frames, body: impl FnOnce(&mut Port, &Identity) -> Result<T, 
     }
     let mut p = Port {
         port,
-        #[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+        #[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
         slots,
         frames,
         commands: 0,
@@ -549,13 +549,13 @@ impl Port<'_> {
     }
 }
 
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
 fn check_page(page: &[u8; PAGE_BYTES], tag: &[u8; 16], lba: u64, scratch: &mut [u8; PAGE_BYTES]) -> bool {
     disk_pattern::fill(tag, lba, scratch);
     page == scratch
 }
 
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
 struct Exercised {
     tail_lba: u64,
     write_lba: u64,
@@ -564,7 +564,7 @@ struct Exercised {
     slots_used: u32,
 }
 
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
 fn exercise(p: &mut Port, identity: &Identity) -> Result<Exercised, &'static str> {
     let frames = p.frames;
     let per_page = u64::from(SECTORS_PER_PAGE);
@@ -667,7 +667,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
 /// The driver behind a VT-d domain (ADR-0395): the shared translation proof
 /// (`vtd_driver_proof`) maps the frames, maps ABAR, turns bus mastering on
 /// and off and checks the unit; this is the driver's part of it.
-#[cfg(feature = "ahci-iommu-smoke")]
+#[cfg(ahci_translated)]
 pub(crate) mod translated {
     use super::{
         DATA_A, DATA_B, DATA_C, Exercised, FRAMES, Found, Frames, IDENTIFY, LIST, MARK, PAGE_BYTES,

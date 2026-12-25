@@ -363,8 +363,12 @@ jobs:
         run: make nvme-wolffs-smoke
       - name: NVMe driver behind an Intel VT-d domain with least-privilege mappings; DMA to unmapped RAM and to a revoked buffer refused with the controller's source-id
         run: make nvme-iommu-smoke
+      - name: NVMe driver behind an AMD-Vi domain after the EDU proof shuts the unit down; least-privilege mappings with sealed invalidations; DMA to unmapped RAM and to a revoked buffer leaves both frames untouched
+        run: make nvme-amdvi-smoke
       - name: AHCI driver behind the same VT-d proof; DMA to unmapped RAM and to a revoked buffer refused with the HBA's source-id
         run: make ahci-iommu-smoke
+      - name: AHCI driver behind the same AMD-Vi proof after the EDU proof; DMA to unmapped RAM and to a revoked buffer leaves both frames untouched
+        run: make ahci-amdvi-smoke
       - name: AHCI driver through injected faults; a media error refused and recovered, a held read timed out and the HBA reset
         run: make ahci-fault-smoke
       - name: NVMe driver through injected faults; a media error completed with its status, a held read timed out and the controller reset

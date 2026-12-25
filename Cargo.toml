@@ -204,6 +204,10 @@ nvme-boot-volume-smoke = ["smoke-exit"]
 # cuts at chosen writes of chosen changes; the host checks the disk image.
 nvme-wolffs-smoke = ["smoke-exit"]
 nvme-iommu-smoke = ["smoke-exit"]
+# NVMe or AHCI driver behind AMD-Vi (ADR-0399). The EDU revocation proof
+# runs first and leaves the unit shut down; this one claims it again.
+nvme-amdvi-smoke = ["smoke-exit", "qemu-amdvi-smoke"]
+ahci-amdvi-smoke = ["smoke-exit", "qemu-amdvi-smoke"]
 ahci-iommu-smoke = ["smoke-exit"]
 ahci-fault-smoke = ["smoke-exit"]
 nvme-fault-smoke = ["smoke-exit"]

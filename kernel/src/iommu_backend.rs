@@ -5689,7 +5689,7 @@ impl DmaTableFormat {
         }
     }
 
-    #[cfg(any(test, vtd_driver_proof))]
+    #[cfg(any(test, vtd_driver_proof, amdvi_driver_proof))]
     fn leaf_allows(self, leaf: u64, access: DmaAccess) -> bool {
         let (read, write) = match self {
             #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
@@ -6223,7 +6223,7 @@ impl<'a> DmaPageTables<'a> {
 
     /// Walk the tables as the unit would: the physical address `device`
     /// reaches at `iova` with `access`, or None where it would fault.
-    #[cfg(any(test, vtd_driver_proof))]
+    #[cfg(any(test, vtd_driver_proof, amdvi_driver_proof))]
     pub fn translate(
         &self,
         device: PciFunction,

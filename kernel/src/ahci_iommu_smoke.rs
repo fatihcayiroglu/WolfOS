@@ -1,5 +1,6 @@
-//! The native AHCI driver core behind an Intel VT-d domain: what the shared
-//! translation proof (`vtd_driver_proof`, ADR-0395) needs from it. The whole
+//! The native AHCI driver core behind a remapping unit: what the shared
+//! translation proofs need from it, behind Intel VT-d (`vtd_driver_proof`,
+//! ADR-0395) or AMD-Vi (`amdvi_driver_proof`, ADR-0399). The whole
 //! AHCI driver proof (ADR-0384) runs on I/O virtual addresses: HBA reset,
 //! identify, the first and last pages, a written, flushed and read-back
 //! page the host later finds in the image, four reads issued at once, a

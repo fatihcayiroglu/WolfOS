@@ -1,5 +1,6 @@
-//! The NVMe driver core behind an Intel VT-d domain: what the shared
-//! translation proof (`vtd_driver_proof`) needs from it. The unchanged
+//! The NVMe driver core behind a remapping unit: what the shared
+//! translation proofs need from it, behind Intel VT-d (`vtd_driver_proof`)
+//! or AMD-Vi (`amdvi_driver_proof`, ADR-0399). The unchanged
 //! driver proof runs on translated addresses (reset, identify, a polled I/O
 //! queue, reads, a write the host later finds in the disk image, flush, a
 //! batch, an out-of-range read and two completion ring wraps); the probes

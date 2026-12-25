@@ -93,6 +93,30 @@ def one(regex: re.Pattern, output: str, name: str):
     return found[0], None
 
 
+def check_driver(driver: re.Match) -> str | None:
+    """The AHCI driver proof's own line, whatever unit translates it."""
+    if driver.group(2) != SERIAL:
+        return f"identify serial {driver.group(2)!r}, want {SERIAL!r}"
+    if int(driver.group(3)) != SECTORS:
+        return f"disk reports {driver.group(3)} sectors, want {SECTORS}"
+    per_page = PAGE // SECTOR
+    if int(driver.group(4)) != SECTORS - per_page or int(driver.group(5)) != per_page:
+        return "tail or write LBA does not match the disk"
+    if int(driver.group(6)) != BATCH:
+        return f"batch depth {driver.group(6)}, want {BATCH}"
+    status, error = int(driver.group(7), 16), int(driver.group(8), 16)
+    if not status & STS_ERR or error == 0:
+        return f"the read past the end was not refused by the device (status {status:#x}, error {error:#x})"
+    if int(driver.group(9)) != SLOT_READS or int(driver.group(10)) != SLOTS_SET_UP:
+        return f"{driver.group(9)} slot reads over {driver.group(10)} slots, want {SLOT_READS} over {SLOTS_SET_UP}"
+    if int(driver.group(11)) != IOMMU_COMMANDS:
+        return f"{driver.group(11)} commands, want {IOMMU_COMMANDS}"
+    mapped, read_only, write_only, read_write = (int(driver.group(i)) for i in (12, 13, 14, 15))
+    if (mapped, read_only, write_only, read_write) != (FRAMES, 1, 3, 2):
+        return "want 6 frames: the tables read-only, three write-only, the list and the write source both"
+    return None
+
+
 def check_evidence(output: str) -> str | None:
     for marker in FORBIDDEN:
         if marker in output:
@@ -113,26 +137,9 @@ def check_evidence(output: str) -> str | None:
     if int(ok.group(1), 16) != AHCI_SOURCE_ID:
         return f"source-id {ok.group(1)} is not 00:1f.2"
 
-    if driver.group(2) != SERIAL:
-        return f"identify serial {driver.group(2)!r}, want {SERIAL!r}"
-    if int(driver.group(3)) != SECTORS:
-        return f"disk reports {driver.group(3)} sectors, want {SECTORS}"
-    per_page = PAGE // SECTOR
-    if int(driver.group(4)) != SECTORS - per_page or int(driver.group(5)) != per_page:
-        return "tail or write LBA does not match the disk"
-    if int(driver.group(6)) != BATCH:
-        return f"batch depth {driver.group(6)}, want {BATCH}"
-    status, error = int(driver.group(7), 16), int(driver.group(8), 16)
-    if not status & STS_ERR or error == 0:
-        return f"the read past the end was not refused by the device (status {status:#x}, error {error:#x})"
-    if int(driver.group(9)) != SLOT_READS or int(driver.group(10)) != SLOTS_SET_UP:
-        return f"{driver.group(9)} slot reads over {driver.group(10)} slots, want {SLOT_READS} over {SLOTS_SET_UP}"
-    if int(driver.group(11)) != IOMMU_COMMANDS:
-        return f"{driver.group(11)} commands, want {IOMMU_COMMANDS}"
-    mapped, read_only, write_only, read_write = (int(driver.group(i)) for i in (12, 13, 14, 15))
-    if (mapped, read_only, write_only, read_write) != (FRAMES, 1, 3, 2):
-        return "want 6 frames: the tables read-only, three write-only, the list and the write source both"
-
+    problem = check_driver(driver)
+    if problem:
+        return problem
     canary = int(ok.group(2), 16)
     if not 0 < canary < RAM_BYTES or canary % PAGE:
         return f"canary {canary:#x} is not a page of the guest's RAM"

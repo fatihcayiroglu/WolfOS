@@ -90,7 +90,7 @@ use driver::{
     COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, FRAMES, Frames, IOMMU_SLOT,
     PCI_COMMAND, READ_TARGET, REVOKED, ROLE_ACCESS,
 };
-use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
+use crate::pci::{self, PciAddress, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 use crate::vtd_ir_layout::{GSTS_IRES, GSTS_QIES, GSTS_TES, REG_IQA};
 use crate::vtd_isolation_probe as probe;
@@ -116,8 +116,6 @@ const FRCD_FAULT: u64 = 1 << 63;
 const FRCD_READ: u64 = 1 << 62;
 /// VT-d fault reason: write to a page without write permission.
 const REASON_WRITE: u8 = 5;
-
-const PCI_CLASS_BRIDGE: u32 = 0x06_04;
 
 const UNIT_SET: u64 = 1 << 63;
 static UNIT_BASE: AtomicU64 = AtomicU64::new(0);
@@ -214,50 +212,6 @@ fn iova(role: usize) -> u64 {
 
 fn source_id(device: PciFunction) -> u16 {
     u16::from(device.bus) << 8 | u16::from(device.device) << 3 | u16::from(device.function)
-}
-
-/// Clear bus mastering on every bus-0 function except `keep`. Returns how
-/// many had it on. Bridges would put functions out of reach of this scan,
-/// so one is refused rather than skipped.
-fn quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, &'static str> {
-    let mut cleared = 0;
-    for device in 0..32u8 {
-        let multi = config_read_u32(
-            PciAddress {
-                bus: 0,
-                device,
-                function: 0,
-            },
-            0x0c,
-        ) >> 16
-            & 0x80
-            != 0;
-        for function in 0..if multi { 8u8 } else { 1 } {
-            let address = PciAddress {
-                bus: 0,
-                device,
-                function,
-            };
-            if config_read_u32(address, 0x00) == u32::MAX {
-                continue;
-            }
-            if config_read_u32(address, 0x08) >> 16 == PCI_CLASS_BRIDGE {
-                return Err("pci_bridge_present");
-            }
-            if address == keep {
-                continue;
-            }
-            let command = config_read_u32(address, 0x04) as u16;
-            if command & COMMAND_BUS_MASTER != 0 {
-                config_write_u16(address, PCI_COMMAND, command & !COMMAND_BUS_MASTER);
-                if config_read_u32(address, 0x04) as u16 & COMMAND_BUS_MASTER != 0 {
-                    return Err("bus_master_stuck_on");
-                }
-                cleared += 1;
-            }
-        }
-    }
-    Ok(cleared)
 }
 
 /// The unit's register page, plus the three PMM frames the
@@ -1080,7 +1034,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         PCI_COMMAND,
         original_command & !COMMAND_BUS_MASTER,
     );
-    let others = match quiesce_other_bus_masters(function) {
+    let others = match pci::qemu_quiesce_other_bus_masters(function) {
         Ok(count) => count,
         Err(reason) => return fail(reason),
     };

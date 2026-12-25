@@ -235,7 +235,7 @@ pub struct DomainIdReleased {
 }
 
 impl DomainIdReleased {
-    #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof, amdvi_driver_proof))]
     pub const fn target(&self) -> DetachTarget {
         self.target
     }

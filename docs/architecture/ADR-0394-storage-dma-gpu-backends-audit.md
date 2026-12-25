@@ -32,9 +32,9 @@ requirement that QEMU can check.
    EDU device, not a storage controller.
 4. **AHCI behind VT-d** is done in ADR-0395: the VT-d lifecycle moved
    into a proof both storage drivers share, and the AHCI driver now gives
-   the HBA I/O virtual addresses. NVMe behind AMD-Vi is the same work on
-   the AMD-Vi side and is not done. Production DMA stays off for every
-   driver.
+   the HBA I/O virtual addresses. **NVMe and AHCI behind AMD-Vi** are done
+   in ADR-0399, after the EDU proof, on the AMD-Vi helpers that proof now
+   shares. Production DMA stays off for every driver.
 
 ### Storage errors and integrity (audited)
 

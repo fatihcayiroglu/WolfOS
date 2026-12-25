@@ -161,6 +161,10 @@ fn discover_inner(
     let mut qemu_vtd_ioapics = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
     let mut qemu_amdvi_unit = None;
+    // ADR-0399: the IVRS resolution of the storage controller, for the
+    // driver proof that runs behind the same unit after the EDU proof.
+    #[cfg(amdvi_driver_proof)]
+    let mut amdvi_driver_endpoint = None;
     for index in 0..root.len() {
         let Some(phys) = root.physical_at(index) else {
             serial::write_line("WOLFOS_ACPI_ROOT_ERROR invalid root pointer");
@@ -533,6 +537,36 @@ fn discover_inner(
                         }
                     }
                 };
+                #[cfg(amdvi_driver_proof)]
+                {
+                    use crate::amdvi_driver_proof::{CLASS, NAME, TAG};
+                    let Some(controller) = crate::pci::qemu_single_class_on_bus0(CLASS) else {
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_{TAG}_AMDVI_ERROR reason=no_single_{NAME}_function\n"
+                        ));
+                        return false;
+                    };
+                    let resolved = ivrs_hardware_blocks(&table).and_then(|blocks| {
+                        ivrs_translated_endpoint(blocks, 0, controller.bus, controller.device, controller.function)
+                    });
+                    match resolved {
+                        Ok(endpoint) if endpoint.claim() == TranslationClaim::IvrsSpecific => {
+                            amdvi_driver_endpoint = Some(endpoint);
+                        }
+                        Ok(_) | Err(TableError::UnclaimedDevice) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_{TAG}_AMDVI_ERROR reason={NAME}_not_specifically_claimed\n"
+                            ));
+                            return false;
+                        }
+                        Err(error) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_{TAG}_AMDVI_ERROR reason=endpoint_resolution error={error:?}\n"
+                            ));
+                            return false;
+                        }
+                    }
+                }
                 let mut specials = Some(IvrsSpecialDevices::empty());
                 for (unit_index, unit) in units.enumerate() {
                     let unit = match unit {
@@ -803,6 +837,19 @@ fn discover_inner(
             madt.as_ref(),
         ) {
             return false;
+        }
+        #[cfg(amdvi_driver_proof)]
+        {
+            use crate::amdvi_driver_proof::{NAME, TAG};
+            let Some(controller) = amdvi_driver_endpoint.filter(|controller| {
+                controller.unit_base() == base && controller.segment() == segment
+            }) else {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_{TAG}_AMDVI_ERROR reason={NAME}_not_behind_the_proven_unit\n"
+                ));
+                return false;
+            };
+            crate::amdvi_driver_proof::record(base, controller, ivrs_specials.flatten());
         }
     }
     true

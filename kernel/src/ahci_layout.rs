@@ -61,7 +61,7 @@ pub const IS_IFS: u32 = 1 << 27;
 pub const IS_FATAL: u32 = IS_TFES | IS_HBFS | IS_HBDS | IS_IFS;
 
 /// ATA status bits in PxTFD.STS.
-#[cfg(any(test, feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
+#[cfg(any(test, feature = "ahci-driver-smoke", ahci_translated, feature = "ahci-fault-smoke"))]
 pub const STS_ERR: u8 = 1 << 0;
 pub const STS_DRQ: u8 = 1 << 3;
 pub const STS_BSY: u8 = 1 << 7;
@@ -75,7 +75,7 @@ pub const ATA_IDENTIFY: u8 = 0xec;
 pub const ATA_READ_DMA_EXT: u8 = 0x25;
 pub const ATA_WRITE_DMA_EXT: u8 = 0x35;
 // The proofs that write also flush; the fault proof only reads.
-#[cfg(any(test, feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(test, feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated))]
 pub const ATA_FLUSH_CACHE_EXT: u8 = 0xea;
 
 /// Register Host to Device FIS.
@@ -138,7 +138,7 @@ pub const fn idle(tfd: u32) -> bool {
 }
 
 /// PxTFD's ATA status and error registers.
-#[cfg(any(test, feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
+#[cfg(any(test, feature = "ahci-driver-smoke", ahci_translated, feature = "ahci-fault-smoke"))]
 pub const fn task_file(tfd: u32) -> (u8, u8) {
     (tfd as u8, (tfd >> 8) as u8)
 }
