@@ -1288,7 +1288,7 @@ test:
 	$(OUT)/hid_keymap_tests --skip terminal_keys::
 	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
 	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
-	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
 	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render:: --skip desktop_shell:: --skip taskbar:: --skip wolf_settings:: --skip launcher:: --skip wolf_files:: --skip wolf_editor:: --skip app_windows:: --skip wolfgfx::
 	rustc --edition=2024 --test kernel/src/window_frame.rs -o $(OUT)/window_frame_tests
 	$(OUT)/window_frame_tests --skip terminal_render::
@@ -1312,7 +1312,7 @@ test:
 	$(OUT)/desktop_cursor_tests
 	rustc --edition=2024 --test kernel/src/ps2_mouse.rs -o $(OUT)/ps2_mouse_tests
 	$(OUT)/ps2_mouse_tests
-	rustc --edition=2024 --test kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
 	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window:: --skip usb_boot_hid::
 	rustc --edition=2024 --test kernel/src/usb_boot_hid.rs -o $(OUT)/usb_boot_hid_tests
 	$(OUT)/usb_boot_hid_tests

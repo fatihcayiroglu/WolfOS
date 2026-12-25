@@ -179,6 +179,14 @@ void gfx_texture(struct gfx_list *l, int slot, int w, int h, const u32 *colours)
 void gfx_shader(struct gfx_list *l, const u8 *program, u32 instructions);
 void gfx_matrix(struct gfx_list *l, const i32 m[12]);
 void gfx_view(struct gfx_list *l, int cx, int cy, int focal);
+/* ADR-0380: how triangles are drawn from now on; 0 draws as ADR-0359.
+ * CLIP cuts model-space triangles at the near plane, PERSPECTIVE mixes
+ * their attributes correctly for perspective, BLEND draws triangles over
+ * what is behind them with their vertices' alpha. */
+#define GFX_RASTER_CLIP 1
+#define GFX_RASTER_PERSPECTIVE 2
+#define GFX_RASTER_BLEND 4
+void gfx_raster(struct gfx_list *l, int flags);
 
 /* An event record (WIN_EVENT) and its kinds. */
 struct wolf_event {

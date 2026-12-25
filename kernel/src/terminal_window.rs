@@ -649,6 +649,7 @@ pub mod desk {
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
     use super::{Keymap, encode};
+    use wolfos_model::wolfgpu;
 
     /// The desktop never grows past this; a larger screen shows it centred.
     pub const MAX_WIDTH: u32 = 800;
@@ -679,6 +680,10 @@ pub mod desk {
     /// How many of `APPS` are the desktop's own.
     /// A program window's largest content, and its frame's.
     pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
+    /// A program window's pixels as a WolfGPU surface: the whole buffer,
+    /// whatever size the window shows.
+    const SURFACE: wolfgpu::Kind =
+        wolfgpu::Kind::Surface { width: app_windows::MAX_W as u16, height: app_windows::MAX_H as u16 };
     const PROGRAM_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(app_windows::MAX_W, app_windows::MAX_H);
     pub const PROGRAM_FRAME_PIXELS: usize = (PROGRAM_FRAME_MAX.0 * PROGRAM_FRAME_MAX.1) as usize;
     /// What a program window shows before it draws.
@@ -942,6 +947,11 @@ pub mod desk {
         program_restore: [Option<(i32, i32, u32, u32)>; app_windows::SLOTS],
         /// Depths for the list being drawn (ADR-0359).
         program_depth: &'a mut [u16],
+        /// WolfGPU (ADR-0380): each program window's pixels are a surface
+        /// its process owns, and every list drawn on it is a fenced
+        /// submission the software renderer finishes at once.
+        gpu: wolfgpu::Gpu<{ app_windows::SLOTS }, 1>,
+        surfaces: [Option<wolfgpu::Handle>; app_windows::SLOTS],
     }
 
     /// Why a program's window call failed.
@@ -949,6 +959,8 @@ pub mod desk {
     pub enum ProgramError {
         Window(app_windows::Fail),
         List(wolfgfx::Error),
+        /// WolfGPU refused the window's surface or the draw.
+        Gpu(wolfgpu::Error),
         /// The desktop could not take the change.
         Desk,
     }
@@ -1313,6 +1325,8 @@ pub mod desk {
                 program_keys: Keymap::new(Layout::TurkishQ),
                 program_restore: [None; app_windows::SLOTS],
                 program_depth,
+                gpu: wolfgpu::Gpu::new(SURFACE.bytes() * app_windows::SLOTS as u64),
+                surfaces: [None; app_windows::SLOTS],
             })
         }
 
@@ -2437,7 +2451,15 @@ pub mod desk {
         /// A window for process `pid`, `width` x `height` pixels, titled
         /// `title` (ADR-0349): shown, focused and cleared. Its handle.
         pub fn program_create(&mut self, pid: u64, width: u32, height: u32, title: &[u8]) -> Result<u64, ProgramError> {
+            let owner = wolfgpu::Pid::try_from(pid).map_err(|_| ProgramError::Desk)?;
             let (slot, handle) = self.windows.create(pid, width, height, title).map_err(ProgramError::Window)?;
+            match self.gpu.create(owner, SURFACE) {
+                Ok(surface) => self.surfaces[slot] = Some(surface),
+                Err(error) => {
+                    self.windows.destroy(slot);
+                    return Err(ProgramError::Gpu(error));
+                }
+            }
             let app = PROGRAM_IDS[slot];
             self.program_restore[slot] = None;
             // Whatever the last window in this slot was, this one starts
@@ -2452,6 +2474,7 @@ pub mod desk {
                 })
                 .and_then(|()| self.desktop.resize(app, width, height, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
             if made.is_err() || drawn.is_none() {
+                self.release_surface(slot, pid);
                 self.windows.destroy(slot);
                 return Err(ProgramError::Desk);
             }
@@ -2472,18 +2495,26 @@ pub mod desk {
         /// that doesn't check.
         pub fn program_draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<wolfgfx::Drawn, ProgramError> {
             let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            let owner = wolfgpu::Pid::try_from(pid).map_err(|_| ProgramError::Desk)?;
+            let surface = self.surfaces[slot].ok_or(ProgramError::Desk)?;
+            // A list that fails its check is refused before WolfGPU queues
+            // anything.
+            wolfgfx::check(list).map_err(ProgramError::List)?;
             let mut outcome = Err(ProgramError::Desk);
-            let depth = &mut *self.program_depth;
-            self.desktop
-                .edit(PROGRAM_IDS[slot], |pixels, width| {
-                    let height = (pixels.len() as u32).checked_div(width)?;
-                    let mut surface = wolfgfx::Surface { pixels, width, height };
-                    let drawn = wolfgfx::run(list, &mut surface, Some(&mut *depth));
-                    let damage = drawn.as_ref().ok().and_then(|d| d.damage);
-                    outcome = drawn.map_err(ProgramError::List);
-                    damage.map(|d| Rect { x: d.x, y: d.y, width: d.w, height: d.h })
+            let (gpu, desktop, depth) = (&mut self.gpu, &mut self.desktop, &mut *self.program_depth);
+            let (edited, _fence) = gpu
+                .run_now(owner, &[surface], || {
+                    desktop.edit(PROGRAM_IDS[slot], |pixels, width| {
+                        let height = (pixels.len() as u32).checked_div(width)?;
+                        let mut surface = wolfgfx::Surface { pixels, width, height };
+                        let drawn = wolfgfx::run(list, &mut surface, Some(&mut *depth));
+                        let damage = drawn.as_ref().ok().and_then(|d| d.damage);
+                        outcome = drawn.map_err(ProgramError::List);
+                        damage.map(|d| Rect { x: d.x, y: d.y, width: d.w, height: d.h })
+                    })
                 })
-                .map_err(|_| ProgramError::Desk)?;
+                .map_err(ProgramError::Gpu)?;
+            edited.map_err(|_| ProgramError::Desk)?;
             outcome
         }
 
@@ -2521,8 +2552,19 @@ pub mod desk {
             Ok(count)
         }
 
+        /// Give the window's surface back to WolfGPU; it is freed once no
+        /// work on it is outstanding.
+        fn release_surface(&mut self, slot: usize, pid: u64) {
+            if let (Some(surface), Ok(owner)) = (self.surfaces[slot].take(), wolfgpu::Pid::try_from(pid)) {
+                let _ = self.gpu.destroy(owner, surface);
+            }
+        }
+
         fn drop_program_window(&mut self, slot: usize) -> Result<(), DeskError> {
             let app = PROGRAM_IDS[slot];
+            if let Some(owner) = self.windows.owner(slot) {
+                self.release_surface(slot, owner);
+            }
             self.windows.destroy(slot);
             self.program_restore[slot] = None;
             if self.drag.is_some_and(|drag| drag.app == app) {
@@ -3704,6 +3746,36 @@ pub mod desk {
             let again = desk.program_create(7, 100, 80, b"Again").unwrap();
             assert!(again != one && again != two);
             assert_eq!(desk.program_draw(6, one, &[]), Err(ProgramError::Window(app_windows::Fail::Handle)));
+        }
+
+        #[test]
+        fn program_windows_are_wolfgpu_surfaces_their_process_owns() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let one = desk.program_create(6, 100, 80, b"One").unwrap();
+            let two = desk.program_create(7, 100, 80, b"Two").unwrap();
+            assert_eq!(desk.gpu.in_use(), 2);
+            assert_eq!(desk.gpu.held(6), SURFACE.bytes());
+            // Each draw is a fenced submission, finished before it returns.
+            let mut list = wolfgfx::List::<64>::new();
+            list.clear(0xff00_0080);
+            desk.program_draw(6, one, list.as_bytes()).unwrap();
+            desk.program_draw(7, two, list.as_bytes()).unwrap();
+            assert_eq!(desk.gpu.oldest(), None);
+            assert!(desk.gpu.signaled(wolfgpu::Fence(2)));
+            // A list that fails its check queues nothing.
+            assert!(matches!(desk.program_draw(6, one, &[0xee]), Err(ProgramError::List(_))));
+            assert!(!desk.gpu.signaled(wolfgpu::Fence(3)));
+            // Closing a window and ending a process give the surfaces back.
+            desk.program_destroy(6, one).unwrap();
+            assert_eq!((desk.gpu.in_use(), desk.gpu.held(6)), (1, 0));
+            assert_eq!(desk.programs_ended(7).unwrap(), 1);
+            assert_eq!(desk.gpu.in_use(), 0);
+            // The freed slots make new surfaces for new windows.
+            let again = desk.program_create(6, 100, 80, b"Again").unwrap();
+            desk.program_draw(6, again, list.as_bytes()).unwrap();
+            assert_eq!(desk.gpu.in_use(), 1);
         }
 
         fn taskbar_button(desk: &mut Desk<'_>, index: i32, screen: &mut [u32]) {
