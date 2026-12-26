@@ -66,6 +66,8 @@ acpi-poweroff-smoke = []
 acpi-reset-smoke = ["acpi-poweroff-smoke"]
 # Suspend to RAM and resume, then power off (ADR-0416).
 acpi-s3-smoke = ["acpi-poweroff-smoke", "smoke-exit"]
+wolfaudio-hda-smoke = ["smoke-exit"]
+wolfaudio-hda-playback-smoke = ["wolfaudio-hda-smoke"]
 # QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
 pmm-high-memory-smoke = ["smoke-exit"]
 # Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;
