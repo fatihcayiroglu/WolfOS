@@ -1135,34 +1135,103 @@ pub mod desk {
     /// `disk format` (ADR-0342).
     struct ShellVolume<'f>(&'f mut Files<'static>, &'f mut Option<&'static mut dyn wolf_files::Disk>);
 
+    impl ShellVolume<'_> {
+        fn mounted(&self) -> bool {
+            #[cfg(wolfos_desktop)]
+            { !self.0.exists(crate::app_files::mount::ROOT) }
+            #[cfg(not(wolfos_desktop))]
+            { false }
+        }
+
+        fn system(&self, path: &str) -> bool {
+            #[cfg(wolfos_desktop)]
+            { self.mounted() && crate::app_files::mount::is_system_path(path) }
+            #[cfg(not(wolfos_desktop))]
+            { let _ = path; false }
+        }
+
+        #[cfg(wolfos_desktop)]
+        fn boot() -> crate::app_files::mount::BootFiles {
+            crate::app_files::mount::BootFiles::new(&crate::user_app::PROGRAMS, crate::user_app::image)
+        }
+
+        #[cfg(wolfos_desktop)]
+        fn boot_error(error: crate::app_files::Fail) -> &'static [u8] {
+            use crate::app_files::Fail;
+            match error {
+                Fail::Permission => b"read_only",
+                Fail::NotFound => b"not_found",
+                Fail::Folder => b"is_a_folder",
+                Fail::TooLarge => b"too_large",
+                Fail::Io => b"io",
+                Fail::Full => b"no_space",
+            }
+        }
+    }
+
     impl super::desktop_shell::Volume for ShellVolume<'_> {
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+            #[cfg(wolfos_desktop)]
+            if self.system(path) {
+                return Self::boot().list(path, each).map_err(Self::boot_error);
+            }
             let mut entries = [None; wolf_files::MAX_LIST];
             let n = self.0.folder(path, &mut entries).map_err(wolf_files::error_name)?;
+            let mut add_mount = path.is_empty() && self.mounted();
             for entry in entries[..n].iter().flatten() {
+                if add_mount && (!entry.is_dir() || entry.name() > "system") {
+                    each("system", true, 0);
+                    add_mount = false;
+                }
                 each(entry.name(), entry.is_dir(), entry.size);
             }
+            if add_mount { each("system", true, 0); }
             Ok(())
         }
         fn kind(&mut self, path: &str) -> Option<bool> {
+            #[cfg(wolfos_desktop)]
+            if self.system(path) {
+                return match Self::boot().bytes(path) {
+                    Ok(_) => Some(false),
+                    Err(crate::app_files::Fail::Folder) => Some(true),
+                    Err(_) => None,
+                };
+            }
             self.0.entry(path).map(|entry| entry.is_dir())
         }
+        fn writable(&mut self, path: &str) -> bool {
+            !self.system(path)
+        }
         fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            #[cfg(wolfos_desktop)]
+            if self.system(path) {
+                return crate::app_files::mount::read_boot(&Self::boot(), path, out).map_err(Self::boot_error);
+            }
             self.0.read_file(path, out).map_err(wolf_files::error_name)
         }
         fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]> {
+            if self.system(path) { return Err(b"read_only"); }
             self.0.write_file(path, data).map_err(wolf_files::error_name)
         }
         fn make_folder(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            if self.system(path) { return Err(b"read_only"); }
             self.0.make_folder(path).map_err(wolf_files::error_name)
         }
         fn remove(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            if self.system(path) { return Err(b"read_only"); }
             self.0.remove(path).map_err(wolf_files::error_name)
         }
         fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            if self.system(from) || self.system(to) { return Err(b"read_only"); }
             self.0.rename(from, to).map_err(wolf_files::error_name)
         }
         fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            if self.system(to) { return Err(b"read_only"); }
+            #[cfg(wolfos_desktop)]
+            if self.system(from) {
+                let bytes = Self::boot().bytes(from).map_err(Self::boot_error)?;
+                return self.0.write_file(to, bytes).map_err(wolf_files::error_name);
+            }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
         }
         fn storage(&mut self) -> super::desktop_shell::Storage {
@@ -1418,6 +1487,12 @@ pub mod desk {
         /// A program's own folder, for its CREATE calls (ADR-0345).
         pub fn make_folder(&mut self, path: &str) -> Result<(), wolf_files::Error> {
             self.files.make_folder(path)
+        }
+
+        /// Check the primary volume for a mount-name collision.
+        #[cfg(wolfos_desktop)]
+        pub fn primary_entry_exists(&self, path: &str) -> bool {
+            self.files.entry(path).is_some()
         }
 
         /// Whether `path` is a folder.

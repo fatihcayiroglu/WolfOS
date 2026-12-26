@@ -4,11 +4,11 @@
 //! READ (7: descriptor, buffer address, byte count) and CLOSE (8:
 //! descriptor). `user_app` stops the program's slice with the call
 //! pending; the desktop answers it between slices through `AppFiles`,
-//! which reads WolfFS and touches the program's memory only through
+//! which reads the mounted VFS and touches the program's memory only through
 //! `UserMemory` (page walks over the process's own frames, never a raw
 //! user pointer). Then the program resumes with the answer in RAX.
 //!
-//! Permissions (ADR-0345): a program reads anywhere on the volume, but
+//! Permissions (ADR-0345): a program reads the mounted filesystems, but
 //! writes only in its own folder, `data/NAME/`. CREATE (24: name, length)
 //! opens a new version of one file there, WRITE (25: descriptor, buffer,
 //! count) adds to it, and CLOSE saves the whole file in one WolfFS
@@ -73,6 +73,8 @@ pub trait UserMemory {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
+    /// A mounted backend refuses modifications.
+    Permission,
     NotFound,
     Folder,
     TooLarge,
@@ -82,7 +84,10 @@ pub enum Fail {
     Full,
 }
 
-/// Where the files are: the desktop's WolfFS volume.
+#[path = "desktop_vfs.rs"]
+pub mod mount;
+
+/// Where the files are: the desktop VFS backends.
 pub trait Store {
     /// The whole file at `path` into `out`; its length.
     fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail>;
@@ -460,6 +465,7 @@ fn descriptor(slot: usize, generation: u64) -> u64 {
 
 fn errno(fail: Fail) -> u64 {
     match fail {
+        Fail::Permission => EACCES,
         Fail::NotFound => ENOENT,
         Fail::Folder => EISDIR,
         Fail::TooLarge => EFBIG,
@@ -595,6 +601,35 @@ mod tests {
     fn call(files: &mut AppFiles<4, 2>, store: &mut Files, pid: u64, number: u64, args: [u64; 3], page: &mut Page) -> u64 {
         let mut scratch = [0u8; 1024];
         files.call(pid, "note", number, args, page, store, &mut scratch)
+    }
+
+    #[test]
+    fn one_descriptor_space_routes_boot_archive_and_wolffs() {
+        static PROGRAMS: &[(&str, &str)] = &[("hello", "")];
+        fn image(name: &str) -> Option<&'static [u8]> {
+            (name == "hello").then_some(b"\x7fELFhello")
+        }
+        let mut primary = Files::seeded();
+        let boot = mount::BootFiles::new(PROGRAMS, image);
+        let mut store = mount::MountedStore::new(&mut primary, &boot, true);
+        let mut files = AppFiles::<4, 2>::new();
+        let mut scratch = [0; 1024];
+        let archive = "/system/apps/hello.elf";
+        let mut page = page_with(archive);
+        let a = files.call(7, "reader", SYS_OPEN, [BASE, archive.len() as u64, 0], &mut page, &mut store, &mut scratch);
+        let mut page = page_with("hello.txt");
+        let b = files.call(7, "reader", SYS_OPEN, [BASE, 9, 0], &mut page, &mut store, &mut scratch);
+        assert!(a > 0 && b > 0 && a != b && a <= i64::MAX as u64 && b <= i64::MAX as u64);
+        let buf = BASE + 3000;
+        assert_eq!(files.call(8, "reader", SYS_READ, [a, buf, 4], &mut page, &mut store, &mut scratch), EBADF);
+        assert_eq!(files.call(7, "reader", SYS_READ, [a, buf, 4], &mut page, &mut store, &mut scratch), 4);
+        assert_eq!(&page.0[3000..3004], b"\x7fELF");
+        assert_eq!(files.call(7, "reader", SYS_READ, [b, buf, 5], &mut page, &mut store, &mut scratch), 5);
+        assert_eq!(&page.0[3000..3005], b"Hello");
+        let mut page = page_with(archive);
+        assert_eq!(files.call(7, "reader", SYS_CREATE, [BASE, archive.len() as u64, 0], &mut page, &mut store, &mut scratch), EACCES);
+        assert_eq!(files.close_all(7), 2);
+        assert_eq!(files.count(7), 0);
     }
 
     #[test]

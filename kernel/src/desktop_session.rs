@@ -355,7 +355,11 @@ fn pump(desk: &mut Desk<'_>) -> bool {
         let files = unsafe { &mut *(&raw mut APP_FILES) };
         let value = user_app::user_memory(request.pid, |memory| {
             let program = request.name;
-            files.call(request.pid, program.as_str(), request.number, request.args, memory, &mut DeskFiles(desk), scratch)
+            let mounted = !desk.primary_entry_exists("system");
+            let boot = app_files::mount::BootFiles::new(&user_app::PROGRAMS, user_app::image);
+            let mut primary = DeskFiles(desk);
+            let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
+            files.call(request.pid, program.as_str(), request.number, request.args, memory, &mut store, scratch)
         });
         if let Some(saved) = files.take_saved() {
             serial::write_fmt(format_args!(
