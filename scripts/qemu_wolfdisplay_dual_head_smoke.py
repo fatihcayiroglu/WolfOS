@@ -298,7 +298,7 @@ def main() -> int:
     parser.add_argument("iso", type=Path)
     parser.add_argument("--connected-qmp", action="store_true")
     parser.add_argument("--resize", choices=("800x600", "640x480"), default="800x600")
-    parser.add_argument("--grow", choices=("1600x900", "2560x1440", "3840x2160"), default="1600x900")
+    parser.add_argument("--grow", choices=("1600x900", "2560x1440", "3840x2160", "5120x2880", "7680x4320"), default="1600x900")
     args = parser.parse_args()
     if not args.iso.is_file():
         parser.error("ISO is missing")

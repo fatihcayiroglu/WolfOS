@@ -199,7 +199,12 @@ fn parse_base_inner(edid: &[u8], extensions_checked: bool) -> Result<BaseModes, 
             result.len += 1;
         }
     }
-    if result.is_empty() { return Err(EdidError::MissingDetailedTiming); }
+    // A checked DisplayID extension can carry a timing that does not fit
+    // the base DTD's 12-bit dimensions or 16-bit clock. Its complete-EDID
+    // caller must still require a decoded detailed timing from that extension.
+    if result.is_empty() && !(extensions_checked && edid[126] != 0) {
+        return Err(EdidError::MissingDetailedTiming);
+    }
     Ok(result)
 }
 
