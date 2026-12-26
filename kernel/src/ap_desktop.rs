@@ -505,7 +505,7 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     let Some(slot) = this_slot() else { crate::halt_forever() };
     let mailbox = &MAILBOXES[slot];
     // SAFETY: the entry passes the frame it pushed on this AP's RSP0 stack.
-    let frame = unsafe { &*raw };
+    let frame = unsafe { &mut *raw };
     // The timer and the recall IPI are local APIC interrupts.
     if entry != ENTRY_INT80 {
         write(EOI, 0);
@@ -527,11 +527,26 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
         // Only CPL3 code runs with interrupts on here.
         crate::halt_forever();
     }
+    // Only the hardware timer/recall frames may contain transient RF.
+    // Normalize it before either the direct IRET or the BSP's saved-frame
+    // validation. An otherwise invalid frame must go back for refusal.
+    let irq_valid = if matches!(entry, ENTRY_TIMER | ENTRY_RECALL) {
+        if let Some(flags) = crate::user_syscall_abi::desktop_irq_rflags(frame.hardware.rflags) {
+            frame.hardware.rflags = flags;
+            frame.hardware.ss == mailbox.user_ss.load(Ordering::Relaxed)
+                && (crate::user_ring_entry::USER_MIN..crate::user_ring_entry::USER_END)
+                    .contains(&frame.hardware.rip)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     // Nothing waits for this AP and the BSP has not called the slice
     // back: the same program goes on with a fresh slice, on the same root
     // and ticket. The BSP clears `keep` before it needs the AP between
     // slices, and a recall still ends this slice.
-    if entry == ENTRY_TIMER && mailbox.keep.load(Ordering::Acquire) && mailbox.state.load(Ordering::Acquire) == GO {
+    if entry == ENTRY_TIMER && irq_valid && mailbox.keep.load(Ordering::Acquire) && mailbox.state.load(Ordering::Acquire) == GO {
         // SAFETY: AP-only field, set once before this AP went online.
         let per_tick = unsafe { *mailbox.per_tick.get() };
         write(INITIAL_COUNT, per_tick.saturating_mul(SLICE_TICKS as u32));

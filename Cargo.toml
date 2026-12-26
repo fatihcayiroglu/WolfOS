@@ -200,6 +200,8 @@ nvme-msix-ap-smoke = ["smoke-exit"]
 # QEMU-only: the NVMe driver core reads a GPT boot volume; boot_volume
 # measures both A/B images and, with no provisioned keys, decides Recovery.
 nvme-boot-volume-smoke = ["smoke-exit"]
+# Isolated signed-update proof with test-only trust and a scratch disk.
+nvme-update-smoke = ["smoke-exit"]
 # QEMU-only: WolfFS on the NVMe namespace across six boots, with power
 # cuts at chosen writes of chosen changes; the host checks the disk image.
 nvme-wolffs-smoke = ["smoke-exit"]

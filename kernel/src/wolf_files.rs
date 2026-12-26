@@ -1,4 +1,4 @@
-//! WolfFiles (ADR-0335): the desktop's file browser over a WolfFS volume.
+//! WolfFiles: the desktop file browser over WolfFS and a read-only boot mount.
 //!
 //! The volume lives on a RAM disk the caller owns: it is formatted, mounted
 //! and given a few starting files at boot through WolfFS's own
@@ -25,6 +25,8 @@ pub const RAM_BLOCKS: usize = 512;
 pub const RAM_BYTES: usize = BLOCK * RAM_BLOCKS;
 /// The most entries one directory listing shows.
 pub const MAX_LIST: usize = 32;
+/// One extra virtual mount row never displaces a primary listing entry.
+const BROWSER_LIST: usize = MAX_LIST + 1;
 /// The most bytes of a file the viewer holds.
 pub const VIEW_BYTES: usize = 1024;
 
@@ -223,6 +225,62 @@ impl Held {
     }
 }
 
+/// The same immutable backend used by the shell and program file ABI.
+#[derive(Clone, Copy)]
+pub struct Archive {
+    read: fn(&str) -> Result<&'static [u8], Error>,
+    list: fn(&str, &mut dyn FnMut(&str, bool, u64)) -> Result<(), Error>,
+}
+
+impl Archive {
+    pub const fn new(
+        read: fn(&str) -> Result<&'static [u8], Error>,
+        list: fn(&str, &mut dyn FnMut(&str, bool, u64)) -> Result<(), Error>,
+    ) -> Self { Self { read, list } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveDir { Primary, System, Apps }
+
+impl ArchiveDir {
+    fn path(self) -> &'static str {
+        match self { Self::Primary => "", Self::System => "system", Self::Apps => "system/apps" }
+    }
+}
+
+/// Virtual entries are not WolfFS directory records and cannot carry
+/// on-disk IDs, extents, block counts or CRCs.
+#[derive(Clone, Copy)]
+enum BrowserEntry {
+    Primary(Entry),
+    Archive { name: [u8; NAME_BYTES], len: u8, folder: bool, size: u64 },
+}
+
+impl BrowserEntry {
+    fn archive(name: &str, folder: bool, size: u64) -> Option<Self> {
+        if !wolffs::valid_name(name) { return None; }
+        let mut bytes = [0; NAME_BYTES];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Some(Self::Archive { name: bytes, len: name.len() as u8, folder, size })
+    }
+    fn name(&self) -> &str {
+        match self {
+            Self::Primary(e) => e.name(),
+            Self::Archive { name, len, .. } => core::str::from_utf8(&name[..usize::from(*len)]).unwrap_or(""),
+        }
+    }
+    fn is_dir(&self) -> bool {
+        match self { Self::Primary(e) => e.is_dir(), Self::Archive { folder, .. } => *folder }
+    }
+    fn size(&self) -> u64 {
+        match self { Self::Primary(e) => e.size, Self::Archive { size, .. } => *size }
+    }
+    fn primary_id(&self) -> Option<u16> {
+        match self { Self::Primary(e) => e.id(), Self::Archive { .. } => None }
+    }
+    fn read_only(&self) -> bool { matches!(self, Self::Archive { .. }) }
+}
+
 /// What the last line of the window says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Note {
@@ -251,6 +309,8 @@ pub struct Files<'a> {
     error: Option<Error>,
     /// The directory shown; 0 is the root.
     dir: u16,
+    archive: Option<Archive>,
+    archive_dir: ArchiveDir,
     selected: usize,
     view: [u8; VIEW_BYTES],
     /// The length of the file shown, if one is.
@@ -260,6 +320,7 @@ pub struct Files<'a> {
     /// The entry X cut (or C copied, with `copying`), for V.
     cut: Option<Held>,
     copying: bool,
+    cut_archive: bool,
     note: Note,
     /// A name or search being typed.
     prompt: Option<Prompt>,
@@ -294,12 +355,15 @@ impl<'a> Files<'a> {
             volume: None,
             error: Some(Error::NotFormatted),
             dir: 0,
+            archive: None,
+            archive_dir: ArchiveDir::Primary,
             selected: 0,
             view: [0; VIEW_BYTES],
             viewing: None,
             confirm: None,
             cut: None,
             copying: false,
+            cut_archive: false,
             note: Note::None,
             prompt: None,
             search: None,
@@ -313,6 +377,7 @@ impl<'a> Files<'a> {
     pub fn start_in_place(&mut self, bytes: &'a mut [u8]) {
         self.disk = Store::Ram(RamDisk::new(bytes));
         self.volume = None;
+        self.archive = None;
         self.error = None;
         self.home();
         self.cut = None;
@@ -410,15 +475,38 @@ impl<'a> Files<'a> {
         self.edit = None;
     }
 
+    /// Attach the existing boot archive; legacy disks with a root
+    /// "system" entry keep their data and never get shadowed.
+    pub fn attach_archive(&mut self, archive: Archive) {
+        self.archive = Some(archive);
+        self.home();
+    }
+
+    fn archive_mounted(&self) -> bool {
+        self.archive.is_some() && self.volume.as_ref().is_some_and(|v| v.find("system").is_none())
+    }
+
+    fn archive_path(&self, path: &str) -> bool {
+        self.archive_mounted() && (path == "system" || path.starts_with("system/"))
+    }
+
+    /// The displayed bytes came from the immutable boot archive, not
+    /// from a WolfFS CRC-verified read.
+    pub fn viewing_archive(&self) -> bool {
+        self.viewing.is_some() && self.archive_dir != ArchiveDir::Primary
+    }
+
     /// Back to the root, first entry selected, no file shown: how
     /// WolfFiles opens after it was closed.
     pub fn home(&mut self) {
         self.dir = 0;
+        self.archive_dir = ArchiveDir::Primary;
         self.selected = 0;
         self.viewing = None;
         self.confirm = None;
         self.cut = None;
         self.copying = false;
+        self.cut_archive = false;
         self.note = Note::None;
         self.prompt = None;
         self.search = None;
@@ -428,17 +516,22 @@ impl<'a> Files<'a> {
     /// the folder shown is gone, and nothing marked that no longer exists.
     pub fn refresh(&mut self) {
         let Some(volume) = &self.volume else { return };
+        if self.archive_dir != ArchiveDir::Primary && !self.archive_mounted() {
+            self.home();
+            return;
+        }
         if self.dir != 0 && !volume.entries().any(|e| e.id() == Some(self.dir)) {
             self.home();
             return;
         }
-        if self.cut.is_some_and(|cut| volume.find(cut.as_str()).is_none()) {
+        if self.cut.is_some_and(|cut| if self.cut_archive { !self.archive_path(cut.as_str()) } else { volume.find(cut.as_str()).is_none() }) {
             self.cut = None;
             self.copying = false;
+            self.cut_archive = false;
         }
         self.confirm = None;
         self.viewing = None;
-        let mut list = [None; MAX_LIST];
+        let mut list = [None; BROWSER_LIST];
         let n = self.listing(&mut list);
         self.selected = self.selected.min(n.saturating_sub(1));
     }
@@ -450,12 +543,18 @@ impl<'a> Files<'a> {
 
     /// Read a whole file for WolfEditor; its length.
     pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Error> {
+        if self.archive_path(path) {
+            let bytes = (self.archive.ok_or(Error::NotFound)?.read)(path)?;
+            out.get_mut(..bytes.len()).ok_or(Error::BufferTooSmall)?.copy_from_slice(bytes);
+            return Ok(bytes.len());
+        }
         let volume = self.volume.as_ref().ok_or(Error::NotFormatted)?;
         volume.read(&mut self.disk, &mut self.scratch, path, out)
     }
 
     /// Write a whole file for WolfEditor, in one WolfFS transaction.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
+        if self.archive_path(path) { return Err(Error::ReadOnly); }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.write(&mut self.disk, &mut self.scratch, path, data)
     }
@@ -464,6 +563,12 @@ impl<'a> Files<'a> {
     /// checked, written in one transaction. Folders and names already
     /// taken are refused; a file over `COPY_BYTES` is too.
     pub fn copy_file(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if self.archive_path(to) { return Err(Error::ReadOnly); }
+        if self.archive_path(from) {
+            if self.exists(to) { return Err(Error::AlreadyExists); }
+            let bytes = (self.archive.ok_or(Error::NotFound)?.read)(from)?;
+            return self.write_file(to, bytes);
+        }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         if volume.find(to).is_some() {
             return Err(Error::AlreadyExists);
@@ -501,18 +606,21 @@ impl<'a> Files<'a> {
 
     /// Make the folder `path`, in one transaction.
     pub fn make_folder(&mut self, path: &str) -> Result<(), Error> {
+        if self.archive_path(path) { return Err(Error::ReadOnly); }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.mkdir(&mut self.disk, &mut self.scratch, path)
     }
 
     /// Delete the file or empty folder `path`, in one transaction.
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {
+        if self.archive_path(path) { return Err(Error::ReadOnly); }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.remove(&mut self.disk, &mut self.scratch, path)
     }
 
     /// Move or rename `from` to `to`, in one transaction.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if self.archive_path(from) || self.archive_path(to) { return Err(Error::ReadOnly); }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.rename(&mut self.disk, &mut self.scratch, from, to)
     }
@@ -531,13 +639,7 @@ impl<'a> Files<'a> {
     fn here(&self, name: &str) -> Option<Held> {
         let mut path = [0u8; PATH_BYTES];
         let folder = self.path(&mut path);
-        let mut out = [0u8; PATH_BYTES];
-        let mut n = 0;
-        for part in [folder, if folder.is_empty() { "" } else { "/" }, name] {
-            out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
-            n += part.len();
-        }
-        Some(Held::of(core::str::from_utf8(&out[..n]).ok()?))
+        join(folder, name)
     }
 
     /// Enter on a prompt: create, rename or search, in one transaction
@@ -554,18 +656,18 @@ impl<'a> Files<'a> {
             return self.refused(Error::BadName);
         }
         let Some(path) = self.here(name) else { return self.refused(Error::TooDeep) };
-        let volume = self.volume.as_mut().unwrap();
+        if self.archive_path(path.as_str()) { return self.refused(Error::ReadOnly); }
         let done = match prompt.ask {
-            Ask::NewFolder => volume.mkdir(&mut self.disk, &mut self.scratch, path.as_str()),
+            Ask::NewFolder => self.make_folder(path.as_str()),
             Ask::NewFile => {
-                if volume.find(path.as_str()).is_some() {
+                if self.exists(path.as_str()) {
                     Err(Error::AlreadyExists)
                 } else {
-                    volume.write(&mut self.disk, &mut self.scratch, path.as_str(), b"")
+                    self.write_file(path.as_str(), b"")
                 }
             }
             Ask::Rename => match self.selected_path() {
-                Some(from) => self.volume.as_mut().unwrap().rename(&mut self.disk, &mut self.scratch, from.as_str(), path.as_str()),
+                Some(from) => self.rename(from.as_str(), path.as_str()),
                 None => Err(Error::NotFound),
             },
             Ask::Search => unreachable!(),
@@ -574,7 +676,7 @@ impl<'a> Files<'a> {
             return self.refused(error);
         }
         // Select what was made or renamed.
-        let mut list = [None; MAX_LIST];
+        let mut list = [None; BROWSER_LIST];
         let n = self.listing(&mut list);
         self.selected = list[..n].iter().position(|e| e.is_some_and(|e| e.name() == name)).unwrap_or(0);
         self.note = if prompt.ask == Ask::Rename { Note::Renamed } else { Note::Created };
@@ -612,9 +714,13 @@ impl<'a> Files<'a> {
     }
 
     fn ask(&mut self, ask: Ask) -> Event {
+        if ask != Ask::Search && self.archive_dir != ArchiveDir::Primary {
+            return self.refused(Error::ReadOnly);
+        }
         let mut prompt = Prompt { ask, text: [0; NAME_BYTES], len: 0 };
         if ask == Ask::Rename {
             let Some(entry) = self.selected_entry() else { return Event::None };
+            if entry.read_only() { return self.refused(Error::ReadOnly); }
             let name = entry.name().as_bytes();
             prompt.text[..name.len()].copy_from_slice(name);
             prompt.len = name.len();
@@ -631,22 +737,27 @@ impl<'a> Files<'a> {
 
     /// The path of the selected entry, if there is one.
     fn selected_path(&self) -> Option<Held> {
-        let volume = self.volume.as_ref()?;
         let entry = self.selected_entry()?;
-        let mut path = [0u8; PATH_BYTES];
-        Some(Held::of(volume.path(&entry, &mut path)?))
+        match entry {
+            BrowserEntry::Primary(entry) => {
+                let volume = self.volume.as_ref()?;
+                let mut path = [0u8; PATH_BYTES];
+                Some(Held::of(volume.path(&entry, &mut path)?))
+            }
+            BrowserEntry::Archive { .. } => join(self.archive_dir.path(), entry.name()),
+        }
     }
 
     /// Delete pressed: the first press on an entry asks, the second
     /// deletes it in one WolfFS transaction (a folder only when empty).
     fn delete(&mut self) -> Event {
         let Some(target) = self.selected_path() else { return Event::None };
+        if self.archive_path(target.as_str()) { return self.refused(Error::ReadOnly); }
         match self.confirm.take() {
             Some(asked) if asked.as_str() == target.as_str() => {
-                let volume = self.volume.as_mut().unwrap();
-                match volume.remove(&mut self.disk, &mut self.scratch, target.as_str()) {
+                match self.remove(target.as_str()) {
                     Ok(()) => {
-                        let mut list = [None; MAX_LIST];
+                        let mut list = [None; BROWSER_LIST];
                         let n = self.listing(&mut list);
                         self.selected = self.selected.min(n.saturating_sub(1));
                         if self.cut.is_some_and(|cut| cut.as_str() == target.as_str()) {
@@ -682,14 +793,20 @@ impl<'a> Files<'a> {
             n += part.len();
         }
         let to = core::str::from_utf8(&to[..n]).unwrap_or("");
-        let volume = self.volume.as_mut().unwrap();
+        if self.archive_path(to) { return self.refused(Error::ReadOnly); }
+        if self.cut_archive != self.archive_path(cut.as_str()) {
+            self.cut = None;
+            self.cut_archive = false;
+            self.copying = false;
+            return self.refused(Error::NotFound);
+        }
         if self.copying {
             // A copy is a read, CRC checked, and a write, a new transaction;
             // the source stays, and C can paste again elsewhere.
-            if volume.find(to).is_some() {
+            if self.exists(to) {
                 return self.refused(Error::AlreadyExists);
             }
-            if volume.find(cut.as_str()).is_some_and(|e| e.is_dir()) {
+            if self.entry(cut.as_str()).is_some_and(|e| e.is_dir()) {
                 return self.refused(Error::IsADirectory);
             }
             return match self.copy_file(cut.as_str(), to) {
@@ -700,9 +817,10 @@ impl<'a> Files<'a> {
                 Err(error) => self.refused(error),
             };
         }
-        match volume.rename(&mut self.disk, &mut self.scratch, cut.as_str(), to) {
+        match self.rename(cut.as_str(), to) {
             Ok(()) => {
                 self.cut = None;
+                self.cut_archive = false;
                 self.note = Note::Moved;
                 Event::Committed
             }
@@ -726,43 +844,62 @@ impl<'a> Files<'a> {
         Some((volume.generation(), volume.files().count(), volume.free_blocks()))
     }
 
-    /// The shown directory's entries: folders first, then files, each by
-    /// name. Returns how many of `out` were filled.
-    pub fn listing(&self, out: &mut [Option<Entry>; MAX_LIST]) -> usize {
-        *out = [None; MAX_LIST];
+    /// The shown directory's typed entries; virtual mounts do not consume
+    /// a primary directory slot or impersonate entries on disk.
+    fn listing(&self, out: &mut [Option<BrowserEntry>; BROWSER_LIST]) -> usize {
+        *out = [None; BROWSER_LIST];
         let Some(volume) = &self.volume else { return 0 };
         let mut n = 0;
         let wanted = self.search.as_ref().map(Prompt::as_str);
-        for entry in volume.children(self.dir) {
-            if n == MAX_LIST {
-                break;
+        let matches = |name: &str| wanted.is_none_or(|w| contains_ignoring_case(name, w));
+        if self.archive_dir == ArchiveDir::Primary {
+            for entry in volume.children(self.dir) {
+                if n == MAX_LIST { break; }
+                if !matches(entry.name()) { continue; }
+                out[n] = Some(BrowserEntry::Primary(entry));
+                n += 1;
             }
-            if wanted.is_some_and(|w| !contains_ignoring_case(entry.name(), w)) {
-                continue;
+            if self.dir == 0 && self.archive_mounted() && matches("system") {
+                out[n] = BrowserEntry::archive("system", true, 0);
+                n += 1;
             }
-            out[n] = Some(entry);
-            n += 1;
+        } else if self.archive_mounted() {
+            let Some(archive) = self.archive else { return 0 };
+            let mut refused = false;
+            let result = (archive.list)(self.archive_dir.path(), &mut |name, folder, size| {
+                if !matches(name) { return; }
+                if n >= BROWSER_LIST { refused = true; return; }
+                let Some(entry) = BrowserEntry::archive(name, folder, size) else { refused = true; return; };
+                out[n] = Some(entry);
+                n += 1;
+            });
+            if result.is_err() || refused { *out = [None; BROWSER_LIST]; return 0; }
         }
-        sort(&mut out[..n], self.by_size);
+        out[..n].sort_unstable_by(|a, b| {
+            let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
+            let size = if self.by_size { b.size().cmp(&a.size()) } else { core::cmp::Ordering::Equal };
+            b.is_dir().cmp(&a.is_dir()).then(size).then_with(|| a.name().cmp(b.name()))
+        });
         n
     }
 
-    fn selected_entry(&self) -> Option<Entry> {
-        let mut list = [None; MAX_LIST];
+    fn selected_entry(&self) -> Option<BrowserEntry> {
+        let mut list = [None; BROWSER_LIST];
         let n = self.listing(&mut list);
         list[..n].get(self.selected).copied().flatten()
     }
 
-    /// The path of the shown directory, or of the shown file, from the
-    /// root; "" is the root.
+    /// The shown directory or file; a boot directory has no WolfFS ID.
     pub fn path<'o>(&self, out: &'o mut [u8; PATH_BYTES]) -> &'o str {
+        if self.viewing.is_some() {
+            if let Some(path) = self.selected_path() {
+                out[..path.len].copy_from_slice(&path.bytes[..path.len]);
+                return core::str::from_utf8(&out[..path.len]).unwrap_or("");
+            }
+        }
+        if self.archive_dir != ArchiveDir::Primary { return self.archive_dir.path(); }
         let Some(volume) = &self.volume else { return "" };
-        let entry = if self.viewing.is_some() {
-            self.selected_entry()
-        } else {
-            volume.entries().find(|e| e.id() == Some(self.dir))
-        };
-        match entry {
+        match volume.entries().find(|e| e.id() == Some(self.dir)) {
             Some(entry) => volume.path(&entry, out).unwrap_or(""),
             None => "",
         }
@@ -783,7 +920,7 @@ impl<'a> Files<'a> {
         if let Some(prompt) = self.prompt {
             return self.prompt_input(prompt, usage, typed);
         }
-        let mut list = [None; MAX_LIST];
+        let mut list = [None; BROWSER_LIST];
         let count = self.listing(&mut list);
         // Any other key than a second Delete takes back the question.
         if usage != DELETE && self.confirm.take().is_some() {
@@ -793,7 +930,9 @@ impl<'a> Files<'a> {
             DELETE if self.viewing.is_none() => self.delete(),
             KEY_X if self.viewing.is_none() => match self.selected_path() {
                 Some(path) => {
+                    if self.archive_path(path.as_str()) { return self.refused(Error::ReadOnly); }
                     self.cut = Some(path);
+                    self.cut_archive = false;
                     self.copying = false;
                     self.note = Note::Cut;
                     Event::Changed
@@ -804,6 +943,7 @@ impl<'a> Files<'a> {
             KEY_C if self.viewing.is_none() => match self.selected_entry() {
                 Some(entry) if !entry.is_dir() => {
                     self.cut = self.selected_path();
+                    self.cut_archive = entry.read_only();
                     self.copying = true;
                     self.note = Note::Copied;
                     Event::Changed
@@ -826,6 +966,7 @@ impl<'a> Files<'a> {
             }
             KEY_E => match self.selected_entry() {
                 Some(entry) if !entry.is_dir() => {
+                    if entry.read_only() { return self.refused(Error::ReadOnly); }
                     self.edit = self.selected_path();
                     self.viewing = None;
                     Event::Edit
@@ -842,11 +983,19 @@ impl<'a> Files<'a> {
             }
             ENTER | KEYPAD_ENTER if self.viewing.is_none() => match list[..count].get(self.selected).copied().flatten() {
                 Some(entry) if entry.is_dir() => {
-                    self.dir = entry.id().unwrap_or(0);
+                    if entry.read_only() {
+                        self.archive_dir = match (self.archive_dir, entry.name()) {
+                            (ArchiveDir::Primary, "system") => ArchiveDir::System,
+                            (ArchiveDir::System, "apps") => ArchiveDir::Apps,
+                            _ => return self.refused(Error::NotFound),
+                        };
+                    } else {
+                        self.dir = entry.primary_id().unwrap_or(0);
+                    }
                     self.selected = 0;
                     Event::Changed
                 }
-                Some(entry) => self.open(&entry),
+                Some(entry) => self.open(entry),
                 None => Event::None,
             },
             ESCAPE if self.viewing.is_none() && self.search.is_some() => {
@@ -858,6 +1007,18 @@ impl<'a> Files<'a> {
                 self.viewing = None;
                 Event::Changed
             }
+            BACKSPACE if self.archive_dir != ArchiveDir::Primary => {
+                let (parent, from) = match self.archive_dir {
+                    ArchiveDir::Apps => (ArchiveDir::System, "apps"),
+                    ArchiveDir::System => (ArchiveDir::Primary, "system"),
+                    ArchiveDir::Primary => unreachable!(),
+                };
+                self.archive_dir = parent;
+                let mut list = [None; BROWSER_LIST];
+                let n = self.listing(&mut list);
+                self.selected = list[..n].iter().position(|e| e.is_some_and(|e| e.name() == from)).unwrap_or(0);
+                Event::Changed
+            }
             BACKSPACE if self.dir != 0 => {
                 let volume = self.volume.as_ref().unwrap();
                 let here = volume.entries().find(|e| e.id() == Some(self.dir));
@@ -865,9 +1026,9 @@ impl<'a> Files<'a> {
                 // Select the folder we came out of.
                 let from = self.dir;
                 self.dir = parent;
-                let mut list = [None; MAX_LIST];
+                let mut list = [None; BROWSER_LIST];
                 let n = self.listing(&mut list);
-                self.selected = list[..n].iter().position(|e| e.and_then(|e| e.id()) == Some(from)).unwrap_or(0);
+                self.selected = list[..n].iter().position(|e| e.and_then(|e| e.primary_id()) == Some(from)).unwrap_or(0);
                 Event::Changed
             }
             _ => Event::None,
@@ -876,18 +1037,23 @@ impl<'a> Files<'a> {
 
     /// Read a file through WolfFS, its CRC checked, into the viewer. A
     /// file larger than the viewer is refused (`BufferTooSmall`), never cut.
-    fn open(&mut self, entry: &Entry) -> Event {
-        let volume = self.volume.as_ref().unwrap();
-        let mut path = [0u8; PATH_BYTES];
-        let Some(path) = volume.path(entry, &mut path) else {
-            return Event::Failed(Error::NotFound);
-        };
-        match volume.read(&mut self.disk, &mut self.scratch, path, &mut self.view) {
-            Ok(len) => {
-                self.viewing = Some(len);
-                Event::Opened(len)
+    fn open(&mut self, entry: BrowserEntry) -> Event {
+        let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
+        let result = match entry {
+            BrowserEntry::Archive { .. } => {
+                self.archive.filter(|_| self.archive_mounted()).ok_or(Error::NotFound)
+                    .and_then(|archive| (archive.read)(path.as_str()))
+                    .and_then(|bytes| {
+                        self.view.get_mut(..bytes.len()).ok_or(Error::BufferTooSmall)?.copy_from_slice(bytes);
+                        Ok(bytes.len())
+                    })
             }
-            Err(error) => Event::Failed(error),
+            BrowserEntry::Primary(_) => self.volume.as_ref().ok_or(Error::NotFormatted)
+                .and_then(|volume| volume.read(&mut self.disk, &mut self.scratch, path.as_str(), &mut self.view)),
+        };
+        match result {
+            Ok(len) => { self.viewing = Some(len); self.note = Note::None; Event::Opened(len) }
+            Err(error) => self.refused(error),
         }
     }
 
@@ -907,6 +1073,9 @@ impl<'a> Files<'a> {
             w.put(error_name(self.error.unwrap_or(Error::NotFormatted)))?;
             return Some(w.n);
         };
+        if self.archive_dir != ArchiveDir::Primary {
+            w.put(b"\r\n Boot archive (read-only)")?;
+        } else {
         w.put(b"\r\n WolfFS gen ")?;
         w.number(generation)?;
         w.put(b", ")?;
@@ -915,7 +1084,8 @@ impl<'a> Files<'a> {
         w.number(free * BLOCK as u64 / 1024)?;
         w.put(b" of ")?;
         w.number(self.capacity_kib())?;
-        w.put(b" KiB free, RAM")?;
+        w.put(if self.on_disk() { b" KiB free, Disk" } else { b" KiB free, RAM" })?;
+        }
         // The last row is kept for the note.
         let room = rows.saturating_sub(3);
         if let Some(text) = self.viewed() {
@@ -926,7 +1096,7 @@ impl<'a> Files<'a> {
             }
             return Some(w.n);
         }
-        let mut list = [None; MAX_LIST];
+        let mut list = [None; BROWSER_LIST];
         let n = self.listing(&mut list);
         if n == 0 {
             w.put(b"\r\n (empty)")?;
@@ -950,7 +1120,7 @@ impl<'a> Files<'a> {
             if entry.is_dir() {
                 w.put(b"   folder")?;
             } else {
-                w.number_right(entry.size, 7)?;
+                w.number_right(entry.size(), 7)?;
                 w.put(b" B")?;
             }
             if selected {
@@ -985,15 +1155,19 @@ impl<'a> Files<'a> {
             w.number(rows as u64)?;
             w.put(b";1H\x1b[2K\x1b[7m ")?;
             w.fit(entry.name().as_bytes(), cols / 3)?;
-            if entry.is_dir() {
-                w.put(b": folder")?;
-            } else {
-                w.put(b": ")?;
-                w.number(entry.size)?;
-                w.put(b" B, ")?;
-                w.number(entry.count)?;
-                w.put(b" blocks, CRC 0x")?;
-                w.hex(entry.crc)?;
+            if entry.read_only() {
+                if entry.is_dir() { w.put(b": mount folder, read-only")?; }
+                else { w.put(b": ")?; w.number(entry.size())?; w.put(b" B, read-only archive")?; }
+            } else if let BrowserEntry::Primary(entry) = entry {
+                if entry.is_dir() { w.put(b": folder")?; }
+                else {
+                    w.put(b": ")?;
+                    w.number(entry.size)?;
+                    w.put(b" B, ")?;
+                    w.number(entry.count)?;
+                    w.put(b" blocks, CRC 0x")?;
+                    w.hex(entry.crc)?;
+                }
             }
             return w.put(b"\x1b[m");
         }
@@ -1016,7 +1190,8 @@ impl<'a> Files<'a> {
             Note::Renamed => (b" Renamed.", None, b""),
             Note::Refused(Error::BadName) => (b" Not done: names are 1 to 32 characters, no '/'.", None, b""),
             Note::Refused(Error::IsADirectory) => (b" Not done: folders can't be copied yet.", None, b""),
-            Note::Refused(Error::BufferTooSmall) => (b" Not done: the file is larger than 8 KiB.", None, b""),
+            Note::Refused(Error::BufferTooSmall) => (b" Not done: file exceeds the operation buffer.", None, b""),
+            Note::Refused(Error::ReadOnly) => (b" Not done: the mount is read-only.", None, b""),
             Note::ConfirmDelete => (b" Delete ", self.confirm, b"? Press Delete again."),
             Note::Deleted => (b" Deleted.", None, b""),
             Note::Cut => (b" Cut ", self.cut, b": open a folder, press V."),
@@ -1037,6 +1212,16 @@ impl<'a> Files<'a> {
         }
         w.put(b"\x1b[m")
     }
+}
+
+fn join(folder: &str, name: &str) -> Option<Held> {
+    let mut out = [0u8; PATH_BYTES];
+    let mut n = 0;
+    for part in [folder, if folder.is_empty() { "" } else { "/" }, name] {
+        out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
+        n += part.len();
+    }
+    Some(Held::of(core::str::from_utf8(&out[..n]).ok()?))
 }
 
 /// Whether `name` contains `wanted`, ASCII letters matched in any case.
@@ -1070,6 +1255,7 @@ pub const fn error_name(error: Error) -> &'static [u8] {
         Error::BadName => b"bad_name",
         Error::IsADirectory => b"is_a_folder",
         Error::NoSpace => b"no_space",
+        Error::ReadOnly => b"read_only",
         Error::DirectoryFull => b"directory_full",
         _ => b"error",
     }
@@ -1134,8 +1320,30 @@ mod tests {
         Files::start(Box::leak(vec![0u8; RAM_BYTES].into_boxed_slice()))
     }
 
+    const BOOT_TEXT: &[u8] = b"boot archive read-only\n";
+    const BOOT_ELF: &[u8] = &[0x7f, b'E', b'L', b'F', 0];
+    fn boot_read(path: &str) -> Result<&'static [u8], Error> {
+        match path {
+            "system" | "system/apps" => Err(Error::IsADirectory),
+            "system/readme.txt" => Ok(BOOT_TEXT),
+            "system/apps/hello.elf" => Ok(BOOT_ELF),
+            _ => Err(Error::NotFound),
+        }
+    }
+    fn boot_list(path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), Error> {
+        match path {
+            "system" => { each("apps", true, 0); each("readme.txt", false, BOOT_TEXT.len() as u64); }
+            "system/apps" => each("hello.elf", false, BOOT_ELF.len() as u64),
+            _ => return Err(Error::NotFound),
+        }
+        Ok(())
+    }
+    fn mount(files: &mut Files<'_>) {
+        files.attach_archive(Archive::new(boot_read, boot_list));
+    }
+
     fn names(files: &Files<'_>) -> Vec<String> {
-        let mut list = [None; MAX_LIST];
+        let mut list = [None; BROWSER_LIST];
         let n = files.listing(&mut list);
         list[..n].iter().flatten().map(|e| format!("{}{}", e.name(), if e.is_dir() { "/" } else { "" })).collect()
     }
@@ -1144,6 +1352,93 @@ mod tests {
         let mut out = vec![0u8; 4096];
         let n = files.text(50, 16, &mut out).unwrap();
         String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn graphical_mount_browses_reads_copies_without_fabricated_disk_entries() {
+        let mut files = started();
+        mount(&mut files);
+        let generation = files.summary().unwrap().0;
+        assert_eq!(names(&files), ["docs/", "notes/", "system/", "hello.txt"]);
+        assert!(files.entry("system").is_none());
+        files.key(DOWN, true, b"");
+        files.key(DOWN, true, b"");
+        assert_eq!(files.key(KEY_I, true, b""), Event::Changed);
+        assert!(text(&files).contains("read-only"));
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        assert_eq!(names(&files), ["apps/", "readme.txt"]);
+        assert!(text(&files).contains("Boot archive (read-only)"));
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        assert_eq!(names(&files), ["hello.elf"]);
+        assert_eq!(files.key(ENTER, true, b""), Event::Opened(BOOT_ELF.len()));
+        assert_eq!(files.viewed(), Some(BOOT_ELF));
+        assert!(files.viewing_archive());
+        let mut held = [0; PATH_BYTES];
+        assert_eq!(files.path(&mut held), "system/apps/hello.elf");
+        files.key(BACKSPACE, true, b"");
+        files.key(BACKSPACE, true, b"");
+        files.key(DOWN, true, b"");
+        assert_eq!(files.key(ENTER, true, b""), Event::Opened(BOOT_TEXT.len()));
+        assert_eq!(files.viewed(), Some(BOOT_TEXT));
+        assert_eq!(files.path(&mut held), "system/readme.txt");
+        assert_eq!(files.key(KEY_E, true, b""), Event::Failed(Error::ReadOnly));
+        files.key(BACKSPACE, true, b"");
+        for key in [DELETE, KEY_X, F2, KEY_N, KEY_F] {
+            assert_eq!(files.key(key, true, b""), Event::Failed(Error::ReadOnly));
+        }
+        assert_eq!(files.summary().unwrap().0, generation);
+        assert_eq!(files.key(KEY_C, true, b""), Event::Changed);
+        assert_eq!(files.key(KEY_V, true, b""), Event::Failed(Error::ReadOnly));
+        files.key(BACKSPACE, true, b"");
+        assert_eq!(files.path(&mut held), "");
+        assert_eq!(files.key(KEY_V, true, b""), Event::Committed);
+        let mut out = [0; 64];
+        assert_eq!(files.read_file("readme.txt", &mut out), Ok(BOOT_TEXT.len()));
+        assert_eq!(&out[..BOOT_TEXT.len()], BOOT_TEXT);
+        assert_eq!(files.summary().unwrap().0, generation + 1);
+    }
+
+    #[test]
+    fn mount_preserves_existing_user_system_and_rejects_shadowing() {
+        let mut files = started();
+        files.make_folder("system").unwrap();
+        files.write_file("system/readme.txt", b"legacy").unwrap();
+        mount(&mut files);
+        assert!(!files.archive_mounted());
+        let mut out = [0; 64];
+        assert_eq!(files.read_file("system/readme.txt", &mut out), Ok(6));
+        assert_eq!(&out[..6], b"legacy");
+        assert_eq!(names(&files).iter().filter(|n| n.as_str() == "system/").count(), 1);
+        files.remove("system/readme.txt").unwrap();
+        files.remove("system").unwrap();
+        assert!(files.archive_mounted());
+        let generation = files.summary().unwrap().0;
+        assert_eq!(files.make_folder("system"), Err(Error::ReadOnly));
+        assert_eq!(files.write_file("system/readme.txt", b"x"), Err(Error::ReadOnly));
+        assert_eq!(files.remove("system"), Err(Error::ReadOnly));
+        assert_eq!(files.rename("hello.txt", "system"), Err(Error::ReadOnly));
+        assert_eq!(files.rename("system/readme.txt", "bad.txt"), Err(Error::ReadOnly));
+        assert_eq!(files.copy_file("hello.txt", "system/x"), Err(Error::ReadOnly));
+        assert_eq!(files.summary().unwrap().0, generation);
+        assert_eq!(files.read_file("system/readme.txt", &mut out), Ok(BOOT_TEXT.len()));
+        assert_eq!(&out[..BOOT_TEXT.len()], BOOT_TEXT);
+        files.write_file("systemx", b"ordinary").unwrap();
+        assert_eq!(files.read_file("systemx", &mut out), Ok(8));
+    }
+
+    #[test]
+    fn mount_row_does_not_displace_primary_entries_at_browser_limit() {
+        let mut files = started();
+        // Root initially has docs, notes and hello.txt.
+        for n in 0..(MAX_LIST-3) {
+            files.write_file(&format!("file{n:02}"), b"").unwrap();
+        }
+        assert_eq!(names(&files).len(), MAX_LIST);
+        mount(&mut files);
+        let list = names(&files);
+        assert_eq!(list.len(), BROWSER_LIST);
+        assert!(list.contains(&"system/".to_string()));
+        assert!(list.contains(&"hello.txt".to_string()));
     }
 
     #[test]

@@ -651,12 +651,10 @@ pub mod desk {
     use super::{Keymap, encode};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
-    /// The desktop never grows past this; a larger screen shows it centred.
-    pub const MAX_WIDTH: u32 = 800;
-    pub const MAX_HEIGHT: u32 = 600;
-    /// Smallest screen the desktop fits on.
-    pub const MIN_WIDTH: u32 = 640;
-    pub const MIN_HEIGHT: u32 = 480;
+    /// The logical canvas is bounded independently of the physical mode.
+    pub use wolfos_model::display_viewport::{MAX_WIDTH, MAX_HEIGHT};
+    #[cfg(test)]
+    use wolfos_model::display_viewport::{MIN_WIDTH, MIN_HEIGHT};
     pub const SCREEN_PIXELS: usize = (MAX_WIDTH * MAX_HEIGHT) as usize;
     pub const BACKGROUND: u32 = 0xff1b_2433;
 
@@ -1027,14 +1025,11 @@ pub mod desk {
         Desk,
     }
 
-    /// The desktop's size on a `width` x `height` screen.
-    pub const fn size(width: u64, height: u64) -> Option<(u32, u32)> {
-        if width < MIN_WIDTH as u64 || height < MIN_HEIGHT as u64 {
-            return None;
-        }
-        let w = if width > MAX_WIDTH as u64 { MAX_WIDTH } else { width as u32 };
-        let h = if height > MAX_HEIGHT as u64 { MAX_HEIGHT } else { height as u32 };
-        Some((w, h))
+    /// The desktop's logical canvas on a physical screen.
+    #[cfg(test)]
+    pub fn size(width: u64, height: u64) -> Option<(u32, u32)> {
+        let v = wolfos_model::display_viewport::Viewport::for_screen(width, height)?;
+        Some(v.logical_size())
     }
 
     /// The application a window belongs to: itself or the one it frames.
@@ -1140,34 +1135,103 @@ pub mod desk {
     /// `disk format` (ADR-0342).
     struct ShellVolume<'f>(&'f mut Files<'static>, &'f mut Option<&'static mut dyn wolf_files::Disk>);
 
+    impl ShellVolume<'_> {
+        fn mounted(&self) -> bool {
+            #[cfg(wolfos_desktop)]
+            { !self.0.exists(crate::app_files::mount::ROOT) }
+            #[cfg(not(wolfos_desktop))]
+            { false }
+        }
+
+        fn system(&self, path: &str) -> bool {
+            #[cfg(wolfos_desktop)]
+            { self.mounted() && crate::app_files::mount::is_system_path(path) }
+            #[cfg(not(wolfos_desktop))]
+            { let _ = path; false }
+        }
+
+        #[cfg(wolfos_desktop)]
+        fn boot() -> crate::app_files::mount::BootFiles {
+            crate::app_files::mount::BootFiles::new(&crate::user_app::PROGRAMS, crate::user_app::image)
+        }
+
+        #[cfg(wolfos_desktop)]
+        fn boot_error(error: crate::app_files::Fail) -> &'static [u8] {
+            use crate::app_files::Fail;
+            match error {
+                Fail::Permission => b"read_only",
+                Fail::NotFound => b"not_found",
+                Fail::Folder => b"is_a_folder",
+                Fail::TooLarge => b"too_large",
+                Fail::Io => b"io",
+                Fail::Full => b"no_space",
+            }
+        }
+    }
+
     impl super::desktop_shell::Volume for ShellVolume<'_> {
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+            #[cfg(wolfos_desktop)]
+            if self.system(path) {
+                return Self::boot().list(path, each).map_err(Self::boot_error);
+            }
             let mut entries = [None; wolf_files::MAX_LIST];
             let n = self.0.folder(path, &mut entries).map_err(wolf_files::error_name)?;
+            let mut add_mount = path.is_empty() && self.mounted();
             for entry in entries[..n].iter().flatten() {
+                if add_mount && (!entry.is_dir() || entry.name() > "system") {
+                    each("system", true, 0);
+                    add_mount = false;
+                }
                 each(entry.name(), entry.is_dir(), entry.size);
             }
+            if add_mount { each("system", true, 0); }
             Ok(())
         }
         fn kind(&mut self, path: &str) -> Option<bool> {
+            #[cfg(wolfos_desktop)]
+            if self.system(path) {
+                return match Self::boot().bytes(path) {
+                    Ok(_) => Some(false),
+                    Err(crate::app_files::Fail::Folder) => Some(true),
+                    Err(_) => None,
+                };
+            }
             self.0.entry(path).map(|entry| entry.is_dir())
         }
+        fn writable(&mut self, path: &str) -> bool {
+            !self.system(path)
+        }
         fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            #[cfg(wolfos_desktop)]
+            if self.system(path) {
+                return crate::app_files::mount::read_boot(&Self::boot(), path, out).map_err(Self::boot_error);
+            }
             self.0.read_file(path, out).map_err(wolf_files::error_name)
         }
         fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]> {
+            if self.system(path) { return Err(b"read_only"); }
             self.0.write_file(path, data).map_err(wolf_files::error_name)
         }
         fn make_folder(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            if self.system(path) { return Err(b"read_only"); }
             self.0.make_folder(path).map_err(wolf_files::error_name)
         }
         fn remove(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            if self.system(path) { return Err(b"read_only"); }
             self.0.remove(path).map_err(wolf_files::error_name)
         }
         fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            if self.system(from) || self.system(to) { return Err(b"read_only"); }
             self.0.rename(from, to).map_err(wolf_files::error_name)
         }
         fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            if self.system(to) { return Err(b"read_only"); }
+            #[cfg(wolfos_desktop)]
+            if self.system(from) {
+                let bytes = Self::boot().bytes(from).map_err(Self::boot_error)?;
+                return self.0.write_file(to, bytes).map_err(wolf_files::error_name);
+            }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
         }
         fn storage(&mut self) -> super::desktop_shell::Storage {
@@ -1217,7 +1281,7 @@ pub mod desk {
         // session they would stay on the boot stack for good.
         #[inline(never)]
         pub fn open(width: u32, height: u32, buffers: Buffers<'a>) -> Result<Self, DeskError> {
-            if size(width.into(), height.into()) != Some((width, height)) {
+            if !wolfos_model::display_viewport::logical_valid(width, height) {
                 return Err(DeskError::Screen);
             }
             let Buffers {
@@ -1423,6 +1487,12 @@ pub mod desk {
         /// A program's own folder, for its CREATE calls (ADR-0345).
         pub fn make_folder(&mut self, path: &str) -> Result<(), wolf_files::Error> {
             self.files.make_folder(path)
+        }
+
+        /// Check the primary volume for a mount-name collision.
+        #[cfg(wolfos_desktop)]
+        pub fn primary_entry_exists(&self, path: &str) -> bool {
+            self.files.entry(path).is_some()
         }
 
         /// Whether `path` is a folder.
@@ -3084,6 +3154,11 @@ pub mod desk {
             self.opened
         }
 
+        #[cfg(wolfos_desktop)]
+        pub fn files_viewing_archive(&self) -> bool {
+            self.files.viewing_archive()
+        }
+
         /// WolfFiles' volume: generation, file count and free blocks.
         pub fn files_summary(&self) -> Option<(u64, usize, u64)> {
             self.files.summary()
@@ -3411,11 +3486,12 @@ pub mod desk {
             assert_eq!(size(639, 480), None);
             assert_eq!(size(640, 479), None);
             assert_eq!(size(640, 480), Some((640, 480)));
-            assert_eq!(size(1920, 1080), Some((800, 600)));
+            assert_eq!(size(1920, 1080), Some((1280, 720)));
+            assert_eq!(size(7680, 4320), Some((1280, 720)));
             let mut b = bufs();
             assert!(matches!(open!(639, 480, b), Err(DeskError::Screen)));
-            assert!(matches!(open!(900, 600, b), Err(DeskError::Screen)));
-            for (w, h) in [(640, 480), (800, 600)] {
+            assert!(matches!(open!(MAX_WIDTH + 1, 600, b), Err(DeskError::Screen)));
+            for (w, h) in [(MIN_WIDTH, MIN_HEIGHT), (800, 600), (1280, 720)] {
                 let mut b = bufs();
                 let mut desk = open!(w, h, b).unwrap();
                 let area = desk.start(facts(), &mut b.screen).unwrap().unwrap();
@@ -4288,8 +4364,8 @@ pub mod desk {
 
         #[test]
         fn maximise_fills_the_work_area_and_puts_the_terminal_back() {
-            assert_eq!((MAX_COLS, MAX_ROWS), (133, 52));
-            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40))] {
+            assert_eq!((MAX_COLS, MAX_ROWS), (213, 64));
+            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40)), (1280, 720, (213, 64))] {
                 let mut b = bufs();
                 let mut desk = open!(w, h, b).unwrap();
                 desk.start(facts(), &mut b.screen).unwrap();

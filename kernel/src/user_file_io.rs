@@ -95,7 +95,8 @@ impl<const FILES: usize, const CAP: usize> FileTable for Vfs<FILES, CAP> {
 }
 
 /// Two tables behind one handle space: paths that start with `prefix` go
-/// to `mount`, every other path to `root`. `mount`'s slots are numbered
+/// to `mount`, its directory root cannot shadow a regular file, and other
+/// paths go to `root`. `mount`'s slots are numbered
 /// after `root`'s, so a handle always reaches the table that opened it.
 #[cfg(test)]
 pub struct Routed<'a, R: ?Sized, M: ?Sized> {
@@ -123,7 +124,12 @@ impl<R: FileTable + ?Sized, M: FileTable + ?Sized> Routed<'_, R, M> {
 impl<R: FileTable + ?Sized, M: FileTable + ?Sized> FileTable for Routed<'_, R, M> {
     const SLOTS: usize = R::SLOTS + M::SLOTS;
     fn open_read(&mut self, pid: u64, path: &str) -> Result<Descriptor, i64> {
-        if !self.prefix.ends_with('/') { return Err(EINVAL) }
+        let Some(mount_root) = self.prefix.strip_suffix('/') else { return Err(EINVAL) };
+        let Some(relative) = mount_root.strip_prefix('/') else { return Err(EINVAL) };
+        if wolfos_model::vfs_path::wolf_relative(relative).is_none() { return Err(EINVAL) }
+        // The path naming the mount itself is a directory, never a root
+        // backend file even if one existed before the mount was attached.
+        if path == mount_root { return Err(ENOENT) }
         if path.starts_with(self.prefix) {
             let fd = self.mount.open_read(pid, path)?;
             Ok(Descriptor { slot: fd.slot + R::SLOTS, generation: fd.generation })

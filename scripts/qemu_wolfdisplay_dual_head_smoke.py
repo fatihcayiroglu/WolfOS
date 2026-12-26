@@ -16,8 +16,11 @@ stage this script screendumps both heads through QMP and checks every
 pixel against its own copy of the picture.
 """
 from pathlib import Path
+import argparse
 import json
 import re
+import os
+import select
 import socket
 import struct
 import subprocess
@@ -103,12 +106,14 @@ def ppm(path: Path) -> tuple[int, int, bytes]:
     return width, height, pixels
 
 
-def check_capture(stage: str, shots: list[tuple[int, int, bytes]]) -> str | None:
+def check_capture(stage: str, shots: list[tuple[int, int, bytes]], grow=GROWN, resize=RESIZED) -> str | None:
     """None when each head shows its part of the picture for `stage`."""
+    if len(shots) != 2:
+        return f"{stage}: expected exactly two screendumps"
     origins = {"extended": [0, FIRST[0]], "mirrored": [0, 0], "resized": [0, FIRST[0]], "grown": [0, FIRST[0]],
                "restored": [0, FIRST[0]]}[stage]
     # On each display change the second head is drawn again at its new size.
-    sizes = [FIRST, {"resized": RESIZED, "grown": GROWN}.get(stage, SECOND)]
+    sizes = [FIRST, {"resized": resize, "grown": grow}.get(stage, SECOND)]
     for head, ((width, height, pixels), origin, size) in enumerate(zip(shots, origins, sizes)):
         if (width, height) != size:
             return f"{stage}: head {head} is {width}x{height}, want {size[0]}x{size[1]}"
@@ -124,7 +129,7 @@ def one(lines, prefix, pattern):
     return found[0]
 
 
-def check_dual(output: str) -> str | None:
+def check_dual(output: str, grow=GROWN, resize=RESIZED) -> str | None:
     """None when the two heads and their layout are what QEMU was given."""
     lines = output.splitlines()
     if any(mark in line for line in lines for mark in ("WOLFOS_WOLFDISPLAY_DUAL_HEAD_FAIL", "WOLFOS_WOLFDISPLAY_DRAW_FAIL", "EDID_LIVE_FAIL")):
@@ -142,8 +147,19 @@ def check_dual(output: str) -> str | None:
     captures = [line for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_CAPTURE ")]
     if captures != [f"WOLFOS_WOLFDISPLAY_CAPTURE stage={stage}" for stage in STAGES]:
         return "the kernel did not stop for exactly the extended and mirrored captures"
-    if lines.count(DRAWN) != 1 or not li < lines.index(DRAWN) < lines.index(TEST_OK):
+    pixels = (DRAW_PIXELS - GROWN[0] * GROWN[1] + grow[0] * grow[1]
+              - RESIZED[0] * RESIZED[1] + resize[0] * resize[1])
+    drawn = DRAWN.replace(f"pixels={DRAW_PIXELS}", f"pixels={pixels}")
+    if lines.count(drawn) != 1 or not li < lines.index(drawn) < lines.index(TEST_OK):
         return "the drawing summary is missing or wrong"
+    large = [line for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_LARGE_BACKING ")]
+    pages = (grow[0] * grow[1] * 4 + 4095) // 4096
+    if pages > 2025:
+        want = f"WOLFOS_WOLFDISPLAY_LARGE_BACKING frames_allocated={pages} frames_released={pages} reset=1"
+        if large != [want] or not lines.index(want) < lines.index(drawn):
+            return "large-mode backing was not fully reaped after reset"
+    elif large:
+        return "unexpected large-mode backing allocation"
     if [line for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG ")] != [
             f"WOLFOS_WOLFDISPLAY_HOTPLUG stage={stage}" for stage in HOTPLUG]:
         return "the kernel did not wait for exactly the resize, the grow and the restore"
@@ -151,7 +167,7 @@ def check_dual(output: str) -> str | None:
     if len(changes) != 3 or None in changes:
         return "the three reconfigurations are missing or malformed"
     for change, (stage, size, generation, shown) in zip(
-            changes, (("resized", RESIZED, 2, 1), ("grown", GROWN, 3, 1), ("restored", SECOND, 4, 1))):
+            changes, (("resized", resize, 2, 1), ("grown", grow, 3, 1), ("restored", SECOND, 4, 1))):
         got = (change.group(1), int(change.group(2)), *map(int, change.groups()[2:6]))
         if got != (stage, generation, *size, *size) or not 1000 <= int(change.group(7)) <= 1_000_000:
             return f"{stage}: the device reported {got}, expected {size[0]}x{size[1]} at generation {generation}"
@@ -227,13 +243,24 @@ def free_display() -> int:
 
 
 class Qmp:
-    def __init__(self, path: Path):
-        self.sock = socket.socket(socket.AF_UNIX)
+    def __init__(self, endpoint: Path | socket.socket):
+        if isinstance(endpoint, socket.socket):
+            self.sock = endpoint
+        else:
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(30)
+            self.sock.connect(str(endpoint))
         self.sock.settimeout(30)
-        self.sock.connect(str(path))
         self.reader = self.sock.makefile("rb")
-        self.reader.readline()
+        greeting = self.reader.readline()
+        if not greeting or "QMP" not in json.loads(greeting):
+            self.close()
+            raise ConnectionError("missing QMP greeting")
         self.run("qmp_capabilities")
+
+    def close(self):
+        self.reader.close()
+        self.sock.close()
 
     def run(self, name: str, **arguments) -> None:
         message = {"execute": name, "arguments": arguments} if arguments else {"execute": name}
@@ -249,67 +276,121 @@ class Qmp:
                 return
 
 
+def connected_loopback() -> tuple[socket.socket, socket.socket]:
+    """A private connected TCP pair; no QMP listener remains open."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        host = socket.create_connection(listener.getsockname(), timeout=10)
+        try:
+            guest, peer = listener.accept()
+            if peer != host.getsockname():
+                guest.close()
+                raise ConnectionError("unexpected local QMP peer")
+        except BaseException:
+            host.close()
+            raise
+    return host, guest
+
+
 def main() -> int:
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
-        print("Usage: qemu_wolfdisplay_dual_head_smoke.py ISO")
-        return 2
+    parser = argparse.ArgumentParser()
+    parser.add_argument("iso", type=Path)
+    parser.add_argument("--connected-qmp", action="store_true")
+    parser.add_argument("--resize", choices=("800x600", "640x480"), default="800x600")
+    parser.add_argument("--grow", choices=("1600x900", "2560x1440", "3840x2160", "5120x2880", "7680x4320"), default="1600x900")
+    args = parser.parse_args()
+    if not args.iso.is_file():
+        parser.error("ISO is missing")
+    tcp = args.connected_qmp
+    grow = tuple(map(int, args.grow.split("x")))
+    resize = tuple(map(int, args.resize.split("x")))
+    hotplug = {**HOTPLUG, "grow": grow, "resize": resize}
     with tempfile.TemporaryDirectory(prefix="wolfos-dual-head-") as work:
         control = Path(work) / "qmp.sock"
         display = free_display()
         cmd = [
             "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "1",
             "-vga", "none", "-device", f"virtio-vga,max_outputs=2,xres={FIRST[0]},yres={FIRST[1]},id=gpu",
-            "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
+            "-cdrom", str(args.iso.resolve()), "-boot", "d",
             "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
             "-vnc", f"127.0.0.1:{display},display=gpu,head=1",
-            "-qmp", f"unix:{control},server=on,wait=off", "-S",
-            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-S", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ]
-        qemu = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        host = guest = None
+        try:
+            if tcp:
+                host, guest = connected_loopback()
+                cmd += ["-chardev", f"socket,id=wolfqmp,fd={guest.fileno()}",
+                        "-mon", "chardev=wolfqmp,mode=control"]
+            else:
+                cmd += ["-qmp", f"unix:{control},server=on,wait=off"]
+            qemu = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    pass_fds=(guest.fileno(),) if guest is not None else ())
+        except (OSError, RuntimeError) as error:
+            if host is not None:
+                host.close()
+            print(f"FAIL: unable to launch QEMU: {error}")
+            return 1
+        finally:
+            if guest is not None:
+                guest.close()
         client = None
+        qmp = None
         output = bytearray()
         verdicts = []
         try:
-            for _ in range(100):
-                if control.exists():
-                    break
-                time.sleep(0.1)
-            qmp = Qmp(control)
+            if host is None:
+                for _ in range(100):
+                    if control.exists():
+                        break
+                    time.sleep(0.1)
+            qmp = Qmp(host if host is not None else control)
             client = rfb_set_desktop_size(5900 + display, *SECOND)
             time.sleep(1)
             qmp.run("cont")
             deadline = time.monotonic() + 180
-            line = bytearray()
+            pending = bytearray()
             while True:
-                if time.monotonic() > deadline:
+                # Do not block indefinitely in read() when QEMU stops
+                # producing serial output. Keep all bytes for diagnostics.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([qemu.stdout], [], [], remaining)[0]:
                     raise TimeoutError("no exit within 180 s")
-                byte = qemu.stdout.read(1)
-                if not byte:
+                chunk = os.read(qemu.stdout.fileno(), 65536)
+                if not chunk:
                     break
-                output += byte
-                if byte != b"\n":
-                    line += byte
-                    continue
-                text = line.decode(errors="replace").rstrip("\r")
-                line.clear()
-                if text.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG stage="):
-                    stage = text.split("=", 1)[1]
-                    if stage not in HOTPLUG or client is None:
-                        raise ValueError(f"unknown display change {stage}")
-                    set_desktop_size(client, *HOTPLUG[stage])
-                    continue
-                if text.startswith("WOLFOS_WOLFDISPLAY_CAPTURE stage="):
-                    stage = text.split("=", 1)[1]
-                    if stage not in STAGES:
-                        raise ValueError(f"unknown capture stage {stage}")
-                    shots = []
-                    for head in (0, 1):
-                        path = Path(work) / f"{stage}-{head}.ppm"
-                        qmp.run("screendump", filename=str(path), device="gpu", head=head)
-                        shots.append(ppm(path))
-                    verdicts.append(check_capture(stage, shots))
-                    qemu.stdin.write(ACKS[stage])
-                    qemu.stdin.flush()
+                output += chunk
+                pending.extend(chunk)
+                while b"\n" in pending:
+                    raw, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    text = raw.decode(errors="replace").rstrip("\r")
+                    # This terminal failure is emitted after the guest's
+                    # display-info reset and reclamation attempt. Keep the
+                    # preceding diagnostics, but do not wait for a halted
+                    # failed proof to produce a successful debug-exit.
+                    if text == "WOLFOS_VIRTIO_GPU_DISPLAY_INFO_TEST_FAILED":
+                        raise RuntimeError("guest rejected the display-info proof")
+                    if text.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG stage="):
+                        stage = text.split("=", 1)[1]
+                        if stage not in hotplug or client is None:
+                            raise ValueError(f"unknown display change {stage}")
+                        set_desktop_size(client, *hotplug[stage])
+                        continue
+                    if text.startswith("WOLFOS_WOLFDISPLAY_CAPTURE stage="):
+                        stage = text.split("=", 1)[1]
+                        if stage not in STAGES:
+                            raise ValueError(f"unknown capture stage {stage}")
+                        shots = []
+                        for head in (0, 1):
+                            path = Path(work) / f"{stage}-{head}.ppm"
+                            qmp.run("screendump", filename=str(path), device="gpu", head=head)
+                            shots.append(ppm(path))
+                        verdicts.append(check_capture(stage, shots, grow, resize))
+                        qemu.stdin.write(ACKS[stage])
+                        qemu.stdin.flush()
             code = qemu.wait(timeout=30)
         except (OSError, RuntimeError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
             qemu.kill()
@@ -320,6 +401,10 @@ def main() -> int:
         finally:
             if client is not None:
                 client.close()
+            if qmp is not None:
+                qmp.close()
+            elif host is not None:
+                host.close()
         text = output.decode(errors="replace").replace("\r\n", "\n")
         print(text)
         if not validate_gpu(text, code, require_display_info=True, display_frames=DUAL_HEAD_FRAMES):
@@ -333,7 +418,7 @@ def main() -> int:
         if monitors != [MONITOR_ID, MONITOR_NAME]:
             print("FAIL: scanout 0's QEMU monitor identification is missing")
             return 1
-        problem = check_dual(text)
+        problem = check_dual(text, grow, resize)
         if problem:
             print(f"FAIL: {problem}")
             return 1
@@ -341,7 +426,7 @@ def main() -> int:
             print(f"FAIL: screendumps: {[v for v in verdicts if v] or 'missing'}")
             return 1
         print("PASS: WolfDisplay drew one extended desktop across QEMU's two heads and mirrored it, drew the "
-              "second head again at 800x600 and then at 1600x900 as its monitor changed size, and at 1024x768 "
+              f"second head again at {resize[0]}x{resize[1]} and then at {grow[0]}x{grow[1]} as its monitor changed size, and at 1024x768 "
               "when it came back; "
               "every pixel of the screendumps at all five stages matched")
         return 0

@@ -153,6 +153,8 @@ else ifeq ($(FLAVOR),nvme-msix-ap)
 FEATURES := --features nvme-msix-ap-smoke
 else ifeq ($(FLAVOR),nvme-boot-volume)
 FEATURES := --features nvme-boot-volume-smoke
+else ifeq ($(FLAVOR),nvme-update)
+FEATURES := --features nvme-update-smoke
 else ifeq ($(FLAVOR),nvme-wolffs)
 FEATURES := --features nvme-wolffs-smoke
 else ifeq ($(FLAVOR),nvme-iommu)
@@ -417,6 +419,12 @@ desktop-session-smoke:
 	# The desktop runs on the 128 KiB boot stack (ADR-0145, ADR-0333).
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
+	python3 scripts/qemu_desktop_vfs_smoke.py $(OUT)/wolfos-normal.iso
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_viewport_smoke.py
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 800x600
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 1920x1080
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 3840x2160
 
 # The same session with no network adapter in the machine (ADR-0391).
 .PHONY: desktop-offline-smoke
@@ -609,6 +617,9 @@ wolfdisplay-dual-head-smoke:
 	$(OUT)/edid_live_contract_test
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_wolfdisplay_dual_head_smoke.py
 	python3 scripts/qemu_wolfdisplay_dual_head_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-dual-head.iso
+	python3 scripts/qemu_wolfdisplay_dual_head_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-dual-head.iso --resize 640x480 --grow 2560x1440
+	python3 scripts/qemu_wolfdisplay_dual_head_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-dual-head.iso --resize 640x480 --grow 3840x2160
+	python3 scripts/qemu_wolfdisplay_dual_head_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-dual-head.iso --resize 640x480 --grow 7680x4320
 
 .PHONY: qemu-virtio-gpu-resource2d-smoke
 qemu-virtio-gpu-resource2d-smoke:
@@ -883,6 +894,12 @@ nvme-msix-ap-smoke:
 nvme-boot-volume-smoke:
 	$(MAKE) iso FLAVOR=nvme-boot-volume
 	python3 scripts/qemu_nvme_boot_volume_smoke.py $(OUT)/wolfos-nvme-boot-volume.iso
+
+.PHONY: nvme-update-smoke
+nvme-update-smoke:
+	$(MAKE) iso FLAVOR=nvme-update
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_nvme_update_smoke.py
+	python3 scripts/qemu_nvme_update_smoke.py $(OUT)/wolfos-nvme-update.iso
 
 nvme-wolffs-smoke:
 	$(MAKE) iso FLAVOR=nvme-wolffs
@@ -1316,7 +1333,7 @@ test:
 	$(OUT)/virtqueue_tests
 	rustc --edition=2024 --test kernel/src/virtio_pci.rs -o $(OUT)/virtio_pci_tests
 	$(OUT)/virtio_pci_tests
-	rustc --edition=2024 --test kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
 	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
 	$(OUT)/wolfbrowser_navigation_tests
@@ -1636,7 +1653,7 @@ test:
 	$(OUT)/virtio_gpu_user_surface_copy_tests
 	rustc --edition=2024 --test kernel/src/user_copy.rs -o $(OUT)/user_copy_tests
 	$(OUT)/user_copy_tests
-	rustc --edition=2024 --test kernel/src/app_files.rs -o $(OUT)/app_files_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/app_files.rs -o $(OUT)/app_files_tests
 	$(OUT)/app_files_tests
 	gcc -std=c11 -O1 -Wall -Wextra -Werror -DWOLFOS_HOST_TEST -fno-builtin -I user/sdk/c tests/c_sdk/sdk_test.c user/sdk/c/wolfos.c -o $(OUT)/c_sdk_tests
 	$(OUT)/c_sdk_tests

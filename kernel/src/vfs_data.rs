@@ -18,8 +18,9 @@
 //!   took effect; the mount then refuses every operation that reaches the
 //!   disk with `Remount` until `remount` reads the disk again.
 //!
-//! Paths are `/data/NAME`, with NAME a WolfFS name (1..=32 printable ASCII
-//! bytes, no `/`). No subdirectories, no heap, no unsafe. User processes
+//! Paths are canonical `/data/PATH` paths through WolfFS directories.
+//! Components are bounded WolfFS names; dot and dot-dot are refused.
+//! No heap, no unsafe. User processes
 //! reach it through `data_file_io.rs`, which routes `/data/` beside
 //! `vfs::Vfs`. Not in boot.
 
@@ -38,8 +39,8 @@ pub use wolffs::Disk;
 pub type FsError = wolffs::Error;
 
 pub const PREFIX: &str = "/data/";
-/// The longest path: the prefix and a WolfFS name.
-pub const PATH_BYTES: usize = PREFIX.len() + wolffs::NAME_BYTES;
+/// The longest path: the prefix and a full bounded WolfFS path.
+pub const PATH_BYTES: usize = PREFIX.len() + wolffs::PATH_BYTES;
 const SCRATCH: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,13 +139,12 @@ pub struct DataMount<const OPEN: usize, const CAP: usize> {
     open: [Open<CAP>; OPEN],
 }
 
+const _: () = assert!(wolffs::NAME_BYTES == wolfos_model::vfs_path::WOLF_NAME_BYTES
+    && wolffs::MAX_DEPTH == wolfos_model::vfs_path::WOLF_DEPTH
+    && wolffs::PATH_BYTES == wolfos_model::vfs_path::WOLF_PATH_BYTES);
+
 fn file_name(path: &str) -> Result<&str, DataError> {
-    let name = path.strip_prefix(PREFIX).ok_or(DataError::InvalidPath)?;
-    if wolffs::valid_name(name) {
-        Ok(name)
-    } else {
-        Err(DataError::InvalidPath)
-    }
+    wolfos_model::vfs_path::wolf_mounted_path(path, PREFIX).ok_or(DataError::InvalidPath)
 }
 
 impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
@@ -168,6 +168,19 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         // the stack (ADR-0221).
         Volume::mount_into(&mut self.volume, dev, &mut self.scratch[..size])?;
         Ok(self.volume.as_ref().map_or(0, Volume::generation))
+    }
+
+    /// Unmount only after all descriptor owners have closed or discarded
+    /// their snapshots. No implicit commit, and descriptor generations
+    /// are retained so an old token cannot name a file after remount.
+    pub fn unmount(&mut self) -> Result<(), DataError> {
+        if self.open.iter().any(|o| o.used) {
+            return Err(DataError::Busy);
+        }
+        self.volume = None;
+        self.stale = false;
+        self.scratch.fill(0);
+        Ok(())
     }
 
     /// Read the disk again after `Fs(Remount)`. Open descriptors keep their
@@ -230,8 +243,17 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         let size = dev.block_size().min(SCRATCH);
         let volume = self.volume.as_ref().ok_or(DataError::NotMounted)?;
         let scratch = &mut self.scratch[..size];
+        // A deferred create must still have a real directory parent.
+        // Do not reserve a descriptor for a path that cannot be synced.
+        if let Some((parent, _)) = name.rsplit_once('/') {
+            let dir = volume.find(parent).ok_or(DataError::Fs(wolffs::Error::NotFound))?;
+            if !dir.is_dir() {
+                return Err(DataError::Fs(wolffs::Error::NotADirectory));
+            }
+        }
         let entry = volume.find(name);
         let len = match entry {
+            Some(entry) if entry.is_dir() => return Err(DataError::Fs(wolffs::Error::IsADirectory)),
             None if mode == Mode::Create => 0,
             None => return Err(DataError::Fs(wolffs::Error::NotFound)),
             Some(entry) if entry.size > CAP as u64 => return Err(DataError::TooLarge),
@@ -405,7 +427,11 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
 
     pub fn unlink(&mut self, dev: &mut impl Disk, path: &str) -> Result<(), DataError> {
         let name = file_name(path)?;
-        if self.open.iter().any(|o| o.used && o.name() == name) {
+        // Even a not-yet-committed create pins its parent directory.
+        // Match on component boundaries: /data/a is not /data/ab.
+        if self.open.iter().any(|o| o.used && (o.name() == name
+            || o.name().strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))))
+        {
             return Err(DataError::Busy);
         }
         let (volume, scratch) = self.ready(dev)?;
@@ -413,21 +439,24 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         self.note(result)
     }
 
-    /// Visit each committed file's path and size. `/data` names only the
-    /// files at the volume's root; the volume's directories (ADR-0209) are
-    /// not part of it yet.
+    /// Visit every committed file's full canonical path and size.
     pub fn each(&self, mut visit: impl FnMut(&str, u64)) -> Result<usize, DataError> {
+        if self.stale {
+            return Err(DataError::Fs(wolffs::Error::Remount));
+        }
         let volume = self.volume.as_ref().ok_or(DataError::NotMounted)?;
         let mut path = [0u8; PATH_BYTES];
         path[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
         let mut count = 0;
-        for entry in volume.children(0).filter(|e| !e.is_dir()) {
-            let name = entry.name().as_bytes();
-            path[PREFIX.len()..PREFIX.len() + name.len()].copy_from_slice(name);
-            visit(
-                core::str::from_utf8(&path[..PREFIX.len() + name.len()]).unwrap_or(""),
-                entry.size,
-            );
+        for entry in volume.entries().filter(|e| !e.is_dir()) {
+            let len = volume.path(&entry, &mut path[PREFIX.len()..])
+                .ok_or(DataError::Fs(wolffs::Error::Corrupt))?.len();
+            // Some older volumes can contain literal dot names. They
+            // are not canonical VFS paths and must not be exported as such.
+            let full = core::str::from_utf8(&path[..PREFIX.len() + len])
+                .map_err(|_| DataError::Fs(wolffs::Error::Corrupt))?;
+            file_name(full)?;
+            visit(full, entry.size);
             count += 1;
         }
         Ok(count)
@@ -648,11 +677,11 @@ mod tests {
     }
 
     #[test]
-    fn paths_must_name_one_file_under_data() {
+    fn paths_must_be_canonical_under_data() {
         let mut dev = Mem::formatted(512, 40);
         let mut mount = mounted(&mut dev);
         let long = format!("/data/{}", "x".repeat(33));
-        for path in ["/data/", "/data", "data/a", "/tmp/a", "/data/a/b", "/data/../a", &long, "/data/a\n", "/DATA/a"] {
+        for path in ["/data/", "/data", "data/a", "/tmp/a", "/data/a//b", "/data/../a", "/data/a/.", "/data/a/", &long, "/data/a\n", "/DATA/a"] {
             assert_eq!(mount.open(&mut dev, 1, path, Mode::Create), Err(DataError::InvalidPath), "{path:?}");
             assert_eq!(mount.unlink(&mut dev, path), Err(DataError::InvalidPath), "{path:?}");
         }
@@ -661,6 +690,63 @@ mod tests {
         assert_eq!(mount.open(&mut dev, 1, "/data/missing", Mode::Read), Err(DataError::Fs(wolffs::Error::NotFound)));
         assert_eq!(mount.open(&mut dev, 1, "/data/missing", Mode::ReadWrite), Err(DataError::Fs(wolffs::Error::NotFound)));
         assert!(Mount::new().open(&mut dev, 1, "/data/a", Mode::Create) == Err(DataError::NotMounted));
+    }
+
+    #[test]
+    fn nested_paths_keep_writer_exclusion_and_parent_pins() {
+        for size in [512, 4096] {
+            let mut dev = Mem::formatted(size, 64);
+            let mut mount = mounted(&mut dev);
+            let mkdir = |mount: &mut Mount, dev: &mut Mem, name: &str| {
+                let (volume, scratch) = mount.ready(dev).unwrap();
+                volume.mkdir(dev, scratch, name).unwrap();
+            };
+            mkdir(&mut mount, &mut dev, "a");
+            mkdir(&mut mount, &mut dev, "ab");
+            mkdir(&mut mount, &mut dev, "a/sub");
+            assert_eq!(mount.open(&mut dev, 1, "/data/missing/x", Mode::Create),
+                Err(DataError::Fs(wolffs::Error::NotFound)));
+            assert_eq!(mount.open(&mut dev, 1, "/data/a/sub", Mode::Read),
+                Err(DataError::Fs(wolffs::Error::IsADirectory)));
+            let fd = mount.open(&mut dev, 1, "/data/a/sub/file", Mode::Create).unwrap();
+            assert_eq!(mount.descriptor_path(1, fd), Ok("/data/a/sub/file"));
+            assert_eq!(mount.open(&mut dev, 2, "/data/a/sub/file", Mode::Create),
+                Err(DataError::Busy));
+            assert_eq!(mount.unlink(&mut dev, "/data/a"), Err(DataError::Busy));
+            assert_eq!(mount.unlink(&mut dev, "/data/a/sub"), Err(DataError::Busy));
+            mount.unlink(&mut dev, "/data/ab").unwrap();
+            mount.write(1, fd, b"nested").unwrap();
+            mount.close(&mut dev, 1, fd).unwrap();
+            assert_eq!(mount.open(&mut dev, 2, "/data/a/sub/file/x", Mode::Create),
+                Err(DataError::Fs(wolffs::Error::NotADirectory)));
+            let mut listed = Vec::new();
+            assert_eq!(mount.each(|path, size| listed.push((path.to_string(), size))), Ok(1));
+            assert_eq!(listed, [("/data/a/sub/file".to_string(), 6)]);
+            assert_eq!(contents(&mut dev, "/data/a/sub/file"), Some(b"nested".to_vec()));
+        }
+    }
+
+    #[test]
+    fn unmount_refuses_open_files_and_preserves_descriptor_generations() {
+        let mut disk = Mem::formatted(512, 40);
+        let mut mount = mounted(&mut disk);
+        put(&mut mount, &mut disk, 1, "/data/a", b"old disk");
+        let old = mount.open(&mut disk, 1, "/data/a", Mode::ReadWrite).unwrap();
+        mount.write(1, old, b"uncommitted").unwrap();
+        let before = disk.writes;
+        assert_eq!(mount.unmount(), Err(DataError::Busy));
+        assert_eq!(mount.close_all(1), Ok((1, 1)));
+        assert_eq!(mount.unmount(), Ok(()));
+        assert_eq!(disk.writes, before);
+        assert_eq!(mount.each(|_, _| panic!("unmounted")), Err(DataError::NotMounted));
+        assert_eq!(mount.generation(), None);
+        let mut second = Mem::formatted(512, 40);
+        mount.mount(&mut second).unwrap();
+        let new = mount.open(&mut second, 1, "/data/a", Mode::Create).unwrap();
+        assert_eq!(old.slot, new.slot);
+        assert_ne!(old.generation, new.generation);
+        assert_eq!(mount.write(1, old, b"x"), Err(DataError::StaleDescriptor));
+        assert_eq!(contents(&mut disk, "/data/a"), Some(b"old disk".to_vec()));
     }
 
     #[test]

@@ -181,7 +181,7 @@ compile_error!("hpet-ap-timer-smoke must be built alone: it owns vector 0x61, th
     feature = "nvme-msix-ap-smoke",
     any(
         feature = "nvme-driver-smoke",
-        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
         feature = "nvme-wolffs-smoke",
         feature = "hpet-ap-timer-smoke",
         feature = "ap-steal-smoke",
@@ -231,11 +231,11 @@ mod framebuffer_console;
 mod shell_command;
 // WolfUpdate/Recovery boot-slot policy. Only the NVMe boot-volume runtime
 // and its recovery console use it; the host tests build it directly.
-#[cfg(feature = "nvme-boot-volume-smoke")]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke"))]
 mod boot_image_check;
-#[cfg(feature = "nvme-boot-volume-smoke")]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke"))]
 mod boot_slots;
-#[cfg(feature = "nvme-boot-volume-smoke")]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke"))]
 mod boot_volume;
 // The recovery console is reached by the NVMe boot-volume runtime. Host
 // recovery tests also compile their modules directly as separate binaries.
@@ -394,14 +394,14 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "virtio-net-smoke",
     any(
         feature = "nvme-driver-smoke",
         feature = "nvme-msix-ap-smoke",
-        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
         feature = "nvme-wolffs-smoke",
         feature = "nvme-iommu-smoke",
         feature = "edu-msi-smoke",
@@ -450,7 +450,7 @@ compile_error!("nvme-driver-smoke must be built without the other PCI and IOMMU 
     any(
         feature = "nvme-driver-smoke",
         feature = "nvme-msix-ap-smoke",
-        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
         feature = "nvme-wolffs-smoke",
         feature = "edu-msi-smoke",
         feature = "msix-affinity-smoke",
@@ -477,7 +477,7 @@ compile_error!("nvme-boot-volume-smoke must be built without the NVMe driver pro
     any(
         feature = "nvme-driver-smoke",
         feature = "nvme-msix-ap-smoke",
-        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
         feature = "nvme-iommu-smoke",
         feature = "edu-msi-smoke",
         feature = "msix-affinity-smoke",
@@ -490,7 +490,7 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     feature = "nvme-driver-smoke",
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-iommu-smoke",
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-wolffs-smoke",
     feature = "nvme-fault-smoke",
     feature = "nvme-amdvi-smoke"
@@ -500,7 +500,7 @@ mod nvme_driver_smoke;
     feature = "nvme-driver-smoke",
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-iommu-smoke",
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-wolffs-smoke",
     feature = "nvme-fault-smoke",
     feature = "nvme-amdvi-smoke"
@@ -514,7 +514,7 @@ mod nvme_layout;
         feature = "nvme-driver-smoke",
         feature = "nvme-msix-ap-smoke",
         feature = "nvme-iommu-smoke",
-        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
         feature = "nvme-wolffs-smoke",
         feature = "edu-msi-smoke",
         feature = "msix-affinity-smoke",
@@ -531,7 +531,7 @@ compile_error!("nvme-fault-smoke must be built without the other NVMe, PCI and I
         feature = "nvme-driver-smoke",
         feature = "nvme-msix-ap-smoke",
         feature = "nvme-iommu-smoke",
-        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
         feature = "nvme-wolffs-smoke",
         feature = "nvme-fault-smoke",
         feature = "ahci-iommu-smoke",
@@ -574,7 +574,7 @@ mod vtd_driver_proof;
         feature = "ahci-wolffs-smoke",
         feature = "nvme-driver-smoke",
         feature = "nvme-msix-ap-smoke",
-        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
         feature = "nvme-wolffs-smoke",
         feature = "nvme-iommu-smoke",
         feature = "edu-msi-smoke",
@@ -632,6 +632,19 @@ mod line_input;
 mod prefixed_lines;
 #[cfg(feature = "nvme-boot-volume-smoke")]
 mod nvme_boot_volume_smoke;
+#[cfg(all(feature = "nvme-update-smoke",
+    any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke",
+        feature = "nvme-amdvi-smoke", feature = "nvme-wolffs-smoke",
+        feature = "nvme-fault-smoke", feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke", feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke",
+        feature = "virtio-net-smoke", feature = "ahci-driver-smoke",
+        feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke",
+        feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke")))]
+compile_error!("nvme-update-smoke owns one isolated QEMU NVMe function and must not run with other storage or DMA proofs");
+#[cfg(feature = "nvme-update-smoke")]
+mod nvme_update_smoke;
 // The xHCI proof owns the xHCI function, its bus mastering and three device
 // slots. Its DMA goes to physical frames, so no remapping unit may translate.
 #[cfg(all(
@@ -2223,6 +2236,11 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "nvme-boot-volume-smoke")]
     if !nvme_boot_volume_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_BOOT_VOLUME_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-update-smoke")]
+    if !nvme_update_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_UPDATE_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "nvme-wolffs-smoke")]

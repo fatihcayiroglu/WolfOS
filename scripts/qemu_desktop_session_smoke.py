@@ -100,6 +100,7 @@ import time
 TIMEOUT = 90.0
 FORBIDDEN = (
     "WOLFOS_PANIC",
+    "WOLFOS_APP_BAD_FRAME",
     "WOLFOS_DESKTOP_UNAVAILABLE",
     "WOLFOS_DESKTOP_POINTER_UNAVAILABLE",
     "WOLFOS_DESKTOP_INPUT_LOST",
@@ -110,6 +111,11 @@ READY = re.compile(
     r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+) monitor=(\d+),(\d+) settings=(\d+),(\d+) "
     r"keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal"
 )
+VIEWPORT = re.compile(
+    r"WOLFOS_DESKTOP_VIEWPORT logical=(\d+)x(\d+) framebuffer=(\d+)x(\d+) "
+    r"physical=(\d+),(\d+):(\d+)x(\d+) pitch=(\d+)"
+)
+
 INPUT = re.compile(
     r"WOLFOS_DESKTOP_INPUT keyboard_irqs=(\d+) keyboard_eois=(\d+) keyboard_dropped=(\d+) "
     r"keyboard_lost=([01]) mouse_irqs=(\d+) mouse_eois=(\d+) mouse_dropped=(\d+) mouse_lost=([01]) "
@@ -777,6 +783,22 @@ def check_offline(rows: list[str], adapters: str) -> None:
         raise ValueError(f"{line.group(1)} network adapters, expected {adapters}")
 
 
+def check_session_viewport(rows: list[str], at: int, r: Ready) -> str:
+    """The full desktop session uses the unscaled, centered viewport.
+    Scaled modes have a separate pixel-exact viewport test."""
+    found = [(i, VIEWPORT.fullmatch(row)) for i, row in enumerate(rows)
+             if row.startswith("WOLFOS_DESKTOP_VIEWPORT")]
+    if len(found) != 1 or found[0][0] != at + 1 or found[0][1] is None:
+        raise ValueError("expected exactly one valid viewport immediately after READY")
+    lw, lh, fw, fh, x, y, pw, ph, pitch = map(int, found[0][1].groups())
+    if ((lw, lh, x, y) != (r.width, r.height, r.x0, r.y0)
+            or (pw, ph) != (lw, lh) or min(lw, lh) <= 0
+            or fw < pw or fh < ph or (x, y) != ((fw-pw)//2, (fh-ph)//2)
+            or pitch < fw*4 or pitch % 4):
+        raise ValueError("desktop session viewport is not the declared centered unscaled mode")
+    return rows[at+1]
+
+
 def validate(output: str, events: list[dict], returncode: int, adapters: str = "some") -> str:
     """Check the serial log and the QMP events of one run."""
     for flag in FORBIDDEN:
@@ -794,8 +816,10 @@ def validate(output: str, events: list[dict], returncode: int, adapters: str = "
     check_files_line(rows, at)
     readme = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
     today = seeded_size(WOLF_FILES_SOURCE.read_text(), "notes/today.txt")
+    viewport = check_session_viewport(rows, at, r)
     marks = [row for row in rows[at + 1:] if row.startswith("WOLFOS_DESKTOP_")]
     expected = [
+        viewport,
         "WOLFOS_DESKTOP_COMMAND name=mem",
         "WOLFOS_DESKTOP_COMMAND name=cpu",
         "WOLFOS_DESKTOP_COMMAND name=help",
@@ -1114,17 +1138,20 @@ def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
 
 
 class Qmp:
-    def __init__(self, path: Path, deadline: float):
-        while True:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                self.sock.connect(str(path))
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                self.sock.close()
-                if time.monotonic() > deadline:
-                    raise TimeoutError("QMP socket never appeared")
-                time.sleep(0.05)
+    def __init__(self, path: Path | socket.socket, deadline: float):
+        if isinstance(path, socket.socket):
+            self.sock = path
+        else:
+            while True:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    self.sock.connect(str(path))
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    self.sock.close()
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("QMP socket never appeared")
+                    time.sleep(0.05)
         self.sock.settimeout(10)
         self.stream = self.sock.makefile("rwb")
         self.events: list[dict] = []
@@ -1204,9 +1231,13 @@ def wait_for(proc: subprocess.Popen, output: bytearray, marker: bytes, deadline:
 def main() -> int:
     # --no-network-adapter: QEMU gets no network adapter at all, and the
     # desktop must run just the same.
-    no_adapter = sys.argv[2:] == ["--no-network-adapter"]
-    if len(sys.argv) - no_adapter != 2 or not Path(sys.argv[1]).is_file():
-        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO [--no-network-adapter]")
+    options = sys.argv[2:]
+    no_adapter = "--no-network-adapter" in options
+    connected = "--connected-qmp" in options
+    if (len(sys.argv) < 2 or len(set(options)) != len(options)
+            or any(option not in ("--no-network-adapter", "--connected-qmp") for option in options)
+            or not Path(sys.argv[1]).is_file()):
+        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO [--no-network-adapter] [--connected-qmp]")
         return 2
     with tempfile.TemporaryDirectory(prefix="wolfos-desktop-session-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
@@ -1214,20 +1245,32 @@ def main() -> int:
         cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std",
                "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
                "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
-               "-action", "panic=shutdown", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+               "-action", "panic=shutdown"]
+        host = guest = None
+        if connected:
+            from qemu_wolfdisplay_dual_head_smoke import connected_loopback
+            host, guest = connected_loopback()
+            cmd += ["-chardev", f"socket,id=wolfqmp,fd={guest.fileno()}",
+                    "-mon", "chardev=wolfqmp,mode=control"]
+        else:
+            cmd += ["-qmp", f"unix:{qmp_path},server=on,wait=off"]
         if no_adapter:
             cmd += ["-nic", "none"]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, bufsize=0)
-        except FileNotFoundError:
-            print("missing qemu-system-x86_64")
+                                    stderr=subprocess.PIPE, bufsize=0,
+                                    pass_fds=(guest.fileno(),) if guest else ())
+        except OSError as exc:
+            if host: host.close()
+            print(f"cannot start qemu-system-x86_64: {exc}")
             return 2
+        finally:
+            if guest: guest.close()
         deadline = time.monotonic() + TIMEOUT
         output = bytearray()
         qmp = None
         try:
-            qmp = Qmp(qmp_path, deadline)
+            qmp = Qmp(host if host else qmp_path, deadline)
             wait_for(proc, output, b"WOLFOS_DESKTOP_READY ", deadline)
             wait_for(proc, output, b"focus=terminal\r\n", deadline)
             r = ready(bytes(output).decode(errors="replace"))
@@ -1382,13 +1425,13 @@ def main() -> int:
             wait_for(proc, output, b"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt ", deadline, start=begin)
             print("PASS: WolfFiles read docs/readme.txt from WolfFS, CRC checked")
             begin = len(output)
-            # At the root: docs/, notes/, hello.txt, settings.conf.
-            qmp.keys("backspace", "backspace", "down", "down", "delete", "delete")
+            # At the root: docs/, notes/, system/, hello.txt, settings.conf.
+            qmp.keys("backspace", "backspace", "down", "down", "down", "delete", "delete")
             wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=4 ", deadline, start=begin)
             print("PASS: WolfFiles deleted hello.txt in a WolfFS transaction")
             begin = len(output)
-            # The selection is on settings.conf now: Up to notes/.
-            qmp.keys("up", "ret", "e")
+            # The selection is on settings.conf now: skip system/ to notes/.
+            qmp.keys("up", "up", "ret", "e")
             wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=8 state=open\r\n", deadline, start=begin)
             print("PASS: E in WolfFiles opened notes/today.txt in WolfEditor")
             begin = len(output)
@@ -1588,6 +1631,11 @@ def main() -> int:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if qmp:
+                qmp.stream.close()
+                qmp.sock.close()
+            elif host:
+                host.close()
         text = bytes(output).decode(errors="replace")
         print(text)
         for event in qmp.events:

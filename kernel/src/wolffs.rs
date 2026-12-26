@@ -978,7 +978,7 @@ impl Volume {
     /// `entry`'s path from the root, written into `out`, which
     /// `PATH_BYTES` always fits. `None` if `out` is too short or `entry`
     /// is not one of this volume's.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-boot-volume-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
     pub fn path<'o>(&self, entry: &Entry, out: &'o mut [u8]) -> Option<&'o str> {
         let mut at = out.len();
         let mut current = *entry;

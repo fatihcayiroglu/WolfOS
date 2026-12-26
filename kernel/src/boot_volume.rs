@@ -18,7 +18,7 @@
 //! the last block), loads the record, measures both slot images by
 //! streaming them through SHA-256, asks `boot_slots::decide` with the
 //! signature check, and writes the new record, if the decision has one,
-//! before returning. A slot that cannot be read or laid out is simply
+//! and makes it durable before returning. A slot that cannot be read or laid out is simply
 //! unmeasured, so the signature check refuses it and the other slot or
 //! Recovery is chosen. Nothing here trusts the GPT for authenticity: its
 //! CRCs detect damage, the signature decides what may start.
@@ -26,14 +26,15 @@
 //! `install_update` writes a new system image into the inactive slot
 //! (WolfUpdate's disk step). It checks the policy and that a trusted key
 //! signed the manifest before writing anything, records the inactive slot
-//! as Empty, writes the header and the image while measuring it, reads the
-//! slot back and verifies it exactly as boot would, and only then stores
+//! as Empty and flushes the record, writes the header and the image while
+//! measuring it, flushes the complete image, reads the slot back and verifies it exactly as boot would, and only then stores
 //! the record that stages it. A failure or power loss at any write leaves
 //! a record that never names a partly written or unverified image, so the
 //! confirmed slot still starts.
 //!
-//! `confirm_started` stores the record that marks the slot the running
-//! system started from as Good and raises the anti-rollback floor.
+//! A pending attempt can be copied into a caller-owned buffer and verified
+//! against its durable record. Confirmation requires that attempt's identity
+//! and remeasures the slot before marking it Good and advancing the floor.
 //!
 //! No allocation: the caller supplies one scratch block.
 
@@ -49,11 +50,11 @@ use crate::boot_image_check::{
     TRUSTED_IMAGE_KEYS,
 };
 use crate::boot_slots::{self as slots, Decision, RECORD_BYTES, Record};
-// Only the update installer, which no stage runs yet, names these.
-#[cfg(test)]
+// Only the host and isolated NVMe update installer use these.
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 use crate::boot_image_check::{self as image_check, ImageRefusal, Measurement, SystemImageManifest};
-#[cfg(test)]
-use crate::boot_slots::{Manifest, PolicyError, Slot};
+#[cfg(any(test, feature = "nvme-update-smoke"))]
+use crate::boot_slots::{Manifest, PolicyError, Slot, SlotState};
 
 pub trait BlockDevice {
     /// Bytes per block: 512 or 4096.
@@ -63,6 +64,9 @@ pub trait BlockDevice {
     fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError>;
     /// Write exactly one block.
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError>;
+    /// Persist all prior successful writes before permitting later writes
+    /// to publish any references to them. No default no-op on real disks.
+    fn flush(&mut self) -> Result<(), IoError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +213,7 @@ pub enum VolumeError {
     RecordIo,
     /// Neither record copy is valid.
     NoRecord,
-    /// The new record could not be written: start nothing.
+    /// The new record could not be durably stored: start nothing.
     RecordWrite,
     Scratch,
 }
@@ -457,12 +461,14 @@ pub fn store_record(
     if layout.record.blocks() < 2 {
         return Err(VolumeError::RecordTooSmall);
     }
+    if loaded_from > 1 { return Err(VolumeError::RecordWrite); }
     let block = &mut scratch[..size];
     block.fill(0);
     block[..RECORD_BYTES].copy_from_slice(&slots::encode(record));
     let target = slots::write_target(loaded_from) as u64;
     dev.write(layout.record.first + target, block)
-        .map_err(|_| VolumeError::RecordWrite)
+        .map_err(|_| VolumeError::RecordWrite)?;
+    dev.flush().map_err(|_| VolumeError::RecordWrite)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,7 +486,20 @@ pub fn read_slot(
     scratch: &mut [u8],
     slot: Extent,
 ) -> Result<SlotEvidence, SlotReadError> {
-    let size = dev.block_size();
+    read_slot_into(dev, scratch, slot, None)
+}
+
+/// The measurement covers exactly the bytes copied into the destination.
+fn read_slot_into(
+    dev: &mut impl BlockDevice,
+    scratch: &mut [u8],
+    slot: Extent,
+    mut destination: Option<&mut [u8]>,
+) -> Result<SlotEvidence, SlotReadError> {
+    let size = check_block_size(dev, scratch).map_err(|_| SlotReadError::Io)?;
+    if slot.first >= slot.last || slot.last >= dev.blocks() {
+        return Err(SlotReadError::TooLong);
+    }
     let block = &mut scratch[..size];
     dev.read(slot.first, block).map_err(|_| SlotReadError::Io)?;
     if block[0..4] != SLOT_MAGIC {
@@ -508,7 +527,7 @@ pub fn read_slot(
     // compares it, and the digest, with what is measured here.
     let image_len = u64_at(&signed.manifest, 13);
     let room = (slot.blocks() - 1).saturating_mul(size as u64);
-    if image_len > room {
+    if image_len > room || destination.as_ref().is_some_and(|out| image_len > out.len() as u64) {
         return Err(SlotReadError::TooLong);
     }
     let mut measure = Measure::new();
@@ -518,7 +537,13 @@ pub fn read_slot(
         let block = &mut scratch[..size];
         dev.read(lba, block).map_err(|_| SlotReadError::Io)?;
         let take = left.min(size as u64) as usize;
-        measure.update(&block[..take]);
+        if let Some(out) = destination.as_deref_mut() {
+            let offset = (image_len - left) as usize;
+            out[offset..offset + take].copy_from_slice(&block[..take]);
+            measure.update(&out[offset..offset + take]);
+        } else {
+            measure.update(&block[..take]);
+        }
         left -= take as u64;
         lba += 1;
     }
@@ -572,14 +597,14 @@ pub(crate) fn prepare_boot_with_keys(
 
 /// Where an update's image bytes come from (a download buffer, another
 /// disk, a package).
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub trait ImageSource {
     /// Fill `out` with the image bytes that start at `offset`.
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), IoError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub enum UpdateError {
     Volume(VolumeError),
     /// Refused by the slot policy (rollback, unconfirmed active slot,
@@ -593,6 +618,8 @@ pub enum UpdateError {
     Source,
     /// A slot block could not be written; the slot stays recorded as Empty.
     SlotWrite,
+    /// The complete image could not be made durable; do not publish it.
+    SlotFlush,
     /// What was written, or read back, is not the signed image; the slot
     /// stays recorded as Empty.
     Mismatch(ImageRefusal),
@@ -603,13 +630,13 @@ pub enum UpdateError {
 /// The slot that now holds the update and the record that stages it,
 /// already stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub struct Installed {
     pub slot: Slot,
     pub record: Record,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 const fn slot_index(slot: Slot) -> usize {
     match slot {
         Slot::A => 0,
@@ -619,7 +646,7 @@ const fn slot_index(slot: Slot) -> usize {
 
 /// The production path: only provisioned keys may sign an update, so
 /// with none provisioned every update is refused before any write.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn install_update(
     dev: &mut impl BlockDevice,
     scratch: &mut [u8],
@@ -629,7 +656,7 @@ pub fn install_update(
     install_update_with_keys(dev, scratch, &TRUSTED_IMAGE_KEYS, signed, source)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub(crate) fn install_update_with_keys(
     dev: &mut impl BlockDevice,
     scratch: &mut [u8],
@@ -700,7 +727,10 @@ pub(crate) fn install_update_with_keys(
         return Err(UpdateError::Mismatch(ImageRefusal::DigestMismatch));
     }
 
-    // 3. Read the slot back and verify it exactly as boot will.
+    // 3. Make all image bytes durable before the staging record can
+    // reach the disk, including on controllers with a volatile cache.
+    dev.flush().map_err(|_| UpdateError::SlotFlush)?;
+    // Read the slot back and verify it exactly as boot will.
     let evidence = read_slot(dev, scratch, extent).map_err(UpdateError::ReadBack)?;
     image_check::verify(keys, &claimed, Some(&evidence)).map_err(UpdateError::Mismatch)?;
 
@@ -712,28 +742,116 @@ pub(crate) fn install_update_with_keys(
     })
 }
 
+/// Trusted boot handoff identity, not an authorization token exposed to
+/// applications. Only the isolated fixture recreates it across QEMU boots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
-pub enum ConfirmError {
-    Volume(VolumeError),
-    /// `slot` is not the active, Pending slot; nothing was written.
-    Policy(PolicyError),
+#[cfg(any(test, feature = "nvme-update-smoke"))]
+pub struct BootAttempt {
+    layout: Layout,
+    record: Record,
 }
 
-/// The system started from `slot` has proven itself: store the record in
-/// which that slot is Good and the anti-rollback floor rises to its
-/// version. Until this write lands, the slot stays Pending and keeps
-/// spending its tries, so a power loss here only means one more boot
-/// before it is confirmed.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
+impl BootAttempt {
+    #[cfg(feature = "nvme-update-smoke")]
+    pub(crate) fn simulated_fixture(layout: Layout, expected_record: Record) -> Self {
+        Self { layout, record: expected_record }
+    }
+
+    fn validate(&self, layout: Layout, record: Record) -> Result<(), ConfirmError> {
+        if self.layout != layout || self.record != record {
+            return Err(ConfirmError::StaleAttempt);
+        }
+        let slot = record.slot(record.active);
+        // Staging alone is not a boot. At least one try must be spent,
+        // including the last attempt (zero tries left).
+        if !matches!(slot.state, SlotState::Pending { tries } if tries < slots::DEFAULT_TRIES)
+            || slot.manifest.version < record.floor
+        {
+            return Err(ConfirmError::Policy(PolicyError::NotPendingActive));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
+pub enum ConfirmError {
+    Volume(VolumeError),
+    Policy(PolicyError),
+    StaleAttempt,
+    Read(SlotReadError),
+    Untrusted(ImageRefusal),
+}
+
+/// Copy a pending attempt into caller-owned, non-executable storage.
+/// No receipt or partial image can escape on failure. This is a data
+/// handoff proof, not an executable image loader or health attestation.
+#[cfg(any(test, feature = "nvme-update-smoke"))]
+pub(crate) fn copy_attempt_with_keys(
+    dev: &mut impl BlockDevice,
+    scratch: &mut [u8],
+    keys: &[ImageKey],
+    prepared: &Prepared,
+    out: &mut [u8],
+) -> Result<(BootAttempt, usize), ConfirmError> {
+    out.fill(0);
+    let result = (|| {
+        let Decision::Boot { slot, record: Some(record), .. } = prepared.decision else {
+            return Err(ConfirmError::Policy(PolicyError::NotPendingActive));
+        };
+        if slot != record.active {
+            return Err(ConfirmError::Policy(PolicyError::NotPendingActive));
+        }
+        let attempt = BootAttempt { layout: prepared.layout, record };
+        let layout = find_layout(dev, scratch).map_err(ConfirmError::Volume)?;
+        let (current, _) = load_record(dev, scratch, &layout).map_err(ConfirmError::Volume)?;
+        attempt.validate(layout, current)?;
+        let evidence = read_slot_into(dev, scratch, layout.slots[slot_index(slot)], Some(out))
+            .map_err(ConfirmError::Read)?;
+        let manifest = image_check::verify(keys, &record.slot(slot).manifest, Some(&evidence))
+            .map_err(ConfirmError::Untrusted)?;
+        // Do not issue a receipt if the durable metadata changed during IO.
+        let layout_after = find_layout(dev, scratch).map_err(ConfirmError::Volume)?;
+        let (current_after, _) = load_record(dev, scratch, &layout_after).map_err(ConfirmError::Volume)?;
+        attempt.validate(layout_after, current_after)?;
+        Ok((attempt, manifest.image_len as usize))
+    })();
+    if result.is_err() { out.fill(0); }
+    result
+}
+
+/// Production trust path: no provisioned key means no confirmation.
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn confirm_started(
     dev: &mut impl BlockDevice,
     scratch: &mut [u8],
-    slot: Slot,
+    attempt: &BootAttempt,
+) -> Result<Record, ConfirmError> {
+    confirm_started_with_keys(dev, scratch, &TRUSTED_IMAGE_KEYS, attempt)
+}
+
+/// Health must come from the trusted running system, not merely a disk
+/// slot number. Reject stale receipts and reverify the image before the
+/// floor rises. The caller must hold exclusive boot-volume ownership.
+#[cfg(any(test, feature = "nvme-update-smoke"))]
+pub(crate) fn confirm_started_with_keys(
+    dev: &mut impl BlockDevice,
+    scratch: &mut [u8],
+    keys: &[ImageKey],
+    attempt: &BootAttempt,
 ) -> Result<Record, ConfirmError> {
     let layout = find_layout(dev, scratch).map_err(ConfirmError::Volume)?;
-    let (record, loaded_from) = load_record(dev, scratch, &layout).map_err(ConfirmError::Volume)?;
+    let (record, _) = load_record(dev, scratch, &layout).map_err(ConfirmError::Volume)?;
+    attempt.validate(layout, record)?;
+    let slot = record.active;
     let next = slots::confirm(&record, slot).map_err(ConfirmError::Policy)?;
+    let evidence = read_slot(dev, scratch, layout.slots[slot_index(slot)]).map_err(ConfirmError::Read)?;
+    image_check::verify(keys, &record.slot(slot).manifest, Some(&evidence))
+        .map_err(ConfirmError::Untrusted)?;
+    let layout_after = find_layout(dev, scratch).map_err(ConfirmError::Volume)?;
+    let (current, loaded_from) = load_record(dev, scratch, &layout_after).map_err(ConfirmError::Volume)?;
+    attempt.validate(layout_after, current)?;
     store_record(dev, scratch, &layout, &next, loaded_from).map_err(ConfirmError::Volume)?;
     Ok(next)
 }
@@ -801,6 +919,8 @@ mod tests {
             self.bytes[at..at + self.size].copy_from_slice(block);
             Ok(())
         }
+        // This test disk has no volatile cache.
+        fn flush(&mut self) -> Result<(), IoError> { Ok(()) }
     }
 
     fn entry(type_guid: [u8; 16], extent: Extent) -> [u8; 128] {
@@ -1308,6 +1428,21 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_records_at_the_same_generation_enter_recovery_without_writes() {
+        let mut disk = disk();
+        let (mut record, _) = reload(&mut disk);
+        let original = slots::encode(&record);
+        record.floor += 1;
+        let conflict = slots::encode(&record);
+        for (first, second) in [(&original, &conflict), (&conflict, &original)] {
+            put(&mut disk.bytes, RECORD.first, 0, first);
+            put(&mut disk.bytes, RECORD.first + 1, 0, second);
+            assert_eq!(prepare(&mut disk), Err(VolumeError::NoRecord));
+            assert!(disk.writes.is_empty());
+        }
+    }
+
+    #[test]
     fn a_record_that_cannot_be_read_at_all_is_an_io_failure() {
         // Reads of both record copies fail; everything else reads.
         struct Unreadable(Disk);
@@ -1327,6 +1462,7 @@ mod tests {
             fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
                 self.0.write(lba, block)
             }
+            fn flush(&mut self) -> Result<(), IoError> { self.0.flush() }
         }
         let mut unreadable = Unreadable(disk());
         let mut scratch = [0u8; 4096];
@@ -1424,6 +1560,19 @@ mod tests {
             Decision::Boot { slot, .. } => slot,
             other => panic!("{other:?}"),
         }
+    }
+
+    fn start_pending(disk: &mut Disk) -> BootAttempt {
+        disk.writes_left = None;
+        let prepared = prepare(disk).unwrap();
+        let mut scratch = [0; 4096];
+        let mut out = vec![0; 63 * BS];
+        let (attempt, _) = copy_attempt_with_keys(disk, &mut scratch, &test_keys(), &prepared, &mut out).unwrap();
+        attempt
+    }
+
+    fn confirm(disk: &mut Disk, attempt: &BootAttempt) -> Result<Record, ConfirmError> {
+        confirm_started_with_keys(disk, &mut [0; 4096], &test_keys(), attempt)
     }
 
     #[test]
@@ -1589,6 +1738,7 @@ mod tests {
                 }
                 self.0.write(lba, block)
             }
+            fn flush(&mut self) -> Result<(), IoError> { self.0.flush() }
         }
         let mut dropping = Dropping(installed_disk(), B.first + 5);
         let mut scratch = [0u8; 4096];
@@ -1608,6 +1758,72 @@ mod tests {
     }
 
     #[test]
+    fn the_three_update_durability_barriers_fail_closed_on_power_loss() {
+        // A controller whose writes are only in a volatile cache until
+        // the corresponding flush succeeds. A failed barrier loses all
+        // outstanding writes on power loss, even if the reads saw them.
+        struct Cached {
+            volatile: Disk,
+            durable: Vec<u8>,
+            flushes: usize,
+            fail_at: usize,
+        }
+        impl BlockDevice for Cached {
+            fn block_size(&self) -> usize { self.volatile.block_size() }
+            fn blocks(&self) -> u64 { self.volatile.blocks() }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+                self.volatile.read(lba, block)
+            }
+            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+                self.volatile.write(lba, block)
+            }
+            fn flush(&mut self) -> Result<(), IoError> {
+                self.flushes += 1;
+                if self.flushes == self.fail_at { return Err(IoError); }
+                self.durable.copy_from_slice(&self.volatile.bytes);
+                Ok(())
+            }
+        }
+        let new = image(9, 1000);
+        let signed = signed(&new, 9, 41, 1);
+        for fail_at in 1..=4 {
+            let disk = installed_disk();
+            let prior = disk.bytes.clone();
+            let mut dev = Cached { durable: prior.clone(), volatile: disk, flushes: 0, fail_at };
+            let mut scratch = [0;4096];
+            let result = install_update_with_keys(&mut dev, &mut scratch, &test_keys(), &signed, &mut source(&new));
+            match fail_at {
+                1 => {
+                    assert_eq!(result, Err(UpdateError::Volume(VolumeError::RecordWrite)));
+                    assert_eq!(dev.volatile.writes.len(), 1);
+                    assert_eq!(dev.durable, prior);
+                }
+                2 => {
+                    assert_eq!(result, Err(UpdateError::SlotFlush));
+                    assert_eq!(dev.volatile.writes.len(), 4); // clear, header, two data blocks
+                }
+                3 => {
+                    assert_eq!(result, Err(UpdateError::Volume(VolumeError::RecordWrite)));
+                    assert_eq!(dev.volatile.writes.len(), 5);
+                }
+                _ => assert!(result.is_ok()),
+            }
+            assert_eq!(dev.flushes, fail_at.min(3));
+            // Pull power and discard the cache. No failure can cause the
+            // staged slot to become visible before its contents are durable.
+            dev.volatile.bytes = dev.durable;
+            if fail_at <= 3 {
+                if fail_at != 1 {
+                    assert_eq!(reload(&mut dev.volatile).0.slot(Slot::B).state, SlotState::Empty);
+                }
+                assert_eq!(boots(&mut dev.volatile), Slot::A);
+            } else {
+                assert_eq!(boots(&mut dev.volatile), Slot::B);
+            }
+        }
+    }
+
+    #[test]
     fn an_image_that_fills_the_slot_exactly_installs() {
         let new = image(9, 63 * BS);
         let mut disk = installed_disk();
@@ -1621,9 +1837,8 @@ mod tests {
         let mut disk = installed_disk();
         let v9 = image(9, 1000);
         update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
-        assert_eq!(boots(&mut disk), Slot::B);
-        let mut scratch = [0u8; 4096];
-        let confirmed = confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+        let attempt = start_pending(&mut disk);
+        let confirmed = confirm(&mut disk, &attempt).unwrap();
         assert_eq!(confirmed.slot(Slot::B).state, SlotState::Good);
         assert_eq!(reload(&mut disk).0, confirmed);
         assert_eq!(reload(&mut disk).0.floor, 9);
@@ -1647,8 +1862,8 @@ mod tests {
             let mut disk = installed_disk();
             let v9 = image(9, 1000);
             update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
-            let mut scratch = [0u8; 4096];
-            confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+            let attempt = start_pending(&mut disk);
+            confirm(&mut disk, &attempt).unwrap();
             disk.writes.clear();
             disk
         };
@@ -1681,42 +1896,72 @@ mod tests {
         let v9 = image(9, 1000);
         update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
         let mut scratch = [0u8; 4096];
-        // Not yet started: still confirmable (Pending, active), but A is not.
+        let layout = find_layout(&mut disk, &mut scratch).unwrap();
+        let staged = reload(&mut disk).0;
         disk.writes.clear();
-        assert_eq!(
-            confirm_started(&mut disk, &mut scratch, Slot::A),
-            Err(ConfirmError::Policy(PolicyError::NotPendingActive))
-        );
+        // Staged, but no attempt has spent a try. Even a reconstructed
+        // identity must fail, as must a wrong active slot.
+        let unstarted = BootAttempt { layout, record: staged };
+        assert_eq!(confirm(&mut disk, &unstarted),
+            Err(ConfirmError::Policy(PolicyError::NotPendingActive)));
+        let mut wrong = unstarted;
+        wrong.record.active = Slot::A;
+        assert_eq!(confirm(&mut disk, &wrong), Err(ConfirmError::StaleAttempt));
         assert!(disk.writes.is_empty());
-        // Started once, then the confirmation write is lost.
-        assert_eq!(boots(&mut disk), Slot::B);
+
+        let attempt = start_pending(&mut disk);
         let started = reload(&mut disk).0;
         assert_eq!(started.slot(Slot::B).state, SlotState::Pending { tries: 2 });
+        assert_eq!(confirm_started(&mut disk, &mut scratch, &attempt),
+            Err(ConfirmError::Untrusted(ImageRefusal::UnknownKey)));
         disk.writes_left = Some(0);
-        assert_eq!(
-            confirm_started(&mut disk, &mut scratch, Slot::B),
-            Err(ConfirmError::Volume(VolumeError::RecordWrite))
-        );
+        assert_eq!(confirm(&mut disk, &attempt),
+            Err(ConfirmError::Volume(VolumeError::RecordWrite)));
         assert_eq!(reload(&mut disk).0, started);
-        // The next boot still starts B and spends one more try.
-        assert_eq!(boots(&mut disk), Slot::B);
-        assert_eq!(
-            reload(&mut disk).0.slot(Slot::B).state,
-            SlotState::Pending { tries: 1 }
-        );
-        let confirmed = confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+        let retry = start_pending(&mut disk);
+        assert_eq!(reload(&mut disk).0.slot(Slot::B).state, SlotState::Pending { tries: 1 });
+        disk.writes.clear();
+        assert_eq!(confirm(&mut disk, &attempt), Err(ConfirmError::StaleAttempt));
+        assert!(disk.writes.is_empty());
+        let confirmed = confirm(&mut disk, &retry).unwrap();
         assert_eq!(confirmed.slot(Slot::B).state, SlotState::Good);
         assert_eq!(confirmed.floor, 9);
         assert_eq!(reload(&mut disk).0, confirmed);
-        // Confirmed already: a second confirmation is refused and writes nothing.
         disk.writes.clear();
-        assert_eq!(
-            confirm_started(&mut disk, &mut scratch, Slot::B),
-            Err(ConfirmError::Policy(PolicyError::NotPendingActive))
-        );
-        assert!(disk.writes.is_empty());
-        // A Good active slot keeps starting without writing a new record.
+        assert_eq!(confirm(&mut disk, &retry), Err(ConfirmError::StaleAttempt));
         assert_eq!(boots(&mut disk), Slot::B);
         assert!(disk.writes.is_empty());
+    }
+
+    #[test]
+    fn copied_image_is_exact_and_every_refusal_clears_the_buffer() {
+        let mut disk = installed_disk();
+        let new = image(9, 1003);
+        update(&mut disk, &signed(&new, 9, 41, 1), &mut source(&new)).unwrap();
+        let prepared = prepare(&mut disk).unwrap();
+        let mut scratch = [0; 4096];
+        let mut out = [0x55; 1024];
+        let (attempt, n) = copy_attempt_with_keys(&mut disk, &mut scratch, &test_keys(), &prepared, &mut out).unwrap();
+        assert_eq!(n, new.len());
+        assert_eq!(&out[..n], &new);
+        assert!(out[n..].iter().all(|b| *b == 0));
+        let mut short = [0x55; 1002];
+        assert_eq!(copy_attempt_with_keys(&mut disk, &mut scratch, &test_keys(), &prepared, &mut short),
+            Err(ConfirmError::Read(SlotReadError::TooLong)));
+        assert!(short.iter().all(|b| *b == 0));
+
+        disk.writes.clear();
+        disk.fail_read = Some(B.first + 2);
+        assert_eq!(copy_attempt_with_keys(&mut disk, &mut scratch, &test_keys(), &prepared, &mut out),
+            Err(ConfirmError::Read(SlotReadError::Io)));
+        assert!(out.iter().all(|b| *b == 0));
+        disk.fail_read = None;
+        disk.bytes[(B.first as usize + 1) * BS + 10] ^= 1;
+        assert_eq!(copy_attempt_with_keys(&mut disk, &mut scratch, &test_keys(), &prepared, &mut out),
+            Err(ConfirmError::Untrusted(ImageRefusal::DigestMismatch)));
+        assert!(out.iter().all(|b| *b == 0));
+        assert_eq!(confirm(&mut disk, &attempt), Err(ConfirmError::Untrusted(ImageRefusal::DigestMismatch)));
+        assert!(disk.writes.is_empty());
+        assert_eq!(reload(&mut disk).0.floor, 7);
     }
 }

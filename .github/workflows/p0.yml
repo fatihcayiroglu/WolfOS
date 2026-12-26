@@ -362,6 +362,8 @@ jobs:
         run: make nvme-msix-ap-smoke
       - name: A/B boot decision on a real disk; the NVMe driver core reads a GPT boot volume, both images are measured and, with no provisioned keys, refused (Recovery, nothing written)
         run: make nvme-boot-volume-smoke
+      - name: Isolated signed NVMe update using a test-only key; stage, attempt, simulated confirmation and corrupted-image fallback; exact disk comparison
+        run: make nvme-update-smoke
       - name: WolfFS on the NVMe namespace across fourteen boots; power cut at chosen writes (garbage, half and whole writes, a rename's superblock, directory and WIDE seals) leaves exactly the old or the new state; boot 8 uses it through the VFS /data/ mount, 9-11 grow a tree, 12-14 a directory past 64 entries; host reads the disk image itself
         run: make nvme-wolffs-smoke
       - name: NVMe driver behind an Intel VT-d domain with least-privilege mappings; DMA to unmapped RAM and to a revoked buffer refused with the controller's source-id
