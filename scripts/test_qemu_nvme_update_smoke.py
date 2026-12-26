@@ -28,6 +28,16 @@ class UpdateProofTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_trace(log,exitcode,"stage")
 
+    def test_attempt_requires_exact_single_copy_evidence(self):
+        exact = "WOLFOS_UPDATE_OK phase=attempt reads=99 writes=1 flushes=1 production_keys=0 test_key=1\n"
+        handoff = "WOLFOS_UPDATE_HANDOFF_OK bytes=5003 generation=3 executed=0\n"
+        validate_trace(handoff + exact, 33, "attempt")
+        for log in (exact, handoff * 2 + exact, handoff.replace("5003", "5002") + exact,
+                    handoff.replace("executed=0", "executed=1") + exact,
+                    handoff.replace("generation=3", "generation=2") + exact):
+            with self.assertRaises(ValueError):
+                validate_trace(log, 33, "attempt")
+
 
 if __name__ == "__main__":
     unittest.main()

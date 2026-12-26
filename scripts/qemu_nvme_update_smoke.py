@@ -81,6 +81,11 @@ def validate_trace(log, returncode, phase):
     if len(rows) != 1 or rows[0][0] != phase or int(rows[0][1]) == 0 or tuple(map(int, rows[0][2:])) != expected:
         raise ValueError(f"wrong update evidence: {rows}\n{log}")
 
+    handoffs = re.findall(r"(?m)^WOLFOS_UPDATE_HANDOFF_OK[^\r\n]*", log)
+    expected_handoff = ["WOLFOS_UPDATE_HANDOFF_OK bytes=5003 generation=3 executed=0"] if phase == "attempt" else []
+    if handoffs != expected_handoff:
+        raise ValueError(f"wrong authenticated handoff evidence: {handoffs}\n{log}")
+
 
 def boot(iso, path, phase):
     before = path.read_bytes()
@@ -121,7 +126,7 @@ def main():
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"FAIL: {error}")
         return 1
-    print("PASS: five QEMU boots, signed stage/attempt/simulated confirmation and corrupted-image fallback; production trust empty")
+    print("PASS: five QEMU boots, signed stage/verified byte handoff/simulated confirmation and corrupted-image fallback; production trust empty")
     return 0
 
 

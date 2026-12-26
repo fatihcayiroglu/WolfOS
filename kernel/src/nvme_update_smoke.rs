@@ -3,9 +3,9 @@
 //! private seed is public. Only this feature may use it. No production
 //! DMA, boot-image execution or health confirmation is claimed here.
 use limine::memmap::Entry;
-use crate::boot_image_check::{self as image_check, ImageKey, ImageRefusal, SignedImage, TRUSTED_IMAGE_KEYS};
-use crate::boot_slots::{Decision, Refusal, Slot, SlotState};
-use crate::boot_volume::{self, BlockDevice, Extent, ImageSource, IoError, UpdateError};
+use crate::boot_image_check::{self as image_check, ImageKey, ImageRefusal, SignedImage, SystemImageManifest, TRUSTED_IMAGE_KEYS};
+use crate::boot_slots::{Decision, Manifest, Record, Refusal, Slot, SlotRecord, SlotState};
+use crate::boot_volume::{self, BlockDevice, BootAttempt, ConfirmError, Extent, ImageSource, IoError, UpdateError};
 use crate::nvme_driver_smoke::{self, Frames, Writable};
 
 const BLOCKS: u64 = 2304;
@@ -111,20 +111,46 @@ fn check_disk(dev: &mut Writable<'_>, scratch: &mut [u8]) -> Result<&'static str
             if dev.writes != 1 || dev.flushes != 1 { return Err("prepare_durability"); }
             match boot.decision {
                 Decision::Boot { slot: Slot::B, record: Some(next), fallback_from: None }
-                    if next.generation == 3 && next.slot(Slot::B).state == (SlotState::Pending { tries: 2 }) => Ok("attempt"),
+                    if next.generation == 3 && next.slot(Slot::B).state == (SlotState::Pending { tries: 2 }) => {
+                    let mut loaded = [0u8; UPDATE_LEN as usize];
+                    let (_, len) = boot_volume::copy_attempt_with_keys(dev, scratch, &[KEY], &boot, &mut loaded)
+                        .map_err(|_| "handoff")?;
+                    if len != loaded.len() || loaded.iter().enumerate().any(|(i, &byte)| {
+                        let at = i as u64;
+                        byte != (at * 17 + (at >> 8) + 8) as u8
+                    }) || dev.writes != 1 || dev.flushes != 1 {
+                        return Err("handoff_evidence");
+                    }
+                    crate::serial::write_fmt(format_args!("WOLFOS_UPDATE_HANDOFF_OK bytes={len} generation=3 executed=0\n"));
+                    Ok("attempt")
+                },
                 Decision::Boot { slot: Slot::A, record: Some(next), fallback_from: Some((Slot::B, Refusal::ImageRejected)) }
                     if next.generation == 3 && next.slot(Slot::B).state == SlotState::Bad => Ok("fallback"),
                 _ => Err("prepare_decision"),
             }
         }
         (3, Slot::B, SlotState::Pending { tries: 2 }, 7) => {
-            // Only a test boot decision, not execution of the installed bytes.
-            // Recheck the staged signature and digest before simulating health.
-            let b = boot_volume::read_slot(dev, scratch, B).map_err(|_| "slot_b")?;
-            if image_check::verify(&[KEY], &record.slot(Slot::B).manifest, Some(&b)).is_err() {
-                return Err("confirm_untrusted");
-            }
-            let next = boot_volume::confirm_started(dev, scratch, Slot::B).map_err(|_| "confirm")?;
+            // Only a simulation of the trusted handoff across fixture
+            // boots. Reconstruct the expected generation and signed
+            // manifests, not an identity copied from the current record.
+            let old = SystemImageManifest::parse(&a.signed.manifest).map_err(|_| "old_manifest")?;
+            let new = SystemImageManifest::parse(&UPDATE.manifest).map_err(|_| "new_manifest")?;
+            let expected = Record {
+                generation: 3, active: Slot::B, floor: 7,
+                slots: [
+                    SlotRecord { state: SlotState::Good, manifest: Manifest { version: 7, digest: old.image_sha256 } },
+                    SlotRecord { state: SlotState::Pending { tries: 2 }, manifest: Manifest { version: 8, digest: new.image_sha256 } },
+                ],
+            };
+            let receipt = BootAttempt::simulated_fixture(layout, expected);
+            let mut previous = expected;
+            previous.generation = 2;
+            let stale = BootAttempt::simulated_fixture(layout, previous);
+            if boot_volume::confirm_started_with_keys(dev, scratch, &[KEY], &stale) != Err(ConfirmError::StaleAttempt)
+                || boot_volume::confirm_started(dev, scratch, &receipt) != Err(ConfirmError::Untrusted(ImageRefusal::UnknownKey))
+                || dev.writes != 0 || dev.flushes != 0
+            { return Err("confirmation_not_closed"); }
+            let next = boot_volume::confirm_started_with_keys(dev, scratch, &[KEY], &receipt).map_err(|_| "confirm")?;
             if next.generation != 4 || next.floor != 8 || next.slot(Slot::B).state != SlotState::Good
                 || dev.writes != 1 || dev.flushes != 1
             { return Err("confirm_evidence"); }
