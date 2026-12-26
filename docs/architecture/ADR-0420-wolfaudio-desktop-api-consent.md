@@ -33,6 +33,8 @@ WolfSettings persists master output volume (0–100, five-point steps)
 and mute alongside existing layout/speed, preserving legacy files.
 The mixer scales an owned copy using signed arithmetic including
 -32768, with mute producing zero; the user's buffer is unchanged.
+The enlarged WolfSettings terminal is opened in place off the boot
+stack, retaining the existing 32 KiB per-function stack gate.
 The display explicitly says no admitted device. Only volume and mute
 are saved; never microphone consent.
 

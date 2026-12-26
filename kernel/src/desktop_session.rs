@@ -628,6 +628,8 @@ struct Buffers {
 
 /// WolfTerminal's window, opened in place (ADR-0333).
 static mut TERMINAL_WINDOW: desk::Term = desk::Term::closed(crate::hid_keymap::Layout::TurkishQ);
+/// WolfSettings has extra sound controls; open it in place, too.
+static mut SETTINGS_WINDOW: desk::SettingsWindow = desk::SettingsWindow::closed(crate::hid_keymap::Layout::Us);
 /// WolfEditor's window and text (ADR-0336), opened in place.
 static mut EDITOR_WINDOW: desk::EditorWindow = desk::EditorWindow::closed(crate::hid_keymap::Layout::TurkishQ);
 static mut WOLF_EDITOR: Editor = Editor::new();
@@ -989,6 +991,8 @@ pub fn run(boot: Boot) -> ! {
         monitor_frame: &mut buffers.monitor_frame,
         settings: &mut buffers.settings,
         settings_frame: &mut buffers.settings_frame,
+        // SAFETY: BSP only, once; the desk exclusively owns its cells.
+        settings_window: unsafe { &mut *(&raw mut SETTINGS_WINDOW) },
         taskbar: &mut buffers.taskbar,
         launcher: &mut buffers.launcher,
         // SAFETY: boot CPU only, once; nothing else refers to these.

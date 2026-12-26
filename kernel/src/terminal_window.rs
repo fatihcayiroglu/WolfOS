@@ -832,6 +832,8 @@ pub mod desk {
         pub monitor_frame: &'a mut [u32],
         pub settings: &'a mut [u32],
         pub settings_frame: &'a mut [u32],
+        /// WolfSettings grew; keep its cells off the boot stack as well.
+        pub settings_window: &'a mut SettingsWindow,
         pub taskbar: &'a mut [u32],
         pub launcher: &'a mut [u32],
         /// WolfTerminal's window, tens of KiB: the caller keeps it off the
@@ -887,7 +889,7 @@ pub mod desk {
         status: Status,
         term: &'a mut Term,
         monitor: Monitor,
-        settings_window: SettingsWindow,
+        settings_window: &'a mut SettingsWindow,
         files_window: FilesWindow,
         files: &'a mut Files<'static>,
         /// Files read in WolfFiles so far, and the last one's size.
@@ -1293,6 +1295,7 @@ pub mod desk {
                 monitor_frame,
                 settings,
                 settings_frame,
+                settings_window,
                 taskbar: bar,
                 launcher: menu_pixels,
                 terminal_window,
@@ -1356,8 +1359,10 @@ pub mod desk {
             let (sw, sh) = SETTINGS_FRAME;
             let (ex, ey) = (((width - sw) / 2) as i32 + 40, (BELOW_STATUS + work / 4) as i32);
             desktop.add_editable(SETTINGS_ID + FRAME, ex, ey, sw, sh, settings_frame, true)?;
-            let settings_window =
-                SettingsWindow::open(&mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, settings, Layout::Us)?;
+            settings_window.open_in_place(
+                &mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, settings,
+                Layout::Us, SETTINGS_COLS, SETTINGS_ROWS,
+            )?;
             desktop.set_hidden(SETTINGS_ID + FRAME, true)?;
             desktop.set_hidden(SETTINGS_ID, true)?;
             // WolfFiles starts closed too, at the left of the work area.
@@ -3362,6 +3367,7 @@ pub mod desk {
             monitor_frame: Vec<u32>,
             settings: Vec<u32>,
             settings_frame: Vec<u32>,
+            settings_window: Box<SettingsWindow>,
             taskbar: Vec<u32>,
             launcher: Vec<u32>,
             terminal_window: Box<Term>,
@@ -3389,6 +3395,7 @@ pub mod desk {
                 monitor_frame: vec![0; MONITOR_FRAME_PIXELS],
                 settings: vec![0; SETTINGS_PIXELS],
                 settings_frame: vec![0; SETTINGS_FRAME_PIXELS],
+                settings_window: Box::new(SettingsWindow::closed(Layout::Us)),
                 taskbar: vec![0; TASKBAR_PIXELS],
                 launcher: vec![0; LAUNCHER_PIXELS],
                 terminal_window: Box::new(Term::closed(Layout::TurkishQ)),
@@ -3422,6 +3429,7 @@ pub mod desk {
                         monitor_frame: &mut $b.monitor_frame,
                         settings: &mut $b.settings,
                         settings_frame: &mut $b.settings_frame,
+                        settings_window: &mut $b.settings_window,
                         taskbar: &mut $b.taskbar,
                         launcher: &mut $b.launcher,
                         terminal_window: &mut $b.terminal_window,
