@@ -39,13 +39,14 @@ impl Viewport {
             return None;
         }
         let (w, h) = (width as u32, height as u32);
-        // Preserve the established 1024x768 boot desktop/pointer contract.
-        // The other accepted modes use the largest bounded aspect-fit canvas.
-        if (w, h) == (1024, 768) {
+        // Preserve the established default BIOS and UEFI boot desktop/pointer
+        // contracts, including the unscaled surrounding area. Other modes
+        // use the largest bounded aspect-fit canvas.
+        if matches!((w, h), (1024, 768) | (1280, 800)) {
             return Some(Self {
                 logical_width: 800,
                 logical_height: 600,
-                physical: Area { x: 112, y: 84, width: 800, height: 600 },
+                physical: Area { x: (w - 800) / 2, y: (h - 600) / 2, width: 800, height: 600 },
             });
         }
         let (lw, lh) = if w <= MAX_WIDTH && h <= MAX_HEIGHT {
@@ -97,15 +98,18 @@ mod tests {
 
     #[test]
     fn legacy_and_native_modes_fit_and_high_modes_keep_readable_logical_pixels() {
-        for (w,h,lw,lh) in [(640,480,640,480),(800,600,800,600),(1024,768,800,600),
+        for (w,h,lw,lh) in [(640,480,640,480),(800,600,800,600),(1024,768,800,600),(1280,800,800,600),
             (1280,720,1280,720),(1920,1080,1280,720),(2560,1440,1280,720),
             (3840,2160,1280,720),(5120,2880,1280,720),(7680,4320,1280,720)] {
             let v = Viewport::for_screen(w,h).unwrap();
             assert_eq!((v.logical_width,v.logical_height),(lw,lh));
-            if w != 1024 {
+            if (w,h) != (1024,768) && (w,h) != (1280,800) {
                 assert_eq!(v.physical,Area{x:0,y:0,width:w as u32,height:h as u32});
             }
             assert!(logical_valid(lw,lh));
+            if (w,h) == (1280,800) {
+                assert_eq!(v.physical,Area{x:240,y:100,width:800,height:600});
+            }
         }
         for (w,h) in [(639,480),(640,479),(8193,4320),(u64::MAX,1080)] {
             assert_eq!(Viewport::for_screen(w,h),None);

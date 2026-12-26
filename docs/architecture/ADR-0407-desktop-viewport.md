@@ -3,7 +3,9 @@
 The normal WolfDesktop now has a 1280x720 maximum logical canvas,
 independent of the physical framebuffer. The height fits the terminal's
 existing 64-row dirty mask. Native smaller modes stay usable; preserve
-the established 1024x768 boot's centered 800x600 compatibility contract.
+the established 1024x768 and 1280x800 boot modes' centered 800x600
+compatibility contract. The latter is also the default in newer QEMU
+firmware; the old desktop session uses unscaled pixel assertions.
 For larger modes choose an aspect-fit logical canvas, preserving the
 640x480 minimum; unusual aspect ratios use the necessary letterbox.
 The 16:9 canvas fills standard 720p, 1080p, QHD, 4K, 5K and 8K outputs
