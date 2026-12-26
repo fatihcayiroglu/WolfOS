@@ -722,7 +722,7 @@ pub mod desk {
     const MONITOR_PROCS: usize = 4;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
     pub const SETTINGS_COLS: usize = 40;
-    pub const SETTINGS_ROWS: usize = 7;
+    pub const SETTINGS_ROWS: usize = 11;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub const SETTINGS_PIXELS: usize = SettingsWindow::PIXELS;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }>;
@@ -901,6 +901,7 @@ pub mod desk {
         /// Settings written to WolfFS so far.
         settings_saves: u64,
         settings: Settings,
+        audio: wolfos_model::audio_service::Controls,
         launcher_window: LauncherWindow,
         menu: Menu,
         /// While the launcher is open: the window that had the focus.
@@ -1421,6 +1422,7 @@ pub mod desk {
                 stored: None,
                 settings_saves: 0,
                 settings: Settings::new(),
+                audio: wolfos_model::audio_service::Controls::new(),
                 launcher_window,
                 menu: Menu::new(),
                 launched_from: None,
@@ -1822,7 +1824,7 @@ pub mod desk {
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
                     let _ = delivery.and_then(|d| self.settings_window.deliver(d));
-                    match self.settings.key(code as u16, down, self.speed) {
+                    match self.settings.key(code as u16, down, self.speed, self.audio) {
                         Change::None => {}
                         Change::Selection => self.show_settings()?,
                         Change::Layout(step) => {
@@ -1833,6 +1835,14 @@ pub mod desk {
                         }
                         Change::Speed(speed) => {
                             self.speed = speed;
+                            self.store_settings()?;
+                        }
+                        Change::Volume(volume) => {
+                            self.audio.set_volume(volume);
+                            self.store_settings()?;
+                        }
+                        Change::Mute(muted) => {
+                            self.audio.set_muted(muted);
                             self.store_settings()?;
                         }
                     }
@@ -3092,7 +3102,7 @@ pub mod desk {
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
-            let n = wolf_settings::store(layout_place(self.layout), self.speed, &mut text);
+            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
             self.stored = Some(written);
             self.settings_saves += u64::from(written);
@@ -3117,8 +3127,13 @@ pub mod desk {
             if let Some(speed) = stored.speed {
                 self.speed = speed;
             }
+            if let Some(volume) = stored.volume { self.audio.set_volume(volume); }
+            if let Some(muted) = stored.muted { self.audio.set_muted(muted); }
             self.show_settings()
         }
+
+        /// Audio preferences used by the kernel-owned WolfAudio service.
+        pub const fn audio_controls(&self) -> wolfos_model::audio_service::Controls { self.audio }
 
         /// Settings written to WolfFS so far.
         pub const fn settings_saves(&self) -> u64 {
@@ -3171,7 +3186,7 @@ pub mod desk {
 
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let mut text = Line::<512>::new();
-            self.settings.text(layout_name(self.layout), self.speed, &mut |bytes| text.put(bytes));
+            self.settings.text(layout_name(self.layout), self.speed, self.audio, &mut |bytes| text.put(bytes));
             text.put(b"\r\n");
             text.put(wolf_settings::stored_note(self.stored));
             self.settings_window.write(&mut self.desktop, text.as_bytes())?;
@@ -4229,17 +4244,17 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
-            assert!(set_row(&desk, 6).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 6));
+            assert!(set_row(&desk, 10).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 10));
             assert!(!desk.files.exists(wolf_settings::FILE));
             // Each change is written at once, in one transaction.
             let before = desk.files_summary().unwrap();
             press(&mut desk, 0x4f, &mut b.screen);
-            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\n");
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\n");
             assert_eq!(desk.files_summary().unwrap().1, before.1 + 1);
-            assert!(set_row(&desk, 6).contains("Saved to WolfFS: settings.conf"));
+            assert!(set_row(&desk, 10).contains("Saved to WolfFS: settings.conf"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
-            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=2\n");
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=2\nvolume=100\nmuted=0\n");
             assert_eq!(desk.settings_saves(), 2);
             // Edited by hand in WolfEditor and saved, the file is used.
             // WolfFiles from the launcher (the pointer moves twice as far).
@@ -4259,11 +4274,41 @@ pub mod desk {
             press(&mut desk, 0x2a, &mut b.screen);
             press(&mut desk, 0x20, &mut b.screen);
             ctrl(&mut desk, KEY_S, &mut b.screen);
-            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=3\n");
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=3\nvolume=100\nmuted=0\n");
             assert_eq!(desk.speed(), 3);
             assert!(set_row(&desk, 3).contains("Pointer speed    3x"));
             // Applying it wrote nothing back.
             assert_eq!(desk.settings_saves(), 2);
+        }
+
+        #[test]
+        fn wolfsettings_audio_preferences_are_applied_and_persisted_without_a_device() {
+            let mut b = bufs();
+            b.wolf_files.write_file(wolf_settings::FILE, b"volume=40\nmuted=1\n").unwrap();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(desk.audio_controls().volume(), 40);
+            assert!(desk.audio_controls().muted());
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            assert!(set_row(&desk, 4).contains("Output volume    40%"));
+            assert!(set_row(&desk, 5).contains("Output mute      On"));
+            assert!(set_row(&desk, 7).contains("no admitted device"));
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, 0x4f, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, 0x4f, &mut b.screen);
+            assert_eq!(desk.audio_controls().volume(), 45);
+            assert!(!desk.audio_controls().muted());
+            let saved = read(&mut desk, "settings.conf");
+            assert_eq!(wolf_settings::load(&saved).volume, Some(45));
+            assert_eq!(wolf_settings::load(&saved).muted, Some(false));
+            // Restart with the bytes persisted by WolfSettings.
+            let mut next = bufs();
+            next.wolf_files.write_file(wolf_settings::FILE, &saved).unwrap();
+            let mut boot = open!(800, 600, next).unwrap();
+            boot.start(facts(), &mut next.screen).unwrap();
+            assert_eq!(boot.audio_controls(), desk.audio_controls());
         }
 
         #[test]
@@ -4302,7 +4347,7 @@ pub mod desk {
             press(&mut desk, 0x50, &mut b.screen);
             assert_eq!(desk.layout(), KeyLayout::German);
             assert!(set_row(&desk, 2).contains("Keyboard layout  German"));
-            assert_eq!(read(&mut desk, "settings.conf"), b"layout=de\nspeed=1\n");
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=de\nspeed=1\nvolume=100\nmuted=0\n");
             let status = latin5(&desk.status().row_text(0));
             assert!(status.contains("layout de"), "{status}");
             // The terminal types QWERTZ: Y's key gives z, and the dead
@@ -4323,7 +4368,7 @@ pub mod desk {
             press(&mut desk, 0x1d, &mut b.screen);
             type_line(&mut desk, b"out tr\r", &mut b.screen);
             assert_eq!(desk.layout(), KeyLayout::TurkishQ);
-            assert_eq!(read(&mut desk, "settings.conf"), b"layout=tr-q\nspeed=1\n");
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=tr-q\nspeed=1\nvolume=100\nmuted=0\n");
         }
 
         const MAXIMIZE: i32 = CLOSE + 14;

@@ -50,6 +50,11 @@ pub mod sys {
     pub const AFFINITY_GET: u64 = 60;
     pub const AFFINITY_SET: u64 = 61;
     pub const CPU: u64 = 62;
+    pub const AUDIO_STATUS: u64 = 63;
+    pub const AUDIO_OPEN: u64 = 64;
+    pub const AUDIO_WRITE: u64 = 65;
+    pub const AUDIO_READ: u64 = 66;
+    pub const AUDIO_CLOSE: u64 = 67;
 }
 
 /// A system call: the result, or a negative errno.
@@ -86,6 +91,25 @@ pub fn affinity() -> u64 { call(sys::AFFINITY_GET, 0, 0, 0) as u64 }
 pub fn set_affinity(mask: u64) -> Result<(), u64> { check(call(sys::AFFINITY_SET, 0, mask, 0)).map(|_| ()) }
 /// The CPU this program runs on now.
 pub fn cpu() -> u64 { call(sys::CPU, 0, 0, 0) as u64 }
+
+/// WolfAudio fixed format: signed 16-bit LE stereo, 48 kHz.
+pub mod audio {
+    use super::{call, check, sys};
+    pub const VOLUME_MASK: u64 = 127;
+    pub const MUTED: u64 = 256;
+    pub const OUTPUT: u64 = 512;
+    pub const INPUT: u64 = 1024;
+    pub const MIC_ALLOWED: u64 = 2048;
+    pub fn status() -> Result<u64, u64> { check(call(sys::AUDIO_STATUS, 0, 0, 0)) }
+    pub fn open(capture: bool) -> Result<u64, u64> { check(call(sys::AUDIO_OPEN, u64::from(capture), 1, 0)) }
+    pub fn write(handle: u64, pcm: &[u8]) -> Result<usize, u64> {
+        check(call(sys::AUDIO_WRITE, handle, pcm.as_ptr() as u64, pcm.len() as u64)).map(|n| n as usize)
+    }
+    pub fn read(handle: u64, pcm: &mut [u8]) -> Result<usize, u64> {
+        check(call(sys::AUDIO_READ, handle, pcm.as_mut_ptr() as u64, pcm.len() as u64)).map(|n| n as usize)
+    }
+    pub fn close(handle: u64) -> Result<(), u64> { check(call(sys::AUDIO_CLOSE, handle, 0, 0)).map(|_| ()) }
+}
 
 /// WolfTerminal output, through `core::fmt`.
 pub struct Terminal;
