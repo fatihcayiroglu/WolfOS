@@ -20,6 +20,7 @@ use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
 use wolfos_model::{wolfgpu, wolfgpu_memory};
+use wolfos_model::display_viewport::{Area as ViewArea, Viewport};
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -517,11 +518,8 @@ static mut BUFFERS: Buffers = Buffers {
 struct Shown {
     framebuffer: *mut u32,
     stride: usize,
-    /// The desktop's corner on the screen, centred.
-    x0: usize,
-    y0: usize,
-    width: u32,
-    height: u32,
+    /// Aspect-preserving mapping from logical desktop to physical pixels.
+    view: Viewport,
     /// The arrow's tip, in desktop pixels.
     pointer: (u32, u32),
     /// Whether the arrow is drawn: only with a working mouse.
@@ -531,16 +529,29 @@ struct Shown {
 impl Shown {
     /// Copy one area of the composed desktop out, the arrow over it.
     fn show(&self, screen: &[u32], (x, y, width, height): cursor::Area) {
+        let Some(area) = self.view.damage(ViewArea { x, y, width, height }) else { return };
+        let (lw, lh) = self.view.logical_size();
+        let p = self.view.physical();
         let (px, py) = self.pointer;
-        for row in y..y + height {
-            let line = (self.y0 + row as usize) * self.stride + self.x0;
-            for col in x..x + width {
-                let beneath = screen[(row * self.width + col) as usize];
-                let pixel = if self.arrow { cursor::shown(px, py, col, row, beneath) } else { beneath };
-                // SAFETY: `open` checked that the desktop at (x0, y0) lies
-                // inside the mapped, 4-byte aligned framebuffer, and every
-                // area shown lies inside the desktop.
+        // The inverse map is one division per row and an integer stepping
+        // accumulator per column, not a division for every physical pixel.
+        let numerator = (area.x - p.x) * lw;
+        let (start, rem) = (numerator / p.width, numerator % p.width);
+        for row in area.y..area.y + area.height {
+            let sy = (row - p.y) * lh / p.height;
+            let line = row as usize * self.stride;
+            let (mut sx, mut remainder) = (start, rem);
+            for col in area.x..area.x + area.width {
+                let beneath = screen[(sy * lw + sx) as usize];
+                let pixel = if self.arrow { cursor::shown(px, py, sx, sy, beneath) } else { beneath };
+                // SAFETY: run checked the framebuffer's address, pitch and
+                // extent; the viewport only produces coordinates within it.
                 unsafe { self.framebuffer.add(line + col as usize).write_volatile(pixel) };
+                remainder += lw;
+                if remainder >= p.width {
+                    remainder -= p.width;
+                    sx += 1;
+                }
             }
         }
     }
@@ -552,7 +563,8 @@ impl Shown {
     }
 
     fn arrow_area(&self) -> Option<cursor::Area> {
-        self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, self.width, self.height)).flatten()
+        let (width, height) = self.view.logical_size();
+        self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, width, height)).flatten()
     }
 
     /// Put the arrow at `to`, repainting where it was and where it is.
@@ -575,11 +587,15 @@ impl Shown {
 
     /// Fill the framebuffer outside the desktop once.
     fn surround(&self, fb_width: usize, fb_height: usize) {
+        let p = self.view.physical();
+        let (x, y, right, bottom) = (p.x as usize, p.y as usize,
+            (p.x + p.width) as usize, (p.y + p.height) as usize);
         for row in 0..fb_height {
-            for col in 0..fb_width {
-                let inside = (self.x0..self.x0 + self.width as usize).contains(&col)
-                    && (self.y0..self.y0 + self.height as usize).contains(&row);
-                if !inside {
+            let spans = if (y..bottom).contains(&row) {
+                [0..x, right..fb_width]
+            } else { [0..fb_width, 0..0] };
+            for span in spans {
+                for col in span {
                     // SAFETY: inside the checked framebuffer, as in `show`.
                     unsafe { self.framebuffer.add(row * self.stride + col).write_volatile(desk::BACKGROUND) };
                 }
@@ -737,14 +753,19 @@ fn layout_name(layout: KeyLayout) -> &'static str {
 
 /// Show the desktop and run it; never returns.
 pub fn run(boot: Boot) -> ! {
-    let Some((width, height)) = desk::size(boot.width, boot.height) else {
-        unavailable("screen_too_small")
+    let Some(view) = Viewport::for_screen(boot.width, boot.height) else {
+        unavailable("unsupported_screen")
     };
+    let (width, height) = view.logical_size();
     // The composed pixels are 0xAARRGGBB, written as they are.
     if boot.shifts != (16, 8, 0) {
         unavailable("pixel_format");
     }
-    if boot.pitch % 4 != 0 || boot.pitch / 4 < boot.width || boot.framebuffer.is_null() || (boot.framebuffer as usize) % 4 != 0 {
+    let span = boot.pitch.checked_mul(boot.height).and_then(|n| usize::try_from(n).ok());
+    if boot.pitch % 4 != 0 || boot.pitch / 4 < boot.width || boot.framebuffer.is_null()
+        || (boot.framebuffer as usize) % 4 != 0
+        || span.is_none_or(|bytes| bytes > isize::MAX as usize || (boot.framebuffer as usize).checked_add(bytes).is_none())
+    {
         unavailable("framebuffer");
     }
     // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
@@ -816,10 +837,7 @@ pub fn run(boot: Boot) -> ! {
     let mut shown = Shown {
         framebuffer: boot.framebuffer.cast::<u32>(),
         stride: (boot.pitch / 4) as usize,
-        x0: ((boot.width - u64::from(width)) / 2) as usize,
-        y0: ((boot.height - u64::from(height)) / 2) as usize,
-        width,
-        height,
+        view,
         pointer: (width / 2, height / 2),
         arrow: false,
     };
@@ -853,11 +871,17 @@ pub fn run(boot: Boot) -> ! {
         "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard=ps2-irq1 pointer={} layout={} focus={}\n",
         width,
         height,
-        shown.x0,
-        shown.y0,
+        view.physical().x,
+        view.physical().y,
         if shown.arrow { "ps2-irq12" } else { "none" },
         layout_name(desk.layout()),
         if desk.focused() == Some(desk::TERMINAL_ID) { "terminal" } else { "none" },
+    ));
+
+    let p = view.physical();
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_VIEWPORT logical={width}x{height} framebuffer={}x{} physical={},{}:{}x{} pitch={}\n",
+        boot.width, boot.height, p.x, p.y, p.width, p.height, boot.pitch,
     ));
 
     let mut set1 = Set1::new();
