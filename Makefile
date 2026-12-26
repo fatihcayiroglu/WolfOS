@@ -1665,11 +1665,11 @@ test:
 	$(OUT)/wolfgfx_tests --skip terminal_render::
 	rustc --edition=2024 --test kernel/src/app_windows.rs -o $(OUT)/app_windows_tests
 	$(OUT)/app_windows_tests
-	rustc --edition=2024 --test kernel/src/win_calls.rs -o $(OUT)/win_calls_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/win_calls.rs -o $(OUT)/win_calls_tests
 	$(OUT)/win_calls_tests --skip app_files::
 	rustc --edition=2024 --test kernel/src/user_heap.rs -o $(OUT)/user_heap_tests
 	$(OUT)/user_heap_tests
-	rustc --edition=2024 --test kernel/src/ipc_ports.rs -o $(OUT)/ipc_ports_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/ipc_ports.rs -o $(OUT)/ipc_ports_tests
 	$(OUT)/ipc_ports_tests --skip app_files::
 	rustc --edition=2024 --test kernel/src/shared_memory.rs -o $(OUT)/shared_memory_tests
 	$(OUT)/shared_memory_tests --skip user_heap::
