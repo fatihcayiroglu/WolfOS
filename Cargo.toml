@@ -29,6 +29,10 @@ path = "kernel/src/recovery.rs"
 name = "recovery-data-tests"
 path = "kernel/src/recovery_data.rs"
 
+[[bin]]
+name = "wolfpkg-tests"
+path = "kernel/src/wolfpkg.rs"
+
 [workspace]
 members = ["model"]
 

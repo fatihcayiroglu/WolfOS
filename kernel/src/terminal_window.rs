@@ -1152,7 +1152,7 @@ pub mod desk {
 
         #[cfg(wolfos_desktop)]
         fn boot() -> crate::app_files::mount::BootFiles {
-            crate::app_files::mount::BootFiles::new(&crate::user_app::PROGRAMS, crate::user_app::image)
+            crate::desktop_session::boot_files()
         }
 
         #[cfg(wolfos_desktop)]

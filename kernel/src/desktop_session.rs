@@ -288,6 +288,87 @@ impl Processes for KernelProcs {
     fn smp(&mut self) -> Option<SmpReport> {
         Some(user_app::smp_report())
     }
+    fn package(
+        &mut self,
+        op: crate::desktop_shell::PackageOp,
+        volume: &mut dyn Volume,
+        out: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), &'static str> {
+        use crate::desktop_shell::PackageOp;
+        use crate::wolfpkg::{self, Command, Publisher};
+        let command = match op {
+            PackageOp::List => Command::List,
+            PackageOp::Info(path) => Command::Info(path),
+            PackageOp::Install { path, unverified } => Command::Install { path, unverified },
+            PackageOp::Remove(name) => Command::Remove(name),
+        };
+        // SAFETY: boot CPU only, and only here; nothing keeps the buffers
+        // after this returns.
+        let (package, scratch) = unsafe { (&mut *(&raw mut PACKAGE_FILE), &mut *(&raw mut PACKAGE_SCRATCH)) };
+        let done = wolfpkg::run(command, &mut PackageFiles(volume), wolfpkg::TRUSTED_APP_KEYS, package, scratch, out)
+            .map_err(|error| {
+                serial::write_fmt(format_args!("WOLFOS_PKG_REFUSED reason={}\n", error.code()));
+                error.reason()
+            })?;
+        if let Some(done) = done {
+            let mut version = [0u8; 11];
+            serial::write_fmt(format_args!(
+                "WOLFOS_PKG op={} name={} version={} publisher={} granted={:#x} previous={:#x}\n",
+                if done.installed { "install" } else { "remove" },
+                done.entry.name(),
+                wolfpkg::version_text(done.entry.version, &mut version),
+                if done.entry.publisher == Publisher::Verified { "verified" } else { "unverified" },
+                done.entry.granted,
+                done.previous.unwrap_or(0),
+            ));
+        }
+        Ok(())
+    }
+}
+
+const PACKAGE_FILE_BYTES: usize = crate::wolfpkg::MAX_PACKAGE + 1;
+const PACKAGE_SCRATCH_BYTES: usize = crate::wolfpkg::MAX_PAYLOAD + 1;
+static mut PACKAGE_FILE: [u8; PACKAGE_FILE_BYTES] = [0; PACKAGE_FILE_BYTES];
+static mut PACKAGE_SCRATCH: [u8; PACKAGE_SCRATCH_BYTES] = [0; PACKAGE_SCRATCH_BYTES];
+
+/// The shell's volume as WolfPkg sees it.
+struct PackageFiles<'a>(&'a mut dyn Volume);
+
+fn package_fail(why: &'static [u8]) -> crate::wolfpkg::Fail {
+    use crate::wolfpkg::Fail;
+    match why {
+        b"not_found" => Fail::NotFound,
+        b"buffer_too_small" | b"too_large" => Fail::TooLarge,
+        _ => Fail::Other(core::str::from_utf8(why).unwrap_or("volume error")),
+    }
+}
+
+impl crate::wolfpkg::Files for PackageFiles<'_> {
+    fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, crate::wolfpkg::Fail> {
+        match self.0.kind(path) {
+            None => Err(crate::wolfpkg::Fail::NotFound),
+            Some(true) => Err(crate::wolfpkg::Fail::Other("is_a_directory")),
+            Some(false) => self.0.read(path, out).map_err(package_fail),
+        }
+    }
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), crate::wolfpkg::Fail> {
+        self.0.write(path, data).map_err(package_fail)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), crate::wolfpkg::Fail> {
+        self.0.remove(path).map_err(package_fail)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), crate::wolfpkg::Fail> {
+        self.0.rename(from, to).map_err(package_fail)
+    }
+    fn kind(&mut self, path: &str) -> Option<bool> {
+        self.0.kind(path)
+    }
+    fn make_folder(&mut self, path: &str) -> Result<(), crate::wolfpkg::Fail> {
+        self.0.make_folder(path).map_err(package_fail)
+    }
+    fn files(&mut self, path: &str, each: &mut dyn FnMut(&str)) -> Result<(), crate::wolfpkg::Fail> {
+        self.0.list(path, &mut |name, folder, _| if !folder { each(name) }).map_err(package_fail)
+    }
 }
 
 /// The processor report on serial, after the shell's `smp` (ADR-0366).
@@ -357,7 +438,7 @@ fn pump(desk: &mut Desk<'_>) -> bool {
         let value = user_app::user_memory(request.pid, |memory| {
             let program = request.name;
             let mounted = !desk.primary_entry_exists("system");
-            let boot = app_files::mount::BootFiles::new(&user_app::PROGRAMS, user_app::image);
+            let boot = boot_files();
             let mut primary = DeskFiles(desk);
             let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
             files.call(request.pid, program.as_str(), request.number, request.args, memory, &mut store, scratch)
@@ -497,13 +578,19 @@ fn archive_error(error: app_files::Fail) -> wolf_files::Error {
     }
 }
 
+/// The read-only boot files: the built-in programs and the packages that
+/// come with the system (ADR-0412, ADR-0417).
+pub(crate) fn boot_files() -> app_files::mount::BootFiles {
+    app_files::mount::BootFiles::new(&user_app::PROGRAMS, user_app::image).with_packages(crate::wolfpkg::BUILT)
+}
+
 fn archive_read(path: &str) -> Result<&'static [u8], wolf_files::Error> {
-    app_files::mount::BootFiles::new(&user_app::PROGRAMS, user_app::image)
+    boot_files()
         .bytes(path).map_err(archive_error)
 }
 
 fn archive_list(path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), wolf_files::Error> {
-    app_files::mount::BootFiles::new(&user_app::PROGRAMS, user_app::image)
+    boot_files()
         .list(path, each).map_err(archive_error)
 }
 

@@ -422,6 +422,7 @@ desktop-session-smoke:
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_vfs_smoke.py $(OUT)/wolfos-normal.iso
+	python3 scripts/qemu_desktop_packages_smoke.py $(OUT)/wolfos-normal.iso
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_viewport_smoke.py
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 800x600
@@ -1376,6 +1377,7 @@ test:
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin wolfpkg-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/line_input.rs -o $(OUT)/line_input_tests
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests

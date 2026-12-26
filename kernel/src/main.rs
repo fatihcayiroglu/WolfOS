@@ -272,6 +272,9 @@ mod ps2_mouse;
 // The normal boot's desktop and the pieces only it uses (ADR-0328).
 #[cfg(wolfos_desktop)]
 mod desktop_session;
+// Application packages for the desktop (ADR-0417).
+#[cfg(wolfos_desktop)]
+mod wolfpkg;
 // Window frames: title bars and borders for the desktop (ADR-0329).
 #[cfg(any(test, wolfos_desktop))]
 mod window_frame;
