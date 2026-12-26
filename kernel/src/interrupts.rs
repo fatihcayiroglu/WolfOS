@@ -745,7 +745,16 @@ fn stack_top_check(base: usize, top: usize) -> bool {
         }
 }
 
+/// BSP breakpoints handled, for proofs that the IDT works (ADR-0416).
+static BREAKPOINTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "acpi-s3-smoke")]
+pub fn breakpoint_count() -> usize {
+    BREAKPOINTS.load(Ordering::Acquire)
+}
+
 extern "x86-interrupt" fn breakpoint(_frame: InterruptStackFrame) {
+    BREAKPOINTS.fetch_add(1, Ordering::Release);
     serial::write_line("WOLFOS_EXCEPTION_BP vector=3");
 }
 

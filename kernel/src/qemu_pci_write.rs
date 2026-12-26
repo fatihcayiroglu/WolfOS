@@ -1,5 +1,6 @@
 //! QEMU-only configuration-space writes for the interrupt proof flavors
-//! (EDU MSI, e1000e MSI-X) and the NVMe and xHCI driver proofs. Kept out of `pci.rs`, whose discovery path stays
+//! (EDU MSI, e1000e MSI-X), the NVMe and xHCI driver proofs and the S3
+//! resume proof, which puts back what a machine reset cleared. Kept out of `pci.rs`, whose discovery path stays
 //! read-only. Only the BSP with interrupts disabled may call these, and only
 //! on the single QEMU test function the proof located. Never used on
 //! physical devices.
@@ -20,7 +21,7 @@ fn function_select(address: PciAddress, offset: u8) -> u32 {
 
 /// QEMU-only MSI proof: write one aligned dword. Never used on
 /// COMMAND/STATUS, whose upper half holds write-one-to-clear bits.
-#[cfg(any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke", feature = "acpi-s3-smoke"))]
 pub(crate) fn config_write_u32(address: PciAddress, offset: u8, value: u32) {
     let select = function_select(address, offset);
     // SAFETY: the BSP with interrupts disabled owns CF8/CFC while a

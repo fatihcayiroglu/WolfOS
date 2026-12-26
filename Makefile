@@ -25,6 +25,8 @@ else ifeq ($(FLAVOR),acpi-poweroff)
 FEATURES := --features acpi-poweroff-smoke
 else ifeq ($(FLAVOR),acpi-reset)
 FEATURES := --features acpi-reset-smoke
+else ifeq ($(FLAVOR),acpi-s3)
+FEATURES := --features acpi-s3-smoke
 else ifeq ($(FLAVOR),qemu-amdvi)
 FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-tpm-tis)
@@ -504,10 +506,14 @@ pcie-hotplug-smoke:
 	python3 scripts/pcie_hotplug_smoke.py $(OUT)/wolfos-pcie-hotplug.iso
 
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke qemu-tpm-tis-smoke qemu-tpm-crb-smoke
-.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke acpi-s3-smoke
 acpi-poweroff-smoke:
 	$(MAKE) iso FLAVOR=acpi-poweroff
 	python3 scripts/acpi_poweroff_smoke.py $(OUT)/wolfos-acpi-poweroff.iso
+
+acpi-s3-smoke:
+	$(MAKE) iso FLAVOR=acpi-s3
+	python3 scripts/acpi_s3_smoke.py $(OUT)/wolfos-acpi-s3.iso
 
 acpi-reset-smoke:
 	$(MAKE) iso FLAVOR=acpi-reset
@@ -1548,6 +1554,7 @@ test:
 	$(OUT)/pci_osc_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_s3_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests

@@ -64,6 +64,8 @@ jobs:
         run: make qemu-tpm-crb-smoke
       - name: QEMU ACPI S5 power-off from FADT PM1 control and DSDT \_S5 (q35 and pc, QMP guest-shutdown)
         run: make acpi-poweroff-smoke
+      - name: QEMU ACPI S3 suspend and resume through \_S3 and the FACS waking vector, PCI/LPC restore, then S5; refusal without \_S3 (q35, QMP SUSPEND/WAKEUP)
+        run: make acpi-s3-smoke
       - name: QEMU ACPI reset through the FADT reset register, second boot, then S5 (q35, QMP guest-reset then guest-shutdown)
         run: make acpi-reset-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA

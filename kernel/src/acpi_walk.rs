@@ -1392,6 +1392,80 @@ pub fn power_plan(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> Result<PowerP
     Ok(PowerPlan { fadt, s5 })
 }
 
+/// The S3 smoke (ADR-0416): read `\_S3`, the FACS and the PM1 event
+/// block, suspend to RAM, and come back. Returns after a checked resume so
+/// that the S5 smoke after it powers the machine off; halts otherwise.
+#[cfg(feature = "acpi-s3-smoke")]
+pub fn s3_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
+    use crate::acpi_power::{FACS_LENGTH, find_s3, parse_facs, parse_sleep_fadt};
+
+    let fail = |reason: &str| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_S3_FAIL reason={reason}\n"));
+        crate::halt_forever()
+    };
+    let plan = match power_plan(info, hhdm, memmap) {
+        Ok(plan) => plan,
+        Err(reason) => fail(reason),
+    };
+    // The FADT again, for the fields only this stage reads.
+    let (root_phys, _) = match info.xsdt_physical {
+        Some(xsdt) if xsdt != 0 => (xsdt, true),
+        _ => (info.rsdt_physical as u64, false),
+    };
+    // SAFETY: as in `find_fadt`, every table is bounds- and checksum-checked
+    // inside mapped ACPI firmware RAM before it is read.
+    let Ok(root_sdt) = (unsafe { load_sdt(root_phys, hhdm, memmap) }) else { fail("root_unreadable") };
+    let Ok(root) = RootTable::parse(&root_sdt) else { fail("root_invalid") };
+    let mut sleep = None;
+    for index in 0..root.len().min(MAX_ROOT_ENTRIES) {
+        let Some(phys) = root.physical_at(index) else { fail("root_pointer") };
+        // SAFETY: see above.
+        let Ok(table) = (unsafe { load_sdt(phys, hhdm, memmap) }) else { fail("table_unreadable") };
+        if table.signature() == *b"FACP" {
+            sleep = Some(match parse_sleep_fadt(table.bytes()) {
+                Ok(sleep) => sleep,
+                Err(error) => {
+                    serial::write_fmt(format_args!("WOLFOS_S3_FAIL reason=fadt error={error:?}\n"));
+                    crate::halt_forever()
+                }
+            });
+        }
+    }
+    let Some(sleep) = sleep else { fail("no_fadt") };
+    // SAFETY: as above.
+    let s3 = match unsafe { load_sdt(plan.fadt.dsdt, hhdm, memmap) } {
+        Ok(dsdt) => match find_s3(dsdt.bytes()) {
+            Ok(types) => types,
+            Err(error) => {
+                serial::write_fmt(format_args!("WOLFOS_S3_FAIL reason=no_s3 error={error:?}\n"));
+                crate::halt_forever()
+            }
+        },
+        Err(_) => fail("dsdt_unreadable"),
+    };
+    // The FACS has no checksum: only its place in ACPI memory, its
+    // signature and its length are checked.
+    if !allowed_firmware_region(sleep.facs, FACS_LENGTH, memmap) {
+        fail("facs_outside_acpi_memory");
+    }
+    // SAFETY: the FACS lies in mapped ACPI firmware RAM (checked above).
+    let facs_bytes = unsafe { core::slice::from_raw_parts((hhdm + sleep.facs) as *const u8, FACS_LENGTH) };
+    let facs = match parse_facs(facs_bytes) {
+        Ok(facs) => facs,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_S3_FAIL reason=facs error={error:?}\n"));
+            crate::halt_forever()
+        }
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_S3_OK slp_typ_a={} slp_typ_b={} facs={:#x} facs_length={} facs_version={} waking_vector={:#x} pm1a_evt={:#x}\n",
+        s3.a, s3.b, sleep.facs, facs.length, facs.version, facs.waking_vector, sleep.pm1a_evt,
+    ));
+    if !crate::acpi_s3_smoke::run(hhdm, sleep.facs, sleep.pm1a_evt, &plan.fadt, s3) {
+        crate::halt_forever();
+    }
+}
+
 /// The S5 smoke: power off, or say why not and halt. Returns `()` rather
 /// than `!` so the boot code after its call site stays reachable.
 #[cfg(feature = "acpi-poweroff-smoke")]
