@@ -268,11 +268,12 @@ fn bad_or_unauthorized_data_paths_open_nothing() {
         ("/data/notes.txt", "/data/notes.tx", EACCES),
         ("/data/missing", "/data/missing", ENOENT),
         ("/data/", "/data/", EINVAL),
-        ("/data/a/b", "/data/a/b", EINVAL),
+        ("/data/a/b", "/data/a/b", ENOENT),
+        ("/data/a//b", "/data/a//b", EINVAL),
+        ("/data/a/./b", "/data/a/./b", EINVAL),
         ("/data/../tmp/msg.txt", "/data/../tmp/msg.txt", EINVAL),
         ("/data/big.bin", "/data/big.bin", EFBIG),
-        // Without the slash the path is not under the mount: the VFS has
-        // no such file.
+        // The mount root is a directory, not a regular file.
         ("/data", "/data", ENOENT),
         ("/database", "/database", ENOENT),
     ];
@@ -283,6 +284,31 @@ fn bad_or_unauthorized_data_paths_open_nothing() {
     let long = format!("/data/{}", "n".repeat(33));
     assert_eq!(w.open(4, &long, &long), EINVAL as u64);
     assert_eq!(w.open(0, "/data/notes.txt", "/data/notes.txt"), EINVAL as u64);
+}
+
+#[test]
+fn nested_file_is_reached_only_through_the_exact_mount_and_authorized_path() {
+    let mut w = world();
+    let mut scratch = [0u8; 512];
+    let mut volume = vfs_data::wolffs::Volume::mount(&mut w.dev, &mut scratch).unwrap();
+    volume.mkdir(&mut w.dev, &mut scratch, "docs").unwrap();
+    volume.mkdir(&mut w.dev, &mut scratch, "docs/sub").unwrap();
+    volume.write(&mut w.dev, &mut scratch, "docs/sub/file", b"nested").unwrap();
+    w.mount.remount(&mut w.dev).unwrap();
+
+    // A preexisting root entry at the mount root must not be opened.
+    w.tmp.create("/data", b"shadow", true).unwrap();
+    w.tmp.create("/database", b"root", true).unwrap();
+    assert_eq!(w.open(4, "/data", "/data"), ENOENT as u64);
+    assert_eq!(w.open(4, "/data/docs/sub/file", "/data/docs/file"), EACCES as u64);
+    assert_eq!(w.open_count(), (0, 0));
+    let fd = w.open(4, "/data/docs/sub/file", "/data/docs/sub/file");
+    assert_eq!(w.target(4, fd).as_deref(), Ok("/data/docs/sub/file"));
+    assert_eq!(w.read(4, fd, 10), b"nested");
+    assert_eq!(w.close(4, fd), 0);
+    let other = w.open(4, "/database", "/database");
+    assert_eq!(w.read(4, other, 10), b"root");
+    assert_eq!(w.close(4, other), 0);
 }
 
 #[test]
