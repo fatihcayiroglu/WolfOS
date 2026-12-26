@@ -40,3 +40,12 @@ released. The existing 1600x900 proof also passed. This is a QEMU-only
 coverage, not verified scanout. Real refresh rate, device display
 bandwidth, full-screen scaling of the normal (800x600-capped)
 WolfDesktop and hardware testing remain distinct tasks.
+
+The live 3840x2160 probe was also attempted on QEMU 10.0.13. It
+rejected the EDID with `ParsedEdid(UnsupportedExtensionCount)` before
+creating the larger resource. The device reset succeeded and all
+2,798 initial pages were released, with a balanced PMM. The EDID
+extension limit has not been bypassed: multi-extension decoding requires
+a separate, checksummed parser with independent timing evidence. Report
+the specific rejection and terminate the host probe on the terminal
+guest failure rather than misreporting it as a silent timeout.

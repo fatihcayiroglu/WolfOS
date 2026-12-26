@@ -367,6 +367,12 @@ def main() -> int:
                     raw, _, rest = pending.partition(b"\n")
                     pending = bytearray(rest)
                     text = raw.decode(errors="replace").rstrip("\r")
+                    # This terminal failure is emitted after the guest's
+                    # display-info reset and reclamation attempt. Keep the
+                    # preceding diagnostics, but do not wait for a halted
+                    # failed proof to produce a successful debug-exit.
+                    if text == "WOLFOS_VIRTIO_GPU_DISPLAY_INFO_TEST_FAILED":
+                        raise RuntimeError("guest rejected the display-info proof")
                     if text.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG stage="):
                         stage = text.split("=", 1)[1]
                         if stage not in hotplug or client is None:

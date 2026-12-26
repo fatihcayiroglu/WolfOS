@@ -249,7 +249,12 @@ impl<'a> Queue<'a> {
             .map_err(|_| "edid_request")?;
         let mut response = [0u8; edid::RESPONSE_LEN];
         self.exchange(&request.bytes, &mut response)?;
-        let verified = edid::decode_get_edid(request, generation, &response).map_err(|_| "edid_decode")?;
+        let verified = edid::decode_get_edid(request, generation, &response).map_err(|error| {
+            serial::write_fmt(format_args!(
+                "WOLFOS_WOLFDISPLAY_EDID_REJECT scanout={scanout} generation={generation} error={error:?}\n",
+            ));
+            "edid_decode"
+        })?;
         if verified.scanout != scanout {
             return Err("edid_for_another_scanout");
         }
