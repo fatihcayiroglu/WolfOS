@@ -18,7 +18,7 @@
 //! the last block), loads the record, measures both slot images by
 //! streaming them through SHA-256, asks `boot_slots::decide` with the
 //! signature check, and writes the new record, if the decision has one,
-//! before returning. A slot that cannot be read or laid out is simply
+//! and makes it durable before returning. A slot that cannot be read or laid out is simply
 //! unmeasured, so the signature check refuses it and the other slot or
 //! Recovery is chosen. Nothing here trusts the GPT for authenticity: its
 //! CRCs detect damage, the signature decides what may start.
@@ -26,8 +26,8 @@
 //! `install_update` writes a new system image into the inactive slot
 //! (WolfUpdate's disk step). It checks the policy and that a trusted key
 //! signed the manifest before writing anything, records the inactive slot
-//! as Empty, writes the header and the image while measuring it, reads the
-//! slot back and verifies it exactly as boot would, and only then stores
+//! as Empty and flushes the record, writes the header and the image while
+//! measuring it, flushes the complete image, reads the slot back and verifies it exactly as boot would, and only then stores
 //! the record that stages it. A failure or power loss at any write leaves
 //! a record that never names a partly written or unverified image, so the
 //! confirmed slot still starts.
@@ -63,6 +63,9 @@ pub trait BlockDevice {
     fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError>;
     /// Write exactly one block.
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError>;
+    /// Persist all prior successful writes before permitting later writes
+    /// to publish any references to them. No default no-op on real disks.
+    fn flush(&mut self) -> Result<(), IoError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +212,7 @@ pub enum VolumeError {
     RecordIo,
     /// Neither record copy is valid.
     NoRecord,
-    /// The new record could not be written: start nothing.
+    /// The new record could not be durably stored: start nothing.
     RecordWrite,
     Scratch,
 }
@@ -457,12 +460,14 @@ pub fn store_record(
     if layout.record.blocks() < 2 {
         return Err(VolumeError::RecordTooSmall);
     }
+    if loaded_from > 1 { return Err(VolumeError::RecordWrite); }
     let block = &mut scratch[..size];
     block.fill(0);
     block[..RECORD_BYTES].copy_from_slice(&slots::encode(record));
     let target = slots::write_target(loaded_from) as u64;
     dev.write(layout.record.first + target, block)
-        .map_err(|_| VolumeError::RecordWrite)
+        .map_err(|_| VolumeError::RecordWrite)?;
+    dev.flush().map_err(|_| VolumeError::RecordWrite)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,6 +598,8 @@ pub enum UpdateError {
     Source,
     /// A slot block could not be written; the slot stays recorded as Empty.
     SlotWrite,
+    /// The complete image could not be made durable; do not publish it.
+    SlotFlush,
     /// What was written, or read back, is not the signed image; the slot
     /// stays recorded as Empty.
     Mismatch(ImageRefusal),
@@ -700,7 +707,10 @@ pub(crate) fn install_update_with_keys(
         return Err(UpdateError::Mismatch(ImageRefusal::DigestMismatch));
     }
 
-    // 3. Read the slot back and verify it exactly as boot will.
+    // 3. Make all image bytes durable before the staging record can
+    // reach the disk, including on controllers with a volatile cache.
+    dev.flush().map_err(|_| UpdateError::SlotFlush)?;
+    // Read the slot back and verify it exactly as boot will.
     let evidence = read_slot(dev, scratch, extent).map_err(UpdateError::ReadBack)?;
     image_check::verify(keys, &claimed, Some(&evidence)).map_err(UpdateError::Mismatch)?;
 
@@ -801,6 +811,8 @@ mod tests {
             self.bytes[at..at + self.size].copy_from_slice(block);
             Ok(())
         }
+        // This test disk has no volatile cache.
+        fn flush(&mut self) -> Result<(), IoError> { Ok(()) }
     }
 
     fn entry(type_guid: [u8; 16], extent: Extent) -> [u8; 128] {
@@ -1342,6 +1354,7 @@ mod tests {
             fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
                 self.0.write(lba, block)
             }
+            fn flush(&mut self) -> Result<(), IoError> { self.0.flush() }
         }
         let mut unreadable = Unreadable(disk());
         let mut scratch = [0u8; 4096];
@@ -1604,6 +1617,7 @@ mod tests {
                 }
                 self.0.write(lba, block)
             }
+            fn flush(&mut self) -> Result<(), IoError> { self.0.flush() }
         }
         let mut dropping = Dropping(installed_disk(), B.first + 5);
         let mut scratch = [0u8; 4096];
@@ -1620,6 +1634,72 @@ mod tests {
         disk.bytes = dropping.0.bytes;
         assert_eq!(boots(&mut disk), Slot::A);
         assert_eq!(reload(&mut disk).0.slot(Slot::B).state, SlotState::Empty);
+    }
+
+    #[test]
+    fn the_three_update_durability_barriers_fail_closed_on_power_loss() {
+        // A controller whose writes are only in a volatile cache until
+        // the corresponding flush succeeds. A failed barrier loses all
+        // outstanding writes on power loss, even if the reads saw them.
+        struct Cached {
+            volatile: Disk,
+            durable: Vec<u8>,
+            flushes: usize,
+            fail_at: usize,
+        }
+        impl BlockDevice for Cached {
+            fn block_size(&self) -> usize { self.volatile.block_size() }
+            fn blocks(&self) -> u64 { self.volatile.blocks() }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+                self.volatile.read(lba, block)
+            }
+            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+                self.volatile.write(lba, block)
+            }
+            fn flush(&mut self) -> Result<(), IoError> {
+                self.flushes += 1;
+                if self.flushes == self.fail_at { return Err(IoError); }
+                self.durable.copy_from_slice(&self.volatile.bytes);
+                Ok(())
+            }
+        }
+        let new = image(9, 1000);
+        let signed = signed(&new, 9, 41, 1);
+        for fail_at in 1..=4 {
+            let disk = installed_disk();
+            let prior = disk.bytes.clone();
+            let mut dev = Cached { durable: prior.clone(), volatile: disk, flushes: 0, fail_at };
+            let mut scratch = [0;4096];
+            let result = install_update_with_keys(&mut dev, &mut scratch, &test_keys(), &signed, &mut source(&new));
+            match fail_at {
+                1 => {
+                    assert_eq!(result, Err(UpdateError::Volume(VolumeError::RecordWrite)));
+                    assert_eq!(dev.volatile.writes.len(), 1);
+                    assert_eq!(dev.durable, prior);
+                }
+                2 => {
+                    assert_eq!(result, Err(UpdateError::SlotFlush));
+                    assert_eq!(dev.volatile.writes.len(), 4); // clear, header, two data blocks
+                }
+                3 => {
+                    assert_eq!(result, Err(UpdateError::Volume(VolumeError::RecordWrite)));
+                    assert_eq!(dev.volatile.writes.len(), 5);
+                }
+                _ => assert!(result.is_ok()),
+            }
+            assert_eq!(dev.flushes, fail_at.min(3));
+            // Pull power and discard the cache. No failure can cause the
+            // staged slot to become visible before its contents are durable.
+            dev.volatile.bytes = dev.durable;
+            if fail_at <= 3 {
+                if fail_at != 1 {
+                    assert_eq!(reload(&mut dev.volatile).0.slot(Slot::B).state, SlotState::Empty);
+                }
+                assert_eq!(boots(&mut dev.volatile), Slot::A);
+            } else {
+                assert_eq!(boots(&mut dev.volatile), Slot::B);
+            }
+        }
     }
 
     #[test]

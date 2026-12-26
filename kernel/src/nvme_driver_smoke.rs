@@ -1042,6 +1042,11 @@ impl crate::boot_volume::BlockDevice for Volume<'_> {
         self.writes_refused += 1;
         Err(crate::boot_volume::IoError)
     }
+
+    fn flush(&mut self) -> Result<(), crate::boot_volume::IoError> {
+        self.writes_refused += 1;
+        Err(crate::boot_volume::IoError)
+    }
 }
 
 /// The namespace as a writable block device for the WolfFS proof: one
