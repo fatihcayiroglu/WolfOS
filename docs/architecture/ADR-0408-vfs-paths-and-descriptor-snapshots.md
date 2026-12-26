@@ -20,7 +20,8 @@ larger runtime migration remains separate.
 
 Local verification: 402 model tests, 12 app-file tests, 74 VFS tests
 including destructive simulated WolfFS power cuts, and C SDK host
-tests. Existing NVMe WolfFS QEMU integration passed all 18 boots,
+tests. The normal desktop's WolfFiles, WolfEditor and shell mutations
+were also verified in QEMU before the later SMP process check failed. Existing NVMe WolfFS QEMU integration passed all 18 boots,
 including host reconstruction, split files, snapshots and power-cut
 recovery. An earlier boot 5 timed out before serial evidence; the
 complete rerun passed without a driver change. No root cause has

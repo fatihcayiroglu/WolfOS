@@ -13,7 +13,8 @@ returns an explicit error. A volatile-cache model simulates power
 loss at every barrier and verifies that the confirmed slot remains
 bootable and no partially written update is staged.
 
-68 local boot-volume tests passed. The QEMU NVMe boot-volume/recovery
+68 local boot-volume tests and the 313 recovery / 127 recovery-data
+tests passed. The QEMU NVMe boot-volume/recovery
 read-only adapter deliberately rejects both writes and flushes and
 reports attempted modifications. That existing QEMU test passed
 including exact user commands and reconstruction of a 70,003-byte

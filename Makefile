@@ -418,6 +418,8 @@ desktop-session-smoke:
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_viewport_smoke.py
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 800x600
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 1920x1080
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 3840x2160
 

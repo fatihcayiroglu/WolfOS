@@ -82,13 +82,13 @@ def main():
     parser.add_argument("--virtio", action="store_true")
     args = parser.parse_args()
     requested = tuple(map(int, args.resolution.split("x")))
-    if requested not in ((1280,720),(1920,1080),(2560,1440),(3840,2160),(7680,4320)):
-        parser.error("use an accepted 16:9 resolution")
+    if requested not in ((640,480),(800,600),(1280,720),(1920,1080),(2560,1440),(3840,2160),(5120,2880),(7680,4320)):
+        parser.error("use an accepted VGA, SVGA, or 16:9 resolution")
     if bool(args.iso) == bool(args.iso_root):
         parser.error("provide either ISO or --iso-root")
     if args.iso and not args.iso.is_file():
         parser.error("ISO missing")
-    logical = (1280,720)
+    logical = requested if requested in ((640,480),(800,600)) else (1280,720)
     with tempfile.TemporaryDirectory(prefix="wolfos-viewport-") as work, tempfile.TemporaryFile() as stderr:
         try:
             iso = args.iso or make_requested_iso(args.iso_root, args.limine, Path(work), requested)

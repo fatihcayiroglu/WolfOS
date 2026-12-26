@@ -21,7 +21,7 @@ framebuffer pitch, alignment and total address extent before writes.
 No graphics API dependency, driver changes or production DMA.
 
 QEMU 10.0.13 normal boot, std VGA with 64 MiB video memory, Limine
-requested modes: 1920x1080 and 3840x2160 both passed an exact pixel-grid
+requested modes: 640x480, 800x600, 1920x1080 and 3840x2160 all passed an exact pixel-grid
 reconstruction, taskbar edges and WolfTerminal text check. Keep those
 checks alongside the existing desktop-session gate, plus the previous
 keyboard/mouse/application acceptance. The 8K normal-boot request
@@ -31,3 +31,9 @@ are verified, not an 8K normal boot. UEFI VirtIO also fell back at 4K;
 the successful normal 4K test uses BIOS VGA. Physical hardware remains
 unverified. All 52 desktop host tests, 3 viewport model tests, 2
 validator tests and the normal kernel 32 KiB stack cap passed locally.
+
+The expanded desktop session on QEMU 10.0.13 passed the pointer, frames,
+Unicode, settings, launcher, file/editor and first two process checks
+at its default 1280x800 firmware mode. The later SMP spin/count check
+saw both processes exit -1 before the explicit kill; the complete session
+failed. This is not a successful P0 or a diagnosed scheduler failure.
