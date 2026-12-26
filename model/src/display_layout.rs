@@ -278,7 +278,7 @@ impl Layout {
                     self.origin[other].0 -= gone.w as i32;
                 }
             }
-            if !self.joined() {
+            if !self.valid_extended() {
                 self.repack();
             }
         }
@@ -287,6 +287,44 @@ impl Layout {
         }
         self.generation += 1;
         Ok(gone)
+    }
+
+    /// Change an already attached output's active geometry without losing
+    /// its identity or primary status. Preserve existing placement when
+    /// all outputs remain connected and disjoint; otherwise reflow to a
+    /// deterministic safe row. Invalid requests leave the layout untouched.
+    /// This is layout bookkeeping only: a display driver must still prove
+    /// its mode was applied, and restore its old layout after a rollback.
+    pub fn resize(&mut self, connector: u8, width: u32, height: u32) -> Result<Rect, LayoutError> {
+        let index = Self::index(connector)?;
+        let old = self.sizes[index].ok_or(LayoutError::Absent)?;
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+            return Err(LayoutError::BadSize);
+        }
+        if old == (width, height) {
+            return self.area(connector).ok_or(LayoutError::Absent);
+        }
+        let mut next = *self;
+        next.sizes[index] = Some((width, height));
+        if next.arrangement == Arrangement::Extended && !next.valid_extended() {
+            next.repack();
+        }
+        next.generation += 1;
+        let area = next.area(connector).ok_or(LayoutError::Absent)?;
+        *self = next;
+        Ok(area)
+    }
+
+    fn valid_extended(&self) -> bool {
+        for placed in self.outputs() {
+            let area = placed.area;
+            if area.right() > i32::MAX as i64 || area.bottom() > i32::MAX as i64
+                || self.outputs().any(|other| other.connector != placed.connector && area.overlaps(other.area))
+            {
+                return false;
+            }
+        }
+        self.joined()
     }
 
     /// Lay the outputs left to right in connector order, top-aligned; the
@@ -493,6 +531,54 @@ mod tests {
         assert_eq!(layout.primary(), Some(2));
         layout.detach(2).unwrap();
         assert_eq!((layout.primary(), layout.bounds(), layout.count()), (None, None, 0));
+    }
+
+    #[test]
+    fn resolution_change_preserves_primary_and_compatible_placement() {
+        let mut layout = extended(&[(0, 1024, 768), (1, 800, 600)]);
+        layout.set_primary(1).unwrap();
+        layout.place(1, 1024, 100).unwrap();
+        let generation = layout.generation();
+        assert_eq!(layout.resize(1, 640, 480), Ok(rect(1024, 100, 640, 480)));
+        assert_eq!(layout.primary(), Some(1));
+        assert_eq!(layout.generation(), generation + 1);
+        assert_eq!(layout.resize(1, 640, 480), Ok(rect(1024, 100, 640, 480)));
+        assert_eq!(layout.generation(), generation + 1);
+        assert_eq!(layout.resize(1, 7680, 4320), Ok(rect(1024, 100, 7680, 4320)));
+        assert_eq!(layout.resize(1, 0, 480), Err(LayoutError::BadSize));
+        assert_eq!(layout.resize(2, 640, 480), Err(LayoutError::Absent));
+        assert_eq!(layout.generation(), generation + 2);
+        assert_eq!(layout.primary(), Some(1));
+        assert_eq!(layout.bounds(), Some(rect(0, 0, 8704, 4420)));
+    }
+
+    #[test]
+    fn resolution_change_reflows_conflicting_neighbors_without_detaching() {
+        let mut layout = extended(&[(0, 640, 480), (1, 1024, 768), (2, 800, 600)]);
+        layout.set_primary(1).unwrap();
+        let generation = layout.generation();
+        assert_eq!(layout.resize(0, 3840, 2160), Ok(rect(0, 0, 3840, 2160)));
+        assert_eq!(layout.area(1), Some(rect(3840, 0, 1024, 768)));
+        assert_eq!(layout.area(2), Some(rect(4864, 0, 800, 600)));
+        assert_eq!(layout.primary(), Some(1));
+        assert_eq!(layout.generation(), generation + 1);
+        // Growing at x near the coordinate limit also takes the safe row.
+        let mut lone = extended(&[(0, 640, 480)]);
+        lone.place(0, i32::MAX - 1000, 0).unwrap();
+        assert_eq!(lone.resize(0, 1920, 1080), Ok(rect(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn mirrored_resize_changes_shared_bounds_without_losing_primary() {
+        let mut layout = extended(&[(0, 3840, 2160), (1, 1920, 1080)]);
+        layout.arrange(Arrangement::Mirrored);
+        layout.set_primary(1).unwrap();
+        let generation = layout.generation();
+        assert_eq!(layout.resize(1, 640, 480), Ok(rect(0, 0, 640, 480)));
+        assert_eq!(layout.bounds(), Some(rect(0, 0, 640, 480)));
+        assert_eq!(layout.primary(), Some(1));
+        assert_eq!(layout.generation(), generation + 1);
+        assert_eq!(layout.reachable(rect(700, 500, 300, 200)), Some(rect(0, 0, 300, 200)));
     }
 
     #[test]

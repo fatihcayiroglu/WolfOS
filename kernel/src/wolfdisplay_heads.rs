@@ -348,9 +348,11 @@ fn report(stage: &str, change: &Change, generation: u64, layout: &Layout, shown:
 
 /// Put the second head where the layout says, at its new size.
 fn relayout(layout: &mut Layout, change: &Change) -> Result<(), &'static str> {
-    layout.detach(1).map_err(|_| "detach")?;
-    if change.enabled == 1 {
-        layout.attach(1, change.width, change.height).map_err(|_| "attach")?;
+    match (layout.area(1).is_some(), change.enabled == 1) {
+        (true, true) => { layout.resize(1, change.width, change.height).map_err(|_| "resize_layout")?; }
+        (true, false) => { layout.detach(1).map_err(|_| "detach")?; }
+        (false, true) => { layout.attach(1, change.width, change.height).map_err(|_| "attach")?; }
+        (false, false) => {}
     }
     Ok(())
 }
