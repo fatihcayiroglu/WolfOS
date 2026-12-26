@@ -39,6 +39,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -179,6 +180,15 @@ impl Priority {
     }
 }
 
+/// A package command (ADR-0417); paths are already resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackageOp<'a> {
+    List,
+    Info(&'a str),
+    Install { path: &'a str, unverified: bool },
+    Remove(&'a str),
+}
+
 /// The kernel's processes, as the shell and the desk use them.
 pub trait Processes {
     /// Start the named built-in program; its pid. `args` are its
@@ -207,6 +217,10 @@ pub trait Processes {
     /// page (ADR-0366). `None` where there is nothing to show.
     fn smp(&mut self) -> Option<SmpReport> {
         None
+    }
+    /// Run a package command on `volume`; what it did goes to `out`.
+    fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
+        Err("no package manager on this desktop")
     }
 }
 
@@ -758,6 +772,31 @@ impl Shell {
                         reply.put(why);
                         reply.put(b"\r\n");
                     }
+                }
+                return true;
+            }
+            [b'p', b'k', b'g', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                reply.ran = Some("pkg");
+                let mut parts = words(trim(rest));
+                let (verb, first, second, extra) = (parts.next(), parts.next(), parts.next(), parts.next());
+                let resolved = first.and_then(|arg| self.resolve(arg));
+                let op = match (verb, first, second, extra) {
+                    (Some(b"list"), None, None, None) => Some(PackageOp::List),
+                    (Some(b"info"), Some(_), None, None) => resolved.as_ref().map(|p| PackageOp::Info(p.as_str())),
+                    (Some(b"install"), Some(_), None | Some(b"--unverified"), None) => resolved
+                        .as_ref()
+                        .map(|p| PackageOp::Install { path: p.as_str(), unverified: second.is_some() }),
+                    (Some(b"remove"), Some(name), None, None) => core::str::from_utf8(name).ok().map(PackageOp::Remove),
+                    _ => None,
+                };
+                let Some(op) = op else {
+                    reply.put(b"pkg list | info FILE | install FILE [--unverified] | remove NAME\r\n");
+                    return true;
+                };
+                if let Err(why) = procs.package(op, volume, &mut |bytes| reply.put(bytes)) {
+                    reply.put(b"pkg: ");
+                    reply.put(why.as_bytes());
+                    reply.put(b"\r\n");
                 }
                 return true;
             }
@@ -1609,7 +1648,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  cpus: smp, taskset PID MASK\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2496,6 +2535,15 @@ mod tests {
                 each(p);
             }
         }
+        fn package(&mut self, op: PackageOp, _: &mut dyn Volume, out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
+            match op {
+                PackageOp::Remove("busy") => Err("not installed"),
+                op => {
+                    out(format!("{op:?}\r\n").as_bytes());
+                    Ok(())
+                }
+            }
+        }
     }
 
     fn line(shell: &mut Shell, procs: &mut Fake, text: &str) -> Reply {
@@ -2785,6 +2833,40 @@ mod tests {
         assert!(shown.contains("on the persistent disk, 8192 KiB\r\n"), "{shown}");
         assert!(!shown.contains("no persistent disk"));
         assert!(cmd(&mut waiting, "disk format").1.contains("disk format: no_blank_disk"));
+    }
+
+    #[test]
+    fn pkg_resolves_paths_and_passes_each_command_on() {
+        let mut shell = Shell::new();
+        let mut procs = Fake::new();
+        let mut disk = Disk::default();
+        disk.make_folder("system").unwrap();
+        let mut cmd = |text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(b'\r');
+            let reply = shell.input_with(&bytes, facts, &mut disk, &mut procs);
+            // What the command printed, without the echoed line or the prompt.
+            let all = String::from_utf8(reply.as_bytes().to_vec()).unwrap();
+            let body = all.split_once("\r\n").map_or("", |(_, b)| b);
+            (body.split("\x1b[1;32mwolf").next().unwrap().to_string(), reply.ran)
+        };
+        assert_eq!(cmd("pkg list"), ("List\r\n".into(), Some("pkg")));
+        assert_eq!(cmd("pkg info /system/packages/plot.wpkg").0, "Info(\"system/packages/plot.wpkg\")\r\n");
+        assert_eq!(cmd("cd system").0, "");
+        assert_eq!(cmd("pkg install packages/plot.wpkg").0, "Install { path: \"system/packages/plot.wpkg\", unverified: false }\r\n");
+        assert_eq!(cmd("pkg install ../a.wpkg --unverified").0, "Install { path: \"a.wpkg\", unverified: true }\r\n");
+        assert_eq!(cmd("pkg remove plot").0, "Remove(\"plot\")\r\n");
+        assert_eq!(cmd("pkg remove busy").0, "pkg: not installed\r\n");
+        let usage = "pkg list | info FILE | install FILE [--unverified] | remove NAME\r\n";
+        for wrong in ["pkg", "pkg list x", "pkg install", "pkg install a.wpkg --force", "pkg remove", "pkg erase x"] {
+            assert_eq!(cmd(wrong), (usage.into(), Some("pkg")), "{wrong}");
+        }
+        assert_eq!(cmd("pkgs").1, Some("unknown"));
+        // Without a package manager the shell says so.
+        let mut none = NoProcesses;
+        let reply = shell.input_with(b"pkg list\r", facts, &mut disk, &mut none);
+        let shown = String::from_utf8(reply.as_bytes().to_vec()).unwrap();
+        assert!(shown.contains("\r\npkg: no package manager on this desktop\r\n"), "{shown}");
     }
 
     #[test]

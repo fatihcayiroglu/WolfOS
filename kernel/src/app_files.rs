@@ -9,7 +9,9 @@
 //! user pointer). Then the program resumes with the answer in RAX.
 //!
 //! Permissions (ADR-0345): a program reads the mounted filesystems, but
-//! writes only in its own folder, `data/NAME/`. CREATE (24: name, length)
+//! writes only in its own folder, `data/NAME/`. A *confined* program
+//! (ADR-0417: one installed from a package that was granted no file
+//! read) may OPEN and LIST only inside its own folder, too. CREATE (24: name, length)
 //! opens a new version of one file there, WRITE (25: descriptor, buffer,
 //! count) adds to it, and CLOSE saves the whole file in one WolfFS
 //! transaction, so the old version stays until the new one is complete.
@@ -148,12 +150,44 @@ pub struct AppFiles<const N: usize, const W: usize> {
     used: [bool; W],
     generation: u64,
     saved: Option<Saved>,
+    /// Processes that read only their own folder; 0 is a free place.
+    confined: [u64; CONFINED],
+}
+
+/// How many confined processes there can be at once.
+pub const CONFINED: usize = 16;
+
+/// Whether `path` is the folder `data/program` or inside it.
+fn own_folder(path: &str, program: &str) -> bool {
+    path.strip_prefix(DATA)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.strip_prefix(program))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl<const N: usize, const W: usize> AppFiles<N, W> {
     pub const fn new() -> Self {
         Self { open: [None; N], buffers: [[0; MAX_WRITE_FILE]; W],
-            snapshots: [[0; MAX_READ_FILE]; N], used: [false; W], generation: 0, saved: None }
+            snapshots: [[0; MAX_READ_FILE]; N], used: [false; W], generation: 0, saved: None,
+            confined: [0; CONFINED] }
+    }
+
+    /// From now on `pid` opens and lists only inside its own folder.
+    /// Refused when every place is taken: the caller must not start it.
+    pub fn confine(&mut self, pid: u64) -> Result<(), u64> {
+        if pid == 0 {
+            return Err(EINVAL);
+        }
+        if self.confined.contains(&pid) {
+            return Ok(());
+        }
+        let place = self.confined.iter_mut().find(|p| **p == 0).ok_or(ENOMEM)?;
+        *place = pid;
+        Ok(())
+    }
+
+    pub fn is_confined(&self, pid: u64) -> bool {
+        pid != 0 && self.confined.contains(&pid)
     }
 
     /// The file the last CLOSE saved, once.
@@ -174,13 +208,14 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
         scratch: &mut [u8],
     ) -> u64 {
         if pid == 0 { return EINVAL; }
+        let own = self.is_confined(pid).then_some(program);
         match number {
-            SYS_OPEN => self.open(pid, args, memory, store, scratch),
+            SYS_OPEN => self.open(pid, own, args, memory, store, scratch),
             SYS_READ => self.read(pid, args, memory),
             SYS_CREATE => self.create(pid, program, args, memory),
             SYS_WRITE => self.write(pid, args, memory),
             SYS_SEEK => self.seek(pid, args),
-            SYS_LIST => Self::list(args, memory, store),
+            SYS_LIST => Self::list(own, args, memory, store),
             SYS_CLOSE if args[1] == 0 && args[2] == 0 => match self.find(pid, args[0]) {
                 Some(slot) => self.close(slot, store),
                 None => EBADF,
@@ -191,7 +226,11 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
     }
 
     /// Close everything `pid` left open, unsaved; how many.
+    /// Its confinement ends too: the pid may be used again.
     pub fn close_all(&mut self, pid: u64) -> usize {
+        for place in self.confined.iter_mut().filter(|p| **p == pid) {
+            *place = 0;
+        }
         let mut closed = 0;
         for slot in 0..N {
             if self.open[slot].is_some_and(|open| open.pid == pid) {
@@ -276,6 +315,7 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
     fn open(
         &mut self,
         pid: u64,
+        own: Option<&str>,
         [addr, len, zero]: [u64; 3],
         memory: &mut dyn UserMemory,
         store: &mut dyn Store,
@@ -290,6 +330,9 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
             Err(errno) => return errno,
         };
         let Some(name) = inside(&raw[..len]) else { return EINVAL };
+        if own.is_some_and(|program| !own_folder(name, program)) {
+            return EACCES;
+        }
         let slot = match self.free_slot() { Ok(slot) => slot, Err(error) => return error };
         let size = match store.read_file(name, scratch) {
             Ok(size) if size <= scratch.len() && size <= MAX_READ_FILE => size,
@@ -404,7 +447,7 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
         }
     }
 
-    fn list([addr, packed, buffer]: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> u64 {
+    fn list(own: Option<&str>, [addr, packed, buffer]: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> u64 {
         let (len, first) = (packed & 0xffff, (packed >> 16) as usize);
         if packed >> 32 != 0 {
             return EINVAL;
@@ -422,6 +465,9 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
                 None => return EINVAL,
             }
         };
+        if own.is_some_and(|program| !own_folder(path, program)) {
+            return EACCES;
+        }
         let mut out = [0u8; LIST_BYTES];
         let (mut at, mut index, mut full) = (0, 0, false);
         let listed = store.list(path, &mut |name, folder| {
@@ -601,6 +647,45 @@ mod tests {
     fn call(files: &mut AppFiles<4, 2>, store: &mut Files, pid: u64, number: u64, args: [u64; 3], page: &mut Page) -> u64 {
         let mut scratch = [0u8; 1024];
         files.call(pid, "note", number, args, page, store, &mut scratch)
+    }
+
+    #[test]
+    fn a_confined_program_reads_and_lists_only_its_own_folder() {
+        let mut store = Files::seeded();
+        let mut files = AppFiles::<4, 2>::new();
+        let mut scratch = [0u8; 1024];
+        let mut go = |files: &mut AppFiles<4, 2>, pid: u64, number: u64, path: &str| {
+            let mut page = page_with(path);
+            files.call(pid, "plot", number, [BASE, path.len() as u64, 0], &mut page, &mut store, &mut scratch)
+        };
+        let list = |files: &mut AppFiles<4, 2>, store: &mut Files, pid: u64, path: &str| {
+            let mut page = page_with(path);
+            let mut scratch = [0u8; 1024];
+            files.call(pid, "plot", SYS_LIST, [BASE, path.len() as u64, BASE + 2048], &mut page, store, &mut scratch)
+        };
+        // Unconfined, as every program was before.
+        assert!(go(&mut files, 5, SYS_OPEN, "hello.txt") <= i64::MAX as u64);
+        assert_eq!(files.confine(0), Err(EINVAL));
+        files.confine(6).unwrap();
+        files.confine(6).unwrap();
+        assert!(files.is_confined(6) && !files.is_confined(5));
+        for path in ["hello.txt", "/hello.txt", "data/note/note.txt", "data/plotter/x", "data", "system/readme.txt"] {
+            assert_eq!(go(&mut files, 6, SYS_OPEN, path), EACCES, "{path}");
+        }
+        // Its own folder is reachable: a missing file there is just missing.
+        assert_eq!(go(&mut files, 6, SYS_OPEN, "data/plot/none.txt"), ENOENT);
+        assert_eq!(list(&mut files, &mut store, 6, "/"), EACCES);
+        assert_eq!(list(&mut files, &mut store, 6, "data"), EACCES);
+        assert_ne!(list(&mut files, &mut store, 6, "data/plot"), EACCES);
+        assert_ne!(list(&mut files, &mut store, 5, "/"), EACCES);
+        // Exit ends the confinement; the places run out rather than wrap.
+        files.close_all(6);
+        assert!(!files.is_confined(6));
+        for pid in 1..=CONFINED as u64 {
+            files.confine(pid).unwrap();
+        }
+        assert_eq!(files.confine(99), Err(ENOMEM));
+        assert!(!own_folder("data/plot", "plo") && own_folder("data/plot", "plot") && own_folder("data/plot/a/b", "plot"));
     }
 
     #[test]

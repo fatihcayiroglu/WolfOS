@@ -272,6 +272,9 @@ mod ps2_mouse;
 // The normal boot's desktop and the pieces only it uses (ADR-0328).
 #[cfg(wolfos_desktop)]
 mod desktop_session;
+// Application packages for the desktop (ADR-0417).
+#[cfg(wolfos_desktop)]
+mod wolfpkg;
 // Window frames: title bars and borders for the desktop (ADR-0329).
 #[cfg(any(test, wolfos_desktop))]
 mod window_frame;
@@ -394,7 +397,7 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "virtio-net-smoke",
@@ -703,6 +706,8 @@ mod qemu_edu_msi;
 mod qemu_lapic_msi;
 #[cfg(feature = "qemu-amdvi-smoke")]
 mod amdvi_qemu_smoke;
+#[cfg(feature = "acpi-s3-smoke")]
+mod acpi_s3_smoke;
 #[cfg(any(wolfos_desktop, 
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
@@ -1771,6 +1776,9 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     // Resets the machine on the first boot; returns on the boot after it.
     #[cfg(feature = "acpi-reset-smoke")]
     acpi_walk::reset_smoke(acpi_info, hhdm.offset, entries);
+    // Suspends to RAM and resumes, then powers off below (ADR-0416).
+    #[cfg(feature = "acpi-s3-smoke")]
+    acpi_walk::s3_smoke(acpi_info, hhdm.offset, entries);
     // Powers the machine off; prints the reason and halts if it can't.
     #[cfg(feature = "acpi-poweroff-smoke")]
     acpi_walk::power_off_smoke(acpi_info, hhdm.offset, entries);

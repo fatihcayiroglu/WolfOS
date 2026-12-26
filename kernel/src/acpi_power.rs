@@ -76,6 +76,21 @@ pub enum PowerError {
     /// Two `_S5` declarations disagree.
     #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     ConflictingS5,
+    /// The S3 counterparts, for the suspend-to-RAM stage (ADR-0416).
+    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    NoS3,
+    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    BadS3,
+    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    ConflictingS3,
+    /// No FACS, or one whose signature, length or waking vector is unusable.
+    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    NoFacs,
+    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    BadFacs,
+    /// No PM1a event block to read the wake status from.
+    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    NoPm1aEvent,
     #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NoResetRegister,
     #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
@@ -302,10 +317,19 @@ fn pkg_length(aml: &[u8], at: usize) -> Option<(usize, usize)> {
     Some((length, 1 + follow))
 }
 
-/// The package after `_S5_` at `name` (the index of `_`), if it is a
-/// `Name` declaration.
+/// Why a sleep-state package could not be read.
 #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
-fn s5_at(aml: &[u8], name: usize) -> Option<Result<SleepTypes, PowerError>> {
+enum SleepLookup {
+    NotDsdt,
+    Missing,
+    Malformed,
+    Conflicting,
+}
+
+/// The package after a `_Sx_` name at `name` (the index of `_`), if it is
+/// a `Name` declaration.
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
+fn sleep_package_at(aml: &[u8], name: usize) -> Option<Result<SleepTypes, SleepLookup>> {
     // NameOp, optionally with a root prefix: `08 _S5_` or `08 5C _S5_`.
     let named = match name.checked_sub(1).map(|i| aml[i]) {
         Some(0x08) => true,
@@ -323,25 +347,25 @@ fn s5_at(aml: &[u8], name: usize) -> Option<Result<SleepTypes, PowerError>> {
     }
     at += 1;
     let Some((length, used)) = pkg_length(aml, at) else {
-        return Some(Err(PowerError::BadS5));
+        return Some(Err(SleepLookup::Malformed));
     };
     let end = at + length;
     at += used;
     let count = aml.get(at).copied().unwrap_or(0);
     at += 1;
     if count < 2 || end > aml.len() {
-        return Some(Err(PowerError::BadS5));
+        return Some(Err(SleepLookup::Malformed));
     }
     let mut types = [0u8; 2];
     for slot in &mut types {
         let Some((value, used)) = aml_integer(aml, at).filter(|&(v, _)| v <= 7) else {
-            return Some(Err(PowerError::BadS5));
+            return Some(Err(SleepLookup::Malformed));
         };
         *slot = value as u8;
         at += used;
     }
     if at > end {
-        return Some(Err(PowerError::BadS5));
+        return Some(Err(SleepLookup::Malformed));
     }
     Some(Ok(SleepTypes {
         a: types[0],
@@ -349,28 +373,144 @@ fn s5_at(aml: &[u8], name: usize) -> Option<Result<SleepTypes, PowerError>> {
     }))
 }
 
-/// Find the S5 sleep types in a whole DSDT (header included).
+/// The sleep types a whole DSDT (header included) declares under `state`
+/// (`_S5_`, `_S3_`): every `Name` declaration of it must agree.
 #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
-pub fn find_s5(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
+fn find_sleep_state(dsdt: &[u8], state: &[u8; 4]) -> Result<SleepTypes, SleepLookup> {
     if dsdt.get(0..4) != Some(b"DSDT") {
-        return Err(PowerError::NotDsdt);
+        return Err(SleepLookup::NotDsdt);
     }
-    let aml = dsdt.get(SDT_HEADER_LEN..).ok_or(PowerError::NotDsdt)?;
+    let aml = dsdt.get(SDT_HEADER_LEN..).ok_or(SleepLookup::NotDsdt)?;
     let mut found: Option<SleepTypes> = None;
     for name in 0..aml.len().saturating_sub(3) {
-        if &aml[name..name + 4] != b"_S5_" {
+        if &aml[name..name + 4] != state {
             continue;
         }
-        let Some(types) = s5_at(aml, name) else {
+        let Some(types) = sleep_package_at(aml, name) else {
             continue;
         };
         let types = types?;
         match found {
-            Some(seen) if seen != types => return Err(PowerError::ConflictingS5),
+            Some(seen) if seen != types => return Err(SleepLookup::Conflicting),
             _ => found = Some(types),
         }
     }
-    found.ok_or(PowerError::NoS5)
+    found.ok_or(SleepLookup::Missing)
+}
+
+/// Find the S5 sleep types in a whole DSDT (header included).
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
+pub fn find_s5(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
+    find_sleep_state(dsdt, b"_S5_").map_err(|lookup| match lookup {
+        SleepLookup::NotDsdt => PowerError::NotDsdt,
+        SleepLookup::Missing => PowerError::NoS5,
+        SleepLookup::Malformed => PowerError::BadS5,
+        SleepLookup::Conflicting => PowerError::ConflictingS5,
+    })
+}
+
+/// Find the S3 (suspend to RAM) sleep types in a whole DSDT.
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub fn find_s3(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
+    find_sleep_state(dsdt, b"_S3_").map_err(|lookup| match lookup {
+        SleepLookup::NotDsdt => PowerError::NotDsdt,
+        SleepLookup::Missing => PowerError::NoS3,
+        SleepLookup::Malformed => PowerError::BadS3,
+        SleepLookup::Conflicting => PowerError::ConflictingS3,
+    })
+}
+
+/// FADT fields only the suspend stage reads (ACPI 6.5 table 5.9).
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+const FIRMWARE_CTRL: usize = 36;
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+const PM1A_EVT_BLK: usize = 56;
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+const X_FIRMWARE_CTRL: usize = 132;
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+const X_PM1A_EVT_BLK: usize = 148;
+
+/// PM1 status register: the machine woke from a sleep state.
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub const WAK_STS: u16 = 1 << 15;
+
+/// What the suspend stage needs beyond `Fadt`: where the FACS is, and the
+/// PM1a event block whose status register reports the wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub struct SleepFadt {
+    pub facs: u64,
+    pub pm1a_evt: u16,
+}
+
+/// Parse the suspend fields of a whole FADT. The extended FACS address,
+/// when nonzero, wins over the 32-bit one, as the specification says.
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub fn parse_sleep_fadt(table: &[u8]) -> Result<SleepFadt, PowerError> {
+    if table.get(0..4) != Some(b"FACP") {
+        return Err(PowerError::NotFadt);
+    }
+    if table.len() < FLAGS + 4 {
+        return Err(PowerError::TooShort);
+    }
+    let facs = match u64_at(table, X_FIRMWARE_CTRL).unwrap_or(0) {
+        0 => u64::from(u32_at(table, FIRMWARE_CTRL).unwrap()),
+        x => x,
+    };
+    if facs == 0 {
+        return Err(PowerError::NoFacs);
+    }
+    let pm1a_evt = pm1_block(table, PM1A_EVT_BLK, X_PM1A_EVT_BLK)?.ok_or(PowerError::NoPm1aEvent)?;
+    Ok(SleepFadt { facs, pm1a_evt })
+}
+
+/// FACS layout (ACPI 6.5 table 5.14).
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub const FACS_LENGTH: usize = 64;
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub const FACS_WAKING_VECTOR: usize = 12;
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub const FACS_X_WAKING_VECTOR: usize = 24;
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+const FACS_VERSION: usize = 32;
+
+/// What the FACS says about waking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub struct Facs {
+    pub length: u32,
+    pub version: u8,
+    /// The 32-bit real-mode waking vector firmware holds now.
+    pub waking_vector: u32,
+    /// The 64-bit one, from version 1; firmware prefers it when nonzero.
+    pub x_waking_vector: Option<u64>,
+}
+
+/// Parse a FACS (it has no checksum).
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub fn parse_facs(bytes: &[u8]) -> Result<Facs, PowerError> {
+    if bytes.get(0..4) != Some(b"FACS") {
+        return Err(PowerError::NoFacs);
+    }
+    let length = u32_at(bytes, 4).ok_or(PowerError::BadFacs)?;
+    if (length as usize) < FACS_LENGTH || bytes.len() < FACS_LENGTH {
+        return Err(PowerError::BadFacs);
+    }
+    let version = bytes[FACS_VERSION];
+    Ok(Facs {
+        length,
+        version,
+        waking_vector: u32_at(bytes, FACS_WAKING_VECTOR).unwrap(),
+        x_waking_vector: (version >= 1).then(|| u64_at(bytes, FACS_X_WAKING_VECTOR).unwrap()),
+    })
+}
+
+/// The real-mode waking vector for code at physical `entry`: firmware
+/// jumps to segment `entry >> 4`, offset `entry & 0xf`, so the code must
+/// lie below 1 MiB. A page-aligned entry keeps the offset at zero.
+#[cfg(any(test, feature = "acpi-s3-smoke"))]
+pub fn real_mode_waking_vector(entry: u64) -> Option<u32> {
+    (entry != 0 && entry % 4096 == 0 && entry < 0x10_0000).then_some(entry as u32)
 }
 
 /// The PM1 control word that enters a sleep state: `current` with its
@@ -644,5 +784,76 @@ mod tests {
         assert!(!needs_acpi_enable(&no_smi, 0));
         let no_value = Fadt { acpi_enable: 0, ..fadt };
         assert!(!needs_acpi_enable(&no_value, 0));
+    }
+
+    /// `Name (_S3, Package (4) { One, One, Zero, Zero })`, as QEMU emits
+    /// with S3 enabled.
+    const QEMU_S3: [u8; 12] = [0x08, b'_', b'S', b'3', b'_', 0x12, 0x06, 0x04, 1, 1, 0, 0];
+
+    #[test]
+    fn s3_is_read_like_s5_and_only_from_its_own_name() {
+        let mut aml = QEMU_S5.to_vec();
+        aml.extend_from_slice(&QEMU_S3);
+        assert_eq!(find_s3(&dsdt(&aml)), Ok(SleepTypes { a: 1, b: 1 }));
+        assert_eq!(find_s5(&dsdt(&aml)), Ok(SleepTypes { a: 0, b: 0 }));
+        // A DSDT without `_S3` (QEMU's default with S3 disabled).
+        assert_eq!(find_s3(&dsdt(&QEMU_S5)), Err(PowerError::NoS3));
+        let mut conflict = QEMU_S3.to_vec();
+        let mut other = QEMU_S3;
+        other[8] = 0;
+        conflict.extend_from_slice(&other);
+        assert_eq!(find_s3(&dsdt(&conflict)), Err(PowerError::ConflictingS3));
+        // Opcode 0x0a with a byte above 7 is no sleep type.
+        let wide = [0x08, b'_', b'S', b'3', b'_', 0x12, 0x07, 0x04, 0x0a, 9, 1, 0, 0];
+        assert_eq!(find_s3(&dsdt(&wide)), Err(PowerError::BadS3));
+        assert_eq!(find_s3(b"SSDT"), Err(PowerError::NotDsdt));
+    }
+
+    #[test]
+    fn sleep_fadt_prefers_extended_facs_and_needs_a_pm1a_event_block() {
+        let mut t = qemu_fadt();
+        assert_eq!(parse_sleep_fadt(&t), Err(PowerError::NoFacs));
+        t[FIRMWARE_CTRL..FIRMWARE_CTRL + 4].copy_from_slice(&0x7fe_0040u32.to_le_bytes());
+        assert_eq!(parse_sleep_fadt(&t), Err(PowerError::NoPm1aEvent));
+        t[PM1A_EVT_BLK..PM1A_EVT_BLK + 4].copy_from_slice(&0x600u32.to_le_bytes());
+        assert_eq!(parse_sleep_fadt(&t), Ok(SleepFadt { facs: 0x7fe_0040, pm1a_evt: 0x600 }));
+        t[X_FIRMWARE_CTRL..X_FIRMWARE_CTRL + 8].copy_from_slice(&0x1_0000_0040u64.to_le_bytes());
+        t[X_PM1A_EVT_BLK..X_PM1A_EVT_BLK + 12].copy_from_slice(&gas(SPACE_IO, 32, 0x608));
+        assert_eq!(parse_sleep_fadt(&t), Ok(SleepFadt { facs: 0x1_0000_0040, pm1a_evt: 0x608 }));
+        // An event block in memory space is refused, not guessed.
+        t[X_PM1A_EVT_BLK..X_PM1A_EVT_BLK + 12].copy_from_slice(&gas(SPACE_MEMORY, 32, 0x608));
+        assert_eq!(parse_sleep_fadt(&t), Err(PowerError::UnsupportedPm1));
+        assert_eq!(parse_sleep_fadt(&t[..100]), Err(PowerError::TooShort));
+        assert_eq!(parse_sleep_fadt(b"APIC"), Err(PowerError::NotFadt));
+    }
+
+    #[test]
+    fn facs_is_checked_and_its_vectors_read() {
+        let mut f = vec![0u8; FACS_LENGTH];
+        f[0..4].copy_from_slice(b"FACS");
+        f[4..8].copy_from_slice(&64u32.to_le_bytes());
+        f[FACS_WAKING_VECTOR..FACS_WAKING_VECTOR + 4].copy_from_slice(&0x9_f000u32.to_le_bytes());
+        assert_eq!(
+            parse_facs(&f),
+            Ok(Facs { length: 64, version: 0, waking_vector: 0x9_f000, x_waking_vector: None })
+        );
+        f[FACS_VERSION] = 1;
+        f[FACS_X_WAKING_VECTOR..FACS_X_WAKING_VECTOR + 8].copy_from_slice(&0x1234u64.to_le_bytes());
+        assert_eq!(parse_facs(&f).map(|facs| facs.x_waking_vector), Ok(Some(0x1234)));
+        let mut short = f.clone();
+        short[4..8].copy_from_slice(&36u32.to_le_bytes());
+        assert_eq!(parse_facs(&short), Err(PowerError::BadFacs));
+        assert_eq!(parse_facs(&f[..40]), Err(PowerError::BadFacs));
+        f[0] = b'X';
+        assert_eq!(parse_facs(&f), Err(PowerError::NoFacs));
+    }
+
+    #[test]
+    fn the_waking_vector_needs_a_page_below_one_mib() {
+        assert_eq!(real_mode_waking_vector(0x8_2000), Some(0x8_2000));
+        assert_eq!(real_mode_waking_vector(0xf_f000), Some(0xf_f000));
+        assert_eq!(real_mode_waking_vector(0x10_0000), None);
+        assert_eq!(real_mode_waking_vector(0x8_2010), None);
+        assert_eq!(real_mode_waking_vector(0), None);
     }
 }

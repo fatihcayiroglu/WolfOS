@@ -6,11 +6,14 @@ use super::{Fail, Store};
 
 pub const ROOT: &str = "system";
 const APPS: &str = "system/apps";
+/// Packages that come with the system (ADR-0417), when there are any.
+const PACKAGES: &str = "system/packages";
 const README: &[u8] = b"WolfOS boot files are read-only. Built-in applications: /system/apps.\n";
 
 pub struct BootFiles {
     programs: &'static [(&'static str, &'static str)],
     image: fn(&str) -> Option<&'static [u8]>,
+    packages: &'static [(&'static str, &'static [u8])],
 }
 
 impl BootFiles {
@@ -18,13 +21,25 @@ impl BootFiles {
         programs: &'static [(&'static str, &'static str)],
         image: fn(&str) -> Option<&'static [u8]>,
     ) -> Self {
-        Self { programs, image }
+        Self { programs, image, packages: &[] }
+    }
+
+    /// Also show these packages, as `system/packages/NAME.wpkg`.
+    pub const fn with_packages(self, packages: &'static [(&'static str, &'static [u8])]) -> Self {
+        Self { packages, ..self }
+    }
+
+    fn package(&self, path: &str) -> Option<&'static [u8]> {
+        let name = path.strip_prefix("system/packages/")?.strip_suffix(".wpkg")?;
+        self.packages.iter().find(|(known, _)| *known == name).map(|(_, bytes)| *bytes)
     }
 
     pub fn bytes(&self, path: &str) -> Result<&'static [u8], Fail> {
         match path {
             ROOT | APPS => Err(Fail::Folder),
+            PACKAGES if !self.packages.is_empty() => Err(Fail::Folder),
             "system/readme.txt" => Ok(README),
+            _ if path.starts_with("system/packages/") => self.package(path).ok_or(Fail::NotFound),
             _ => {
                 let name = path.strip_prefix("system/apps/").and_then(|n| n.strip_suffix(".elf"))
                     .ok_or(Fail::NotFound)?;
@@ -38,7 +53,23 @@ impl BootFiles {
 
     pub fn list(&self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), Fail> {
         match path {
-            ROOT => { each("apps", true, 0); each("readme.txt", false, README.len() as u64); }
+            ROOT => {
+                each("apps", true, 0);
+                if !self.packages.is_empty() {
+                    each("packages", true, 0);
+                }
+                each("readme.txt", false, README.len() as u64);
+            }
+            PACKAGES if !self.packages.is_empty() => {
+                // In the order given, which the build keeps alphabetical.
+                for (name, bytes) in self.packages {
+                    let mut full = [0u8; wolfos_model::vfs_path::WOLF_NAME_BYTES];
+                    let end = name.len().checked_add(5).filter(|&n| n <= full.len()).ok_or(Fail::Io)?;
+                    full[..name.len()].copy_from_slice(name.as_bytes());
+                    full[name.len()..end].copy_from_slice(b".wpkg");
+                    each(core::str::from_utf8(&full[..end]).map_err(|_| Fail::Io)?, false, bytes.len() as u64);
+                }
+            }
             APPS => {
                 // Deterministic alphabetical pagination, independent of
                 // the boot archive's launch order. No heap or image copies.
@@ -166,6 +197,31 @@ mod tests {
             for name in self.files.keys().filter(|name| !name.contains('/')) { each(name, false); }
             Ok(())
         }
+    }
+
+    #[test]
+    fn packages_show_only_when_the_system_has_some() {
+        let bare = BootFiles::new(PROGRAMS, image);
+        let mut root = Vec::new();
+        bare.list(ROOT, &mut |name, folder, _| root.push((name.to_string(), folder))).unwrap();
+        assert_eq!(root, [("apps".into(), true), ("readme.txt".into(), false)]);
+        assert_eq!(bare.bytes("system/packages"), Err(Fail::NotFound));
+        const PKGS: &[(&str, &[u8])] = &[("hello", b"WPKG hello"), ("plot", b"WPKG plot")];
+        let boot = BootFiles::new(PROGRAMS, image).with_packages(PKGS);
+        root.clear();
+        boot.list(ROOT, &mut |name, folder, _| root.push((name.to_string(), folder))).unwrap();
+        assert_eq!(root, [("apps".into(), true), ("packages".into(), true), ("readme.txt".into(), false)]);
+        let mut listed = Vec::new();
+        boot.list(PACKAGES, &mut |name, folder, size| listed.push((name.to_string(), folder, size))).unwrap();
+        assert_eq!(listed, [("hello.wpkg".into(), false, 10), ("plot.wpkg".into(), false, 9)]);
+        assert_eq!(boot.bytes("system/packages/plot.wpkg"), Ok(&b"WPKG plot"[..]));
+        assert_eq!(boot.bytes("system/packages/plot"), Err(Fail::NotFound));
+        assert_eq!(boot.bytes("system/packages/other.wpkg"), Err(Fail::NotFound));
+        assert_eq!(boot.bytes("system/packages"), Err(Fail::Folder));
+        let mut primary = Primary::default();
+        let mut store = MountedStore::new(&mut primary, &boot, true);
+        assert_eq!(store.write_file("system/packages/plot.wpkg", b"changed"), Err(Fail::Permission));
+        assert_eq!(primary.writes, 0);
     }
 
     #[test]

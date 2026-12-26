@@ -32,12 +32,45 @@ fn desktop_apps() {
             obj.to_str().unwrap()]);
     }
     c_apps(&path);
+    packages(&path);
     rust_apps(&path);
 }
 
 /// The desktop's programs in Rust (ADR-0356): `no_std` on the
 /// `x86_64-unknown-none` target, which uses no floating point or vector
 /// registers, statically linked at 0x401000 with the SDK's script.
+/// WolfPkg packages (ADR-0417) of two built programs, for the desktop's
+/// read-only `/system/packages`: unsigned, so the kernel treats them as
+/// from an unverified publisher. The layout is the one `wolfpkg.rs` reads;
+/// its tests check that both agree. The hash comes from coreutils'
+/// sha256sum, like the other tools this script runs.
+fn packages(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed=kernel/src/wolfpkg.rs");
+    // (name, program, version, permissions requested)
+    for (name, program, version, requested) in [("hello", "hello", 0x01_00_00u32, 0u32), ("reader", "reader", 0x01_01_00, 0b1)] {
+        let elf = path.join(format!("wolfos-app-{program}.elf"));
+        let payload = fs::read(&elf).expect("read program for its package");
+        assert!(payload.len() < 32 * 1024, "{program} does not fit a package");
+        let out = Command::new("sha256sum").arg(&elf).output().expect("run sha256sum");
+        assert!(out.status.success(), "sha256sum failed");
+        let hex = String::from_utf8(out.stdout).expect("sha256sum output");
+        let hex = hex.split_whitespace().next().expect("sha256sum digest");
+        assert_eq!(hex.len(), 64);
+        let mut bytes = vec![0u8; 168];
+        bytes[..4].copy_from_slice(b"WPKG");
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..8 + name.len()].copy_from_slice(name.as_bytes());
+        bytes[24..28].copy_from_slice(&version.to_le_bytes());
+        bytes[28..32].copy_from_slice(&requested.to_le_bytes());
+        bytes[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        for i in 0..32 {
+            bytes[40 + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex digest");
+        }
+        bytes.extend_from_slice(&payload);
+        fs::write(path.join(format!("{name}.wpkg")), bytes).expect("write package");
+    }
+}
+
 fn rust_apps(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfos.rs");
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfshader.rs");

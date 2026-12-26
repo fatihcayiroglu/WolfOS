@@ -25,6 +25,8 @@ else ifeq ($(FLAVOR),acpi-poweroff)
 FEATURES := --features acpi-poweroff-smoke
 else ifeq ($(FLAVOR),acpi-reset)
 FEATURES := --features acpi-reset-smoke
+else ifeq ($(FLAVOR),acpi-s3)
+FEATURES := --features acpi-s3-smoke
 else ifeq ($(FLAVOR),qemu-amdvi)
 FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-tpm-tis)
@@ -420,6 +422,7 @@ desktop-session-smoke:
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_vfs_smoke.py $(OUT)/wolfos-normal.iso
+	python3 scripts/qemu_desktop_packages_smoke.py $(OUT)/wolfos-normal.iso
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_viewport_smoke.py
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 800x600
@@ -504,10 +507,14 @@ pcie-hotplug-smoke:
 	python3 scripts/pcie_hotplug_smoke.py $(OUT)/wolfos-pcie-hotplug.iso
 
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke qemu-tpm-tis-smoke qemu-tpm-crb-smoke
-.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke acpi-s3-smoke
 acpi-poweroff-smoke:
 	$(MAKE) iso FLAVOR=acpi-poweroff
 	python3 scripts/acpi_poweroff_smoke.py $(OUT)/wolfos-acpi-poweroff.iso
+
+acpi-s3-smoke:
+	$(MAKE) iso FLAVOR=acpi-s3
+	python3 scripts/acpi_s3_smoke.py $(OUT)/wolfos-acpi-s3.iso
 
 acpi-reset-smoke:
 	$(MAKE) iso FLAVOR=acpi-reset
@@ -1370,6 +1377,7 @@ test:
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin wolfpkg-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/line_input.rs -o $(OUT)/line_input_tests
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests
@@ -1548,6 +1556,7 @@ test:
 	$(OUT)/pci_osc_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_s3_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests

@@ -50,8 +50,9 @@ def browser_mount(proc, qmp, out, deadline):
     tap("down", "down", "down", "ret")
     wait_for(proc, out, b"WOLFOS_DESKTOP_WINDOW app=7 state=open\r\n", deadline, start)
     # Filter the root by mount name rather than assuming a fixed number
-    # of user directories; the archive itself has two fixed entries.
-    tap("f3", *keys("system"), "ret", "esc", "down", "ret")
+    # of user directories; the archive itself has three fixed entries:
+    # apps, packages (ADR-0417) and readme.txt.
+    tap("f3", *keys("system"), "ret", "esc", "down", "down", "ret")
     expected = f"WOLFOS_DESKTOP_ARCHIVE_OPENED path=system/readme.txt bytes={len(README)} read_only=1\r\n"
     wait_for(proc, out, expected.encode(), deadline, start)
     # Close the viewer, attempt all mutating actions, then copy out.

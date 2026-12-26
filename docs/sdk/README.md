@@ -5,6 +5,22 @@ A WolfOS desktop program is a static x86-64 ELF that WolfShell starts with
 volume. It runs at CPL3 in its own address space, preempted by the clock.
 WolfOS has its own ABI; no Linux, Windows or BSD calls exist.
 
+## Packages
+
+A program can also ship as a WolfPkg package (ADR-0417): a 168-byte
+header (name, version, the permissions it asks for, the SHA-256 of the
+program, and an optional Ed25519 signature) followed by the ELF. In the
+terminal, `pkg info FILE` shows what a package is and would be granted,
+`pkg install FILE` installs it as `/apps/NAME.elf`, `pkg list` shows what
+is installed and `pkg remove NAME` takes it away. A newer version
+replaces an older one; the same or an older version is refused. No
+publisher key is trusted yet, so every package is from an unverified
+publisher: it installs only with `pkg install FILE --unverified` and is
+granted no permissions, whatever it asks for: without file read, the
+program opens and lists only its own `data/NAME/` folder. The layout of
+the header is in `kernel/src/wolfpkg.rs`; `/system/packages` holds two
+examples.
+
 ## Layout
 
 Assembly programs link with `user/hello.ld`: one text and one data

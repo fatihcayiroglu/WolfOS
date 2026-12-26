@@ -29,6 +29,10 @@ path = "kernel/src/recovery.rs"
 name = "recovery-data-tests"
 path = "kernel/src/recovery_data.rs"
 
+[[bin]]
+name = "wolfpkg-tests"
+path = "kernel/src/wolfpkg.rs"
+
 [workspace]
 members = ["model"]
 
@@ -60,6 +64,8 @@ qemu-tpm-crb-smoke = ["smoke-exit"]
 # the proof is QEMU reporting a guest shutdown, not a debug-exit code.
 acpi-poweroff-smoke = []
 acpi-reset-smoke = ["acpi-poweroff-smoke"]
+# Suspend to RAM and resume, then power off (ADR-0416).
+acpi-s3-smoke = ["acpi-poweroff-smoke", "smoke-exit"]
 # QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
 pmm-high-memory-smoke = ["smoke-exit"]
 # Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;
