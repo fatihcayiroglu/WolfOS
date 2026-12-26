@@ -2,11 +2,13 @@
 //! The discovery-only flavor enables no DMA. The separate playback flavor
 //! confines stream DMA to an isolated QEMU fixture, never a production bind.
 
+#[cfg(not(wolfaudio_translated))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::pci::{self, PciAddress};
 use crate::qemu_pci_write::config_write_u16;
 use crate::wolfaudio_hda::{self as hda, Reader, Route};
 use crate::serial;
+#[cfg(not(wolfaudio_translated))]
 use limine::memmap::Entry;
 
 const SLOT: u64 = 0x0000_4000_001d_0000;
@@ -44,6 +46,7 @@ fn wait(mut condition: impl FnMut() -> bool) -> bool {
 
 fn command(function: PciAddress) -> u16 { pci::legacy_read_u32(function, 4) as u16 }
 
+#[cfg(not(wolfaudio_translated))]
 fn mmio_bar(function: PciAddress) -> Result<u64, &'static str> {
     let low = pci::legacy_read_u32(function, 0x10);
     let high = match low & 0xf {
@@ -58,6 +61,7 @@ fn mmio_bar(function: PciAddress) -> Result<u64, &'static str> {
     Ok(address)
 }
 
+#[cfg(not(wolfaudio_translated))]
 fn find() -> Result<Option<PciAddress>, &'static str> {
     let mut found = None;
     for device in 0..32 {
@@ -105,6 +109,28 @@ impl Reader for Immediate {
 #[path = "wolfaudio_hda_playback.rs"]
 mod playback;
 
+#[cfg(wolfaudio_translated)]
+#[path = "wolfaudio_hda_translated.rs"]
+pub(crate) mod translated;
+
+// Two distinct synthetic stereo sources exercise per-stream and master gain
+// in the actual hardware playback path. The host checks every mixed pair.
+#[cfg(any(feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
+fn fill_mixed(page: &mut [u8; crate::wolfaudio_pcm::PAGE_BYTES]) -> Result<(), &'static str> {
+    use crate::{wolfaudio_mixer as mixer, wolfaudio_pcm as pcm};
+    let a = mixer::Gain::new(192).ok_or("mixer_gain")?;
+    let b = mixer::Gain::new(96).ok_or("mixer_gain")?;
+    let master = mixer::Gain::new(224).ok_or("mixer_master")?;
+    for (i, frame) in page.chunks_exact_mut(4).enumerate() {
+        let (left, right) = mixer::mix_frame(&[(pcm::sample(i), a), (pcm::sample(i * 3 + 17), b)], master)
+            .ok_or("mixer_stream_count")?;
+        frame[..2].copy_from_slice(&left.to_le_bytes());
+        frame[2..].copy_from_slice(&right.to_le_bytes());
+    }
+    Ok(())
+}
+
+
 fn route_row(codec: u8, direction: &str, route: Option<Route>) {
     if let Some(route) = route {
         serial::write_fmt(format_args!(
@@ -129,8 +155,8 @@ fn probe(mut on_codec: impl FnMut(u8, hda::Inventory) -> Result<(), &'static str
     // The no-codec fixture also must terminate after a bounded wait.
     let _ = wait(|| read16(STATESTS) & 0x7fff != 0);
     let mask = read16(STATESTS) & 0x7fff;
-    #[cfg(feature = "wolfaudio-hda-playback-smoke")]
-    if mask.count_ones() != 1 { return Err("playback_needs_single_codec"); }
+    #[cfg(any(feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
+    if mask.count_ones() != 1 { return Err("stream_needs_single_codec"); }
     if read8(CORBCTL) & 2 != 0 || read8(RIRBCTL) & 2 != 0 {
         return Err("command_dma_active");
     }
@@ -156,6 +182,7 @@ fn probe(mut on_codec: impl FnMut(u8, hda::Inventory) -> Result<(), &'static str
     Ok((mask, codecs))
 }
 
+#[cfg(not(wolfaudio_translated))]
 fn run(hhdm: u64, entries: &[&Entry]) -> Result<(), &'static str> {
     x86_64::instructions::interrupts::disable();
     let Some(function) = find()? else {
@@ -209,6 +236,7 @@ fn run(hhdm: u64, entries: &[&Entry]) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(not(wolfaudio_translated))]
 pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     match run(hhdm, entries) {
         Ok(()) => true,

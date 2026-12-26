@@ -298,6 +298,25 @@ fn nm_symbol(output: &str, name: &str) -> u64 {
 fn main() {
     // The normal flavor, built without features, ends its boot in the
     // desktop; every feature flavor keeps its own ending.
+    // Each audio proof owns controller reset, stream registers and bus
+    // mastering. A translated proof also owns the remapping unit; the
+    // AMD-Vi flavor alone inherits its required preceding EDU proof.
+    let audio_vtd = env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE").is_some();
+    let audio_amd = env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some();
+    let audio_discover = env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_SMOKE").is_some();
+    if audio_vtd || audio_amd || audio_discover {
+        assert!(!(audio_vtd && audio_amd) && !(audio_discover && (audio_vtd || audio_amd)),
+            "select exactly one WolfAudio proof");
+        for (name, _) in env::vars_os() {
+            let name = name.to_string_lossy();
+            if !name.starts_with("CARGO_FEATURE_") { continue; }
+            let allowed = matches!(name.as_ref(), "CARGO_FEATURE_DEFAULT" | "CARGO_FEATURE_SMOKE_EXIT")
+                || (audio_discover && matches!(name.as_ref(), "CARGO_FEATURE_WOLFAUDIO_HDA_SMOKE" | "CARGO_FEATURE_WOLFAUDIO_HDA_PLAYBACK_SMOKE"))
+                || (audio_vtd && name == "CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE")
+                || (audio_amd && matches!(name.as_ref(), "CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE" | "CARGO_FEATURE_QEMU_AMDVI_SMOKE"));
+            assert!(allowed, "WolfAudio proof must be exclusive; conflicting {name}");
+        }
+    }
     println!("cargo::rustc-check-cfg=cfg(wolfos_desktop)");
     // Set only for the no_std launch-contract library that `make test`
     // builds; it keeps the contract's whole public API (ADR-0374).
@@ -322,14 +341,20 @@ fn main() {
     }
     // The VT-d translation proof (ADR-0395): one driver behind the unit.
     println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() {
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE").is_some() {
         println!("cargo::rustc-cfg=vtd_driver_proof");
     }
     // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
     // after the EDU proof.
     println!("cargo::rustc-check-cfg=cfg(amdvi_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() {
+    if env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some() {
         println!("cargo::rustc-cfg=amdvi_driver_proof");
+    }
+    println!("cargo::rustc-check-cfg=cfg(wolfaudio_translated)");
+    if env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE").is_some()
+        || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some()
+    {
+        println!("cargo::rustc-cfg=wolfaudio_translated");
     }
     // The AHCI driver core on translated addresses, behind VT-d
     // (ADR-0395) or AMD-Vi (ADR-0399).

@@ -68,6 +68,8 @@ jobs:
         run: make acpi-s3-smoke
       - name: WolfAudio HDA codec discovery and independently recorded stereo PCM playback (isolated DMA only)
         run: make wolfaudio-hda-smoke
+      - name: WolfAudio HDA input and mixed output under VT-d and AMD-Vi, exact PCM, denied DMA and revocation
+        run: make wolfaudio-hda-iommu-smoke
       - name: QEMU ACPI reset through the FADT reset register, second boot, then S5 (q35, QMP guest-reset then guest-shutdown)
         run: make acpi-reset-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
