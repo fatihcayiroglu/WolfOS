@@ -172,17 +172,16 @@ pub enum Decision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyError {
-    // Only staging and confirming an update return these; no stage does
-    // either yet.
+    // Only host tests and the isolated NVMe update proof stage or confirm.
     /// The version is below the anti-rollback floor.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "nvme-update-smoke"))]
     Rollback,
     /// The active slot is unconfirmed: it may still need the other slot as
     /// its fallback.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "nvme-update-smoke"))]
     ActiveUnconfirmed,
     /// Only the active, Pending slot can be confirmed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "nvme-update-smoke"))]
     NotPendingActive,
     GenerationExhausted,
 }
@@ -266,7 +265,7 @@ pub fn decide(record: &Record, check: &impl ImageCheck) -> Decision {
 /// Before the inactive slot's image is overwritten: record it as Empty,
 /// so no record ever names an image that is half written. Write this
 /// record, then the image, then the one from `stage`.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
     if record.slot(record.active).state != SlotState::Good {
         return Err(PolicyError::ActiveUnconfirmed);
@@ -277,7 +276,7 @@ pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
 }
 
 /// Stage `manifest` into the inactive slot as the next system to start.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError> {
     if manifest.version < record.floor {
         return Err(PolicyError::Rollback);
@@ -298,7 +297,7 @@ pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError>
 }
 
 /// The running system, started from `slot`, has proven itself.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn confirm(record: &Record, slot: Slot) -> Result<Record, PolicyError> {
     if slot != record.active || !matches!(record.slot(slot).state, SlotState::Pending { .. }) {
         return Err(PolicyError::NotPendingActive);

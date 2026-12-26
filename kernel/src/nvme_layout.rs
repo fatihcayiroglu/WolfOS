@@ -50,7 +50,7 @@ pub const ADMIN_IDENTIFY: u8 = 0x06;
     feature = "nvme-driver-smoke",
     nvme_translated,
     feature = "nvme-msix-ap-smoke",
-    feature = "nvme-wolffs-smoke",
+    feature = "nvme-wolffs-smoke", feature = "nvme-update-smoke",
 ))]
 pub const NVM_FLUSH: u8 = 0x00;
 #[cfg(any(
@@ -58,7 +58,7 @@ pub const NVM_FLUSH: u8 = 0x00;
     feature = "nvme-driver-smoke",
     nvme_translated,
     feature = "nvme-msix-ap-smoke",
-    feature = "nvme-wolffs-smoke",
+    feature = "nvme-wolffs-smoke", feature = "nvme-update-smoke",
 ))]
 pub const NVM_WRITE: u8 = 0x01;
 pub const NVM_READ: u8 = 0x02;
@@ -282,7 +282,7 @@ pub const fn transfer(
     feature = "nvme-driver-smoke",
     nvme_translated,
     feature = "nvme-msix-ap-smoke",
-    feature = "nvme-wolffs-smoke",
+    feature = "nvme-wolffs-smoke", feature = "nvme-update-smoke",
 ))]
 pub const fn flush(cid: u16, nsid: u32) -> Command {
     Command::new(NVM_FLUSH, cid, nsid, 0)

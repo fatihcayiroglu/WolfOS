@@ -153,6 +153,8 @@ else ifeq ($(FLAVOR),nvme-msix-ap)
 FEATURES := --features nvme-msix-ap-smoke
 else ifeq ($(FLAVOR),nvme-boot-volume)
 FEATURES := --features nvme-boot-volume-smoke
+else ifeq ($(FLAVOR),nvme-update)
+FEATURES := --features nvme-update-smoke
 else ifeq ($(FLAVOR),nvme-wolffs)
 FEATURES := --features nvme-wolffs-smoke
 else ifeq ($(FLAVOR),nvme-iommu)
@@ -891,6 +893,12 @@ nvme-msix-ap-smoke:
 nvme-boot-volume-smoke:
 	$(MAKE) iso FLAVOR=nvme-boot-volume
 	python3 scripts/qemu_nvme_boot_volume_smoke.py $(OUT)/wolfos-nvme-boot-volume.iso
+
+.PHONY: nvme-update-smoke
+nvme-update-smoke:
+	$(MAKE) iso FLAVOR=nvme-update
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_nvme_update_smoke.py
+	python3 scripts/qemu_nvme_update_smoke.py $(OUT)/wolfos-nvme-update.iso
 
 nvme-wolffs-smoke:
 	$(MAKE) iso FLAVOR=nvme-wolffs
