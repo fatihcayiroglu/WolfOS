@@ -1,7 +1,7 @@
-//! Strict, no-heap EDID 1.x + *one* CTA-861 revision-3 extension.
+//! Strict, no-heap EDID 1.x + bounded CTA-861 and DisplayID 1.3 extensions.
 //!
 //! Fail closed on unknown video identification codes and unparsed block
-//! families (including HDMI/vendor, HDR, 4:2:0 and DisplayID). Never infer
+//! families (including HDMI/vendor, HDR, 4:2:0 and other DisplayID blocks). Never infer
 //! a physical refresh rate or write display registers here. Supported VIC
 //! modes are explicitly published CTA nominal timings, not measurements.
 //! Actual GPU scanout still requires a driver's link/PLL capability check.
@@ -32,6 +32,10 @@ pub enum FullEdidError {
     InvalidDetailedTiming,
     InvalidNativeCount,
     ModeLimit,
+    DuplicateExtension,
+    InvalidDisplayIdLayout,
+    UnsupportedDisplayIdBlock,
+    InvalidDisplayIdChecksum,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,15 +192,80 @@ fn parse_cta(block: &[u8], modes: &mut ConnectorModes) -> Result<(), FullEdidErr
     Ok(())
 }
 
-/// Accept a complete, checksummed EDID with no extension or exactly one
-/// *fully understood* CTA revision-3 extension; all other shapes fail closed.
-/// This is a pure parser, not DDC, a driver, or a real modeset.
+/// Decode a standalone DisplayID 1.3 Type I detailed progressive timing.
+/// Type I uses stored-minus-one fields, a 24-bit 10 kHz clock, and 16-bit
+/// active/blanking counts. Sync offsets have a separate polarity bit.
+/// References: DisplayID 1.3 Type I; Linux DRM drm_mode_displayid_detailed.
+/// Do not accept interlaced/stereo or reserved timing flag combinations.
+fn displayid_type1(t: &[u8]) -> Result<DisplayMode, FullEdidError> {
+    if t.len() != 20 || t[3] & 0x70 != 0 || t[3] & 0x0f > 8 {
+        return Err(FullEdidError::InvalidDetailedTiming);
+    }
+    let field = |at: usize| u32::from(u16::from_le_bytes([t[at], t[at + 1]]));
+    let clock = (u32::from(t[0]) | u32::from(t[1]) << 8 | u32::from(t[2]) << 16) + 1;
+    let (w, hb, hfront, hs) = (field(4) + 1, field(6) + 1,
+        (field(8) & 0x7fff) + 1, field(10) + 1);
+    let (h, vb, vfront, vs) = (field(12) + 1, field(14) + 1,
+        (field(16) & 0x7fff) + 1, field(18) + 1);
+    let (htotal, vtotal) = (w + hb, h + vb);
+    if w > 8192 || h > 8192 || htotal > 16384 || vtotal > 16384
+        || hfront + hs > hb || vfront + vs > vb {
+        return Err(FullEdidError::InvalidDetailedTiming);
+    }
+    let pixels = u64::from(htotal) * u64::from(vtotal);
+    let pixel_clock_khz = clock * 10;
+    let refresh_millihz = u32::try_from(
+        (u64::from(pixel_clock_khz) * 1_000_000 + pixels / 2) / pixels
+    ).map_err(|_| FullEdidError::InvalidDetailedTiming)?;
+    if refresh_millihz == 0 { return Err(FullEdidError::InvalidDetailedTiming); }
+    Ok(DisplayMode { width: w, height: h, refresh_millihz, pixel_clock_khz,
+        preferred: t[3] & 0x80 != 0, interlaced: false })
+}
+
+/// Only DisplayID 1.3 standalone display, zero continuation sections and
+/// revision-0 Type I blocks. Both the outer EDID checksum and the DisplayID
+/// section checksum are mandatory. Unparsed blocks are not silently ignored.
+fn parse_displayid(block: &[u8], modes: &mut ConnectorModes) -> Result<(), FullEdidError> {
+    if block.len() != BLOCK_LEN { return Err(FullEdidError::WrongLength); }
+    if block.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) != 0 {
+        return Err(FullEdidError::InvalidExtensionChecksum);
+    }
+    if block[0] != 0x70 || block[1] != 0x13 || block[3] != 3 || block[4] != 0 {
+        return Err(FullEdidError::UnsupportedExtension);
+    }
+    let end = 5 + usize::from(block[2]); // inner checksum byte
+    if !(28..=126).contains(&end) || block[end + 1..127].iter().any(|b| *b != 0) {
+        return Err(FullEdidError::InvalidDisplayIdLayout);
+    }
+    if block[1..=end].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) != 0 {
+        return Err(FullEdidError::InvalidDisplayIdChecksum);
+    }
+    let mut cursor = 5;
+    while cursor < end {
+        if end - cursor < 3 { return Err(FullEdidError::InvalidDisplayIdLayout); }
+        let (tag, revision, size) = (block[cursor], block[cursor + 1], usize::from(block[cursor + 2]));
+        cursor += 3;
+        if tag != 3 || revision != 0 { return Err(FullEdidError::UnsupportedDisplayIdBlock); }
+        if size == 0 || size % 20 != 0 || size > end - cursor {
+            return Err(FullEdidError::InvalidDisplayIdLayout);
+        }
+        for timing in block[cursor..cursor + size].chunks_exact(20) {
+            modes.insert(displayid_type1(timing)?)?;
+        }
+        cursor += size;
+    }
+    Ok(())
+}
+
+/// Accept a complete checksummed EDID with at most one CTA revision-3
+/// extension and one supported DisplayID 1.3 section, in either order.
+/// This is a pure parser: GPU timing evidence remains independently required.
 pub fn parse_complete(edid: &[u8]) -> Result<ConnectorModes,FullEdidError> {
     if edid.len()<BLOCK_LEN || edid.len()%BLOCK_LEN!=0 {
         return Err(FullEdidError::WrongLength);
     }
     let extensions=usize::from(edid[126]);
-    if extensions>1 { return Err(FullEdidError::UnsupportedExtensionCount); }
+    if extensions>2 { return Err(FullEdidError::UnsupportedExtensionCount); }
     if edid.len()!=(extensions+1)*BLOCK_LEN {
         return Err(FullEdidError::WrongLength);
     }
@@ -206,7 +275,18 @@ pub fn parse_complete(edid: &[u8]) -> Result<ConnectorModes,FullEdidError> {
         modes:[EMPTY;CAP],len:0,revision:base.revision,monitor:base.monitor,
     };
     for mode in base.modes() { result.insert(*mode)?; }
-    if extensions==1 { parse_cta(&edid[BLOCK_LEN..], &mut result)?; }
+    let (mut cta, mut did) = (false, false);
+    for block in edid[BLOCK_LEN..].chunks_exact(BLOCK_LEN) {
+        match block[0] {
+            0x02 if !cta => { parse_cta(block, &mut result)?; cta = true; }
+            0x70 if !did => { parse_displayid(block, &mut result)?; did = true; }
+            0x02 | 0x70 => return Err(FullEdidError::DuplicateExtension),
+            _ => return Err(FullEdidError::UnsupportedExtension),
+        }
+    }
+    if base.is_empty() && !did {
+        return Err(FullEdidError::Base(EdidError::MissingDetailedTiming));
+    }
     Ok(result)
 }
 
@@ -330,6 +410,82 @@ mod tests {
         both[128..].copy_from_slice(&c);
         both
     }
+    fn did_checksum(d: &mut [u8; 128]) {
+        let end = 5 + usize::from(d[2]);
+        if end < 127 {
+            d[end] = 0u8.wrapping_sub(d[1..end].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+        }
+        checksum(d);
+    }
+    fn did(w: u16, h: u16, hb: u16, vb: u16, clock_khz: u32) -> [u8;128] {
+        let mut d = [0;128];
+        d[..8].copy_from_slice(&[0x70, 0x13, 23, 3, 0, 3, 0, 20]);
+        let t = &mut d[8..28];
+        t[..3].copy_from_slice(&(clock_khz / 10 - 1).to_le_bytes()[..3]);
+        t[3] = 0x88;
+        for (i, val) in [w, hb, 8, 8, h, vb, 2, 2].into_iter().enumerate() {
+            t[4+i*2..6+i*2].copy_from_slice(&(val - 1).to_le_bytes());
+        }
+        did_checksum(&mut d);
+        d
+    }
+    fn large_edid(cta: [u8;128], displayid: [u8;128]) -> [u8;384] {
+        let mut b = base();
+        b[54..126].fill(0); // no DTD where the resolution/clock won't fit
+        b[126] = 2;
+        checksum(&mut b);
+        let mut e = [0;384];
+        e[..128].copy_from_slice(&b);
+        e[128..256].copy_from_slice(&cta);
+        e[256..].copy_from_slice(&displayid);
+        e
+    }
+    #[test]
+    fn displayid_supplies_high_resolution_without_a_base_dtd() {
+        for (w,h,hb,vb,clock) in [(3840,2160,560,90,594_000),(7680,4320,320,180,2_160_000)] {
+            let d = did(w,h,hb,vb,clock);
+            let bytes = large_edid(extension(),d);
+            let parsed = parse_complete(&bytes).unwrap();
+            let mode = parsed.modes().iter().find(|m| m.preferred).unwrap();
+            assert_eq!((mode.width, mode.height, mode.pixel_clock_khz, mode.refresh_millihz),
+                (u32::from(w),u32::from(h),clock,60_000));
+            let swapped = parse_complete(&large_edid(d,extension())).unwrap();
+            assert_eq!(swapped.len(), parsed.len());
+            assert!(parsed.modes().iter().all(|m| swapped.modes().contains(m)));
+        }
+    }
+    #[test]
+    fn displayid_checksums_and_all_boundaries_fail_closed() {
+        let good = did(7680,4320,320,180,2_160_000);
+        let mut d = good;
+        d[12] ^= 1;
+        assert_eq!(parse_complete(&large_edid(extension(),d)), Err(FullEdidError::InvalidExtensionChecksum));
+        checksum(&mut d);
+        assert_eq!(parse_complete(&large_edid(extension(),d)), Err(FullEdidError::InvalidDisplayIdChecksum));
+        for (offset, value, error) in [
+            (2, 127, FullEdidError::InvalidDisplayIdLayout),
+            (4, 1, FullEdidError::UnsupportedExtension),
+            (5, 4, FullEdidError::UnsupportedDisplayIdBlock),
+            (6, 1, FullEdidError::UnsupportedDisplayIdBlock),
+            (7, 21, FullEdidError::InvalidDisplayIdLayout),
+            (11, 0x98, FullEdidError::InvalidDetailedTiming),
+            (12, 255, FullEdidError::InvalidDetailedTiming),
+        ] {
+            let mut d = good;
+            d[offset] = value;
+            // Make the width case explicitly exceed the active bound.
+            if offset == 12 { d[13] = 0xff; }
+            did_checksum(&mut d);
+            assert_eq!(parse_complete(&large_edid(extension(),d)), Err(error), "offset {offset}");
+        }
+        let mut d = good; d[29] = 1; checksum(&mut d);
+        assert_eq!(parse_complete(&large_edid(extension(),d)), Err(FullEdidError::InvalidDisplayIdLayout));
+        assert_eq!(parse_complete(&large_edid(extension(),extension())), Err(FullEdidError::DuplicateExtension));
+        assert_eq!(parse_complete(&large_edid(good,good)), Err(FullEdidError::DuplicateExtension));
+        let mut e = large_edid(extension(),good);
+        e[126] = 1; checksum(&mut e[..128]);
+        assert_eq!(parse_complete(&e[..256]), Err(FullEdidError::Base(EdidError::MissingDetailedTiming)));
+    }
     fn gpu()->PipelineLimits {
         PipelineLimits {
             max_width:3840,max_height:2160,max_pixel_clock_khz:600_000,
@@ -420,8 +576,8 @@ mod tests {
                    Err(FullEdidError::WrongLength));
     }
     #[test]
-    fn reject_more_than_one_extension_even_with_valid_checksums() {
-        let mut b=base();b[126]=2;checksum(&mut b);
+    fn reject_more_than_two_extensions_even_with_valid_checksums() {
+        let mut b=base();b[126]=3;checksum(&mut b);
         assert_eq!(parse_complete(&joined(b,extension())),
                    Err(FullEdidError::UnsupportedExtensionCount));
     }

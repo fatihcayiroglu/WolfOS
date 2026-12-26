@@ -326,6 +326,8 @@ pub trait Volume {
     fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]>;
     /// `Some(true)` for a folder, `Some(false)` for a file.
     fn kind(&mut self, path: &str) -> Option<bool>;
+    /// Whether the editor may create or replace this path.
+    fn writable(&mut self, _path: &str) -> bool { true }
     fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]>;
     /// Create or replace the file `path` with `data`.
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]>;
@@ -1516,6 +1518,7 @@ impl Shell {
                     },
                     b"rm" if p.len == 0 => Err(b"not the root".as_slice()),
                     b"rm" => volume.remove(p.as_str()),
+                    b"edit" if !volume.writable(p.as_str()) => Err(b"read_only".as_slice()),
                     b"edit" => match volume.kind(p.as_str()) {
                         Some(true) => Err(b"is_a_folder".as_slice()),
                         _ => {

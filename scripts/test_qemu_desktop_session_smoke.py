@@ -15,6 +15,8 @@ from qemu_desktop_session_smoke import (
 
 READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
               "keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal")
+VIEWPORT_LINE = "WOLFOS_DESKTOP_VIEWPORT logical=800x600 framebuffer=1024x768 physical=112,84:800x600 pitch=4096"
+
 INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_dropped=0 keyboard_lost=0 "
               "mouse_irqs=33 mouse_eois=33 mouse_dropped=0 mouse_lost=0 mouse_resync=0 mouse_overflow=0")
 SHUTDOWN = [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}]
@@ -142,7 +144,7 @@ def with_placement(rows):
 
 def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None, files_line=FILES_LINE):
     rows = ["WOLFOS_PMM_AUDIT_OK total_frames=1", "WOLFOS_PCI_OK devices=6 displays=1 networks=1 storage=1",
-            "WOLFOS_NETWORK_OFFLINE adapters=1 drivers=0", "WOLFOS_BOOT_OK"] + ([files_line] if files_line else []) + [ready_line]
+            "WOLFOS_NETWORK_OFFLINE adapters=1 drivers=0", "WOLFOS_BOOT_OK"] + ([files_line] if files_line else []) + [ready_line, VIEWPORT_LINE]
     rows += events if events is not None else [
         "WOLFOS_DESKTOP_COMMAND name=mem",
         "WOLFOS_DESKTOP_COMMAND name=cpu",
@@ -378,6 +380,20 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
     def test_realistic_success(self):
         summary = validate(log(), SHUTDOWN, 0)
         self.assertIn("terminal dragged to 60,100", summary)
+
+    def test_viewport_is_mandatory_unique_ordered_and_matches_ready(self):
+        for replacement in ("", VIEWPORT_LINE + "\r\n" + VIEWPORT_LINE,
+                            VIEWPORT_LINE.replace("logical=800x600", "logical=640x480"),
+                            VIEWPORT_LINE.replace("physical=112,84", "physical=113,84"),
+                            VIEWPORT_LINE.replace("800x600 pitch", "801x600 pitch"),
+                            VIEWPORT_LINE.replace("pitch=4096", "pitch=4095"),
+                            VIEWPORT_LINE.replace("framebuffer=1024x768", "framebuffer=800x600")):
+            with self.assertRaises(ValueError):
+                validate(log().replace(VIEWPORT_LINE, replacement), SHUTDOWN, 0)
+        late = log().replace(VIEWPORT_LINE + "\r\n", "").replace(
+            "WOLFOS_DESKTOP_COMMAND name=mem\r\n", "WOLFOS_DESKTOP_COMMAND name=mem\r\n" + VIEWPORT_LINE + "\r\n")
+        with self.assertRaises(ValueError):
+            validate(late, SHUTDOWN, 0)
 
     def test_ready_line_is_parsed_and_strict(self):
         r = ready(log())

@@ -35,7 +35,7 @@ use core::sync::atomic::{Ordering, fence};
 // proofs bring their own.
 #[cfg(any(
     test,
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -43,7 +43,7 @@ use limine::memmap::Entry;
 
 #[cfg(any(
     test,
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -56,7 +56,7 @@ use crate::nvme_layout::ControllerIdentity;
 use crate::pci::{PciAddress, config_read_u32};
 #[cfg(any(
     test,
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -65,7 +65,7 @@ use crate::qemu_pci_write::config_write_u16;
 use crate::pmm;
 #[cfg(any(
     test,
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -109,14 +109,14 @@ pub(crate) const DATA_B: usize = 6;
     feature = "nvme-driver-smoke",
     nvme_translated,
     feature = "nvme-msix-ap-smoke",
-    feature = "nvme-wolffs-smoke",
+    feature = "nvme-wolffs-smoke", feature = "nvme-update-smoke",
 ))]
 pub(crate) const DATA_C: usize = 7;
 pub(crate) const FRAMES: usize = 8;
 
 #[cfg(any(
     test,
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -127,7 +127,7 @@ fn fail(reason: &str) -> bool {
 
 #[cfg(any(
     test,
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -558,7 +558,7 @@ pub(crate) fn delete_io_and_shut_down(admin: &mut Queue, regs: Regs) -> Result<(
 
 /// A reset, enabled and identified controller with one polled I/O queue,
 /// for the proofs that use the namespace as a block device.
-#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
 pub(crate) struct PolledController {
     regs: Regs,
     namespace: NamespaceIdentity,
@@ -568,7 +568,7 @@ pub(crate) struct PolledController {
 
 /// [`bring_up`] with pin-based vector 0 masked, then I/O queue `IO_QID`
 /// created for polled completions.
-#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
 pub(crate) fn bring_up_polled(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -595,7 +595,7 @@ pub(crate) fn bring_up_polled(
     })
 }
 
-#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
 impl PolledController {
     /// Delete the I/O queues and perform a normal shutdown.
     pub(crate) fn shut_down(&mut self) -> Result<(), &'static str> {
@@ -841,7 +841,7 @@ pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
 /// BSP only, interrupts disabled, after the APs park.
 #[cfg(any(
     test,
-    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -1000,7 +1000,7 @@ impl<'a> Volume<'a> {
     }
 }
 
-#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
 impl Frames {
     /// A page the device never transfers into, for the caller's scratch.
     pub(crate) fn scratch(&self) -> &'static mut [u8; PAGE_BYTES] {
@@ -1042,11 +1042,16 @@ impl crate::boot_volume::BlockDevice for Volume<'_> {
         self.writes_refused += 1;
         Err(crate::boot_volume::IoError)
     }
+
+    fn flush(&mut self) -> Result<(), crate::boot_volume::IoError> {
+        self.writes_refused += 1;
+        Err(crate::boot_volume::IoError)
+    }
 }
 
 /// The namespace as a writable block device for the WolfFS proof: one
 /// polled command per block through a kernel frame, and a real NVMe Flush.
-#[cfg(feature = "nvme-wolffs-smoke")]
+#[cfg(any(feature = "nvme-wolffs-smoke", feature = "nvme-update-smoke"))]
 pub(crate) struct Writable<'a> {
     controller: &'a mut PolledController,
     frames: &'a Frames,
@@ -1055,7 +1060,7 @@ pub(crate) struct Writable<'a> {
     pub(crate) flushes: u64,
 }
 
-#[cfg(feature = "nvme-wolffs-smoke")]
+#[cfg(any(feature = "nvme-wolffs-smoke", feature = "nvme-update-smoke"))]
 impl<'a> Writable<'a> {
     pub(crate) fn new(controller: &'a mut PolledController, frames: &'a Frames) -> Self {
         Self {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import unittest
 
-from qemu_wolfdisplay_dual_head_smoke import check_capture, check_dual, expected_head, scene
+from qemu_wolfdisplay_dual_head_smoke import check_capture, check_dual, connected_loopback, expected_head, scene
 
 # The lines QEMU 8.2 gave with both heads at 1024x768.
 REAL = [
@@ -40,6 +40,37 @@ def log(change=None, drop=None):
 class DualHeadTests(unittest.TestCase):
     def test_the_real_log(self):
         self.assertIsNone(check_dual(log()))
+
+    def test_high_resolution_requires_exact_large_backing_reclamation(self):
+        # Construct a high-resolution transcript for the validator, not
+        # evidence of an actual emulator run.
+        grow = (3840, 2160)
+        pages = (grow[0] * grow[1] * 4 + 4095) // 4096
+        pixels = 4279296 - 1600 * 900 + grow[0] * grow[1]
+        lines = [
+            line.replace("1600x900", "3840x2160")
+                .replace("bounds=2624x900", "bounds=4864x2160")
+                .replace("pixels=4279296", f"pixels={pixels}")
+            for line in REAL
+        ]
+        index = next(i for i, line in enumerate(lines) if line.startswith("WOLFOS_WOLFDISPLAY_DRAWN "))
+        proof = f"WOLFOS_WOLFDISPLAY_LARGE_BACKING frames_allocated={pages} frames_released={pages} reset=1"
+        lines.insert(index, proof)
+        high = "\n".join(lines) + "\n"
+        self.assertIsNone(check_dual(high, grow))
+        self.assertIsNotNone(check_dual(high, (2560, 1440)))
+        for incorrect in ("", proof.replace("reset=1", "reset=0"),
+                          proof.replace(f"frames_released={pages}", f"frames_released={pages - 1}"),
+                          proof + "\n" + proof):
+            self.assertIsNotNone(check_dual(high.replace(proof, incorrect), grow))
+
+    def test_connected_qmp_has_two_connected_endpoints(self):
+        host, guest = connected_loopback()
+        with host, guest:
+            host.sendall(b"qmp")
+            self.assertEqual(guest.recv(3), b"qmp")
+            guest.sendall(b"ok")
+            self.assertEqual(host.recv(2), b"ok")
 
     def test_the_second_head_must_be_what_qemu_was_asked_for(self):
         for change in (("device_scanouts=2", "device_scanouts=1"),
@@ -89,6 +120,8 @@ class DualHeadTests(unittest.TestCase):
         first, second = expected_head(0, 1024, 768), expected_head(1024, 1024, 768)
         shot = lambda pixels: (1024, 768, pixels)
         self.assertIsNone(check_capture("extended", [shot(first), shot(second)]))
+        self.assertIsNotNone(check_capture("extended", [shot(first)]))
+        self.assertIsNotNone(check_capture("extended", [shot(first), shot(second), shot(second)]))
         self.assertIsNone(check_capture("mirrored", [shot(first), shot(first)]))
         self.assertIsNotNone(check_capture("extended", [shot(first), shot(first)]))
         self.assertIsNotNone(check_capture("mirrored", [shot(first), shot(second)]))
@@ -102,6 +135,8 @@ class DualHeadTests(unittest.TestCase):
         # picture fails.
         resized = (800, 600, expected_head(1024, 800, 600))
         self.assertIsNone(check_capture("resized", [shot(first), resized]))
+        vga = (640, 480, expected_head(1024, 640, 480))
+        self.assertIsNone(check_capture("resized", [shot(first), vga], resize=(640, 480)))
         self.assertIsNotNone(check_capture("resized", [shot(first), (640, 480, bytes(640 * 480 * 3))]))
         self.assertIsNotNone(check_capture("resized", [shot(first), shot(second)]))
         self.assertIsNotNone(check_capture("resized", [shot(first), (800, 600, expected_head(0, 800, 600))]))

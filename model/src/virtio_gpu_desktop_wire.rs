@@ -324,20 +324,18 @@ pub fn attach_pages(addrs: &[u64], pages: usize, out: &mut [u8], fence: u64) -> 
     if out.len() < REQUEST_LIMIT {
         return Err(Error::ShortBuffer);
     }
-    for (i, addr) in addrs.iter().copied().enumerate() {
-        if addr == 0 || addr % FRAME_BYTES != 0 || addr.checked_add(FRAME_BYTES).is_none() {
-            return Err(Error::UnalignedFrame);
-        }
-        if addrs[..i].iter().any(|other| *other == addr) {
-            return Err(Error::DuplicateFrame);
-        }
-    }
+    // Validate and merge runs first. A page in a run is unique by
+    // construction; checking the bounded physical intervals against each
+    // other avoids the quadratic all-pages scan on large framebuffers.
     let mut runs = [(0u64, 0u64); MAX_ENTRIES];
     let mut entries = 0usize;
     for addr in addrs.iter().copied() {
+        if addr == 0 || addr % FRAME_BYTES != 0 || addr.checked_add(FRAME_BYTES).is_none() {
+            return Err(Error::UnalignedFrame);
+        }
         if entries > 0 {
             let (start, len) = runs[entries - 1];
-            if start + len == addr {
+            if start + len == addr && len + FRAME_BYTES <= u64::from(u32::MAX) {
                 runs[entries - 1] = (start, len + FRAME_BYTES);
                 continue;
             }
@@ -348,11 +346,19 @@ pub fn attach_pages(addrs: &[u64], pages: usize, out: &mut [u8], fence: u64) -> 
         runs[entries] = (addr, FRAME_BYTES);
         entries += 1;
     }
+    // Each run's exclusive end was checked when its last frame was read.
+    for (i, &(start, len)) in runs[..entries].iter().enumerate() {
+        if runs[..i].iter().any(|&(other, other_len)| {
+            start < other + other_len && other < start + len
+        }) {
+            return Err(Error::DuplicateFrame);
+        }
+    }
     let mut total = 0u64;
     for (_, len) in runs[..entries].iter().copied() {
         total = total.checked_add(len).ok_or(Error::ExtentMismatch)?;
     }
-    if total != pages as u64 * FRAME_BYTES || entries == 0 {
+    if Some(total) != (pages as u64).checked_mul(FRAME_BYTES) || entries == 0 {
         return Err(Error::ExtentMismatch);
     }
     let len = ATTACH_HEADER_BYTES + entries * ENTRY_BYTES;

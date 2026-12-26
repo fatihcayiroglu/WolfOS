@@ -172,17 +172,16 @@ pub enum Decision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyError {
-    // Only staging and confirming an update return these; no stage does
-    // either yet.
+    // Only host tests and the isolated NVMe update proof stage or confirm.
     /// The version is below the anti-rollback floor.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "nvme-update-smoke"))]
     Rollback,
     /// The active slot is unconfirmed: it may still need the other slot as
     /// its fallback.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "nvme-update-smoke"))]
     ActiveUnconfirmed,
     /// Only the active, Pending slot can be confirmed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "nvme-update-smoke"))]
     NotPendingActive,
     GenerationExhausted,
 }
@@ -266,7 +265,7 @@ pub fn decide(record: &Record, check: &impl ImageCheck) -> Decision {
 /// Before the inactive slot's image is overwritten: record it as Empty,
 /// so no record ever names an image that is half written. Write this
 /// record, then the image, then the one from `stage`.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
     if record.slot(record.active).state != SlotState::Good {
         return Err(PolicyError::ActiveUnconfirmed);
@@ -277,7 +276,7 @@ pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
 }
 
 /// Stage `manifest` into the inactive slot as the next system to start.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError> {
     if manifest.version < record.floor {
         return Err(PolicyError::Rollback);
@@ -298,7 +297,7 @@ pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError>
 }
 
 /// The running system, started from `slot`, has proven itself.
-#[cfg(test)]
+#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn confirm(record: &Record, slot: Slot) -> Result<Record, PolicyError> {
     if slot != record.active || !matches!(record.slot(slot).state, SlotState::Pending { .. }) {
         return Err(PolicyError::NotPendingActive);
@@ -417,9 +416,12 @@ pub fn decode(bytes: &[u8; RECORD_BYTES]) -> Result<Record, CopyError> {
 }
 
 /// The newest valid record of the two copies, and which copy holds it;
-/// `None` when neither copy is valid (start Recovery).
+/// `None` when neither copy is valid or equal-generation records disagree
+/// (start Recovery). A CRC validates bytes, not the authority of one
+/// conflicting history over another.
 pub fn load(copies: [&[u8; RECORD_BYTES]; 2]) -> Option<(Record, usize)> {
     match (decode(copies[0]), decode(copies[1])) {
+        (Ok(a), Ok(b)) if a.generation == b.generation && a != b => None,
         (Ok(a), Ok(b)) => Some(if b.generation > a.generation {
             (b, 1)
         } else {
@@ -714,6 +716,18 @@ mod tests {
         assert_eq!(load([&blank, &blank]), None);
         assert_eq!(write_target(0), 1);
         assert_eq!(write_target(1), 0);
+    }
+
+    #[test]
+    fn equal_generation_records_must_agree() {
+        let old = Record::install(manifest(1));
+        let mut conflict = old;
+        conflict.floor += 1;
+        let (a, b) = (encode(&old), encode(&conflict));
+        assert!(decode(&a).is_ok() && decode(&b).is_ok());
+        assert_eq!(load([&a, &a]), Some((old, 0)));
+        assert_eq!(load([&a, &b]), None);
+        assert_eq!(load([&b, &a]), None);
     }
 
     /// Every way a write of the next record can be cut short leaves either

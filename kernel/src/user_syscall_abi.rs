@@ -215,6 +215,18 @@ pub fn valid_user_rflags(flags: u64) -> bool {
     flags & 0x2 != 0 && flags & !ALLOWED_USER_RFLAGS == 0
 }
 
+/// An asynchronous interrupt may capture the CPU's transient Resume Flag
+/// (observed in QEMU when interrupting a tight loop). It is not a user
+/// permission: discard it before resuming from a trusted IRQ/recall frame.
+/// Do not accept it from INT 0x80, and never clear/accept other unsafe bits.
+#[cfg(any(test, wolfos_desktop))]
+pub fn desktop_irq_rflags(flags: u64) -> Option<u64> {
+    const IF: u64 = 1 << 9;
+    const RF: u64 = 1 << 16;
+    let normalized = flags & !RF;
+    (normalized & IF != 0 && valid_user_rflags(normalized & !IF)).then_some(normalized)
+}
+
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -406,6 +418,20 @@ mod tests {
             0x1_0000_0002, u64::MAX
         ] {
             assert!(!valid_user_rflags(flags), "unsafe trap flags {flags:#x}");
+        }
+    }
+
+    #[test]
+    fn asynchronous_irq_discards_only_rf_and_retains_strict_syscall_flags() {
+        for flags in [0x202, 0x206, 0xad7] {
+            assert_eq!(desktop_irq_rflags(flags), Some(flags));
+            assert_eq!(desktop_irq_rflags(flags | 0x10000), Some(flags));
+            assert!(!valid_user_rflags((flags | 0x10000) & !0x200));
+        }
+        for unsafe_flags in [0, 0x2, 0x200, 0x302, 0x602, 0x1202,
+            0x2202, 0x4202, 0x20202, 0x40202, 0x200202, u64::MAX] {
+            assert_eq!(desktop_irq_rflags(unsafe_flags), None);
+            assert_eq!(desktop_irq_rflags(unsafe_flags | 0x10000), None);
         }
     }
 

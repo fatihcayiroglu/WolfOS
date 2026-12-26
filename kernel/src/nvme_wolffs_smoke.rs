@@ -794,9 +794,12 @@ fn data_session(disk: &mut Cut<'_>, mount: &mut Mount) -> Result<DataEvidence, D
     let mut bytes = 0;
     let files = mount.each(|_, size| bytes += size)?;
     contents_ok &= mount.open_count() == 0;
+    let generation = mount.generation().unwrap_or(0);
+    mount.unmount()?;
+    contents_ok &= mount.generation().is_none();
     Ok(DataEvidence {
         mounted,
-        generation: mount.generation().unwrap_or(0),
+        generation,
         files,
         bytes,
         writer_busy,

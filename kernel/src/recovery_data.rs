@@ -321,6 +321,9 @@ mod tests {
         fn write(&mut self, _: u64, _: &[u8]) -> Result<(), IoError> {
             panic!("Recovery must never write");
         }
+        fn flush(&mut self) -> Result<(), IoError> {
+            panic!("Recovery must never flush");
+        }
     }
 
     /// The test's own writable view, used only to lay out a volume.
