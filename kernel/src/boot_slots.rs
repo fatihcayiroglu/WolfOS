@@ -417,9 +417,12 @@ pub fn decode(bytes: &[u8; RECORD_BYTES]) -> Result<Record, CopyError> {
 }
 
 /// The newest valid record of the two copies, and which copy holds it;
-/// `None` when neither copy is valid (start Recovery).
+/// `None` when neither copy is valid or equal-generation records disagree
+/// (start Recovery). A CRC validates bytes, not the authority of one
+/// conflicting history over another.
 pub fn load(copies: [&[u8; RECORD_BYTES]; 2]) -> Option<(Record, usize)> {
     match (decode(copies[0]), decode(copies[1])) {
+        (Ok(a), Ok(b)) if a.generation == b.generation && a != b => None,
         (Ok(a), Ok(b)) => Some(if b.generation > a.generation {
             (b, 1)
         } else {
@@ -714,6 +717,18 @@ mod tests {
         assert_eq!(load([&blank, &blank]), None);
         assert_eq!(write_target(0), 1);
         assert_eq!(write_target(1), 0);
+    }
+
+    #[test]
+    fn equal_generation_records_must_agree() {
+        let old = Record::install(manifest(1));
+        let mut conflict = old;
+        conflict.floor += 1;
+        let (a, b) = (encode(&old), encode(&conflict));
+        assert!(decode(&a).is_ok() && decode(&b).is_ok());
+        assert_eq!(load([&a, &a]), Some((old, 0)));
+        assert_eq!(load([&a, &b]), None);
+        assert_eq!(load([&b, &a]), None);
     }
 
     /// Every way a write of the next record can be cut short leaves either

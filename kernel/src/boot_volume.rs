@@ -1308,6 +1308,21 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_records_at_the_same_generation_enter_recovery_without_writes() {
+        let mut disk = disk();
+        let (mut record, _) = reload(&mut disk);
+        let original = slots::encode(&record);
+        record.floor += 1;
+        let conflict = slots::encode(&record);
+        for (first, second) in [(&original, &conflict), (&conflict, &original)] {
+            put(&mut disk.bytes, RECORD.first, 0, first);
+            put(&mut disk.bytes, RECORD.first + 1, 0, second);
+            assert_eq!(prepare(&mut disk), Err(VolumeError::NoRecord));
+            assert!(disk.writes.is_empty());
+        }
+    }
+
+    #[test]
     fn a_record_that_cannot_be_read_at_all_is_an_io_failure() {
         // Reads of both record copies fail; everything else reads.
         struct Unreadable(Disk);
