@@ -256,7 +256,19 @@ impl Processes for KernelProcs {
             return Err("the file is larger than 32 KiB");
         }
         serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
-        self.start(name, &buffer[..n], args)
+        let confine = package_confinement(name, path, &buffer[..n], volume)?;
+        let pid = self.start(name, &buffer[..n], args)?;
+        if confine {
+            // SAFETY: the boot CPU alone serves file calls, and it is here:
+            // the program makes none before this.
+            let files = unsafe { &mut *(&raw mut APP_FILES) };
+            if files.confine(pid).is_err() {
+                let _ = user_app::kill(pid);
+                return Err("too many confined programs are running");
+            }
+            serial::write_fmt(format_args!("WOLFOS_APP_CONFINED pid={pid} name={name} folder=data/{name}\n"));
+        }
+        Ok(pid)
     }
     fn image(&self, name: &str) -> Option<&'static [u8]> {
         user_app::image(name)
@@ -324,6 +336,22 @@ impl Processes for KernelProcs {
         }
         Ok(())
     }
+}
+
+/// Whether a program loaded from the volume must read only its own
+/// folder (ADR-0417): it is the image of an installed package that was
+/// granted no file read, wherever it was copied to. A damaged registry
+/// confines too. The program at `apps/NAME.elf` of an installed package
+/// NAME must still be that package's image, or it does not start.
+fn package_confinement(name: &str, path: &str, image: &[u8], volume: &mut dyn Volume) -> Result<bool, &'static str> {
+    use crate::wolfpkg;
+    // SAFETY: boot CPU only; nothing keeps the buffer after this returns.
+    let scratch = unsafe { &mut *(&raw mut PACKAGE_SCRATCH) };
+    let Ok(registry) = wolfpkg::installed(&mut PackageFiles(volume), scratch) else {
+        return Ok(true);
+    };
+    wolfpkg::confinement(&registry, name, path, &wolfpkg::sha256(image))
+        .map_err(|_| "the installed program was changed; install its package again")
 }
 
 const PACKAGE_FILE_BYTES: usize = crate::wolfpkg::MAX_PACKAGE + 1;

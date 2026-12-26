@@ -23,8 +23,16 @@ published it. WolfPkg adds that for desktop programs.
   nothing, so such a package is *unverified* whatever its signature.
 - Policy: an unverified package installs only when the user adds
   `--unverified`, and it is granted no permission, whatever it asks for.
-  A verified one is granted what it asks for. The grant is recorded; the
-  launch path does not yet read it (see Limits).
+  A verified one is granted what it asks for.
+- Enforcement of file read: when a program is loaded from the volume, the
+  desktop hashes its image. If that is the image of an installed package
+  that was granted no file read, wherever the file now sits, the process
+  is *confined*: OPEN and LIST work only inside its own folder
+  `data/NAME/` and return -EACCES elsewhere, the boot files included.
+  Writes were already limited to that folder (ADR-0345). A damaged
+  registry confines. If `apps/NAME.elf` of an installed package is no
+  longer that package's image, it does not start. Built-in programs and
+  user files that are no package's image keep ADR-0345's rules.
 - Installed state: `apps/packages.reg`, one strict text line per package
   (name, version, granted bits, publisher, SHA-256), sorted and parsed
   strictly; a damaged registry refuses every change.
@@ -43,29 +51,35 @@ published it. WolfPkg adds that for desktop programs.
 - The terminal gets `pkg list`, `pkg info FILE`, `pkg install FILE
   [--unverified]` and `pkg remove NAME`; installed programs run with
   `run /apps/NAME.elf`. The build makes two unsigned example packages
-  (hello 1.0.0, plot 1.2.0) shown read-only at `/system/packages`.
+  (hello 1.0.0 asking for nothing, reader 1.1.0 asking for file read)
+  shown read-only at `/system/packages`.
 
 ## Evidence
 
-- 8 host tests with real SHA-256 and Ed25519 (`cargo test --bin
+- 9 host tests with real SHA-256 and Ed25519 (`cargo test --bin
   wolfpkg-tests`): every header field, trusted versus untrusted versus
   forged signatures, install/upgrade/remove, foreign files left alone,
-  damaged registries, crash at every step, the terminal output, and that
-  the build's packages parse.
+  damaged registries, crash at every step, which images are confined,
+  the terminal output, and that the build's packages parse. An
+  `app_files` test checks a confined process opens and lists only its
+  own folder and that the confinement ends with the process.
 - `scripts/qemu_desktop_packages_smoke.py` on the offline normal desktop
   (QEMU, no network adapter): refusal without consent, install with no
   permissions, duplicate refusal, run from `/apps`, remove, the removed
-  program no longer runs, and a user copy in `/apps` kept. It runs in the
+  program no longer runs, and a user copy in `/apps` kept. The installed
+  reader is confined: it cannot open `/system/readme.txt` (exit 1 after
+  two calls), it reads its own `data/reader/readme.txt` and is then
+  refused `docs/readme.txt` (exit 5 after 78 calls), while the built-in
+  reader still reads the system readme (exit 0). It runs in the
   desktop-session P0 step.
 
 ## Limits
 
 - No package is signed by a trusted publisher yet; key provisioning
   needs a reviewed decision, as for system images.
-- The granted permissions are recorded but not yet enforced when the
-  program starts: today's file-read enforcement (`app_permissions`)
-  covers built-in programs. Binding a launched `/apps` program to its
-  registry grant is the next step.
+- Only file read is enforced. Network, microphone and camera have no
+  Ring 3 device calls yet, so there is nothing to grant or refuse there.
+- At most 16 confined programs run at once; a 17th does not start.
 - One ELF per package, no dependencies, no resources, no network
   download. Packages come from the volume or the read-only system files.
 - QEMU only; no physical-hardware claim.

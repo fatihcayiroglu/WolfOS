@@ -16,8 +16,10 @@ is installed and `pkg remove NAME` takes it away. A newer version
 replaces an older one; the same or an older version is refused. No
 publisher key is trusted yet, so every package is from an unverified
 publisher: it installs only with `pkg install FILE --unverified` and is
-granted no permissions, whatever it asks for. The layout of the header
-is in `kernel/src/wolfpkg.rs`; `/system/packages` holds two examples.
+granted no permissions, whatever it asks for: without file read, the
+program opens and lists only its own `data/NAME/` folder. The layout of
+the header is in `kernel/src/wolfpkg.rs`; `/system/packages` holds two
+examples.
 
 ## Layout
 

@@ -47,7 +47,7 @@ fn desktop_apps() {
 fn packages(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=kernel/src/wolfpkg.rs");
     // (name, program, version, permissions requested)
-    for (name, program, version, requested) in [("hello", "hello", 0x01_00_00u32, 0b1u32), ("plot", "plot", 0x01_02_00, 0)] {
+    for (name, program, version, requested) in [("hello", "hello", 0x01_00_00u32, 0u32), ("reader", "reader", 0x01_01_00, 0b1)] {
         let elf = path.join(format!("wolfos-app-{program}.elf"));
         let payload = fs::read(&elf).expect("read program for its package");
         assert!(payload.len() < 32 * 1024, "{program} does not fit a package");

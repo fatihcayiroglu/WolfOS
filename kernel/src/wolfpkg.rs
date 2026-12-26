@@ -57,6 +57,8 @@ const MAGIC: &[u8; 4] = b"WPKG";
 const FORMAT: u16 = 1;
 const SIGNED: u16 = 1;
 const PERMISSIONS: u32 = 0b1111;
+/// The permission to read files outside the program's own folder.
+pub const FILE_READ: u32 = 1;
 const SIGNED_BYTES: usize = 104;
 
 const APPS: &str = "apps";
@@ -72,7 +74,7 @@ pub const TRUSTED_APP_KEYS: &[[u8; 32]] = &[];
 #[cfg(any(test, wolfos_desktop))]
 pub const BUILT: &[(&str, &[u8])] = &[
     ("hello", include_bytes!(concat!(env!("OUT_DIR"), "/hello.wpkg"))),
-    ("plot", include_bytes!(concat!(env!("OUT_DIR"), "/plot.wpkg"))),
+    ("reader", include_bytes!(concat!(env!("OUT_DIR"), "/reader.wpkg"))),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,6 +651,21 @@ pub fn remove(files: &mut dyn Files, name: &str, scratch: &mut [u8]) -> Result<E
     Ok(entry)
 }
 
+/// How a program loaded from the volume may start (ADR-0417): `Ok(true)`
+/// when it must read only its own folder, because it is the image of an
+/// installed package granted no file read, wherever it was copied to.
+/// The file at `apps/NAME.elf` of an installed package NAME must still be
+/// that package's image: `Err(WriteCheck)` otherwise.
+pub fn confinement(registry: &Registry, name: &str, path: &str, image_sha: &[u8; 32]) -> Result<bool, Error> {
+    let placed = path.strip_prefix("apps/").and_then(|file| file.strip_suffix(".elf"));
+    if let Some(entry) = placed.filter(|stem| *stem == name).and_then(|stem| registry.get(stem)) {
+        if entry.sha256 != *image_sha {
+            return Err(Error::WriteCheck);
+        }
+    }
+    Ok(registry.iter().any(|entry| entry.sha256 == *image_sha && entry.granted & FILE_READ == 0))
+}
+
 /// A `pkg` command from the desktop's terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
@@ -1111,6 +1128,28 @@ mod tests {
         let big = vec![0u8; MAX_PACKAGE + 1];
         disk.files.insert("system/big.wpkg".into(), big);
         assert_eq!(go(&mut disk, Command::Info("system/big.wpkg"), &mut text), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn package_images_without_file_read_are_confined_wherever_they_run() {
+        let mut disk = Disk::default();
+        let publisher = key(9);
+        let trusted = [publisher.verifying_key().to_bytes()];
+        let reader_elf = [ELF, b" reader"].concat();
+        let trusted_elf = [ELF, b" trusted"].concat();
+        install(&mut disk, &parse(&unsigned("reader", 1, &reader_elf), &[]).unwrap(), true, &mut scratch()).unwrap();
+        install(&mut disk, &parse(&signed("viewer", 1, FILE_READ, &trusted_elf, &publisher), &trusted).unwrap(), false, &mut scratch()).unwrap();
+        let registry = installed(&mut disk, &mut scratch()).unwrap();
+        let (reader, viewer, other) = (sha256(&reader_elf), sha256(&trusted_elf), sha256(ELF));
+        assert_eq!(confinement(&registry, "reader", "apps/reader.elf", &reader), Ok(true));
+        assert_eq!(confinement(&registry, "copy", "docs/copy.elf", &reader), Ok(true));
+        assert_eq!(confinement(&registry, "viewer", "apps/viewer.elf", &viewer), Ok(false));
+        assert_eq!(confinement(&registry, "mine", "mine.elf", &other), Ok(false));
+        // The installed file was replaced behind the registry's back.
+        assert_eq!(confinement(&registry, "reader", "apps/reader.elf", &other), Err(Error::WriteCheck));
+        assert_eq!(confinement(&registry, "viewer", "apps/viewer.elf", &reader), Err(Error::WriteCheck));
+        // Same file under another name in apps is not the package's place.
+        assert_eq!(confinement(&registry, "x", "apps/x.elf", &other), Ok(false));
     }
 
     #[test]

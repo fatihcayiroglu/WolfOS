@@ -15,8 +15,8 @@ import sys
 import tempfile
 import time
 
-from qemu_desktop_session_smoke import HELLO_TEXT, Qmp, wait_for
-from qemu_desktop_vfs_smoke import keys, run_app
+from qemu_desktop_session_smoke import HELLO_TEXT, Qmp, reader_run, wait_for
+from qemu_desktop_vfs_smoke import README, keys, run_app
 from qemu_wolfdisplay_dual_head_smoke import connected_loopback
 
 PKG = re.compile(
@@ -33,6 +33,12 @@ def pkg(proc, qmp, out, deadline, command, name="pkg"):
     wait_for(proc, out, f"WOLFOS_DESKTOP_COMMAND name={name}\r\n".encode(), deadline, start)
     rows = out[start:].decode(errors="replace").splitlines()
     return ([m for m in map(PKG.fullmatch, rows) if m], [m[1] for m in map(REFUSED.fullmatch, rows) if m], rows)
+
+
+def confined(rows, pid):
+    marker = f"WOLFOS_APP_CONFINED pid={pid} name=reader folder=data/reader"
+    if marker not in rows:
+        raise ValueError(f"reader {pid} was not confined: {rows}")
 
 
 def expect(result, done=(), refused=(), what=""):
@@ -93,10 +99,27 @@ def main():
             expect(pkg(proc, qmp, out, deadline, f"pkg install {hello} --unverified"),
                    refused=["occupied"], what="user copy")
             rows = run_app(proc, qmp, out, deadline, "run /apps/hello.elf", 2, "hello", 0, len(HELLO_TEXT) + 3)
-            expect(pkg(proc, qmp, out, deadline, "pkg install /system/packages/plot.wpkg --unverified"),
-                   done=[("install", "plot", "1.2.0", "unverified", "0", "0")], what="plot")
-            expect(pkg(proc, qmp, out, deadline, "pkg remove plot"),
-                   done=[("remove", "plot", "1.2.0", "unverified", "0", "10200")], what="remove plot")
+            # reader asks for file read; unverified, it gets none: it is
+            # confined to data/reader, wherever it is run from.
+            expect(pkg(proc, qmp, out, deadline, "pkg install /system/packages/reader.wpkg --unverified"),
+                   done=[("install", "reader", "1.1.0", "unverified", "0", "0")], what="reader")
+            rows = run_app(proc, qmp, out, deadline, "run /apps/reader.elf /system/readme.txt", 3, "reader", 1, 2)
+            confined(rows, 3)
+            for command, marker in (("mkdir /data", "mkdir"), ("mkdir /data/reader", "mkdir"),
+                                    ("cp /system/readme.txt /data/reader/readme.txt", "cp")):
+                pkg(proc, qmp, out, deadline, command, marker)
+            # Its own file reads; the system's readme it opens next is refused.
+            calls = reader_run(4, len(README))[3] - 1
+            rows = run_app(proc, qmp, out, deadline, "run /apps/reader.elf data/reader/readme.txt", 4, "reader", 5, calls)
+            confined(rows, 4)
+            # The built-in reader is not confined. (A copy of a package's
+            # image elsewhere is confined too; the shell's cp takes at most
+            # 8 KiB, so that case is covered by the host tests.)
+            rows = run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 5, "reader", 0, reader_run(5, len(README))[3])
+            if any(row.startswith("WOLFOS_APP_CONFINED ") for row in rows):
+                raise ValueError("the built-in reader was confined")
+            expect(pkg(proc, qmp, out, deadline, "pkg remove reader"),
+                   done=[("remove", "reader", "1.1.0", "unverified", "0", "10100")], what="remove reader")
             if b"WOLFOS_DESKTOP_ERROR" in out:
                 raise ValueError("desktop reported an error")
             print("PASS: WolfPkg on the offline desktop: unverified packages need consent and get no "
