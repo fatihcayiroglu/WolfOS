@@ -1114,17 +1114,20 @@ def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
 
 
 class Qmp:
-    def __init__(self, path: Path, deadline: float):
-        while True:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                self.sock.connect(str(path))
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                self.sock.close()
-                if time.monotonic() > deadline:
-                    raise TimeoutError("QMP socket never appeared")
-                time.sleep(0.05)
+    def __init__(self, path: Path | socket.socket, deadline: float):
+        if isinstance(path, socket.socket):
+            self.sock = path
+        else:
+            while True:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    self.sock.connect(str(path))
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    self.sock.close()
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("QMP socket never appeared")
+                    time.sleep(0.05)
         self.sock.settimeout(10)
         self.stream = self.sock.makefile("rwb")
         self.events: list[dict] = []
@@ -1204,9 +1207,13 @@ def wait_for(proc: subprocess.Popen, output: bytearray, marker: bytes, deadline:
 def main() -> int:
     # --no-network-adapter: QEMU gets no network adapter at all, and the
     # desktop must run just the same.
-    no_adapter = sys.argv[2:] == ["--no-network-adapter"]
-    if len(sys.argv) - no_adapter != 2 or not Path(sys.argv[1]).is_file():
-        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO [--no-network-adapter]")
+    options = sys.argv[2:]
+    no_adapter = "--no-network-adapter" in options
+    connected = "--connected-qmp" in options
+    if (len(sys.argv) < 2 or len(set(options)) != len(options)
+            or any(option not in ("--no-network-adapter", "--connected-qmp") for option in options)
+            or not Path(sys.argv[1]).is_file()):
+        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO [--no-network-adapter] [--connected-qmp]")
         return 2
     with tempfile.TemporaryDirectory(prefix="wolfos-desktop-session-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
@@ -1214,20 +1221,32 @@ def main() -> int:
         cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std",
                "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
                "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
-               "-action", "panic=shutdown", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+               "-action", "panic=shutdown"]
+        host = guest = None
+        if connected:
+            from qemu_wolfdisplay_dual_head_smoke import connected_loopback
+            host, guest = connected_loopback()
+            cmd += ["-chardev", f"socket,id=wolfqmp,fd={guest.fileno()}",
+                    "-mon", "chardev=wolfqmp,mode=control"]
+        else:
+            cmd += ["-qmp", f"unix:{qmp_path},server=on,wait=off"]
         if no_adapter:
             cmd += ["-nic", "none"]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, bufsize=0)
-        except FileNotFoundError:
-            print("missing qemu-system-x86_64")
+                                    stderr=subprocess.PIPE, bufsize=0,
+                                    pass_fds=(guest.fileno(),) if guest else ())
+        except OSError as exc:
+            if host: host.close()
+            print(f"cannot start qemu-system-x86_64: {exc}")
             return 2
+        finally:
+            if guest: guest.close()
         deadline = time.monotonic() + TIMEOUT
         output = bytearray()
         qmp = None
         try:
-            qmp = Qmp(qmp_path, deadline)
+            qmp = Qmp(host if host else qmp_path, deadline)
             wait_for(proc, output, b"WOLFOS_DESKTOP_READY ", deadline)
             wait_for(proc, output, b"focus=terminal\r\n", deadline)
             r = ready(bytes(output).decode(errors="replace"))
@@ -1588,6 +1607,11 @@ def main() -> int:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if qmp:
+                qmp.stream.close()
+                qmp.sock.close()
+            elif host:
+                host.close()
         text = bytes(output).decode(errors="replace")
         print(text)
         for event in qmp.events:

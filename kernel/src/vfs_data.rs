@@ -139,16 +139,12 @@ pub struct DataMount<const OPEN: usize, const CAP: usize> {
     open: [Open<CAP>; OPEN],
 }
 
+const _: () = assert!(wolffs::NAME_BYTES == wolfos_model::vfs_path::WOLF_NAME_BYTES
+    && wolffs::MAX_DEPTH == wolfos_model::vfs_path::WOLF_DEPTH
+    && wolffs::PATH_BYTES == wolfos_model::vfs_path::WOLF_PATH_BYTES);
+
 fn file_name(path: &str) -> Result<&str, DataError> {
-    let name = path.strip_prefix(PREFIX).ok_or(DataError::InvalidPath)?;
-    if name.len() <= wolffs::PATH_BYTES
-        && name.split('/').count() <= wolffs::MAX_DEPTH
-        && name.split('/').all(|part| wolffs::valid_name(part) && part != "." && part != "..")
-    {
-        Ok(name)
-    } else {
-        Err(DataError::InvalidPath)
-    }
+    wolfos_model::vfs_path::wolf_mounted_path(path, PREFIX).ok_or(DataError::InvalidPath)
 }
 
 impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {

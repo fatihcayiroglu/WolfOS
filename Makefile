@@ -1322,7 +1322,7 @@ test:
 	$(OUT)/virtqueue_tests
 	rustc --edition=2024 --test kernel/src/virtio_pci.rs -o $(OUT)/virtio_pci_tests
 	$(OUT)/virtio_pci_tests
-	rustc --edition=2024 --test kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
 	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
 	$(OUT)/wolfbrowser_navigation_tests
@@ -1642,7 +1642,7 @@ test:
 	$(OUT)/virtio_gpu_user_surface_copy_tests
 	rustc --edition=2024 --test kernel/src/user_copy.rs -o $(OUT)/user_copy_tests
 	$(OUT)/user_copy_tests
-	rustc --edition=2024 --test kernel/src/app_files.rs -o $(OUT)/app_files_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/app_files.rs -o $(OUT)/app_files_tests
 	$(OUT)/app_files_tests
 	gcc -std=c11 -O1 -Wall -Wextra -Werror -DWOLFOS_HOST_TEST -fno-builtin -I user/sdk/c tests/c_sdk/sdk_test.c user/sdk/c/wolfos.c -o $(OUT)/c_sdk_tests
 	$(OUT)/c_sdk_tests

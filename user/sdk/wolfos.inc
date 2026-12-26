@@ -129,6 +129,7 @@
 .equ ENOMEM, -12
 .equ EACCES, -13
 .equ EFAULT, -14
+.equ EBUSY, -16
 .equ EEXIST, -17
 .equ EISDIR, -21
 .equ EINVAL, -22
