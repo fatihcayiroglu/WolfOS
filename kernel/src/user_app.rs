@@ -1474,11 +1474,19 @@ fn count_entry(t: &mut Table, tagged: bool, warm: bool) {
 /// Whether `frame`, brought back from CPL3, is one the program may resume.
 fn user_frame(t: &Table, frame: &UserSyscallFrame) -> bool {
     let hardware = frame.hardware;
-    hardware.cs == t.user_cs
+    let valid = hardware.cs == t.user_cs
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
         && user_syscall_abi::valid_user_rflags(hardware.rflags & !0x200)
-        && hardware.rflags & 0x200 != 0
+        && hardware.rflags & 0x200 != 0;
+    if !valid { log_bad_frame("ap-trap", frame); }
+    valid
+}
+
+#[inline(never)]
+fn log_bad_frame(stage: &str, frame: &UserSyscallFrame) {
+    let h = frame.hardware;
+    crate::serial::write_fmt(format_args!("WOLFOS_APP_BAD_FRAME stage={stage} cs={:#x} ss={:#x} rip={:#x} rsp={:#x} rflags={:#x}\n", h.cs, h.ss, h.rip, h.rsp, h.rflags));
 }
 
 /// Take AP `cpu`'s finished slice. The process's slot if it made a system
@@ -1498,6 +1506,7 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
     proc.info.ticks += ap_desktop::busy_ticks(cpu).saturating_sub(since);
     let quiet = proc.owner.as_mut().is_some_and(|owner| back == boot && owner.acknowledge_quiescent(ticket, back).is_ok());
     if !quiet {
+        crate::serial::write_line("WOLFOS_APP_BAD_FRAME stage=ap-quiescent");
         end(index, Exit::BadFrame);
         return None;
     }
@@ -1577,6 +1586,7 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
 fn end(index: usize, exit: Exit) -> bool {
     let t = table();
     let Some(proc) = t.slots[index].as_mut() else { return true };
+    if matches!(exit, Exit::BadFrame) { crate::serial::write_fmt(format_args!("WOLFOS_APP_BAD_FRAME stage=end pid={} cpu={}\n", proc.info.pid, proc.info.cpu)); }
     proc.info.state = State::Ended(exit);
     let Some(owner) = proc.owner.as_mut() else { return true };
     if let Some(context) = proc.context.take() {
@@ -2183,13 +2193,14 @@ fn running(frame: &UserSyscallFrame) -> Option<&'static mut Proc> {
     let hardware = frame.hardware;
     let (root, _) = Cr3::read();
     let proc = t.slots[t.current].as_mut()?;
-    (root.start_address().as_u64() == proc.root
+    let valid = root.start_address().as_u64() == proc.root
         && hardware.cs == t.user_cs
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
         && user_syscall_abi::valid_user_rflags(hardware.rflags & !0x200)
-        && hardware.rflags & 0x200 != 0)
-        .then_some(proc)
+        && hardware.rflags & 0x200 != 0;
+    if !valid { log_bad_frame("bsp-trap", frame); }
+    valid.then_some(proc)
 }
 
 /// The INT 0x80 gate's Rust half (see user_syscall_entry).
@@ -2306,6 +2317,13 @@ pub extern "C" fn wolfos_app_irq0_dispatch(raw: *mut UserSyscallFrame) -> *mut U
     // SAFETY: the entry passes its own kernel-stack frame.
     let frame = unsafe { &mut *raw };
     if frame.hardware.cs & 3 == 3 && RUNNING.load(Ordering::Acquire) {
+        // This is the CPU's real asynchronous interrupt frame, not an
+        // INT80 frame. Never return to CPL3 with a transient RF set.
+        let Some(flags) = user_syscall_abi::desktop_irq_rflags(frame.hardware.rflags) else {
+            log_bad_frame("bsp-irq-flags", frame);
+            leave(Leave::Exit(Exit::BadFrame))
+        };
+        frame.hardware.rflags = flags;
         let Some(proc) = running(frame) else { leave(Leave::Exit(Exit::BadFrame)) };
         proc.info.ticks += 1;
         // A tick that was already pending when the slice began does not
