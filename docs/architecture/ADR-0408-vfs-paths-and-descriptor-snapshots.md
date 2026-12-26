@@ -26,3 +26,11 @@ including host reconstruction, split files, snapshots and power-cut
 recovery. An earlier boot 5 timed out before serial evidence; the
 complete rerun passed without a driver change. No root cause has
 been established. No physical-hardware verification.
+
+The routed host contract now treats the mount root as a directory
+rather than exposing any preexisting root-backend file of that name.
+The expanded host file-I/O suite passed 101 tests with the two expensive
+WolfFS power-cut tests run separately in the 74-test VFS suite. Real
+nested file lookup and exact per-path authorization are independently
+asserted; the previously invalid nested path is now a valid lookup
+that returns NotFound when the file is missing.

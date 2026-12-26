@@ -37,3 +37,11 @@ Unicode, settings, launcher, file/editor and first two process checks
 at its default 1280x800 firmware mode. The later SMP spin/count check
 saw both processes exit -1 before the explicit kill; the complete session
 failed. This is not a successful P0 or a diagnosed scheduler failure.
+
+A focused replay of the same hello/fault/spin/count workload on the
+unchanged main checkpoint d043627, using the same QEMU 10.0.13 and
+toolchain, also reproduced spin exiting -1 before explicit kill
+(100 AP busy ticks). Count exited successfully on that replay. This
+establishes the premature-spin-exit symptom on the baseline, but
+does not explain the cause or prove the branch's count failure is the
+same problem. Keep the full desktop acceptance blocked.
