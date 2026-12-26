@@ -111,6 +111,11 @@ READY = re.compile(
     r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+) monitor=(\d+),(\d+) settings=(\d+),(\d+) "
     r"keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal"
 )
+VIEWPORT = re.compile(
+    r"WOLFOS_DESKTOP_VIEWPORT logical=(\d+)x(\d+) framebuffer=(\d+)x(\d+) "
+    r"physical=(\d+),(\d+):(\d+)x(\d+) pitch=(\d+)"
+)
+
 INPUT = re.compile(
     r"WOLFOS_DESKTOP_INPUT keyboard_irqs=(\d+) keyboard_eois=(\d+) keyboard_dropped=(\d+) "
     r"keyboard_lost=([01]) mouse_irqs=(\d+) mouse_eois=(\d+) mouse_dropped=(\d+) mouse_lost=([01]) "
@@ -778,6 +783,22 @@ def check_offline(rows: list[str], adapters: str) -> None:
         raise ValueError(f"{line.group(1)} network adapters, expected {adapters}")
 
 
+def check_session_viewport(rows: list[str], at: int, r: Ready) -> str:
+    """The full desktop session uses the unscaled, centered viewport.
+    Scaled modes have a separate pixel-exact viewport test."""
+    found = [(i, VIEWPORT.fullmatch(row)) for i, row in enumerate(rows)
+             if row.startswith("WOLFOS_DESKTOP_VIEWPORT")]
+    if len(found) != 1 or found[0][0] != at + 1 or found[0][1] is None:
+        raise ValueError("expected exactly one valid viewport immediately after READY")
+    lw, lh, fw, fh, x, y, pw, ph, pitch = map(int, found[0][1].groups())
+    if ((lw, lh, x, y) != (r.width, r.height, r.x0, r.y0)
+            or (pw, ph) != (lw, lh) or min(lw, lh) <= 0
+            or fw < pw or fh < ph or (x, y) != ((fw-pw)//2, (fh-ph)//2)
+            or pitch < fw*4 or pitch % 4):
+        raise ValueError("desktop session viewport is not the declared centered unscaled mode")
+    return rows[at+1]
+
+
 def validate(output: str, events: list[dict], returncode: int, adapters: str = "some") -> str:
     """Check the serial log and the QMP events of one run."""
     for flag in FORBIDDEN:
@@ -795,8 +816,10 @@ def validate(output: str, events: list[dict], returncode: int, adapters: str = "
     check_files_line(rows, at)
     readme = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
     today = seeded_size(WOLF_FILES_SOURCE.read_text(), "notes/today.txt")
+    viewport = check_session_viewport(rows, at, r)
     marks = [row for row in rows[at + 1:] if row.startswith("WOLFOS_DESKTOP_")]
     expected = [
+        viewport,
         "WOLFOS_DESKTOP_COMMAND name=mem",
         "WOLFOS_DESKTOP_COMMAND name=cpu",
         "WOLFOS_DESKTOP_COMMAND name=help",
