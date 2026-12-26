@@ -36,9 +36,44 @@ def run_app(proc, qmp, out, deadline, command, pid, name, code, calls=None):
     return rows
 
 
+def browser_mount(proc, qmp, out, deadline):
+    # Explicitly space repeated keyboard taps. The GUI repaints after
+    # each action, and QEMU's send-key holds a key for a bounded interval.
+    def tap(*names):
+        for name in names:
+            qmp.keys(name)
+            time.sleep(0.14)
+
+    start = len(out)
+    tap("meta_l")
+    wait_for(proc, out, b"WOLFOS_DESKTOP_LAUNCHER state=open\r\n", deadline, start)
+    tap("down", "down", "down", "ret")
+    wait_for(proc, out, b"WOLFOS_DESKTOP_WINDOW app=7 state=open\r\n", deadline, start)
+    # Filter the root by mount name rather than assuming a fixed number
+    # of user directories; the archive itself has two fixed entries.
+    tap("f3", *keys("system"), "ret", "esc", "down", "ret")
+    expected = f"WOLFOS_DESKTOP_ARCHIVE_OPENED path=system/readme.txt bytes={len(README)} read_only=1\r\n"
+    wait_for(proc, out, expected.encode(), deadline, start)
+    # Close the viewer, attempt all mutating actions, then copy out.
+    # Any write before the intended paste fails the evidence check.
+    start = len(out)
+    tap("backspace", "delete", "x", "f2", "e", "n", "f", "c", "backspace", "v")
+    wait_for(proc, out, b"WOLFOS_DESKTOP_FILES_CHANGED files=", deadline, start)
+    wait_for(proc, out, b"generation_advanced=1\r\n", deadline, start)
+    tap("f3", *keys("readme.txt"), "ret")
+    expected = f"WOLFOS_DESKTOP_FILE_OPENED path=readme.txt bytes={len(README)} crc=ok\r\n"
+    wait_for(proc, out, expected.encode(), deadline, start)
+    changed = [row for row in out[start:].decode(errors="replace").splitlines()
+               if row.startswith("WOLFOS_DESKTOP_FILES_CHANGED ")]
+    if len(changed) != 1 or b"WOLFOS_DESKTOP_WINDOW app=8 state=open" in out[start:]:
+        raise ValueError(f"unexpected mutating browser actions: {changed}")
+    print("PASS: graphical WolfFiles boot archive read, mutation refusal, and CRC-checked copy to WolfFS", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
+    parser.add_argument("--browser-only", action="store_true")
     args = parser.parse_args()
     host, guest = connected_loopback()
     out = bytearray()
@@ -61,6 +96,9 @@ def main():
             wait_for(proc, out, b"focus=terminal\r\n", deadline)
             qmp.keys(*keys("layout us"))
             wait_for(proc, out, b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n", deadline)
+            if args.browser_only:
+                browser_mount(proc, qmp, out, deadline)
+                return 0
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 1, "reader",
                     0, reader_run(1, len(README))[3])
             run_app(proc, qmp, out, deadline, "run ls /system/apps", 2, "ls", 0, 257)
@@ -92,6 +130,7 @@ def main():
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 8, "reader",
                     0, reader_run(8, len(README))[3])
             print("PASS: offline desktop VFS through Ring 3 and WolfShell; boot ELF launch, WolfFS copy/write/read and read-only mount")
+            browser_mount(proc, qmp, out, time.monotonic() + 90)
             return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         print(f"FAIL: {error}\n{out[-3000:].decode(errors='replace')}", file=sys.stderr)

@@ -214,6 +214,7 @@ fn fail(error: crate::wolf_files::Error) -> app_files::Fail {
         Error::NotFound | Error::NotADirectory | Error::BadName | Error::TooDeep => app_files::Fail::NotFound,
         Error::IsADirectory => app_files::Fail::Folder,
         Error::BufferTooSmall => app_files::Fail::TooLarge,
+        Error::ReadOnly => app_files::Fail::Permission,
         Error::NoSpace | Error::DirectoryFull | Error::TooFragmented => app_files::Fail::Full,
         _ => app_files::Fail::Io,
     }
@@ -483,6 +484,29 @@ static mut WOLF_EDITOR: Editor = Editor::new();
 /// compile time and started in place: it is tens of KiB.
 static mut WOLF_FILES: Files<'static> = Files::closed();
 
+fn archive_error(error: app_files::Fail) -> wolf_files::Error {
+    use app_files::Fail;
+    use wolf_files::Error;
+    match error {
+        Fail::Permission => Error::ReadOnly,
+        Fail::NotFound => Error::NotFound,
+        Fail::Folder => Error::IsADirectory,
+        Fail::TooLarge => Error::BufferTooSmall,
+        Fail::Io => Error::Io,
+        Fail::Full => Error::NoSpace,
+    }
+}
+
+fn archive_read(path: &str) -> Result<&'static [u8], wolf_files::Error> {
+    app_files::mount::BootFiles::new(&user_app::PROGRAMS, user_app::image)
+        .bytes(path).map_err(archive_error)
+}
+
+fn archive_list(path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), wolf_files::Error> {
+    app_files::mount::BootFiles::new(&user_app::PROGRAMS, user_app::image)
+        .list(path, each).map_err(archive_error)
+}
+
 /// Format, seed and mount WolfFiles' volume. Out of line: WolfFS's
 /// transactions take KiB of stack that must not stay under the session
 /// for good.
@@ -492,6 +516,7 @@ fn start_files(ram: &'static mut [u8]) -> &'static mut Files<'static> {
     // to WOLF_FILES.
     let files = unsafe { &mut *(&raw mut WOLF_FILES) };
     files.start_in_place(ram);
+    files.attach_archive(wolf_files::Archive::new(archive_read, archive_list));
     files
 }
 
@@ -983,11 +1008,17 @@ pub fn run(boot: Boot) -> ! {
         if desk.files_opened() != opened {
             opened = desk.files_opened();
             let mut path = [0u8; wolf_files::PATH_BYTES];
-            serial::write_fmt(format_args!(
-                "WOLFOS_DESKTOP_FILE_OPENED path={} bytes={} crc=ok\n",
-                desk.files_path(&mut path),
-                opened.1
-            ));
+            if desk.files_viewing_archive() {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_DESKTOP_ARCHIVE_OPENED path={} bytes={} read_only=1\n",
+                    desk.files_path(&mut path), opened.1
+                ));
+            } else {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_DESKTOP_FILE_OPENED path={} bytes={} crc=ok\n",
+                    desk.files_path(&mut path), opened.1
+                ));
+            }
         }
         // WolfEditor wrote a file: the save comes before the volume's
         // change it made.

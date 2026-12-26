@@ -3154,6 +3154,11 @@ pub mod desk {
             self.opened
         }
 
+        #[cfg(wolfos_desktop)]
+        pub fn files_viewing_archive(&self) -> bool {
+            self.files.viewing_archive()
+        }
+
         /// WolfFiles' volume: generation, file count and free blocks.
         pub fn files_summary(&self) -> Option<(u64, usize, u64)> {
             self.files.summary()

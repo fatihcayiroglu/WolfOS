@@ -1402,13 +1402,13 @@ def main() -> int:
             wait_for(proc, output, b"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt ", deadline, start=begin)
             print("PASS: WolfFiles read docs/readme.txt from WolfFS, CRC checked")
             begin = len(output)
-            # At the root: docs/, notes/, hello.txt, settings.conf.
-            qmp.keys("backspace", "backspace", "down", "down", "delete", "delete")
+            # At the root: docs/, notes/, system/, hello.txt, settings.conf.
+            qmp.keys("backspace", "backspace", "down", "down", "down", "delete", "delete")
             wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=4 ", deadline, start=begin)
             print("PASS: WolfFiles deleted hello.txt in a WolfFS transaction")
             begin = len(output)
-            # The selection is on settings.conf now: Up to notes/.
-            qmp.keys("up", "ret", "e")
+            # The selection is on settings.conf now: skip system/ to notes/.
+            qmp.keys("up", "up", "ret", "e")
             wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=8 state=open\r\n", deadline, start=begin)
             print("PASS: E in WolfFiles opened notes/today.txt in WolfEditor")
             begin = len(output)
