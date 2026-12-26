@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::acpi_tables::{TranslatedEndpoint, TranslationClaim};
 use crate::iommu_backend::{AmdViDomainDetached, AmdViDomainInvalidated};
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 use crate::iommu_backend::{VtdDomainDetached, VtdDomainIotlbFlushed};
 
 const PAGE_SIZE: u64 = 4096;
@@ -129,7 +129,7 @@ pub enum IommuFamily {
 #[derive(Debug, Eq, PartialEq)]
 pub enum InvalidationEvidence {
     /// A completed VT-d domain IOTLB flush (ADR-0140).
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
     Vtd(VtdDomainIotlbFlushed),
     /// A completed AMD-Vi domain INVALIDATE_IOMMU_PAGES plus
     /// COMPLETION_WAIT (ADR-0152).
@@ -139,7 +139,7 @@ pub enum InvalidationEvidence {
 impl InvalidationEvidence {
     const fn family(&self) -> IommuFamily {
         match self {
-            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+            #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::Vtd(_) => IommuFamily::IntelVtd,
             Self::AmdVi(_) => IommuFamily::AmdVi,
         }
@@ -147,7 +147,7 @@ impl InvalidationEvidence {
 
     const fn request(&self) -> InvalidationRequest {
         match self {
-            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+            #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::Vtd(evidence) => evidence.request(),
             Self::AmdVi(evidence) => evidence.request(),
         }
@@ -155,14 +155,14 @@ impl InvalidationEvidence {
 
     const fn register_base(&self) -> u64 {
         match self {
-            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+            #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::Vtd(evidence) => evidence.register_base(),
             Self::AmdVi(evidence) => evidence.register_base(),
         }
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 impl From<VtdDomainIotlbFlushed> for InvalidationEvidence {
     fn from(evidence: VtdDomainIotlbFlushed) -> Self {
         Self::Vtd(evidence)
@@ -235,7 +235,7 @@ pub struct DomainIdReleased {
 }
 
 impl DomainIdReleased {
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof, amdvi_driver_proof))]
     pub const fn target(&self) -> DetachTarget {
         self.target
     }
@@ -254,7 +254,7 @@ impl DomainIdReleased {
 pub enum DetachEvidence {
     /// VT-d: context entry cleared, global context-cache invalidation
     /// and domain-selective IOTLB flush completed.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
     Vtd(VtdDomainDetached),
     /// AMD-Vi: device-table entry set to block, INVALIDATE_DEVTAB_ENTRY
     /// and domain INVALIDATE_IOMMU_PAGES completed by COMPLETION_WAIT.
@@ -264,7 +264,7 @@ pub enum DetachEvidence {
 impl DetachEvidence {
     const fn family(&self) -> IommuFamily {
         match self {
-            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+            #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::Vtd(_) => IommuFamily::IntelVtd,
             Self::AmdVi(_) => IommuFamily::AmdVi,
         }
@@ -272,7 +272,7 @@ impl DetachEvidence {
 
     const fn target(&self) -> DetachTarget {
         match self {
-            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+            #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::Vtd(evidence) => evidence.target(),
             Self::AmdVi(evidence) => evidence.target(),
         }
@@ -280,14 +280,14 @@ impl DetachEvidence {
 
     const fn register_base(&self) -> u64 {
         match self {
-            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+            #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::Vtd(evidence) => evidence.register_base(),
             Self::AmdVi(evidence) => evidence.register_base(),
         }
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 impl From<VtdDomainDetached> for DetachEvidence {
     fn from(evidence: VtdDomainDetached) -> Self {
         Self::Vtd(evidence)
@@ -870,7 +870,7 @@ impl<const N: usize> DmaDomain<N> {
 
     /// The device, unit, family, id and instance this domain is, as a
     /// detach of its retirement would name them (ADR-0158).
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
     pub const fn detach_target(&self) -> DetachTarget {
         DetachTarget {
             allocator: self.allocator,

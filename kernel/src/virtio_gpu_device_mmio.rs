@@ -51,6 +51,10 @@ fn disjoint_from_ram_and_framebuffer(base: u64, entries: &[&Entry]) -> bool {
 /// num_scanouts as the device's configuration read it, once verified.
 #[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
 pub static SCANOUTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The device configuration's physical page and its offset in that page,
+/// once verified, for the dual-head proof's display-change events.
+#[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
+pub static CONFIG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn verify(hhdm: u64, entries: &[&Entry], window: pci::QemuDeviceWindow) -> bool {
     let contract_window = contract::Window {
@@ -161,6 +165,8 @@ pub fn verify(hhdm: u64, entries: &[&Entry], window: pci::QemuDeviceWindow) -> b
     // device itself said it has one (VirtIO 1.2 5.7.4).
     #[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
     SCANOUTS.store(scanouts, core::sync::atomic::Ordering::Release);
+    #[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
+    CONFIG.store(span.physical_page | span.page_offset, core::sync::atomic::Ordering::Release);
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_GPU_DEVICE_MMIO_OK scanouts={} capsets={} events={} ro=1 uc=1 pages=1 writes=0 dma=0\n",
         scanouts, capsets, events_read

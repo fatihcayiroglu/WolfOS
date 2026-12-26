@@ -39,7 +39,7 @@ pub const EP0_DCI: u8 = 1;
 
 const SPEED_FULL: u32 = 1;
 const SPEED_LOW: u32 = 2;
-const SPEED_HIGH: u32 = 3;
+pub const SPEED_HIGH: u32 = 3;
 const SPEED_SUPER: u32 = 4;
 const EP_TYPE_CONTROL: u32 = 4;
 const EP_TYPE_INTERRUPT_OUT: u32 = 3;
@@ -81,6 +81,28 @@ pub const MASS_STORAGE_SCSI: u8 = 6;
 pub const MASS_STORAGE_BOT: u8 = 0x50;
 /// A boot-protocol keyboard report (HID 1.11, appendix B.1).
 pub const BOOT_KEYBOARD_REPORT_BYTES: usize = 8;
+
+/// USB 2.0 11.23-11.24: the hub class, its descriptor and its port
+/// requests and features.
+pub const HUB_CLASS: u8 = 9;
+pub const DESCRIPTOR_HUB: u8 = 0x29;
+pub const HUB_DESCRIPTOR_BYTES: u16 = 9;
+pub const REQUEST_GET_STATUS: u8 = 0;
+pub const REQUEST_CLEAR_FEATURE: u8 = 1;
+pub const REQUEST_SET_FEATURE: u8 = 3;
+pub const PORT_RESET: u16 = 4;
+pub const PORT_POWER: u16 = 8;
+pub const C_PORT_CONNECTION: u16 = 16;
+pub const C_PORT_RESET: u16 = 20;
+pub const PORT_STATUS_CONNECTION: u16 = 1 << 0;
+pub const PORT_STATUS_ENABLE: u16 = 1 << 1;
+pub const PORT_STATUS_RESET: u16 = 1 << 4;
+pub const PORT_STATUS_POWER: u16 = 1 << 8;
+pub const PORT_STATUS_LOW_SPEED: u16 = 1 << 9;
+pub const PORT_STATUS_HIGH_SPEED: u16 = 1 << 10;
+/// The most downstream ports a hub may have (USB 2.0 11.23.2.1: the
+/// route string has four bits a tier).
+pub const HUB_MAX_PORTS: u8 = 15;
 pub const DEVICE_DESCRIPTOR_BYTES: u16 = 18;
 pub const CONFIG_HEADER_BYTES: u16 = 9;
 
@@ -109,6 +131,9 @@ pub enum DeviceError {
     /// The first interface lacks a bulk IN or a bulk OUT endpoint, or has
     /// more than one of either.
     NoBulkPair,
+    /// A hub descriptor that is too short, of another type, or names no
+    /// port or more than a route string can reach.
+    BadHubDescriptor,
 }
 
 impl DeviceError {
@@ -133,6 +158,7 @@ impl DeviceError {
             Self::ReportTooShort => "report_too_short",
             Self::BadHidDescriptor => "bad_hid_descriptor",
             Self::NoBulkPair => "no_bulk_pair",
+            Self::BadHubDescriptor => "bad_hub_descriptor",
         }
     }
 }
@@ -269,6 +295,111 @@ pub fn get_descriptor(kind: u8, index: u8, length: u16) -> SetupPacket {
         index: 0,
         length,
     }
+}
+
+/// GET_DESCRIPTOR of the hub descriptor, a class request to the device.
+pub fn get_hub_descriptor() -> SetupPacket {
+    SetupPacket {
+        request_type: 0xa0,
+        request: REQUEST_GET_DESCRIPTOR,
+        value: u16::from(DESCRIPTOR_HUB) << 8,
+        index: 0,
+        length: HUB_DESCRIPTOR_BYTES,
+    }
+}
+
+/// What a hub descriptor says: its downstream ports and the time from
+/// powering a port to its power being good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubDescriptor {
+    pub ports: u8,
+    pub characteristics: u16,
+    pub power_on_ms: u16,
+}
+
+pub fn parse_hub_descriptor(bytes: &[u8]) -> Result<HubDescriptor, DeviceError> {
+    // Only the first seven bytes are read here; the port bitmaps after
+    // them may be cut off by a shorter request.
+    if bytes.len() < 7 || usize::from(bytes[0]) < 7 || bytes[1] != DESCRIPTOR_HUB {
+        return Err(DeviceError::BadHubDescriptor);
+    }
+    let ports = bytes[2];
+    if ports == 0 || ports > HUB_MAX_PORTS {
+        return Err(DeviceError::BadHubDescriptor);
+    }
+    Ok(HubDescriptor {
+        ports,
+        characteristics: u16::from_le_bytes([bytes[3], bytes[4]]),
+        power_on_ms: 2 * u16::from(bytes[5]),
+    })
+}
+
+/// SET_FEATURE or CLEAR_FEATURE `feature` of downstream port `port`.
+pub fn hub_port_feature(set: bool, feature: u16, port: u8) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x23,
+        request: if set { REQUEST_SET_FEATURE } else { REQUEST_CLEAR_FEATURE },
+        value: feature,
+        index: u16::from(port),
+        length: 0,
+    }
+}
+
+/// GET_STATUS of downstream port `port`: wPortStatus, then wPortChange.
+pub fn hub_port_status(port: u8) -> SetupPacket {
+    SetupPacket { request_type: 0xa3, request: REQUEST_GET_STATUS, value: 0, index: u16::from(port), length: 4 }
+}
+
+pub fn parse_hub_port_status(bytes: &[u8]) -> Result<(u16, u16), DeviceError> {
+    if bytes.len() < 4 {
+        return Err(DeviceError::ReportTooShort);
+    }
+    Ok((u16::from_le_bytes([bytes[0], bytes[1]]), u16::from_le_bytes([bytes[2], bytes[3]])))
+}
+
+/// The xHCI speed of a device on an enabled hub port (USB 2.0 11.24.2.7.1;
+/// xHCI 7.2.2.1.1's default speed IDs).
+pub fn hub_port_speed(status: u16) -> u32 {
+    if status & PORT_STATUS_LOW_SPEED != 0 {
+        SPEED_LOW
+    } else if status & PORT_STATUS_HIGH_SPEED != 0 {
+        SPEED_HIGH
+    } else {
+        SPEED_FULL
+    }
+}
+
+/// The route string of a device on downstream `port` of a hub whose own
+/// route is `parent` (xHCI 8.9): the port in the first free tier.
+pub fn child_route(parent: u32, port: u8) -> Result<u32, DeviceError> {
+    if port == 0 || port > HUB_MAX_PORTS {
+        return Err(DeviceError::PortOutOfRange);
+    }
+    let tier = (0..5).find(|tier| parent >> (4 * tier) & 0xf == 0).ok_or(DeviceError::PortOutOfRange)?;
+    Ok(parent | u32::from(port) << (4 * tier))
+}
+
+/// Put `route` in the slot context of an input context: its first dword's
+/// low 20 bits (xHCI 6.2.2).
+pub fn route_context(context: &mut [u32], route: u32) -> Result<(), DeviceError> {
+    if route >> 20 != 0 || context.len() < 2 * CONTEXT_BYTES / 4 {
+        return Err(DeviceError::PortOutOfRange);
+    }
+    let slot = CONTEXT_BYTES / 4;
+    context[slot] = (context[slot] & !0xf_ffff) | route;
+    Ok(())
+}
+
+/// Mark the slot context of an input context as a hub with `ports`
+/// downstream ports (xHCI 6.2.2: Hub, Number of Ports).
+pub fn hub_context(context: &mut [u32], ports: u8) -> Result<(), DeviceError> {
+    if ports == 0 || ports > HUB_MAX_PORTS || context.len() < 2 * CONTEXT_BYTES / 4 {
+        return Err(DeviceError::BadHubDescriptor);
+    }
+    let slot = CONTEXT_BYTES / 4;
+    context[slot] |= 1 << 26;
+    context[slot + 1] = (context[slot + 1] & !(0xff << 24)) | u32::from(ports) << 24;
+    Ok(())
 }
 
 /// Setup Stage TRB: the packet inline (IDT), 8 bytes, with the transfer
@@ -944,6 +1075,53 @@ pub fn endpoint_type_name(attributes: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_requests_and_descriptor() {
+        let get = get_hub_descriptor();
+        assert_eq!((get.request_type, get.request, get.value, get.length), (0xa0, 6, 0x2900, 9));
+        // QEMU's usb-hub: 9 bytes, type 0x29, eight ports.
+        let hub = parse_hub_descriptor(&[9, 0x29, 8, 0x0a, 0, 1, 0, 0, 0xff]).unwrap();
+        assert_eq!(hub, HubDescriptor { ports: 8, characteristics: 0x0a, power_on_ms: 2 });
+        assert_eq!(parse_hub_descriptor(&[9, 0x02, 8, 0, 0, 1, 0, 0, 0]), Err(DeviceError::BadHubDescriptor));
+        assert_eq!(parse_hub_descriptor(&[9, 0x29, 0, 0, 0, 1, 0, 0, 0]), Err(DeviceError::BadHubDescriptor));
+        assert_eq!(parse_hub_descriptor(&[9, 0x29, 16, 0, 0, 1, 0, 0, 0]), Err(DeviceError::BadHubDescriptor));
+        assert_eq!(parse_hub_descriptor(&[9, 0x29, 8]), Err(DeviceError::BadHubDescriptor));
+        assert_eq!(parse_hub_descriptor(&[6, 0x29, 8, 0, 0, 1, 0, 0, 0]), Err(DeviceError::BadHubDescriptor));
+        // QEMU's is 11 bytes long for eight ports; a 9-byte read cuts it.
+        assert_eq!(parse_hub_descriptor(&[11, 0x29, 8, 0x0a, 0, 1, 0, 0, 0]).unwrap().ports, 8);
+        let reset = hub_port_feature(true, PORT_RESET, 3);
+        assert_eq!((reset.request_type, reset.request, reset.value, reset.index, reset.length), (0x23, 3, 4, 3, 0));
+        let clear = hub_port_feature(false, C_PORT_RESET, 3);
+        assert_eq!((clear.request, clear.value), (1, 20));
+        assert!(!clear.device_to_host());
+        let status = hub_port_status(2);
+        assert!(status.device_to_host());
+        assert_eq!((status.request_type, status.index, status.length), (0xa3, 2, 4));
+        assert_eq!(parse_hub_port_status(&[0x03, 0x01, 0x10, 0x00]).unwrap(), (0x0103, 0x0010));
+        assert_eq!(hub_port_speed(0x0103), SPEED_FULL);
+        assert_eq!(hub_port_speed(0x0303), SPEED_LOW);
+        assert_eq!(hub_port_speed(0x0503), SPEED_HIGH);
+    }
+
+    #[test]
+    fn routes_and_hub_slots() {
+        assert_eq!(child_route(0, 1), Ok(0x1));
+        assert_eq!(child_route(0x1, 3), Ok(0x31));
+        assert_eq!(child_route(0x4321, 15), Ok(0xf4321));
+        assert_eq!(child_route(0xf4321, 1), Err(DeviceError::PortOutOfRange));
+        assert_eq!(child_route(0, 16), Err(DeviceError::PortOutOfRange));
+        let mut context = input_context(1, SPEED_FULL, 0x1000, true).unwrap();
+        route_context(&mut context, 0x31).unwrap();
+        let slot = CONTEXT_BYTES / 4;
+        assert_eq!(context[slot] & 0xf_ffff, 0x31);
+        assert_eq!(context[slot] >> 20 & 0xf, SPEED_FULL);
+        assert_eq!(context[slot + 1] >> 16 & 0xff, 1);
+        hub_context(&mut context, 8).unwrap();
+        assert_eq!((context[slot] >> 26 & 1, context[slot + 1] >> 24), (1, 8));
+        assert_eq!(route_context(&mut context, 1 << 20), Err(DeviceError::PortOutOfRange));
+        assert_eq!(hub_context(&mut context, 0), Err(DeviceError::BadHubDescriptor));
+    }
 
     const KEYBOARD_DEVICE: [u8; 18] = [
         18, 1, 0x00, 0x02, 0, 0, 0, 8, 0x27, 0x06, 0x01, 0x00, 0, 0, 1, 4, 11, 1,

@@ -28,7 +28,7 @@ pub struct DisplayOne {
 pub enum Error{
     QueueTooSmall,BadUsedIndex,BadUsedHead,BadUsedLength,
     BadResponseType,BadResponseFlags,BadDimensions,BadEnabled,
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-dual-head-smoke"))]
     BadFence,
 }
 fn u32le(bytes:&[u8;RESPONSE_BYTES],offset:usize)->u32{
@@ -135,7 +135,7 @@ pub fn validate_all(selected:u16,used_idx:u16,head:u32,written:u32,
     validate_entries(response)
 }
 // Fenced readbacks start with the desktop scanout's mode transaction.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-dual-head-smoke"))]
 fn u64le(bytes:&[u8;RESPONSE_BYTES],offset:usize)->u64{
     u64::from_le_bytes([
         bytes[offset],bytes[offset+1],bytes[offset+2],bytes[offset+3],
@@ -147,7 +147,7 @@ fn u64le(bytes:&[u8;RESPONSE_BYTES],offset:usize)->u64{
 /// request's own command index (not 1) and the fence must echo this request.
 /// Without that binding an old completion could be read as "the device really
 /// switched to the new geometry".
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-dual-head-smoke"))]
 fn check_fenced_header(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,
@@ -182,7 +182,7 @@ pub fn validate_index_fenced(
 /// `validate_index_fenced`, plus every entry validated. A mode switch
 /// readback for scanout 0 therefore cannot pass on a response whose
 /// other scanouts are malformed.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-dual-head-smoke"))]
 pub fn validate_index_fenced_all(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,

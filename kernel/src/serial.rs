@@ -23,7 +23,11 @@ unsafe fn port_in(port: u16) -> u8 {
     feature = "nvme-boot-volume-smoke",
     // The scanout proofs wait for the host to capture and attest frames.
     feature = "qemu-virtio-gpu-scanout-live-smoke",
+    feature = "qemu-virtio-gpu-dual-head-smoke",
     feature = "user-surface-writer-display-smoke",
+    // The storage fault proofs wait for the host to hold and release a read.
+    feature = "ahci-fault-smoke",
+    feature = "nvme-fault-smoke",
 ))]
 pub fn read_byte_nonblocking() -> Option<u8> {
     // SAFETY: COM1 line-status register advertises a ready receiver byte.
@@ -33,6 +37,20 @@ pub fn read_byte_nonblocking() -> Option<u8> {
         // SAFETY: the 16550 UART reports receive-data-ready above.
         Some(unsafe { port_in(COM1) })
     }
+}
+
+/// Wait for the host's byte `expected` on COM1, after printing `line`; for
+/// the storage fault proofs, whose host injects a fault between the two.
+#[cfg(any(feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
+pub fn await_host(line: &str, expected: u8) -> Result<(), &'static str> {
+    write_line(line);
+    for _ in 0..1_000_000_000u32 {
+        if let Some(got) = read_byte_nonblocking() {
+            return if got == expected { Ok(()) } else { Err("unexpected_host_byte") };
+        }
+        core::hint::spin_loop();
+    }
+    Err("host_timeout")
 }
 
 pub fn init() {

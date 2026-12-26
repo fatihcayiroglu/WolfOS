@@ -99,6 +99,14 @@ const ECHO_PORT: u16 = 47011;
 const LOCAL_PORT: u16 = 40000;
 const PING_ID: u16 = 0x574f;
 const PINGS: u16 = 4;
+/// The link proof's pings: three while the link is down, one after.
+#[cfg(feature = "virtio-net-link-smoke")]
+const LINK_PINGS: u16 = 4;
+#[cfg(not(feature = "virtio-net-link-smoke"))]
+const LINK_PINGS: u16 = 0;
+/// `status` in the network device's configuration (VirtIO 1.2 5.1.4).
+#[cfg(feature = "virtio-net-link-smoke")]
+const LINK_STATUS: usize = 6;
 const PING_DATA: &[u8] = b"WOLFOS-VIRTIO-NET-PING-0123456789";
 const ROUND_TRIPS: usize = 20;
 const BATCH: usize = TX_BUFFERS;
@@ -292,6 +300,20 @@ impl Device {
         self.read8(common::DEVICE_STATUS)
     }
 
+    /// Whether the configuration's `status` says the link is up
+    /// (VIRTIO_NET_S_LINK_UP), read until the generation holds still.
+    #[cfg(feature = "virtio-net-link-smoke")]
+    fn link_up(self) -> Option<bool> {
+        for _ in 0..16 {
+            let before = self.read8(common::CONFIG_GENERATION);
+            let status = u16::from_le_bytes([self.device8(LINK_STATUS), self.device8(LINK_STATUS + 1)]);
+            if self.read8(common::CONFIG_GENERATION) == before {
+                return Some(status & 1 != 0);
+            }
+        }
+        None
+    }
+
     /// Writes 0 and waits for the device to read back 0, which tells the
     /// driver the device has stopped using every queue.
     fn reset(self) -> bool {
@@ -460,7 +482,7 @@ struct Driver<'a> {
     dhcp_now: u64,
     evidence: Evidence,
     /// Echo replies seen, by sequence number.
-    pinged: [bool; PINGS as usize + 1],
+    pinged: [bool; (PINGS + LINK_PINGS) as usize + 1],
     /// UDP answers seen, by datagram number.
     answered: [bool; DATAGRAMS],
     tcp: Option<Tcp>,
@@ -600,11 +622,14 @@ impl Driver<'_> {
             dhcp::Step::Expired => return Err("dhcp_expired"),
         }
         if let Some(sequence) = echo_reply(frame, self.host.mac) {
-            if sequence == 0 || sequence > PINGS || self.pinged[usize::from(sequence)] {
+            if sequence == 0 || sequence > PINGS + LINK_PINGS || self.pinged[usize::from(sequence)] {
                 return Err("unexpected_echo_reply");
             }
             self.pinged[usize::from(sequence)] = true;
-            self.evidence.pings += 1;
+            // The link proof's own pings are counted apart.
+            if sequence <= PINGS {
+                self.evidence.pings += 1;
+            }
             return Ok(());
         }
         let mut out = [0u8; net::ETH_MAX_FRAME];
@@ -1033,8 +1058,68 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
     if answer.count != 1 || answer.more || answer.addresses[0] != DNS_ADDRESS || answer.aliases != DNS_ALIASES {
         return Err("dns_answer_unexpected");
     }
+    #[cfg(feature = "virtio-net-link-smoke")]
+    link_flap(driver, gateway)?;
     // Let the device finish with every transmit buffer.
     driver.wait(|d| d.tx_free.iter().all(|free| *free), "tx_not_returned")?;
+    Ok(())
+}
+
+/// The cable is pulled and put back (QMP `set_link`). While the device
+/// says the link is down, pings go unanswered; once it is up again, the
+/// lease is confirmed with an INIT-REBOOT DHCPREQUEST before it is trusted,
+/// and a ping is answered again.
+#[cfg(feature = "virtio-net-link-smoke")]
+fn link_flap(driver: &mut Driver<'_>, gateway: Mac) -> Result<(), &'static str> {
+    const DOWN_PINGS: u16 = 3;
+    let wait_link = |driver: &mut Driver<'_>, up: bool| -> Result<(), &'static str> {
+        for _ in 0..WAIT_SPINS {
+            if driver.device.link_up().ok_or("link_status_unstable")? == up {
+                return Ok(());
+            }
+            driver.poll()?;
+            driver.reclaim_tx()?;
+            core::hint::spin_loop();
+        }
+        Err(if up { "link_never_up" } else { "link_never_down" })
+    };
+    if driver.device.link_up() != Some(true) {
+        return Err("link_down_at_start");
+    }
+    crate::serial::write_line("WOLFOS_VIRTIO_NET_LINK stage=down");
+    wait_link(driver, false)?;
+    let lease = driver.evidence.lease.ok_or("no_dhcp_lease")?;
+    for sequence in PINGS + 1..=PINGS + DOWN_PINGS {
+        driver.send_ping(gateway, sequence)?;
+    }
+    // Long enough for the gateway to have answered, had they gone out.
+    driver.wait(|d| d.tx_free.iter().all(|free| *free), "tx_not_returned")?;
+    let deadline = guest_ms()? + 500;
+    while guest_ms()? < deadline {
+        driver.poll()?;
+    }
+    let answered_while_down = (PINGS + 1..=PINGS + DOWN_PINGS).filter(|s| driver.pinged[usize::from(*s)]).count();
+    crate::serial::write_line("WOLFOS_VIRTIO_NET_LINK stage=up");
+    wait_link(driver, true)?;
+    // Another network may be behind the cable now: confirm the lease.
+    let extended = driver.evidence.dhcp_extended;
+    let mut out = [0u8; dhcp::FRAME_BYTES];
+    let length = driver.dhcp.link_restored(driver.dhcp_now, &mut out).map_err(|_| "dhcp_confirm")?;
+    driver.send_dhcp(&out[..length])?;
+    driver.wait(|d| d.evidence.dhcp_extended == extended + 1, "no_dhcp_confirmation")?;
+    if driver.evidence.lease != Some(lease) || driver.dhcp.state() != dhcp::State::Bound(lease) {
+        return Err("dhcp_confirmation_unexpected");
+    }
+    let after = PINGS + DOWN_PINGS + 1;
+    driver.send_ping(gateway, after)?;
+    driver.wait(|d| d.pinged[usize::from(after)], "no_echo_after_link_up")?;
+    crate::serial::write_fmt(format_args!(
+        "WOLFOS_VIRTIO_NET_LINK_OK down_seen=1 up_seen=1 sent_while_down={DOWN_PINGS} answered_while_down={answered_while_down} lease_confirmed=1 address={}.{}.{}.{} answered_after=1\n",
+        lease.address.0[0], lease.address.0[1], lease.address.0[2], lease.address.0[3],
+    ));
+    if answered_while_down != 0 {
+        return Err("answered_while_link_down");
+    }
     Ok(())
 }
 
@@ -1054,7 +1139,12 @@ fn run(
     device.write8(common::DEVICE_STATUS, status::ACKNOWLEDGE | status::DRIVER);
     let offered = device.features();
     evidence.offered = offered;
-    let accepted = virtio_pci::negotiate(offered, feature::VERSION_1 | feature::NET_MAC, 0)
+    // The link proof needs the link state; the others never ask for it.
+    #[cfg(feature = "virtio-net-link-smoke")]
+    let required = feature::VERSION_1 | feature::NET_MAC | feature::NET_STATUS;
+    #[cfg(not(feature = "virtio-net-link-smoke"))]
+    let required = feature::VERSION_1 | feature::NET_MAC;
+    let accepted = virtio_pci::negotiate(offered, required, 0)
         .map_err(|_| "features_refused")?;
     evidence.accepted = accepted;
     device.accept(accepted);
@@ -1118,7 +1208,7 @@ fn run(
         dhcp: dhcp::Client::new(mac, evidence.dhcp_xid),
         dhcp_now: 0,
         evidence: core::mem::take(evidence),
-        pinged: [false; PINGS as usize + 1],
+        pinged: [false; (PINGS + LINK_PINGS) as usize + 1],
         answered: [false; DATAGRAMS],
         tcp: None,
         tcp_echo: [0; TCP_BYTES],
@@ -1327,7 +1417,9 @@ pub fn verify(
         }
     };
     let quiesced = quiesce(device, function, original_command);
-    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    // Frames go back only once the device can no longer master the bus;
+    // otherwise they are kept, as a device still running may write them.
+    let returned = quiesced && frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_all(&mut mapper, base, &mut mapped);
     #[cfg(feature = "virtio-net-msix-smoke")]
     let unmapped = irq::unmap(&mut mapper, msix_pages) && unmapped;

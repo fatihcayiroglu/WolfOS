@@ -1963,8 +1963,12 @@ const FRAMES:usize=5+wolfos_model::virtio_gpu_desktop_wire::PAGES;
 #[cfg(all(feature="qemu-virtio-gpu-attach-backing-smoke",
           not(feature="qemu-virtio-gpu-desktop-scanout-smoke")))]
 const FRAMES:usize=9;
+// Two heads, each with its own 1024x768 resource (ADR-0391).
+#[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+const FRAMES:usize=crate::wolfdisplay_heads::BACKING+crate::wolfdisplay_heads::PAGES;
 #[cfg(all(not(feature="qemu-virtio-gpu-attach-backing-smoke"),
-          not(feature="qemu-virtio-gpu-desktop-scanout-smoke")))]
+          not(feature="qemu-virtio-gpu-desktop-scanout-smoke"),
+          not(feature="qemu-virtio-gpu-dual-head-smoke")))]
 const FRAMES:usize=5;
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -2183,6 +2187,8 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     let mut scanouts_all:Option<display::DisplayInfoAll>=None;
     #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
     let mut dual:Option<DualHeads>=None;
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    let mut drawn:Option<crate::wolfdisplay_heads::Drawn>=None;
     #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
     let mut resource_done=false;
     #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
@@ -2325,7 +2331,60 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                     if let (Some(_),Some(port),Some(all),Some(first))=
                         (edid_info.as_ref(),notify_register,scanouts_all.as_ref(),display_info.as_ref()){
                         match dual_heads(&vas,&frames,port,layout.selected,all,first){
-                            Ok(found)=>dual=Some(found),
+                            Ok(found)=>{
+                                // The device configuration, for display-change
+                                // events: on a page already mapped, or mapped
+                                // here for the proof and unmapped after it.
+                                let config=crate::virtio_gpu_device_mmio::CONFIG.load(Ordering::Acquire);
+                                let (config_page,config_offset)=(config&!0xfff,config&0xfff);
+                                let notify_physical=notify_mapping.map(|(_,p)|p);
+                                let mut config_mapping=None;
+                                let config_va=if config==0||!outside_ram(config_page,entries){
+                                    None
+                                }else if config_page==span.physical_page{
+                                    Some(SLOT+config_offset)
+                                }else if notify_physical==Some(config_page){
+                                    Some(SLOT+mmio::PAGE_BYTES+config_offset)
+                                }else{
+                                    let va=VirtAddr::new(SLOT+2*mmio::PAGE_BYTES);
+                                    let config_map=Page::<Size4KiB>::containing_address(va);
+                                    let frame=PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(config_page));
+                                    match unsafe{mapper.map_to(config_map,frame,flags,&mut TableAllocator)}{
+                                        Ok(flush)=>{
+                                            flush.flush();
+                                            config_mapping=Some(config_map);
+                                            Some(va.as_u64()+config_offset)
+                                        }
+                                        Err(_)=>None,
+                                    }
+                                };
+                                let mut heads_queue=crate::wolfdisplay_heads::Queue::new(
+                                    &vas,&frames,port,layout.selected,4);
+                                let result=match config_va{
+                                    Some(config)=>crate::wolfdisplay_heads::present(
+                                        &mut heads_queue,found.extended,
+                                        crate::wolfdisplay_heads::Events{config},found.scanouts),
+                                    None=>Err("device_config_unmapped"),
+                                };
+                                if let Some(config_map)=config_mapping{
+                                    match mapper.unmap(config_map){
+                                        Ok((frame,flush))=>{
+                                            flush.flush();
+                                            if frame.start_address().as_u64()!=config_page{
+                                                serial::write_line("WOLFOS_WOLFDISPLAY_DRAW_FAIL stage=config_unmap");
+                                            }
+                                        }
+                                        Err(_)=>serial::write_line("WOLFOS_WOLFDISPLAY_DRAW_FAIL stage=config_unmap"),
+                                    }
+                                }
+                                match result{
+                                    Ok(done)=>{drawn=Some(done);dual=Some(found);}
+                                    Err(e)=>serial::write_fmt(format_args!(
+                                        "WOLFOS_WOLFDISPLAY_DRAW_FAIL stage={e} commands={}\n",
+                                        heads_queue.sent()
+                                    )),
+                                }
+                            }
                             Err(e)=>serial::write_fmt(format_args!(
                                 "WOLFOS_WOLFDISPLAY_DUAL_HEAD_FAIL stage={e}\n"
                             )),
@@ -2570,9 +2629,16 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
         let [a,b]=found.extended;
         let (e,m)=(found.extended_bounds,found.mirrored_bounds);
         serial::write_fmt(format_args!(
-            "WOLFOS_WOLFDISPLAY_LAYOUT outputs=2 primary={} extended0={},{},{}x{} extended1={},{},{}x{} extended_bounds={}x{} mirrored_bounds={}x{} pointer_to={}:{},{} drawn=0\n",
+            "WOLFOS_WOLFDISPLAY_LAYOUT outputs=2 primary={} extended0={},{},{}x{} extended1={},{},{}x{} extended_bounds={}x{} mirrored_bounds={}x{} pointer_to={}:{},{} drawn={}\n",
             found.primary,a.x,a.y,a.w,a.h,b.x,b.y,b.w,b.h,e.w,e.h,m.w,m.h,
-            found.crossed.0,found.crossed.1,found.crossed.2,
+            found.crossed.0,found.crossed.1,found.crossed.2,u8::from(drawn.is_some()),
+        ));
+    }
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    if let Some(done)=drawn{
+        serial::write_fmt(format_args!(
+            "WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources={} width=1024 height=768 pixels={} commands={} captures={} extended=1 mirrored=1 display_changes={} generation={} scanouts_disabled=2 resources_released={} frames_allocated={FRAMES} frames_released={FRAMES}\n",
+            done.resources,done.pixels,done.commands,done.captures,done.changes,done.generation,done.resources,
         ));
     }
     #[cfg(all(feature="qemu-virtio-gpu-resource2d-smoke",

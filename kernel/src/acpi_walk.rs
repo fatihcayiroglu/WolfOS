@@ -161,6 +161,10 @@ fn discover_inner(
     let mut qemu_vtd_ioapics = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
     let mut qemu_amdvi_unit = None;
+    // ADR-0399: the IVRS resolution of the storage controller, for the
+    // driver proof that runs behind the same unit after the EDU proof.
+    #[cfg(amdvi_driver_proof)]
+    let mut amdvi_driver_endpoint = None;
     for index in 0..root.len() {
         let Some(phys) = root.physical_at(index) else {
             serial::write_line("WOLFOS_ACPI_ROOT_ERROR invalid root pointer");
@@ -304,45 +308,45 @@ fn discover_inner(
                             ));
                         }
                     }
-                    // The NVMe translation proof needs one unit whose scope
-                    // covers the controller, named or through INCLUDE_PCI_ALL.
-                    #[cfg(feature = "nvme-iommu-smoke")]
+                    // The VT-d translation proof (NVMe or AHCI) needs one
+                    // unit whose scope covers the controller, named or
+                    // through INCLUDE_PCI_ALL.
+                    #[cfg(vtd_driver_proof)]
                     if unit_index == 0 {
+                        use crate::vtd_driver_proof::{CLASS, NAME, TAG};
                         if summary.remapping_units != 1 {
-                            serial::write_line("WOLFOS_NVME_IOMMU_ERROR reason=expected_single_dmar_unit");
+                            serial::write_fmt(format_args!("WOLFOS_{TAG}_IOMMU_ERROR reason=expected_single_dmar_unit\n"));
                             return false;
                         }
-                        let Some(nvme) = crate::pci::qemu_single_class_on_bus0(
-                            crate::nvme_driver_smoke::NVME_CLASS,
-                        ) else {
-                            serial::write_line("WOLFOS_NVME_IOMMU_ERROR reason=no_single_nvme_function");
+                        let Some(controller) = crate::pci::qemu_single_class_on_bus0(CLASS) else {
+                            serial::write_fmt(format_args!("WOLFOS_{TAG}_IOMMU_ERROR reason=no_single_{NAME}_function\n"));
                             return false;
                         };
                         let mut named = false;
                         for scope in unit.scopes() {
                             let Ok(scope) = scope else {
-                                serial::write_line("WOLFOS_NVME_IOMMU_ERROR reason=invalid_scope");
+                                serial::write_fmt(format_args!("WOLFOS_{TAG}_IOMMU_ERROR reason=invalid_scope\n"));
                                 return false;
                             };
                             if scope.scope_type == 1
-                                && scope.start_bus == nvme.bus
+                                && scope.start_bus == controller.bus
                                 && scope.path_length == 1
-                                && scope.path[0].device == nvme.device
-                                && scope.path[0].function == nvme.function
+                                && scope.path[0].device == controller.device
+                                && scope.path[0].function == controller.function
                             {
                                 named = true;
                                 break;
                             }
                         }
                         if !named && !unit.include_all_pci_devices() {
-                            serial::write_line("WOLFOS_NVME_IOMMU_ERROR reason=nvme_not_in_unit_scope");
+                            serial::write_fmt(format_args!("WOLFOS_{TAG}_IOMMU_ERROR reason={NAME}_not_in_unit_scope\n"));
                             return false;
                         }
-                        crate::nvme_iommu_smoke::record_unit(
+                        crate::vtd_driver_proof::record_unit(
                             unit.register_base(),
                             summary.host_address_width.saturating_add(1),
                             unit.segment(),
-                            nvme,
+                            controller,
                             named,
                         );
                     }
@@ -398,24 +402,23 @@ fn discover_inner(
                         ));
                     }
                 }
-                // ADR-0200: the NVMe proof's DMA domain is bound to the unit
-                // the DMAR resolution assigns to the controller, named or
-                // through INCLUDE_PCI_ALL (the scope check above).
-                #[cfg(feature = "nvme-iommu-smoke")]
+                // ADR-0200: the translation proof's DMA domain is bound to
+                // the unit the DMAR resolution assigns to the controller,
+                // named or through INCLUDE_PCI_ALL (the scope check above).
+                #[cfg(vtd_driver_proof)]
                 {
-                    let Some(nvme) = crate::pci::qemu_single_class_on_bus0(
-                        crate::nvme_driver_smoke::NVME_CLASS,
-                    ) else {
-                        serial::write_line("WOLFOS_NVME_IOMMU_ERROR reason=no_single_nvme_function");
+                    use crate::vtd_driver_proof::{CLASS, NAME, TAG};
+                    let Some(controller) = crate::pci::qemu_single_class_on_bus0(CLASS) else {
+                        serial::write_fmt(format_args!("WOLFOS_{TAG}_IOMMU_ERROR reason=no_single_{NAME}_function\n"));
                         return false;
                     };
                     match crate::acpi_tables::dmar_units(&table).and_then(|units| {
-                        crate::acpi_tables::dmar_translated_endpoint(units, 0, nvme.bus, nvme.device, nvme.function)
+                        crate::acpi_tables::dmar_translated_endpoint(units, 0, controller.bus, controller.device, controller.function)
                     }) {
-                        Ok(endpoint) => crate::nvme_iommu_smoke::record_endpoint(endpoint),
+                        Ok(endpoint) => crate::vtd_driver_proof::record_endpoint(endpoint),
                         Err(error) => {
                             serial::write_fmt(format_args!(
-                                "WOLFOS_NVME_IOMMU_ERROR reason=endpoint_resolution error={error:?}\n"
+                                "WOLFOS_{TAG}_IOMMU_ERROR reason=endpoint_resolution error={error:?}\n"
                             ));
                             return false;
                         }
@@ -534,6 +537,36 @@ fn discover_inner(
                         }
                     }
                 };
+                #[cfg(amdvi_driver_proof)]
+                {
+                    use crate::amdvi_driver_proof::{CLASS, NAME, TAG};
+                    let Some(controller) = crate::pci::qemu_single_class_on_bus0(CLASS) else {
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_{TAG}_AMDVI_ERROR reason=no_single_{NAME}_function\n"
+                        ));
+                        return false;
+                    };
+                    let resolved = ivrs_hardware_blocks(&table).and_then(|blocks| {
+                        ivrs_translated_endpoint(blocks, 0, controller.bus, controller.device, controller.function)
+                    });
+                    match resolved {
+                        Ok(endpoint) if endpoint.claim() == TranslationClaim::IvrsSpecific => {
+                            amdvi_driver_endpoint = Some(endpoint);
+                        }
+                        Ok(_) | Err(TableError::UnclaimedDevice) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_{TAG}_AMDVI_ERROR reason={NAME}_not_specifically_claimed\n"
+                            ));
+                            return false;
+                        }
+                        Err(error) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_{TAG}_AMDVI_ERROR reason=endpoint_resolution error={error:?}\n"
+                            ));
+                            return false;
+                        }
+                    }
+                }
                 let mut specials = Some(IvrsSpecialDevices::empty());
                 for (unit_index, unit) in units.enumerate() {
                     let unit = match unit {
@@ -804,6 +837,19 @@ fn discover_inner(
             madt.as_ref(),
         ) {
             return false;
+        }
+        #[cfg(amdvi_driver_proof)]
+        {
+            use crate::amdvi_driver_proof::{NAME, TAG};
+            let Some(controller) = amdvi_driver_endpoint.filter(|controller| {
+                controller.unit_base() == base && controller.segment() == segment
+            }) else {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_{TAG}_AMDVI_ERROR reason={NAME}_not_behind_the_proven_unit\n"
+                ));
+                return false;
+            };
+            crate::amdvi_driver_proof::record(base, controller, ivrs_specials.flatten());
         }
     }
     true

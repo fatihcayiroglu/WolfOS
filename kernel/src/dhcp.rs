@@ -127,9 +127,9 @@ pub enum Error {
     Incomplete,
     /// The output buffer is too small.
     NoRoom,
-    /// Nothing to send in the client's present state. Only `resend`, which no
-    /// stage calls yet, returns it.
-    #[cfg(test)]
+    /// Nothing to send in the client's present state: `resend` with no
+    /// exchange under way, or `link_restored` with no lease held.
+    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
     NotWaiting,
 }
 
@@ -346,6 +346,11 @@ pub enum State {
     /// Past T2: asking any server, by broadcast. The address is still the
     /// client's until the lease ends.
     Rebinding(Lease),
+    /// The link came back: asking any server, by broadcast, whether the
+    /// address held is still right for this network (INIT-REBOOT, RFC 2131
+    /// 3.2). It stays the client's until the lease ends.
+    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+    Rebooting(Lease),
     /// A server refused with DHCPNAK; any address held is no longer the
     /// client's.
     Refused,
@@ -378,6 +383,10 @@ enum Message {
     /// DHCPREQUEST from a client that owns `address` (in `ciaddr`), sent by
     /// unicast to the granting server, or broadcast when `server` is `None`.
     Extend { address: Ipv4Addr, server: Option<(Ipv4Addr, Mac)> },
+    /// DHCPREQUEST in INIT-REBOOT: from 0.0.0.0, broadcast, `ciaddr` empty,
+    /// naming the address held and no server (RFC 2131 4.3.2).
+    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+    Confirm { address: Ipv4Addr },
 }
 
 pub struct Client {
@@ -434,6 +443,7 @@ impl Client {
             State::Idle | State::Refused => None,
             State::Bound(lease) => Some(self.bound_at.saturating_add(u64::from(lease.renew_seconds))),
             State::Selecting | State::Requesting { .. } | State::Renewing(_) | State::Rebinding(_) => Some(self.next),
+            State::Rebooting(_) => Some(self.next),
         }
     }
 
@@ -444,6 +454,23 @@ impl Client {
         self.advance(now);
         let length = self.write(out, Message::Discover)?;
         self.state = State::Selecting;
+        self.start();
+        Ok(length)
+    }
+
+    /// The link went down and came back up: the network may be another
+    /// one, so a lease still held is confirmed before it is trusted again
+    /// (RFC 2131 3.2). Returns the DHCPREQUEST to send, or `NotWaiting`
+    /// when no lease is held.
+    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+    pub fn link_restored(&mut self, now: u64, out: &mut [u8]) -> Result<usize, Error> {
+        self.advance(now);
+        let lease = match self.state {
+            State::Bound(lease) | State::Renewing(lease) | State::Rebinding(lease) | State::Rebooting(lease) => lease,
+            _ => return Err(Error::NotWaiting),
+        };
+        let length = self.write(out, Message::Confirm { address: lease.address })?;
+        self.state = State::Rebooting(lease);
         self.start();
         Ok(length)
     }
@@ -473,6 +500,17 @@ impl Client {
         let now = self.now;
         let message = match self.state {
             State::Idle | State::Refused => return Step::Ignored,
+            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            State::Rebooting(lease) => {
+                if now > self.bound_at.saturating_add(u64::from(lease.seconds)) {
+                    self.state = State::Idle;
+                    return Step::Expired;
+                }
+                if now < self.next {
+                    return Step::Ignored;
+                }
+                Message::Confirm { address: lease.address }
+            }
             State::Bound(lease) | State::Renewing(lease) | State::Rebinding(lease) => {
                 let bound_at = self.bound_at;
                 let at = |seconds: u32| bound_at.saturating_add(u64::from(seconds));
@@ -581,6 +619,21 @@ impl Client {
                 }
                 self.bind(&reply, lease.address, server, sender)
             }
+            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            (State::Rebooting(lease), Kind::Ack) => {
+                let Some(server) = reply.server else {
+                    return Step::Dropped(Error::Incomplete);
+                };
+                if reply.your != lease.address {
+                    return Step::Ignored;
+                }
+                self.bind(&reply, lease.address, server, sender)
+            }
+            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            (State::Rebooting(_), Kind::Nak) => {
+                self.state = State::Refused;
+                Step::Refused
+            }
             (State::Requesting { server, .. }, Kind::Nak) => {
                 if reply.server != Some(server) {
                     return Step::Ignored;
@@ -627,6 +680,8 @@ impl Client {
                 Some(Message::Extend { address: lease.address, server: Some((lease.server, self.server_mac)) })
             }
             State::Rebinding(lease) => Some(Message::Extend { address: lease.address, server: None }),
+            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            State::Rebooting(lease) => Some(Message::Confirm { address: lease.address }),
             State::Idle | State::Bound(_) | State::Refused => None,
         }
     }
@@ -687,6 +742,8 @@ impl Client {
         // `ciaddr` holds an address only when the client owns it.
         let (source, destination, mac) = match kind {
             Message::Discover | Message::Select { .. } => (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, Mac::BROADCAST),
+            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            Message::Confirm { .. } => (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, Mac::BROADCAST),
             Message::Extend { address, server } => {
                 message[CIADDR..CIADDR + 4].copy_from_slice(&address.0);
                 match server {
@@ -712,6 +769,11 @@ impl Client {
             put(&offered.0);
             put(&[OPT_SERVER_ID, 4]);
             put(&server.0);
+        }
+        #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+        if let Message::Confirm { address } = kind {
+            put(&[OPT_REQUESTED_ADDRESS, 4]);
+            put(&address.0);
         }
         put(&[OPT_PARAMETER_LIST, PARAMETERS.len() as u8]);
         put(&PARAMETERS);
@@ -1420,4 +1482,43 @@ mod tests {
         assert_eq!(fresh.deadline(), Some(u64::MAX));
         assert!(matches!(fresh.poll(u64::MAX, u32::MAX, &mut out), Step::Send(_)));
     }
+
+    #[test]
+    fn a_link_that_comes_back_confirms_the_lease_held() {
+        let granted = ack(SERVER_MAC, SERVER, OFFERED, 3_600, None, None);
+        let (mut client, lease) = bound(10, &granted);
+        let mut out = [0u8; FRAME_BYTES];
+        let length = client.link_restored(100, &mut out).unwrap();
+        assert_eq!(client.state(), State::Rebooting(lease));
+        // INIT-REBOOT: broadcast from 0.0.0.0, `ciaddr` empty, the address
+        // asked for and no server named.
+        let (to, from, dest, ciaddr, kinds) = addressed(&out[..length]);
+        assert_eq!((to, from, dest, ciaddr), (Mac::BROADCAST, Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, Ipv4Addr::UNSPECIFIED));
+        assert!(kinds.contains(&OPT_REQUESTED_ADDRESS) && !kinds.contains(&OPT_SERVER_ID));
+        // Unanswered, it is sent again after its wait, not before.
+        assert_eq!(client.poll(101, 0, &mut out), Step::Ignored);
+        assert!(matches!(client.poll(100 + INITIAL_INTERVAL, 0, &mut out), Step::Send(_)));
+        // The server's acknowledgement binds the lease again from now.
+        let again = ack(SERVER_MAC, SERVER, OFFERED, 3_600, None, None);
+        assert_eq!(client.handle(120, &again, &mut out), Step::Bound(lease));
+        assert_eq!((client.state(), client.bound_at()), (State::Bound(lease), 120));
+        // An acknowledgement for another address is not this lease's.
+        client.link_restored(130, &mut out).unwrap();
+        assert_eq!(client.handle(131, &ack(SERVER_MAC, SERVER, OTHER, 3_600, None, None), &mut out), Step::Ignored);
+        // A refusal means another network: the address is given up.
+        assert_eq!(client.handle(132, &server_frame(Kind::Nak, XID_VALUE, Ipv4Addr::UNSPECIFIED), &mut out), Step::Refused);
+        assert_eq!(client.state(), State::Refused);
+        assert_eq!(client.link_restored(133, &mut out), Err(Error::NotWaiting));
+    }
+
+    #[test]
+    fn an_unconfirmed_lease_still_ends_when_it_runs_out() {
+        let (mut client, _) = bound(0, &ack(SERVER_MAC, SERVER, OFFERED, 60, None, None));
+        let mut out = [0u8; FRAME_BYTES];
+        client.link_restored(10, &mut out).unwrap();
+        assert_eq!(client.poll(61, 0, &mut out), Step::Expired);
+        assert_eq!(client.state(), State::Idle);
+        assert_eq!(Client::new(MAC, XID_VALUE).link_restored(0, &mut out), Err(Error::NotWaiting));
+    }
+
 }

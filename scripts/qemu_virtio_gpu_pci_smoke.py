@@ -101,6 +101,23 @@ DISPLAY_INFO_NINE = re.compile(DISPLAY_INFO.pattern.replace(
     "frames_allocated=5", "frames_allocated=9"
 ).replace("frames_released=5", "frames_released=9"))
 
+# The dual-head drawing proof (ADR-0391): 5 queue pages and two heads' 768
+# backing pages each.
+# Five queue pages, the first head's 1024x768 backing, the second head's
+# backing for its largest mode, 1920x1080 (ADR-0396).
+DUAL_HEAD_FRAMES = 5 + 768 + 2025
+
+
+def display_info_pattern(frames: int) -> re.Pattern:
+    """GET_DISPLAY_INFO's line for a proof that holds `frames` pages."""
+    if frames == 5:
+        return DISPLAY_INFO
+    if frames == 9:
+        return DISPLAY_INFO_NINE
+    return re.compile(DISPLAY_INFO.pattern.replace("frames_allocated=5", f"frames_allocated={frames}")
+                      .replace("frames_released=5", f"frames_released={frames}"))
+
+
 FORBIDDEN = (
     "WOLFOS_VIRTIO_GPU_PCI_CAPS_FAIL",
     "WOLFOS_VIRTIO_GPU_BARS_FAIL", "bar_probe_writes=1", "mmio=1",
@@ -146,7 +163,7 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
              require_notify_ro: bool = False,
              require_display_info: bool = False,
              display_frames: int = 5) -> bool:
-    if display_frames not in (5,9):
+    if display_frames not in (5,9,DUAL_HEAD_FRAMES):
         return False
     require_notify_ro = require_notify_ro or require_display_info
     require_queue_tx = require_queue_tx or require_notify_ro
@@ -211,7 +228,7 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
                  if row.startswith("WOLFOS_VIRTIO_GPU_NOTIFY_RO_OK ")]
     notify_ro_test = [i for i, row in enumerate(rows)
                       if row == "WOLFOS_VIRTIO_GPU_NOTIFY_RO_TEST_OK"]
-    display_pattern = DISPLAY_INFO if display_frames == 5 else DISPLAY_INFO_NINE
+    display_pattern = display_info_pattern(display_frames)
     display_info = [(i, display_pattern.fullmatch(row)) for i, row in enumerate(rows)
                     if row.startswith("WOLFOS_VIRTIO_GPU_DISPLAY_INFO_OK ")]
     display_info_test = [i for i, row in enumerate(rows)

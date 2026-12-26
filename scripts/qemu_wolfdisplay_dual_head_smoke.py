@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""WolfDisplay's second head on QEMU's VirtIO-GPU (ADR-0390).
+"""WolfDisplay's second head on QEMU's VirtIO-GPU (ADR-0390, ADR-0391).
 
-QEMU gets one virtio-vga with two outputs. With no display backend QEMU
-keeps output 1 disabled, so this script serves output 1 over VNC on the
-loopback address and, as a VNC client, asks for a 1024x768 desktop on it
-(RFB SetDesktopSize) before the guest runs. QEMU then reports the second
-head enabled at that size and builds its EDID.
+QEMU gets one virtio-vga with two outputs, the first at 1024x768. With no
+display backend QEMU keeps output 1 disabled, so this script serves output
+1 over VNC on the loopback address and, as a VNC client, asks for a
+1024x768 desktop on it (RFB SetDesktopSize) before the guest runs. QEMU
+then reports the second head enabled at that size and builds its EDID.
 
 The kernel must find both scanouts in the device's configuration and in
 GET_DISPLAY_INFO, read the second scanout's EDID as the queue's third
-completion, and lay both outputs out with WolfDisplay. This script checks
-every number against what it asked QEMU for. Nothing is drawn on the
-second head; the kernel sets no mode.
+completion, and lay both outputs out with WolfDisplay. Then it draws one
+extended desktop picture across both heads, each from its own resource,
+and mirrors it by showing the first head's resource on the second. At each
+stage this script screendumps both heads through QMP and checks every
+pixel against its own copy of the picture.
 """
 from pathlib import Path
+import json
 import re
 import socket
 import struct
@@ -24,14 +27,32 @@ import time
 
 from qemu_virtio_gpu_edid_live_smoke import (EDID, MONITOR_ID, MONITOR_NAME, TEST_OK,
                                             validate_scale_preview)
-from qemu_virtio_gpu_pci_smoke import DISPLAY_INFO, validate as validate_gpu
+from qemu_virtio_gpu_pci_smoke import DUAL_HEAD_FRAMES, display_info_pattern, validate as validate_gpu
 
+DISPLAY_INFO = display_info_pattern(DUAL_HEAD_FRAMES)
+
+FIRST = (1024, 768)
 SECOND = (1024, 768)
+# The second monitor's sizes while it is changed: smaller, then larger than
+# its 1024x768 start, then back.
+RESIZED = (800, 600)
+GROWN = (1600, 900)
+# Commands per head: create, attach, 12 transfer bands, set scanout, flush;
+# the mirror's set and flush; for each of the two display changes a
+# GET_DISPLAY_INFO and a GET_EDID. On the resize scanout 1 goes off, its
+# resource is detached and released, and an 800x600 one is created,
+# attached, sent in one transfer, shown and flushed; on the grow the same
+# with a 1600x900 one; on the restore the same with a 1024x768 one in its
+# 12 bands. At the end two scanouts off, two detach and unref.
+DRAW_COMMANDS = 2 * 16 + 2 + 3 * 2 + 2 * (3 + 3 + 2) + (3 + 14 + 2) + 2 + 4
+DRAW_PIXELS = 2 * 1024 * 768 + RESIZED[0] * RESIZED[1] + GROWN[0] * GROWN[1] + 1024 * 768
 # The pointer moves 5 pixels right from scanout 0's last column, 10 down.
 POINTER_STEP = 5
 POINTER_Y = 10
 
-EDID_DUAL = re.compile(EDID.pattern.replace("notify_writes=2", "notify_writes=3"))
+EDID_DUAL = re.compile(EDID.pattern.replace("notify_writes=2", "notify_writes=3")
+                       .replace("frames_allocated=5", f"frames_allocated={DUAL_HEAD_FRAMES}")
+                       .replace("frames_released=5", f"frames_released={DUAL_HEAD_FRAMES}"))
 assert EDID_DUAL.pattern != EDID.pattern
 SCANOUTS = "WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled=2 total=16"
 HEAD = re.compile(
@@ -45,8 +66,55 @@ LAYOUT = re.compile(
     r"extended0=(-?[0-9]+),(-?[0-9]+),([0-9]+)x([0-9]+) "
     r"extended1=(-?[0-9]+),(-?[0-9]+),([0-9]+)x([0-9]+) "
     r"extended_bounds=([0-9]+)x([0-9]+) mirrored_bounds=([0-9]+)x([0-9]+) "
-    r"pointer_to=([0-9]+):([0-9]+),([0-9]+) drawn=0"
+    r"pointer_to=([0-9]+):([0-9]+),([0-9]+) drawn=1"
 )
+DRAWN = (f"WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=5 width=1024 height=768 pixels={DRAW_PIXELS} "
+         f"commands={DRAW_COMMANDS} captures=5 extended=1 mirrored=1 display_changes=3 generation=4 "
+         f"scanouts_disabled=2 resources_released=5 "
+         f"frames_allocated={DUAL_HEAD_FRAMES} frames_released={DUAL_HEAD_FRAMES}")
+STAGES = ["extended", "mirrored", "resized", "grown", "restored"]
+HOTPLUG = {"resize": RESIZED, "grow": GROWN, "restore": SECOND}
+ACKS = {"extended": b"E", "mirrored": b"M", "resized": b"R", "grown": b"G", "restored": b"S"}
+RECONFIGURED = re.compile(
+    r"WOLFOS_WOLFDISPLAY_RECONFIGURED stage=(resized|grown|restored) events=1 generation=([0-9]+) "
+    r"scanout1=([0-9]+)x([0-9]+) enabled=1 edid_preferred=([0-9]+)x([0-9]+) refresh_millihz=([0-9]+) "
+    r"extended1=([0-9]+),([0-9]+),([0-9]+)x([0-9]+) bounds=([0-9]+)x([0-9]+) shown=([01])"
+)
+
+
+def scene(x: int, y: int) -> tuple[int, int, int]:
+    """The kernel's extended desktop picture, as red, green and blue."""
+    return (x >> 3) & 0xFF, (y >> 2) & 0xFF, 0x40 | (((x ^ y) >> 5) & 0x3F)
+
+
+def expected_head(origin_x: int, width: int, height: int) -> bytes:
+    return bytes(c for y in range(height) for x in range(width) for c in scene(origin_x + x, y))
+
+
+def ppm(path: Path) -> tuple[int, int, bytes]:
+    data = path.read_bytes()
+    parts = data.split(maxsplit=4)
+    if parts[0] != b"P6" or parts[3] != b"255":
+        raise ValueError("not a P6 screendump")
+    width, height = int(parts[1]), int(parts[2])
+    pixels = parts[4]
+    if len(pixels) != width * height * 3:
+        raise ValueError("short screendump")
+    return width, height, pixels
+
+
+def check_capture(stage: str, shots: list[tuple[int, int, bytes]]) -> str | None:
+    """None when each head shows its part of the picture for `stage`."""
+    origins = {"extended": [0, FIRST[0]], "mirrored": [0, 0], "resized": [0, FIRST[0]], "grown": [0, FIRST[0]],
+               "restored": [0, FIRST[0]]}[stage]
+    # On each display change the second head is drawn again at its new size.
+    sizes = [FIRST, {"resized": RESIZED, "grown": GROWN}.get(stage, SECOND)]
+    for head, ((width, height, pixels), origin, size) in enumerate(zip(shots, origins, sizes)):
+        if (width, height) != size:
+            return f"{stage}: head {head} is {width}x{height}, want {size[0]}x{size[1]}"
+        if pixels != expected_head(origin, width, height):
+            return f"{stage}: head {head} does not show the desktop from x={origin}"
+    return None
 
 
 def one(lines, prefix, pattern):
@@ -59,7 +127,7 @@ def one(lines, prefix, pattern):
 def check_dual(output: str) -> str | None:
     """None when the two heads and their layout are what QEMU was given."""
     lines = output.splitlines()
-    if any("WOLFOS_WOLFDISPLAY_DUAL_HEAD_FAIL" in line or "EDID_LIVE_FAIL" in line for line in lines):
+    if any(mark in line for line in lines for mark in ("WOLFOS_WOLFDISPLAY_DUAL_HEAD_FAIL", "WOLFOS_WOLFDISPLAY_DRAW_FAIL", "EDID_LIVE_FAIL")):
         return "the kernel reported a failure"
     if lines.count(SCANOUTS) != 1:
         return "GET_DISPLAY_INFO did not show exactly two enabled scanouts"
@@ -71,9 +139,28 @@ def check_dual(output: str) -> str | None:
         return "a display, EDID, head or layout line is missing or malformed"
     if lines.count(TEST_OK) != 1 or not di < ei < hi < li < lines.index(TEST_OK):
         return "the lines are out of order"
+    captures = [line for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_CAPTURE ")]
+    if captures != [f"WOLFOS_WOLFDISPLAY_CAPTURE stage={stage}" for stage in STAGES]:
+        return "the kernel did not stop for exactly the extended and mirrored captures"
+    if lines.count(DRAWN) != 1 or not li < lines.index(DRAWN) < lines.index(TEST_OK):
+        return "the drawing summary is missing or wrong"
+    if [line for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG ")] != [
+            f"WOLFOS_WOLFDISPLAY_HOTPLUG stage={stage}" for stage in HOTPLUG]:
+        return "the kernel did not wait for exactly the resize, the grow and the restore"
+    changes = [RECONFIGURED.fullmatch(line) for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_RECONFIGURED ")]
+    if len(changes) != 3 or None in changes:
+        return "the three reconfigurations are missing or malformed"
+    for change, (stage, size, generation, shown) in zip(
+            changes, (("resized", RESIZED, 2, 1), ("grown", GROWN, 3, 1), ("restored", SECOND, 4, 1))):
+        got = (change.group(1), int(change.group(2)), *map(int, change.groups()[2:6]))
+        if got != (stage, generation, *size, *size) or not 1000 <= int(change.group(7)) <= 1_000_000:
+            return f"{stage}: the device reported {got}, expected {size[0]}x{size[1]} at generation {generation}"
+        place = tuple(map(int, change.groups()[7:14]))
+        if place != (FIRST[0], 0, *size, FIRST[0] + size[0], max(FIRST[1], size[1]), shown):
+            return f"{stage}: the layout is {place}"
     enabled, w0, h0 = map(int, display.groups())
-    if enabled != 1 or (int(edid.group(3)), int(edid.group(4))) != (w0, h0):
-        return "scanout 0 is not enabled at its EDID's preferred size"
+    if enabled != 1 or (int(edid.group(3)), int(edid.group(4))) != (w0, h0) or (w0, h0) != FIRST:
+        return f"scanout 0 is {w0}x{h0}, not enabled at {FIRST[0]}x{FIRST[1]} and its EDID's preferred size"
     scanouts, on, w1, h1, size, modes, pw, ph, mhz = map(int, head.groups()[:9])
     if scanouts != 2 or on != 1:
         return f"the device reports {scanouts} scanouts, scanout 1 enabled={on}"
@@ -121,9 +208,14 @@ def rfb_set_desktop_size(port: int, width: int, height: int) -> socket.socket:
     sock.sendall(struct.pack(">BxH", 2, len(encodings)) + b"".join(struct.pack(">i", e) for e in encodings))
     sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, 16, 16))
     time.sleep(0.5)
+    set_desktop_size(sock, width, height)
+    return sock
+
+
+def set_desktop_size(sock: socket.socket, width: int, height: int) -> None:
+    """RFB SetDesktopSize: one screen of width x height."""
     screen = struct.pack(">IHHHHI", 0, 0, 0, width, height, 0)
     sock.sendall(struct.pack(">BxHHBx", 251, width, height, 1) + screen)
-    return sock
 
 
 def free_display() -> int:
@@ -134,17 +226,27 @@ def free_display() -> int:
     raise RuntimeError("no free VNC display")
 
 
-def qmp(path: Path, command: str) -> None:
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(10)
-        sock.connect(str(path))
-        reader = sock.makefile("rb")
-        reader.readline()
-        for name in ("qmp_capabilities", command):
-            sock.sendall(('{"execute": "%s"}\n' % name).encode())
-            while b'"return"' not in (line := reader.readline()):
-                if not line or b'"error"' in line:
-                    raise ConnectionError(f"QMP {name}: {line!r}")
+class Qmp:
+    def __init__(self, path: Path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(30)
+        self.sock.connect(str(path))
+        self.reader = self.sock.makefile("rb")
+        self.reader.readline()
+        self.run("qmp_capabilities")
+
+    def run(self, name: str, **arguments) -> None:
+        message = {"execute": name, "arguments": arguments} if arguments else {"execute": name}
+        self.sock.sendall((json.dumps(message) + "\n").encode())
+        while True:
+            line = self.reader.readline()
+            if not line:
+                raise ConnectionError(f"QMP closed during {name}")
+            reply = json.loads(line)
+            if "error" in reply:
+                raise ConnectionError(f"QMP {name}: {reply['error']}")
+            if "return" in reply:
+                return
 
 
 def main() -> int:
@@ -152,56 +254,96 @@ def main() -> int:
         print("Usage: qemu_wolfdisplay_dual_head_smoke.py ISO")
         return 2
     with tempfile.TemporaryDirectory(prefix="wolfos-dual-head-") as work:
-        serial = Path(work) / "serial.log"
         control = Path(work) / "qmp.sock"
         display = free_display()
         cmd = [
             "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "1",
-            "-vga", "none", "-device", "virtio-vga,max_outputs=2,id=gpu",
+            "-vga", "none", "-device", f"virtio-vga,max_outputs=2,xres={FIRST[0]},yres={FIRST[1]},id=gpu",
             "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
-            "-serial", f"file:{serial}", "-display", "none", "-no-reboot",
+            "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
             "-vnc", f"127.0.0.1:{display},display=gpu,head=1",
             "-qmp", f"unix:{control},server=on,wait=off", "-S",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ]
-        qemu = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        qemu = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         client = None
+        output = bytearray()
+        verdicts = []
         try:
             for _ in range(100):
                 if control.exists():
                     break
                 time.sleep(0.1)
+            qmp = Qmp(control)
             client = rfb_set_desktop_size(5900 + display, *SECOND)
             time.sleep(1)
-            qmp(control, "cont")
-            code = qemu.wait(timeout=90)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            qmp.run("cont")
+            deadline = time.monotonic() + 180
+            line = bytearray()
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("no exit within 180 s")
+                byte = qemu.stdout.read(1)
+                if not byte:
+                    break
+                output += byte
+                if byte != b"\n":
+                    line += byte
+                    continue
+                text = line.decode(errors="replace").rstrip("\r")
+                line.clear()
+                if text.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG stage="):
+                    stage = text.split("=", 1)[1]
+                    if stage not in HOTPLUG or client is None:
+                        raise ValueError(f"unknown display change {stage}")
+                    set_desktop_size(client, *HOTPLUG[stage])
+                    continue
+                if text.startswith("WOLFOS_WOLFDISPLAY_CAPTURE stage="):
+                    stage = text.split("=", 1)[1]
+                    if stage not in STAGES:
+                        raise ValueError(f"unknown capture stage {stage}")
+                    shots = []
+                    for head in (0, 1):
+                        path = Path(work) / f"{stage}-{head}.ppm"
+                        qmp.run("screendump", filename=str(path), device="gpu", head=head)
+                        shots.append(ppm(path))
+                    verdicts.append(check_capture(stage, shots))
+                    qemu.stdin.write(ACKS[stage])
+                    qemu.stdin.flush()
+            code = qemu.wait(timeout=30)
+        except (OSError, RuntimeError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
             qemu.kill()
             qemu.wait()
+            print(output.decode(errors="replace"))
             print(f"FAIL: dual-head QEMU run: {error}")
-            print(serial.read_text(errors="replace") if serial.exists() else "")
             return 1
         finally:
             if client is not None:
                 client.close()
-        output = serial.read_text(errors="replace") if serial.exists() else ""
-        print(output)
-        if not validate_gpu(output, code, require_display_info=True):
+        text = output.decode(errors="replace").replace("\r\n", "\n")
+        print(text)
+        if not validate_gpu(text, code, require_display_info=True, display_frames=DUAL_HEAD_FRAMES):
             print("FAIL: the VirtIO-GPU and GET_DISPLAY_INFO proof is missing")
             return 1
-        if not validate_scale_preview(output, notify_writes=3):
+        if not validate_scale_preview(text, DUAL_HEAD_FRAMES, notify_writes=3):
             print("FAIL: scanout 0's display-scale preview is missing or inconsistent")
             return 1
-        monitors = [line for line in output.splitlines()
-                    if line.startswith(("WOLFOS_VIRTIO_GPU_MONITOR_ID ", "WOLFOS_VIRTIO_GPU_MONITOR_NAME "))]
+        monitors = [row for row in text.splitlines()
+                    if row.startswith(("WOLFOS_VIRTIO_GPU_MONITOR_ID ", "WOLFOS_VIRTIO_GPU_MONITOR_NAME "))]
         if monitors != [MONITOR_ID, MONITOR_NAME]:
             print("FAIL: scanout 0's QEMU monitor identification is missing")
             return 1
-        problem = check_dual(output)
+        problem = check_dual(text)
         if problem:
             print(f"FAIL: {problem}")
             return 1
-        print(f"PASS: WolfDisplay found QEMU's second head at {SECOND[0]}x{SECOND[1]}, read its EDID and laid both outputs out")
+        if len(verdicts) != len(STAGES) or any(verdicts):
+            print(f"FAIL: screendumps: {[v for v in verdicts if v] or 'missing'}")
+            return 1
+        print("PASS: WolfDisplay drew one extended desktop across QEMU's two heads and mirrored it, drew the "
+              "second head again at 800x600 and then at 1600x900 as its monitor changed size, and at 1024x768 "
+              "when it came back; "
+              "every pixel of the screendumps at all five stages matched")
         return 0
 
 

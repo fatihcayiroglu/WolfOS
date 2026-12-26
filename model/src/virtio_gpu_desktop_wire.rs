@@ -311,7 +311,14 @@ pub struct AttachPlan {
 /// and the physical order agree, so a fragmented allocation still maps every
 /// resource byte to the page that really contains it.
 pub fn attach(addrs: &[u64], out: &mut [u8], fence: u64) -> Result<AttachPlan, Error> {
-    if addrs.len() != PAGES {
+    attach_pages(addrs, PAGES, out, fence)
+}
+
+/// ATTACH_BACKING of exactly `pages` frames, `addrs` in resource order,
+/// for a resource of another size (`virtio_gpu_heads::Mode`); the runs
+/// still have to fit one request.
+pub fn attach_pages(addrs: &[u64], pages: usize, out: &mut [u8], fence: u64) -> Result<AttachPlan, Error> {
+    if addrs.len() != pages || pages == 0 {
         return Err(Error::ExtentMismatch);
     }
     if out.len() < REQUEST_LIMIT {
@@ -345,7 +352,7 @@ pub fn attach(addrs: &[u64], out: &mut [u8], fence: u64) -> Result<AttachPlan, E
     for (_, len) in runs[..entries].iter().copied() {
         total = total.checked_add(len).ok_or(Error::ExtentMismatch)?;
     }
-    if total != RESOURCE_BYTES as u64 || entries == 0 {
+    if total != pages as u64 * FRAME_BYTES || entries == 0 {
         return Err(Error::ExtentMismatch);
     }
     let len = ATTACH_HEADER_BYTES + entries * ENTRY_BYTES;

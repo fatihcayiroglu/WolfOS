@@ -36,7 +36,7 @@ use core::sync::atomic::{Ordering, fence};
 #[cfg(any(
     test,
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
 use limine::memmap::Entry;
@@ -44,20 +44,20 @@ use limine::memmap::Entry;
 #[cfg(any(
     test,
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::nvme_layout::{
     self as layout, Command, Completion, LayoutError, NamespaceIdentity, PAGE_BYTES, QueuePair,
 };
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 use crate::nvme_layout::ControllerIdentity;
 use crate::pci::{PciAddress, config_read_u32};
 #[cfg(any(
     test,
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
 use crate::pci::{self, config_snapshot};
@@ -66,7 +66,7 @@ use crate::pmm;
 #[cfg(any(
     test,
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
 use crate::serial;
@@ -85,10 +85,10 @@ pub(crate) const IO_QID: u16 = 1;
 pub(crate) const NSID: u32 = 1;
 /// Pages the namespace must hold: first, written, and last.
 pub(crate) const MIN_PAGES: u64 = 3;
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 const BATCH: usize = 4;
 /// Reads that wrap the 16-entry I/O completion ring at least twice.
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 pub(crate) const RING_READS: usize = 2 * IO_ENTRIES as usize + 3;
 /// Spins per wait. QEMU completes commands in its main loop, so the polling
 /// CPU only waits for another host thread.
@@ -107,7 +107,7 @@ pub(crate) const DATA_B: usize = 6;
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -117,7 +117,7 @@ pub(crate) const FRAMES: usize = 8;
 #[cfg(any(
     test,
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
 fn fail(reason: &str) -> bool {
@@ -128,7 +128,7 @@ fn fail(reason: &str) -> bool {
 #[cfg(any(
     test,
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
 fn none<T>(reason: &str) -> Option<T> {
@@ -302,6 +302,16 @@ impl Queue {
         Ok(tail)
     }
 
+    /// A completion entry is waiting at the head, not yet reaped: after a
+    /// time-out, the device finished the command late.
+    #[cfg(feature = "nvme-fault-smoke")]
+    pub(crate) fn pending(&self) -> bool {
+        let entry = self.cq + u64::from(self.pair.cq_head) * layout::CQ_ENTRY_BYTES as u64;
+        // SAFETY: the entry is inside the completion frame.
+        let dw3 = unsafe { ((entry + 12) as *const u32).read_volatile() };
+        self.pair.is_new(dw3 & (1 << 16) != 0)
+    }
+
     /// Wait for the next completion and hand its slot back.
     pub(crate) fn reap(&mut self, regs: Regs) -> Result<Completion, &'static str> {
         let entry = self.cq + u64::from(self.pair.cq_head) * layout::CQ_ENTRY_BYTES as u64;
@@ -369,13 +379,13 @@ impl Queue {
     }
 }
 
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 pub(crate) struct Evidence {
     pub(crate) version: u32,
     pub(crate) controller: ControllerIdentity,
     pub(crate) namespace: NamespaceIdentity,
     /// Printed by the polled proof's namespace line.
-    #[cfg(any(test, feature = "nvme-driver-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke"))]
     pub(crate) blocks_per_page: u32,
     pub(crate) tail_lba: u64,
     pub(crate) write_lba: u64,
@@ -393,7 +403,7 @@ pub(crate) fn layout_error(error: LayoutError) -> &'static str {
 /// Read one page at `lba` into `role` and compare it with the pattern for
 /// `tag` and the LBA.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 fn read_and_check(
     io: &mut Queue,
     regs: Regs,
@@ -413,8 +423,8 @@ fn read_and_check(
 
 #[cfg(any(
     test,
-    feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
 ))]
 pub(crate) fn check_pattern(
@@ -439,13 +449,13 @@ pub(crate) fn check_pattern(
 /// block-device proofs use the queues and namespace only.
 pub(crate) struct Controller {
     pub(crate) regs: Regs,
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
     pub(crate) version: u32,
     pub(crate) admin: Queue,
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
     pub(crate) controller: ControllerIdentity,
     pub(crate) namespace: NamespaceIdentity,
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke"))]
     pub(crate) blocks: u32,
 }
 
@@ -465,7 +475,7 @@ pub(crate) fn bring_up(
     let regs = Regs {
         stride: caps.doorbell_stride,
     };
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
     let version = Regs::read32(layout::REG_VS);
 
     // Reset whatever firmware left running before pointing the controller
@@ -500,9 +510,9 @@ pub(crate) fn bring_up(
     })?;
     // Every flavor refuses a malformed identify page; only the reporting
     // proofs keep what it says.
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
     let controller = layout::parse_controller(frames.page(IDENTIFY)).map_err(layout_error)?;
-    #[cfg(not(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+    #[cfg(not(any(test, feature = "nvme-driver-smoke", nvme_translated)))]
     layout::parse_controller(frames.page(IDENTIFY)).map_err(layout_error)?;
     frames.page(IDENTIFY).fill(0);
     admin.require(regs, "identify_namespace_failed", |cid| {
@@ -510,19 +520,19 @@ pub(crate) fn bring_up(
     })?;
     let namespace = layout::parse_namespace(frames.page(IDENTIFY)).map_err(layout_error)?;
     // Every flavor refuses a namespace whose blocks cannot fill the pages.
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke"))]
     let blocks = namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
-    #[cfg(not(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
+    #[cfg(not(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke")))]
     namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
     Ok(Controller {
         regs,
-        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+        #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
         version,
         admin,
-        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+        #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
         controller,
         namespace,
-        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke"))]
+        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke"))]
         blocks,
     })
 }
@@ -569,7 +579,7 @@ pub(crate) fn bring_up_polled(
         namespace,
         ..
     } = bring_up(frames, controller_was_enabled, true, None)?;
-    let (iocq, iosq) = (frames.phys[IOCQ], frames.phys[IOSQ]);
+    let (iocq, iosq) = (frames.dma[IOCQ], frames.dma[IOSQ]);
     admin.require(regs, "create_io_cq_failed", |cid| {
         layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
     })?;
@@ -601,7 +611,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
 /// The polled proof. `extra` runs on the live I/O queue after every other
 /// check passed and before the queues are deleted; it gets the queue, the
 /// doorbells, the frames and the blocks per page.
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 pub(crate) fn run_with(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -794,7 +804,7 @@ pub(crate) fn run_with(
         version,
         controller,
         namespace,
-        #[cfg(any(test, feature = "nvme-driver-smoke"))]
+        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke"))]
         blocks_per_page: blocks,
         tail_lba,
         write_lba,
@@ -816,7 +826,7 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
     disabled && (config_read_u32(function, PCI_COMMAND) as u16) == command
 }
 
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
     let len = layout::text_field(field, out);
     core::str::from_utf8(&out[..len]).unwrap_or("?")
@@ -832,7 +842,7 @@ pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
 #[cfg(any(
     test,
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-driver-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
 pub(crate) fn session<T>(
@@ -904,7 +914,9 @@ pub(crate) fn session<T>(
     let mut controller_was_enabled = false;
     let outcome = body(&frames, &mut controller_was_enabled);
     let quiesced = quiesce(function, original_command);
-    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    // Frames go back only once the device can no longer master the bus;
+    // otherwise they are kept, as a device still running may write them.
+    let returned = quiesced && frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64)
         & unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
 
@@ -1014,7 +1026,7 @@ impl crate::boot_volume::BlockDevice for Volume<'_> {
         }
         let page = self.frames.page(DATA_A);
         page.fill(MARK);
-        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
+        let (regs, buffer) = (self.controller.regs, self.frames.dma[DATA_A]);
         self.controller
             .io
             .require(regs, "read_failed", |cid| {
@@ -1074,7 +1086,7 @@ impl<'a> Writable<'a> {
         }
         let page = self.frames.page(DATA_A);
         page.fill(MARK);
-        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
+        let (regs, buffer) = (self.controller.regs, self.frames.dma[DATA_A]);
         self.controller.io.require(regs, "read_failed", |cid| {
             layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
         })?;
@@ -1090,7 +1102,7 @@ impl<'a> Writable<'a> {
         let page = self.frames.page(DATA_C);
         page.fill(MARK);
         page[..block.len()].copy_from_slice(block);
-        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_C]);
+        let (regs, buffer) = (self.controller.regs, self.frames.dma[DATA_C]);
         self.controller.io.require(regs, "write_failed", |cid| {
             layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, 1)
         })?;
@@ -1106,4 +1118,134 @@ impl<'a> Writable<'a> {
         self.flushes += 1;
         Ok(())
     }
+}
+
+/// The driver's error paths, driven by faults the host injects into the
+/// namespace (ADR-0397): blocks whose every read fails, and a read the
+/// host holds back until the driver has given up on it.
+#[cfg(feature = "nvme-fault-smoke")]
+mod faults {
+    use super::{
+        ACQ, ASQ, Controller, DATA_A, DATA_B, Frames, IDENTIFY, IO_ENTRIES, IO_QID, IOCQ, IOSQ,
+        MARK, NSID, Queue, Regs, bring_up, check_pattern, delete_io_and_shut_down, layout,
+        wait_status,
+    };
+    use crate::serial;
+
+    /// The first block of the page whose every read the host fails.
+    pub(super) const MEDIA_LBA: u64 = 1024;
+    /// Spins the driver waits, after the host lets a held read go, for it
+    /// to land, before resetting the controller.
+    const SETTLE_SPINS: u32 = 50_000_000;
+
+    pub(super) struct Faulted {
+        pub(super) media_status: u16,
+        /// The held read's completion entry was posted after the driver
+        /// gave up on it.
+        pub(super) late_completion: bool,
+        /// The held read reached its buffer after the driver gave up.
+        pub(super) late_dma: bool,
+        pub(super) reads_after: u32,
+        pub(super) io_commands: u64,
+        pub(super) namespace_blocks: u64,
+    }
+
+    /// I/O queue `IO_QID`, polled.
+    fn io_queue(frames: &Frames, regs: Regs, admin: &mut Queue) -> Result<Queue, &'static str> {
+        let (iocq, iosq) = (frames.dma[IOCQ], frames.dma[IOSQ]);
+        admin.require(regs, "create_io_cq_failed", |cid| {
+            layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
+        })?;
+        admin.require(regs, "create_io_sq_failed", |cid| {
+            layout::create_io_sq(cid, IO_QID, u32::from(IO_ENTRIES), iosq, IO_QID)
+        })?;
+        Ok(Queue::new(IO_QID, frames, IOSQ, IOCQ, IO_ENTRIES))
+    }
+
+    fn read(io: &mut Queue, regs: Regs, frames: &Frames, role: usize, lba: u64, blocks: u32) -> Result<layout::Completion, &'static str> {
+        let target = frames.dma[role];
+        io.execute(regs, |cid| layout::transfer(layout::NVM_READ, cid, NSID, target, lba, blocks))
+    }
+
+    /// The first page, which the host patterned, read into DATA_A.
+    fn good_read(io: &mut Queue, regs: Regs, frames: &Frames, blocks: u32, what: &'static str) -> Result<(), &'static str> {
+        frames.page(DATA_A).fill(MARK);
+        if !read(io, regs, frames, DATA_A, 0, blocks)?.succeeded() {
+            return Err(what);
+        }
+        check_pattern(frames, DATA_A, 0, layout::TAG_FIRST, "read_after_recovery_mismatch")
+    }
+
+    pub(super) fn exercise(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Faulted, &'static str> {
+        let Controller { regs, mut admin, blocks, namespace, .. } = bring_up(frames, controller_was_enabled, true, None)?;
+        let mut io = io_queue(frames, regs, &mut admin)?;
+
+        // A media error: the controller reports it, nothing reaches the
+        // buffer, and the next read works.
+        frames.page(DATA_B).fill(MARK);
+        let media = read(&mut io, regs, frames, DATA_B, MEDIA_LBA, blocks)?;
+        if media.succeeded() {
+            return Err("media_error_not_reported");
+        }
+        if frames.page(DATA_B).iter().any(|&b| b != MARK) {
+            return Err("media_error_moved_data");
+        }
+        good_read(&mut io, regs, frames, blocks, "read_after_media_error_failed")?;
+
+        // A read that never completes: the host holds it back. The driver
+        // gives up and leaves the queues and the buffer alone until the
+        // controller is reset.
+        serial::await_host("WOLFOS_NVME_FAULT stage=hold", b'H')?;
+        frames.page(DATA_B).fill(MARK);
+        match read(&mut io, regs, frames, DATA_B, 0, blocks) {
+            Err("command_timeout") => {}
+            Err(other) => return Err(other),
+            Ok(_) => return Err("held_read_completed"),
+        }
+        let io_commands = io.commands;
+        serial::await_host("WOLFOS_NVME_FAULT stage=timed_out", b'L')?;
+        for _ in 0..SETTLE_SPINS {
+            core::hint::spin_loop();
+        }
+        let late_dma = frames.page(DATA_B).iter().any(|&b| b != MARK);
+        let late_completion = io.pending();
+
+        // Recovery: a controller reset (NVMe 3.7.2) ends every command;
+        // the queues start empty again, so their old entries are cleared
+        // before the controller is enabled and the queues made again.
+        Regs::write32(layout::REG_CC, 0);
+        wait_status(|csts| !layout::ready(csts)).ok_or("reset_timeout")?;
+        for role in [ASQ, ACQ, IOSQ, IOCQ, IDENTIFY] {
+            frames.page(role).fill(0);
+        }
+        let mut was_enabled = false;
+        let Controller { regs, mut admin, blocks, .. } = bring_up(frames, &mut was_enabled, true, None)?;
+        let mut io = io_queue(frames, regs, &mut admin)?;
+        let mut reads_after = 0;
+        for _ in 0..4 {
+            good_read(&mut io, regs, frames, blocks, "read_after_reset_failed")?;
+            reads_after += 1;
+        }
+        delete_io_and_shut_down(&mut admin, regs)?;
+        Ok(Faulted { media_status: media.status, late_completion, late_dma, reads_after, io_commands: io_commands + io.commands, namespace_blocks: namespace.size_blocks })
+    }
+}
+
+/// BSP only, interrupts disabled, after the APs park.
+#[cfg(feature = "nvme-fault-smoke")]
+pub fn verify_faults(hhdm: u64, entries: &[&Entry]) -> bool {
+    let Some((done, _)) = session(hhdm, entries, faults::exercise) else {
+        return false;
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_FAULT_OK namespace_blocks={} media_lba={} media_status={:#05x} media_dma=0 recovered=1 timed_out=1 late_completion={} late_dma={} reset=1 reads_after={} io_commands={} shutdown=1 bus_master_left=0 frames_returned=1 unmapped=1\n",
+        done.namespace_blocks,
+        faults::MEDIA_LBA,
+        done.media_status,
+        u8::from(done.late_completion),
+        u8::from(done.late_dma),
+        done.reads_after,
+        done.io_commands,
+    ));
+    true
 }

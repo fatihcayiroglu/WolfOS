@@ -101,6 +101,29 @@ def one(regex: re.Pattern, output: str, name: str):
     return found[0], None
 
 
+def check_driver(driver: re.Match) -> str | None:
+    """The NVMe driver proof's own line, whatever unit translates it."""
+    if driver.group(2) != SERIAL:
+        return f"identify serial {driver.group(2)!r}, want {SERIAL!r}"
+    blocks, block_bytes = int(driver.group(3)), int(driver.group(4))
+    if (blocks, block_bytes) != (IMAGE_BYTES // BLOCK_BYTES, BLOCK_BYTES):
+        return f"namespace {blocks} x {block_bytes}, want the 1 MiB image in 512-byte blocks"
+    per_page = PAGE // block_bytes
+    if int(driver.group(5)) != blocks - per_page or int(driver.group(6)) != per_page:
+        return "tail or write LBA does not match the namespace"
+    if int(driver.group(7), 16) != STATUS_LBA_OUT_OF_RANGE:
+        return f"out-of-range read status {driver.group(7)}, want LBA Out of Range"
+    admin, io = int(driver.group(9)), int(driver.group(10))
+    if (admin, io) != (ADMIN_COMMANDS, IO_COMMANDS):
+        return f"{admin} admin and {io} I/O commands, want {ADMIN_COMMANDS} and {IO_COMMANDS}"
+    if int(driver.group(8)) != io // RING_ENTRIES:
+        return f"io_wraps={driver.group(8)}, want {io // RING_ENTRIES}"
+    mapped, read_only, write_only, read_write = (int(driver.group(i)) for i in (12, 13, 14, 15))
+    if (mapped, read_only, write_only, read_write) != (FRAMES, 2, 5, 1):
+        return "want 8 frames: two submission queues read-only, five write-only, one both"
+    return None
+
+
 def check_evidence(output: str) -> str | None:
     for marker in FORBIDDEN:
         if marker in output:
@@ -129,24 +152,9 @@ def check_evidence(output: str) -> str | None:
     if int(ok.group(3), 16) != (device << 3) | function:
         return f"source-id {ok.group(3)} is not bus 0 function {device:02x}.{function}"
 
-    if driver.group(2) != SERIAL:
-        return f"identify serial {driver.group(2)!r}, want {SERIAL!r}"
-    blocks, block_bytes = int(driver.group(3)), int(driver.group(4))
-    if (blocks, block_bytes) != (IMAGE_BYTES // BLOCK_BYTES, BLOCK_BYTES):
-        return f"namespace {blocks} x {block_bytes}, want the 1 MiB image in 512-byte blocks"
-    per_page = PAGE // block_bytes
-    if int(driver.group(5)) != blocks - per_page or int(driver.group(6)) != per_page:
-        return "tail or write LBA does not match the namespace"
-    if int(driver.group(7), 16) != STATUS_LBA_OUT_OF_RANGE:
-        return f"out-of-range read status {driver.group(7)}, want LBA Out of Range"
-    admin, io = int(driver.group(9)), int(driver.group(10))
-    if (admin, io) != (ADMIN_COMMANDS, IO_COMMANDS):
-        return f"{admin} admin and {io} I/O commands, want {ADMIN_COMMANDS} and {IO_COMMANDS}"
-    if int(driver.group(8)) != io // RING_ENTRIES:
-        return f"io_wraps={driver.group(8)}, want {io // RING_ENTRIES}"
-    mapped, read_only, write_only, read_write = (int(driver.group(i)) for i in (12, 13, 14, 15))
-    if (mapped, read_only, write_only, read_write) != (FRAMES, 2, 5, 1):
-        return "want 8 frames: two submission queues read-only, five write-only, one both"
+    problem = check_driver(driver)
+    if problem:
+        return problem
 
     canary = int(ok.group(4), 16)
     if not 0 < canary < RAM_BYTES or canary % PAGE:

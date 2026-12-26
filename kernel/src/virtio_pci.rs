@@ -70,6 +70,10 @@ pub mod status {
 pub mod feature {
     /// `VIRTIO_NET_F_MAC`.
     pub const NET_MAC: u64 = 1 << 5;
+    /// `VIRTIO_NET_F_STATUS`: the configuration's `status` says whether the
+    /// link is up (VirtIO 1.2 5.1.3).
+    #[cfg(feature = "virtio-net-link-smoke")]
+    pub const NET_STATUS: u64 = 1 << 16;
     /// `VIRTIO_F_VERSION_1`.
     pub const VERSION_1: u64 = 1 << 32;
     /// `VIRTIO_F_ACCESS_PLATFORM`: the device's DMA goes through the

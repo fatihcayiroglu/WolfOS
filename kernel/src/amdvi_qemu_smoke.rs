@@ -50,20 +50,20 @@ use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
 
 const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
-const REGISTER_BYTES: usize = 0x3000;
+pub(crate) const REGISTER_BYTES: usize = 0x3000;
 const EDU_TEST_SLOT: u64 = TEST_SLOT + REGISTER_BYTES as u64;
 const PAGE_BYTES: u64 = 4096;
 const AMDVI_CONTROL_ENABLE: u64 = 1;
 const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
-const MAX_REGISTER_POLLS: usize = 1_000_000;
-const DOMAIN_ID: u16 = 1;
-const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
+pub(crate) const MAX_REGISTER_POLLS: usize = 1_000_000;
+pub(crate) const DOMAIN_ID: u16 = 1;
+pub(crate) const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
 const PROBE_FRAME_COUNT: usize = 13;
 /// Two contiguous device-table pages cover every bus-0 requester ID
 /// (0x00..=0xff). QEMU does not bound the device ID by the table size, so a
 /// one-page table would let a 00:1f.x requester read past it.
-const DEVICE_TABLE_PAGES: usize = 2;
-const EVENT_LOG_RECORDS: usize = 256;
+pub(crate) const DEVICE_TABLE_PAGES: usize = 2;
+pub(crate) const EVENT_LOG_RECORDS: usize = 256;
 /// EDU completes a transfer after a 100 ms virtual-time timer; this bound
 /// leaves a stuck transfer to fail inside the smoke, not at the host timeout.
 const MAX_EDU_DMA_POLLS: usize = 10_000_000;
@@ -96,14 +96,14 @@ const _: () = assert!(OBSERVER_OFFSET + PATTERN_BYTES <= PAGE_BYTES as usize);
 
 /// Register state the probe must restore exactly.
 #[derive(Clone, Copy)]
-struct RegisterSnapshot {
+pub(crate) struct RegisterSnapshot {
     device_table: u64,
     command_buffer: u64,
     event_log: u64,
-    control: u64,
+    pub(crate) control: u64,
 }
 
-struct PmmFrames;
+pub(crate) struct PmmFrames;
 
 // SAFETY: PMM returns unique aligned usable-RAM frames which remain owned by
 // the active address space.
@@ -138,7 +138,7 @@ fn wait_command_head(window: &mut IommuMmioWindow<'_>, expected: u64) -> bool {
 /// Submit one command followed by a completion wait, then require the IOMMU
 /// to consume both and store `marker`. A completion wait completes only after
 /// every earlier command, so the marker proves the first command finished.
-fn submit_with_completion(
+pub(crate) fn submit_with_completion(
     window: &mut IommuMmioWindow<'_>,
     commands: &mut AmdViCommandBuffer<'_>,
     completion: *mut u64,
@@ -178,8 +178,8 @@ fn submit_with_completion(
 /// (ADR-0153), with sealed AMD-Vi domain-invalidation evidence (ADR-0152). A refused or timed-out invalidation is recorded
 /// failed, so the ledger keeps the range reserved and denies access.
 #[allow(clippy::too_many_arguments)]
-fn sealed_invalidate(
-    domain: &mut DmaDomain<1>,
+pub(crate) fn sealed_invalidate<const N: usize>(
+    domain: &mut DmaDomain<N>,
     applied: DmaTablesApplied,
     device_table: &AmdViDeviceTable<'_>,
     owner: &AmdViUnitOwner,
@@ -520,6 +520,269 @@ fn release_detached_domain_id(
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
+/// The distinct IVRS I/O APIC requester ids behind this unit: the entries
+/// whose interrupts stay untranslated (IV=0) while every other covered
+/// entry points at the blocking table (ADR-0179).
+pub(crate) fn ioapic_requesters(
+    ivrs_specials: &Option<IvrsSpecialDevices>,
+    segment: u16,
+    register_base: u64,
+) -> ([u16; MAX_IVRS_SPECIAL_DEVICES], usize) {
+    let mut ioapic_ids = [0u16; MAX_IVRS_SPECIAL_DEVICES];
+    let mut ioapic_count = 0usize;
+    for special in ivrs_specials.iter().flat_map(|specials| specials.iter()) {
+        if special.variety() == IvrsSpecialVariety::IoApic
+            && special.segment() == segment
+            && special.unit_base() == register_base
+            && !ioapic_ids[..ioapic_count].contains(&special.device_id())
+        {
+            ioapic_ids[ioapic_count] = special.device_id();
+            ioapic_count += 1;
+        }
+    }
+    (ioapic_ids, ioapic_count)
+}
+
+/// The unit's registers as read before the proof touches it.
+pub(crate) struct UnitRegisters {
+    pub(crate) snapshot: RegisterSnapshot,
+    pub(crate) extended_features: u64,
+    pub(crate) command_head: u64,
+    pub(crate) command_tail: u64,
+    pub(crate) status: u64,
+    event_head: u64,
+    event_tail: u64,
+}
+
+impl UnitRegisters {
+    pub(crate) fn read(window: &mut IommuMmioWindow<'_>) -> Option<Self> {
+        Some(Self {
+            snapshot: RegisterSnapshot {
+                device_table: window.read64(AMDVI_REG_DEVICE_TABLE_BASE).ok()?,
+                command_buffer: window.read64(AMDVI_REG_COMMAND_BUFFER_BASE).ok()?,
+                event_log: window.read64(AMDVI_REG_EVENT_LOG_BASE).ok()?,
+                control: window.read64(AMDVI_REG_CONTROL).ok()?,
+            },
+            extended_features: window.read64(AMDVI_REG_EXTENDED_FEATURES).ok()?,
+            command_head: window.read64(AMDVI_REG_COMMAND_BUFFER_HEAD).ok()?,
+            command_tail: window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL).ok()?,
+            status: window.read64(AMDVI_REG_STATUS).ok()?,
+            event_head: window.read64(AMDVI_REG_EVENT_LOG_HEAD).ok()?,
+            event_tail: window.read64(AMDVI_REG_EVENT_LOG_TAIL).ok()?,
+        })
+    }
+
+    /// Translation, the command buffer and the event log off, nothing
+    /// running or overflowed, and no base, head or tail programmed.
+    pub(crate) fn idle(&self) -> bool {
+        let disabled = self.snapshot.control
+            & (AMDVI_CONTROL_ENABLE
+                | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE
+                | AMDVI_CONTROL_EVENT_LOG_ENABLE)
+            == 0
+            && self.status
+                & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING
+                    | AMDVI_STATUS_EVENT_LOG_RUNNING
+                    | AMDVI_STATUS_EVENT_OVERFLOW)
+                == 0;
+        disabled
+            && self.extended_features != u64::MAX
+            && self.snapshot.device_table == 0
+            && self.snapshot.command_buffer == 0
+            && self.command_head == 0
+            && self.command_tail == 0
+            && self.snapshot.event_log == 0
+            && self.event_head == 0
+            && self.event_tail == 0
+    }
+}
+
+/// Why [`stop_unit`] left the unit as it was.
+pub(crate) enum StopFailure {
+    /// CONTROL, the running bits, a base, head or tail did not come back.
+    Restore,
+    /// The sealed shutdown check refused.
+    Shutdown(IommuError),
+}
+
+/// With the device already off the bus: restore CONTROL, wait for the
+/// command buffer and event log to stop, restore the bases, heads and
+/// tails, then take the sealed shutdown proof (a readback-only re-check of
+/// CONTROL, STATUS, bases and rings). Only its success lets the caller
+/// release the frames; on any failure they stay pinned and dropping the
+/// owner poisons the unit against any later claim. Returns the unit base.
+pub(crate) fn stop_unit(
+    owner: &mut AmdViUnitOwner,
+    window: &mut IommuMmioWindow<'_>,
+    unit: DeclaredUnit,
+    original: RegisterSnapshot,
+) -> Result<u64, StopFailure> {
+    let control_restored = window.write64(AMDVI_REG_CONTROL, original.control).is_ok()
+        && window.read64(AMDVI_REG_CONTROL) == Ok(original.control);
+    let mut stopped = control_restored;
+    if stopped {
+        // Bounded poll for the running bits to clear: a slow unit
+        // must not be declared stopped on a single sample, and
+        // exhausting the budget still fails closed (frames stay
+        // retained below).
+        stopped = false;
+        for _ in 0..MAX_REGISTER_POLLS {
+            if matches!(
+                window.read64(AMDVI_REG_STATUS),
+                Ok(status) if status
+                    & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING)
+                    == 0
+            ) {
+                stopped = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    // The snapshot requires zero heads and tails. Restore them after the
+    // unit is disabled, since resetting a base need not reset MMIO readback.
+    let restore_ok = stopped
+        && window
+            .write64(AMDVI_REG_COMMAND_BUFFER_BASE, original.command_buffer)
+            .is_ok()
+        && window
+            .write64(AMDVI_REG_DEVICE_TABLE_BASE, original.device_table)
+            .is_ok()
+        && window
+            .write64(AMDVI_REG_EVENT_LOG_BASE, original.event_log)
+            .is_ok()
+        && window.write64(AMDVI_REG_COMMAND_BUFFER_HEAD, 0).is_ok()
+        && window.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, 0).is_ok()
+        && window.write64(AMDVI_REG_EVENT_LOG_HEAD, 0).is_ok()
+        && window.write64(AMDVI_REG_EVENT_LOG_TAIL, 0).is_ok()
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(original.command_buffer)
+        && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(original.device_table)
+        && window.read64(AMDVI_REG_EVENT_LOG_BASE) == Ok(original.event_log)
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_HEAD) == Ok(0)
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL) == Ok(0)
+        && window.read64(AMDVI_REG_EVENT_LOG_HEAD) == Ok(0)
+        && window.read64(AMDVI_REG_EVENT_LOG_TAIL) == Ok(0);
+    if !restore_ok {
+        return Err(StopFailure::Restore);
+    }
+    verify_amdvi_unit_shutdown(
+        owner,
+        window,
+        unit,
+        AmdViShutdownTarget {
+            control: original.control,
+            device_table_base: original.device_table,
+            command_buffer_base: original.command_buffer,
+            event_log_base: original.event_log,
+        },
+        MAX_REGISTER_POLLS,
+    )
+    .map(|shutdown| shutdown.register_base())
+    .map_err(StopFailure::Shutdown)
+}
+
+/// Install the one translated device's DTE and read it back, check that
+/// every other covered device id holds the blocking entry (ADR-0175), and
+/// point every covered entry but the IVRS I/O APIC requesters at the
+/// shared table of zero IRTEs (ADR-0179), all before the unit is enabled.
+/// `name` names the device in the log.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_device_table(
+    device_table: &mut AmdViDeviceTable<'_>,
+    device: PciFunction,
+    root: u64,
+    read_write: DmaPermissions,
+    blocking_irt: &[u32],
+    blocking_irt_phys: u64,
+    interrupt_exempt: &[u16],
+    name: &str,
+) -> bool {
+    if let Err(error) =
+        device_table.install_translation(device, DOMAIN_ID, root, read_write)
+    {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_FAIL dte_prepare={error:?}\n"
+        ));
+        return false;
+    }
+    // Audit readback: the installed DTE must exactly match the
+    // encoding for this device, domain, root and permissions.
+    if !device_table.contains_translation(device, DOMAIN_ID, root, read_write) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL dte_prepare=CorruptTable");
+        return false;
+    }
+    // Default deny (ADR-0175): every other device id the table covers
+    // holds the blocking entry, so no device but this one is translated
+    // or passed through once the unit is enabled.
+    let covered = device_table.covered_device_ids();
+    match device_table.default_deny_audit() {
+        Some(1) => serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_DEFAULT_DENY covered={covered} blocked={} installed=1 untranslated=0\n",
+            covered - 1
+        )),
+        other => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL default_deny={other:?}\n"
+            ));
+            return false;
+        }
+    }
+    // ADR-0179: every covered entry but the IVRS I/O APIC requester
+    // ids points its interrupts at one shared table of 512 zero IRTEs
+    // (RemapEn=0), installed before the unit is enabled, so no
+    // device's MSI is forwarded untranslated at IV=0 once it is.
+    if !amdvi_blocking_irt_ok(blocking_irt) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL interrupt_block=table_not_zero");
+        return false;
+    }
+    let blocked = match device_table.block_interrupts(blocking_irt_phys, interrupt_exempt) {
+        Ok(blocked) => blocked,
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL interrupt_block={error:?}\n"
+            ));
+            return false;
+        }
+    };
+    let exempt_ok = interrupt_exempt.iter().all(|&id| {
+        device_table.interrupts_untranslated(PciFunction {
+            segment: device.segment,
+            bus: (id >> 8) as u8,
+            device: ((id >> 3) & 0x1f) as u8,
+            function: (id & 7) as u8,
+        })
+    });
+    match device_table.interrupt_audit(blocking_irt_phys) {
+        Some(audit)
+            if exempt_ok
+                && audit.blocking == blocked
+                && audit.own == 0
+                && audit.untranslated == interrupt_exempt.len()
+                && blocked + interrupt_exempt.len() == covered
+                && device_table.interrupt_table(device)
+                    == Some((blocking_irt_phys, AMDVI_IRT_MAX_LEN_FIELD)) =>
+        {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_INTERRUPT_DEFAULT_BLOCK table={blocking_irt_phys:#x} len_field={AMDVI_IRT_MAX_LEN_FIELD} entries={AMDVI_BLOCKING_IRT_ENTRIES} zeroed=1 covered={covered} blocking={} own=0 untranslated={} {name}_on_blocking=1 before_enable=1\n",
+                audit.blocking, audit.untranslated,
+            ));
+            for &id in interrupt_exempt {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_INTERRUPT_EXEMPT device_id={id:#x} source=ivrs_ioapic iv=0\n"
+                ));
+            }
+        }
+        other => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL interrupt_audit={other:?} exempt_ok={}\n",
+                u8::from(exempt_ok)
+            ));
+            return false;
+        }
+    }
+    true
+}
+
 fn prove_dma_revocation(
     hhdm: u64,
     mapper: &mut OffsetPageTable<'_>,
@@ -668,93 +931,22 @@ fn prove_dma_revocation(
             return false;
         }
     };
-    if let Err(error) =
-        device_table.install_translation(device, DOMAIN_ID, tables.root_address(), read_write)
-    {
-        serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_FAIL dte_prepare={error:?}\n"
-        ));
-        return false;
-    }
-    // Audit readback: the installed DTE must exactly match the
-    // encoding for this device, domain, root and permissions.
-    if !device_table.contains_translation(device, DOMAIN_ID, tables.root_address(), read_write) {
-        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL dte_prepare=CorruptTable");
-        return false;
-    }
-    // Default deny (ADR-0175): every other device id the table covers
-    // holds the blocking entry, so no device but the EDU is translated
-    // or passed through once the unit is enabled.
-    let covered = device_table.covered_device_ids();
-    match device_table.default_deny_audit() {
-        Some(1) => serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_DEFAULT_DENY covered={covered} blocked={} installed=1 untranslated=0\n",
-            covered - 1
-        )),
-        other => {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL default_deny={other:?}\n"
-            ));
-            return false;
-        }
-    }
-    // ADR-0179: every covered entry but the IVRS I/O APIC requester
-    // ids points its interrupts at one shared table of 512 zero IRTEs
-    // (RemapEn=0), installed before the unit is enabled, so no
-    // device's MSI is forwarded untranslated at IV=0 once it is.
     // SAFETY: the frame is PMM-owned, zeroed and HHDM-mapped above; the
     // OS only reads it, and 512 four-byte IRTEs fill half of it.
     let blocking_irt = unsafe {
         core::slice::from_raw_parts(blocking_irt_ptr.cast::<u32>().as_ptr(), AMDVI_BLOCKING_IRT_ENTRIES)
     };
-    if !amdvi_blocking_irt_ok(blocking_irt) {
-        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL interrupt_block=table_not_zero");
+    if !prepare_device_table(
+        &mut device_table,
+        device,
+        tables.root_address(),
+        read_write,
+        blocking_irt,
+        blocking_irt_phys,
+        interrupt_exempt,
+        "edu",
+    ) {
         return false;
-    }
-    let blocked = match device_table.block_interrupts(blocking_irt_phys, interrupt_exempt) {
-        Ok(blocked) => blocked,
-        Err(error) => {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL interrupt_block={error:?}\n"
-            ));
-            return false;
-        }
-    };
-    let exempt_ok = interrupt_exempt.iter().all(|&id| {
-        device_table.interrupts_untranslated(PciFunction {
-            segment: device.segment,
-            bus: (id >> 8) as u8,
-            device: ((id >> 3) & 0x1f) as u8,
-            function: (id & 7) as u8,
-        })
-    });
-    match device_table.interrupt_audit(blocking_irt_phys) {
-        Some(audit)
-            if exempt_ok
-                && audit.blocking == blocked
-                && audit.own == 0
-                && audit.untranslated == interrupt_exempt.len()
-                && blocked + interrupt_exempt.len() == covered
-                && device_table.interrupt_table(device)
-                    == Some((blocking_irt_phys, AMDVI_IRT_MAX_LEN_FIELD)) =>
-        {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_INTERRUPT_DEFAULT_BLOCK table={blocking_irt_phys:#x} len_field={AMDVI_IRT_MAX_LEN_FIELD} entries={AMDVI_BLOCKING_IRT_ENTRIES} zeroed=1 covered={covered} blocking={} own=0 untranslated={} edu_on_blocking=1 before_enable=1\n",
-                audit.blocking, audit.untranslated,
-            ));
-            for &id in interrupt_exempt {
-                serial::write_fmt(format_args!(
-                    "WOLFOS_QEMU_AMDVI_INTERRUPT_EXEMPT device_id={id:#x} source=ivrs_ioapic iv=0\n"
-                ));
-            }
-        }
-        other => {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL interrupt_audit={other:?} exempt_ok={}\n",
-                u8::from(exempt_ok)
-            ));
-            return false;
-        }
     }
 
     // SAFETY: unique PMM-owned, aligned ring frame.
@@ -1158,75 +1350,15 @@ fn prove_dma_revocation(
         ));
         return false;
     }
-    let control_restored = window.write64(AMDVI_REG_CONTROL, original.control).is_ok()
-        && window.read64(AMDVI_REG_CONTROL) == Ok(original.control);
-    let mut stopped = control_restored;
-    if stopped {
-        // Bounded poll for the running bits to clear: a slow unit
-        // must not be declared stopped on a single sample, and
-        // exhausting the budget still fails closed (frames stay
-        // retained below).
-        stopped = false;
-        for _ in 0..MAX_REGISTER_POLLS {
-            if matches!(
-                window.read64(AMDVI_REG_STATUS),
-                Ok(status) if status
-                    & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING)
-                    == 0
-            ) {
-                stopped = true;
-                break;
-            }
-            core::hint::spin_loop();
+    let shutdown_base = match stop_unit(&mut owner, window, unit, original) {
+        Ok(base) => base,
+        Err(StopFailure::Restore) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL control_restore frames_retained={PROBE_FRAME_COUNT}\n"
+            ));
+            return false;
         }
-    }
-    // The snapshot requires zero heads and tails. Restore them after the
-    // unit is disabled, since resetting a base need not reset MMIO readback.
-    let restore_ok = stopped
-        && window
-            .write64(AMDVI_REG_COMMAND_BUFFER_BASE, original.command_buffer)
-            .is_ok()
-        && window
-            .write64(AMDVI_REG_DEVICE_TABLE_BASE, original.device_table)
-            .is_ok()
-        && window
-            .write64(AMDVI_REG_EVENT_LOG_BASE, original.event_log)
-            .is_ok()
-        && window.write64(AMDVI_REG_COMMAND_BUFFER_HEAD, 0).is_ok()
-        && window.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, 0).is_ok()
-        && window.write64(AMDVI_REG_EVENT_LOG_HEAD, 0).is_ok()
-        && window.write64(AMDVI_REG_EVENT_LOG_TAIL, 0).is_ok()
-        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(original.command_buffer)
-        && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(original.device_table)
-        && window.read64(AMDVI_REG_EVENT_LOG_BASE) == Ok(original.event_log)
-        && window.read64(AMDVI_REG_COMMAND_BUFFER_HEAD) == Ok(0)
-        && window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL) == Ok(0)
-        && window.read64(AMDVI_REG_EVENT_LOG_HEAD) == Ok(0)
-        && window.read64(AMDVI_REG_EVENT_LOG_TAIL) == Ok(0);
-    if !restore_ok {
-        serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_FAIL control_restore frames_retained={PROBE_FRAME_COUNT}\n"
-        ));
-        return false;
-    }
-    // Frames are released only on the sealed shutdown proof (a
-    // readback-only re-check of CONTROL, STATUS, bases and rings);
-    // without it they stay pinned and dropping the owner poisons
-    // the unit against any later claim.
-    let shutdown = match verify_amdvi_unit_shutdown(
-        &mut owner,
-        window,
-        unit,
-        AmdViShutdownTarget {
-            control: original.control,
-            device_table_base: original.device_table,
-            command_buffer_base: original.command_buffer,
-            event_log_base: original.event_log,
-        },
-        MAX_REGISTER_POLLS,
-    ) {
-        Ok(shutdown) => shutdown,
-        Err(error) => {
+        Err(StopFailure::Shutdown(error)) => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_AMDVI_FAIL shutdown_verify={error:?} frames_retained={PROBE_FRAME_COUNT}\n"
             ));
@@ -1235,7 +1367,7 @@ fn prove_dma_revocation(
     };
     serial::write_fmt(format_args!(
         "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base={:#x} tokens_revoked=1 live_frames=0\n",
-        shutdown.register_base(),
+        shutdown_base,
     ));
     let released = ManuallyDrop::into_inner(frames).close();
     if released.released != PROBE_FRAME_COUNT
@@ -1760,18 +1892,7 @@ pub fn verify(
     // ADR-0179: the I/O APIC requester ids this unit's IVRS names stay
     // off the blocking interrupt table (I/O APIC remapping comes later);
     // without one, the boot I/O APIC's interrupts would be dropped.
-    let mut ioapic_ids = [0u16; MAX_IVRS_SPECIAL_DEVICES];
-    let mut ioapic_count = 0usize;
-    for special in ivrs_specials.iter().flat_map(|specials| specials.iter()) {
-        if special.variety() == IvrsSpecialVariety::IoApic
-            && special.segment() == segment
-            && special.unit_base() == register_base
-            && !ioapic_ids[..ioapic_count].contains(&special.device_id())
-        {
-            ioapic_ids[ioapic_count] = special.device_id();
-            ioapic_count += 1;
-        }
-    }
+    let (ioapic_ids, ioapic_count) = ioapic_requesters(&ivrs_specials, segment, register_base);
     if ioapic_count == 0 {
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_ivrs_ioapic_source");
         return false;
@@ -1920,62 +2041,18 @@ pub fn verify(
         // exclusive during this BSP-only probe; accesses stay within it.
         match unsafe { IommuMmioWindow::from_mapped(base, register_base, REGISTER_BYTES) } {
             Ok(mut window) => {
-                let snapshot = (
-                    window.read64(AMDVI_REG_DEVICE_TABLE_BASE),
-                    window.read64(AMDVI_REG_COMMAND_BUFFER_BASE),
-                    window.read64(AMDVI_REG_CONTROL),
-                    window.read64(AMDVI_REG_EXTENDED_FEATURES),
-                    window.read64(AMDVI_REG_COMMAND_BUFFER_HEAD),
-                    window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL),
-                    window.read64(AMDVI_REG_STATUS),
-                );
-                let event_snapshot = (
-                    window.read64(AMDVI_REG_EVENT_LOG_BASE),
-                    window.read64(AMDVI_REG_EVENT_LOG_HEAD),
-                    window.read64(AMDVI_REG_EVENT_LOG_TAIL),
-                );
-                if let (
-                    (
-                        Ok(device_table),
-                        Ok(command_buffer),
-                        Ok(control),
-                        Ok(extended_features),
-                        Ok(command_head),
-                        Ok(command_tail),
-                        Ok(status),
-                    ),
-                    (Ok(event_log), Ok(event_head), Ok(event_tail)),
-                ) = (snapshot, event_snapshot)
-                {
-                    let disabled = control
-                        & (AMDVI_CONTROL_ENABLE
-                            | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE
-                            | AMDVI_CONTROL_EVENT_LOG_ENABLE)
-                        == 0
-                        && status
-                            & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING
-                                | AMDVI_STATUS_EVENT_LOG_RUNNING
-                                | AMDVI_STATUS_EVENT_OVERFLOW)
-                            == 0;
-                    let values_valid = extended_features != u64::MAX
-                        && device_table == 0
-                        && command_buffer == 0
-                        && command_head == 0
-                        && command_tail == 0
-                        && event_log == 0
-                        && event_head == 0
-                        && event_tail == 0;
+                if let Some(registers) = UnitRegisters::read(&mut window) {
                     serial::write_fmt(format_args!(
                         "WOLFOS_QEMU_AMDVI_REGS base={:#x} iommu_device_id={:#x} dte_base={:#x} command_base={:#x} control={:#x} efr={:#x} head={:#x} tail={:#x} status={:#x}\n",
                         register_base,
                         iommu_device_id,
-                        device_table,
-                        command_buffer,
-                        control,
-                        extended_features,
-                        command_head,
-                        command_tail,
-                        status,
+                        registers.snapshot.device_table,
+                        registers.snapshot.command_buffer,
+                        registers.snapshot.control,
+                        registers.extended_features,
+                        registers.command_head,
+                        registers.command_tail,
+                        registers.status,
                     ));
                     let device = PciFunction {
                         segment,
@@ -1986,8 +2063,7 @@ pub fn verify(
                     let pci_device_safe = pci::qemu_edu_config(edu_address).is_ok_and(|current| {
                         current.command == edu.command && current.bar0 == edu.bar0
                     });
-                    probe_ok = disabled
-                        && values_valid
+                    probe_ok = registers.idle()
                         && pci_device_safe
                         && prove_dma_revocation(
                             hhdm,
@@ -1999,12 +2075,7 @@ pub fn verify(
                             edu.command,
                             EDU_TEST_SLOT as *mut u8,
                             &mut window,
-                            RegisterSnapshot {
-                                device_table,
-                                command_buffer,
-                                event_log,
-                                control,
-                            },
+                            registers.snapshot,
                             &ioapic_ids[..ioapic_count],
                             ioapic_route,
                         );

@@ -194,6 +194,8 @@ hpet-ap-timer-smoke = ["smoke-exit"]
 nvme-driver-smoke = ["smoke-exit"]
 virtio-net-smoke = ["smoke-exit"]
 virtio-net-msix-smoke = ["virtio-net-smoke"]
+# The virtio-net proof with its cable pulled and put back (ADR-0392).
+virtio-net-link-smoke = ["virtio-net-smoke"]
 nvme-msix-ap-smoke = ["smoke-exit"]
 # QEMU-only: the NVMe driver core reads a GPT boot volume; boot_volume
 # measures both A/B images and, with no provisioned keys, decides Recovery.
@@ -202,8 +204,17 @@ nvme-boot-volume-smoke = ["smoke-exit"]
 # cuts at chosen writes of chosen changes; the host checks the disk image.
 nvme-wolffs-smoke = ["smoke-exit"]
 nvme-iommu-smoke = ["smoke-exit"]
+# NVMe or AHCI driver behind AMD-Vi (ADR-0399). The EDU revocation proof
+# runs first and leaves the unit shut down; this one claims it again.
+nvme-amdvi-smoke = ["smoke-exit", "qemu-amdvi-smoke"]
+ahci-amdvi-smoke = ["smoke-exit", "qemu-amdvi-smoke"]
+ahci-iommu-smoke = ["smoke-exit"]
+ahci-fault-smoke = ["smoke-exit"]
+nvme-fault-smoke = ["smoke-exit"]
 vtd-ir-smoke = ["smoke-exit"]
 xhci-smoke = ["smoke-exit"]
+# The xHCI proof with its USB stick unplugged and plugged in again (ADR-0393).
+xhci-hotplug-smoke = ["xhci-smoke"]
 ahci-driver-smoke = ["smoke-exit"]
 ahci-wolffs-smoke = ["smoke-exit"]
 # QEMU-only: the desktop terminal typed on the USB keyboard, served for good

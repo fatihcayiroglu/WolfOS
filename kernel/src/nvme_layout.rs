@@ -10,7 +10,7 @@
 /// Controller register offsets inside BAR0.
 pub const REG_CAP: usize = 0x00;
 /// Read only by the proofs that report the controller's version.
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 pub const REG_VS: usize = 0x08;
 pub const REG_INTMS: usize = 0x0c;
 #[cfg(test)]
@@ -48,7 +48,7 @@ pub const ADMIN_IDENTIFY: u8 = 0x06;
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -56,7 +56,7 @@ pub const NVM_FLUSH: u8 = 0x00;
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -70,7 +70,7 @@ pub const CNS_CONTROLLER: u32 = 0x01;
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
 ))]
 pub const STATUS_LBA_OUT_OF_RANGE: u16 = 0x80;
@@ -280,7 +280,7 @@ pub const fn transfer(
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-wolffs-smoke",
 ))]
@@ -514,7 +514,7 @@ impl NamespaceIdentity {
 
 /// Printable ASCII of an Identify text field without trailing spaces;
 /// anything else, and '"', becomes '?' so the field can be quoted.
-#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
 pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
     let mut end = field.len();
     while end > 0 && matches!(field[end - 1], b' ' | 0) {
@@ -540,8 +540,8 @@ pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
 /// validator writes and checks the same pattern in the disk image.
 #[cfg(any(
     test,
-    feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
 ))]
 pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
@@ -550,22 +550,22 @@ pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
 
 #[cfg(any(
     test,
-    feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
 ))]
 pub const TAG_FIRST: &[u8; 16] = b"WOLFOS-NVME-HEAD";
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
 ))]
 pub const TAG_LAST: &[u8; 16] = b"WOLFOS-NVME-TAIL";
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke",
-    feature = "nvme-iommu-smoke",
+    nvme_translated,
     feature = "nvme-msix-ap-smoke",
 ))]
 pub const TAG_WRITE: &[u8; 16] = b"WOLFOS-NVME-WROT";

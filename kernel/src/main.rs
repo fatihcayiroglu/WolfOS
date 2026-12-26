@@ -347,7 +347,7 @@ mod pmm;
 mod pmm_bitmap_scan;
 mod pmm_layout;
 // DMA policy domains: only the QEMU translation proofs own one.
-#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
 mod dma_protection;
 mod iommu_backend;
 // The one MSI address encoder (ADR-0202). The kernel builds it once; the
@@ -394,7 +394,7 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "virtio-net-smoke",
@@ -491,7 +491,9 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-iommu-smoke",
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-wolffs-smoke"
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-fault-smoke",
+    feature = "nvme-amdvi-smoke"
 ))]
 mod nvme_driver_smoke;
 #[cfg(any(
@@ -499,11 +501,92 @@ mod nvme_driver_smoke;
     feature = "nvme-msix-ap-smoke",
     feature = "nvme-iommu-smoke",
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-wolffs-smoke"
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-fault-smoke",
+    feature = "nvme-amdvi-smoke"
 ))]
 mod nvme_layout;
-#[cfg(feature = "nvme-iommu-smoke")]
+// The NVMe fault proof drives the driver's error paths with faults the
+// host injects; it owns the NVMe function as the driver proof does.
+#[cfg(all(
+    feature = "nvme-fault-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-fault-smoke must be built without the other NVMe, PCI and IOMMU proofs: it owns the NVMe function and its bus mastering");
+// The AMD-Vi NVMe proof owns the NVMe function, its bus mastering and the
+// AMD-Vi unit once the EDU proof has shut the unit down.
+#[cfg(all(
+    feature = "nvme-amdvi-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "nvme-fault-smoke",
+        feature = "ahci-iommu-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke"
+    )
+))]
+compile_error!("nvme-amdvi-smoke must be built without the other NVMe, PCI and IOMMU proofs: it owns the NVMe function, its bus mastering and the AMD-Vi unit");
+#[cfg(nvme_translated)]
 mod nvme_iommu_smoke;
+// The AHCI AMD-Vi proof owns the AHCI function, its bus mastering and the
+// AMD-Vi unit once the EDU proof has shut the unit down.
+#[cfg(all(
+    feature = "ahci-amdvi-smoke",
+    any(
+        feature = "ahci-driver-smoke",
+        feature = "ahci-wolffs-smoke",
+        feature = "ahci-iommu-smoke",
+        feature = "ahci-fault-smoke",
+        feature = "nvme-amdvi-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke"
+    )
+))]
+compile_error!("ahci-amdvi-smoke must be built without the other AHCI, PCI and IOMMU proofs: it owns the AHCI function, its bus mastering and the AMD-Vi unit");
+// The AMD-Vi translation proof shared by the NVMe and AHCI drivers, after
+// the EDU proof (ADR-0399).
+#[cfg(amdvi_driver_proof)]
+mod amdvi_driver_proof;
+// The VT-d translation proof shared by the NVMe and AHCI drivers (ADR-0395).
+#[cfg(vtd_driver_proof)]
+mod vtd_driver_proof;
+#[cfg(all(
+    feature = "ahci-iommu-smoke",
+    any(
+        feature = "ahci-driver-smoke",
+        feature = "ahci-wolffs-smoke",
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke",
+        feature = "vtd-ir-smoke",
+        feature = "xhci-smoke",
+        feature = "virtio-net-smoke"
+    )
+))]
+compile_error!("ahci-iommu-smoke must be built without the other PCI and IOMMU proofs: it owns the AHCI function, its bus mastering and the VT-d unit");
 // The interrupt-remapping proof owns vectors 0x46, 0x47 and 0xff, the EDU
 // function, two device slots, the xAPIC slot and the VT-d unit's queue and
 // remapping table.
@@ -534,10 +617,10 @@ mod nvme_iommu_smoke;
 compile_error!("vtd-ir-smoke must be built without the other PCI, IOMMU and interrupt proofs: it owns vectors 0x46, 0x47 and 0xff, the EDU function and the VT-d unit");
 #[cfg(feature = "vtd-ir-smoke")]
 mod vtd_ir_smoke;
-#[cfg(any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
+#[cfg(any(vtd_driver_proof, feature = "vtd-ir-smoke"))]
 mod vtd_isolation_probe;
 // Pure encoding library; the proof uses only the xAPIC, source-checked subset.
-#[cfg(any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
+#[cfg(any(vtd_driver_proof, feature = "vtd-ir-smoke"))]
 mod vtd_ir_layout;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
@@ -568,10 +651,16 @@ compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings liv
     any(feature = "edu-msi-smoke", feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "vtd-ir-smoke")
 ))]
 compile_error!("xhci-smoke must be built without the other BSP interrupt proofs: it owns the spurious vector and the BSP xAPIC slot");
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated, feature = "ahci-fault-smoke"))]
 mod ahci_layout;
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated, feature = "ahci-fault-smoke"))]
 mod ahci_driver_smoke;
+// The AHCI fault proof drives the driver's error paths with faults the
+// host injects; it owns the AHCI function as the driver proof does.
+#[cfg(all(feature = "ahci-fault-smoke", any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke")))]
+compile_error!("ahci-fault-smoke must be built without the other AHCI proofs: each owns the AHCI function and its disk");
+#[cfg(ahci_translated)]
+mod ahci_iommu_smoke;
 #[cfg(feature = "ahci-wolffs-smoke")]
 mod ahci_wolffs_smoke;
 #[cfg(feature = "xhci-smoke")]
@@ -801,6 +890,8 @@ mod virtio_gpu_notify_ro;
 mod virtio_gpu_display_info_contract;
 #[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
 mod virtio_gpu_display_info;
+#[cfg(feature = "qemu-virtio-gpu-dual-head-smoke")]
+mod wolfdisplay_heads;
 #[cfg(feature = "qemu-stdvga-dispi-smoke")]
 mod qemu_dispi_contract;
 #[cfg(feature = "qemu-stdvga-dispi-smoke")]
@@ -2114,6 +2205,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_AHCI_TEST_FAILED");
         halt_forever();
     }
+    #[cfg(feature = "nvme-fault-smoke")]
+    if !nvme_driver_smoke::verify_faults(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_NVME_FAULT_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "ahci-fault-smoke")]
+    if !ahci_driver_smoke::verify_faults(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_AHCI_FAULT_TEST_FAILED");
+        halt_forever();
+    }
     #[cfg(feature = "ahci-wolffs-smoke")]
     if !ahci_wolffs_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_AHCI_WOLFFS_TEST_FAILED");
@@ -2139,8 +2240,23 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         halt_forever();
     }
     #[cfg(feature = "nvme-iommu-smoke")]
-    if !nvme_iommu_smoke::verify(hhdm.offset, entries) {
+    if !vtd_driver_proof::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_NVME_IOMMU_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "ahci-iommu-smoke")]
+    if !vtd_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_AHCI_IOMMU_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-amdvi-smoke")]
+    if !amdvi_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_NVME_AMDVI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "ahci-amdvi-smoke")]
+    if !amdvi_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_AHCI_AMDVI_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "vtd-ir-smoke")]

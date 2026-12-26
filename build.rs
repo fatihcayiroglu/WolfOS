@@ -287,6 +287,29 @@ fn main() {
     {
         println!("cargo::rustc-cfg=wolffs_writer");
     }
+    // The VT-d translation proof (ADR-0395): one driver behind the unit.
+    println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=vtd_driver_proof");
+    }
+    // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
+    // after the EDU proof.
+    println!("cargo::rustc-check-cfg=cfg(amdvi_driver_proof)");
+    if env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=amdvi_driver_proof");
+    }
+    // The AHCI driver core on translated addresses, behind VT-d
+    // (ADR-0395) or AMD-Vi (ADR-0399).
+    println!("cargo::rustc-check-cfg=cfg(ahci_translated)");
+    if env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=ahci_translated");
+    }
+    // The NVMe driver core on translated addresses, behind VT-d
+    // (ADR-0200) or AMD-Vi (ADR-0399).
+    println!("cargo::rustc-check-cfg=cfg(nvme_translated)");
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=nvme_translated");
+    }
     if env::var_os("CARGO_FEATURE_AP_RING3_ELF_SMOKE").is_some() {
         // Separate, independently linked secondary-CPU Ring3 guest.
         // Do not silently reuse the BSP's multi-syscall hello workload.

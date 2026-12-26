@@ -341,7 +341,7 @@ pub fn free_frame(addr: u64) -> Result<(), FreeError> {
 
 /// The allocator as the authority on which frame backs an IOMMU table
 /// page object (ADR-0169): see [`FrameState::backs`].
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub struct KernelFrames;
 
 #[cfg(any(test, feature = "qemu-iommu-smoke"))]
@@ -355,7 +355,7 @@ impl crate::iommu_backend::TableFrameOracle for KernelFrames {
 // reached at the HHDM offset Limine mapped all usable RAM at, so it is
 // valid, page-aligned and touched by nobody else until `free_frame`
 // takes it back; `free_frame` refuses unmanaged and already-free frames.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 unsafe impl crate::iommu_backend::TablePageSource for KernelFrames {
     fn allocate(
         &mut self,
