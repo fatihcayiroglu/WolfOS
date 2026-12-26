@@ -38,6 +38,59 @@ pub const BACKING: usize = 5;
 /// mode (ADR-0396).
 pub const PAGES: usize = heads::PAGES + heads::MODE_PAGES;
 
+// Allocation ledger for the isolated, single-BSP proof. The address
+// table is static (not on the guarded 128 KiB stack), but no large-mode
+// pixel frames are allocated until a display change actually needs them.
+const LARGE_PAGES: usize = (heads::MAX_MODE_PIXELS as usize * 4).div_ceil(4096);
+pub struct LargeBacking {
+    frames: [u64; LARGE_PAGES],
+    count: usize,
+}
+
+pub static mut LARGE_BACKING: LargeBacking = LargeBacking {
+    frames: [0; LARGE_PAGES],
+    count: 0,
+};
+
+impl LargeBacking {
+    fn reserve(&mut self, pages: usize, hhdm: u64) -> Result<(), &'static str> {
+        if pages > LARGE_PAGES || pages.saturating_sub(self.count) > crate::pmm::statistics().free_frames() {
+            return Err("large_backing_budget");
+        }
+        while self.count < pages {
+            let frame = crate::pmm::allocate_frame().ok_or("large_backing_alloc")?;
+            // Record ownership before any fallible address check. Even a
+            // partial allocation is reaped only after the verified reset.
+            self.frames[self.count] = frame;
+            self.count += 1;
+            let va = hhdm.checked_add(frame)
+                .and_then(|va| x86_64::VirtAddr::try_new(va).ok())
+                .ok_or("large_backing_address")?;
+            // SAFETY: fresh exclusively PMM-owned usable RAM in the HHDM,
+            // which has not yet been exposed to this device.
+            unsafe { core::ptr::write_bytes(va.as_mut_ptr::<u8>(), 0, 4096); }
+        }
+        Ok(())
+    }
+
+    /// Only the caller that verified device reset can use this. Never
+    /// return exposed backing to PMM while a DMA command might be alive.
+    pub fn release_after_reset(&mut self) -> (usize, usize) {
+        let allocated = self.count;
+        let mut released = 0;
+        for frame in self.frames[..allocated].iter_mut().rev() {
+            if crate::pmm::free_frame(*frame).is_ok() {
+                *frame = 0;
+                released += 1;
+            }
+        }
+        if released == allocated {
+            self.count = 0;
+        }
+        (allocated, released)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Desc {
@@ -56,11 +109,14 @@ pub struct Queue<'a> {
     /// The available index the next command takes.
     pub next: u16,
     fences: u64,
+    large: &'a mut LargeBacking,
+    hhdm: u64,
 }
 
 impl<'a> Queue<'a> {
-    pub fn new(vas: &'a [u64], frames: &'a [u64], port: u64, selected: u16, next: u16) -> Self {
-        Self { vas, frames, port, selected, next, fences: 0 }
+    pub fn new(vas: &'a [u64], frames: &'a [u64], port: u64, selected: u16, next: u16,
+        large: &'a mut LargeBacking, hhdm: u64) -> Self {
+        Self { vas, frames, port, selected, next, fences: 0, large, hhdm }
     }
 
     /// Commands sent, fenced and answered.
@@ -344,6 +400,23 @@ fn paint_mode(queue: &Queue<'_>, index: usize, area: Rect, mode: Mode) -> u64 {
     u64::from(mode.width()) * u64::from(mode.height())
 }
 
+/// Paint exactly the packed pixels of a large resource into its dynamically
+/// allocated backing. The whole allocation was zeroed before any DMA.
+fn paint_large(queue: &Queue<'_>, area: Rect, mode: Mode) -> u64 {
+    for y in 0..mode.height() {
+        for x in 0..mode.width() {
+            let (page, offset) = mode.at(x, y);
+            let pixel = heads::scene((area.x as u32) + x, (area.y as u32) + y);
+            let addr = queue.hhdm + queue.large.frames[page] + offset as u64;
+            // SAFETY: reserve checked each owned HHDM page, the mode
+            // bounds every pixel and the old resource was detached.
+            unsafe { (addr as *mut u32).write_volatile(pixel) };
+        }
+    }
+    fence(Ordering::SeqCst);
+    u64::from(mode.width()) * u64::from(mode.height())
+}
+
 /// Give the second head a new resource at its new size, drawn at its new
 /// place, after taking down the one it showed. A size no resource here can
 /// take leaves the head off.
@@ -370,12 +443,20 @@ fn redraw_second(queue: &mut Queue<'_>, old: Head, new: Head, area: Rect) -> Res
         }
         pixels
     } else {
-        let pixels = paint_mode(queue, 1, area, mode);
+        let large = Mode::within_backing(area.w, area.h, heads::MODE_PAGES).is_err();
+        let pixels = if large {
+            queue.large.reserve(mode.pages(), queue.hhdm)?;
+            paint_large(queue, area, mode)
+        } else {
+            paint_mode(queue, 1, area, mode)
+        };
         queue.send(|f| heads::create_mode(new, mode, f))?;
         let first = BACKING + heads::PAGES;
         let mut request = [0u8; heads::REQUEST_LIMIT];
         let fence_id = 0x574f_4c46_4448_0000 + queue.sent() + 1;
-        let plan = heads::attach_mode(new, mode, &queue.frames[first..first + mode.pages()], &mut request, fence_id)
+        let frames = if large { &queue.large.frames[..mode.pages()] }
+            else { &queue.frames[first..first + mode.pages()] };
+        let plan = heads::attach_mode(new, mode, frames, &mut request, fence_id)
             .map_err(|_| "attach_wire")?;
         queue.send_bytes(&request[..plan.len], fence_id)?;
         queue.send(|f| heads::transfer_mode(new, mode, f))?;

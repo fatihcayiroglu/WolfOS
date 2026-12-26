@@ -1,4 +1,4 @@
-//! One 1024x768 VirtIO-GPU resource per scanout, for WolfDisplay's
+//! One packed VirtIO-GPU resource per scanout, for WolfDisplay's
 //! extended and mirrored desktops (ADR-0391).
 //!
 //! The commands are the desktop wire's (`virtio_gpu_desktop_wire`) with the
@@ -110,15 +110,17 @@ pub fn unref(head: Head, fence: u64) -> Result<[u8; UNREF_BYTES], Error> {
     Ok(bytes)
 }
 
-/// The largest head size a mode change takes, and the backing pages a
-/// head needs to show it.
-pub const MAX_MODE_WIDTH: u32 = 1920;
-pub const MAX_MODE_HEIGHT: u32 = 1080;
-pub const MODE_PAGES: usize = (MAX_MODE_WIDTH as usize * MAX_MODE_HEIGHT as usize * 4).div_ceil(4096);
+/// The geometry codec can describe an 8K-sized resource, including
+/// portrait and ultrawide modes with no more pixels than 7680x4320.
+/// This is NOT a claim of device or monitor support.
+pub const MAX_MODE_SIDE: u32 = 7680;
+pub const MAX_MODE_PIXELS: u64 = 7680 * 4320;
+/// Backing capacity of the existing isolated QEMU dual-head proof.
+/// Keep this budget separate from the wire geometry; a real backend must
+/// supply an independently owned allocation before using a larger mode.
+pub const MODE_PAGES: usize = (1920usize * 1080 * 4).div_ceil(4096);
 
-/// A head's size after a mode change, up to 1920x1080: its resource's
-/// rows are packed, `width * 4` bytes apart, across as many backing pages
-/// as they need.
+/// Packed B8G8R8X8 resource geometry; rows can span backing pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mode {
     width: u32,
@@ -127,10 +129,20 @@ pub struct Mode {
 
 impl Mode {
     pub const fn new(width: u32, height: u32) -> Result<Self, Error> {
-        if width == 0 || height == 0 || width > MAX_MODE_WIDTH || height > MAX_MODE_HEIGHT {
+        if width == 0 || height == 0 || width > MAX_MODE_SIDE || height > MAX_MODE_SIDE
+            || (width as u64) * (height as u64) > MAX_MODE_PIXELS {
             return Err(Error::ExtentMismatch);
         }
         Ok(Self { width, height })
+    }
+
+    /// Refuse a geometry unless the caller has enough backing pages.
+    /// This does not validate device capabilities or authorize DMA.
+    pub const fn within_backing(width: u32, height: u32, pages: usize) -> Result<Self, Error> {
+        match Self::new(width, height) {
+            Ok(mode) if mode.pages() <= pages => Ok(mode),
+            _ => Err(Error::ExtentMismatch),
+        }
     }
 
     pub const fn width(self) -> u32 {
@@ -297,8 +309,8 @@ mod tests {
         // Too few pages for the mode, or a mode larger than a head's
         // mode backing, is refused.
         assert_eq!(attach_mode(second, mode, &addrs[..468], &mut out, FENCE), Err(Error::ExtentMismatch));
-        assert_eq!(Mode::new(2560, 1440), Err(Error::ExtentMismatch));
-        assert_eq!(Mode::new(1920, 1200), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::within_backing(2560, 1440, MODE_PAGES), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::within_backing(1920, 1200, MODE_PAGES), Err(Error::ExtentMismatch));
         assert_eq!(Mode::new(0, 600), Err(Error::ExtentMismatch));
         // A mode larger than the desktop wire's resource.
         let wide = Mode::new(1600, 900).unwrap();
@@ -307,9 +319,57 @@ mod tests {
         assert_eq!((word(&transfer, 32), word(&transfer, 36), word(&transfer, 48)), (1600, 900, 3));
         let flush = flush_mode(second, wide, FENCE).unwrap();
         assert_eq!((word(&flush, 24), word(&flush, 28), word(&flush, 32), word(&flush, 36)), (0, 0, 1600, 900));
-        assert_eq!(Mode::new(MAX_MODE_WIDTH, MAX_MODE_HEIGHT).unwrap().pages(), MODE_PAGES);
+        assert_eq!(Mode::new(1920, 1080).unwrap().pages(), MODE_PAGES);
         // The full mode is the desktop wire's own resource.
         assert_eq!(Mode::new(WIDTH, HEIGHT).unwrap().pages(), PAGES);
+    }
+
+    #[test]
+    fn packed_modes_from_vga_to_eight_k_and_portrait() {
+        let head = Head::new(1, 9).unwrap();
+        for (w, h) in [
+            (640, 480), (800, 600), (1024, 768), (1280, 720),
+            (1366, 768), (1920, 1080), (1920, 1200), (2560, 1440),
+            (3440, 1440), (3840, 2160), (5120, 2880), (7680, 4320),
+            (4320, 7680),
+        ] {
+            let mode = Mode::new(w, h).unwrap();
+            let bytes = w as usize * h as usize * 4;
+            assert_eq!(mode.pages(), bytes.div_ceil(4096));
+            let (page, offset) = mode.at(w - 1, h - 1);
+            assert_eq!(page * 4096 + offset + 4, bytes);
+            assert_eq!(Mode::within_backing(w, h, mode.pages()), Ok(mode));
+            assert_eq!(Mode::within_backing(w, h, mode.pages() - 1), Err(Error::ExtentMismatch));
+            let create = create_mode(head, mode, FENCE).unwrap();
+            assert_eq!((word(&create, 32), word(&create, 36)), (w, h));
+            let set = show_mode(1, 9, mode, FENCE).unwrap();
+            assert_eq!((word(&set, 32), word(&set, 36)), (w, h));
+        }
+        assert_eq!(Mode::new(7680, 4321), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::new(7681, 1), Err(Error::ExtentMismatch));
+        assert_eq!(Mode::new(u32::MAX, u32::MAX), Err(Error::ExtentMismatch));
+    }
+
+    #[test]
+    fn eight_k_backing_is_exact_and_rejects_overlapping_runs() {
+        let mode = Mode::new(7680, 4320).unwrap();
+        assert_eq!(mode.pages(), 32_400);
+        let head = Head::new(1, 9).unwrap();
+        let mut frames: Vec<u64> = (0..mode.pages()).map(|i| 0x100000 + i as u64 * 4096).collect();
+        let mut out = [0u8; REQUEST_LIMIT];
+        let plan = attach_mode(head, mode, &frames, &mut out, FENCE).unwrap();
+        assert_eq!(plan.entries, 1);
+        assert_eq!(word(&out, 40), 132_710_400);
+        // Duplicate an early frame at the end, far past the Full HD limit.
+        let last = frames.len() - 1;
+        frames[last] = frames[20];
+        assert_eq!(attach_mode(head, mode, &frames, &mut out, FENCE), Err(Error::DuplicateFrame));
+        // Two individually contiguous runs overlap by a page.
+        assert_eq!(desk::attach_pages(&[4096, 8192, 12288, 8192, 12288, 16384],
+            6, &mut out, FENCE), Err(Error::DuplicateFrame));
+        // Physical order need not equal pixel order.
+        assert_eq!(desk::attach_pages(&[12288, 16384, 4096, 8192],
+            4, &mut out, FENCE).unwrap().entries, 2);
     }
 
     #[test]

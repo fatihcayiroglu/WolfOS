@@ -609,6 +609,7 @@ wolfdisplay-dual-head-smoke:
 	$(OUT)/edid_live_contract_test
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_wolfdisplay_dual_head_smoke.py
 	python3 scripts/qemu_wolfdisplay_dual_head_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-dual-head.iso
+	python3 scripts/qemu_wolfdisplay_dual_head_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-dual-head.iso --resize 640x480 --grow 2560x1440
 
 .PHONY: qemu-virtio-gpu-resource2d-smoke
 qemu-virtio-gpu-resource2d-smoke:

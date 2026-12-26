@@ -2189,6 +2189,11 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     let mut dual:Option<DualHeads>=None;
     #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
     let mut drawn:Option<crate::wolfdisplay_heads::Drawn>=None;
+    // SAFETY: this isolated proof is on the BSP with interrupts disabled
+    // and no AP or second invocation. The static address ledger is kept
+    // until reset, even if a large scanout command fails.
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    let large_backing=unsafe{&mut *(&raw mut crate::wolfdisplay_heads::LARGE_BACKING)};
     #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
     let mut resource_done=false;
     #[cfg(feature="qemu-virtio-gpu-desktop-scanout-smoke")]
@@ -2359,7 +2364,7 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                     }
                                 };
                                 let mut heads_queue=crate::wolfdisplay_heads::Queue::new(
-                                    &vas,&frames,port,layout.selected,4);
+                                    &vas,&frames,port,layout.selected,4,large_backing,hhdm);
                                 let result=match config_va{
                                     Some(config)=>crate::wolfdisplay_heads::present(
                                         &mut heads_queue,found.extended,
@@ -2553,6 +2558,16 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
         for f in frames[..acquired].iter().rev().copied(){
             if pmm::free_frame(f).is_ok(){released+=1;}else{errors+=1;}
         }
+    }
+    #[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+    if may_free {
+        let (allocated, freed)=large_backing.release_after_reset();
+        if allocated != 0 {
+            serial::write_fmt(format_args!(
+                "WOLFOS_WOLFDISPLAY_LARGE_BACKING frames_allocated={allocated} frames_released={freed} reset={}\n",
+                u8::from(reset_confirmed)));
+        }
+        errors+=allocated-freed;
     }
     let after=pmm::statistics().allocated_frames;
     let balanced=acquired==FRAMES&&released==FRAMES&&errors==0&&after==baseline;
