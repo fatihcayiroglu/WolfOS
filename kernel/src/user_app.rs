@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 25] = [
+pub static PROGRAMS: [(&str, &str); 26] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -85,10 +85,11 @@ pub static PROGRAMS: [(&str, &str); 25] = [
     ("fetch", "gets a page by HTTP: fetch HOST[:PORT][/PATH] (C)"),
     ("ask", "sends a line and prints the answer: ask HOST PORT WORDS (Rust)"),
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
+    ("family", "starts other programs, waits for them and ends one (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 25] = [
+static IMAGES: [&[u8]; 26] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -114,6 +115,7 @@ static IMAGES: [&[u8]; 25] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -1916,6 +1918,21 @@ pub fn answer(pid: u64, value: u64) -> Result<(), Error> {
     })
 }
 
+/// Processes that could be started now.
+pub fn free_slots() -> usize {
+    without_interrupts(|| table().slots.iter().filter(|slot| slot.is_none()).count())
+}
+
+/// `child` gets as much of the CPU as `parent` has, on the same CPUs.
+pub fn inherit_cpu(parent: u64, child: u64) -> Result<(), Error> {
+    without_interrupts(|| {
+        let (priority, affinity) = live(parent).map(|p| (p.info.priority, p.info.affinity)).ok_or(Error::NoSuchProcess)?;
+        let info = &mut live(child).ok_or(Error::NoSuchProcess)?.info;
+        (info.priority, info.affinity) = (priority, affinity);
+        Ok(())
+    })
+}
+
 /// Frames `pid`'s launch leased.
 pub fn leased(pid: u64) -> Option<usize> {
     without_interrupts(|| live(pid).map(|p| p.info.leased))
@@ -2302,7 +2319,8 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
-        | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE => {
+        | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
+        | wolfos_model::process_calls::SYS_SPAWN..=wolfos_model::process_calls::SYS_KILL => {
             let request = Request {
                 pid: proc.info.pid,
                 name: proc.info.name,

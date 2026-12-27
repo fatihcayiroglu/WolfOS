@@ -45,7 +45,7 @@ COMMAND = "WOLFOS_DESKTOP_COMMAND name="
 
 def keys(text: str) -> list[str]:
     """`text` on a US keyboard, with Enter after it."""
-    special = {" ": "spc", ".": "dot", ">": "shift-dot"}
+    special = {" ": "spc", ".": "dot", ">": "shift-dot", "/": "slash"}
     return [special.get(letter, letter) for letter in text] + ["ret"]
 
 
@@ -75,17 +75,19 @@ def check(rows: list[str], commands: list[str], system: tuple[str, str, str] | N
             raise ValueError(f"{word} in the log")
 
 
-def boot(disk: Path, commands: list[str], cd: Path | None = None, bios: Path | None = None,
-         menu: tuple[str, ...] = ()) -> list[str]:
-    """Start, type each command once the one before it has run, and power off."""
+def boot(disk: Path | None, commands: list[str], cd: Path | None = None, bios: Path | None = None,
+         menu: tuple[str, ...] = (), before_poweroff: str = "") -> list[str]:
+    """Start, type each command once the one before it has run, and power off,
+    after `before_poweroff` was logged."""
     with tempfile.TemporaryDirectory(prefix="wolfos-install-qmp-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
         cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std",
                "-device", "piix3-ide,id=ide",
-               "-drive", f"if=none,id=disk0,file={disk},format=raw",
-               "-device", "ide-hd,drive=disk0,bus=ide.0,bootindex=1",
                "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
                "-action", "panic=shutdown", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+        if disk:
+            cmd += ["-drive", f"if=none,id=disk0,file={disk},format=raw",
+                    "-device", "ide-hd,drive=disk0,bus=ide.0,bootindex=1"]
         if cd:
             cmd += ["-drive", f"if=none,id=cd0,file={cd},format=raw,media=cdrom,readonly=on",
                     "-device", "ide-cd,drive=cd0,bus=ide.1,bootindex=0"]
@@ -107,6 +109,9 @@ def boot(disk: Path, commands: list[str], cd: Path | None = None, bios: Path | N
             wait_for(proc, output, b"WOLFOS_DESKTOP_READY ", deadline)
             time.sleep(0.5)
             for text in [*commands, "poweroff"]:
+                if text == "poweroff" and before_poweroff:
+                    wait_for(proc, output, before_poweroff.encode(), deadline)
+                    time.sleep(0.5)
                 begin = len(output)
                 qmp.keys(*keys(text))
                 wait_for(proc, output, COMMAND.encode(), deadline, start=begin)

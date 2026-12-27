@@ -25,6 +25,7 @@ use wolfos_model::audio_service::{self, Backend};
 use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{Area as ViewArea, Viewport};
+use wolfos_model::process_calls;
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::system_disk;
 use crate::{
@@ -156,6 +157,8 @@ fn info(info: &user_app::Info) -> ProcInfo {
 static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
 /// Message ports between programs (ADR-0351).
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
+/// Which program started which (ADR-0439).
+static mut CHILDREN: process_calls::Children<{ user_app::MAX * process_calls::PER_PARENT }> = process_calls::Children::new();
 /// Who may use audio, and the queues between programs and the device: too
 /// large for the stack. `run` alone borrows them, once.
 static mut AUDIO: audio_service::Service<32> = audio_service::Service::new();
@@ -202,6 +205,67 @@ impl<'d> Services<'d> {
         self.network.retire(pid, self.link);
     }
 }
+
+/// What programs that start programs may reach (ADR-0439).
+struct Family<'f, 'a, 's> {
+    desk: &'f mut Desk<'a>,
+    services: &'f RefCell<Services<'s>>,
+}
+
+impl process_calls::Backend for Family<'_, '_, '_> {
+    fn confined(&self, pid: u64) -> bool {
+        // SAFETY: the boot CPU alone serves calls, and this borrow ends here.
+        unsafe { (*(&raw const APP_FILES)).is_confined(pid) }
+    }
+    fn free(&self) -> usize {
+        user_app::free_slots()
+    }
+    fn start(&mut self, parent: u64, program: process_calls::Program<'_>, args: &[u8]) -> Result<u64, process_calls::Error> {
+        use process_calls::{Error, Program};
+        // As `run` starts it: its own identity, consent to nothing.
+        let mut procs = KernelProcs { services: self.services };
+        let started = match program {
+            Program::BuiltIn(name) => {
+                user_app::image(name).ok_or(Error::NotFound)?;
+                procs.spawn(name, args)
+            }
+            Program::Installed { path, name } => {
+                if !self.desk.primary_entry_exists(path) {
+                    return Err(Error::NotFound);
+                }
+                self.desk.spawn_installed(&mut procs, name, path, args)
+            }
+        };
+        let pid = started.map_err(|_| Error::NotAProgram)?;
+        if user_app::inherit_cpu(parent, pid).is_err() {
+            let _ = user_app::kill(pid);
+            return Err(Error::Again);
+        }
+        serial::write_fmt(format_args!("WOLFOS_APP_CHILD pid={pid} parent={parent}\n"));
+        Ok(pid)
+    }
+    fn kill(&mut self, pid: u64) {
+        // Refused only if it has just ended by itself.
+        let _ = user_app::kill(pid);
+    }
+}
+
+/// Serve a call of a program that starts others; true once answered.
+#[inline(never)]
+fn process_call(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>, request: &user_app::Request, now: u64) -> bool {
+    // SAFETY: boot CPU only; the desktop alone serves calls.
+    let children = unsafe { &mut *(&raw mut CHILDREN) };
+    let mut answer = process_calls::Answer::Now(app_files::EFAULT);
+    user_app::user_memory(request.pid, |memory| {
+        let family = &mut Family { desk, services };
+        answer = children.call(request.pid, request.number, request.args, (request.since, now), family, memory);
+        0
+    });
+    let process_calls::Answer::Now(value) = answer else { return false };
+    let _ = user_app::answer(request.pid, value);
+    true
+}
+
 impl audio_service::UserMemory for dyn app_files::UserMemory + '_ {
     // One checked copy moves at most `MAX_COPY` bytes; PCM comes in larger
     // pieces. A fault part way refuses the call: nothing is played, and
@@ -607,6 +671,10 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
     // stays unanswered until one comes or its timeout passes.
     let now = user_app::ticks();
     for request in user_app::requests().into_iter().flatten() {
+        if process_calls::is_process_call(request.number) {
+            changed |= process_call(desk, services, &request, now) && request.number == process_calls::SYS_SPAWN;
+            continue;
+        }
         // SAFETY: boot CPU only; the buffer is used only while one call
         // or one `run FILE.elf` is served, never both at once.
         let scratch = unsafe { &mut *(&raw mut ELF_FILE) };
@@ -748,6 +816,9 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                     "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
                     p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == p.leased),
                 ));
+                // Its parent can wait for that now (ADR-0439).
+                // SAFETY: as above.
+                unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
                 desk.process_ended(&info(p))
             }
         };

@@ -88,6 +88,9 @@ pub mod sys {
     pub const AFFINITY_GET: u64 = 60;
     pub const AFFINITY_SET: u64 = 61;
     pub const CPU: u64 = 62;
+    pub const SPAWN: u64 = 74;
+    pub const WAIT: u64 = 75;
+    pub const KILL: u64 = 76;
     pub const AUDIO_STATUS: u64 = 63;
     pub const AUDIO_OPEN: u64 = 64;
     pub const AUDIO_WRITE: u64 = 65;
@@ -362,6 +365,46 @@ pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
 }
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
     check(call(sys::MEM_UNMAP, at as u64, pages, 0)).map(|_| ())
+}
+
+/// A program this one started (ADR-0439).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Child(u64);
+impl Child {
+    /// Start a built-in program by name, or an installed one as
+    /// `apps/NAME.elf`, with its arguments. At most 4 at a time.
+    pub fn start(program: &str, args: &[&str]) -> Result<Child, u64> {
+        let mut command = [0u8; 192];
+        let mut at = 0;
+        for word in core::iter::once(&program).chain(args) {
+            // Each word with a NUL after it, which is there already.
+            let end = at + word.len();
+            command.get_mut(at..end).ok_or(22u64)?.copy_from_slice(word.as_bytes());
+            at = end + 1;
+        }
+        if at > command.len() {
+            return Err(22);
+        }
+        check(call(sys::SPAWN, command.as_ptr() as u64, at as u64, 0)).map(Child)
+    }
+    pub fn pid(self) -> u64 { self.0 }
+    /// Its exit status, once: -9 if it was ended, -1 after a fault, None
+    /// if it still runs after `ticks` (0 to 1000).
+    pub fn wait(self, ticks: u64) -> Result<Option<i32>, u64> {
+        Ok(wait(self.0, ticks)?.map(|(_, status)| status))
+    }
+    /// End it; `wait` tells its end like any other.
+    pub fn end(self) -> Result<(), u64> {
+        check(call(sys::KILL, self.0, 0, 0)).map(|_| ())
+    }
+}
+/// Whichever child ends first within `ticks`, and its exit status.
+pub fn wait_any(ticks: u64) -> Result<Option<(Child, i32)>, u64> {
+    Ok(wait(0, ticks)?.map(|(pid, status)| (Child(pid), status)))
+}
+fn wait(pid: u64, ticks: u64) -> Result<Option<(u64, i32)>, u64> {
+    let ended = check(call(sys::WAIT, pid, ticks, 0))?;
+    Ok((ended != 0).then_some((ended >> 32, ended as u32 as i32)))
 }
 
 /// Message ports (ADR-0351): create (an empty name is unlisted), look up,

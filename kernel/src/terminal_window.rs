@@ -1581,6 +1581,13 @@ pub mod desk {
             self.files.read_file(path, out)
         }
 
+        /// Start the installed program at `path` for another program
+        /// (ADR-0439), as `run` would.
+        #[cfg(wolfos_desktop)]
+        pub fn spawn_installed(&mut self, procs: &mut dyn Processes, name: &str, path: &str, args: &[u8]) -> Result<u64, &'static str> {
+            procs.spawn_file(name, path, &mut ShellVolume(&mut *self.files, &mut self.spare), args)
+        }
+
         /// A program's own folder, for its CREATE calls (ADR-0345).
         pub fn make_folder(&mut self, path: &str) -> Result<(), wolf_files::Error> {
             self.files.make_folder(path)

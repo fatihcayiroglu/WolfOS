@@ -471,6 +471,9 @@ desktop-session-smoke:
 	# Its size at run time, up to 8K, and a second screen (ADR-0436).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_screens_smoke.py
 	python3 scripts/qemu_desktop_screens_smoke.py $(OUT)/wolfos-normal.iso
+	# Programs that start, wait for and end others (ADR-0439).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_family_smoke.py
+	python3 scripts/qemu_desktop_family_smoke.py $(OUT)/wolfos-normal.iso
 	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_limine_bios_stages.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py

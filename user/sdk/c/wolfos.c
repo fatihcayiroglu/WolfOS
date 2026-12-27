@@ -321,6 +321,20 @@ void *realloc(void *p, size_t size) {
     return q;
 }
 
+/* ---- other programs ---- */
+
+i64 wolf_spawn(int argc, const char *const *argv) {
+    char command[192];
+    size_t at = 0;
+    for (int i = 0; i < argc; i++) {
+        size_t n = strlen(argv[i]) + 1;
+        if (n > sizeof command - at) return -EINVAL;
+        memcpy(command + at, argv[i], n);
+        at += n;
+    }
+    return wolf_call(SYS_SPAWN, (u64)command, at, 0);
+}
+
 /* ---- folders ---- */
 
 i64 wolf_each_entry(const char *path, void (*each)(const char *, int, void *), void *ctx) {
