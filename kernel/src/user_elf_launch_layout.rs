@@ -15,7 +15,7 @@ use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_EN
 pub const MAX_LOAD_PAGES: usize = 3;
 /// The bounded launch's own limit (ADR-0355): LOAD pages for the desktop's
 /// programs, still within two page tables of one page directory.
-pub const MAX_BOUNDED_LOAD_PAGES: usize = 30;
+pub const MAX_BOUNDED_LOAD_PAGES: usize = 62;
 pub const MAX_LEAVES: usize = MAX_BOUNDED_LOAD_PAGES + 1;
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(
@@ -51,7 +51,9 @@ pub enum LaunchError {
 pub struct LaunchLeaf {
     pub virtual_address: u64,
     /// None is the fresh RW+NX stack; Some(n) indexes the ELF plan PT_LOAD.
-    pub source_segment: Option<usize>,
+    /// Which of the image's (at most 16) LOAD segments, `None` for the
+    /// stack. A byte, as 63 of these are kept on the kernel's stack.
+    pub source_segment: Option<u8>,
     pub writable: bool,
     pub executable: bool,
 }
@@ -327,7 +329,7 @@ fn plan_with_table_limit(input: &[u8], table_limit: usize, page_limit: usize)
             }
             leaves[count] = Some(LaunchLeaf {
                 virtual_address: va,
-                source_segment: Some(segment_index),
+                source_segment: u8::try_from(segment_index).ok(),
                 writable: segment.writable,
                 executable: segment.executable,
             });

@@ -5,7 +5,9 @@
  * It ends with 0 only if every byte read back is the one written. */
 #include "wolfos.h"
 
-static u8 buffer[5000];
+/* Not a whole number of pages, and more than the 120 KiB a program could
+ * be before ADR-0441. */
+static u8 buffer[150001];
 
 /* What file `file` holds at `at`: no two files or blocks are alike. */
 static u8 byte_at(u32 file, u32 at) {

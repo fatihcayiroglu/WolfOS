@@ -78,7 +78,7 @@ pub fn stage_relocated_two_pt_elf(
     for (i, request) in requests[..count].iter_mut().enumerate() {
         let leaf = source.leaves[i].ok_or(StageError::MissingLeafSource)?;
         let index = leaf.source_segment.ok_or(StageError::MissingLeafSource)?;
-        let segment = source.image.segments[index].as_ref()
+        let segment = source.image.segments[usize::from(index)].as_ref()
             .ok_or(StageError::MissingLeafSource)?;
         *request = (segment, leaf.virtual_address);
     }

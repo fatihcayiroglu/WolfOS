@@ -32,6 +32,7 @@
 use wolfos_model::civil_time::{self, Wall};
 use core::arch::global_asm;
 use core::cell::{Cell, UnsafeCell};
+use core::mem::MaybeUninit;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use x86_64::{
     instructions::segmentation::{Segment, DS, ES, SS},
@@ -47,11 +48,11 @@ use crate::{
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
-    elf_launch_transaction::{ElfLaunch, Reserved},
+    elf_launch_transaction::{ElfLaunch, PayloadReady, Reserved, TablesReady},
     interrupts, kernel_half_shadow, legacy_pit, pmm,
     pmm_frame_batch::FrameSource,
     saved_context_retirement::ContextTicket,
-    user_elf_launch_layout::{plan_bounded_with_budget, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES},
+    user_elf_launch_layout::{plan_bounded_with_budget, StaticLaunchLayout, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES},
     user_elf_page_tables::{OwnedLeafPage, TableBuffers},
     user_args, user_copy,
     user_ring_entry::{self, Ring3Entry},
@@ -734,83 +735,24 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
     if hhdm == 0 || !interrupts::verify_ring3_preconditions() {
         return Err(Error::NotReady);
     }
-    let plan = plan_bounded_with_budget(image).map_err(|_| Error::Image)?;
-    let (table_count, loads, total) = (plan.frames.table_frames, plan.frames.load_frames, plan.frames.total_frames);
-    if !(MIN_TABLES..=TWO_PT_TABLE_FRAMES).contains(&table_count)
-        || !(1..=MAX_BOUNDED_LOAD_PAGES).contains(&loads)
-        || total != table_count + loads + 1
-        || total > FRAMES
-        || !plan.frames.matches_exact_lease(table_count, total)
-    {
-        return Err(Error::Image);
-    }
+    let (table_count, total) = counted(image)?;
     let (boot, _) = Cr3::read();
     let boot_cr3 = boot.start_address().as_u64();
     let source: &[u64; ENTRIES] = page(hhdm, boot_cr3);
     let slot = (1..256).find(|at| source[*at] == 0).ok_or(Error::NoSlot)?;
-    let tx = ElfLaunch::<_, FRAMES, Reserved>::reserve(source_owner(), image, slot)
-        .map_err(|_| Error::Memory)?;
-    if tx.leased_frames().len() != total {
-        return Err(rolled_back(tx.abort(), total, Error::Memory));
-    }
+    let tx = prepare(image, hhdm, slot, table_count, total)?;
     let mut frames = [0u64; FRAMES];
     frames[..total].copy_from_slice(tx.leased_frames());
     let frames = &frames[..total];
-    for &frame in frames {
-        page::<[u8; PAGE_SIZE]>(hhdm, frame).fill(0);
-    }
-
-    // Each LOAD page, in the recipe's order, then the stack, last.
-    let mut leaves: [Option<OwnedLeafPage<'_>>; MAX_BOUNDED_LOAD_PAGES] = core::array::from_fn(|i| {
-        (i < loads).then(|| OwnedLeafPage { physical_frame: frames[table_count + i], bytes: page(hhdm, frames[table_count + i]) })
-    });
-    let mut owned: [OwnedLeafPage<'_>; MAX_BOUNDED_LOAD_PAGES] = core::array::from_fn(|i| {
-        leaves[i].take().unwrap_or_else(|| OwnedLeafPage { physical_frame: 0, bytes: page(hhdm, frames[total - 1]) })
-    });
-    let mut stack = OwnedLeafPage {
-        physical_frame: frames[total - 1],
-        bytes: page(hhdm, frames[total - 1]),
-    };
-    let tx = match tx.stage_payload(&mut owned[..loads], &mut stack) {
-        Ok((tx, _)) => tx,
-        Err((tx, _)) => return Err(rolled_back(tx.abort(), total, Error::Stage)),
-    };
-    let mut tables = TableBuffers {
-        pml4: page(hhdm, frames[0]),
-        pdpt: page(hhdm, frames[1]),
-        pd: page(hhdm, frames[2]),
-        pt0: page(hhdm, frames[3]),
-        pt1: (table_count == TWO_PT_TABLE_FRAMES).then(|| page(hhdm, frames[4])),
-    };
-    let tx = match tx.build_tables(&mut tables) {
-        Ok(tx) => tx,
-        Err((tx, _)) => return Err(rolled_back(tx.abort(), total, Error::Tables)),
-    };
 
     // Final admission: every LOAD byte, the zeroed stack, the user PML4
     // entry and a kernel half that CPL3 cannot touch.
-    let layout = tx.recipe().launch().layout;
-    let mut requests: [Option<(&crate::elf64_preflight::LoadSegment, u64)>; MAX_BOUNDED_LOAD_PAGES] =
-        [None; MAX_BOUNDED_LOAD_PAGES];
-    for (i, request) in requests.iter_mut().enumerate().take(loads) {
-        *request = layout.leaves[i].and_then(|leaf| {
-            let segment = layout.image.segments[leaf.source_segment?].as_ref()?;
-            Some((segment, leaf.virtual_address))
-        });
-    }
     let root: &mut [u64; ENTRIES] = page(hhdm, frames[0]);
     let user_entry = frames[1] | PRESENT | WRITE | USER;
     if root[slot] == 0 {
         root[slot] = user_entry;
     }
-    let admitted = requests[..loads].iter().all(Option::is_some) && {
-        let checked: [(&crate::elf64_preflight::LoadSegment, u64); MAX_BOUNDED_LOAD_PAGES] =
-            core::array::from_fn(|i| requests[i].unwrap_or((requests[0].expect("one LOAD at least").0, 0)));
-        let backings: [&[u8; PAGE_SIZE]; MAX_BOUNDED_LOAD_PAGES] =
-            core::array::from_fn(|i| &*page::<[u8; PAGE_SIZE]>(hhdm, frames[if i < loads { table_count + i } else { total - 1 }]));
-        elf64_page_image::audit_materialized_bounded::<MAX_BOUNDED_LOAD_PAGES>(image, &checked[..loads], &backings[..loads])
-            == Ok(loads)
-    };
+    let admitted = loads_admitted(&tx.recipe().launch().layout, image, hhdm, &frames[table_count..total - 1]);
     let graft = kernel_half_shadow::graft_kernel_half(source, root, slot, user_entry, frames);
     let admitted = admitted
         && elf64_page_image::audit_zeroed_stack(page(hhdm, frames[total - 1])).is_ok()
@@ -918,6 +860,99 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
 }
 
 /// Rolling back an unpublished lease must free every frame.
+type Launch<'a, Stage> = ElfLaunch<'static, 'a, PmmSource, FRAMES, Stage>;
+
+/// The page tables and the frames in all that `image` takes. This and the
+/// next three are functions of their own so that their plans and lists of
+/// pages are not on the stack together (ADR-0441).
+#[inline(never)]
+fn counted(image: &[u8]) -> Result<(usize, usize), Error> {
+    let frames = plan_bounded_with_budget(image).map_err(|_| Error::Image)?.frames;
+    let (tables, loads, total) = (frames.table_frames, frames.load_frames, frames.total_frames);
+    if !(MIN_TABLES..=TWO_PT_TABLE_FRAMES).contains(&tables)
+        || !(1..=MAX_BOUNDED_LOAD_PAGES).contains(&loads)
+        || total != tables + loads + 1
+        || total > FRAMES
+        || !frames.matches_exact_lease(tables, total)
+    {
+        return Err(Error::Image);
+    }
+    Ok((tables, total))
+}
+
+/// Lease the frames, clear them, and fill the pages and the page tables.
+#[inline(never)]
+fn prepare(image: &[u8], hhdm: u64, slot: usize, table_count: usize, total: usize) -> Result<Launch<'_, TablesReady>, Error> {
+    let tx = ElfLaunch::<_, FRAMES, Reserved>::reserve(source_owner(), image, slot)
+        .map_err(|_| Error::Memory)?;
+    if tx.leased_frames().len() != total {
+        return Err(rolled_back(tx.abort(), total, Error::Memory));
+    }
+    let mut frames = [0u64; FRAMES];
+    frames[..total].copy_from_slice(tx.leased_frames());
+    let frames = &frames[..total];
+    for &frame in frames {
+        page::<[u8; PAGE_SIZE]>(hhdm, frame).fill(0);
+    }
+
+    let tx = match stage(tx, hhdm, frames, table_count) {
+        Ok(tx) => tx,
+        Err(tx) => return Err(rolled_back(tx.abort(), total, Error::Stage)),
+    };
+    let mut tables = TableBuffers {
+        pml4: page(hhdm, frames[0]),
+        pdpt: page(hhdm, frames[1]),
+        pd: page(hhdm, frames[2]),
+        pt0: page(hhdm, frames[3]),
+        pt1: (table_count == TWO_PT_TABLE_FRAMES).then(|| page(hhdm, frames[4])),
+    };
+    tx.build_tables(&mut tables).map_err(|(tx, _)| rolled_back(tx.abort(), total, Error::Tables))
+}
+
+/// Each LOAD page, in the recipe's order, then the stack, last.
+#[inline(never)]
+fn stage<'a>(tx: Launch<'a, Reserved>, hhdm: u64, frames: &[u64], tables: usize) -> Result<Launch<'a, PayloadReady>, Launch<'a, Reserved>> {
+    let Some((&last, loads)) = frames.get(tables..).and_then(<[u64]>::split_last) else { return Err(tx) };
+    let mut owned = [const { MaybeUninit::<OwnedLeafPage<'_>>::uninit() }; MAX_BOUNDED_LOAD_PAGES];
+    if loads.len() > owned.len() {
+        return Err(tx);
+    }
+    for (place, &frame) in owned.iter_mut().zip(loads) {
+        place.write(OwnedLeafPage { physical_frame: frame, bytes: page(hhdm, frame) });
+    }
+    // SAFETY: the loop above wrote the first `loads.len()` of them, which
+    // `owned` has room for; the slice ends before `owned` does.
+    let owned = unsafe { core::slice::from_raw_parts_mut(owned.as_mut_ptr().cast::<OwnedLeafPage<'_>>(), loads.len()) };
+    let mut stack = OwnedLeafPage { physical_frame: last, bytes: page(hhdm, last) };
+    match tx.stage_payload(owned, &mut stack) {
+        Ok((tx, _)) => Ok(tx),
+        Err((tx, _)) => Err(tx),
+    }
+}
+
+/// Whether every LOAD page in `frames` holds the image's bytes, all of them
+/// and nothing else.
+#[inline(never)]
+fn loads_admitted(layout: &StaticLaunchLayout, image: &[u8], hhdm: u64, frames: &[u64]) -> bool {
+    let Some(first) = layout.image.segments[0].as_ref() else { return false };
+    let mut requests = [(first, 0u64); MAX_BOUNDED_LOAD_PAGES];
+    for (request, leaf) in requests.iter_mut().zip(&layout.leaves).take(frames.len()) {
+        let Some((segment, leaf)) = leaf.as_ref().and_then(|leaf| {
+            Some((layout.image.segments[usize::from(leaf.source_segment?)].as_ref()?, leaf))
+        }) else {
+            return false;
+        };
+        *request = (segment, leaf.virtual_address);
+    }
+    let Some(&any) = frames.first() else { return false };
+    let backings: [&[u8; PAGE_SIZE]; MAX_BOUNDED_LOAD_PAGES] =
+        core::array::from_fn(|i| &*page::<[u8; PAGE_SIZE]>(hhdm, frames.get(i).copied().unwrap_or(any)));
+    frames.len() <= MAX_BOUNDED_LOAD_PAGES
+        && elf64_page_image::audit_materialized_bounded::<MAX_BOUNDED_LOAD_PAGES>(
+            image, &requests[..frames.len()], &backings[..frames.len()],
+        ) == Ok(frames.len())
+}
+
 fn rolled_back(report: crate::pmm_frame_batch::ReleaseReport, total: usize, error: Error) -> Error {
     if report.released != total || report.failed != 0 { Error::Memory } else { error }
 }

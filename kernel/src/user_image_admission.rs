@@ -169,7 +169,7 @@ pub fn audit_two_pt_staged_image(
             .find(|leaf| leaf.virtual_address == backing.virtual_address)
             .and_then(|leaf| leaf.source_segment)
         else { return Err(TwoPtAdmissionError::BackingMismatch) };
-        let Some(segment) = layout.image.segments[source_index]
+        let Some(segment) = layout.image.segments[usize::from(source_index)]
         else { return Err(TwoPtAdmissionError::BackingMismatch) };
         audit_materialized_batch(
             image, [(&segment, backing.virtual_address)], [backing.bytes],
@@ -232,7 +232,7 @@ pub fn audit_relocated_two_pt_staged_image(
             .find(|leaf| leaf.virtual_address == source_va)
             .and_then(|leaf| leaf.source_segment)
         else { return Err(TwoPtAdmissionError::BackingMismatch) };
-        let Some(segment) = layout.source.image.segments[source_index]
+        let Some(segment) = layout.source.image.segments[usize::from(source_index)]
         else { return Err(TwoPtAdmissionError::BackingMismatch) };
         audit_materialized_batch(
             image, [(&segment, source_va)], [backing.bytes],
