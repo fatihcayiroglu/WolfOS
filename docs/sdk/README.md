@@ -82,10 +82,45 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 52 | PORT_SEND | port, message, length 0 to 64 | 0; -EAGAIN when 8 already wait |
 | 53 | PORT_RECEIVE | port, record, timeout 0 to 1000 | 1 with an 80-byte record (sender pid, length, message), 0 if none came |
 | 54 | PORT_CLOSE | port | 0 |
+| 63 | AUDIO_STATUS | none | packed volume, mute, device availability and own microphone consent |
+| 64 | AUDIO_OPEN | direction (0 output, 1 input), format 1, 0 | exclusive stream handle or negative errno |
+| 65 | AUDIO_WRITE | handle, buffer, bytes | whole PCM frames accepted, 4–1024 bytes |
+| 66 | AUDIO_READ | handle, buffer, bytes | whole PCM frames read, 4–1024 bytes |
+| 67 | AUDIO_CLOSE | handle, 0, 0 | 0; only the caller's handle |
+
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
 | 33 | WIN_DESTROY | handle | 0 |
+
+## WolfAudio
+
+Format 1 is signed little-endian PCM16, two interleaved channels, 48 kHz.
+Every frame is four bytes; counts must be nonzero multiples of four, at
+most 1024 bytes. STATUS bits 0–6 hold master output volume (0–100), bit 8
+mute, bit 9 an admitted output device, bit 10 an admitted input device,
+and bit 11 the calling process's volatile microphone grant. Other bits
+are reserved. The C, Rust and assembly SDKs expose these fields.
+
+Calls are nonblocking: `-EAGAIN` means no capacity or data now;
+`-ENODEV` means an admitted backend is absent; `-EACCES` means no
+microphone consent; `-EBADF` means an invalid/foreign/retired handle.
+The desktop copies PCM to/from kernel-owned storage. Output volume and
+mute are applied to the copied PCM, not to capture.
+
+Use `ps` to identify a verified built-in process, then explicitly type
+`mic allow PID` or `mic deny PID` in WolfTerminal. Consent is never
+persisted or inherited and never granted to a file-launched executable,
+even one copied from a built-in. No user syscall grants consent.
+Revocation closes and purges the input stream and capture rechecks
+consent on every read.
+
+Normal boot deliberately advertises no admitted audio device; the HDA
+hardware proof is isolated from this desktop ABI. `run audiocheck`
+exercises the no-device/default-deny path; `run audiocheck consent 100 &`
+also waits for an explicit grant and revocation (100 is expected status
+with volume 100, unmuted and no devices). The program records only
+diagnostic labels in its own folder, not microphone samples.
 
 ## Windows and drawing
 

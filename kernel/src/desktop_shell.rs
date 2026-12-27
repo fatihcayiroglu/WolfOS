@@ -39,7 +39,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
-    b"pkg list", b"pkg info", b"pkg install", b"pkg remove",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -217,6 +217,10 @@ pub trait Processes {
     /// page (ADR-0366). `None` where there is nothing to show.
     fn smp(&mut self) -> Option<SmpReport> {
         None
+    }
+    /// Explicit trusted desktop consent for one live, verified PID.
+    fn microphone(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
+        Err("microphone consent unavailable")
     }
     /// Run a package command on `volume`; what it did goes to `out`.
     fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
@@ -797,6 +801,27 @@ impl Shell {
                     reply.put(b"pkg: ");
                     reply.put(why.as_bytes());
                     reply.put(b"\r\n");
+                }
+                return true;
+            }
+            [b'm', b'i', b'c', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                reply.ran = Some("mic");
+                let mut parts = words(trim(rest));
+                let verb = parts.next();
+                let pid = parts.next().and_then(|part| core::str::from_utf8(part).ok())
+                    .and_then(|part| part.parse::<u64>().ok()).filter(|&pid| pid != 0);
+                if let (Some(verb @ (b"allow" | b"deny")), Some(pid), None) = (verb, pid, parts.next()) {
+                    let allow = verb == b"allow";
+                    match procs.microphone(pid, allow) {
+                        Ok(()) => {
+                            reply.put(if allow { b"mic consent granted to PID " } else { b"mic consent revoked for PID " });
+                            reply.number(pid);
+                            reply.put(b" (until exit or revoke)\r\n");
+                        }
+                        Err(why) => { reply.put(b"mic: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
+                    }
+                } else {
+                    reply.put(b"mic allow PID | mic deny PID (verified built-in only)\r\n");
                 }
                 return true;
             }
@@ -1648,7 +1673,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  microphone: mic allow PID | mic deny PID\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",

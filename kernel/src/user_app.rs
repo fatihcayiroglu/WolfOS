@@ -58,7 +58,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 19] = [
+pub static PROGRAMS: [(&str, &str); 20] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -78,10 +78,11 @@ pub static PROGRAMS: [(&str, &str); 19] = [
     ("cube", "a textured cube turning in 3D (Rust)"),
     ("simd", "checks its SSE and AVX registers stay its own"),
     ("gallery", "an image kept in WolfGPU, drawn three times (Rust)"),
+    ("audiocheck", "reports WolfAudio status and exercises the consent boundary"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 19] = [
+static IMAGES: [&[u8]; 20] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -101,6 +102,7 @@ static IMAGES: [&[u8]; 19] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cube.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-simd.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-gallery.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-audiocheck.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -2244,7 +2246,8 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_IMAGE_DESTROY
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
-        | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE => {
+        | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
+        | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE => {
             let request = Request {
                 pid: proc.info.pid,
                 name: proc.info.name,

@@ -19,7 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use wolfos_model::{wolfgpu, wolfgpu_memory};
+use wolfos_model::{audio_service, wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{Area as ViewArea, Viewport};
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
@@ -128,6 +128,13 @@ fn info(info: &user_app::Info) -> ProcInfo {
 static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
 /// Message ports between programs (ADR-0351).
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
+// BSP only, like APP_FILES and PORTS. Normal boot has no admitted DMA
+// audio backend, so never claim a successful audio device open.
+static mut AUDIO: audio_service::Service<32> = audio_service::Service::new();
+impl audio_service::UserMemory for dyn app_files::UserMemory + '_ {
+    fn read(&mut self, at: u64, dst: &mut [u8]) -> bool { app_files::UserMemory::read(self, at, dst) }
+    fn write(&mut self, at: u64, src: &[u8]) -> bool { app_files::UserMemory::write(self, at, src) }
+}
 
 /// WolfFiles' volume, as program file calls read it.
 struct DeskFiles<'d, 'a>(&'d mut Desk<'a>);
@@ -227,9 +234,15 @@ static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
 const ELF_FILE_BYTES: usize = 32 * 1024;
 
 impl KernelProcs {
-    fn start(&mut self, name: &str, image: &[u8], args: &[u8]) -> Result<u64, &'static str> {
+    fn start(&mut self, name: &str, image: &[u8], args: &[u8], approved: Option<&'static [u8]>) -> Result<u64, &'static str> {
         match user_app::spawn(name, image, HHDM.load(Ordering::Acquire), args) {
             Ok(pid) => {
+                // SAFETY: BSP only and before any syscall can be served
+                // for this freshly admitted, monotonically minted PID.
+                if unsafe { (*(&raw mut AUDIO)).enroll(pid, image, approved) }.is_err() {
+                    let _ = user_app::kill(pid);
+                    return Err("audio permission ledger could not enroll the process");
+                }
                 let frames = user_app::leased(pid).unwrap_or(0);
                 serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={frames}\n"));
                 Ok(pid)
@@ -245,7 +258,7 @@ impl KernelProcs {
 impl Processes for KernelProcs {
     fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
         let image = user_app::image(name).ok_or("no such program")?;
-        self.start(name, image, args)
+        self.start(name, image, args, Some(image))
     }
     fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume, args: &[u8]) -> Result<u64, &'static str> {
         // SAFETY: boot CPU only, and only here; the launch reads the bytes
@@ -257,7 +270,7 @@ impl Processes for KernelProcs {
         }
         serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
         let confine = package_confinement(name, path, &buffer[..n], volume)?;
-        let pid = self.start(name, &buffer[..n], args)?;
+        let pid = self.start(name, &buffer[..n], args, None)?;
         if confine {
             // SAFETY: the boot CPU alone serves file calls, and it is here:
             // the program makes none before this.
@@ -300,6 +313,23 @@ impl Processes for KernelProcs {
     fn smp(&mut self) -> Option<SmpReport> {
         Some(user_app::smp_report())
     }
+    fn microphone(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+        let mut live = false;
+        user_app::each(|p| { if p.pid == pid && !matches!(p.state, user_app::State::Ended(_)) { live = true; } });
+        if !live {
+            serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC_REFUSED pid={pid} reason=not_live\n"));
+            return Err("no such live process");
+        }
+        // SAFETY: only the trusted BSP desktop command can grant consent.
+        unsafe { (*(&raw mut AUDIO)).microphone(pid, allow, &mut audio_service::NoDevice) }
+            .map_err(|_| {
+                serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC_REFUSED pid={pid} reason=unverified\n"));
+                "only a verified built-in process can receive consent"
+            })?;
+        serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC pid={pid} allowed={}\n", u8::from(allow)));
+        Ok(())
+    }
+
     fn package(
         &mut self,
         op: crate::desktop_shell::PackageOp,
@@ -448,6 +478,17 @@ fn pump(desk: &mut Desk<'_>) -> bool {
             }
             continue;
         }
+        if audio_service::is_audio_call(request.number) {
+            // SAFETY: the BSP serves audio calls; the user memory adapter
+            // walks the suspended requester's actual page tables.
+            let service = unsafe { &mut *(&raw mut AUDIO) };
+            let value = user_app::user_memory(request.pid, |memory| {
+                service.call(request.pid, request.number, request.args, desk.audio_controls(),
+                    &mut audio_service::NoDevice, memory)
+            });
+            let _ = user_app::answer(request.pid, value);
+            continue;
+        }
         if win_calls::is_window_call(request.number) {
             let mut answer = win_calls::Answer::Now(app_files::EFAULT);
             user_app::user_memory(request.pid, |memory| {
@@ -492,6 +533,8 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 // SAFETY: the boot CPU alone serves calls; what the process left
                 // open is closed before its exit is reported.
                 let closed = unsafe { (*(&raw mut APP_FILES)).close_all(p.pid) };
+                // Consent and stream ownership end before reporting exit.
+                unsafe { (*(&raw mut AUDIO)).retire(p.pid, &mut audio_service::NoDevice) };
                 if closed > 0 {
                     serial::write_fmt(format_args!("WOLFOS_APP_FILES_CLOSED pid={} files={closed}\n", p.pid));
                 }
@@ -585,6 +628,8 @@ struct Buffers {
 
 /// WolfTerminal's window, opened in place (ADR-0333).
 static mut TERMINAL_WINDOW: desk::Term = desk::Term::closed(crate::hid_keymap::Layout::TurkishQ);
+/// WolfSettings has extra sound controls; open it in place, too.
+static mut SETTINGS_WINDOW: desk::SettingsWindow = desk::SettingsWindow::closed(crate::hid_keymap::Layout::Us);
 /// WolfEditor's window and text (ADR-0336), opened in place.
 static mut EDITOR_WINDOW: desk::EditorWindow = desk::EditorWindow::closed(crate::hid_keymap::Layout::TurkishQ);
 static mut WOLF_EDITOR: Editor = Editor::new();
@@ -946,6 +991,8 @@ pub fn run(boot: Boot) -> ! {
         monitor_frame: &mut buffers.monitor_frame,
         settings: &mut buffers.settings,
         settings_frame: &mut buffers.settings_frame,
+        // SAFETY: BSP only, once; the desk exclusively owns its cells.
+        settings_window: unsafe { &mut *(&raw mut SETTINGS_WINDOW) },
         taskbar: &mut buffers.taskbar,
         launcher: &mut buffers.launcher,
         // SAFETY: boot CPU only, once; nothing else refers to these.
@@ -1046,6 +1093,7 @@ pub fn run(boot: Boot) -> ! {
     let mut states = desk::APPS.map(|app| lifecycle(desk.state(app)));
     let mut layout = desk.layout();
     let mut speed = desk.speed();
+    let mut audio = desk.audio_controls();
     let mut grid = (desk.grid(), desk.maximized());
     // Ticks when WolfMonitor last showed the processes.
     let mut refreshed = 0u64;
@@ -1179,6 +1227,11 @@ pub fn run(boot: Boot) -> ! {
         if desk.speed() != speed {
             speed = desk.speed();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_SPEED value={speed}\n"));
+        }
+        if desk.audio_controls() != audio {
+            audio = desk.audio_controls();
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_AUDIO volume={} muted={}\n",
+                audio.volume(), u8::from(audio.muted())));
         }
         // WolfSettings wrote the values in use to WolfFS.
         if desk.settings_saves() != stored {

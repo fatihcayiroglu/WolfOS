@@ -54,3 +54,5 @@ pub mod app_permissions;
 pub mod ramfs;
 pub mod vfs;
 pub mod vfs_path;
+
+pub mod audio_service;

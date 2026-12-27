@@ -1,11 +1,14 @@
 """Host validator rejects false positives even when the guest says boot OK."""
 import unittest
+import struct
 
-from wolfaudio_iommu_smoke import validate
+from wolfaudio_iommu_smoke import validate, validate_api_pcm, sample, mixed_sample
 
 DRIVER = ("WOLFOS_AUDIO_IOMMU_DRIVER_OK rate=48000 bits=16 channels=2 source=pattern "
           "positions=13 validated_frames=6144 output_positions=90 mixed_streams=2 gains_q8=192,96 master_q8=224 controller_was_enabled=1 mapped=6 "
           "read_only=3 write_only=3 read_write=0 faults_during_io=0")
+API = ("WOLFOS_AUDIO_API_OK source=pattern playback_frames=2048 capture_frames=2048 gain=50 "
+       "exclusive=1 backpressure=1 copy_fault=1 revoked_running=1 purged=1 fresh_handle=1")
 DISCOVERY = [
     "WOLFOS_AUDIO_CODEC address=0 vendor=0x1af40021 revision=0x00100101 groups=1 widgets=4",
     "WOLFOS_AUDIO_ROUTE codec=0 direction=capture group=1 converter=4 pin=5 rate=48000 bits=16 channels=2 started=0",
@@ -13,7 +16,7 @@ DISCOVERY = [
 END = ["WOLFOS_PMM_AUDIT_OK total_frames=124064", "WOLFOS_BOOT_OK"]
 VTD = "\n".join([
     "WOLFOS_AUDIO_IOMMU_BEGIN bdf=00:02.0 unit=0xfed90000 version=0x10 cap=0xd2008c222f0686 ecap=0xf00f4a mgaw=48 scope=device domain=1 iova_base=0x4000000000 other_bus_masters_stopped=1 fault_records=1",
-    *DISCOVERY, DRIVER,
+    *DISCOVERY, API, DRIVER,
     "WOLFOS_AUDIO_IOMMU_OK bdf=00:02.0 sid=0x0010 canary=0x75000 bypass_fault=1 bypass_reason=5 bypass_status=0x0 bypass_overflow=0 canary_intact=1 read_after_fault=1 revoked_iova=0x4000002000 revoke_fault=1 revoke_status=0x0 revoke_overflow=0 revoked_frame_intact=1 faults_after_shutdown=0 mappings_revoked=6 te=0 bus_master_left=0 frames_returned=1 tables_returned=1 unmapped=1",
     "WOLFOS_AUDIO_IOMMU_ISOLATION bdf=00:02.0 before=000000 live=110111 live_permits=0 live_missing=interrupt_remapping_enabled gate=111111 gate_permits=1 gate_missing=none remapping_through_io=1 iotlb_queued=6 iotlb_register=6 iec_queued=1 remapping_off=1 iqa_latched=1 after=100000 after_permits=0",
     *END,
@@ -26,7 +29,7 @@ AMDVI = "\n".join([
     "WOLFOS_QEMU_AMDVI_INTERRUPT_DEFAULT_BLOCK table=0x7f000 len_field=9 entries=512 zeroed=1 covered=256 blocking=255 own=0 untranslated=1 hda_on_blocking=1 before_enable=1",
     "WOLFOS_AUDIO_AMDVI_UNIT base=0xfed80000 device_table=0x76000 root=0x78000 domain=1 reclaimed=1 enabled=1",
     *["WOLFOS_QEMU_AMDVI_DOMAIN_INVALIDATED request=driver_publish domain=1 sealed=1 recorded=1"] * 6,
-    *DISCOVERY,
+    *DISCOVERY, API,
     *["WOLFOS_QEMU_AMDVI_DOMAIN_INVALIDATED request=driver_revoke domain=1 sealed=1 recorded=1"] * 6,
     DRIVER,
     "WOLFOS_AUDIO_AMDVI_OK bdf=00:03.0 unit=0xfed80000 domain=1 canary=0x80000 bypass_status=0x0 bypass_events=0 canary_intact=1 read_after_bypass=1 revoked_iova=0x4000002000 revoke_status=0x0 revoke_events=0 revoked_frame_intact=1 sealed_publishes=6 sealed_revocations=6 detached=1 id_released=1 unit_shutdown_verified=1 bus_master_left=0 frames_returned=1 unmapped=1",
@@ -53,6 +56,10 @@ class AudioIommuTest(unittest.TestCase):
                 ("positions=13", "positions=1"),
                 ("output_positions=90", "output_positions=1"),
                 ("master_q8=224", "master_q8=256"),
+                ("copy_fault=1", "copy_fault=0"),
+                ("revoked_running=1", "revoked_running=0"),
+                (API, ""),
+                ("playback_frames=2048", "playback_frames=1024"),
                 ("WOLFOS_BOOT_OK", ""),
                 ("WOLFOS_PMM_AUDIT_OK", "WOLFOS_PMM_AUDIT_FAILED"),
             ):
@@ -62,6 +69,17 @@ class AudioIommuTest(unittest.TestCase):
                 validate(output + DRIVER + "\n", backend, "pattern")
             with self.assertRaises(ValueError):
                 validate(output.replace(DRIVER + "\n", "") + DRIVER + "\n", backend, "pattern")
+
+    def test_pcm_requires_both_distinct_exact_segments(self):
+        mixed = b"".join(struct.pack("<hh", *mixed_sample(i + 7)) for i in range(4096))
+        api = b"".join(struct.pack("<hh", *(v // 2 for v in sample(i + 5))) for i in range(2048))
+        padding = bytes(64)
+        self.assertEqual(validate_api_pcm(padding + mixed + padding + api + padding), (4096, 2048))
+        for bad in (mixed, api, api + mixed, mixed[:4000] + api,
+                    mixed + api[:3000], mixed + b"\x01\x02\x03\x04" + api,
+                    mixed + api + b"\x01\x02\x03\x04"):
+            with self.assertRaises(ValueError):
+                validate_api_pcm(bad)
 
     def test_requester_and_sealed_invalidation(self):
         for backend, output in (

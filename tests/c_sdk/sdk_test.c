@@ -43,6 +43,18 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         memcpy((char *)c, p, n);
         return (i64)n;
     }
+    case SYS_AUDIO_STATUS:
+        return (a || b || c) ? -EINVAL : AUDIO_MUTED | 35;
+    case SYS_AUDIO_OPEN:
+        return (b != AUDIO_PCM16_STEREO_48K || c || a > 1) ? -EINVAL : a ? -EACCES : -ENODEV;
+    case SYS_AUDIO_WRITE:
+        return a == 17 && b && c == 4 ? 4 : -EINVAL;
+    case SYS_AUDIO_READ:
+        if (a != 18 || !b || c != 4) return -EINVAL;
+        memcpy((void *)b, "PCM!", 4);
+        return 4;
+    case SYS_AUDIO_CLOSE:
+        return (a != 17 || b || c) ? -EBADF : 0;
     case SYS_AFFINITY_GET:
     case SYS_CPU:
         return (a || b || c) ? -EINVAL : (number == SYS_CPU ? 3 : (i64)affinity);
@@ -154,6 +166,13 @@ int main(void) {
     assert(wolf_affinity() == 0xffff && wolf_cpu() == 3);
     assert(wolf_set_affinity(0x6) == 0 && wolf_affinity() == 0x6);
     assert(wolf_set_affinity(0) == -EINVAL && wolf_affinity() == 0x6);
+    /* Audio calls preserve byte lengths, pointers, format and errno. */
+    char pcm[4] = {0};
+    assert(wolf_audio_status() == (AUDIO_MUTED | 35));
+    assert(wolf_audio_open(0) == -ENODEV && wolf_audio_open(1) == -EACCES);
+    assert(wolf_audio_write(17, pcm, 4) == 4);
+    assert(wolf_audio_read(18, pcm, 4) == 4 && !memcmp(pcm, "PCM!", 4));
+    assert(wolf_audio_close(17) == 0 && wolf_audio_close(18) == -EBADF);
     const char *ok = "c_sdk: all tests passed\n";
     write(1, ok, strlen(ok));
     return 0;
