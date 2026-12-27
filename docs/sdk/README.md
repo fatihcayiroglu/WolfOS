@@ -66,7 +66,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 21 | GETPID | none | the process id |
 | 22 | TICKS | none | 100 Hz clock ticks |
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
-| 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
+| 24 | CREATE | name, length | descriptor for `data/PROGRAM/name`; a folder in the name must be there |
 | 25 | WRITE | fd, buffer, count | bytes taken, at most 4096; 4 MiB a file (ADR-0440) |
 | 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
 | 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
@@ -96,6 +96,10 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 74 | SPAWN | command, length 2 to 192 | the child's pid; the command is a built-in program or `apps/NAME.elf` and its arguments, each ended by a NUL (ADR-0439) |
 | 75 | WAIT | child or 0 for any, ticks 0 to 1000 | pid << 32 \| exit status (32 bits), told once; 0 if none ended; -ECHILD |
 | 76 | KILL | child | 0; -ECHILD |
+| 77 | REMOVE | name, length | 0; a file, or an empty folder, in `data/PROGRAM/` (ADR-0442) |
+| 78 | RENAME | name, length \| new length << 16, new name | 0; both in `data/PROGRAM/`; a file at the new name is replaced in the same transaction |
+| 79 | MAKE_FOLDER | name, length | 0; in `data/PROGRAM/` |
+| 80 | FILE_INFO | path, length, record | 0; the record is the size (u64) and bits (u64): 1 a folder, 2 this program may change it |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |

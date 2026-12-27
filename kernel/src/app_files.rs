@@ -15,8 +15,9 @@
 //! opens a new version of one file there, WRITE (25: descriptor, buffer,
 //! count) adds to it, and CLOSE saves the whole file in one WolfFS
 //! transaction, so the old version stays until the new one is complete.
-//! Nothing removes or renames a file. Paths are relative to the volume's
-//! root (to the program's folder for CREATE); `.` and `..` are refused, so
+//! REMOVE, RENAME and MAKE_FOLDER change what is in that folder, and
+//! FILE_INFO describes one entry (ADR-0442). Paths are relative to the volume's
+//! root (to the program's folder for the calls that change it); `.` and `..` are refused, so
 //! a program cannot name anything outside. Each process has its own
 //! descriptors. Readers hold an immutable open-time snapshot, and only one
 //! writer may stage each path. A descriptor of another process, or one already closed
@@ -36,6 +37,23 @@ pub const SYS_SEEK: u64 = 26;
 /// after it, as many whole lines as fit `LIST_BYTES`; the bytes written
 /// (ADR-0354). The path `/` is the volume's root.
 pub const SYS_LIST: u64 = 27;
+/// REMOVE (77: name, length): the file, or the empty folder, of that name
+/// in the program's own folder (ADR-0442).
+pub const SYS_REMOVE: u64 = 77;
+/// RENAME (78: name, length | new length << 16, new name): both in the
+/// program's own folder. A file already there is replaced, in the same
+/// transaction, so a reader finds the old one or the new one.
+pub const SYS_RENAME: u64 = 78;
+/// MAKE_FOLDER (79: name, length): in the program's own folder.
+pub const SYS_MAKE_FOLDER: u64 = 79;
+/// FILE_INFO (80: path, length, 16-byte record): the size (u64), then
+/// `INFO_FOLDER` and `INFO_OWN` bits (u64).
+pub const SYS_FILE_INFO: u64 = 80;
+pub const INFO_BYTES: usize = 16;
+/// It is a folder; its size is 0.
+pub const INFO_FOLDER: u64 = 1;
+/// It is in the program's own folder, where the program may change it.
+pub const INFO_OWN: u64 = 2;
 /// The buffer LIST fills.
 pub const LIST_BYTES: usize = 256;
 /// The largest file a program reads or writes (ADR-0440).
@@ -58,12 +76,14 @@ pub const ENOMEM: u64 = (-12i64) as u64;
 pub const EACCES: u64 = (-13i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
 pub const EBUSY: u64 = (-16i64) as u64;
+pub const EEXIST: u64 = (-17i64) as u64;
 pub const EISDIR: u64 = (-21i64) as u64;
 pub const EINVAL: u64 = (-22i64) as u64;
 pub const EMFILE: u64 = (-24i64) as u64;
 pub const EFBIG: u64 = (-27i64) as u64;
 pub const ENOSPC: u64 = (-28i64) as u64;
 pub const ENOSYS: u64 = (-38i64) as u64;
+pub const ENOTEMPTY: u64 = (-39i64) as u64;
 
 /// A process's memory, reached by its own page tables.
 pub trait UserMemory {
@@ -86,6 +106,12 @@ pub enum Fail {
     Io,
     /// No room left on the volume.
     Full,
+    /// The name is taken.
+    Exists,
+    /// A folder that still holds something.
+    NotEmpty,
+    /// A folder cannot go into itself, or too deep.
+    BadPlace,
 }
 
 #[path = "desktop_vfs.rs"]
@@ -102,6 +128,13 @@ pub trait Store {
     /// Each entry of the folder at `path` (`""` is the root), in the
     /// order WolfFiles shows them: its name and whether it is a folder.
     fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), Fail>;
+    /// Remove the file or empty folder at `path`, in one transaction.
+    fn remove(&mut self, path: &str) -> Result<(), Fail>;
+    /// Give `from` the path `to`, in one transaction; a file there is
+    /// replaced by a file.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail>;
+    /// The size of what is at `path`, and whether it is a folder.
+    fn info(&mut self, path: &str) -> Result<(u64, bool), Fail>;
 }
 
 #[derive(Clone, Copy)]
@@ -131,10 +164,21 @@ impl Open {
 /// A complete canonical WolfFS path within the volume.
 pub const PATH_BYTES: usize = wolfos_model::vfs_path::WOLF_PATH_BYTES;
 
-/// A file a program saved, for the desktop to report.
+/// What a program did to an entry of its folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Did {
+    Saved,
+    Removed,
+    /// The path is the new one.
+    Renamed,
+    MadeFolder,
+}
+
+/// A change a program made to the volume, for the desktop to report.
 #[derive(Clone, Copy)]
 pub struct Saved {
     pub pid: u64,
+    pub did: Did,
     pub bytes: usize,
     path: [u8; PATH_BYTES],
     len: usize,
@@ -196,6 +240,24 @@ fn pieces(start: usize, len: usize) -> impl Iterator<Item = (usize, usize, usize
     })
 }
 
+/// A path in a program's own folder.
+struct OwnPath {
+    bytes: [u8; PATH_BYTES],
+    len: usize,
+    /// The bytes of it that name the program's folder.
+    folder: usize,
+}
+
+impl OwnPath {
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+
+    fn program(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.folder]).unwrap_or("")
+    }
+}
+
 /// How many confined processes there can be at once.
 pub const CONFINED: usize = 16;
 
@@ -233,7 +295,7 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         pid != 0 && self.confined.contains(&pid)
     }
 
-    /// The file the last CLOSE saved, once.
+    /// What the last call changed on the volume, once.
     pub fn take_saved(&mut self) -> Option<Saved> {
         self.saved.take()
     }
@@ -255,7 +317,11 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         match number {
             SYS_OPEN => self.open(pid, own, args, memory, store, scratch),
             SYS_READ => self.read(pid, args, memory),
-            SYS_CREATE => self.create(pid, program, args, memory),
+            SYS_CREATE => self.create(pid, program, args, memory, store),
+            SYS_REMOVE | SYS_RENAME | SYS_MAKE_FOLDER => {
+                self.change(pid, program, number, args, memory, store).err().unwrap_or(0)
+            }
+            SYS_FILE_INFO => Self::info(own, program, args, memory, store),
             SYS_WRITE => self.write(pid, args, memory),
             SYS_SEEK => self.seek(pid, args),
             SYS_LIST => Self::list(own, args, memory, store),
@@ -321,7 +387,7 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         self.release(slot);
         match result {
             Ok(()) => {
-                self.saved = Some(Saved { pid: open.pid, bytes: open.offset, path: open.path, len: open.len });
+                self.saved = Some(Saved { pid: open.pid, did: Did::Saved, bytes: open.offset, path: open.path, len: open.len });
                 0
             }
             Err(fail) => errno(fail),
@@ -399,36 +465,131 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         self.add(slot, open, name)
     }
 
-    /// A new version of `data/PROGRAM/NAME`: one file name, no folders.
-    fn create(&mut self, pid: u64, program: &str, [addr, len, zero]: [u64; 3], memory: &mut dyn UserMemory) -> u64 {
-        if zero != 0 {
-            return EINVAL;
+    /// The path of the `len`-byte name at `addr` in `program`'s own folder,
+    /// `data/PROGRAM/NAME`. The name may have folders in it (ADR-0442).
+    fn own_path(program: &str, addr: u64, len: u64, memory: &mut dyn UserMemory) -> Result<OwnPath, u64> {
+        let mut raw = [0u8; MAX_PATH];
+        let len = Self::path_arg(memory, addr, len, &mut raw)?;
+        let name = inside(&raw[..len]).ok_or(EINVAL)?;
+        // Never from the root, which would look like another folder's path.
+        if raw.starts_with(b"/") || inside(program.as_bytes()).is_none_or(|p| p.contains('/')) {
+            return Err(EACCES);
         }
+        let mut path = OwnPath { bytes: [0; PATH_BYTES], len: 0, folder: DATA.len() + 1 + program.len() };
+        for part in [DATA, "/", program, "/", name] {
+            path.bytes.get_mut(path.len..path.len + part.len()).ok_or(EINVAL)?.copy_from_slice(part.as_bytes());
+            path.len += part.len();
+        }
+        // Not deeper than the volume takes.
+        inside(path.as_str().as_bytes()).ok_or(EINVAL)?;
+        Ok(path)
+    }
+
+    /// REMOVE, RENAME and MAKE_FOLDER.
+    fn change(
+        &mut self,
+        pid: u64,
+        program: &str,
+        number: u64,
+        [addr, len, third]: [u64; 3],
+        memory: &mut dyn UserMemory,
+        store: &mut dyn Store,
+    ) -> Result<(), u64> {
+        let renames = number == SYS_RENAME;
+        if (!renames && third != 0) || len >> 32 != 0 {
+            return Err(EINVAL);
+        }
+        let first = if renames { len & 0xffff } else { len };
+        let path = Self::own_path(program, addr, first, memory)?;
+        let (did, now) = match number {
+            SYS_REMOVE => {
+                self.not_being_written(path.as_str())?;
+                store.remove(path.as_str()).map_err(errno)?;
+                (Did::Removed, path)
+            }
+            SYS_RENAME => {
+                let to = Self::own_path(program, third, len >> 16, memory)?;
+                self.not_being_written(path.as_str())?;
+                self.not_being_written(to.as_str())?;
+                store.rename(path.as_str(), to.as_str()).map_err(errno)?;
+                (Did::Renamed, to)
+            }
+            _ => {
+                if store.info(path.as_str()).is_ok() {
+                    return Err(EEXIST);
+                }
+                store
+                    .make_folder(DATA)
+                    .and_then(|()| store.make_folder(path.program()))
+                    .and_then(|()| store.make_folder(path.as_str()))
+                    .map_err(errno)?;
+                (Did::MadeFolder, path)
+            }
+        };
+        self.saved = Some(Saved { pid, did, bytes: 0, path: now.bytes, len: now.len });
+        Ok(())
+    }
+
+    /// EBUSY while a file being written is at `path` or below it: its CLOSE
+    /// would bring back what was removed or moved.
+    fn not_being_written(&self, path: &str) -> Result<(), u64> {
+        let within = |open: &Open| {
+            open.path().strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        match self.open.iter().flatten().any(|open| open.writer && within(open)) {
+            true => Err(EBUSY),
+            false => Ok(()),
+        }
+    }
+
+    fn info(
+        own: Option<&str>,
+        program: &str,
+        [addr, len, record]: [u64; 3],
+        memory: &mut dyn UserMemory,
+        store: &mut dyn Store,
+    ) -> u64 {
         let mut raw = [0u8; MAX_PATH];
         let len = match Self::path_arg(memory, addr, len, &mut raw) {
             Ok(len) => len,
             Err(errno) => return errno,
         };
-        let Some(name) = inside(&raw[..len]) else { return EINVAL };
-        // Only in its own folder: a name with a folder in it is refused.
-        if name.contains('/') || raw.starts_with(b"/") {
+        let Some(path) = inside(&raw[..len]) else { return EINVAL };
+        let mine = own_folder(path, program);
+        if own.is_some() && !mine {
             return EACCES;
         }
-        if inside(program.as_bytes()).map_or(true, |p| p.contains('/')) {
-            return EACCES;
-        }
-        let mut path = [0u8; PATH_BYTES];
-        let parts = [DATA, "/", program, "/", name];
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        if total > PATH_BYTES {
+        let (size, folder) = match store.info(path) {
+            Ok(info) => info,
+            Err(fail) => return errno(fail),
+        };
+        let bits = if folder { INFO_FOLDER } else { 0 } | if mine { INFO_OWN } else { 0 };
+        let mut out = [0u8; INFO_BYTES];
+        out[..8].copy_from_slice(&if folder { 0 } else { size }.to_le_bytes());
+        out[8..].copy_from_slice(&bits.to_le_bytes());
+        if memory.write(record, &out) { 0 } else { EFAULT }
+    }
+
+    /// A new version of `data/PROGRAM/NAME`.
+    fn create(&mut self, pid: u64, program: &str, [addr, len, zero]: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> u64 {
+        if zero != 0 {
             return EINVAL;
         }
-        let mut at = 0;
-        for part in parts {
-            path[at..at + part.len()].copy_from_slice(part.as_bytes());
-            at += part.len();
+        let own = match Self::own_path(program, addr, len, memory) {
+            Ok(path) => path,
+            Err(errno) => return errno,
+        };
+        let path = own.as_str();
+        // The program's own folder is made when the file is saved, a
+        // folder in it only by MAKE_FOLDER.
+        let folder = &path[..path.rfind('/').unwrap_or(0)];
+        if folder != own.program() {
+            match store.info(folder) {
+                Ok((_, true)) => {}
+                Ok((_, false)) => return ENOENT,
+                Err(fail) => return errno(fail),
+            }
         }
-        let path = core::str::from_utf8(&path[..at]).unwrap_or("");
         if self.open.iter().flatten().any(|open| open.writer && open.path() == path) {
             return EBUSY;
         }
@@ -596,6 +757,9 @@ fn errno(fail: Fail) -> u64 {
         Fail::TooLarge => EFBIG,
         Fail::Io => EIO,
         Fail::Full => ENOSPC,
+        Fail::Exists => EEXIST,
+        Fail::NotEmpty => ENOTEMPTY,
+        Fail::BadPlace => EINVAL,
     }
 }
 
@@ -700,6 +864,29 @@ mod tests {
             }
             self.files.insert(path.into(), data.to_vec());
             Ok(())
+        }
+        fn remove(&mut self, path: &str) -> Result<(), Fail> {
+            let below = format!("{path}/");
+            if self.folders.iter().chain(self.files.keys()).any(|p| p.starts_with(&below)) {
+                return Err(Fail::NotEmpty);
+            }
+            let had = self.folders.len();
+            self.folders.retain(|f| f != path);
+            (self.files.remove(path).is_some() || self.folders.len() < had).then_some(()).ok_or(Fail::NotFound)
+        }
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> {
+            if self.folders.iter().any(|f| f == to) {
+                return Err(Fail::Exists);
+            }
+            let data = self.files.remove(from).ok_or(Fail::NotFound)?;
+            self.files.insert(to.into(), data);
+            Ok(())
+        }
+        fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> {
+            if self.folders.iter().any(|f| f == path) {
+                return Ok((9, true));
+            }
+            self.files.get(path).map(|data| (data.len() as u64, false)).ok_or(Fail::NotFound)
         }
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), Fail> {
             if !path.is_empty() && !self.folders.iter().any(|f| f == path) {
@@ -987,11 +1174,84 @@ mod tests {
         let mut page = page_with("data/note/note.txt");
         let fd = call(&mut files, &mut store, 5, SYS_OPEN, [BASE, 18, 0], &mut page);
         assert_eq!(call(&mut files, &mut store, 5, SYS_READ, [fd, BASE + 2048, 64], &mut page), 11);
-        // Names with a folder, or out of it, are refused.
-        for (path, why) in [("docs/x.txt", EACCES), ("/x.txt", EACCES), ("../x.txt", EINVAL), ("..", EINVAL)] {
+        // Names with a folder that is not there, or out of its own, are refused.
+        for (path, why) in [("docs/x.txt", ENOENT), ("note.txt/x", ENOENT), ("/x.txt", EACCES), ("../x.txt", EINVAL), ("..", EINVAL)] {
             let mut page = page_with(path);
             assert_eq!(call(&mut files, &mut store, 5, SYS_CREATE, [BASE, path.len() as u64, 0], &mut page), why, "{path}");
         }
+    }
+
+    #[test]
+    fn a_program_changes_only_its_own_folder() {
+        let (mut files, mut store) = (Small::new(), Files::seeded());
+        let name = |files: &mut Small, store: &mut Files, number, path: &str| {
+            call(files, store, 5, number, [BASE, path.len() as u64, 0], &mut page_with(path))
+        };
+        let rename = |files: &mut Small, store: &mut Files, from: &str, to: &str| {
+            let mut page = page_with(from);
+            page.0[300..300 + to.len()].copy_from_slice(to.as_bytes());
+            call(files, store, 5, SYS_RENAME, [BASE, (from.len() | to.len() << 16) as u64, BASE + 300], &mut page)
+        };
+        let done = |files: &mut Small| files.take_saved().map(|s| (s.did, s.path().to_string()));
+        assert_eq!(name(&mut files, &mut store, SYS_MAKE_FOLDER, "old"), 0);
+        assert_eq!(done(&mut files), Some((Did::MadeFolder, "data/note/old".into())));
+        assert_eq!(name(&mut files, &mut store, SYS_MAKE_FOLDER, "old"), EEXIST);
+        let fd = name(&mut files, &mut store, SYS_CREATE, "old/a");
+        // What is being written, and the folder it is in, stay in place.
+        assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "old/a"), EBUSY);
+        assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "old"), EBUSY);
+        assert_eq!(rename(&mut files, &mut store, "old", "new"), EBUSY);
+        assert_eq!(rename(&mut files, &mut store, "b", "old/a"), EBUSY);
+        assert_eq!(call(&mut files, &mut store, 5, SYS_CLOSE, [fd, 0, 0], &mut page_with("")), 0);
+        assert_eq!(done(&mut files), Some((Did::Saved, "data/note/old/a".into())));
+        assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "old"), ENOTEMPTY);
+        store.files.insert("data/note/b".into(), b"earlier".to_vec());
+        assert_eq!(rename(&mut files, &mut store, "old/a", "b"), 0);
+        assert_eq!(done(&mut files), Some((Did::Renamed, "data/note/b".into())));
+        assert_eq!(store.files["data/note/b"], b"");
+        assert_eq!(rename(&mut files, &mut store, "b", "old"), EEXIST);
+        assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "old"), 0);
+        assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "b"), 0);
+        assert_eq!(done(&mut files), Some((Did::Removed, "data/note/b".into())));
+        assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "b"), ENOENT);
+        // No name reaches another folder, not even the program's own as such.
+        let before = store.files.clone();
+        for number in [SYS_REMOVE, SYS_MAKE_FOLDER, SYS_CREATE] {
+            for (path, why) in [("/hello.txt", EACCES), ("/data/note", EACCES), ("../ls/x", EINVAL), (".", EINVAL), ("/", EINVAL)] {
+                assert_eq!(name(&mut files, &mut store, number, path), why, "{number} {path}");
+            }
+            assert_eq!(call(&mut files, &mut store, 5, number, [BASE, 1, 1], &mut page_with("x")), EINVAL);
+            assert_eq!(call(&mut files, &mut store, 5, number, [BASE, 0, 0], &mut page_with("x")), EINVAL);
+        }
+        assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "hello.txt"), ENOENT);
+        assert_eq!(rename(&mut files, &mut store, "/hello.txt", "x"), EACCES);
+        assert_eq!(rename(&mut files, &mut store, "x", "/hello.txt"), EACCES);
+        assert_eq!(rename(&mut files, &mut store, "x", ""), EINVAL);
+        assert_eq!(store.files, before);
+        assert!(done(&mut files).is_none());
+    }
+
+    #[test]
+    fn file_info_tells_size_kind_and_whose() {
+        let (mut files, mut store) = (Small::new(), Files::seeded());
+        store.folders.push("data/note".into());
+        store.files.insert("data/note/n".into(), b"12345".to_vec());
+        let mut info = |pid, path: &str, to: u64| {
+            let mut page = page_with(path);
+            let answer = call(&mut files, &mut store, pid, SYS_FILE_INFO, [BASE, path.len() as u64, to], &mut page);
+            let word = |at: usize| u64::from_le_bytes(page.0[at..at + 8].try_into().unwrap());
+            (answer, word(2048), word(2056))
+        };
+        assert_eq!(info(5, "docs/big.txt", BASE + 2048), (0, 600, 0));
+        assert_eq!(info(5, "docs", BASE + 2048), (0, 0, INFO_FOLDER));
+        assert_eq!(info(5, "data/note", BASE + 2048), (0, 0, INFO_FOLDER | INFO_OWN));
+        assert_eq!(info(5, "data/note/n", BASE + 2048), (0, 5, INFO_OWN));
+        assert_eq!(info(5, "nope", BASE + 2048), (ENOENT, 0, 0));
+        assert_eq!(info(5, "../x", BASE + 2048), (EINVAL, 0, 0));
+        assert_eq!(info(5, "hello.txt", BASE), (EFAULT, 0, 0));
+        files.confine(6).unwrap();
+        let mut page = page_with("hello.txt");
+        assert_eq!(call(&mut files, &mut store, 6, SYS_FILE_INFO, [BASE, 9, BASE + 2048], &mut page), EACCES);
     }
 
     #[test]

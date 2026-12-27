@@ -303,6 +303,15 @@ impl app_files::Store for DeskFiles<'_, '_> {
             other => fail(other),
         })
     }
+    fn remove(&mut self, path: &str) -> Result<(), app_files::Fail> {
+        self.0.remove_entry(path).map_err(fail)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), app_files::Fail> {
+        self.0.rename_entry(from, to).map_err(fail)
+    }
+    fn info(&mut self, path: &str) -> Result<(u64, bool), app_files::Fail> {
+        self.0.entry_info(path).ok_or(app_files::Fail::NotFound)
+    }
 }
 
 /// The desk's side of a program's window calls (ADR-0349).
@@ -364,6 +373,9 @@ fn fail(error: crate::wolf_files::Error) -> app_files::Fail {
         Error::IsADirectory => app_files::Fail::Folder,
         Error::BufferTooSmall => app_files::Fail::TooLarge,
         Error::ReadOnly => app_files::Fail::Permission,
+        Error::AlreadyExists => app_files::Fail::Exists,
+        Error::NotEmpty => app_files::Fail::NotEmpty,
+        Error::IntoItself => app_files::Fail::BadPlace,
         Error::NoSpace | Error::DirectoryFull | Error::TooFragmented => app_files::Fail::Full,
         _ => app_files::Fail::Io,
     }
@@ -741,12 +753,18 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
         );
         if let Some(saved) = files.take_saved() {
-            serial::write_fmt(format_args!(
-                "WOLFOS_APP_SAVED pid={} path={} bytes={}\n",
-                saved.pid,
-                saved.path(),
-                saved.bytes
-            ));
+            let (pid, path) = (saved.pid, saved.path());
+            let did = match saved.did {
+                app_files::Did::Saved => "",
+                app_files::Did::Removed => "removed",
+                app_files::Did::Renamed => "renamed",
+                app_files::Did::MadeFolder => "made_folder",
+            };
+            if did.is_empty() {
+                serial::write_fmt(format_args!("WOLFOS_APP_SAVED pid={pid} path={path} bytes={}\n", saved.bytes));
+            } else {
+                serial::write_fmt(format_args!("WOLFOS_APP_CHANGED pid={pid} did={did} path={path}\n"));
+            }
             if let Err(error) = desk.files_changed() {
                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=app_save reason={error}\n"));
             }
@@ -882,6 +900,9 @@ fn archive_error(error: app_files::Fail) -> wolf_files::Error {
         Fail::TooLarge => Error::BufferTooSmall,
         Fail::Io => Error::Io,
         Fail::Full => Error::NoSpace,
+        Fail::Exists => Error::AlreadyExists,
+        Fail::NotEmpty => Error::NotEmpty,
+        Fail::BadPlace => Error::IntoItself,
     }
 }
 

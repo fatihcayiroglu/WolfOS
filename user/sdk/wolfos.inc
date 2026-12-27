@@ -17,10 +17,14 @@
 
 // Files (ADR-0343, ADR-0345), answered by the desktop.
 .equ SYS_OPEN, 6           # (path, length) -> fd; read-only, volume-wide
-.equ SYS_READ, 7           # (fd, buffer, count) -> bytes, at most 256
+.equ SYS_READ, 7           # (fd, buffer, count) -> bytes, at most 4096
 .equ SYS_CLOSE, 8          # (fd) -> 0; saves a file being written
 .equ SYS_CREATE, 24        # (name, length) -> fd for data/PROGRAM/name
-.equ SYS_WRITE, 25         # (fd, buffer, count) -> bytes, at most 256
+.equ SYS_WRITE, 25         # (fd, buffer, count) -> bytes, at most 4096
+.equ SYS_REMOVE, 77        # (name, length) -> 0; in data/PROGRAM/ (ADR-0442)
+.equ SYS_RENAME, 78        # (name, length | new length << 16, new name) -> 0
+.equ SYS_MAKE_FOLDER, 79   # (name, length) -> 0
+.equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0
 
 // Processes and time (ADR-0341).
 .equ SYS_YIELD, 20         # () -> 0; the rest of the slice goes
@@ -190,6 +194,7 @@
 .equ EMFILE, -24
 .equ EFBIG, -27
 .equ ENOSPC, -28
+.equ ENOTEMPTY, -39
 .equ ENOSYS, -38
 
 // wolf_call NUMBER: the call, with its arguments already in RDI, RSI, RDX.

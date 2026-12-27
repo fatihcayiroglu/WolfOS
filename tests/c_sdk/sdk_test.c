@@ -25,6 +25,7 @@ static size_t command_len;
 static size_t audio_len, audio_at;
 static i64 audio_queued = 3;
 static int audio_calls, sleeps;
+static u64 named[4];
 
 i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     switch (number) {
@@ -100,6 +101,15 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         if (a != 0 || c != 0) return -EACCES;
         if (b == 0) return -EINVAL;
         affinity = b;
+        return 0;
+    case SYS_REMOVE:
+    case SYS_RENAME:
+    case SYS_MAKE_FOLDER:
+        named[0] = number, named[1] = a, named[2] = b, named[3] = c;
+        return 0;
+    case SYS_FILE_INFO:
+        if (b != 9 || memcmp((const char *)a, "docs/a.md", 9)) return -ENOENT;
+        *(struct wolf_info *)c = (struct wolf_info){ 1234, INFO_OWN };
         return 0;
     default:
         return -ENOSYS;
@@ -258,6 +268,18 @@ int main(void) {
     assert(!wolf_date_at(951782400, &d) && d.year == 2000 && d.month == 2 && d.day == 29 && d.weekday == 1);
     assert(!wolf_date_at(0, &d) && d.year == 1970 && d.month == 1 && d.day == 1 && d.weekday == 3);
     assert(wolf_date_at(-ENODEV, &d) == -EINVAL && wolf_date_at(253402300800, &d) == -EINVAL);
+    /* Files in the program's own folder (ADR-0442). */
+    const char *from = "old.txt", *to = "docs/new.txt";
+    assert(!wolf_rename(from, to) && named[0] == SYS_RENAME && named[1] == (u64)from && named[2] == (7 | 12 << 16) && named[3] == (u64)to);
+    assert(!wolf_remove(from) && named[0] == SYS_REMOVE && named[1] == (u64)from && named[2] == 7 && named[3] == 0);
+    assert(!wolf_make_folder("docs") && named[0] == SYS_MAKE_FOLDER && named[2] == 4 && named[3] == 0);
+    static char endless[65537];
+    memset(endless, 'x', 65536);
+    named[0] = 0;
+    assert(wolf_rename(endless, to) == -EINVAL && wolf_rename(from, endless) == -EINVAL && named[0] == 0);
+    struct wolf_info info;
+    assert(wolf_file_info("gone", &info) == -ENOENT);
+    assert(!wolf_file_info("docs/a.md", &info) && info.size == 1234 && info.bits == INFO_OWN);
     const char *ok = "c_sdk: all tests passed\n";
     write(1, ok, strlen(ok));
     return 0;

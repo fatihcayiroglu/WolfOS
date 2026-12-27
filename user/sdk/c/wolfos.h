@@ -33,13 +33,14 @@ enum {
     SYS_NET_STATUS = 68, SYS_NET_CONNECT = 69, SYS_NET_SEND = 70, SYS_NET_RECEIVE = 71, SYS_NET_CLOSE = 72,
     SYS_TIME = 73,
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
+    SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80,
 };
 
 enum {
     ENOENT = 2, EIO = 5, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12, EACCES = 13,
     EFAULT = 14, EBUSY = 16, EEXIST = 17, ENODEV = 19, EISDIR = 21, EINVAL = 22, EMFILE = 24,
     ENETDOWN = 100, ENETUNREACH = 101, ECONNRESET = 104, ETIMEDOUT = 110,
-    EFBIG = 27, ENOSPC = 28, ENOSYS = 38,
+    EFBIG = 27, ENOSPC = 28, ENOSYS = 38, ENOTEMPTY = 39,
 };
 
 enum { PROT_READ = 1, PROT_WRITE = 2 };
@@ -129,6 +130,18 @@ static inline i64 wolf_close(i64 fd) { return wolf_call(SYS_CLOSE, (u64)fd, 0, 0
 enum { SEEK_SET = 0, SEEK_CUR = 1, SEEK_END = 2 };
 /* A reader's new position (ADR-0354). */
 static inline i64 wolf_seek(i64 fd, i64 offset, int whence) { return wolf_call(SYS_SEEK, (u64)fd, (u64)offset, (u64)whence); }
+/* What is in the program's own folder, data/PROGRAM/ (ADR-0442); names are
+ * relative to it and may have folders in them. Each is one transaction. */
+i64 wolf_remove(const char *name);                    /* a file, or an empty folder */
+i64 wolf_rename(const char *from, const char *to);    /* a file at `to` is replaced */
+i64 wolf_make_folder(const char *name);
+struct wolf_info {
+    u64 size;                  /* 0 for a folder */
+    u64 bits;                  /* INFO_FOLDER, INFO_OWN */
+};
+enum { INFO_FOLDER = 1, INFO_OWN = 2 };
+/* About the file or folder at `path`, anywhere on the volume. */
+i64 wolf_file_info(const char *path, struct wolf_info *out);
 /* A folder's entries from the `first`-th on, a line each, a folder's
  * ending in '/', whole lines into a 256-byte buffer: the bytes written.
  * "/" is the volume's root (ADR-0354). */

@@ -1221,6 +1221,9 @@ pub mod desk {
 
     impl super::desktop_shell::Volume for ShellVolume<'_> {
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+                Fail::Exists => b"already_exists",
+                Fail::NotEmpty => b"not_empty",
+                Fail::BadPlace => b"into_itself",
             #[cfg(wolfos_desktop)]
             if self.system(path) {
                 return Self::boot().list(path, each).map_err(Self::boot_error);
@@ -1595,6 +1598,24 @@ pub mod desk {
         #[cfg(wolfos_desktop)]
         pub fn primary_entry_exists(&self, path: &str) -> bool {
             self.files.entry(path).is_some()
+        }
+
+        /// Remove a file or empty folder for a program (ADR-0442).
+        #[cfg(wolfos_desktop)]
+        pub fn remove_entry(&mut self, path: &str) -> Result<(), wolf_files::Error> {
+            self.files.remove(path)
+        }
+
+        /// Rename a file or folder for a program.
+        #[cfg(wolfos_desktop)]
+        pub fn rename_entry(&mut self, from: &str, to: &str) -> Result<(), wolf_files::Error> {
+            self.files.rename(from, to)
+        }
+
+        /// The size of what is at `path`, and whether it is a folder.
+        #[cfg(wolfos_desktop)]
+        pub fn entry_info(&self, path: &str) -> Option<(u64, bool)> {
+            self.files.entry(path).map(|entry| (entry.size, entry.is_dir()))
         }
 
         /// Whether `path` is a folder.
