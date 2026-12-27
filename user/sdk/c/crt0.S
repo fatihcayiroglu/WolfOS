@@ -22,6 +22,21 @@ _start:
     dec rdx
     jmp 1b
 2:
+    # A stack of 16 pages with a guard page below it (ADR-0438) in place
+    # of the one page a program starts on, if there is memory for it.
+    mov r12, rdi
+    mov r13, rsi
+    mov eax, 40                 # SYS_MEM_MAP
+    mov edi, 16
+    mov esi, 3                  # PROT_READ | PROT_WRITE
+    xor edx, edx
+    int 0x80
+    test rax, rax
+    jle 3f
+    lea rsp, [rax + 16 * 4096]
+3:
+    mov rdi, r12
+    mov rsi, r13
     xor ebp, ebp
     and rsp, -16
     call main

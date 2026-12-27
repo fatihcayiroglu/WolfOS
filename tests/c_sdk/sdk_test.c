@@ -14,12 +14,14 @@ static void fail(const char *what, int line) {
 }
 #define assert(x) ((x) ? (void)0 : fail(#x, __LINE__))
 
-static _Alignas(4096) u8 pool[64 * 4096];
+static _Alignas(4096) u8 pool[2048 * 4096];
 static int pages_used, maps, unmaps;
 static char out[256];
 static int out_len;
 static u64 affinity = 0xffff;
 static u8 audio_bytes[4096];
+static char command[192];
+static size_t command_len;
 static size_t audio_len, audio_at;
 static i64 audio_queued = 3;
 static int audio_calls, sleeps;
@@ -27,11 +29,17 @@ static int audio_calls, sleeps;
 i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     switch (number) {
     case SYS_MEM_MAP:
-        if (b != (PROT_READ | PROT_WRITE) || a == 0 || a > 32 || pages_used + (int)a > 64) return -ENOMEM;
+        if (b != (PROT_READ | PROT_WRITE) || a == 0 || a > 1024 || pages_used + (int)a > 2048) return -ENOMEM;
         maps++;
         pages_used += (int)a;
         memset(pool + (pages_used - (int)a) * 4096, 0, a * 4096);
         return (i64)(pool + (pages_used - (int)a) * 4096);
+    case SYS_SPAWN:
+        memcpy(command, (const void *)a, b);
+        command_len = b;
+        return c ? -EINVAL : 7;
+    case SYS_WAIT:
+        return a == 7 ? (i64)(7UL << 32 | (u32)-9) : a == 8 ? 0 : -ECHILD;
     case SYS_MEM_UNMAP:
         unmaps++;
         return 0;
@@ -129,7 +137,34 @@ int main(void) {
     assert(big);
     free(big);
     assert(unmaps == before + 1);
-    assert(!malloc(40 * 4096));
+    assert(!malloc(1024 * 4096));
+    big = malloc(1024 * 4096 - 16);
+    assert(big);
+    free(big);
+    /* Many small blocks: 1.5 MiB of them, each its own. */
+    static u8 *many[1536];
+    for (int i = 0; i < 1536; i++) {
+        many[i] = malloc(1000);
+        assert(many[i]);
+        memset(many[i], i, 1000);
+    }
+    for (int i = 0; i < 1536; i++) {
+        assert(many[i][0] == (u8)i && many[i][999] == (u8)i);
+        free(many[i]);
+    }
+
+    /* A command is its words, each with its NUL; a wait's answer. */
+    const char *const words[] = { "reader", "a b", "c" };
+    assert(wolf_spawn(3, words) == 7);
+    assert(command_len == 13 && !memcmp(command, "reader\0a b\0c", 13));
+    static char longest[193];
+    memset(longest, 'x', 191);
+    const char *const one[] = { longest, "" };
+    assert(wolf_spawn(1, one) == 7 && command_len == 192);
+    assert(wolf_spawn(2, one) == -EINVAL);
+    int status = 1;
+    assert(wolf_wait(8, 0, &status) == 0 && wolf_wait(9, 0, &status) == -ECHILD && status == 1);
+    assert(wolf_wait(7, 0, &status) == 7 && status == -9 && wolf_wait(7, 0, 0) == 7);
 
     /* Strings. */
     char s[32] = "ab";

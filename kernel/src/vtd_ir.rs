@@ -138,7 +138,7 @@ pub const VTD_INV_DESC_WAIT_SW: u64 = 1 << 5;
 /// quadword must be zero).
 #[cfg(test)]
 pub const VTD_INV_DESC_CC_G: u64 = 3 << 4;
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub const VTD_INV_DESC_CC_GLOBAL: u64 = 1 << 4;
 /// Device-selective granularity (`VTD_INV_DESC_CC_DEVICE`, 11b at 5:4),
 /// with the domain id at 31:16 (`VTD_INV_DESC_CC_DID`), the source id
@@ -387,7 +387,7 @@ pub const fn vtd_iec_indexed(index: u16, mask_log2: u8) -> Result<[u64; 2], VtdI
 }
 
 /// Global context-cache invalidation descriptor.
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub const fn vtd_cc_global() -> [u64; 2] {
     [VTD_INV_DESC_CC | VTD_INV_DESC_CC_GLOBAL, 0]
 }

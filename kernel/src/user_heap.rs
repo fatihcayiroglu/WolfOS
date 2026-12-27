@@ -1,16 +1,18 @@
 //! Memory a desktop program asks for at run time (ADR-0350): map, unmap
 //! and protect pages in a heap window of its own address space.
 //!
-//! - The window is one page table (2 MiB) at `WINDOW_OFFSET` inside the
-//!   1 GiB its image lives in, hung from the image's own page directory
-//!   only if that entry is free. The image, its stack and the kernel half
-//!   are never touched.
+//! - The window is `TABLES` page tables (2 MiB each, ADR-0438) at
+//!   `WINDOW_OFFSET` inside the 1 GiB its image lives in. A table is hung
+//!   from the image's own page directory when its first page is mapped,
+//!   and only if that entry is free. The image, its stack and the kernel
+//!   half are never touched.
 //! - Every heap page is fresh, zeroed, user, never executable (NX), and
 //!   writable only while the program asks for it: W^X always holds.
 //! - A region always has an unmapped guard page on each side, so running
 //!   off its end faults instead of reaching the next region.
-//! - A process has at most `QUOTA` pages; the frames are recorded here,
-//!   not read back from the tables, and all go back when it ends.
+//! - A process has at most `QUOTA` pages. The frames are recorded beside
+//!   each table, in a frame no page table names, and never read back from
+//!   the tables; all go back when it ends.
 //!
 //! - Pages of a shared region (ADR-0357) may be attached into the window:
 //!   they count against the quota and are guarded like any region, but
@@ -21,15 +23,17 @@
 //! caller changes tables only while the process is not running; its next
 //! CR3 load flushes every translation (PCID off, user leaves not global).
 
-/// Pages one window holds: one page table.
-pub const WINDOW_PAGES: usize = 512;
+const ENTRIES: usize = 512;
+/// Page tables of one window, and the pages they hold (16 MiB).
+pub const TABLES: usize = 8;
+pub const WINDOW_PAGES: usize = TABLES * ENTRIES;
 /// Where the window starts in the image's 1 GiB: page directory entry 8.
 pub const WINDOW_INDEX: usize = 8;
 pub const WINDOW_OFFSET: u64 = (WINDOW_INDEX as u64) << 21;
-/// Pages a process may have mapped at once (256 KiB).
-pub const QUOTA: usize = 64;
-/// The most one call maps.
-pub const MAX_MAP: usize = 32;
+/// Pages a process may have mapped at once (8 MiB).
+pub const QUOTA: usize = 2048;
+/// The most one call maps (4 MiB).
+pub const MAX_MAP: usize = 1024;
 
 const PAGE: u64 = 4096;
 const PRESENT: u64 = 1;
@@ -59,7 +63,7 @@ pub enum Fail {
     Invalid,
     /// Over the quota, no room in the window, or no free frame.
     NoMemory,
-    /// The image already uses the window's page directory entry.
+    /// The image already uses one of the window's page directory entries.
     Busy,
 }
 
@@ -72,18 +76,50 @@ pub trait Frames {
     fn write(&mut self, table: u64, index: usize, entry: u64);
 }
 
+/// A bit for each page of the window.
+#[derive(Clone, Copy, Debug)]
+struct Bits([u64; WINDOW_PAGES / 64]);
+
+impl Bits {
+    const NONE: Self = Self([0; WINDOW_PAGES / 64]);
+
+    fn has(&self, at: usize) -> bool {
+        self.0[at / 64] & (1 << (at % 64)) != 0
+    }
+
+    fn set(&mut self, at: usize, on: bool) {
+        if on {
+            self.0[at / 64] |= 1 << (at % 64);
+        } else {
+            self.0[at / 64] &= !(1 << (at % 64));
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+}
+
+/// One of the window's page tables, 0 until a page in it is mapped, and
+/// the frame that records which frame is behind each of its entries.
+#[derive(Clone, Copy, Debug)]
+struct Table {
+    frame: u64,
+    record: u64,
+}
+
 /// One process's heap.
 #[derive(Clone, Copy, Debug)]
 pub struct Heap {
     /// The page directory the window hangs from, and the image's 1 GiB.
     directory: u64,
     base: u64,
-    /// The window's page table, once a page was mapped.
-    table: u64,
-    /// The frame behind each window page, 0 if none.
-    pages: [u64; WINDOW_PAGES],
-    /// Which window pages are borrowed from a shared region, a bit each.
-    borrowed: [u64; WINDOW_PAGES / 64],
+    tables: [Table; TABLES],
+    /// Which window pages are mapped, and which of those are borrowed
+    /// from a shared region.
+    used: Bits,
+    borrowed: Bits,
+    /// How many, borrowed ones too.
     mapped: usize,
 }
 
@@ -91,21 +127,26 @@ impl Heap {
     /// A heap for a process whose image's page directory is `directory`
     /// and whose image starts at `image` (any address in its 1 GiB).
     pub const fn new(directory: u64, image: u64) -> Self {
-        Self { directory, base: (image & !((1 << 30) - 1)) + WINDOW_OFFSET, table: 0, pages: [0; WINDOW_PAGES], borrowed: [0; WINDOW_PAGES / 64], mapped: 0 }
+        Self {
+            directory,
+            base: (image & !((1 << 30) - 1)) + WINDOW_OFFSET,
+            tables: [Table { frame: 0, record: 0 }; TABLES],
+            used: Bits::NONE,
+            borrowed: Bits::NONE,
+            mapped: 0,
+        }
     }
 
-    pub const fn mapped(&self) -> usize {
-        self.mapped
+    /// Frames this heap holds: its pages, its tables and their records.
+    pub fn held(&self) -> usize {
+        self.mapped + 2 * self.tables.iter().filter(|t| t.frame != 0).count()
     }
 
-    /// The window's table, if there is one: the kernel's copies may walk it.
-    pub const fn table(&self) -> Option<u64> {
-        if self.table == 0 { None } else { Some(self.table) }
-    }
-
-    /// Whether `frame` is one of this heap's pages.
-    pub fn owns(&self, frame: u64) -> bool {
-        frame != 0 && self.pages.contains(&frame)
+    /// Where the frame behind the entry at physical address `entry` is
+    /// recorded, if that entry is in one of the window's tables.
+    pub fn record_of(&self, entry: u64) -> Option<(u64, usize)> {
+        let table = self.tables.iter().find(|t| t.frame != 0 && t.frame == entry & !(PAGE - 1))?;
+        Some((table.record, (entry % PAGE / 8) as usize))
     }
 
     /// Map `count` fresh zeroed pages with `prot`: their first address.
@@ -122,47 +163,61 @@ impl Heap {
                 self.unmap_pages(frames, first, at - first);
                 return Err(Fail::NoMemory);
             };
-            self.pages[at] = frame;
-            self.mapped += 1;
-            frames.write(self.table, at, frame | leaf);
+            self.put(frames, at, frame, leaf);
         }
         Ok(self.base + first as u64 * PAGE)
     }
 
+    /// Window page `at` is `frame` from now on.
+    fn put(&mut self, frames: &mut dyn Frames, at: usize, frame: u64, leaf: u64) {
+        let table = self.tables[at / ENTRIES];
+        frames.write(table.record, at % ENTRIES, frame);
+        frames.write(table.frame, at % ENTRIES, frame | leaf);
+        self.used.set(at, true);
+        self.mapped += 1;
+    }
+
     /// Where `count` pages fit: a free run with a free page on each side
-    /// (or the window's edge), within the quota, with the window's table
+    /// (or the window's edge), within the quota, with the tables it needs
     /// in place.
     fn room(&mut self, frames: &mut dyn Frames, count: usize) -> Result<usize, Fail> {
         if self.mapped + count > QUOTA {
             return Err(Fail::NoMemory);
         }
-        let free = |i: usize| self.pages[i] == 0;
-        let first = (0..=WINDOW_PAGES - count)
-            .find(|&at| {
-                (at..at + count).all(free) && (at == 0 || free(at - 1)) && (at + count == WINDOW_PAGES || free(at + count))
-            })
-            .ok_or(Fail::NoMemory)?;
-        if self.table == 0 {
-            if frames.read(self.directory, WINDOW_INDEX) != 0 {
-                return Err(Fail::Busy);
+        let mut first = 0;
+        let mut at = 0;
+        // `first..at` is free; it starts at the window or after a guard.
+        while at < (first + count + 1).min(WINDOW_PAGES) {
+            if self.used.has(at) {
+                first = at + 2;
             }
-            let table = frames.allocate().ok_or(Fail::NoMemory)?;
-            frames.write(self.directory, WINDOW_INDEX, table | PRESENT | WRITE | USER);
-            self.table = table;
+            at += 1;
+        }
+        if first + count > WINDOW_PAGES {
+            return Err(Fail::NoMemory);
+        }
+        for i in first / ENTRIES..=(first + count - 1) / ENTRIES {
+            self.add_table(frames, i)?;
         }
         Ok(first)
     }
 
-    fn is_borrowed(&self, at: usize) -> bool {
-        self.borrowed[at / 64] & (1 << (at % 64)) != 0
-    }
-
-    fn set_borrowed(&mut self, at: usize, on: bool) {
-        if on {
-            self.borrowed[at / 64] |= 1 << (at % 64);
-        } else {
-            self.borrowed[at / 64] &= !(1 << (at % 64));
+    /// Hang the window's table `i` from the directory, if it isn't yet.
+    fn add_table(&mut self, frames: &mut dyn Frames, i: usize) -> Result<(), Fail> {
+        if self.tables[i].frame != 0 {
+            return Ok(());
         }
+        if frames.read(self.directory, WINDOW_INDEX + i) != 0 {
+            return Err(Fail::Busy);
+        }
+        let record = frames.allocate().ok_or(Fail::NoMemory)?;
+        let Some(frame) = frames.allocate() else {
+            frames.free(record);
+            return Err(Fail::NoMemory);
+        };
+        frames.write(self.directory, WINDOW_INDEX + i, frame | PRESENT | WRITE | USER);
+        self.tables[i] = Table { frame, record };
+        Ok(())
     }
 
     /// Attach a shared region's `shared` frames with `prot`: their first
@@ -175,10 +230,8 @@ impl Heap {
         }
         let first = self.room(frames, count)?;
         for (at, &frame) in (first..first + count).zip(shared) {
-            self.pages[at] = frame;
-            self.set_borrowed(at, true);
-            self.mapped += 1;
-            frames.write(self.table, at, frame | leaf);
+            self.put(frames, at, frame, leaf);
+            self.borrowed.set(at, true);
         }
         Ok(self.base + first as u64 * PAGE)
     }
@@ -202,23 +255,25 @@ impl Heap {
         let leaf = leaf_flags(prot)?;
         let (first, count) = self.mapped_range(addr, count)?;
         for at in first..first + count {
-            frames.write(self.table, at, self.pages[at] | leaf);
+            let table = self.tables[at / ENTRIES];
+            let frame = frames.read(table.record, at % ENTRIES);
+            frames.write(table.frame, at % ENTRIES, frame | leaf);
         }
         Ok(())
     }
 
-    /// The process ended: every page and the table go back, and the
-    /// directory entry is cleared. How many frames were freed.
+    /// The process ended: every page, table and record goes back, and the
+    /// directory entries are cleared. How many frames were freed.
     pub fn release(&mut self, frames: &mut dyn Frames) -> usize {
-        let pages = self.mapped - (0..WINDOW_PAGES).filter(|&at| self.is_borrowed(at)).count();
+        let freed = self.held() - self.borrowed.count();
         self.unmap_pages(frames, 0, WINDOW_PAGES);
-        if self.table == 0 {
-            return pages;
+        for (i, table) in self.tables.iter_mut().enumerate().filter(|(_, t)| t.frame != 0) {
+            frames.write(self.directory, WINDOW_INDEX + i, 0);
+            frames.free(table.frame);
+            frames.free(table.record);
+            *table = Table { frame: 0, record: 0 };
         }
-        frames.write(self.directory, WINDOW_INDEX, 0);
-        frames.free(self.table);
-        self.table = 0;
-        pages + 1
+        freed
     }
 
     /// The program's own mapped pages from `addr`: never borrowed ones.
@@ -234,7 +289,7 @@ impl Heap {
         let first = (offset / PAGE) as usize;
         let count = count as usize;
         if first + count > WINDOW_PAGES
-            || !(first..first + count).all(|at| self.pages[at] != 0 && self.is_borrowed(at) == borrowed)
+            || !(first..first + count).all(|at| self.used.has(at) && self.borrowed.has(at) == borrowed)
         {
             return Err(Fail::Invalid);
         }
@@ -243,16 +298,19 @@ impl Heap {
 
     fn unmap_pages(&mut self, frames: &mut dyn Frames, first: usize, count: usize) {
         for at in first..first + count {
-            let frame = core::mem::take(&mut self.pages[at]);
-            if frame != 0 {
-                frames.write(self.table, at, 0);
-                if self.is_borrowed(at) {
-                    self.set_borrowed(at, false);
-                } else {
-                    frames.free(frame);
-                }
-                self.mapped -= 1;
+            if !self.used.has(at) {
+                continue;
             }
+            let table = self.tables[at / ENTRIES];
+            let frame = frames.read(table.record, at % ENTRIES);
+            frames.write(table.frame, at % ENTRIES, 0);
+            frames.write(table.record, at % ENTRIES, 0);
+            if !self.borrowed.has(at) {
+                frames.free(frame);
+            }
+            self.used.set(at, false);
+            self.borrowed.set(at, false);
+            self.mapped -= 1;
         }
     }
 }
@@ -338,12 +396,13 @@ mod tests {
         let mut heap = Heap::new(DIRECTORY, IMAGE);
         let a = heap.map(&mut m, 2, PROT_READ | PROT_WRITE).unwrap();
         assert_eq!(a, BASE);
-        let table = heap.table().unwrap();
+        let table = heap.tables[0].frame;
         assert_eq!(m.read(DIRECTORY, WINDOW_INDEX), table | PRESENT | WRITE | USER);
         for at in 0..2 {
             let entry = m.read(table, at);
             assert_eq!(entry & !ADDRESS, PRESENT | USER | WRITE | NX);
-            assert!(heap.owns(frame_of(entry)));
+            let (record, index) = heap.record_of(table + at as u64 * 8).unwrap();
+            assert_eq!(m.read(record, index), frame_of(entry));
         }
         // Read-only, then back.
         heap.protect(&mut m, a + PAGE, 1, PROT_READ).unwrap();
@@ -355,7 +414,7 @@ mod tests {
             assert_eq!(heap.map(&mut m, 1, prot), Err(Fail::Invalid));
             assert_eq!(heap.protect(&mut m, a, 1, prot), Err(Fail::Invalid));
         }
-        assert_eq!(heap.mapped(), 2);
+        assert_eq!(heap.mapped, 2);
     }
 
     #[test]
@@ -365,7 +424,7 @@ mod tests {
         let a = heap.map(&mut m, 3, PROT_READ | PROT_WRITE).unwrap();
         let b = heap.map(&mut m, 1, PROT_READ).unwrap();
         assert_eq!(b, a + 4 * PAGE);
-        let table = heap.table().unwrap();
+        let table = heap.tables[0].frame;
         assert_eq!(m.read(table, 3), 0, "the guard page stays unmapped");
         // Freeing the first region lets a smaller one in, still guarded.
         heap.unmap(&mut m, a, 3).unwrap();
@@ -392,20 +451,25 @@ mod tests {
 
     #[test]
     fn the_quota_and_running_out_of_frames_leave_nothing_behind() {
-        let mut m = memory(1000);
+        let mut m = memory(QUOTA + 100);
         let mut heap = Heap::new(DIRECTORY, IMAGE);
-        heap.map(&mut m, 32, PROT_READ).unwrap();
-        heap.map(&mut m, 31, PROT_READ).unwrap();
+        heap.map(&mut m, MAX_MAP as u64, PROT_READ).unwrap();
+        heap.map(&mut m, MAX_MAP as u64 - 1, PROT_READ).unwrap();
         assert_eq!(heap.map(&mut m, 2, PROT_READ), Err(Fail::NoMemory));
-        assert_eq!(heap.mapped(), 63);
-        // The table and four pages only: the fifth page fails and the
-        // call's four go back.
-        let mut m = memory(5);
+        assert_eq!(heap.mapped, QUOTA - 1);
+        assert_eq!(heap.held(), m.live.len());
+        // The table, its record and four pages only: the fifth page fails
+        // and the call's four go back.
+        let mut m = memory(6);
         let mut heap = Heap::new(DIRECTORY, IMAGE);
         assert_eq!(heap.map(&mut m, 5, PROT_READ), Err(Fail::NoMemory));
-        assert_eq!(heap.mapped(), 0);
-        assert_eq!(m.live.len(), 1, "only the table stays");
-        assert_eq!(heap.release(&mut m), 1);
+        assert_eq!(heap.mapped, 0);
+        assert_eq!(m.live.len(), 2, "only the table and its record stay");
+        assert_eq!(heap.release(&mut m), 2);
+        assert!(m.live.is_empty());
+        // No frame for the table itself: its record goes back at once.
+        let mut m = memory(1);
+        assert_eq!(heap.map(&mut m, 1, PROT_READ), Err(Fail::NoMemory));
         assert!(m.live.is_empty());
     }
 
@@ -417,9 +481,9 @@ mod tests {
         let own = heap.map(&mut m, 1, PROT_READ | PROT_WRITE).unwrap();
         let at = heap.attach(&mut m, &shared, PROT_READ).unwrap();
         assert_eq!(at, own + 2 * PAGE, "a guard page between them");
-        let table = heap.table().unwrap();
+        let table = heap.tables[0].frame;
         assert_eq!(m.read(table, 2), shared[0] | PRESENT | USER | NX);
-        assert_eq!(heap.mapped(), 3);
+        assert_eq!(heap.mapped, 3);
         // A read-only attachment can't be made writable, unmapped (which
         // would free the region's frames) or mixed with the heap's own.
         assert_eq!(heap.protect(&mut m, at, 2, PROT_READ | PROT_WRITE), Err(Fail::Invalid));
@@ -433,8 +497,64 @@ mod tests {
         assert!(m.live.contains(&shared[0]) && m.live.contains(&shared[1]), "the region keeps its frames");
         // Attached again, an end frees the heap's own page and table only.
         heap.attach(&mut m, &shared, PROT_READ | PROT_WRITE).unwrap();
-        assert_eq!(heap.release(&mut m), 2);
+        assert_eq!(heap.release(&mut m), 3);
         assert_eq!(m.live, shared.to_vec());
+    }
+
+    #[test]
+    fn a_region_spans_tables_and_each_entry_answers_for_its_own_frame() {
+        let mut m = memory(3000);
+        let mut heap = Heap::new(DIRECTORY, IMAGE);
+        let low = heap.map(&mut m, 500, PROT_READ).unwrap();
+        let a = heap.map(&mut m, 600, PROT_READ | PROT_WRITE).unwrap();
+        assert_eq!(a, low + 501 * PAGE);
+        assert_eq!(heap.held(), 1100 + 2 * 3);
+        assert_eq!(m.live.len(), heap.held());
+        // Page 512 of the window is entry 0 of the second table.
+        let second = m.read(DIRECTORY, WINDOW_INDEX + 1) & ADDRESS;
+        let entry = m.read(second, 0);
+        assert_eq!(entry & !ADDRESS, PRESENT | USER | WRITE | NX);
+        let (record, index) = heap.record_of(second).unwrap();
+        assert_eq!((m.read(record, index), index), (frame_of(entry), 0));
+        assert_ne!(m.read(record, 1), frame_of(entry), "another entry's frame");
+        assert_eq!(heap.record_of(record), None, "a record is no table");
+        assert_eq!(heap.record_of(DIRECTORY), None);
+        assert_eq!(heap.record_of(5), None, "a table never made is not at 0");
+        // Part of it, across the boundary.
+        heap.protect(&mut m, a + 10 * PAGE, 2, PROT_READ).unwrap();
+        assert_eq!(m.read(second, 0) & !ADDRESS, PRESENT | USER | NX);
+        heap.unmap(&mut m, a + 10 * PAGE, 2).unwrap();
+        assert_eq!((m.read(second, 0), m.read(record, 0)), (0, 0));
+        assert_eq!(heap.protect(&mut m, a, 600, PROT_READ), Err(Fail::Invalid), "a hole in it");
+        assert_eq!(heap.release(&mut m), 1098 + 2 * 3);
+        assert!(m.live.is_empty());
+        assert!((0..TABLES).all(|i| m.read(DIRECTORY, WINDOW_INDEX + i) == 0));
+    }
+
+    #[test]
+    fn the_window_is_used_to_its_last_page_and_no_further() {
+        let mut m = memory(3000);
+        let mut heap = Heap::new(DIRECTORY, IMAGE);
+        // Regions of one page and its guard, but for the last two places.
+        for at in (0..WINDOW_PAGES - 2).step_by(2).take(QUOTA - 1) {
+            assert_eq!(heap.map(&mut m, 1, PROT_READ).unwrap(), BASE + at as u64 * PAGE);
+        }
+        assert_eq!(heap.map(&mut m, 2, PROT_READ), Err(Fail::NoMemory));
+        let last = BASE + (WINDOW_PAGES as u64 - 2) * PAGE;
+        assert_eq!(heap.map(&mut m, 1, PROT_READ), Ok(last));
+        heap.unmap(&mut m, BASE, 1).unwrap();
+        heap.unmap(&mut m, last, 1).unwrap();
+        assert_eq!(heap.map(&mut m, 2, PROT_READ), Ok(last), "to the window's edge");
+        heap.release(&mut m);
+        assert!(m.live.is_empty());
+        // A directory entry the image uses further up stops only what
+        // would need it.
+        m.write(DIRECTORY, WINDOW_INDEX + 1, 0x9000 | 7);
+        let a = heap.map(&mut m, 511, PROT_READ).unwrap();
+        assert_eq!(heap.map(&mut m, 1, PROT_READ), Err(Fail::Busy));
+        heap.unmap(&mut m, a, 511).unwrap();
+        assert_eq!(heap.release(&mut m), 2);
+        assert_eq!(m.read(DIRECTORY, WINDOW_INDEX + 1), 0x9000 | 7);
     }
 
     #[test]
@@ -448,10 +568,10 @@ mod tests {
         let mut heap = Heap::new(DIRECTORY, IMAGE);
         heap.map(&mut m, 4, PROT_READ | PROT_WRITE).unwrap();
         heap.map(&mut m, 2, PROT_READ).unwrap();
-        assert_eq!(heap.release(&mut m), 7);
+        assert_eq!(heap.release(&mut m), 8);
         assert!(m.live.is_empty());
         assert_eq!(m.read(DIRECTORY, WINDOW_INDEX), 0);
-        assert_eq!(heap.table(), None);
+        assert_eq!(heap.held(), 0);
         assert_eq!(heap.release(&mut m), 0);
     }
 }

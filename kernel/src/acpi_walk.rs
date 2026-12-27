@@ -311,7 +311,7 @@ fn discover_inner(
                     // The VT-d translation proof (NVMe or AHCI) needs one
                     // unit whose scope covers the controller, named or
                     // through INCLUDE_PCI_ALL.
-                    #[cfg(vtd_driver_proof)]
+                    #[cfg(all(vtd_driver_proof, not(protected_desktop)))]
                     if unit_index == 0 {
                         use crate::vtd_driver_proof::{CLASS, NAME, TAG};
                         if summary.remapping_units != 1 {
@@ -402,10 +402,22 @@ fn discover_inner(
                         ));
                     }
                 }
+                // ADR-0435: the same resolution for every device the
+                // desktop has a driver for; one it fails for is left out.
+                #[cfg(protected_desktop)]
+                if summary.remapping_units == 1
+                    && let Some(unit) = dmar_declared.iter().next().filter(|unit| unit.segment == 0)
+                {
+                    crate::vtd_devices::record_unit(unit.register_base, unit.physical_address_width);
+                    crate::vtd_devices::record_endpoints(|function| {
+                        let units = crate::acpi_tables::dmar_units(&table).ok()?;
+                        crate::acpi_tables::dmar_translated_endpoint(units, 0, function.bus, function.device, function.function).ok()
+                    });
+                }
                 // ADR-0200: the translation proof's DMA domain is bound to
                 // the unit the DMAR resolution assigns to the controller,
                 // named or through INCLUDE_PCI_ALL (the scope check above).
-                #[cfg(vtd_driver_proof)]
+                #[cfg(all(vtd_driver_proof, not(protected_desktop)))]
                 {
                     use crate::vtd_driver_proof::{CLASS, NAME, TAG};
                     let Some(controller) = crate::pci::qemu_single_class_on_bus0(CLASS) else {

@@ -43,9 +43,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 pub const HEADER: usize = 168;
-/// One byte under the desktop's 32 KiB ELF buffer, which rejects a file
-/// that fills it.
-pub const MAX_PAYLOAD: usize = 32 * 1024 - 1;
+/// The largest program a package holds (ADR-0440).
+pub const MAX_PAYLOAD: usize = 1024 * 1024;
 pub const MAX_PACKAGE: usize = HEADER + MAX_PAYLOAD;
 pub const NAME_BYTES: usize = 16;
 pub const MAX_INSTALLED: usize = 32;

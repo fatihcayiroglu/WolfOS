@@ -59,7 +59,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 3 | EXIT_ZERO | none | does not return |
 | 4 | PUTC | byte | 0; a printable ASCII byte or newline goes to WolfTerminal, any other byte -EINVAL |
 | 6 | OPEN | path, length | descriptor; read-only, anywhere on the volume |
-| 7 | READ | fd, buffer, count | bytes read, at most 256; 0 at the end |
+| 7 | READ | fd, buffer, count | bytes read, at most 4096; 0 at the end |
 | 8 | CLOSE | fd | 0; a file being written is saved now |
 | 9 | EXIT_STATUS | status | does not return |
 | 20 | YIELD | none | 0; gives up the rest of the slice |
@@ -67,10 +67,10 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 22 | TICKS | none | 100 Hz clock ticks |
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
 | 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
-| 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 32 KiB a file |
+| 25 | WRITE | fd, buffer, count | bytes taken, at most 4096; 4 MiB a file (ADR-0440) |
 | 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
 | 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
-| 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
+| 40 | MEM_MAP | count 1 to 1024, prot | the first address of fresh zeroed pages; -ENOMEM past 2048 pages (ADR-0438) |
 | 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
 | 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
 | 43 | SHM_CREATE | count 1 to 16 | a region id, owned by this program (ADR-0357) |
@@ -93,6 +93,9 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 71 | NET_RECEIVE | handle, buffer, bytes 1 to 1024 | bytes read, 0 at the end, or -EAGAIN |
 | 72 | NET_CLOSE | handle, 0, 0 | 0; what was sent still goes |
 | 73 | TIME | 0 UTC, 1 local | seconds since 1970, or -ENODEV without a clock; for durations use TICKS (ADR-0433) |
+| 74 | SPAWN | command, length 2 to 192 | the child's pid; the command is a built-in program or `apps/NAME.elf` and its arguments, each ended by a NUL (ADR-0439) |
+| 75 | WAIT | child or 0 for any, ticks 0 to 1000 | pid << 32 \| exit status (32 bits), told once; 0 if none ended; -ECHILD |
+| 76 | KILL | child | 0; -ECHILD |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
@@ -229,11 +232,13 @@ ends with a window open has it closed for it.
 (every call wrapped) and `wolfos.c`:
 
 - memory: `malloc`, `calloc`, `realloc` and `free` over MEM_MAP, small
-  blocks from 8-page arenas, large ones in their own mappings;
+  blocks from 8-page arenas, large ones in their own mappings of up to
+  4 MiB; `main` runs on a 64 KiB stack with a guard page (ADR-0438);
 - strings: `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp`,
   `strncmp`, `strcpy`, `strncpy`, `strcat`, `strchr`, `atoi`, `atol`;
 - output: `snprintf` and `printf` (`%d %i %u %x %p %s %c %%` with `l`,
   widths, `0` and `-`), `wolf_puts`, `wolf_putc`;
+- other programs: `wolf_spawn`, `wolf_wait`, `wolf_kill`;
 - time: `wolf_millis`, `wolf_sleep_ms`; folders: `wolf_each_entry`;
 - WolfGFX: `struct gfx_list` with `gfx_reset`, `gfx_clear`, `gfx_rect`,
   `gfx_line`, `gfx_text`, `gfx_clip` and `gfx_draw`, and
@@ -258,9 +263,12 @@ chart in its own window, redrawn on a timer, Space pauses, Q quits).
 
 `user/sdk/rust/wolfos.rs` is the `wolfos` crate (ADR-0356), `no_std`:
 `print!`, `println!`, `File`, `each_entry`, `map`, `unmap`, the port
-calls, the shared-memory calls, `Window`,
+calls, the shared-memory calls, `Child` and `wait_any`, `Window`,
 `Event`, `Gfx`, `Args`, and `entry!(main)` for `_start` and the panic
-handler. Build it and a program as build.rs does:
+handler. `wolfos::alloc` is Rust's `alloc` library over MEM_MAP
+(ADR-0438): `use wolfos::alloc::{string::String, vec::Vec};`. `main` runs
+on a 64 KiB stack with a guard page. Build it and a program as build.rs
+does:
 
 ```
 rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \

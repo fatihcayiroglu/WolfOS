@@ -453,7 +453,7 @@ fn catalog(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Wri
             CatalogItem::File { path, size, crc: committed } if generation.is_some()
                 && !path.is_empty() && path.len() <= MAX_PATH_BYTES
                 && path.bytes().all(|b| (b' '..=b'~').contains(&b))
-                && count < 128 && (size != 0 || committed == 0) => {
+                && count < 1024 && (size != 0 || committed == 0) => {
                 let Some(bytes) = total.checked_add(size) else { valid = false; return; };
                 total = bytes;
                 count += 1;

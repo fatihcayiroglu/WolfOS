@@ -3,12 +3,14 @@
 //!
 //! It prints its pid and arguments, the clock, the root folder's entries,
 //! and the size of docs/readme.txt found with SEEK, then sums a buffer it
-//! maps, and exits 0, or with the step that went wrong.
+//! maps and a list it grows to 400 KB, and exits 0, or with the step that went wrong.
 #![no_std]
 #![no_main]
 
 #[macro_use]
 extern crate wolfos;
+
+use wolfos::alloc::{format, string::String, vec::Vec};
 
 fn main(args: wolfos::Args) -> i32 {
     print!("rinfo: pid {}, args", wolfos::pid());
@@ -41,6 +43,18 @@ fn main(args: wolfos::Args) -> i32 {
     if wolfos::unmap(page, 2).is_err() {
         return 7;
     }
+    // A list of 400 KB grown one number at a time, and a sorted copy.
+    let mut numbers = Vec::new();
+    for i in 0..100_000u32 {
+        numbers.push(i.wrapping_mul(2_654_435_761));
+    }
+    let mut sorted = numbers.clone();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] >= w[1]) || numbers[3] != 3u32.wrapping_mul(2_654_435_761) {
+        return 8;
+    }
+    let text = numbers[..3].iter().map(|n| format!("{n}")).collect::<Vec<String>>().join(" ");
+    println!("rinfo: {} numbers from {}", sorted.len(), text);
     println!("rinfo: ok");
     0
 }

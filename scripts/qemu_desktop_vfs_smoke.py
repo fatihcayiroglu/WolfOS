@@ -39,7 +39,8 @@ def builtin_programs(source):
 
 
 def apps_ls_calls(programs):
-    """Exact ls syscall count: PUTC per byte, whole-entry LIST pages, EXIT."""
+    """Exact ls syscall count: MEM_MAP for the start-up code's stack
+    (ADR-0438), PUTC per byte, whole-entry LIST pages, EXIT."""
     filenames = [name + ".elf" for name in sorted(programs)]
     # The VFS fills complete newline-delimited entries up to LIST_BYTES;
     # wolf_each_entry asks again with the count already consumed, including
@@ -55,7 +56,7 @@ def apps_ls_calls(programs):
     printed = (APPS_PATH + ":\n"
                + "".join("  " + name + "\n" for name in filenames)
                + f"0 folders, {len(filenames)} files\n")
-    return len(printed.encode("ascii")) + pages + 1 + 1  # empty LIST, EXIT
+    return len(printed.encode("ascii")) + pages + 1 + 1 + 1  # MEM_MAP, empty LIST, EXIT
 
 
 def keys(text):

@@ -23,6 +23,7 @@ use crate::pci::{PciAddress, config_read_u32};
 use crate::qemu_pci_write::config_write_u16;
 use crate::{pmm, serial};
 
+#[cfg(not(protected_desktop))]
 pub(crate) const TAG: &str = "E1000E";
 pub(crate) const NAME: &str = "e1000e";
 pub(crate) const CLASS: u32 = 0x02_00_00;
@@ -35,6 +36,7 @@ const PAGE: usize = 4096;
 /// Slots for the register pages, then the unit's; no other proof that uses
 /// these runs in the same build.
 const REGISTER_SLOT: u64 = 0x0000_4000_0050_0000;
+#[cfg(not(protected_desktop))]
 pub(crate) const IOMMU_SLOT: u64 = REGISTER_SLOT + (PAGES.len() * PAGE) as u64;
 
 const RX_DESCRIPTORS: usize = 16;
@@ -63,6 +65,7 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
 };
 /// The status of a frame that never came.
 const LOST: u16 = 0xffff;
+#[cfg(net_session)]
 const LINK_WAIT_MS: u64 = 5_000;
 const PROBE_WAIT_MS: u64 = 1_000;
 
@@ -345,13 +348,12 @@ pub fn prepare(hhdm: u64, entries: &[&Entry]) -> bool {
     hpet_clock::init(hhdm, entries)
 }
 
-/// The driver and the whole network session, then `probes`.
-pub(crate) fn run(
-    frames: &Frames,
+/// Reset the controller and start its rings, every receive buffer posted.
+fn start<'a>(
+    frames: &'a Frames,
     controller_was_enabled: &mut bool,
-    probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
-) -> Result<Evidence, &'static str> {
-    let mut random = crate::entropy_seed::seed()?;
+) -> Result<(Port<'a>, Mac, crate::entropy::Generator), &'static str> {
+    let random = crate::entropy_seed::seed()?;
     let reason = e1000e::Error::reason;
     *controller_was_enabled = Regs.read(e1000e::RCTL) & 2 != 0 || Regs.read(e1000e::TCTL) & 2 != 0;
     e1000e::reset(&mut Regs).map_err(reason)?;
@@ -367,16 +369,67 @@ pub(crate) fn run(
     for _ in 0..RX_DESCRIPTORS - 1 {
         port.post(None)?;
     }
+    Ok((port, Mac(mac), random))
+}
+
+/// A good frame at each address the probes will have denied, then `probes`.
+fn probe(
+    frames: &Frames,
+    port: &mut Port<'_>,
+    mac: Mac,
+    probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut io = Io { port, mac, sequence: FIRST_PROBE };
+    for role in [READ_TARGET, REVOKED] {
+        if io.read(frames.dma[role])? != 0 {
+            return Err("read_before_probes_failed");
+        }
+        check_read(frames, role)?;
+    }
+    probes(&mut io, frames)
+}
+
+/// `desktop` with the driver behind its network service, then `probes`. A
+/// cable that is not plugged in is no error: the service waits for it.
+#[cfg(net_stack)]
+pub(crate) fn serve(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+    desktop: impl FnOnce(&mut dyn wolfos_model::net_service::Backend) -> Result<(), &'static str>,
+    probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
+) -> Result<Evidence, &'static str> {
+    let (mut port, mac, mut random) = start(frames, controller_was_enabled)?;
+    crate::net_device::run(&mut port, mac, &mut random, desktop)?;
+    probe(frames, &mut port, mac, probes)?;
+    Ok(Evidence { mac, link: e1000e::link(&Regs) })
+}
+
+/// WolfDesktop with the driver as its only device, then `probes`.
+#[cfg(all(net_stack, not(protected_desktop)))]
+pub(crate) fn run(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+    probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
+) -> Result<Evidence, &'static str> {
+    let desktop = |link: &mut dyn wolfos_model::net_service::Backend| {
+        crate::desktop_session::run_prepared(&mut wolfos_model::audio_service::NoDevice, link, None)
+    };
+    serve(frames, controller_was_enabled, desktop, probes)
+}
+
+/// The driver and the whole network session, then `probes`.
+#[cfg(net_session)]
+pub(crate) fn run(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+    probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
+) -> Result<Evidence, &'static str> {
+    let (port, mac, mut random) = start(frames, controller_was_enabled)?;
     if !until(LINK_WAIT_MS, || e1000e::link(&Regs).up) {
         return Err("no_link");
     }
     let link = e1000e::link(&Regs);
-    let mac = Mac(mac);
-    #[cfg(net_stack)]
-    crate::net_device::desktop(&mut port, mac, &mut random)?;
-    #[cfg(net_session)]
     let mut live = Session::new(port, mac, session::Evidence::draw(&mut random)?);
-    #[cfg(net_session)]
     if let Err(why) = session::exchange(&mut live) {
         let said = &live.evidence;
         serial::write_fmt(format_args!(
@@ -385,22 +438,8 @@ pub(crate) fn run(
         ));
         return Err(why);
     }
-    #[cfg(net_session)]
-    let mut port = live.nic;
-    let mut io = Io { port: &mut port, mac, sequence: FIRST_PROBE };
-    for role in [READ_TARGET, REVOKED] {
-        if io.read(frames.dma[role])? != 0 {
-            return Err("read_before_probes_failed");
-        }
-        check_read(frames, role)?;
-    }
-    probes(&mut io, frames)?;
-    Ok(Evidence {
-        mac,
-        link,
-        #[cfg(net_session)]
-        session: live.evidence,
-    })
+    probe(frames, &mut live.nic, mac, probes)?;
+    Ok(Evidence { mac, link, session: live.evidence })
 }
 
 /// Stop the rings and the controller's bus mastering, whatever `run` reached.

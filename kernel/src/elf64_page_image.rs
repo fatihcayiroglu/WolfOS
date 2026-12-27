@@ -229,16 +229,17 @@ pub fn materialize_bounded<const MAX: usize>(
     if requests.is_empty() || requests.len() > MAX
         || requests.len() != destinations.len()
     { return Err(MaterializeError::InvalidSegment) }
-    let mut checked: [Option<CheckedPage>; MAX] = [None; MAX];
     for (i, (segment, va)) in requests.iter().copied().enumerate() {
         if requests[..i].iter().any(|(_, old_va)| *old_va == va) {
             return Err(MaterializeError::DuplicateVirtualPage);
         }
-        checked[i] = Some(inspect(input, segment, va)?);
+        inspect(input, segment, va)?;
     }
+    // Every page passed. The inputs are borrowed unchanged, so inspecting
+    // them again gives the same answer and needs no list on the stack.
     let mut copied = [None; MAX];
     for (i, dest) in destinations.iter_mut().enumerate() {
-        let page = checked[i].expect("every bounded page was prevalidated");
+        let page = inspect(input, requests[i].0, requests[i].1)?;
         commit(input, dest.page_bytes_mut(), page);
         copied[i] = Some(page.contents);
     }
@@ -341,15 +342,15 @@ pub fn audit_materialized_bounded<const MAX: usize>(
     if requests.is_empty() || requests.len() > MAX || requests.len() != pages.len() {
         return Err(PageAuditError::InvalidRequest(MaterializeError::InvalidSegment));
     }
-    let mut checked: [Option<CheckedPage>; MAX] = [None; MAX];
     for (i, (segment, va)) in requests.iter().copied().enumerate() {
         if requests[..i].iter().any(|(_, old_va)| *old_va == va) {
             return Err(PageAuditError::InvalidRequest(MaterializeError::DuplicateVirtualPage));
         }
-        checked[i] = Some(inspect(input, segment, va).map_err(PageAuditError::InvalidRequest)?);
+        inspect(input, segment, va).map_err(PageAuditError::InvalidRequest)?;
     }
     for (index, backing) in pages.iter().enumerate() {
-        let check = checked[index].expect("each checked page is valid");
+        let (segment, va) = requests[index];
+        let check = inspect(input, segment, va).map_err(PageAuditError::InvalidRequest)?;
         for (offset, actual) in backing.iter().copied().enumerate() {
             let expected = if offset >= check.into && offset - check.into < check.copied {
                 input[check.from + (offset - check.into)]

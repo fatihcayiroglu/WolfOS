@@ -33,6 +33,15 @@ data only by bus mastering, so neither can be used yet.
   sector write waits for the device, and every WolfFS flush is a
   FLUSH CACHE that must complete without error.
 
+## How long a wait lasts (added with ADR-0437)
+
+Waits used to end after a fixed number of status reads, about a second.
+A disk that takes longer to flush, which a busy host or a drive with a
+full cache does, was reported as failed: `disk update` was refused though
+nothing was wrong. A wait now lasts 30 seconds of the desktop's clock.
+Before that clock runs, 60 million reads end it. A disk that did not
+answer in that time is not waited for again until it is ready.
+
 ## Evidence
 
 - Host tests run the driver against a model device (IDENTIFY, reads,

@@ -41,7 +41,7 @@ use crate::nvme_driver_smoke::{self, Frames, Volume};
 use crate::line_input::{Line, LineInput};
 use crate::prefixed_lines::PrefixedLines;
 use crate::recovery::{self, Act, Console, Reply, UserFiles, MAX_LINE, MAX_OUTPUT_LINE};
-use crate::recovery_data::DataFiles;
+use crate::recovery_data::{DataFiles, DataVolume};
 use crate::serial;
 
 struct Evidence {
@@ -279,7 +279,11 @@ fn report(evidence: &Evidence, volume: &mut Volume<'_>) -> bool {
             return false;
         }
         serial::write_fmt(format_args!("WOLFOS_RECOVERY_SAY_END lines={}\n", say.lines));
-        let mut files = DataFiles::new(volume, evidence.layout.data);
+        static mut DATA_VOLUME: Option<DataVolume> = None;
+        // SAFETY: the boot CPU alone reports, and only once: nothing else
+        // refers to the volume while the console runs.
+        let data = unsafe { &mut *(&raw mut DATA_VOLUME) };
+        let mut files = DataFiles::new(volume, evidence.layout.data, data);
         let passed = console(Console::new(cause, TRUSTED_IMAGE_KEYS.len()), &mut files);
         let (reads, refused) = files.counts();
         serial::write_fmt(format_args!(

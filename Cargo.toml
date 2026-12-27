@@ -77,6 +77,8 @@ e1000e-desktop-smoke = []
 # QEMU-only (ADR-0434): the desktop with its files on an NVMe or SATA disk.
 nvme-desktop-smoke = []
 ahci-desktop-smoke = []
+# QEMU-only (ADR-0435): the desktop with disk, network and sound at once.
+protected-desktop-smoke = []
 wolfaudio-hda-amdvi-smoke = ["smoke-exit", "qemu-amdvi-smoke"]
 # QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
 pmm-high-memory-smoke = ["smoke-exit"]

@@ -3,7 +3,7 @@ import unittest
 from qemu_desktop_viewport_smoke import BAR, BG, SCALE, check_scale, validate_capture
 
 
-def fixture():
+def fixture(left=20, edge=BG):
     lw, lh = 640, 480
     w, h = 960, 720
     x = [(i*w+lw-1)//lw for i in range(lw+1)]
@@ -12,12 +12,14 @@ def fixture():
     for sy in range(lh):
         row = bytearray((BAR if sy >= lh-20 else BG)*lw)
         if 20 <= sy < 420:
-            row[20*3:620*3] = bytes(600*3)
+            row[left*3:(left+600)*3] = bytes(600*3)
             if sy == 20:
-                row[20*3:21*3] = bytes((0xaa,0xaa,0xaa))
+                row[left*3:(left+1)*3] = bytes((0xaa,0xaa,0xaa))
+        if sy == lh-21:
+            row[:3] = edge
         expanded = b"".join(row[i*3:i*3+3]*(x[i+1]-x[i]) for i in range(lw))
         rows.append(expanded*(y[sy+1]-y[sy]))
-    return (w,h,b"".join(rows)), (w,h), (lw,lh), (20,20)
+    return (w,h,b"".join(rows)), (w,h), (lw,lh), (left,20)
 
 
 class DesktopViewportTests(unittest.TestCase):
@@ -35,6 +37,12 @@ class DesktopViewportTests(unittest.TestCase):
             validate_capture((shot[0],shot[1], BG*(shot[0]*shot[1])),physical,logical,terminal)
         with self.assertRaisesRegex(ValueError, "requested mode"):
             validate_capture(shot,(640,480),logical,terminal)
+
+    def test_a_terminal_may_reach_an_edge_but_not_hide_a_wrong_background(self):
+        validate_capture(*fixture(40))
+        for left in (20, 40):
+            with self.assertRaisesRegex(ValueError, "background"):
+                validate_capture(*fixture(left, bytes(3)))
 
     def test_a_scale_line_must_fill_the_screen_with_the_canvas_asked_for(self):
         good = b"WOLFOS_DESKTOP_SCALE percent=200 logical=1920x1080 physical=0,0:3840x2160 terminal=659,290\r\n"

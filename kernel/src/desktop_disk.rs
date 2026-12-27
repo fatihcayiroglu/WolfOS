@@ -1,10 +1,9 @@
 //! The desktop with its files on a disk whose driver does DMA (ADR-0434):
-//! the driver of one NVMe or AHCI disk, run inside the sealed VT-d proof,
-//! lends it to the desktop's WolfFS volume until `halt`.
+//! the driver of one NVMe or AHCI disk, run behind the VT-d unit, lends it to
+//! the desktop's WolfFS volume until `halt`.
 
+use crate::serial;
 use crate::wolffs::{Disk, IoError};
-use crate::{desktop_session, serial};
-use wolfos_model::{audio_service, net_service};
 
 /// The block size WolfFiles works with.
 pub(crate) const BLOCK: usize = crate::wolf_files::BLOCK;
@@ -91,19 +90,23 @@ impl Disk for Lent {
     }
 }
 
-/// The desktop with `drive` as its persistent disk, until `halt`. Boot CPU
-/// only, once.
-pub(crate) fn run(bus: &str, drive: &mut dyn Drive) -> Result<(), &'static str> {
+/// `desktop`, which runs until `halt`, with `drive` as its persistent disk.
+/// Boot CPU only, one disk at a time.
+pub(crate) fn run(
+    bus: &str,
+    drive: &mut dyn Drive,
+    desktop: impl FnOnce(&'static mut dyn Disk) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let blocks = drive.blocks();
     serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus={bus} sectors={blocks} dma=1\n"));
     // SAFETY: only the lifetime changes. The pointer is taken back below,
     // before the borrow ends, and `Lent` alone uses it.
     let drive = unsafe { core::mem::transmute::<*mut (dyn Drive + '_), *mut (dyn Drive + 'static)>(drive) };
-    // SAFETY: boot CPU only, called once; nothing else names LENT but the
+    // SAFETY: boot CPU only, one disk at a time; nothing else names LENT but the
     // desktop, through this reference, until it returns.
     let lent = unsafe { &mut *(&raw mut LENT) };
     (lent.drive, lent.blocks) = (Some(drive), blocks);
-    let ran = desktop_session::run_prepared(&mut audio_service::NoDevice, &mut net_service::NoDevice, Some(lent));
+    let ran = desktop(lent);
     // SAFETY: as above; the desktop has returned and touches no file again.
     let lent = unsafe { &mut *(&raw mut LENT) };
     lent.drive = None;
@@ -116,4 +119,13 @@ pub(crate) fn run(bus: &str, drive: &mut dyn Drive) -> Result<(), &'static str> 
         lent.reads, lent.writes, lent.flushes, lent.refused
     ));
     Ok(())
+}
+
+/// The desktop with `drive` as its only device.
+#[cfg(not(protected_desktop))]
+pub(crate) fn alone(bus: &str, drive: &mut dyn Drive) -> Result<(), &'static str> {
+    use wolfos_model::{audio_service, net_service};
+    run(bus, drive, |disk| {
+        crate::desktop_session::run_prepared(&mut audio_service::NoDevice, &mut net_service::NoDevice, Some(disk))
+    })
 }

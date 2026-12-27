@@ -21,6 +21,9 @@ pub trait Ports {
     fn outb(&mut self, port: u16, value: u8);
     fn inw(&mut self, port: u16) -> u16;
     fn outw(&mut self, port: u16, value: u16);
+    /// Milliseconds since some moment. It may stand still, as it does
+    /// while interrupts are off.
+    fn ms(&mut self) -> u64;
 }
 
 /// The legacy primary channel: command block and device control.
@@ -57,8 +60,12 @@ const ID_LBA_CAPACITY: usize = 60;
 pub const SECTOR: usize = 512;
 /// The most sectors LBA28 addresses.
 pub const LBA28_SECTORS: u64 = 1 << 28;
-/// Status reads before a wait gives up.
-const SPINS: u32 = 2_000_000;
+/// How long a wait goes on. A disk may take seconds to flush what it cached,
+/// or to spin up, and that is no failure.
+const PATIENCE_MS: u64 = 30_000;
+/// Status reads before a wait gives up while the clock stands still: a read
+/// takes a few hundred nanoseconds or more.
+const READS: u32 = 60_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtaError {
@@ -82,6 +89,8 @@ pub struct Ata<P: Ports> {
     base: u16,
     control: u16,
     sectors: u64,
+    /// A wait ran out: the disk is not waited for again until it is ready.
+    lost: bool,
 }
 
 impl<P: Ports> Ata<P> {
@@ -114,7 +123,7 @@ impl<P: Ports> Ata<P> {
             *word = ports.inw(base + REG_DATA);
         }
         let sectors = identify_sectors(&id)?;
-        Ok(Self { ports, base, control, sectors })
+        Ok(Self { ports, base, control, sectors, lost: false })
     }
 
     /// Sectors this driver may use: the disk's, at most LBA28's.
@@ -122,11 +131,28 @@ impl<P: Ports> Ata<P> {
         self.sectors.min(LBA28_SECTORS)
     }
 
+    /// Wait until the disk takes a command.
+    fn ready(&mut self) -> Result<(), AtaError> {
+        if self.lost {
+            if self.ports.inb(self.base + REG_STATUS) & (BUSY | DRQ) != 0 {
+                return Err(AtaError::Timeout);
+            }
+            self.lost = false;
+        }
+        wait_not_busy(&mut self.ports, self.base).map(|_| ())
+    }
+
+    /// Note whether the disk stopped answering.
+    fn done(&mut self, result: Result<(), AtaError>) -> Result<(), AtaError> {
+        self.lost |= result == Err(AtaError::Timeout);
+        result
+    }
+
     fn select(&mut self, lba: u64, command: u8) -> Result<(), AtaError> {
         if lba >= self.sectors() {
             return Err(AtaError::Range);
         }
-        wait_not_busy(&mut self.ports, self.base)?;
+        self.ready()?;
         self.ports.outb(self.base + REG_DEVICE, DEVICE_OBSOLETE | LBA | ((lba >> 24) as u8 & 0x0f));
         settle(&mut self.ports, self.control);
         self.ports.outb(self.base + REG_NSECT, 1);
@@ -141,6 +167,11 @@ impl<P: Ports> Ata<P> {
         if out.len() != SECTOR {
             return Err(AtaError::Range);
         }
+        let result = self.read(lba, out);
+        self.done(result)
+    }
+
+    fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<(), AtaError> {
         self.select(lba, CMD_PIO_READ)?;
         wait_data(&mut self.ports, self.base)?;
         for pair in out.chunks_exact_mut(2) {
@@ -153,6 +184,11 @@ impl<P: Ports> Ata<P> {
         if data.len() != SECTOR {
             return Err(AtaError::Range);
         }
+        let result = self.write(lba, data);
+        self.done(result)
+    }
+
+    fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
         self.select(lba, CMD_PIO_WRITE)?;
         wait_data(&mut self.ports, self.base)?;
         for pair in data.chunks_exact(2) {
@@ -163,7 +199,12 @@ impl<P: Ports> Ata<P> {
 
     /// FLUSH CACHE: returns once every completed write is on the medium.
     pub fn flush(&mut self) -> Result<(), AtaError> {
-        wait_not_busy(&mut self.ports, self.base)?;
+        let result = self.flush_cache();
+        self.done(result)
+    }
+
+    fn flush_cache(&mut self) -> Result<(), AtaError> {
+        self.ready()?;
         self.ports.outb(self.base + REG_DEVICE, DEVICE_OBSOLETE | LBA);
         settle(&mut self.ports, self.control);
         self.ports.outb(self.base + REG_CMD, CMD_FLUSH);
@@ -179,31 +220,58 @@ fn settle<P: Ports>(ports: &mut P, control: u16) {
     }
 }
 
+/// One wait: until `PATIENCE_MS` passed, or `READS` were made with the clock
+/// standing still.
+struct Wait {
+    start: u64,
+    reads: u32,
+}
+
+impl Wait {
+    fn new<P: Ports>(ports: &mut P) -> Self {
+        Self { start: ports.ms(), reads: 0 }
+    }
+
+    /// Count one more status read; false once the wait is over.
+    fn goes_on<P: Ports>(&mut self, ports: &mut P) -> bool {
+        self.reads = self.reads.saturating_add(1);
+        match ports.ms().saturating_sub(self.start) {
+            0 => self.reads < READS,
+            passed => passed < PATIENCE_MS,
+        }
+    }
+}
+
 fn wait_not_busy<P: Ports>(ports: &mut P, base: u16) -> Result<u8, AtaError> {
-    for _ in 0..SPINS {
+    let mut wait = Wait::new(ports);
+    loop {
         let status = ports.inb(base + REG_STATUS);
         if status & BUSY == 0 {
             return Ok(status);
         }
+        if !wait.goes_on(ports) {
+            return Err(AtaError::Timeout);
+        }
     }
-    Err(AtaError::Timeout)
 }
 
 /// Not busy, and either data ready or a reported failure.
 fn wait_data<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
-    for _ in 0..SPINS {
+    let mut wait = Wait::new(ports);
+    loop {
         let status = ports.inb(base + REG_STATUS);
-        if status & BUSY != 0 {
-            continue;
+        if status & BUSY == 0 {
+            if status & (ERR | DF) != 0 {
+                return Err(AtaError::Device { status, error: ports.inb(base + REG_ERR) });
+            }
+            if status & DRQ != 0 {
+                return Ok(());
+            }
         }
-        if status & (ERR | DF) != 0 {
-            return Err(AtaError::Device { status, error: ports.inb(base + REG_ERR) });
-        }
-        if status & DRQ != 0 {
-            return Ok(());
+        if !wait.goes_on(ports) {
+            return Err(AtaError::Timeout);
         }
     }
-    Err(AtaError::Timeout)
 }
 
 fn finished<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
@@ -258,6 +326,9 @@ impl Ports for LegacyPorts {
     fn outw(&mut self, port: u16, value: u16) {
         // SAFETY: the ATA data register, written while DRQ is set.
         unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags)) };
+    }
+    fn ms(&mut self) -> u64 {
+        crate::user_app::ticks() * 1000 / u64::from(crate::user_app::TICK_HZ)
     }
 }
 
@@ -385,6 +456,9 @@ mod tests {
                 self.status = 0x50;
             }
         }
+        fn ms(&mut self) -> u64 {
+            0
+        }
     }
 
     #[test]
@@ -459,6 +533,64 @@ mod tests {
         assert!(!legacy_primary(0x02, 0x01, 0x00));
     }
 
+    /// Busy for a time after each command, on a clock that runs or not.
+    struct Slow {
+        now: u64,
+        step: u64,
+        reads: u32,
+        /// How long a command takes.
+        busy_ms: u64,
+        until: u64,
+    }
+
+    impl Ports for &mut Slow {
+        fn inb(&mut self, _: u16) -> u8 {
+            self.now += self.step;
+            self.reads += 1;
+            if self.now < self.until { BUSY } else { 0x50 }
+        }
+        fn outb(&mut self, port: u16, _: u8) {
+            if port == PRIMARY + REG_CMD {
+                self.until = self.now.saturating_add(self.busy_ms);
+            }
+        }
+        fn inw(&mut self, _: u16) -> u16 {
+            0
+        }
+        fn outw(&mut self, _: u16, _: u16) {}
+        fn ms(&mut self) -> u64 {
+            self.now
+        }
+    }
+
+    fn slow(ports: &mut Slow) -> Ata<&mut Slow> {
+        Ata { ports, base: PRIMARY, control: PRIMARY_CONTROL, sectors: 8, lost: false }
+    }
+
+    #[test]
+    fn a_slow_flush_is_waited_for() {
+        let mut ports = Slow { now: 5, step: 1, reads: 0, busy_ms: 20_000, until: 0 };
+        assert_eq!(slow(&mut ports).flush(), Ok(()));
+        assert!(ports.now >= 20_000);
+    }
+
+    #[test]
+    fn a_disk_that_stopped_answering_is_waited_for_once() {
+        let mut ports = Slow { now: 5, step: 1, reads: 0, busy_ms: PATIENCE_MS + 1000, until: 0 };
+        let mut ata = slow(&mut ports);
+        assert_eq!(ata.flush(), Err(AtaError::Timeout));
+        let (now, reads) = (ata.ports.now, ata.ports.reads);
+        assert!((PATIENCE_MS..PATIENCE_MS + 100).contains(&now), "{now}");
+        // No command is sent to it and nothing waits.
+        assert_eq!(ata.flush(), Err(AtaError::Timeout));
+        assert_eq!(ata.read_sector(0, &mut [0; SECTOR]), Err(AtaError::Timeout));
+        assert_eq!(ata.ports.reads, reads + 2);
+        // It came back: the next command goes to it.
+        (ata.ports.now, ata.ports.busy_ms) = (100_000, 10);
+        assert_eq!(ata.flush(), Ok(()));
+        assert_eq!(ata.flush(), Ok(()));
+    }
+
     #[test]
     fn a_device_that_never_finishes_times_out() {
         struct Stuck;
@@ -471,6 +603,10 @@ mod tests {
                 0
             }
             fn outw(&mut self, _: u16, _: u16) {}
+            // Interrupts are off: only the reads end this.
+            fn ms(&mut self) -> u64 {
+                7
+            }
         }
         assert_eq!(Ata::probe(Stuck, PRIMARY, PRIMARY_CONTROL).err(), Some(AtaError::Timeout));
     }

@@ -33,6 +33,11 @@
 .equ SYS_AFFINITY_SET, 61  # (0 or own pid, mask) -> 0; another pid: -EACCES
 .equ SYS_CPU, 62           # () -> the CPU it runs on now
 
+// Other programs (ADR-0439).
+.equ SYS_SPAWN, 74         # ("NAME\0ARG\0", length 2..192) -> pid
+.equ SYS_WAIT, 75          # (child or 0, ticks 0..1000) -> pid << 32 | exit status, or 0
+.equ SYS_KILL, 76          # (child) -> 0
+
 # The time of day (ADR-0433).
 .equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970
 
@@ -84,8 +89,8 @@
 .equ SYS_WIN_DESTROY, 33   # (handle) -> 0
 
 // Memory (ADR-0350): fresh zeroed pages in a heap window, never
-// executable, with a guard page around each region; 32 pages a call and
-// 64 a process.
+// executable, with a guard page around each region; at most 1024
+// pages a call and 2048 a process (ADR-0438).
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0

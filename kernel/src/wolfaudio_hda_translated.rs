@@ -7,11 +7,13 @@
 use super::*;
 use crate::{pmm, wolfaudio_pcm as pcm};
 use core::sync::atomic::{fence, Ordering};
+#[cfg(not(protected_desktop))]
 #[path = "wolfaudio_hda_runtime.rs"]
 mod runtime;
 #[path = "wolfaudio_hda_stream.rs"]
 mod stream;
 
+#[cfg(not(protected_desktop))]
 pub(crate) const TAG: &str = "AUDIO";
 pub(crate) const NAME: &str = "hda";
 pub(crate) const CLASS: u32 = super::CLASS;
@@ -19,6 +21,7 @@ pub(crate) const PCI_COMMAND: u8 = 4;
 pub(crate) const COMMAND_BUS_MASTER: u16 = MASTER;
 pub(crate) const COMMAND_MEMORY: u16 = MEMORY;
 pub(crate) const COMMAND_INTX_DISABLE: u16 = INTX_DISABLED;
+#[cfg(not(protected_desktop))]
 pub(crate) const IOMMU_SLOT: u64 = SLOT + pcm::PAGE_BYTES as u64;
 const BDL: usize = 0;
 pub(crate) const READ_TARGET: usize = 1;
@@ -77,6 +80,7 @@ impl Frames {
     }
 
     /// Read a page byte by byte without a reference: an engine may run.
+    #[cfg(not(protected_desktop))]
     fn page_bytes(&self, role: usize) -> impl Iterator<Item = u8> {
         assert!(role < self.count);
         let page = (self.hhdm + self.phys[role]) as *const u8;
@@ -188,6 +192,7 @@ fn output_stream() -> Result<usize, &'static str> {
     Ok(STREAM + inputs * 0x20)
 }
 
+#[cfg(not(protected_desktop))]
 fn playback(frames: &Frames, stream: usize) -> Result<u32, &'static str> {
     if !stop_stream(STREAM) || !stop_stream(stream) {
         return Err("translated_output_not_stopped");
@@ -304,12 +309,9 @@ pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static st
     capture(frames, role).map(|_| ())
 }
 
-pub(crate) struct Evidence { positions: u32, output_positions: u32, signal: bool }
-pub(crate) fn run(
-    frames: &Frames,
-    controller_was_enabled: &mut bool,
-    probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
-) -> Result<Evidence, &'static str> {
+/// Find the one codec the proofs know, set both its converters up and
+/// return the output stream's descriptor.
+fn open() -> Result<usize, &'static str> {
     let mut found = None;
     probe(|codec, inventory| {
         if inventory.vendor != 0x1af4_0021
@@ -325,10 +327,15 @@ pub(crate) fn run(
     let mut transport = Immediate { codec };
     configure(&mut transport, input, 1, 0x20)?;
     configure(&mut transport, output, 2, 0x40)?;
-    *controller_was_enabled = true;
-    // The same BDL is used by only one stopped-at-boundary stream at a time.
-    // Output buffers are device-read-only and capture buffers write-only.
-    let output_positions = playback(frames, output_stream)?;
+    Ok(output_stream)
+}
+
+/// Capture into both frames the probes will use, then `probes`. How often
+/// the first capture's position moved, and whether its source had a signal.
+fn probe_capture(
+    frames: &Frames,
+    probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
+) -> Result<(u32, bool), &'static str> {
     frames.page(READ_TARGET).fill(MARK);
     frames.page(REVOKED).fill(MARK);
     let mut io = Io { frames, wide: true, positions: 0, signal: None };
@@ -342,10 +349,43 @@ pub(crate) fn run(
         return Err("capture_before_revocation");
     }
     probes(&mut io, frames)?;
+    Ok((positions, signal))
+}
+
+/// `desktop` with the device behind its mixer, then `probes`.
+#[cfg(protected_desktop)]
+pub(crate) fn serve(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+    desktop: impl FnOnce(&mut dyn wolfos_model::audio_service::Backend) -> Result<(), &'static str>,
+    probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let output_stream = open()?;
+    *controller_was_enabled = true;
+    stream::run(frames, output_stream, desktop)?;
+    probe_capture(frames, probes).map(|_| ())
+}
+
+#[cfg(not(protected_desktop))]
+pub(crate) struct Evidence { positions: u32, output_positions: u32, signal: bool }
+#[cfg(not(protected_desktop))]
+pub(crate) fn run(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+    probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
+) -> Result<Evidence, &'static str> {
+    let output_stream = open()?;
+    *controller_was_enabled = true;
+    // The same BDL is used by only one stopped-at-boundary stream at a time.
+    // Output buffers are device-read-only and capture buffers write-only.
+    let output_positions = playback(frames, output_stream)?;
+    let (positions, signal) = probe_capture(frames, probes)?;
     runtime::prove(frames, output_stream, signal)?;
     stream::prove(frames, output_stream, signal)?;
     #[cfg(feature = "wolfaudio-desktop-smoke")]
-    stream::desktop(frames, output_stream)?;
+    stream::run(frames, output_stream, |device| {
+        crate::desktop_session::run_prepared(device, &mut wolfos_model::net_service::NoDevice, None)
+    })?;
     Ok(Evidence { positions, output_positions, signal })
 }
 
@@ -361,6 +401,7 @@ pub(crate) fn quiesce(function: PciAddress, original: u16) -> bool {
     stopped && off && reset && command(function) & MASTER == 0
 }
 
+#[cfg(not(protected_desktop))]
 pub(crate) fn report(evidence: &Evidence, enabled: bool, (r, w, rw): (usize, usize, usize)) {
     serial::write_fmt(format_args!(
         "WOLFOS_AUDIO_IOMMU_DRIVER_OK rate=48000 bits=16 channels=2 source={} positions={} validated_frames=6144 output_positions={} mixed_streams=2 gains_q8=192,96 master_q8=224 controller_was_enabled={} mapped={} read_only={r} write_only={w} read_write={rw} faults_during_io=0\n",

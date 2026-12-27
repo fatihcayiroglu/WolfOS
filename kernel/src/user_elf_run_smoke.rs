@@ -685,7 +685,7 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
         let requests = core::array::from_fn(|i| {
             let leaf = launch.leaves[i].unwrap_or_else(|| fail("final_missing_leaf"));
             let segment = leaf.source_segment.unwrap_or_else(|| fail("final_missing_segment"));
-            (plan.segments[segment].as_ref().unwrap_or_else(|| fail("final_missing_load")),
+            (plan.segments[usize::from(segment)].as_ref().unwrap_or_else(|| fail("final_missing_load")),
              leaf.virtual_address)
         });
         let backings: [&[u8; PAGE_SIZE]; LOAD_LEAVES] = core::array::from_fn(|i|

@@ -49,9 +49,11 @@ def validate_capture(shot, physical, logical, terminal):
 
     if pixel(0, lh-1) != BAR or pixel(lw-1, lh-1) != BAR:
         raise ValueError("taskbar does not reach both physical screen edges")
-    if pixel(0, lh-21) != BG or pixel(lw-1, lh-21) != BG:
-        raise ValueError("desktop background above taskbar is incorrect")
     tx, ty = terminal
+    # The terminal's frame, a pixel wide, may reach an edge of a small canvas.
+    corners = [x for x in (0, lw-1) if not tx-1 <= x <= tx+600]
+    if not corners or any(pixel(x, lh-21) != BG for x in corners):
+        raise ValueError("desktop background above taskbar is incorrect")
     if not (0 <= tx <= lw-600 and 0 <= ty <= lh-400):
         raise ValueError("terminal is outside the logical desktop")
     if pixel(tx+599, ty+399) != b"\0\0\0":

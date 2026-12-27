@@ -191,14 +191,19 @@ impl<N: Nic> Backend for Online<'_, N> {
     }
 }
 
-/// The desktop itself, with `nic` behind its network service, until `halt`.
-pub(crate) fn desktop<N: Nic>(nic: &mut N, mac: Mac, random: &mut Generator) -> Result<(), &'static str> {
+/// `desktop`, which runs until `halt`, with `nic` behind its network service.
+pub(crate) fn run<N: Nic>(
+    nic: &mut N,
+    mac: Mac,
+    random: &mut Generator,
+    desktop: impl FnOnce(&mut dyn Backend) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     // SAFETY: boot CPU only, called once; nothing else names STACK.
     let stack = unsafe { &mut *(&raw mut STACK) };
     stack.start(mac, random.u32().map_err(|_| "entropy_failed")?);
     let now = hpet_clock::now_ms().ok_or("network_clock_stopped")?;
     let mut online = Online { nic, stack, random, now, spread: 0, fault: None };
-    crate::desktop_session::run_prepared(&mut wolfos_model::audio_service::NoDevice, &mut online, None)?;
+    desktop(&mut online)?;
     if let Some(why) = online.fault {
         return Err(why);
     }

@@ -1,8 +1,12 @@
 """Strict evidence tests for the normal boot's desktop session smoke."""
 import re
+import subprocess
+import sys
+import time
 import unittest
 
 from qemu_desktop_session_smoke import (
+    wait_spawn,
     ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, FRAME_SOURCE, MONITOR_DRAG, STATUS_Y, TASKBAR_SOURCE,
     check_frames, check_maximized, check_screen, check_settings, focused_button_colour, frame_colours,
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
@@ -22,7 +26,7 @@ INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_d
 SHUTDOWN = [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}]
 
 
-FILES_LINE = "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=240"
+FILES_LINE = "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=4092"
 README = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
 TODAY = seeded_size(WOLF_FILES_SOURCE.read_text(), "notes/today.txt")
 
@@ -70,7 +74,9 @@ PAINT_WINDOW_2 = "WOLFOS_APP_WINDOW pid=10 handle=0x201 width=240 height=160 tit
 PAINT_CLOSED = "WOLFOS_APP_WINDOWS_CLOSED pid=10 windows=1"
 PAINT_KILLED = ("WOLFOS_APP_EXIT name=paint pid=10 exit=-9 cpl3=1 own_cr3=1 preemptive=1 syscalls=4 ticks=0 "
                 "frames_freed=7 pmm_no_leak=1")
-HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=34"
+HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=1031"
+# Every C and Rust program maps itself a stack: 16 pages, a table, a record.
+STACKS = {pid: f"WOLFOS_APP_HEAP_FREED pid={pid} frames=18" for pid in (14, 15, 16, 17, 20, 21)}
 PINGD_EXIT = ("WOLFOS_APP_EXIT name=pingd pid=12 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=5 ticks=0 "
               "frames_freed=7 pmm_no_leak=1")
 PORTS_CLOSED = "WOLFOS_APP_PORTS_CLOSED pid=13 ports=1"
@@ -88,8 +94,8 @@ BOARD_EXIT = ("WOLFOS_APP_EXIT name=board pid=18 exit=0 cpl3=1 own_cr3=1 preempt
               "frames_freed=8 pmm_no_leak=1")
 PEEK_EXIT = ("WOLFOS_APP_EXIT name=peek pid=19 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=90 ticks=0 "
              "frames_freed=8 pmm_no_leak=1")
-BOARD_HEAP = "WOLFOS_APP_HEAP_FREED pid=18 frames=1"
-PEEK_HEAP = "WOLFOS_APP_HEAP_FREED pid=19 frames=1"
+BOARD_HEAP = "WOLFOS_APP_HEAP_FREED pid=18 frames=18"
+PEEK_HEAP = "WOLFOS_APP_HEAP_FREED pid=19 frames=18"
 SHARED_FREED = "WOLFOS_APP_SHARED_FREED pid=18 frames=1"
 CUBE_WINDOW = "WOLFOS_APP_WINDOW pid=20 handle=0x301 width=240 height=208 title=Cube"
 CUBE_EXIT = ("WOLFOS_APP_EXIT name=cube pid=20 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=120 ticks=9 "
@@ -99,7 +105,7 @@ GALLERY_EXIT = ("WOLFOS_APP_EXIT name=gallery pid=21 exit=0 cpl3=1 own_cr3=1 pre
                 "frames_freed=10 pmm_no_leak=1")
 CINFO_EXIT = ("WOLFOS_APP_EXIT name=cinfo pid=14 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=120 ticks=0 "
               "frames_freed=7 pmm_no_leak=1")
-HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=22 ticks=0 "
+HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=23 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
 
 
@@ -279,13 +285,13 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         PING_EXIT,
         "WOLFOS_APP_SPAWN name=cinfo pid=14 frames=7",
         "WOLFOS_DESKTOP_COMMAND name=run",
-        CINFO_EXIT,
+        STACKS[14], CINFO_EXIT,
         "WOLFOS_APP_SPAWN name=ls pid=15 frames=7",
         "WOLFOS_DESKTOP_COMMAND name=run",
-        LS_EXIT,
+        STACKS[15], LS_EXIT,
         "WOLFOS_APP_SPAWN name=rinfo pid=16 frames=7",
         "WOLFOS_DESKTOP_COMMAND name=run",
-        RINFO_EXIT,
+        STACKS[16], RINFO_EXIT,
         "WOLFOS_DESKTOP_COMMAND name=install",
         "WOLFOS_DESKTOP_FILES_CHANGED files=9 generation_advanced=1",
         PLOT_FILE,
@@ -294,7 +300,7 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         PLOT_WINDOW,
         "WOLFOS_DESKTOP_FOCUS window=9",
         "WOLFOS_DESKTOP_WINDOW app=9 state=open",
-        PLOT_EXIT,
+        STACKS[17], PLOT_EXIT,
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
         "WOLFOS_APP_SPAWN name=board pid=18 frames=8",
@@ -311,7 +317,7 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         CUBE_WINDOW,
         "WOLFOS_DESKTOP_FOCUS window=9",
         "WOLFOS_DESKTOP_WINDOW app=9 state=open",
-        CUBE_EXIT,
+        STACKS[20], CUBE_EXIT,
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
         "WOLFOS_APP_SPAWN name=gallery pid=21 frames=10",
@@ -319,7 +325,7 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         GALLERY_WINDOW,
         "WOLFOS_DESKTOP_FOCUS window=9",
         "WOLFOS_DESKTOP_WINDOW app=9 state=open",
-        GALLERY_EXIT,
+        STACKS[21], GALLERY_EXIT,
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
@@ -712,7 +718,7 @@ class TaskbarEvidenceTests(unittest.TestCase):
     def test_the_wolffs_volume_line_is_required_before_ready(self):
         self.assertIn("poweroff", validate(log(), SHUTDOWN, 0))
         for bad in (None, FILES_LINE.replace("files=4", "files=3"), FILES_LINE.replace("generation=8", "generation=1"),
-                    FILES_LINE.replace("storage=ram", "storage=disk"), FILES_LINE.replace("free_kib=240", "free_kib=0"),
+                    FILES_LINE.replace("storage=ram", "storage=disk"), FILES_LINE.replace("free_kib=4092", "free_kib=0"), FILES_LINE.replace("free_kib=4092", "free_kib=240"),
                     "WOLFOS_DESKTOP_FILES volume=none reason=geometry"):
             with self.assertRaises(ValueError, msg=bad):
                 validate(log(files_line=bad), SHUTDOWN, 0)
@@ -786,10 +792,10 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
                          rows["NOTE"], rows["SAVED"], rows["NOTE_EXIT"], rows["PAINT_FILE"], rows["PAINT_WINDOW"],
                          rows["PAINT_EXIT"], PAINT_FILE, rows["PAINT_WINDOW_2"], rows["PAINT_CLOSED"], rows["PAINT_KILLED"],
                          rows["HEAP_FREED"], rows["HEAP_EXIT"], rows["PINGD_EXIT"], rows["PORTS_CLOSED"],
-                         rows["PING_EXIT"], rows["CINFO_EXIT"], rows["LS_EXIT"], rows["RINFO_EXIT"],
-                         rows["PLOT_FILE"], rows["PLOT_WINDOW"], rows["PLOT_EXIT"], rows["PEEK_HEAP"],
+                         rows["PING_EXIT"], STACKS[14], rows["CINFO_EXIT"], STACKS[15], rows["LS_EXIT"], STACKS[16], rows["RINFO_EXIT"],
+                         rows["PLOT_FILE"], rows["PLOT_WINDOW"], STACKS[17], rows["PLOT_EXIT"], rows["PEEK_HEAP"],
                          rows["PEEK_EXIT"], rows["BOARD_HEAP"], rows["SHARED_FREED"], rows["BOARD_EXIT"],
-                         rows["CUBE_WINDOW"], rows["CUBE_EXIT"], rows["GALLERY_WINDOW"], rows["GALLERY_EXIT"]]
+                         rows["CUBE_WINDOW"], STACKS[20], rows["CUBE_EXIT"], rows["GALLERY_WINDOW"], STACKS[21], rows["GALLERY_EXIT"]]
 
     def test_every_run_is_required_as_logged(self):
         self.assertIn("spin killed after 41 ticks", check_apps(self.rows(), README, TODAY + 5))
@@ -816,14 +822,18 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
         rows.insert(rows.index(PEEK_EXIT), SHARED_FREED)
         with self.assertRaises(ValueError):
             check_apps(rows, README, TODAY + 5)
-        # A C runtime's mapped pages may go back at its end, never after.
-        rows = self.rows()
-        rows.insert(rows.index(CINFO_EXIT), "WOLFOS_APP_HEAP_FREED pid=14 frames=1")
-        self.assertIn("read-only", check_apps(rows, README, TODAY + 5))
-        rows = self.rows()
-        rows.insert(rows.index(CINFO_EXIT) + 1, "WOLFOS_APP_HEAP_FREED pid=14 frames=1")
-        with self.assertRaises(ValueError):
-            check_apps(rows, README, TODAY + 5)
+        # A C runtime's mapped pages go back at its end, never after or not
+        # at all, and never less than its stack.
+        for place, row in ((0, "frames=40"), (1, "frames=18"), (0, None), (0, "frames=17")):
+            rows = self.rows()
+            rows.remove(STACKS[14])
+            if row:
+                rows.insert(rows.index(CINFO_EXIT) + place, f"WOLFOS_APP_HEAP_FREED pid=14 {row}")
+            if row == "frames=40":
+                self.assertIn("read-only", check_apps(rows, README, TODAY + 5))
+                continue
+            with self.assertRaises(ValueError, msg=(place, row)):
+                check_apps(rows, README, TODAY + 5)
         rows = self.rows()
         rows.insert(rows.index(HEAP_EXIT), "WOLFOS_APP_HEAP_FREED pid=12 frames=1")
         with self.assertRaises(ValueError):
@@ -849,8 +859,8 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("PAINT_KILLED", "exit=-9", "exit=0"), ("PAINT_KILLED", "syscalls=4", "syscalls=0"),
             ("PAINT_WINDOW", "width=240", "width=200"), ("PAINT_WINDOW_2", "handle=0x201", "handle=0x101"),
             ("PAINT_CLOSED", "windows=1", "windows=0"), ("PAINT_FILE", "apps/paint.elf", "apps/hello.elf"),
-            ("HEAP_FREED", "frames=34", "frames=33"), ("HEAP_EXIT", "exit=0", "exit=5"),
-            ("HEAP_EXIT", "syscalls=22", "syscalls=21"),
+            ("HEAP_FREED", "frames=1031", "frames=1030"), ("HEAP_EXIT", "exit=0", "exit=5"),
+            ("HEAP_EXIT", "syscalls=23", "syscalls=22"),
             ("PINGD_EXIT", "exit=0", "exit=2"), ("PINGD_EXIT", "syscalls=5", "syscalls=4"),
             ("PING_EXIT", "exit=0", "exit=4"), ("PING_EXIT", "syscalls=10", "syscalls=9"),
             ("PORTS_CLOSED", "ports=1", "ports=0"), ("PORTS_CLOSED", "pid=13", "pid=12"),
@@ -859,7 +869,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("PLOT_EXIT", "exit=0", "exit=3"), ("PLOT_EXIT", "frames_freed=9", "frames_freed=8"),
             ("PLOT_FILE", "apps/plot.elf", "apps/hello.elf"),
             ("PEEK_EXIT", "exit=0", "exit=5"), ("BOARD_EXIT", "exit=0", "exit=1"),
-            ("SHARED_FREED", "frames=1", "frames=2"), ("PEEK_HEAP", "frames=1", "frames=2"),
+            ("SHARED_FREED", "frames=1", "frames=2"), ("PEEK_HEAP", "frames=18", "frames=19"),
             ("CUBE_EXIT", "exit=0", "exit=4"), ("CUBE_WINDOW", "height=208", "height=200"), ("PLOT_WINDOW", "width=320", "width=32"),
         ):
             with self.assertRaises(ValueError, msg=new):
@@ -1046,6 +1056,31 @@ class SmpPlacementTests(unittest.TestCase):
         rows[at] = rows[at].replace("slices=5", "slices=1")
         with self.assertRaises(ValueError):
             check_smp(rows)
+
+class SpawnTests(unittest.TestCase):
+    """A program's start is read from its own whole line."""
+
+    def started(self, *parts):
+        code = "import sys, time\nfor part in sys.argv[1:]:\n sys.stdout.write(part); sys.stdout.flush(); time.sleep(.1)"
+        proc = subprocess.Popen([sys.executable, "-c", code, *parts], stdout=subprocess.PIPE, bufsize=0)
+        try:
+            return wait_spawn(proc, bytearray(), "fetch", time.monotonic() + 20)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+    def test_half_a_line_after_another_programs_is_waited_for(self):
+        # As it came on the serial port in CI: "frames=" of the program
+        # before, then the line cut in two.
+        before = "WOLFOS_APP_HEAP_FREED pid=2 frames=18\r\n"
+        self.assertEqual(self.started(before + "WOLFOS_APP_SPAWN name=fetch pid=3 fra", "mes=9\r\n"), 3)
+        self.assertEqual(self.started(before + "WOLFOS_APP_SPAWN name=fetch pid=1", "2 frames=9\r\n"), 12)
+
+    def test_another_line_is_not_a_start(self):
+        with self.assertRaises(ValueError):
+            self.started("WOLFOS_APP_SPAWN name=fetch pid=x frames=9\r\n")
+
 
 class RecallTests(unittest.TestCase):
     """ADR-0362: a slice is called back from its AP with an IPI."""

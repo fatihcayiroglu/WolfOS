@@ -38,7 +38,9 @@ use crate::vtd_ir::{VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_TE, VTD_GCM
 use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_RTPS, VTD_GSTS_TES};
 use crate::vtd_ir::{vtd_iqa_entries, vtd_irta_entries};
 #[cfg(any(test, feature = "qemu-iommu-smoke"))]
-use crate::vtd_ir::{VtdIrDelivery, VtdIrSourceCheck, vtd_cc_global, vtd_iec_indexed, vtd_irte};
+use crate::vtd_ir::{VtdIrDelivery, VtdIrSourceCheck, vtd_iec_indexed, vtd_irte};
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
+use crate::vtd_ir::vtd_cc_global;
 
 /// IRTA size field: 2^(7 + 1) = 256 entries, one 4 KiB frame.
 const IRTA_SIZE_FIELD: u8 = 7;
@@ -686,7 +688,7 @@ const IR_LIVE_UNTRANSLATED: u32 = TRANSLATING_UNDER_IR & !VTD_GSTS_TES;
 /// (ADR-0166). Fields are private; the only constructor is
 /// [`attach_vtd_domain_queued`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub struct VtdDomainAttached {
     register_base: u64,
     owner_epoch: u64,
@@ -696,7 +698,7 @@ pub struct VtdDomainAttached {
     second_level_root: u64,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 impl VtdDomainAttached {
     #[cfg(test)]
     pub const fn register_base(&self) -> u64 {
@@ -733,7 +735,7 @@ impl VtdDomainAttached {
 /// written the caller must treat the device as attached: keep its bus
 /// mastering off and detach it before the domain id is reused.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub fn attach_vtd_domain_queued<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,

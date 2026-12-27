@@ -17,6 +17,41 @@ use core::arch::asm;
 mod date;
 pub use date::Date;
 
+/// `Vec`, `String`, `Box` and the rest of the `alloc` library (ADR-0438).
+pub extern crate alloc;
+
+mod heap;
+
+struct Mapped;
+
+// SAFETY: MEM_MAP gives fresh zeroed pages of this program's own.
+unsafe impl heap::Pages for Mapped {
+    fn map(&self, pages: usize) -> *mut u8 {
+        map(pages as u64, true).unwrap_or(core::ptr::null_mut())
+    }
+    unsafe fn unmap(&self, at: *mut u8, pages: usize) {
+        // Refused only for pages that aren't mapped: nothing to do then.
+        let _ = unmap(at, pages as u64);
+    }
+}
+
+struct Memory(heap::Heap<Mapped>);
+
+// SAFETY: `Heap` hands out aligned blocks of at least the layout's size,
+// each to one owner until it is released.
+unsafe impl core::alloc::GlobalAlloc for Memory {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        self.0.allocate(layout)
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: core::alloc::Layout) {
+        // SAFETY: the caller's promise is `release`'s.
+        unsafe { self.0.release(at, layout) }
+    }
+}
+
+#[global_allocator]
+static MEMORY: Memory = Memory(heap::Heap::new(Mapped));
+
 pub mod sys {
     pub const PUTC: u64 = 4;
     pub const OPEN: u64 = 6;
@@ -53,6 +88,9 @@ pub mod sys {
     pub const AFFINITY_GET: u64 = 60;
     pub const AFFINITY_SET: u64 = 61;
     pub const CPU: u64 = 62;
+    pub const SPAWN: u64 = 74;
+    pub const WAIT: u64 = 75;
+    pub const KILL: u64 = 76;
     pub const AUDIO_STATUS: u64 = 63;
     pub const AUDIO_OPEN: u64 = 64;
     pub const AUDIO_WRITE: u64 = 65;
@@ -327,6 +365,46 @@ pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
 }
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
     check(call(sys::MEM_UNMAP, at as u64, pages, 0)).map(|_| ())
+}
+
+/// A program this one started (ADR-0439).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Child(u64);
+impl Child {
+    /// Start a built-in program by name, or an installed one as
+    /// `apps/NAME.elf`, with its arguments. At most 4 at a time.
+    pub fn start(program: &str, args: &[&str]) -> Result<Child, u64> {
+        let mut command = [0u8; 192];
+        let mut at = 0;
+        for word in core::iter::once(&program).chain(args) {
+            // Each word with a NUL after it, which is there already.
+            let end = at + word.len();
+            command.get_mut(at..end).ok_or(22u64)?.copy_from_slice(word.as_bytes());
+            at = end + 1;
+        }
+        if at > command.len() {
+            return Err(22);
+        }
+        check(call(sys::SPAWN, command.as_ptr() as u64, at as u64, 0)).map(Child)
+    }
+    pub fn pid(self) -> u64 { self.0 }
+    /// Its exit status, once: -9 if it was ended, -1 after a fault, None
+    /// if it still runs after `ticks` (0 to 1000).
+    pub fn wait(self, ticks: u64) -> Result<Option<i32>, u64> {
+        Ok(wait(self.0, ticks)?.map(|(_, status)| status))
+    }
+    /// End it; `wait` tells its end like any other.
+    pub fn end(self) -> Result<(), u64> {
+        check(call(sys::KILL, self.0, 0, 0)).map(|_| ())
+    }
+}
+/// Whichever child ends first within `ticks`, and its exit status.
+pub fn wait_any(ticks: u64) -> Result<Option<(Child, i32)>, u64> {
+    Ok(wait(0, ticks)?.map(|(pid, status)| (Child(pid), status)))
+}
+fn wait(pid: u64, ticks: u64) -> Result<Option<(u64, i32)>, u64> {
+    let ended = check(call(sys::WAIT, pid, ticks, 0))?;
+    Ok((ended != 0).then_some((ended >> 32, ended as u32 as i32)))
 }
 
 /// Message ports (ADR-0351): create (an empty name is unlisted), look up,
@@ -623,6 +701,22 @@ macro_rules! entry {
             "    dec rdx",
             "    jmp 1b",
             "2:",
+            // A stack of 16 pages with a guard page below it (ADR-0438)
+            // in place of the one page a program starts on, if there is
+            // memory for it: MEM_MAP(16, read-write).
+            "    mov r12, rdi",
+            "    mov r13, rsi",
+            "    mov eax, 40",
+            "    mov edi, 16",
+            "    mov esi, 3",
+            "    xor edx, edx",
+            "    int 0x80",
+            "    test rax, rax",
+            "    jle 3f",
+            "    lea rsp, [rax + 16 * 4096]",
+            "3:",
+            "    mov rdi, r12",
+            "    mov rsi, r13",
             "    xor ebp, ebp",
             "    and rsp, -16",
             "    call {start}",

@@ -190,7 +190,7 @@ impl ElfPageTables {
         for (i, request) in requests[..count].iter_mut().enumerate() {
             let leaf = self.launch.layout.leaves[i].ok_or(StageError::MissingSource)?;
             let source = leaf.source_segment.ok_or(StageError::MissingSource)?;
-            let segment = self.launch.layout.image.segments[source]
+            let segment = self.launch.layout.image.segments[usize::from(source)]
                 .as_ref().ok_or(StageError::MissingSource)?;
             *request = (segment, leaf.virtual_address);
         }

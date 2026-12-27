@@ -50,7 +50,7 @@ fn packages(path: &std::path::Path) {
     for (name, program, version, requested) in [("hello", "hello", 0x01_00_00u32, 0u32), ("reader", "reader", 0x01_01_00, 0b1)] {
         let elf = path.join(format!("wolfos-app-{program}.elf"));
         let payload = fs::read(&elf).expect("read program for its package");
-        assert!(payload.len() < 32 * 1024, "{program} does not fit a package");
+        assert!(payload.len() <= 1024 * 1024, "{program} does not fit a package");
         let out = Command::new("sha256sum").arg(&elf).output().expect("run sha256sum");
         assert!(out.status.success(), "sha256sum failed");
         let hex = String::from_utf8(out.stdout).expect("sha256sum output");
@@ -74,6 +74,7 @@ fn packages(path: &std::path::Path) {
 fn rust_apps(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfos.rs");
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfshader.rs");
+    println!("cargo:rerun-if-changed=user/sdk/rust/heap.rs");
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     // Position independent (ADR-0358): the target's prebuilt core is, and
     // the program and the SDK are compiled the same way.
@@ -86,7 +87,7 @@ fn rust_apps(path: &std::path::Path) {
         "user/sdk/rust/wolfos.rs"]);
     checked(&rustc, &args);
     let extern_sdk = format!("wolfos={}", sdk.display());
-    for name in ["rinfo", "peek", "cube", "gallery", "ask"] {
+    for name in ["rinfo", "peek", "cube", "gallery", "ask", "family"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");
         let elf = path.join(format!("wolfos-app-{name}.elf"));
@@ -266,7 +267,7 @@ fn c_apps(path: &std::path::Path) {
     let runtime = path.join("wolfos-sdk-runtime.o");
     compile("user/sdk/c/crt0.S", &crt0);
     compile("user/sdk/c/wolfos.c", &runtime);
-    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record", "fetch", "today"] {
+    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record", "fetch", "today", "disktest"] {
         let source = format!("user/apps/{name}.c");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));
@@ -330,6 +331,7 @@ fn main() {
         name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT" && name != "CARGO_FEATURE_DESKTOP_AP_STALL"
             && name != "CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE" && name != "CARGO_FEATURE_E1000E_DESKTOP_SMOKE"
             && name != "CARGO_FEATURE_NVME_DESKTOP_SMOKE" && name != "CARGO_FEATURE_AHCI_DESKTOP_SMOKE"
+            && name != "CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE"
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");
@@ -359,10 +361,12 @@ fn main() {
     if usb_vtd || usb_amd {
         println!("cargo::rustc-cfg=xhci_translated");
     }
-    // The desktop with its files on a disk behind VT-d (ADR-0434).
-    let nvme_desktop = env::var_os("CARGO_FEATURE_NVME_DESKTOP_SMOKE").is_some();
-    let ahci_desktop = env::var_os("CARGO_FEATURE_AHCI_DESKTOP_SMOKE").is_some();
-    println!("cargo::rustc-check-cfg=cfg(nvme_desktop, ahci_desktop, desktop_device)");
+    // The desktop with its files on a disk behind VT-d (ADR-0434), or with all of its devices, each in a domain of its own (ADR-0435).
+    let protected = env::var_os("CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE").is_some();
+    let nvme_alone = env::var_os("CARGO_FEATURE_NVME_DESKTOP_SMOKE").is_some();
+    let ahci_alone = env::var_os("CARGO_FEATURE_AHCI_DESKTOP_SMOKE").is_some();
+    let (nvme_desktop, ahci_desktop) = (nvme_alone || protected, ahci_alone || protected);
+    println!("cargo::rustc-check-cfg=cfg(nvme_desktop, ahci_desktop, desktop_device, protected_desktop)");
     if nvme_desktop {
         println!("cargo::rustc-cfg=nvme_desktop");
     }
@@ -375,12 +379,16 @@ fn main() {
     let nic_amd = env::var_os("CARGO_FEATURE_E1000E_AMDVI_SMOKE").is_some();
     println!("cargo::rustc-check-cfg=cfg(e1000e, net_session, net_link, net_stack)");
     // The desktop over that driver (ADR-0431), and nothing else beside it.
-    let nic_desktop = env::var_os("CARGO_FEATURE_E1000E_DESKTOP_SMOKE").is_some();
+    let nic_alone = env::var_os("CARGO_FEATURE_E1000E_DESKTOP_SMOKE").is_some();
+    let nic_desktop = nic_alone || protected;
     // One device's proof runs the desktop: each owns the remapping unit.
-    let devices = [nic_desktop, audio_desktop, nvme_desktop, ahci_desktop].into_iter().filter(|&on| on).count();
+    let devices = [nic_alone, audio_desktop, nvme_alone, ahci_alone, protected].into_iter().filter(|&on| on).count();
     if devices != 0 {
         assert!(devices == 1 && !flavor, "a desktop with a device behind VT-d must be built alone");
         println!("cargo::rustc-cfg=desktop_device");
+        if protected {
+            println!("cargo::rustc-cfg=protected_desktop");
+        }
     }
     if nic_desktop {
         println!("cargo::rustc-cfg=net_stack");
@@ -396,7 +404,7 @@ fn main() {
     }
     // The VT-d translation proof (ADR-0395): one driver behind the unit.
     println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || nic_vtd || nic_desktop || audio_vtd || audio_desktop || nvme_desktop || ahci_desktop {
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || nic_vtd || nic_desktop || audio_vtd || audio_desktop || protected || nvme_desktop || ahci_desktop {
         println!("cargo::rustc-cfg=vtd_driver_proof");
     }
     // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
@@ -406,7 +414,7 @@ fn main() {
         println!("cargo::rustc-cfg=amdvi_driver_proof");
     }
     println!("cargo::rustc-check-cfg=cfg(wolfaudio_translated)");
-    if audio_vtd || audio_amd || audio_desktop {
+    if audio_vtd || audio_amd || audio_desktop || protected {
         println!("cargo::rustc-cfg=wolfaudio_translated");
     }
     // The AHCI driver core on translated addresses, behind VT-d

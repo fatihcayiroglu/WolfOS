@@ -9,10 +9,11 @@
 //! file owns the framebuffer copy, the input loop and the shell's actions.
 //!
 //! Boot CPU only. Nothing here maps memory, starts a driver or touches
-//! DMA; the framebuffer is the one Limine mapped, written with volatile
-//! stores inside bounds checked once at the start.
+//! DMA; the framebuffer is the one Limine mapped, or one `desktop_screens`
+//! did, written with volatile stores inside bounds checked beforehand.
 
 use crate::desktop_cursor as cursor;
+use crate::desktop_screens::{Adapters, Frame, Shared};
 use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetInfo, NetState, SoundChange, SoundInfo, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
@@ -24,6 +25,9 @@ use wolfos_model::audio_service::{self, Backend};
 use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{Area as ViewArea, Viewport};
+use wolfos_model::process_calls;
+use wolfos_model::screen_modes::SCREENS;
+use wolfos_model::system_disk;
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -34,6 +38,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
 pub struct Boot {
+    /// Limine's memory map.
+    pub entries: &'static [&'static limine::memmap::Entry],
     pub framebuffer: *mut u8,
     pub width: u64,
     pub height: u64,
@@ -44,6 +50,22 @@ pub struct Boot {
     pub power: Option<acpi_walk::PowerPlan>,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
+    /// The files that make a disk start WolfOS, and the slot of such a disk
+    /// that this kernel came from.
+    pub medium: (Option<system_disk::Files<'static>>, Option<system_disk::Slot>),
+}
+
+impl Boot {
+    /// The screens. Called once: it maps the adapters it finds.
+    pub fn adapters(&self) -> Adapters {
+        let frame = Frame {
+            pixels: self.framebuffer.cast::<u32>(),
+            stride: (self.pitch / 4) as usize,
+            width: self.width as u32,
+            height: self.height as u32,
+        };
+        Adapters::find(frame, self.hhdm, self.entries)
+    }
 }
 
 /// The persistent disk, when a legacy IDE channel has one (ADR-0342).
@@ -132,9 +154,11 @@ fn info(info: &user_app::Info) -> ProcInfo {
 }
 
 /// Every program's open files: 8 at most in all, 2 of them being written.
-static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
+static mut APP_FILES: app_files::AppFiles<8, 2, 2048> = app_files::AppFiles::new();
 /// Message ports between programs (ADR-0351).
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
+/// Which program started which (ADR-0439).
+static mut CHILDREN: process_calls::Children<{ user_app::MAX * process_calls::PER_PARENT }> = process_calls::Children::new();
 /// Who may use audio, and the queues between programs and the device: too
 /// large for the stack. `run` alone borrows them, once.
 static mut AUDIO: audio_service::Service<32> = audio_service::Service::new();
@@ -181,6 +205,67 @@ impl<'d> Services<'d> {
         self.network.retire(pid, self.link);
     }
 }
+
+/// What programs that start programs may reach (ADR-0439).
+struct Family<'f, 'a, 's> {
+    desk: &'f mut Desk<'a>,
+    services: &'f RefCell<Services<'s>>,
+}
+
+impl process_calls::Backend for Family<'_, '_, '_> {
+    fn confined(&self, pid: u64) -> bool {
+        // SAFETY: the boot CPU alone serves calls, and this borrow ends here.
+        unsafe { (*(&raw const APP_FILES)).is_confined(pid) }
+    }
+    fn free(&self) -> usize {
+        user_app::free_slots()
+    }
+    fn start(&mut self, parent: u64, program: process_calls::Program<'_>, args: &[u8]) -> Result<u64, process_calls::Error> {
+        use process_calls::{Error, Program};
+        // As `run` starts it: its own identity, consent to nothing.
+        let mut procs = KernelProcs { services: self.services };
+        let started = match program {
+            Program::BuiltIn(name) => {
+                user_app::image(name).ok_or(Error::NotFound)?;
+                procs.spawn(name, args)
+            }
+            Program::Installed { path, name } => {
+                if !self.desk.primary_entry_exists(path) {
+                    return Err(Error::NotFound);
+                }
+                self.desk.spawn_installed(&mut procs, name, path, args)
+            }
+        };
+        let pid = started.map_err(|_| Error::NotAProgram)?;
+        if user_app::inherit_cpu(parent, pid).is_err() {
+            let _ = user_app::kill(pid);
+            return Err(Error::Again);
+        }
+        serial::write_fmt(format_args!("WOLFOS_APP_CHILD pid={pid} parent={parent}\n"));
+        Ok(pid)
+    }
+    fn kill(&mut self, pid: u64) {
+        // Refused only if it has just ended by itself.
+        let _ = user_app::kill(pid);
+    }
+}
+
+/// Serve a call of a program that starts others; true once answered.
+#[inline(never)]
+fn process_call(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>, request: &user_app::Request, now: u64) -> bool {
+    // SAFETY: boot CPU only; the desktop alone serves calls.
+    let children = unsafe { &mut *(&raw mut CHILDREN) };
+    let mut answer = process_calls::Answer::Now(app_files::EFAULT);
+    user_app::user_memory(request.pid, |memory| {
+        let family = &mut Family { desk, services };
+        answer = children.call(request.pid, request.number, request.args, (request.since, now), family, memory);
+        0
+    });
+    let process_calls::Answer::Now(value) = answer else { return false };
+    let _ = user_app::answer(request.pid, value);
+    true
+}
+
 impl audio_service::UserMemory for dyn app_files::UserMemory + '_ {
     // One checked copy moves at most `MAX_COPY` bytes; PCM comes in larger
     // pieces. A fault part way refuses the call: nothing is played, and
@@ -287,8 +372,7 @@ fn fail(error: crate::wolf_files::Error) -> app_files::Fail {
 /// An ELF file read for `run FILE.elf`, or a whole file a program reads;
 /// zero at boot (.bss).
 static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
-/// The largest ELF file `run` loads.
-const ELF_FILE_BYTES: usize = 32 * 1024;
+const ELF_FILE_BYTES: usize = app_files::MAX_FILE;
 
 impl KernelProcs<'_, '_> {
     fn start(&mut self, name: &str, image: &[u8], args: &[u8], approved: Option<&'static [u8]>) -> Result<u64, &'static str> {
@@ -328,10 +412,10 @@ impl Processes for KernelProcs<'_, '_> {
         // SAFETY: boot CPU only, and only here; the launch reads the bytes
         // before this returns, so the buffer is free again afterwards.
         let buffer = unsafe { &mut *(&raw mut ELF_FILE) };
-        let n = volume.read(path, buffer).map_err(|_| "cannot read the file")?;
-        if n == ELF_FILE_BYTES {
-            return Err("the file is larger than 32 KiB");
-        }
+        let n = volume.read(path, buffer).map_err(|why| match why {
+            b"too_large" => "the file is larger than 4 MiB",
+            _ => "cannot read the file",
+        })?;
         serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
         let confine = package_confinement(name, path, &buffer[..n], volume)?;
         let pid = self.start(name, &buffer[..n], args, None)?;
@@ -586,6 +670,10 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
     // stays unanswered until one comes or its timeout passes.
     let now = user_app::ticks();
     for request in user_app::requests().into_iter().flatten() {
+        if process_calls::is_process_call(request.number) {
+            changed |= process_call(desk, services, &request, now) && request.number == process_calls::SYS_SPAWN;
+            continue;
+        }
         // SAFETY: boot CPU only; the buffer is used only while one call
         // or one `run FILE.elf` is served, never both at once.
         let scratch = unsafe { &mut *(&raw mut ELF_FILE) };
@@ -644,14 +732,14 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
         }
         // SAFETY: as above, the boot CPU alone serves calls.
         let files = unsafe { &mut *(&raw mut APP_FILES) };
-        let value = user_app::user_memory(request.pid, |memory| {
-            let program = request.name;
-            let mounted = !desk.primary_entry_exists("system");
-            let boot = boot_files();
-            let mut primary = DeskFiles(desk);
-            let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
-            files.call(request.pid, program.as_str(), request.number, request.args, memory, &mut store, scratch)
-        });
+        let mounted = !desk.primary_entry_exists("system");
+        let boot = boot_files();
+        let mut primary = DeskFiles(desk);
+        let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
+        let mut memory = user_app::WaitingMemory(request.pid);
+        let value = files.call(
+            request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
+        );
         if let Some(saved) = files.take_saved() {
             serial::write_fmt(format_args!(
                 "WOLFOS_APP_SAVED pid={} path={} bytes={}\n",
@@ -727,6 +815,9 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                     "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
                     p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == p.leased),
                 ));
+                // Its parent can wait for that now (ADR-0439).
+                // SAFETY: as above.
+                unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
                 desk.process_ended(&info(p))
             }
         };
@@ -845,39 +936,55 @@ static mut BUFFERS: Buffers = Buffers {
     program_images: [0; desk::IMAGE_POOL],
 };
 
-/// The framebuffer region the desktop is shown in, checked once.
-struct Shown {
-    framebuffer: *mut u32,
-    stride: usize,
-    /// Aspect-preserving mapping from logical desktop to physical pixels.
+/// One screen: where its pixels go and which part of the canvas it shows.
+#[derive(Clone, Copy)]
+struct Output {
+    frame: Frame,
+    /// Aspect-preserving mapping from its canvas to physical pixels.
     view: Viewport,
+    /// Where its canvas starts from the left.
+    left: u32,
+}
+
+/// The screens the desktop is shown on.
+struct Shown {
+    outputs: [Option<Output>; SCREENS],
+    /// The canvas the screens share, as it was composed.
+    canvas: (u32, u32),
     /// The arrow's tip, in desktop pixels.
     pointer: (u32, u32),
     /// Whether the arrow is drawn: only with a working mouse.
     arrow: bool,
 }
 
-impl Shown {
-    /// Copy one area of the composed desktop out, the arrow over it.
-    fn show(&self, screen: &[u32], (x, y, width, height): cursor::Area) {
-        let Some(area) = self.view.damage(ViewArea { x, y, width, height }) else { return };
+impl Output {
+    fn show(&self, shown: &Shown, screen: &[u32], (x, y, width, height): cursor::Area) {
         let (lw, lh) = self.view.logical_size();
+        // The part of the area on this screen, from its own corner.
+        let (from, to) = (x.max(self.left), (x + width).min(self.left + lw));
+        let bottom = (y + height).min(lh);
+        if from >= to || y >= bottom {
+            return;
+        }
+        let area = ViewArea { x: from - self.left, y, width: to - from, height: bottom - y };
+        let Some(area) = self.view.damage(area) else { return };
         let p = self.view.physical();
-        let (px, py) = self.pointer;
+        let (px, py) = shown.pointer;
         // The inverse map is one division per row and an integer stepping
         // accumulator per column, not a division for every physical pixel.
         let numerator = (area.x - p.x) * lw;
         let (start, rem) = (numerator / p.width, numerator % p.width);
         for row in area.y..area.y + area.height {
             let sy = (row - p.y) * lh / p.height;
-            let line = row as usize * self.stride;
-            let (mut sx, mut remainder) = (start, rem);
+            let line = row as usize * self.frame.stride;
+            let (mut sx, mut remainder) = (self.left + start, rem);
             for col in area.x..area.x + area.width {
-                let beneath = screen[(sy * lw + sx) as usize];
-                let pixel = if self.arrow { cursor::shown(px, py, sx, sy, beneath) } else { beneath };
-                // SAFETY: run checked the framebuffer's address, pitch and
-                // extent; the viewport only produces coordinates within it.
-                unsafe { self.framebuffer.add(line + col as usize).write_volatile(pixel) };
+                let beneath = screen[(sy * shown.canvas.0 + sx) as usize];
+                let pixel = if shown.arrow { cursor::shown(px, py, sx, sy, beneath) } else { beneath };
+                // SAFETY: the frame's address and extent were checked when
+                // it was mapped; the viewport only produces coordinates
+                // within it.
+                unsafe { self.frame.pixels.add(line + col as usize).write_volatile(pixel) };
                 remainder += lw;
                 if remainder >= p.width {
                     remainder -= p.width;
@@ -887,21 +994,83 @@ impl Shown {
         }
     }
 
-    /// Follow a change of the interface scale, before anything composed for
-    /// it is shown; whether there was one.
-    fn follow(&mut self, desk: &Desk<'_>, boot: &Boot) -> bool {
-        let Some(view) = desk.view().filter(|view| *view != self.view) else { return false };
-        self.view = view;
-        let (x, y) = desk.pointer_at();
-        self.pointer = (x as u32, y as u32);
-        self.surround(boot.width as usize, boot.height as usize);
-        let ((width, height), p) = (view.logical_size(), view.physical());
-        let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
-        serial::write_fmt(format_args!(
-            "WOLFOS_DESKTOP_SCALE percent={} logical={width}x{height} physical={},{}:{}x{} terminal={tx},{ty}\n",
-            desk.scale(), p.x, p.y, p.width, p.height,
-        ));
-        true
+    /// Fill the screen outside its canvas once.
+    fn surround(&self) {
+        let p = self.view.physical();
+        let (x, y, right, bottom) = (p.x as usize, p.y as usize,
+            (p.x + p.width) as usize, (p.y + p.height) as usize);
+        for row in 0..self.frame.height as usize {
+            let width = self.frame.width as usize;
+            let spans = if (y..bottom).contains(&row) {
+                [0..x, right..width]
+            } else { [0..width, 0..0] };
+            for span in spans {
+                for col in span {
+                    // SAFETY: inside the checked frame, as in `show`.
+                    unsafe { self.frame.pixels.add(row * self.frame.stride + col).write_volatile(desk::BACKGROUND) };
+                }
+            }
+        }
+    }
+}
+
+impl Shown {
+    /// Copy one area of the composed desktop out, the arrow over it.
+    fn show(&self, screen: &[u32], area: cursor::Area) {
+        for output in self.outputs.iter().flatten() {
+            output.show(self, screen, area);
+        }
+    }
+
+    /// Follow a change of a screen or of the interface scale, before
+    /// anything composed for it is shown; whether there was one.
+    // Its own frame, so the session loop that calls it stays small.
+    #[inline(never)]
+    fn follow(&mut self, desk: &Desk<'_>, adapters: &RefCell<Adapters>) -> bool {
+        let adapters = adapters.borrow();
+        let views = [desk.view().map(|view| (view, 0)), desk.second_view()];
+        let mut any = false;
+        for (n, (view, output)) in views.into_iter().zip(self.outputs.iter_mut()).enumerate() {
+            let now = view.zip(adapters.frame(n)).map(|((view, left), frame)| Output { frame, view, left });
+            let same = match (&now, &*output) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.view == b.view && a.left == b.left && a.frame.pixels == b.frame.pixels
+                        && (a.frame.width, a.frame.height) == (b.frame.width, b.frame.height)
+                }
+                _ => false,
+            };
+            if same {
+                continue;
+            }
+            any = true;
+            *output = now;
+            let Some(Output { frame, view, left }) = now else {
+                serial::write_fmt(format_args!("WOLFOS_DESKTOP_SCREEN screen={} size=off\n", n + 1));
+                continue;
+            };
+            let ((width, height), p) = (view.logical_size(), view.physical());
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_SCREEN screen={} size={}x{} logical={width}x{height} left={left} physical={},{}:{}x{}\n",
+                n + 1, frame.width, frame.height, p.x, p.y, p.width, p.height,
+            ));
+            if n == 0 {
+                let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
+                serial::write_fmt(format_args!(
+                    "WOLFOS_DESKTOP_SCALE percent={} logical={width}x{height} physical={},{}:{}x{} terminal={tx},{ty}\n",
+                    desk.scale(), p.x, p.y, p.width, p.height,
+                ));
+            }
+        }
+        if any {
+            self.canvas = desk.canvas();
+            let (x, y) = desk.pointer_at();
+            self.pointer = (x as u32, y as u32);
+            for output in self.outputs.iter().flatten() {
+                output.surround();
+            }
+        }
+        any
     }
 
     fn show_rect(&self, screen: &[u32], rect: Option<crate::gfx_raster::Rect>) {
@@ -911,7 +1080,7 @@ impl Shown {
     }
 
     fn arrow_area(&self) -> Option<cursor::Area> {
-        let (width, height) = self.view.logical_size();
+        let (width, height) = self.canvas;
         self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, width, height)).flatten()
     }
 
@@ -932,39 +1101,24 @@ impl Shown {
             }
         }
     }
-
-    /// Fill the framebuffer outside the desktop once.
-    fn surround(&self, fb_width: usize, fb_height: usize) {
-        let p = self.view.physical();
-        let (x, y, right, bottom) = (p.x as usize, p.y as usize,
-            (p.x + p.width) as usize, (p.y + p.height) as usize);
-        for row in 0..fb_height {
-            let spans = if (y..bottom).contains(&row) {
-                [0..x, right..fb_width]
-            } else { [0..fb_width, 0..0] };
-            for span in spans {
-                for col in span {
-                    // SAFETY: inside the checked framebuffer, as in `show`.
-                    unsafe { self.framebuffer.add(row * self.stride + col).write_volatile(desk::BACKGROUND) };
-                }
-            }
-        }
-    }
 }
 
 /// How often the clock chip is read again: every ten minutes.
 const CLOCK_TICKS: u64 = 600 * user_app::TICK_HZ as u64;
 
-/// Read the PC's real-time clock chip, for the time of day (ADR-0433),
-/// unless the firmware says there is none.
+/// Read the PC's real-time clock chip, for the time of day (ADR-0433).
 fn set_clock(boot: &Boot) {
+    if let Some(unix) = read_clock(boot) {
+        user_app::set_wall(unix);
+    }
+}
+
+/// The clock chip's time, unless the firmware says there is none.
+fn read_clock(boot: &Boot) -> Option<u64> {
     // FADT IA-PC boot architecture flags (ACPI 6.5, table 5.10).
     const NO_RTC: u16 = 1 << 5;
     let absent = boot.power.as_ref().and_then(|plan| plan.fadt.boot_arch).is_some_and(|flags| flags & NO_RTC != 0);
-    let read = if absent { None } else { wolfos_model::civil_time::read(rtc_register) };
-    if let Some(unix) = read {
-        user_app::set_wall(unix);
-    }
+    if absent { None } else { wolfos_model::civil_time::read(rtc_register) }
 }
 
 fn rtc_register(index: u8) -> u8 {
@@ -991,8 +1145,9 @@ fn facts(boot: &Boot) -> Facts {
         total_frames: stats.total_frames,
         metadata_frames: stats.metadata_frames,
         allocated_frames: stats.allocated_frames,
-        // The desktop knows it.
+        // The desktop knows these.
         scale: 0,
+        screens: Default::default(),
         unix: user_app::wall(),
         // And this.
         zone: 0,
@@ -1092,7 +1247,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Zone(_) | Action::Edit | Action::Wait => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Zone(_) | Action::Edit | Action::Wait => {}
         Action::Halt => {
             return true;
         }
@@ -1173,12 +1328,15 @@ fn layout_name(layout: KeyLayout) -> &'static str {
 
 /// The boot facts, kept while a device's proof sets itself up.
 #[cfg(desktop_device)]
-static mut PREPARED: Option<Boot> = None;
+static mut PREPARED: Option<(Boot, Adapters)> = None;
 
 #[cfg(desktop_device)]
 pub fn prepare(boot: Boot) {
+    // Its page tables stay for good, so they are there before the proof
+    // counts the frames in use.
+    let adapters = boot.adapters();
     // SAFETY: boot CPU only, before `run_prepared`.
-    unsafe { (&raw mut PREPARED).write(Some(boot)) };
+    unsafe { (&raw mut PREPARED).write(Some((boot, adapters))) };
 }
 
 #[cfg(desktop_device)]
@@ -1188,8 +1346,8 @@ pub fn run_prepared(
     disk: Option<&'static mut dyn wolf_files::Disk>,
 ) -> Result<(), &'static str> {
     // SAFETY: boot CPU only; `prepare` has returned.
-    let boot = unsafe { (*(&raw mut PREPARED)).take() }.ok_or("desktop_not_prepared")?;
-    run(boot, device, link, disk);
+    let (boot, adapters) = unsafe { (*(&raw mut PREPARED)).take() }.ok_or("desktop_not_prepared")?;
+    run(boot, adapters, device, link, disk);
     Ok(())
 }
 
@@ -1199,6 +1357,7 @@ pub fn run_prepared(
 /// `disk`, or on the legacy IDE disk if there is one. Called once.
 pub fn run(
     boot: Boot,
+    adapters: Adapters,
     device: &mut dyn Backend,
     link: &mut dyn net_service::Backend,
     disk: Option<&'static mut dyn wolf_files::Disk>,
@@ -1224,6 +1383,14 @@ pub fn run(
     // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
     let buffers = unsafe { &mut *(&raw mut BUFFERS) };
     let wolf_files = start_files(&mut buffers.ram_disk);
+    let (files, slot) = boot.medium;
+    if let Some(files) = files {
+        let mut seed = [0; 16];
+        // SAFETY: reading the time-stamp counter has no effect.
+        seed[..8].copy_from_slice(&unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
+        seed[8..].copy_from_slice(&read_clock(&boot).unwrap_or(0).to_le_bytes());
+        wolf_files.set_medium(wolf_files::Medium { files, slot, seed });
+    }
     // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
     // disk waits for `disk format`; any other disk is left alone.
     let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
@@ -1234,6 +1401,16 @@ pub fn run(
                 serial::write_fmt(format_args!("WOLFOS_DISK_NOT_MOUNTED reason={why:?}\n"));
                 spare = Some(disk);
             }
+        }
+    }
+    if let Some(state) = wolf_files.system() {
+        let from = slot.map_or("medium", system_disk::Slot::name);
+        match state {
+            Ok(state) => serial::write_fmt(format_args!(
+                "WOLFOS_SYSTEM_DISK active={} previous={} started_from={from}\n",
+                state.active.name(), u8::from(state.previous),
+            )),
+            Err(why) => serial::write_fmt(format_args!("WOLFOS_SYSTEM_DISK reason={why:?} started_from={from}\n")),
         }
     }
     let storage = if wolf_files.on_disk() { "disk" } else { "ram" };
@@ -1276,6 +1453,8 @@ pub fn run(
         image_memory: unsafe { &mut *(&raw mut IMAGE_MEMORY) },
     };
     let mut kernel = KernelProcs { services: &services };
+    let adapters = RefCell::new(adapters);
+    let mut screens = Shared(&adapters);
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
         Err(error) => {
@@ -1289,13 +1468,12 @@ pub fn run(
     }
     let mut on_disk = desk.files_on_disk();
     desk.set_programs(&user_app::PROGRAMS, &mut kernel);
-    desk.set_display(boot.width, boot.height);
+    desk.set_screens(&mut screens);
     // Large enough for any interface scale.
     let screen = &mut buffers.screen[..];
     let mut shown = Shown {
-        framebuffer: boot.framebuffer.cast::<u32>(),
-        stride: (boot.pitch / 4) as usize,
-        view,
+        outputs: [None; SCREENS],
+        canvas: (width, height),
         pointer: (width / 2, height / 2),
         arrow: false,
     };
@@ -1319,11 +1497,10 @@ pub fn run(
         None => serial::write_line("WOLFOS_DESKTOP_CLOCK_UNAVAILABLE"),
     }
     shown.arrow = found.is_ok();
-    shown.surround(boot.width as usize, boot.height as usize);
     match desk.start(facts(&boot), screen) {
         Ok(area) => {
             user_app::set_zone(desk.zone());
-            shown.follow(&desk, &boot);
+            shown.follow(&desk, &adapters);
             shown.show_rect(screen, area);
         }
         Err(error) => {
@@ -1331,7 +1508,7 @@ pub fn run(
             crate::halt_forever()
         }
     }
-    let view = shown.view;
+    let Some(view) = desk.view() else { unavailable("unsupported_screen") };
     let (width, height) = view.logical_size();
     let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
     let (mx, my, _, _) = desk.window(desk::MONITOR_ID).unwrap_or((0, 0, 0, 0));
@@ -1348,9 +1525,10 @@ pub fn run(
     ));
 
     let p = view.physical();
+    let frame = adapters.borrow().frame(0).unwrap_or(adapters.borrow().boot);
     serial::write_fmt(format_args!(
         "WOLFOS_DESKTOP_VIEWPORT logical={width}x{height} framebuffer={}x{} physical={},{}:{}x{} pitch={}\n",
-        boot.width, boot.height, p.x, p.y, p.width, p.height, boot.pitch,
+        frame.width, frame.height, p.x, p.y, p.width, p.height, 4 * frame.stride,
     ));
 
     let mut set1 = Set1::new();
@@ -1394,18 +1572,23 @@ pub fn run(
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, screen)) {
-                        Ok(repaint) => shown.show_rect(screen, repaint),
+                        Ok(repaint) => {
+                            // A size nobody confirmed has gone back.
+                            shown.follow(&desk, &adapters);
+                            shown.show_rect(screen, repaint);
+                        }
                         Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=process reason={error}\n")),
                     }
                 }
                 continue;
             }
             Input::Key(byte) => {
+                desk.tell_ticks(user_app::ticks());
                 for event in set1.feed(byte).as_slice() {
                     match desk.key(event.usage, event.down, || facts(&boot), screen) {
                         Ok(Outcome { repaint, ran, action }) => {
                             user_app::set_zone(desk.zone());
-                            shown.follow(&desk, &boot);
+                            shown.follow(&desk, &adapters);
                             shown.show_rect(screen, repaint);
                             if let Some(name) = ran {
                                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
@@ -1452,6 +1635,16 @@ pub fn run(
         match desk.sample(facts(&boot), irqs, screen) {
             Ok(repaint) => shown.show_rect(screen, repaint),
             Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=sample reason={error}\n")),
+        }
+        // Input that never stops must not hold up the end of a trial.
+        if desk.trying().is_some() {
+            match desk.after_processes(user_app::ticks(), screen) {
+                Ok(repaint) => {
+                    shown.follow(&desk, &adapters);
+                    shown.show_rect(screen, repaint);
+                }
+                Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=trial reason={error}\n")),
+            }
         }
         // Say what the pointer changed, for the QEMU acceptance step.
         if desk.focused() != focus {

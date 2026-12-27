@@ -115,7 +115,7 @@ pub(crate) mod translated;
 
 // Two distinct synthetic stereo sources exercise per-stream and master gain
 // in the actual hardware playback path. The host checks every mixed pair.
-#[cfg(any(feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
+#[cfg(any(feature = "wolfaudio-hda-playback-smoke", all(wolfaudio_translated, not(protected_desktop))))]
 fn fill_mixed(page: &mut [u8; crate::wolfaudio_pcm::PAGE_BYTES]) -> Result<(), &'static str> {
     use crate::{wolfaudio_mixer as mixer, wolfaudio_pcm as pcm};
     let a = mixer::Gain::new(192).ok_or("mixer_gain")?;

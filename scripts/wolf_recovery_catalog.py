@@ -10,10 +10,10 @@ import zlib
 
 import wolf_recovery_parts as parts
 
-MAX_FILES = 128
+MAX_FILES = 1024
 BEGIN = re.compile(r"WOLF_CATALOG_BEGIN view=(current|previous) generation=([0-9]{1,20})")
 FILE = re.compile(r"WOLF_CATALOG_FILE path=([0-9a-f]{2,526}) size=([0-9]{1,20}) crc=([0-9a-f]{8})")
-END = re.compile(r"WOLF_CATALOG_END generation=([0-9]{1,20}) files=([0-9]{1,3}) bytes=([0-9]{1,20}) crc=([0-9a-f]{8})")
+END = re.compile(r"WOLF_CATALOG_END generation=([0-9]{1,20}) files=([0-9]{1,4}) bytes=([0-9]{1,20}) crc=([0-9a-f]{8})")
 
 
 @dataclass(frozen=True)

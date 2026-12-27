@@ -32,10 +32,11 @@ enum {
     SYS_AUDIO_STATUS = 63, SYS_AUDIO_OPEN = 64, SYS_AUDIO_WRITE = 65, SYS_AUDIO_READ = 66, SYS_AUDIO_CLOSE = 67,
     SYS_NET_STATUS = 68, SYS_NET_CONNECT = 69, SYS_NET_SEND = 70, SYS_NET_RECEIVE = 71, SYS_NET_CLOSE = 72,
     SYS_TIME = 73,
+    SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
 };
 
 enum {
-    ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12, EACCES = 13,
+    ENOENT = 2, EIO = 5, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11, ENOMEM = 12, EACCES = 13,
     EFAULT = 14, EBUSY = 16, EEXIST = 17, ENODEV = 19, EISDIR = 21, EINVAL = 22, EMFILE = 24,
     ENETDOWN = 100, ENETUNREACH = 101, ECONNRESET = 104, ETIMEDOUT = 110,
     EFBIG = 27, ENOSPC = 28, ENOSYS = 38,
@@ -118,7 +119,8 @@ i64 wolf_net_read(i64 net, void *buf, size_t n);
 /* A short reason for a negative errno of these calls. */
 const char *wolf_net_error(i64 error);
 
-/* Files: read anywhere, write only in data/PROGRAM/. */
+/* Files of up to 4 MiB: read anywhere, write only in data/PROGRAM/. A read
+ * or write moves up to 4096 bytes and returns how many (ADR-0440). */
 static inline i64 wolf_open(const char *path, size_t len) { return wolf_call(SYS_OPEN, (u64)path, len, 0); }
 static inline i64 wolf_create(const char *name, size_t len) { return wolf_call(SYS_CREATE, (u64)name, len, 0); }
 static inline i64 wolf_read(i64 fd, void *buf, size_t n) { return wolf_call(SYS_READ, (u64)fd, (u64)buf, n); }
@@ -205,6 +207,21 @@ int wolf_printf(const char *format, ...);
 #define WOLF_HZ 100
 static inline u64 wolf_millis(void) { return wolf_ticks() * (1000 / WOLF_HZ); }
 static inline i64 wolf_sleep_ms(u64 ms) { return wolf_sleep(ms / (1000 / WOLF_HZ) ? ms / (1000 / WOLF_HZ) : 1); }
+
+/* Other programs (ADR-0439). Start a built-in program by name, or an
+ * installed one as "apps/NAME.elf": its pid, or a negative errno. argv[0]
+ * is the program; at most 4 at a time. */
+i64 wolf_spawn(int argc, const char *const *argv);
+/* Wait up to `ticks` (0 to 1000) for a child, or for any with pid 0: its
+ * pid once it ended, told once, with its exit status in *status (-9 killed,
+ * -1 a fault); 0 if none did; -ECHILD without such a child. */
+static inline i64 wolf_wait(i64 pid, u64 ticks, int *status) {
+    i64 ended = wolf_call(SYS_WAIT, (u64)pid, ticks, 0);
+    if (ended <= 0) return ended;
+    if (status) *status = (int)(u32)ended;
+    return ended >> 32;
+}
+static inline i64 wolf_kill(i64 pid) { return wolf_call(SYS_KILL, (u64)pid, 0, 0); }
 
 /* The day and time (ADR-0433): seconds since 1970 in UTC, or as clocks
  * where the user is show them; -ENODEV without a clock. The user may set

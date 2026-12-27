@@ -234,7 +234,7 @@ struct header {
     u64 magic;
 };
 
-#define ARENAS 6
+#define ARENAS 64
 static struct header *arenas[ARENAS];
 
 static struct header *next_block(struct header *h) {
@@ -277,7 +277,7 @@ void *malloc(size_t size) {
             if (p) return p;
         }
     }
-    if (size > 32 * PAGE - sizeof(struct header)) return 0;
+    if (size > 1024 * PAGE - sizeof(struct header)) return 0; /* one MEM_MAP's most */
     u64 pages = (size + sizeof(struct header) + PAGE - 1) / PAGE;
     i64 at = wolf_map(pages, PROT_READ | PROT_WRITE);
     if (at < 0) return 0;
@@ -319,6 +319,20 @@ void *realloc(void *p, size_t size) {
     memcpy(q, p, h->size);
     free(p);
     return q;
+}
+
+/* ---- other programs ---- */
+
+i64 wolf_spawn(int argc, const char *const *argv) {
+    char command[192];
+    size_t at = 0;
+    for (int i = 0; i < argc; i++) {
+        size_t n = strlen(argv[i]) + 1;
+        if (n > sizeof command - at) return -EINVAL;
+        memcpy(command + at, argv[i], n);
+        at += n;
+    }
+    return wolf_call(SYS_SPAWN, (u64)command, at, 0);
 }
 
 /* ---- folders ---- */
