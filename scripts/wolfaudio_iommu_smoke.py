@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 import amdvi_driver_proof as amdvi
-from qemu_wolfaudio_smoke import validate_pcm_raw
+from qemu_wolfaudio_smoke import sample as mixed_sample
 
 PAGE = 4096
 IOVA = 0x40_0000_0000
@@ -26,6 +26,11 @@ DRIVER = re.compile(
     r"(?m)^WOLFOS_AUDIO_IOMMU_DRIVER_OK rate=48000 bits=16 channels=2 "
     r"source=(silence|pattern) positions=([0-9]+) validated_frames=6144 output_positions=([0-9]+) mixed_streams=2 gains_q8=192,96 master_q8=224 controller_was_enabled=1 "
     r"mapped=6 read_only=3 write_only=3 read_write=0 faults_during_io=0\r?$"
+)
+API = re.compile(
+    r"(?m)^WOLFOS_AUDIO_API_OK source=(silence|pattern) playback_frames=2048 "
+    r"capture_frames=2048 gain=50 exclusive=1 backpressure=1 copy_fault=1 "
+    r"revoked_running=1 purged=1 fresh_handle=1\r?$"
 )
 BDF = r"00:([0-9a-f]{2})\.([0-7])"
 BEGIN = re.compile(
@@ -75,6 +80,9 @@ def validate(output, backend, source):
         if marker in output:
             raise ValueError(f"forbidden marker {marker}")
     driver = one(DRIVER, output, "driver")
+    api = one(API, output, "service-to-HDA proof")
+    if api.group(1) != source:
+        raise ValueError("wrong service capture source")
     error = check_driver(driver, source)
     if error:
         raise ValueError(error)
@@ -114,13 +122,42 @@ def validate(output, backend, source):
                   output, "input route")
     audit = one(re.compile(r"(?m)^WOLFOS_PMM_AUDIT_OK .+\r?$"), output, "PMM audit")
     boot = one(re.compile(r"(?m)^WOLFOS_BOOT_OK\r?$"), output, "boot")
-    if not begin.start() < codec.start() < capture.start() < driver.start() < ok.start() < audit.start() < boot.start():
+    if not begin.start() < codec.start() < capture.start() < api.start() < driver.start() < ok.start() < audit.start() < boot.start():
         raise ValueError("capture, teardown or PMM evidence out of order")
 
 
 def sample(i):
     i %= 64
     return ((i - 32) * 192, ((i * 13) % 64 - 32) * 128)
+
+
+def validate_api_pcm(raw):
+    """Keep the original >=4096 mixed-frame gate and require a distinct
+    subsequent service-generated 50%-gain burst. No unexplained nonzero
+    samples, including between or after the two segments, are accepted."""
+    if len(raw) > 1024 * 1024 or len(raw) % 4:
+        raise ValueError("invalid raw stereo PCM size")
+    frames = list(struct.iter_unpack("<hh", raw))
+    def service_sample(i):
+        return tuple(v // 2 for v in sample(i))  # fixture is exactly divisible
+    def segment(start, pattern, minimum):
+        while start < len(frames) and frames[start] == (0, 0):
+            start += 1
+        indices = {pattern(i): i for i in range(64)}
+        if start == len(frames) or frames[start] not in indices:
+            raise ValueError("missing or wrong PCM segment")
+        phase = indices[frames[start]]
+        end = start
+        while end < len(frames) and frames[end] == pattern(phase + end - start):
+            end += 1
+        if end - start < minimum:
+            raise ValueError("insufficient or corrupted PCM segment")
+        return end, end - start
+    end, mixed = segment(0, mixed_sample, 4096)
+    end, service = segment(end, service_sample, 1024)
+    if any(frame != (0, 0) for frame in frames[end:]):
+        raise ValueError("unexpected PCM after service burst")
+    return mixed, service
 
 
 def fixture(iso, backend, source):
@@ -173,8 +210,9 @@ def fixture(iso, backend, source):
         if source == "pattern":
             if not sink.is_file() or sink.stat().st_size > 1024 * 1024:
                 raise ValueError("missing or oversized translated playback capture")
-            mixed = f", {validate_pcm_raw(sink.read_bytes())} exact mixed output frames"
-        print(f"PASS: {backend}/{source}: 6144 exact input frames{mixed}, DMA denial/revocation, reclaimed", flush=True)
+            old_frames, api_frames = validate_api_pcm(sink.read_bytes())
+            mixed = f", {old_frames} mixed + {api_frames} service exact output frames"
+        print(f"PASS: {backend}/{source}: 6144 original + 2048 service exact input frames{mixed}, DMA denial/revocation, reclaimed", flush=True)
 
 
 def main():

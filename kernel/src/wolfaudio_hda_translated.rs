@@ -7,6 +7,8 @@
 use super::*;
 use crate::{pmm, wolfaudio_pcm as pcm};
 use core::sync::atomic::{fence, Ordering};
+#[path = "wolfaudio_hda_runtime.rs"]
+mod runtime;
 
 pub(crate) const TAG: &str = "AUDIO";
 pub(crate) const NAME: &str = "hda";
@@ -315,6 +317,7 @@ pub(crate) fn run(
         return Err("capture_before_revocation");
     }
     probes(&mut io, frames)?;
+    runtime::prove(frames, output_stream, signal)?;
     Ok(Evidence { positions, output_positions, signal })
 }
 

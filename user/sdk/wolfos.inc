@@ -33,6 +33,20 @@
 .equ SYS_AFFINITY_SET, 61  # (0 or own pid, mask) -> 0; another pid: -EACCES
 .equ SYS_CPU, 62           # () -> the CPU it runs on now
 
+// WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
+// 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
+// bit 11 = caller has volatile microphone consent.
+.equ SYS_AUDIO_STATUS, 63  # () -> status bits
+.equ SYS_AUDIO_OPEN, 64    # (direction 0 output / 1 input, format 1) -> handle
+.equ SYS_AUDIO_WRITE, 65   # (handle, buffer, bytes 4..1024, multiple of 4)
+.equ SYS_AUDIO_READ, 66    # same, returns bytes read or negative errno
+.equ SYS_AUDIO_CLOSE, 67   # (handle) -> 0
+.equ AUDIO_PCM16_STEREO_48K, 1
+.equ AUDIO_MUTED, 256
+.equ AUDIO_OUTPUT, 512
+.equ AUDIO_INPUT, 1024
+.equ AUDIO_MIC_ALLOWED, 2048
+
 // Windows (ADR-0349), answered by the desktop.
 .equ SYS_WIN_CREATE, 30    # (width << 16 | height, title, length) -> handle
 .equ SYS_WIN_DRAW, 31      # (handle, list, length) -> commands drawn
@@ -131,6 +145,7 @@
 .equ EFAULT, -14
 .equ EBUSY, -16
 .equ EEXIST, -17
+.equ ENODEV, -19
 .equ EISDIR, -21
 .equ EINVAL, -22
 .equ EMFILE, -24

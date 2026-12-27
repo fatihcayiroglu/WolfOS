@@ -29,11 +29,12 @@ enum {
     SYS_PORT_CREATE = 50, SYS_PORT_LOOKUP = 51, SYS_PORT_SEND = 52,
     SYS_PORT_RECEIVE = 53, SYS_PORT_CLOSE = 54,
     SYS_AFFINITY_GET = 60, SYS_AFFINITY_SET = 61, SYS_CPU = 62,
+    SYS_AUDIO_STATUS = 63, SYS_AUDIO_OPEN = 64, SYS_AUDIO_WRITE = 65, SYS_AUDIO_READ = 66, SYS_AUDIO_CLOSE = 67,
 };
 
 enum {
     ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12, EACCES = 13,
-    EFAULT = 14, EBUSY = 16, EEXIST = 17, EISDIR = 21, EINVAL = 22, EMFILE = 24,
+    EFAULT = 14, EBUSY = 16, EEXIST = 17, ENODEV = 19, EISDIR = 21, EINVAL = 22, EMFILE = 24,
     EFBIG = 27, ENOSPC = 28, ENOSYS = 38,
 };
 
@@ -66,6 +67,16 @@ static inline i64 wolf_yield(void) { return wolf_call(SYS_YIELD, 0, 0, 0); }
 static inline u64 wolf_affinity(void) { return (u64)wolf_call(SYS_AFFINITY_GET, 0, 0, 0); }
 static inline i64 wolf_set_affinity(u64 mask) { return wolf_call(SYS_AFFINITY_SET, 0, mask, 0); }
 static inline u64 wolf_cpu(void) { return (u64)wolf_call(SYS_CPU, 0, 0, 0); }
+
+/* WolfAudio: fixed signed 16-bit LE stereo, 48 kHz. Byte counts
+ * 4..1024, whole frames only; negative errno on refusal. */
+enum { AUDIO_PCM16_STEREO_48K = 1, AUDIO_VOLUME_MASK = 127,
+       AUDIO_MUTED = 256, AUDIO_OUTPUT = 512, AUDIO_INPUT = 1024, AUDIO_MIC_ALLOWED = 2048 };
+static inline i64 wolf_audio_status(void) { return wolf_call(SYS_AUDIO_STATUS, 0, 0, 0); }
+static inline i64 wolf_audio_open(int capture) { return wolf_call(SYS_AUDIO_OPEN, (u64)capture, AUDIO_PCM16_STEREO_48K, 0); }
+static inline i64 wolf_audio_write(i64 handle, const void *buf, size_t bytes) { return wolf_call(SYS_AUDIO_WRITE, (u64)handle, (u64)buf, bytes); }
+static inline i64 wolf_audio_read(i64 handle, void *buf, size_t bytes) { return wolf_call(SYS_AUDIO_READ, (u64)handle, (u64)buf, bytes); }
+static inline i64 wolf_audio_close(i64 handle) { return wolf_call(SYS_AUDIO_CLOSE, (u64)handle, 0, 0); }
 
 /* Files: read anywhere, write only in data/PROGRAM/. */
 static inline i64 wolf_open(const char *path, size_t len) { return wolf_call(SYS_OPEN, (u64)path, len, 0); }

@@ -4,8 +4,9 @@
 //! This is only a *policy ledger*. Trusted kernel code authenticates a
 //! process and makes grant/revoke decisions; user syscalls cannot invoke
 //! grant/revoke. Hardware enforcement is integrated first for file READ.
-//! Network/microphone/camera enumerants are reserved policy domains, not
-//! working device drivers, prompts, or production sandboxes.
+//! The desktop WolfAudio service also checks microphone grants at open
+//! and read. Network/camera remain reserved policy domains. The ledger
+//! itself is not a driver, prompt, or production sandbox.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
