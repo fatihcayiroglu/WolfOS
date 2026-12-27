@@ -4,13 +4,12 @@ No emulated audio hardware is presented. The positive PCM backend path
 is model-tested separately; the desktop must not fake hardware.
 """
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
 import time
 
-from qemu_desktop_session_smoke import Qmp, button, ready, rel, taskbar_point, wait_for
+from qemu_desktop_session_smoke import Qmp, button, ready, rel, taskbar_point, wait_for, wait_spawn
 
 
 def command(qmp: Qmp, line: str) -> None:
@@ -53,11 +52,7 @@ def run(iso: Path, connected: bool = False) -> None:
             def start_app(line: str) -> int:
                 start = len(output)
                 enter(line, "WOLFOS_APP_SPAWN name=audiocheck pid=")
-                wait(" frames=", start)
-                match = re.search(rb"WOLFOS_APP_SPAWN name=audiocheck pid=(\d+) frames=", output[start:])
-                if not match:
-                    raise ValueError("missing newly spawned audio program PID")
-                return int(match[1])
+                return wait_spawn(proc, output, "audiocheck", deadline, start)
 
             def check_exit(pid: int, status: int = 0) -> None:
                 wait(f"WOLFOS_APP_EXIT name=audiocheck pid={pid} exit={status} cpl3=1 own_cr3=1 preemptive=1 ")

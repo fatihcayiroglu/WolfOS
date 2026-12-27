@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from qemu_desktop_session_smoke import Qmp, wait_for
+from qemu_desktop_session_smoke import Qmp, wait_for, wait_spawn
 from qemu_wolfaudio_desktop_smoke import command
 from wolfaudio_iommu_smoke import FORBIDDEN, sample
 
@@ -158,8 +158,7 @@ def run(iso: Path) -> None:
             def start_app(line):
                 name = line.split()[1]
                 start = enter(line, f"WOLFOS_APP_SPAWN name={name} pid=")
-                wait(" frames=", start)
-                return int(re.search(rb"WOLFOS_APP_SPAWN name=\w+ pid=(\d+) frames=", output[start:])[1])
+                return wait_spawn(proc, output, name, deadline, start)
 
             def ended(name, pid, status=0):
                 marker = f"WOLFOS_APP_EXIT name={name} pid={pid} exit="

@@ -1,8 +1,12 @@
 """Strict evidence tests for the normal boot's desktop session smoke."""
 import re
+import subprocess
+import sys
+import time
 import unittest
 
 from qemu_desktop_session_smoke import (
+    wait_spawn,
     ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, FRAME_SOURCE, MONITOR_DRAG, STATUS_Y, TASKBAR_SOURCE,
     check_frames, check_maximized, check_screen, check_settings, focused_button_colour, frame_colours,
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
@@ -1052,6 +1056,31 @@ class SmpPlacementTests(unittest.TestCase):
         rows[at] = rows[at].replace("slices=5", "slices=1")
         with self.assertRaises(ValueError):
             check_smp(rows)
+
+class SpawnTests(unittest.TestCase):
+    """A program's start is read from its own whole line."""
+
+    def started(self, *parts):
+        code = "import sys, time\nfor part in sys.argv[1:]:\n sys.stdout.write(part); sys.stdout.flush(); time.sleep(.1)"
+        proc = subprocess.Popen([sys.executable, "-c", code, *parts], stdout=subprocess.PIPE, bufsize=0)
+        try:
+            return wait_spawn(proc, bytearray(), "fetch", time.monotonic() + 20)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+    def test_half_a_line_after_another_programs_is_waited_for(self):
+        # As it came on the serial port in CI: "frames=" of the program
+        # before, then the line cut in two.
+        before = "WOLFOS_APP_HEAP_FREED pid=2 frames=18\r\n"
+        self.assertEqual(self.started(before + "WOLFOS_APP_SPAWN name=fetch pid=3 fra", "mes=9\r\n"), 3)
+        self.assertEqual(self.started(before + "WOLFOS_APP_SPAWN name=fetch pid=1", "2 frames=9\r\n"), 12)
+
+    def test_another_line_is_not_a_start(self):
+        with self.assertRaises(ValueError):
+            self.started("WOLFOS_APP_SPAWN name=fetch pid=x frames=9\r\n")
+
 
 class RecallTests(unittest.TestCase):
     """ADR-0362: a slice is called back from its AP with an IPI."""

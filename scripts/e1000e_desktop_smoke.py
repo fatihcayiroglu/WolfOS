@@ -27,7 +27,7 @@ import time
 import vtd_driver_proof as vtd
 from amdvi_driver_proof import Driver
 from e1000e_smoke import FRAMES, REVOKED, check_driver
-from qemu_desktop_session_smoke import Qmp, wait_for
+from qemu_desktop_session_smoke import Qmp, wait_for, wait_spawn
 from qemu_virtio_net_smoke import GUEST_MAC, mac_text
 from qemu_wolfaudio_desktop_smoke import command
 from wolfos_lan import Lan
@@ -107,8 +107,7 @@ class Desktop:
         """Start a program in the background; allow it the network."""
         name = line.split()[0]
         start = self.enter(f"run {line} &", f"WOLFOS_APP_SPAWN name={name} pid=")
-        self.wait(" frames=", start)
-        pid = int(re.search(rb"WOLFOS_APP_SPAWN name=\w+ pid=(\d+) frames=", self.output[start:])[1])
+        pid = wait_spawn(self.proc, self.output, name, self.deadline, start)
         if allow:
             self.enter(f"net allow {pid}", f"WOLFOS_NET_CONSENT pid={pid} allowed=1\r\n")
         return pid

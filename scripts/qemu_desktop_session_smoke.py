@@ -1239,6 +1239,20 @@ def wait_for(proc: subprocess.Popen, output: bytearray, marker: bytes, deadline:
             raise RuntimeError("failure line on serial")
 
 
+def wait_spawn(proc: subprocess.Popen, output: bytearray, name: str, deadline: float, start: int = 0) -> int:
+    """Wait for the whole line that says a program started; its pid. Lines
+    of other programs may come before it, and half of it by itself."""
+    marker = f"WOLFOS_APP_SPAWN name={name} pid=".encode()
+    wait_for(proc, output, marker, deadline, start=start)
+    at = output.index(marker, start)
+    wait_for(proc, output, b"\n", deadline, start=at)
+    line = bytes(output[at:output.index(b"\n", at)])
+    found = re.match(re.escape(marker) + rb"(\d+) frames=\d+", line)
+    if not found:
+        raise ValueError(f"not a program's start: {line!r}")
+    return int(found[1])
+
+
 def main() -> int:
     # --no-network-adapter: QEMU gets no network adapter at all, and the
     # desktop must run just the same.
