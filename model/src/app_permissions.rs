@@ -104,6 +104,9 @@ impl<const SLOTS: usize> AppPermissions<SLOTS> {
         Ok(())
     }
 
+    /// Whether this PID generation is live in the ledger.
+    pub fn enrolled(&self, pid: u64) -> bool { pid != 0 && self.entries.iter().any(|e| e.pid == pid) }
+
     pub fn image_verified(&self, pid: u64) -> bool {
         pid != 0 && self.entries.iter()
             .find(|entry| entry.pid == pid)

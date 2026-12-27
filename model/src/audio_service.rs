@@ -10,6 +10,17 @@ pub const SYS_AUDIO_READ: u64 = 66;
 pub const SYS_AUDIO_CLOSE: u64 = 67;
 pub const FORMAT_PCM16_STEREO_48K: u64 = 1;
 pub const MAX_BYTES: usize = 1024;
+/// Streams of all programs and both directions together.
+pub const STREAMS: usize = 12;
+/// Streams one program may hold in each direction.
+pub const STREAMS_PER_APP: usize = 2;
+/// What `SYS_AUDIO_STATUS` reports, in its first argument: the device and
+/// master volume; the caller's own volume; or, for the handle in the second
+/// argument, the bytes queued or the times it ran dry or dropped input.
+pub const STATUS_DEVICE: u64 = 0;
+pub const STATUS_APP: u64 = 1;
+pub const STATUS_QUEUED: u64 = 2;
+pub const STATUS_XRUNS: u64 = 3;
 pub const MUTED: u64 = 1 << 8;
 pub const PLAYBACK: u64 = 1 << 9;
 pub const CAPTURE: u64 = 1 << 10;
@@ -61,25 +72,41 @@ impl Controls {
 pub enum Direction { Output, Input }
 
 impl Direction {
-    fn index(self) -> usize { match self { Self::Output => 0, Self::Input => 1 } }
     fn from_raw(raw: u64) -> Result<Self, Error> {
         match raw { 0 => Ok(Self::Output), 1 => Ok(Self::Input), _ => Err(Error::Invalid) }
     }
 }
 
+/// What a stream has queued and lost since it was opened.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamStats {
+    /// Output: bytes not yet handed to the device. Input: bytes to read.
+    pub queued: usize,
+    /// Output: times the stream ran dry after it had started.
+    /// Input: times unread capture was dropped to keep up.
+    pub xruns: u32,
+}
+
 /// Only an admitted, kernel-owned backend implements this boundary.
 /// Generation must change before a detached/replaced device is exposed.
+/// A stream is the service's slot number, below [`STREAMS`]; a device
+/// without a mixer serves one per direction and answers `Busy` to others.
 /// open/close must discard the old stream's data, especially capture.
 /// write is all-or-none; peek must not consume until consume is called.
 /// All operations are bounded and nonblocking. No user address crosses it.
 pub trait Backend {
     fn generation(&self) -> u64;
     fn available(&self, direction: Direction) -> bool;
-    fn open(&mut self, direction: Direction) -> Result<(), Error>;
-    fn close(&mut self, direction: Direction);
-    fn write(&mut self, pcm: &[u8]) -> Result<(), Error>;
-    fn peek(&mut self, pcm: &mut [u8]) -> Result<usize, Error>;
-    fn consume(&mut self, bytes: usize);
+    /// Follow the hardware. A device that has failed changes generation.
+    fn poll(&mut self) {}
+    fn open(&mut self, stream: usize, direction: Direction) -> Result<(), Error>;
+    fn close(&mut self, stream: usize, direction: Direction);
+    fn write(&mut self, stream: usize, pcm: &[u8]) -> Result<(), Error>;
+    fn peek(&mut self, stream: usize, pcm: &mut [u8]) -> Result<usize, Error>;
+    fn consume(&mut self, stream: usize, bytes: usize);
+    /// Output bytes the device should be given now to go on playing.
+    fn demand(&self) -> usize { usize::MAX }
+    fn stats(&self, _stream: usize, _direction: Direction) -> StreamStats { StreamStats::default() }
 }
 
 /// Normal boot has no admitted production DMA audio device yet.
@@ -87,11 +114,11 @@ pub struct NoDevice;
 impl Backend for NoDevice {
     fn generation(&self) -> u64 { 0 }
     fn available(&self, _: Direction) -> bool { false }
-    fn open(&mut self, _: Direction) -> Result<(), Error> { Err(Error::NoDevice) }
-    fn close(&mut self, _: Direction) {}
-    fn write(&mut self, _: &[u8]) -> Result<(), Error> { Err(Error::NoDevice) }
-    fn peek(&mut self, _: &mut [u8]) -> Result<usize, Error> { Err(Error::NoDevice) }
-    fn consume(&mut self, _: usize) {}
+    fn open(&mut self, _: usize, _: Direction) -> Result<(), Error> { Err(Error::NoDevice) }
+    fn close(&mut self, _: usize, _: Direction) {}
+    fn write(&mut self, _: usize, _: &[u8]) -> Result<(), Error> { Err(Error::NoDevice) }
+    fn peek(&mut self, _: usize, _: &mut [u8]) -> Result<usize, Error> { Err(Error::NoDevice) }
+    fn consume(&mut self, _: usize, _: usize) {}
 }
 
 pub trait UserMemory {
@@ -102,18 +129,21 @@ pub trait UserMemory {
 #[derive(Clone, Copy)]
 struct Stream { pid: u64, handle: u64, direction: Direction }
 
-/// Initially exclusive per direction. Hardware mixing and sharing are a
-/// later backend policy, not an implicit exchange of samples across PIDs.
+/// Handles, consent and volume. Whether streams share a device is the
+/// backend's policy (`audio_mixer`), never an exchange of samples here.
 pub struct Service<const SLOTS: usize> {
     permissions: AppPermissions<SLOTS>,
-    streams: [Option<Stream>; 2],
+    /// A live process's own volume; none is full volume.
+    volumes: [Option<(u64, Controls)>; SLOTS],
+    streams: [Option<Stream>; STREAMS],
     generation: u64,
     next: u64,
 }
 
 impl<const SLOTS: usize> Service<SLOTS> {
     pub const fn new() -> Self {
-        Self { permissions: AppPermissions::new(), streams: [None; 2], generation: 0, next: 1 }
+        Self { permissions: AppPermissions::new(), volumes: [None; SLOTS],
+            streams: [None; STREAMS], generation: 0, next: 1 }
     }
 
     /// The process was admitted, not merely named by an untrusted caller.
@@ -131,45 +161,68 @@ impl<const SLOTS: usize> Service<SLOTS> {
 
     /// Called exclusively by the trusted desktop consent action. Denial
     /// closes and purges a live input stream before returning.
-    pub fn microphone(&mut self, pid: u64, allow: bool, backend: &mut impl Backend) -> Result<(), PermissionError> {
+    pub fn microphone(&mut self, pid: u64, allow: bool, backend: &mut (impl Backend + ?Sized)) -> Result<(), PermissionError> {
         self.sync(backend);
         if allow {
             self.permissions.grant(pid, Permission::Microphone)
         } else {
             self.permissions.revoke(pid, Permission::Microphone)?;
-            if self.streams[1].is_some_and(|s| s.pid == pid) {
-                self.streams[1] = None;
-                backend.close(Direction::Input);
-            }
+            self.end(backend, |s| s.pid == pid && s.direction == Direction::Input);
             Ok(())
         }
     }
 
-    pub fn retire(&mut self, pid: u64, backend: &mut impl Backend) {
-        self.sync(backend);
-        for stream in &mut self.streams {
-            if stream.is_some_and(|s| s.pid == pid) {
-                backend.close(stream.take().unwrap().direction);
-            }
+    /// Trusted desktop action: one enrolled process's own volume. It scales
+    /// what the process writes from now on, under the master volume.
+    pub fn set_volume(&mut self, pid: u64, controls: Controls) -> Result<(), PermissionError> {
+        if !self.permissions.enrolled(pid) { return Err(PermissionError::NotRegistered); }
+        // As many slots as enrolled processes, and retire empties them.
+        let slot = self.volumes.iter().position(|v| v.is_some_and(|(p, _)| p == pid))
+            .or_else(|| self.volumes.iter().position(Option::is_none)).ok_or(PermissionError::Full)?;
+        self.volumes[slot] = Some((pid, controls));
+        Ok(())
+    }
+
+    pub fn volume(&self, pid: u64) -> Controls {
+        self.volumes.iter().flatten().find(|(p, _)| *p == pid).map_or(Controls::new(), |v| v.1)
+    }
+
+    /// Every open stream's owner, direction and counters.
+    pub fn each_stream(&self, backend: &(impl Backend + ?Sized), mut each: impl FnMut(u64, Direction, StreamStats)) {
+        if self.generation != backend.generation() { return; }
+        for (i, s) in self.streams.iter().enumerate() {
+            if let Some(s) = s { each(s.pid, s.direction, backend.stats(i, s.direction)); }
         }
+    }
+
+    fn end(&mut self, backend: &mut (impl Backend + ?Sized), ends: impl Fn(&Stream) -> bool) {
+        for (i, stream) in self.streams.iter_mut().enumerate() {
+            if let Some(s) = stream.take_if(|s| ends(s)) { backend.close(i, s.direction); }
+        }
+    }
+
+    pub fn retire(&mut self, pid: u64, backend: &mut (impl Backend + ?Sized)) {
+        self.sync(backend);
+        self.end(backend, |s| s.pid == pid);
+        for v in &mut self.volumes { v.take_if(|(p, _)| *p == pid); }
         let _ = self.permissions.retire(pid);
     }
 
-    fn sync(&mut self, backend: &impl Backend) {
+    fn sync(&mut self, backend: &(impl Backend + ?Sized)) {
         if self.generation != backend.generation() {
             // The backend has already torn down the old device; never
             // issue an old close against a new device.
-            self.streams = [None; 2];
+            self.streams = [None; STREAMS];
             self.generation = backend.generation();
         }
     }
 
-    fn stream(&self, pid: u64, handle: u64, direction: Option<Direction>) -> Result<Stream, Error> {
-        self.streams.iter().flatten().copied().find(|s| s.pid == pid && s.handle == handle
-            && direction.is_none_or(|d| d == s.direction)).ok_or(Error::BadHandle)
+    fn stream(&self, pid: u64, handle: u64, direction: Option<Direction>) -> Result<(usize, Stream), Error> {
+        self.streams.iter().enumerate().find_map(|(i, s)| s.filter(|s| s.pid == pid && s.handle == handle
+            && direction.is_none_or(|d| d == s.direction)).map(|s| (i, s))).ok_or(Error::BadHandle)
     }
 
-    fn status(&self, pid: u64, controls: Controls, backend: &impl Backend) -> u64 {
+    fn status(&self, pid: u64, controls: Controls, backend: &(impl Backend + ?Sized)) -> u64 {
         u64::from(controls.volume())
             | if controls.muted() { MUTED } else { 0 }
             | if backend.available(Direction::Output) { PLAYBACK } else { 0 }
@@ -178,7 +231,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
     }
 
     pub fn call(&mut self, pid: u64, number: u64, args: [u64; 3], controls: Controls,
-        backend: &mut impl Backend, memory: &mut (impl UserMemory + ?Sized)) -> u64
+        backend: &mut (impl Backend + ?Sized), memory: &mut (impl UserMemory + ?Sized)) -> u64
     {
         self.sync(backend);
         self.execute(pid, number, args, controls, backend, memory)
@@ -186,24 +239,35 @@ impl<const SLOTS: usize> Service<SLOTS> {
     }
 
     fn execute(&mut self, pid: u64, number: u64, [a,b,c]: [u64; 3], controls: Controls,
-        backend: &mut impl Backend, memory: &mut (impl UserMemory + ?Sized)) -> Result<u64, Error>
+        backend: &mut (impl Backend + ?Sized), memory: &mut (impl UserMemory + ?Sized)) -> Result<u64, Error>
     {
         if pid == 0 { return Err(Error::Denied); }
         match number {
-            SYS_AUDIO_STATUS if a == 0 && b == 0 && c == 0 => Ok(self.status(pid, controls, backend)),
+            SYS_AUDIO_STATUS if a == STATUS_DEVICE && b == 0 && c == 0 => Ok(self.status(pid, controls, backend)),
+            SYS_AUDIO_STATUS if a == STATUS_APP && b == 0 && c == 0 => {
+                let own = self.volume(pid);
+                Ok(u64::from(own.volume()) | if own.muted() { MUTED } else { 0 })
+            }
+            SYS_AUDIO_STATUS if (a == STATUS_QUEUED || a == STATUS_XRUNS) && c == 0 => {
+                let (slot, stream) = self.stream(pid, b, None)?;
+                let stats = backend.stats(slot, stream.direction);
+                Ok(if a == STATUS_QUEUED { stats.queued as u64 } else { u64::from(stats.xruns) })
+            }
             SYS_AUDIO_OPEN if b == FORMAT_PCM16_STEREO_48K && c == 0 => {
                 let direction = Direction::from_raw(a)?;
                 if direction == Direction::Input && !self.permissions.allows(pid, Permission::Microphone) {
                     return Err(Error::Denied);
                 }
                 if self.generation == 0 || !backend.available(direction) { return Err(Error::NoDevice); }
-                let index = direction.index();
-                if self.streams[index].is_some() { return Err(Error::Busy); }
+                // One program cannot take every stream the others share.
+                let mine = self.streams.iter().flatten().filter(|s| s.pid == pid && s.direction == direction).count();
+                let slot = self.streams.iter().position(Option::is_none).filter(|_| mine < STREAMS_PER_APP)
+                    .ok_or(Error::Busy)?;
                 let next = self.next.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or(Error::Io)?;
-                backend.open(direction)?;
+                backend.open(slot, direction)?;
                 let handle = self.next;
                 self.next = next;
-                self.streams[index] = Some(Stream { pid, handle, direction });
+                self.streams[slot] = Some(Stream { pid, handle, direction });
                 Ok(handle)
             }
             SYS_AUDIO_WRITE | SYS_AUDIO_READ => {
@@ -213,7 +277,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
                 if direction == Direction::Input && !self.permissions.allows(pid, Permission::Microphone) {
                     return Err(Error::Denied);
                 }
-                self.stream(pid, a, Some(direction))?;
+                let (slot, _) = self.stream(pid, a, Some(direction))?;
                 if !backend.available(direction) { return Err(Error::NoDevice); }
                 if c == 0 || c > MAX_BYTES as u64 || c % 4 != 0 || b.checked_add(c).is_none() {
                     return Err(Error::Invalid);
@@ -222,22 +286,23 @@ impl<const SLOTS: usize> Service<SLOTS> {
                 let pcm = &mut scratch[..c as usize];
                 if direction == Direction::Output {
                     if !memory.read(b, pcm) { return Err(Error::Fault); }
+                    self.volume(pid).apply(pcm);
                     controls.apply(pcm);
-                    backend.write(pcm)?;
+                    backend.write(slot, pcm)?;
                     Ok(c)
                 } else {
-                    let n = backend.peek(pcm)?;
+                    let n = backend.peek(slot, pcm)?;
                     if n == 0 { return Err(Error::Again); }
                     if n > pcm.len() || n % 4 != 0 { return Err(Error::Io); }
                     if !memory.write(b, &pcm[..n]) { return Err(Error::Fault); }
-                    backend.consume(n);
+                    backend.consume(slot, n);
                     Ok(n as u64)
                 }
             }
             SYS_AUDIO_CLOSE if b == 0 && c == 0 => {
-                let stream = self.stream(pid, a, None)?;
-                self.streams[stream.direction.index()] = None;
-                backend.close(stream.direction);
+                let (slot, stream) = self.stream(pid, a, None)?;
+                self.streams[slot] = None;
+                backend.close(slot, stream.direction);
                 Ok(0)
             }
             number if is_audio_call(number) => Err(Error::Invalid),
@@ -301,32 +366,33 @@ mod tests {
     impl Backend for Device {
         fn generation(&self) -> u64 { self.epoch }
         fn available(&self, _: Direction) -> bool { self.present }
-        fn open(&mut self, direction: Direction) -> Result<(), Error> {
+        fn open(&mut self, _: usize, direction: Direction) -> Result<(), Error> {
             if !self.present { return Err(Error::NoDevice); }
-            self.active[direction.index()] = true;
+            // This device has no mixer: one stream per direction.
+            if core::mem::replace(&mut self.active[direction as usize], true) { return Err(Error::Busy); }
             Ok(())
         }
-        fn close(&mut self, direction: Direction) {
-            self.active[direction.index()] = false;
+        fn close(&mut self, _: usize, direction: Direction) {
+            self.active[direction as usize] = false;
             if direction == Direction::Input {
                 self.input.fill(0);
                 self.available_bytes = 0;
             }
         }
-        fn write(&mut self, pcm: &[u8]) -> Result<(), Error> {
+        fn write(&mut self, _: usize, pcm: &[u8]) -> Result<(), Error> {
             assert!(self.active[0]);
             if self.refuse { return Err(Error::Again); }
             self.output[..pcm.len()].copy_from_slice(pcm);
             self.played += pcm.len();
             Ok(())
         }
-        fn peek(&mut self, pcm: &mut [u8]) -> Result<usize, Error> {
+        fn peek(&mut self, _: usize, pcm: &mut [u8]) -> Result<usize, Error> {
             assert!(self.active[1]);
             let n = self.available_bytes.min(pcm.len());
             pcm[..n].copy_from_slice(&self.input[..n]);
             Ok(n)
         }
-        fn consume(&mut self, bytes: usize) {
+        fn consume(&mut self, _: usize, bytes: usize) {
             self.consumed += bytes;
             self.available_bytes -= bytes;
             self.input.copy_within(bytes.., 0);
@@ -462,5 +528,69 @@ mod tests {
         assert!(d.active[0]);
         assert_eq!(call(&mut s,1,SYS_AUDIO_CLOSE,[next,0,0],&mut d,&mut m),0);
         assert!(!d.active[0]);
+    }
+
+    #[test]
+    fn programs_share_a_mixed_device_with_their_own_volumes_and_a_quota() {
+        use crate::audio_mixer::{Mixer, Queues};
+        let (mut s, mut m, mut d, mut q) = (Service::<4>::new(), Memory::new(), Device::new(), Queues::new());
+        let mut b = Mixer { queues: &mut q, device: &mut d };
+        for pid in [1, 2, 3] { s.enroll(pid, IMAGE, Some(IMAGE)).unwrap(); }
+        let one = call(&mut s, 1, SYS_AUDIO_OPEN, [0,1,0], &mut b, &mut m);
+        let two = call(&mut s, 2, SYS_AUDIO_OPEN, [0,1,0], &mut b, &mut m);
+        assert!(one != two && one < 100 && two < 100);
+        let mut quiet = Controls::new();
+        quiet.set_volume(25);
+        s.set_volume(2, quiet).unwrap();
+        assert_eq!(s.set_volume(9, quiet), Err(PermissionError::NotRegistered));
+        m.bytes[..4].copy_from_slice(&[0, 4, 0, 8]); // 1024, 2048
+        for (pid, handle) in [(1, one), (2, two)] {
+            assert_eq!(call(&mut s, pid, SYS_AUDIO_WRITE, [handle,4096,4], &mut b, &mut m), 4);
+            assert_eq!(call(&mut s, pid, SYS_AUDIO_STATUS, [STATUS_QUEUED,handle,0], &mut b, &mut m), 4);
+        }
+        // A program learns its own volume and counters, never another's.
+        assert_eq!(call(&mut s, 1, SYS_AUDIO_STATUS, [STATUS_APP,0,0], &mut b, &mut m), 100);
+        assert_eq!(call(&mut s, 2, SYS_AUDIO_STATUS, [STATUS_APP,0,0], &mut b, &mut m), 25);
+        assert_eq!(call(&mut s, 1, SYS_AUDIO_STATUS, [STATUS_QUEUED,two,0], &mut b, &mut m), error(Error::BadHandle));
+        assert_eq!(call(&mut s, 1, SYS_AUDIO_STATUS, [4,0,0], &mut b, &mut m), error(Error::Invalid));
+        b.pump();
+        assert_eq!(b.device.output[..4], [0, 5, 0, 10]); // 1024+256, 2048+512
+        assert_eq!(call(&mut s, 1, SYS_AUDIO_STATUS, [STATUS_XRUNS,one,0], &mut b, &mut m), 1);
+        let mut seen = vec![];
+        s.each_stream(&b, |pid, d, stats| seen.push((pid, d, stats.xruns)));
+        assert_eq!(seen, [(1, Direction::Output, 1), (2, Direction::Output, 1)]);
+
+        assert!(call(&mut s, 1, SYS_AUDIO_OPEN, [0,1,0], &mut b, &mut m) < 100);
+        assert_eq!(call(&mut s, 1, SYS_AUDIO_OPEN, [0,1,0], &mut b, &mut m), error(Error::Busy));
+        assert!(call(&mut s, 3, SYS_AUDIO_OPEN, [0,1,0], &mut b, &mut m) < 100);
+        s.retire(1, &mut b);
+        assert_eq!(call(&mut s, 2, SYS_AUDIO_WRITE, [two,4096,4], &mut b, &mut m), 4);
+        s.retire(2, &mut b);
+        assert_eq!(s.volume(2), Controls::new());
+        assert_eq!(s.set_volume(2, quiet), Err(PermissionError::NotRegistered));
+        assert!(b.device.active[0]); // program 3 still plays
+    }
+
+    #[test]
+    fn revoking_one_program_leaves_the_other_recording() {
+        use crate::audio_mixer::{Mixer, Queues};
+        let (mut s, mut m, mut d, mut q) = (Service::<4>::new(), Memory::new(), Device::new(), Queues::new());
+        let mut b = Mixer { queues: &mut q, device: &mut d };
+        let mut handles = [0; 2];
+        for pid in [1, 2] {
+            s.enroll(pid, IMAGE, Some(IMAGE)).unwrap();
+            s.microphone(pid, true, &mut b).unwrap();
+            handles[pid as usize - 1] = call(&mut s, pid, SYS_AUDIO_OPEN, [1,1,0], &mut b, &mut m);
+        }
+        b.device.input[..4].copy_from_slice(b"mic!");
+        b.device.available_bytes = 4;
+        b.pump();
+        s.microphone(1, false, &mut b).unwrap();
+        assert!(b.device.active[1]);
+        assert_eq!(call(&mut s, 1, SYS_AUDIO_READ, [handles[0],4096,4], &mut b, &mut m), error(Error::Denied));
+        assert_eq!(call(&mut s, 2, SYS_AUDIO_READ, [handles[1],4096,4], &mut b, &mut m), 4);
+        assert_eq!(&m.bytes[..4], b"mic!");
+        s.microphone(2, false, &mut b).unwrap();
+        assert!(!b.device.active[1]);
     }
 }

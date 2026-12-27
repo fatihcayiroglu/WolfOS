@@ -9,6 +9,8 @@ use crate::{pmm, wolfaudio_pcm as pcm};
 use core::sync::atomic::{fence, Ordering};
 #[path = "wolfaudio_hda_runtime.rs"]
 mod runtime;
+#[path = "wolfaudio_hda_stream.rs"]
+mod stream;
 
 pub(crate) const TAG: &str = "AUDIO";
 pub(crate) const NAME: &str = "hda";
@@ -72,6 +74,14 @@ impl Frames {
         // the stream, never hold overlapping references, and never free it
         // before the device and translation unit have shut down.
         unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; pcm::PAGE_BYTES]) }
+    }
+
+    /// Read a page byte by byte without a reference: an engine may run.
+    fn page_bytes(&self, role: usize) -> impl Iterator<Item = u8> {
+        assert!(role < self.count);
+        let page = (self.hhdm + self.phys[role]) as *const u8;
+        // SAFETY: a leased frame in the HHDM, for as long as `self`.
+        (0..pcm::PAGE_BYTES).map(move |i| unsafe { page.add(i).read_volatile() })
     }
 
     pub(crate) fn release(&mut self) -> bool {
@@ -333,6 +343,7 @@ pub(crate) fn run(
     }
     probes(&mut io, frames)?;
     runtime::prove(frames, output_stream, signal)?;
+    stream::prove(frames, output_stream, signal)?;
     Ok(Evidence { positions, output_positions, signal })
 }
 

@@ -1,0 +1,440 @@
+//! One audio device shared by several streams.
+//!
+//! Every stream has its own bounded queue. Output is summed at full
+//! precision and saturated once; the service has already applied each
+//! program's volume and the master volume. Capture is copied to every
+//! input stream, and one slow reader costs the others nothing. The device
+//! sits behind the same `Backend` boundary and sees a single stream.
+use crate::audio_service::{Backend, Direction, Error, STREAMS, StreamStats};
+
+/// About 42 ms: what a program can have waiting in one stream.
+pub const FIFO_BYTES: usize = 8192;
+const BLOCK: usize = 512;
+/// More than any device ring holds, so a pump always ends.
+const MAX_BLOCKS: usize = 256;
+
+struct Fifo { data: [u8; FIFO_BYTES], head: usize, len: usize }
+
+impl Fifo {
+    const EMPTY: Self = Self { data: [0; FIFO_BYTES], head: 0, len: 0 };
+
+    fn push(&mut self, pcm: &[u8]) -> bool {
+        if pcm.len() > FIFO_BYTES - self.len { return false; }
+        let at = (self.head + self.len) % FIFO_BYTES;
+        let first = pcm.len().min(FIFO_BYTES - at);
+        self.data[at..at + first].copy_from_slice(&pcm[..first]);
+        self.data[..pcm.len() - first].copy_from_slice(&pcm[first..]);
+        self.len += pcm.len();
+        true
+    }
+
+    fn peek(&self, pcm: &mut [u8]) -> usize {
+        let n = pcm.len().min(self.len);
+        let first = n.min(FIFO_BYTES - self.head);
+        pcm[..first].copy_from_slice(&self.data[self.head..self.head + first]);
+        pcm[first..n].copy_from_slice(&self.data[..n - first]);
+        n
+    }
+
+    fn drop_oldest(&mut self, n: usize) {
+        let n = n.min(self.len);
+        self.head = (self.head + n) % FIFO_BYTES;
+        self.len -= n;
+    }
+}
+
+struct Slot {
+    direction: Option<Direction>,
+    fifo: Fifo,
+    /// Output: it has played something, and has not run dry since.
+    playing: bool,
+    xruns: u32,
+}
+
+impl Slot {
+    const EMPTY: Self = Self { direction: None, fifo: Fifo::EMPTY, playing: false, xruns: 0 };
+
+    fn reset(&mut self, direction: Option<Direction>) {
+        self.direction = direction;
+        self.fifo.data.fill(0);
+        (self.fifo.head, self.fifo.len, self.playing, self.xruns) = (0, 0, false, 0);
+    }
+
+    fn xrun(&mut self) { self.xruns = self.xruns.saturating_add(1); }
+}
+
+/// The queues of all streams. Too large for a kernel stack: keep it static.
+pub struct Queues {
+    slots: [Slot; STREAMS],
+    generation: u64,
+    /// By direction: the device's own stream is open.
+    open: [bool; 2],
+    device_xruns: [u32; 2],
+}
+
+impl Queues {
+    pub const fn new() -> Self {
+        Self { slots: [const { Slot::EMPTY }; STREAMS], generation: 0, open: [false; 2], device_xruns: [0; 2] }
+    }
+}
+
+impl Default for Queues {
+    fn default() -> Self { Self::new() }
+}
+
+/// The queues with the device they feed, for one call or one pump.
+pub struct Mixer<'a, D: Backend + ?Sized> {
+    pub queues: &'a mut Queues,
+    pub device: &'a mut D,
+}
+
+impl<D: Backend + ?Sized> Mixer<'_, D> {
+    fn sync(&mut self) {
+        let now = self.device.generation();
+        if self.queues.generation != now {
+            // The old device tore its streams down itself.
+            for slot in &mut self.queues.slots { slot.reset(None); }
+            self.queues.open = [false; 2];
+            self.queues.generation = now;
+        }
+    }
+
+    fn streams(&mut self, direction: Direction) -> impl Iterator<Item = &mut Slot> {
+        self.queues.slots.iter_mut().filter(move |s| s.direction == Some(direction))
+    }
+
+    /// Move audio between the queues and the device. Call it often enough
+    /// that the device's own buffer never empties.
+    pub fn pump(&mut self) {
+        self.device.poll();
+        self.sync();
+        self.pump_output();
+        self.pump_input();
+    }
+
+    fn device_lost(&mut self, direction: Direction) -> bool {
+        let now = self.device.stats(0, direction).xruns;
+        core::mem::replace(&mut self.queues.device_xruns[direction as usize], now) != now
+    }
+
+    fn pump_output(&mut self) {
+        if !self.queues.open[Direction::Output as usize] { return; }
+        if self.device_lost(Direction::Output) {
+            // The device emptied although these streams had data for it.
+            for s in self.streams(Direction::Output).filter(|s| s.playing) { s.xrun(); }
+        }
+        for _ in 0..MAX_BLOCKS {
+            let want = self.device.demand().min(BLOCK) & !3;
+            if want == 0 { break; }
+            let mut sum = [0i32; BLOCK / 2];
+            let mut longest = 0;
+            for s in self.streams(Direction::Output) {
+                let mut pcm = [0u8; BLOCK];
+                let n = s.fifo.peek(&mut pcm[..want]);
+                for (sum, v) in sum.iter_mut().zip(pcm[..n].chunks_exact(2)) {
+                    *sum += i32::from(i16::from_le_bytes([v[0], v[1]]));
+                }
+                longest = longest.max(n);
+            }
+            if longest != 0 {
+                let mut pcm = [0u8; BLOCK];
+                for (out, v) in pcm.chunks_exact_mut(2).zip(sum) {
+                    let v = v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    out.copy_from_slice(&v.to_le_bytes());
+                }
+                // Nothing leaves a queue until the device has all of it.
+                if self.device.write(0, &pcm[..longest]).is_err() { break; }
+            }
+            for s in self.streams(Direction::Output) {
+                let short = s.fifo.len < want;
+                s.playing |= s.fifo.len != 0;
+                s.fifo.drop_oldest(longest);
+                if short && core::mem::replace(&mut s.playing, false) { s.xrun(); }
+            }
+            if longest < want { break; }
+        }
+        // The last stream is gone: let what the device holds be heard.
+        if self.streams(Direction::Output).next().is_none()
+            && self.device.stats(0, Direction::Output).queued == 0
+        {
+            self.device.close(0, Direction::Output);
+            self.queues.open[Direction::Output as usize] = false;
+        }
+    }
+
+    fn pump_input(&mut self) {
+        if !self.queues.open[Direction::Input as usize] { return; }
+        if self.device_lost(Direction::Input) {
+            for s in self.streams(Direction::Input) { s.xrun(); }
+        }
+        for _ in 0..MAX_BLOCKS {
+            let mut pcm = [0u8; BLOCK];
+            let n = match self.device.peek(0, &mut pcm) {
+                Ok(n) if n != 0 && n <= BLOCK && n % 4 == 0 => n,
+                _ => break,
+            };
+            for s in self.streams(Direction::Input) {
+                if !s.fifo.push(&pcm[..n]) {
+                    // Drop half at once, so a late reader is told once.
+                    s.fifo.drop_oldest(FIFO_BYTES / 2);
+                    s.xrun();
+                    s.fifo.push(&pcm[..n]);
+                }
+            }
+            self.device.consume(0, n);
+        }
+    }
+}
+
+impl<D: Backend + ?Sized> Backend for Mixer<'_, D> {
+    fn generation(&self) -> u64 { self.device.generation() }
+    fn available(&self, direction: Direction) -> bool { self.device.available(direction) }
+
+    fn open(&mut self, stream: usize, direction: Direction) -> Result<(), Error> {
+        self.sync();
+        if self.queues.slots.get(stream).ok_or(Error::Invalid)?.direction.is_some() { return Err(Error::Busy); }
+        if self.queues.open[direction as usize] {
+            // What was captured before belongs to the streams open then.
+            if direction == Direction::Input { self.pump_input(); }
+        } else {
+            self.device.open(0, direction)?;
+            self.queues.open[direction as usize] = true;
+            self.queues.device_xruns[direction as usize] = self.device.stats(0, direction).xruns;
+        }
+        self.queues.slots[stream].reset(Some(direction));
+        Ok(())
+    }
+
+    fn close(&mut self, stream: usize, direction: Direction) {
+        self.sync();
+        let Some(slot) = self.queues.slots.get_mut(stream) else { return };
+        if slot.direction != Some(direction) { return; }
+        slot.reset(None);
+        // Recording stops with its last reader; playback drains in pump.
+        if direction == Direction::Input && self.streams(direction).next().is_none() {
+            self.device.close(0, direction);
+            self.queues.open[direction as usize] = false;
+        }
+    }
+
+    fn write(&mut self, stream: usize, pcm: &[u8]) -> Result<(), Error> {
+        self.sync();
+        let slot = self.queues.slots.get_mut(stream).filter(|s| s.direction == Some(Direction::Output));
+        if slot.ok_or(Error::NoDevice)?.fifo.push(pcm) { Ok(()) } else { Err(Error::Again) }
+    }
+
+    fn peek(&mut self, stream: usize, pcm: &mut [u8]) -> Result<usize, Error> {
+        self.sync();
+        let slot = self.queues.slots.get(stream).filter(|s| s.direction == Some(Direction::Input));
+        match slot.ok_or(Error::NoDevice)?.fifo.peek(pcm) { 0 => Err(Error::Again), n => Ok(n) }
+    }
+
+    fn consume(&mut self, stream: usize, bytes: usize) {
+        if let Some(s) = self.queues.slots.get_mut(stream).filter(|s| s.direction == Some(Direction::Input)) {
+            s.fifo.drop_oldest(bytes);
+        }
+    }
+
+    fn stats(&self, stream: usize, direction: Direction) -> StreamStats {
+        self.queues.slots.get(stream).filter(|s| s.direction == Some(direction))
+            .map_or(StreamStats::default(), |s| StreamStats { queued: s.fifo.len, xruns: s.xruns })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Direction::{Input, Output};
+
+    #[derive(Default)]
+    struct Device {
+        epoch: u64,
+        open: [bool; 2],
+        wants: usize,
+        refuse: bool,
+        heard: Vec<i16>,
+        mic: Vec<u8>,
+        queued: usize,
+        xruns: [u32; 2],
+    }
+    impl Backend for Device {
+        fn generation(&self) -> u64 { self.epoch }
+        fn available(&self, _: Direction) -> bool { true }
+        fn open(&mut self, stream: usize, d: Direction) -> Result<(), Error> {
+            assert_eq!(stream, 0);
+            assert!(!core::mem::replace(&mut self.open[d as usize], true));
+            Ok(())
+        }
+        fn close(&mut self, stream: usize, d: Direction) {
+            assert_eq!(stream, 0);
+            assert!(core::mem::replace(&mut self.open[d as usize], false));
+            if d == Input { self.mic.clear(); }
+        }
+        fn demand(&self) -> usize { self.wants }
+        fn write(&mut self, _: usize, pcm: &[u8]) -> Result<(), Error> {
+            assert!(self.open[0]);
+            if self.refuse { return Err(Error::Again); }
+            self.wants -= pcm.len();
+            self.heard.extend(pcm.chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])));
+            Ok(())
+        }
+        fn peek(&mut self, _: usize, pcm: &mut [u8]) -> Result<usize, Error> {
+            assert!(self.open[1]);
+            let n = pcm.len().min(self.mic.len());
+            pcm[..n].copy_from_slice(&self.mic[..n]);
+            Ok(n)
+        }
+        fn consume(&mut self, _: usize, n: usize) { self.mic.drain(..n); }
+        fn stats(&self, _: usize, d: Direction) -> StreamStats {
+            StreamStats { queued: self.queued, xruns: self.xruns[d as usize] }
+        }
+    }
+    fn device() -> Device { Device { epoch: 1, ..Default::default() } }
+    fn pcm(value: i16, frames: usize) -> Vec<u8> { value.to_le_bytes().repeat(frames * 2) }
+    macro_rules! mixer { ($q:ident, $d:ident) => { Mixer { queues: &mut $q, device: &mut $d } } }
+
+    #[test]
+    fn streams_sum_saturate_and_wait_for_the_device() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        for (s, v) in [(0, 1000), (3, -300), (7, 32000)] {
+            m.open(s, Output).unwrap();
+            m.write(s, &pcm(v, 256)).unwrap();
+        }
+        m.pump();
+        assert!(m.device.heard.is_empty()); // no demand yet
+        m.device.wants = 1024;
+        m.device.refuse = true;
+        m.pump();
+        assert_eq!(m.stats(0, Output).queued, 1024); // refused: nothing lost
+        m.device.refuse = false;
+        m.pump();
+        assert_eq!(m.device.heard, vec![32700; 512]);
+        for (s, v) in [(0, 1000), (7, 32000)] { m.write(s, &pcm(v, 64)).unwrap(); }
+        m.device.wants = 256;
+        m.pump();
+        assert_eq!(m.device.heard[512..], vec![i16::MAX; 128]);
+        assert_eq!([0, 3, 7].map(|s| m.stats(s, Output).xruns), [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_short_stream_is_silent_and_counted_once_while_others_go_on() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        for s in [0, 1, 2] { m.open(s, Output).unwrap(); }
+        m.write(0, &pcm(10, 512)).unwrap();
+        m.write(1, &pcm(5, 64)).unwrap();
+        for _ in 0..4 { m.device.wants = 512; m.pump(); }
+        let mut expected = vec![15i16; 128];
+        expected.extend([10; 896]);
+        assert_eq!(m.device.heard, expected);
+        // Stream 2 never started, so it did not run dry.
+        assert_eq!([0, 1, 2].map(|s| m.stats(s, Output).xruns), [0, 1, 0]);
+        m.write(1, &pcm(7, 128)).unwrap();
+        m.device.wants = 512;
+        m.pump();
+        assert_eq!(m.device.heard[1024..], [7; 256]);
+        assert_eq!([0, 1, 2].map(|s| m.stats(s, Output).xruns), [1, 1, 0]);
+        m.device.xruns[0] = 1; // the device ran out in spite of stream 1
+        m.pump();
+        assert_eq!([0, 1, 2].map(|s| m.stats(s, Output).xruns), [1, 2, 0]);
+    }
+
+    #[test]
+    fn a_full_queue_pushes_back_and_order_survives_many_wraps() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        m.open(0, Output).unwrap();
+        for _ in 0..FIFO_BYTES / 1024 { m.write(0, &pcm(1, 256)).unwrap(); }
+        assert_eq!(m.write(0, &pcm(1, 1)), Err(Error::Again));
+        m.device.wants = FIFO_BYTES;
+        m.pump();
+        m.device.heard.clear();
+        let mut next = 0i16;
+        for _ in 0..200 {
+            let block: Vec<u8> = (0..230).flat_map(|i| (next + i).to_le_bytes()).collect();
+            next += 230;
+            m.write(0, &block).unwrap();
+            m.device.wants = 460;
+            m.pump();
+            next %= 23000;
+        }
+        assert!(m.device.heard.iter().enumerate().all(|(i, &v)| v == (i % 23000) as i16));
+        assert_eq!(m.device.heard.len(), 200 * 230);
+    }
+
+    #[test]
+    fn every_reader_gets_the_input_and_a_slow_one_loses_only_its_own() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        m.open(0, Input).unwrap();
+        m.device.mic = pcm(1, 100);
+        m.open(1, Input).unwrap(); // must not hear what came before it
+        assert_eq!((m.stats(0, Input).queued, m.stats(1, Input).queued), (400, 0));
+        let mut out = [0u8; 1024];
+        for i in 0..40 {
+            m.device.mic = pcm(i, 128);
+            m.pump();
+            while let Ok(n) = m.peek(0, &mut out) { m.consume(0, n); }
+        }
+        assert_eq!(m.stats(0, Input), StreamStats { queued: 0, xruns: 0 });
+        let slow = m.stats(1, Input);
+        assert!(slow.xruns == 3 && slow.queued == FIFO_BYTES, "{slow:?}");
+        // What is left is the newest input, unbroken.
+        let mut values = vec![];
+        while let Ok(n) = m.peek(1, &mut out) {
+            values.extend(out[..n].chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])));
+            m.consume(1, n);
+        }
+        assert_eq!(values.last(), Some(&39));
+        assert!(values.windows(2).all(|v| v[1] - v[0] == 0 || v[1] - v[0] == 1));
+        assert_eq!(m.write(1, &out), Err(Error::NoDevice));
+    }
+
+    #[test]
+    fn closing_wipes_and_playback_drains_but_recording_stops_at_once() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        for s in [0, 1] { m.open(s, Input).unwrap(); }
+        m.device.mic = pcm(9, 64);
+        m.pump();
+        m.close(0, Input);
+        assert!(m.device.open[1]);
+        assert!(m.queues.slots[0].fifo.data.iter().all(|&b| b == 0));
+        assert_eq!(m.stats(1, Input).queued, 256);
+        m.close(1, Input);
+        assert!(!m.device.open[1]);
+        assert!(m.queues.slots.iter().all(|s| s.fifo.data.iter().all(|&b| b == 0)));
+
+        m.open(2, Output).unwrap();
+        m.write(2, &pcm(4, 8)).unwrap();
+        m.device.wants = 32;
+        m.pump();
+        m.device.queued = 32;
+        m.close(2, Output);
+        m.pump();
+        assert!(m.device.open[0]); // still playing the end of it
+        m.device.queued = 0;
+        m.pump();
+        assert!(!m.device.open[0]);
+        m.open(2, Output).unwrap();
+        assert!(m.device.open[0]);
+    }
+
+    #[test]
+    fn a_replaced_device_starts_with_empty_queues() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        m.open(0, Output).unwrap();
+        m.open(1, Input).unwrap();
+        m.write(0, &pcm(4, 8)).unwrap();
+        *m.device = Device { epoch: 2, ..Default::default() };
+        m.pump();
+        assert!(m.queues.slots.iter().all(|s| s.direction.is_none() && s.fifo.len == 0));
+        assert_eq!(m.write(0, &pcm(4, 8)), Err(Error::NoDevice));
+        m.close(0, Output); // an old close never reaches the new device
+        m.open(0, Output).unwrap();
+        assert_eq!(m.open(0, Output), Err(Error::Busy));
+        assert_eq!(m.open(STREAMS, Output), Err(Error::Invalid));
+    }
+}

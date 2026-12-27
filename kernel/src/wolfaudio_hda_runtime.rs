@@ -231,7 +231,7 @@ impl Backend for Runtime<'_> {
     fn available(&self, _: Direction) -> bool {
         self.healthy
     }
-    fn open(&mut self, direction: Direction) -> Result<(), Error> {
+    fn open(&mut self, _: usize, direction: Direction) -> Result<(), Error> {
         if !self.healthy {
             return Err(Error::NoDevice);
         }
@@ -250,7 +250,7 @@ impl Backend for Runtime<'_> {
         };
         Ok(())
     }
-    fn close(&mut self, direction: Direction) {
+    fn close(&mut self, _: usize, direction: Direction) {
         let i = Self::index(direction);
         if !self.healthy || !self.lanes[i].open {
             return;
@@ -262,7 +262,7 @@ impl Backend for Runtime<'_> {
         self.clear(direction);
         self.lanes[i] = Lane::EMPTY;
     }
-    fn write(&mut self, data: &[u8]) -> Result<(), Error> {
+    fn write(&mut self, _: usize, data: &[u8]) -> Result<(), Error> {
         let i = Self::index(Direction::Output);
         let lane = self.lanes[i];
         if !self.healthy || !lane.open {
@@ -278,7 +278,7 @@ impl Backend for Runtime<'_> {
         self.lanes[i].bytes += data.len();
         Ok(())
     }
-    fn peek(&mut self, data: &mut [u8]) -> Result<usize, Error> {
+    fn peek(&mut self, _: usize, data: &mut [u8]) -> Result<usize, Error> {
         let lane = self.lane(Direction::Input);
         if !self.healthy || !lane.open {
             return Err(Error::NoDevice);
@@ -293,7 +293,7 @@ impl Backend for Runtime<'_> {
         self.read_pages(BURST - lane.bytes, &mut data[..n]);
         Ok(n)
     }
-    fn consume(&mut self, bytes: usize) {
+    fn consume(&mut self, _: usize, bytes: usize) {
         let i = Self::index(Direction::Input);
         let lane = self.lanes[i];
         if !self.healthy || !lane.open || lane.active.is_some() {
@@ -310,9 +310,17 @@ impl Backend for Runtime<'_> {
     }
 }
 
-struct Memory {
-    data: [u8; MAX_BYTES],
+pub(super) struct Memory {
+    pub(super) data: [u8; MAX_BYTES],
     writable: bool,
+}
+impl Memory {
+    pub(super) fn new() -> Self {
+        Self {
+            data: [0; MAX_BYTES],
+            writable: true,
+        }
+    }
 }
 impl UserMemory for Memory {
     fn read(&mut self, address: u64, dst: &mut [u8]) -> bool {
@@ -330,7 +338,7 @@ impl UserMemory for Memory {
         true
     }
 }
-fn err(error: Error) -> u64 {
+pub(super) fn err(error: Error) -> u64 {
     (-(error as i64)) as u64
 }
 
@@ -358,10 +366,7 @@ fn output_pair(page: usize, frame: usize) -> (i16, i16) {
 pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), &'static str> {
     let mut backend = Runtime::new(frames, output);
     let mut service = Service::<2>::new();
-    let mut memory = Memory {
-        data: [0; MAX_BYTES],
-        writable: true,
-    };
+    let mut memory = Memory::new();
     let mut controls = Controls::new();
     controls.set_volume(50);
     const IMAGE: &[u8] = b"sealed-audio-api-fixture";
