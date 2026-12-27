@@ -31,7 +31,7 @@
 
 use wolfos_model::civil_time::{self, Wall};
 use core::arch::global_asm;
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use x86_64::{
     instructions::segmentation::{Segment, DS, ES, SS},
@@ -117,7 +117,7 @@ static IMAGES: [&[u8]; 25] = [
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
-/// launch, at most 65 more for a heap.
+/// launch, its heap's window (ADR-0438) as it asks for it.
 pub const MAX: usize = 8;
 /// The most frames one launch leases (ADR-0355): the root, PDPT, PD and
 /// one or two page tables, up to `MAX_BOUNDED_LOAD_PAGES` LOAD pages and
@@ -128,6 +128,8 @@ pub const FRAMES: usize = TWO_PT_TABLE_FRAMES + MAX_LEAVES;
 const MIN_TABLES: usize = 4;
 const ENTRIES: usize = 512;
 const PAGE: u64 = 4096;
+/// Free frames MEM_MAP leaves to the kernel (4 MiB).
+const KERNEL_RESERVE: usize = 1024;
 const PRESENT: u64 = 1;
 const WRITE: u64 = 2;
 const USER: u64 = 4;
@@ -1940,7 +1942,7 @@ pub fn user_memory(pid: u64, f: impl FnOnce(&mut dyn app_files::UserMemory) -> u
         let mut frames = [0u64; FRAMES];
         frames[..leased.len()].copy_from_slice(leased);
         let (count, tables) = (leased.len(), proc.tables);
-        f(&mut UserPages { root: proc.root, frames, count, tables, hhdm, heap: &proc.heap })
+        f(&mut UserPages { root: proc.root, frames, count, tables, hhdm, heap: &proc.heap, heap_frame: Cell::new(0) })
     })
 }
 
@@ -1951,8 +1953,11 @@ struct UserPages<'h> {
     count: usize,
     tables: usize,
     hhdm: u64,
-    /// The heap's table and pages are the process's own too.
+    /// The heap's tables and pages are the process's own too.
     heap: &'h user_heap::Heap,
+    /// The frame recorded for the last entry read, if it was a heap
+    /// table's: the only heap frame a copy may touch next. Otherwise 0.
+    heap_frame: Cell<u64>,
 }
 
 /// Frames and page tables for a heap, through the PMM and the HHDM.
@@ -1994,7 +1999,7 @@ impl shared_memory::Spaces for Spaces<'_> {
 /// What every live process holds: its lease and its window.
 fn recount(slots: &mut [Option<Proc>; MAX]) {
     for p in slots.iter_mut().flatten().filter(|p| !matches!(p.info.state, State::Ended(_))) {
-        p.info.frames = p.info.leased + p.heap.mapped() + usize::from(p.heap.table().is_some());
+        p.info.frames = p.info.leased + p.heap.held();
     }
 }
 
@@ -2094,12 +2099,19 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
         let frames = &mut HeapFrames { hhdm };
         let [a, b, c] = args;
         let result = match number {
+            // The kernel keeps some memory for itself: a program that maps
+            // all it can doesn't stop the next one from starting.
+            user_heap::SYS_MEM_MAP
+                if pmm::statistics().free_frames() < (a.min(user_heap::MAX_MAP as u64) as usize) + KERNEL_RESERVE =>
+            {
+                Err(user_heap::Fail::NoMemory)
+            }
             user_heap::SYS_MEM_MAP if c == 0 => proc.heap.map(frames, a, b),
             user_heap::SYS_MEM_UNMAP if c == 0 => proc.heap.unmap(frames, a, b).map(|()| 0),
             user_heap::SYS_MEM_PROTECT => proc.heap.protect(frames, a, b, c).map(|()| 0),
             _ => Err(user_heap::Fail::Invalid),
         };
-        proc.info.frames = proc.info.leased + proc.heap.mapped() + usize::from(proc.heap.table().is_some());
+        proc.info.frames = proc.info.leased + proc.heap.held();
         match result {
             Ok(value) => value,
             Err(user_heap::Fail::Invalid) => app_files::EINVAL,
@@ -2111,9 +2123,14 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
 impl UserPages<'_> {
     fn table_entry(&self, physical: u64) -> Option<u64> {
         let frame = physical & !(PAGE - 1);
-        if !(self.frames[..self.tables].contains(&frame) || self.heap.table() == Some(frame)) || physical & 7 != 0 {
+        if physical & 7 != 0 {
             return None;
         }
+        let record = self.heap.record_of(physical);
+        if record.is_none() && !self.frames[..self.tables].contains(&frame) {
+            return None;
+        }
+        self.heap_frame.set(record.map_or(0, |(record, index)| page::<[u64; ENTRIES]>(self.hhdm, record)[index]));
         // SAFETY: an entry inside one of the process's own page tables,
         // mapped by the HHDM; it waits on a call, so nothing changes them.
         Some(unsafe { core::ptr::read_volatile((self.hhdm + physical) as *const u64) })
@@ -2121,7 +2138,7 @@ impl UserPages<'_> {
 
     fn data(&self, physical: u64) -> Option<*mut u8> {
         let frame = physical & !(PAGE - 1);
-        (self.frames[self.tables..self.count].contains(&frame) || self.heap.owns(frame))
+        (self.frames[self.tables..self.count].contains(&frame) || (frame != 0 && self.heap_frame.get() == frame))
             .then_some((self.hhdm + physical) as *mut u8)
     }
 }

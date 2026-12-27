@@ -70,7 +70,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 32 KiB a file |
 | 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
 | 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
-| 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
+| 40 | MEM_MAP | count 1 to 1024, prot | the first address of fresh zeroed pages; -ENOMEM past 2048 pages (ADR-0438) |
 | 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
 | 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
 | 43 | SHM_CREATE | count 1 to 16 | a region id, owned by this program (ADR-0357) |
@@ -229,7 +229,8 @@ ends with a window open has it closed for it.
 (every call wrapped) and `wolfos.c`:
 
 - memory: `malloc`, `calloc`, `realloc` and `free` over MEM_MAP, small
-  blocks from 8-page arenas, large ones in their own mappings;
+  blocks from 8-page arenas, large ones in their own mappings of up to
+  4 MiB; `main` runs on a 64 KiB stack with a guard page (ADR-0438);
 - strings: `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp`,
   `strncmp`, `strcpy`, `strncpy`, `strcat`, `strchr`, `atoi`, `atol`;
 - output: `snprintf` and `printf` (`%d %i %u %x %p %s %c %%` with `l`,
@@ -260,7 +261,10 @@ chart in its own window, redrawn on a timer, Space pauses, Q quits).
 `print!`, `println!`, `File`, `each_entry`, `map`, `unmap`, the port
 calls, the shared-memory calls, `Window`,
 `Event`, `Gfx`, `Args`, and `entry!(main)` for `_start` and the panic
-handler. Build it and a program as build.rs does:
+handler. `wolfos::alloc` is Rust's `alloc` library over MEM_MAP
+(ADR-0438): `use wolfos::alloc::{string::String, vec::Vec};`. `main` runs
+on a 64 KiB stack with a guard page. Build it and a program as build.rs
+does:
 
 ```
 rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \

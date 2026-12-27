@@ -372,10 +372,10 @@ mod tests {
         })
     }
 
-    /// The leaf entry `heap` has at `address`.
-    fn leaf(m: &mut Memory, heap: &Heap, address: u64) -> u64 {
-        let index = ((address >> 12) & 511) as usize;
-        m.read(heap.table().unwrap(), index)
+    /// The leaf entry at `address` under the page directory `directory`.
+    fn leaf(m: &mut Memory, directory: u64, address: u64) -> u64 {
+        let table = m.read(directory, ((address >> 21) & 511) as usize) & ADDRESS;
+        m.read(table, ((address >> 12) & 511) as usize)
     }
 
     #[test]
@@ -387,7 +387,7 @@ mod tests {
         // The owner attaches read-write; pid 2 may not attach at all yet.
         let mut owner = procs.take(1);
         let a1 = regions.attach(&mut m, &mut owner, 1, id, RW).unwrap();
-        assert_eq!(leaf(&mut m, &owner, a1) & !ADDRESS, 1 | 2 | 4 | NX);
+        assert_eq!(leaf(&mut m, 0x1000, a1) & !ADDRESS, 1 | 2 | 4 | NX);
         assert_eq!(regions.attach(&mut m, &mut owner, 1, id, RW), Err(Fail::Busy));
         procs.put(1, owner);
         let mut two = procs.take(2);
@@ -398,7 +398,7 @@ mod tests {
         let mut two = procs.take(2);
         assert_eq!(regions.attach(&mut m, &mut two, 2, id, RW), Err(Fail::Denied));
         let a2 = regions.attach(&mut m, &mut two, 2, id, PROT_READ).unwrap();
-        let (l1, l2) = (leaf(&mut m, procs.heap(1).unwrap(), a1), leaf(&mut m, &two, a2));
+        let (l1, l2) = (leaf(&mut m, 0x1000, a1), leaf(&mut m, 0x2000, a2));
         assert_eq!(l1 & ADDRESS, l2 & ADDRESS, "the same frame");
         assert_eq!(l2 & !ADDRESS, 1 | 4 | NX, "read-only, never executable");
         assert!(attached_at(&regions, 2, a2 + PAGE) && !attached_at(&regions, 2, a2 + 2 * PAGE));
@@ -429,18 +429,18 @@ mod tests {
         procs.put(2, two);
         // Narrowed to read-only: the writable mapping goes.
         regions.grant(&mut m, &mut procs, 1, id, 2, PROT_READ).unwrap();
-        assert_eq!(leaf(&mut m, procs.heap(2).unwrap(), a2), 0);
-        assert_eq!(procs.heap(2).unwrap().mapped(), 0);
+        assert_eq!(leaf(&mut m, 0x2000, a2), 0);
+        assert_eq!(procs.heap(2).unwrap().held(), 2, "its table and record");
         let mut two = procs.take(2);
         let a2 = regions.attach(&mut m, &mut two, 2, id, PROT_READ).unwrap();
         procs.put(2, two);
         // Taken back: gone, and no new attach.
         regions.grant(&mut m, &mut procs, 1, id, 2, 0).unwrap();
-        assert_eq!(leaf(&mut m, procs.heap(2).unwrap(), a2), 0);
+        assert_eq!(leaf(&mut m, 0x2000, a2), 0);
         let mut two = procs.take(2);
         assert_eq!(regions.attach(&mut m, &mut two, 2, id, PROT_READ), Err(Fail::Denied));
         procs.put(2, two);
-        assert_eq!(m.live.len(), 1 + 1, "the region's page and pid 2's window table");
+        assert_eq!(m.live.len(), 1 + 2, "the region's page, pid 2's window table and its record");
     }
 
     #[test]
@@ -461,14 +461,14 @@ mod tests {
         assert_eq!(regions.detach(&mut m, &mut two, 2, a2 + PAGE), Err(Fail::Invalid));
         assert_eq!(regions.detach(&mut m, &mut two, 2, a2), Ok(3));
         assert_eq!(regions.pages(), 0);
-        assert_eq!(two.release(&mut m), 1);
+        assert_eq!(two.release(&mut m), 2);
         assert!(m.live.is_empty());
         // A user that ends without detaching: its window goes first, then
         // the region with its owner.
         let id = regions.create(&mut m, 1, 2).unwrap();
         regions.grant(&mut m, &mut procs, 1, id, 3, RW).unwrap();
         regions.attach(&mut m, &mut three, 3, id, RW).unwrap();
-        assert_eq!(three.release(&mut m), 1, "the window's table, not the region's frames");
+        assert_eq!(three.release(&mut m), 2, "the window's table and its record, not the region's frames");
         assert_eq!(regions.ended(&mut m, 3), 0);
         assert_eq!(regions.ended(&mut m, 1), 2);
         assert!(m.live.is_empty());

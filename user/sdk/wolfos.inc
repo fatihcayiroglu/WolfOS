@@ -84,8 +84,8 @@
 .equ SYS_WIN_DESTROY, 33   # (handle) -> 0
 
 // Memory (ADR-0350): fresh zeroed pages in a heap window, never
-// executable, with a guard page around each region; 32 pages a call and
-// 64 a process.
+// executable, with a guard page around each region; at most 1024
+// pages a call and 2048 a process (ADR-0438).
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0

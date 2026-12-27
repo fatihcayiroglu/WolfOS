@@ -17,6 +17,41 @@ use core::arch::asm;
 mod date;
 pub use date::Date;
 
+/// `Vec`, `String`, `Box` and the rest of the `alloc` library (ADR-0438).
+pub extern crate alloc;
+
+mod heap;
+
+struct Mapped;
+
+// SAFETY: MEM_MAP gives fresh zeroed pages of this program's own.
+unsafe impl heap::Pages for Mapped {
+    fn map(&self, pages: usize) -> *mut u8 {
+        map(pages as u64, true).unwrap_or(core::ptr::null_mut())
+    }
+    unsafe fn unmap(&self, at: *mut u8, pages: usize) {
+        // Refused only for pages that aren't mapped: nothing to do then.
+        let _ = unmap(at, pages as u64);
+    }
+}
+
+struct Memory(heap::Heap<Mapped>);
+
+// SAFETY: `Heap` hands out aligned blocks of at least the layout's size,
+// each to one owner until it is released.
+unsafe impl core::alloc::GlobalAlloc for Memory {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        self.0.allocate(layout)
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: core::alloc::Layout) {
+        // SAFETY: the caller's promise is `release`'s.
+        unsafe { self.0.release(at, layout) }
+    }
+}
+
+#[global_allocator]
+static MEMORY: Memory = Memory(heap::Heap::new(Mapped));
+
 pub mod sys {
     pub const PUTC: u64 = 4;
     pub const OPEN: u64 = 6;
@@ -623,6 +658,22 @@ macro_rules! entry {
             "    dec rdx",
             "    jmp 1b",
             "2:",
+            // A stack of 16 pages with a guard page below it (ADR-0438)
+            // in place of the one page a program starts on, if there is
+            // memory for it: MEM_MAP(16, read-write).
+            "    mov r12, rdi",
+            "    mov r13, rsi",
+            "    mov eax, 40",
+            "    mov edi, 16",
+            "    mov esi, 3",
+            "    xor edx, edx",
+            "    int 0x80",
+            "    test rax, rax",
+            "    jle 3f",
+            "    lea rsp, [rax + 16 * 4096]",
+            "3:",
+            "    mov rdi, r12",
+            "    mov rsi, r13",
             "    xor ebp, ebp",
             "    and rsp, -16",
             "    call {start}",

@@ -1819,6 +1819,8 @@ test:
 	$(OUT)/wolfir_tests
 	rustc --edition=2024 --test user/sdk/rust/date.rs -o $(OUT)/sdk_date_tests
 	$(OUT)/sdk_date_tests
+	rustc --edition=2024 --test user/sdk/rust/heap.rs -o $(OUT)/sdk_heap_tests
+	$(OUT)/sdk_heap_tests
 	rustc --edition=2024 --test user/sdk/rust/wolfshader.rs -o $(OUT)/wolfshader_tests
 	$(OUT)/wolfshader_tests
 	rustc --edition=2024 --test tests/wolfshader_wolfir_contract.rs -o $(OUT)/wolfshader_wolfir_contract_tests

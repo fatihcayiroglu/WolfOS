@@ -3,8 +3,9 @@
 // It maps four read-write pages and one read-only page, and checks that
 // they are zeroed, usable and kept apart by a guard page; makes the first
 // page read-only, so a READ into it is refused with -EFAULT while one
-// into the next page works; unmaps the four; checks the limits (32 pages
-// a call, 64 a process, never executable); and leaves 33 pages mapped
+// into the next page works; unmaps the four; checks the limits (1024
+// pages a call, 2048 a process, never executable; ADR-0438); reads into
+// 1024 pages across the edge of two page tables; and leaves 1025 pages
 // for the kernel to take back when it exits. It prints "heap ok" and
 // exits 0, or exits with the step that went wrong.
 //   40 MEM_MAP, 41 MEM_UNMAP, 42 MEM_PROTECT, 6 OPEN, 7 READ, 8 CLOSE,
@@ -75,11 +76,6 @@ _start:
     int 0x80
     cmp rax, 16
     jne fail5
-    mov eax, SYS_CLOSE
-    mov rdi, r13
-    xor esi, esi
-    xor edx, edx
-    int 0x80
 
     // Unmap a: once, and only once.
     mov eax, SYS_MEM_UNMAP
@@ -97,16 +93,16 @@ _start:
     cmp rax, EINVAL
     jne fail6
 
-    // Limits: 32 pages a call, 64 a process, nothing executable.
+    // Limits: 1024 pages a call, 2048 a process, nothing executable.
     mov eax, SYS_MEM_MAP
-    mov edi, 33
+    mov edi, 1025
     mov esi, PROT_READ | PROT_WRITE
     xor edx, edx
     int 0x80
     cmp rax, EINVAL
     jne fail7
     mov eax, SYS_MEM_MAP
-    mov edi, 32
+    mov edi, 1024
     mov esi, PROT_READ | PROT_WRITE
     xor edx, edx
     int 0x80
@@ -114,7 +110,7 @@ _start:
     jle fail7
     mov r14, rax
     mov eax, SYS_MEM_MAP
-    mov edi, 32
+    mov edi, 1024
     mov esi, PROT_READ | PROT_WRITE
     xor edx, edx
     int 0x80
@@ -128,6 +124,31 @@ _start:
     cmp rax, EINVAL
     jne fail7
 
+    // The kernel writes 16 bytes across the edge of two page tables, and
+    // the last page is there too.
+    lea rbx, [r14 + 0x1ffff8]
+    and rbx, -0x200000
+    sub rbx, 8
+    cmp qword ptr [rbx + 8], 0
+    jne fail8
+    mov eax, SYS_READ
+    mov rdi, r13
+    mov rsi, rbx
+    mov edx, 16
+    int 0x80
+    cmp rax, 16
+    jne fail8
+    cmp qword ptr [rbx], 0
+    je fail8
+    cmp qword ptr [rbx + 8], 0
+    je fail8
+    mov qword ptr [r14 + 1024 * 4096 - 8], 1
+    mov eax, SYS_CLOSE
+    mov rdi, r13
+    xor esi, esi
+    xor edx, edx
+    int 0x80
+
     lea rbx, [rip + ok]
 print:
     movzx edi, byte ptr [rbx]
@@ -139,7 +160,7 @@ print:
     inc rbx
     jmp print
 done:
-    // The 33 pages still mapped go back when it ends.
+    // The 1025 pages still mapped go back when it ends.
     wolf_exit 0
 
 fail1: wolf_exit 1
@@ -149,6 +170,7 @@ fail4: wolf_exit 4
 fail5: wolf_exit 5
 fail6: wolf_exit 6
 fail7: wolf_exit 7
+fail8: wolf_exit 8
 
 .section .data
 path:
