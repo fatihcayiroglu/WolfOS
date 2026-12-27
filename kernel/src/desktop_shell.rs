@@ -21,6 +21,7 @@ mod shell_command;
 #[cfg(not(test))]
 use crate::shell_command;
 use shell_command::Command;
+use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
 use wolfos_model::display_viewport::{self, Viewport};
 
 #[cfg(test)]
@@ -39,7 +40,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"scale auto", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"sound", b"devices", b"net", b"net allow", b"net deny",
 ];
@@ -62,6 +63,10 @@ pub struct Facts {
     pub allocated_frames: usize,
     /// The interface scale in use, in percent; 0 follows the screen.
     pub scale: u16,
+    /// Seconds since 1970 in UTC, if the machine has a clock.
+    pub unix: Option<u64>,
+    /// The user's time zone, in minutes east of UTC.
+    pub zone: i16,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
 }
@@ -94,6 +99,8 @@ pub enum Action {
     Layout(KeyLayout),
     /// Show the interface at this scale, in percent; 0 follows the screen.
     Scale(u16),
+    /// Show times this many minutes east of UTC.
+    Zone(i16),
     /// A foreground process runs; the prompt waits for
     /// [`Shell::ended`] to report it.
     Wait,
@@ -131,6 +138,37 @@ fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         reply.number(facts.scale.into());
         reply.put(b"%\r\n");
     }
+}
+
+/// `date`: the day and time here; `date zone +03:00` says where here is
+/// (ADR-0433).
+fn date_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("date");
+    let zone = match wanted.strip_prefix(b"zone") {
+        Some(zone) => {
+            let zone = parse_zone(trim(zone));
+            if let Some(zone) = zone {
+                reply.action = Action::Zone(zone);
+            }
+            zone
+        }
+        None => wanted.is_empty().then_some(facts.zone),
+    };
+    let Some(zone) = zone else {
+        return reply.put(b"date, or date zone +HH:MM east or -HH:MM west of UTC\r\n");
+    };
+    let here = facts.unix.map(|unix| local(unix, zone));
+    let Some((here, civil)) = here.and_then(|here| Some((here, Civil::at(here)?))) else {
+        return reply.put(b"this machine has no clock that keeps time\r\n");
+    };
+    let mut text = [0u8; 19];
+    civil.text(&mut text);
+    reply.put(WEEKDAYS[weekday(here)].as_bytes());
+    reply.put(b" ");
+    reply.put(&text);
+    reply.put(b" ");
+    reply.put(&zone_text(zone));
+    reply.put(b"\r\n");
 }
 
 /// How a Ring 3 process ended (ADR-0340, ADR-0341).
@@ -482,6 +520,11 @@ pub trait Volume {
     /// Make the waiting blank disk the volume; its size in KiB.
     fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
         Err(b"no_disk")
+    }
+    /// Read every file against its checksum, giving `bad` the path of each
+    /// that fails and why: how many files, their bytes, and how many failed.
+    fn check(&mut self, _bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
+        Err(b"no_volume")
     }
 }
 
@@ -905,6 +948,40 @@ impl Shell {
                     }
                     None if !storage.persistent => reply.put(b"no persistent disk attached\r\n"),
                     None => {}
+                }
+                return true;
+            }
+            b"disk check" => {
+                reply.ran = Some("disk_check");
+                // As many names as leave room for the sum below them.
+                let mut named = 0;
+                let result = volume.check(&mut |path, why| {
+                    named += 1;
+                    if named <= 8 {
+                        reply.put(b"damaged: ");
+                        reply.put(path.as_bytes());
+                        reply.put(b" (");
+                        reply.put(why);
+                        reply.put(b")\r\n");
+                    }
+                });
+                match result {
+                    Ok((files, bytes, bad)) => {
+                        if bad != 0 {
+                            reply.ran = Some("disk_check_damaged");
+                        }
+                        reply.number(files.into());
+                        reply.put(b" files read, ");
+                        reply.number(bytes);
+                        reply.put(b" bytes, ");
+                        reply.number(bad.into());
+                        reply.put(b" damaged\r\n");
+                    }
+                    Err(why) => {
+                        reply.put(b"disk check: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
                 }
                 return true;
             }
@@ -1923,6 +2000,11 @@ impl Shell {
             {
                 return scale_command(trim(rest), facts, reply);
             }
+            if let [b'd', b'a', b't', b'e', rest @ ..] = &copy[..n]
+                && (rest.is_empty() || rest[0] == b' ')
+            {
+                return date_command(trim(rest), facts, reply);
+            }
         }
         let line = trim(&self.line[..self.len]);
         match line {
@@ -1963,7 +2045,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format, disk check\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2137,6 +2219,8 @@ mod tests {
             metadata_frames: 4,
             allocated_frames: 1_020,
             scale: 0,
+            unix: Some(1_798_398_309),
+            zone: 180,
             power_plan: true,
         }
     }
@@ -2761,6 +2845,25 @@ mod tests {
     }
 
     #[test]
+    fn date_shows_the_time_here_and_takes_a_zone() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"date\r");
+        assert_eq!((reply.ran, reply.action), (Some("date"), Action::None));
+        assert!(text(&reply).contains("Sun 2026-12-27 22:05:09 +03:00\r\n"), "{}", text(&reply));
+        let reply = typed(&mut shell, b"date zone +10:00\r");
+        assert_eq!(reply.action, Action::Zone(600));
+        assert!(text(&reply).contains("Mon 2026-12-28 05:05:09 +10:00\r\n"), "{}", text(&reply));
+        for bad in [&b"date zone\r"[..], b"date zone 3\r", b"date zone +15:00\r", b"date 2026\r"] {
+            let reply = typed(&mut shell, bad);
+            assert_eq!(reply.action, Action::None);
+            assert!(text(&reply).contains("date, or date zone +HH:MM"));
+        }
+        let reply = shell.input_with(b"date\r", || Facts { unix: None, ..facts() }, &mut NoVolume, &mut Fake::new());
+        assert!(text(&reply).contains("no clock"), "{}", text(&reply));
+        assert_eq!(typed(&mut shell, b"dates\r").ran, Some("unknown"));
+    }
+
+    #[test]
     fn scale_offers_what_fits_and_asks_for_it() {
         let mut shell = Shell::new();
         let reply = typed(&mut shell, b"scale\r");
@@ -3264,6 +3367,11 @@ mod tests {
             let data = self.0.iter().find(|(p, _)| p == from).ok_or(&b"not_found"[..])?.1.clone();
             self.write(to, &data)
         }
+        fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
+            let failed: Vec<_> = self.0.iter().filter(|(p, _)| p.starts_with("bad")).collect();
+            failed.iter().for_each(|(p, _)| bad(p, b"corrupt"));
+            Ok((self.0.len() as u32, self.0.iter().map(|(_, d)| d.len() as u64).sum(), failed.len() as u32))
+        }
         fn storage(&mut self) -> Storage {
             self.1.unwrap_or_default()
         }
@@ -3274,6 +3382,27 @@ mod tests {
             self.0.clear();
             Ok(sectors / 2)
         }
+    }
+
+    #[test]
+    fn disk_check_names_what_is_damaged_and_counts_the_rest() {
+        let mut shell = Shell::new();
+        let mut check = |disk: &mut dyn Volume| {
+            let reply = shell.input_with(b"disk check\r", facts, disk, &mut Fake::new());
+            (reply.ran.unwrap(), text(&reply).to_owned())
+        };
+        let mut disk = Disk(vec![("a".into(), vec![1; 5]), ("bad/one".into(), vec![2; 7])], None);
+        let (ran, shown) = check(&mut disk);
+        assert_eq!(ran, "disk_check_damaged");
+        assert!(shown.contains("damaged: bad/one (corrupt)\r\n2 files read, 12 bytes, 1 damaged\r\n"));
+        disk.0.pop();
+        assert_eq!(check(&mut disk).0, "disk_check");
+        // However many, the sum is there.
+        disk.0 = (0..128).map(|i| (format!("bad/{i:0>60}"), vec![0])).collect();
+        let shown = check(&mut disk).1;
+        assert_eq!(shown.matches("damaged: ").count(), 8);
+        assert!(shown.contains("128 files read, 128 bytes, 128 damaged\r\n"), "{shown}");
+        assert!(check(&mut NoVolume).1.contains("disk check: no_volume"));
     }
 
     #[test]

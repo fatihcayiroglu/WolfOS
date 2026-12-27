@@ -649,6 +649,7 @@ pub mod desk {
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
     use super::{Keymap, encode};
+    use wolfos_model::civil_time::{local, Civil};
     use wolfos_model::display_viewport::{self, Viewport};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
@@ -918,6 +919,10 @@ pub mod desk {
         /// in use, in percent.
         display: Option<(u64, u64)>,
         scale: u16,
+        /// The user's time zone, minutes east of UTC, and the minute the
+        /// status bar shows, counted from 1970 (ADR-0433).
+        zone: i16,
+        minute: Option<u64>,
         /// Which applications are running, in `APPS` order.
         running: [bool; APPS.len()],
         /// What the taskbar shows now, to redraw it only on a change.
@@ -1242,6 +1247,10 @@ pub mod desk {
             }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
         }
+        fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
+            let read = self.0.check(&mut |path, why| bad(path, wolf_files::error_name(why))).map_err(wolf_files::error_name)?;
+            Ok((read.files, read.bytes, read.bad))
+        }
         fn storage(&mut self) -> super::desktop_shell::Storage {
             super::desktop_shell::Storage {
                 persistent: self.0.on_disk(),
@@ -1440,6 +1449,8 @@ pub mod desk {
                 speed: 1,
                 display: None,
                 scale: display_viewport::AUTO,
+                zone: 0,
+                minute: None,
                 running: [true, true, false, false, false, false, false],
                 shown: None,
                 pending: (None, Action::None),
@@ -1645,6 +1656,25 @@ pub mod desk {
         /// How the desktop is shown on that screen now.
         pub fn view(&self) -> Option<Viewport> {
             self.display.and_then(|(w, h)| Viewport::scaled(w, h, self.scale))
+        }
+
+        /// The user's time zone, in minutes east of UTC.
+        pub const fn zone(&self) -> i16 {
+            self.zone
+        }
+
+        /// It is `unix` now, if the machine knows: the status bar follows
+        /// each minute.
+        pub fn tell_time(&mut self, unix: Option<u64>) -> Result<(), DeskError> {
+            self.facts.unix = unix;
+            if self.minute != self.this_minute() {
+                self.show_status()?;
+            }
+            Ok(())
+        }
+
+        fn this_minute(&self) -> Option<u64> {
+            self.facts.unix.map(|unix| local(unix, self.zone) / 60)
         }
 
         /// The interface scale in percent, or `AUTO`.
@@ -1961,7 +1991,7 @@ pub mod desk {
                 }
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
-                        let (mut seen, scale) = (None, self.scale);
+                        let (mut seen, scale, zone) = (None, self.scale, self.zone);
                         let before = self.files.summary();
                         let mut none = NoProcesses;
                         let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
@@ -1991,7 +2021,7 @@ pub mod desk {
                         let reply: Reply = self.shell.input_with(
                             typed,
                             || {
-                                let read = Facts { scale, ..facts() };
+                                let read = Facts { scale, zone, ..facts() };
                                 seen = Some(read);
                                 read
                             },
@@ -2016,6 +2046,11 @@ pub mod desk {
                         if let Action::Scale(percent) = action
                             && self.set_scale(percent)?
                         {
+                            self.store_settings()?;
+                        }
+                        if let Action::Zone(zone) = action {
+                            self.zone = zone;
+                            self.show_status()?;
                             self.store_settings()?;
                         }
                         // A file command changed the volume: WolfFiles shows it.
@@ -2937,6 +2972,13 @@ pub mod desk {
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
+            self.minute = self.this_minute();
+            if let Some(now) = self.minute.and_then(|minute| Civil::at(minute * 60)) {
+                let mut text = [0u8; 16];
+                now.text(&mut text);
+                line.put(b"  ");
+                line.put(&text[11..]);
+            }
             match &self.notice {
                 Some((notice, _)) => {
                     line.put(b"\r\n\x1b[2K \x1b[7m Notice \x1b[m ");
@@ -3198,6 +3240,7 @@ pub mod desk {
         /// using, at once. Returns what to repaint.
         pub fn sample(&mut self, facts: Facts, irqs: (usize, usize), screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
             self.facts = facts;
+            self.tell_time(facts.unix)?;
             self.irqs = irqs;
             self.show_monitor()?;
             self.compose(screen)
@@ -3216,7 +3259,7 @@ pub mod desk {
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
-            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale, &mut text);
+            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale, self.zone, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
             self.stored = Some(written);
             self.settings_saves += u64::from(written);
@@ -3243,6 +3286,7 @@ pub mod desk {
             }
             if let Some(volume) = stored.volume { self.audio.set_volume(volume); }
             if let Some(muted) = stored.muted { self.audio.set_muted(muted); }
+            if let Some(zone) = stored.zone { self.zone = zone; }
             if let Some(scale) = stored.scale {
                 // Kept from another screen, it may not fit this one.
                 self.set_scale(scale)?;
@@ -3468,6 +3512,8 @@ pub mod desk {
                 metadata_frames: 4,
                 allocated_frames: 1_024,
                 scale: 0,
+                unix: None,
+                zone: 0,
                 power_plan: true,
             }
         }
@@ -4385,6 +4431,39 @@ pub mod desk {
             desk.desktop.damage_all();
             desk.compose(screen).unwrap();
             assert!(before == screen[..shown], "stale pixels");
+        }
+
+        #[test]
+        fn the_status_bar_shows_the_time_here_and_the_zone_is_kept() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let bar = |desk: &Desk<'_>| (0..COLS).map(|x| desk.status().cell(0, x).ch()).collect::<String>();
+            assert!(!bar(&desk).contains(':'), "no clock, no time");
+            desk.tell_time(Some(1_798_398_309)).unwrap();
+            assert!(bar(&desk).contains("  19:05 "), "{}", bar(&desk));
+            // Nothing is drawn again until the minute is over.
+            desk.compose(&mut b.screen).unwrap();
+            desk.tell_time(Some(1_798_398_310)).unwrap();
+            assert_eq!(desk.compose(&mut b.screen).unwrap(), None);
+            desk.tell_time(Some(1_798_398_360)).unwrap();
+            assert!(bar(&desk).contains("  19:06 "));
+            let mut out = None;
+            for &c in b"layout us\rdate zone +03:00\r" {
+                let (shift, key) = match c {
+                    b'+' => (true, 0x2e),
+                    b':' => (true, 0x33),
+                    c => (false, usage(c)),
+                };
+                desk.key(SHIFT, shift, facts, &mut b.screen).unwrap();
+                out = Some(desk.key(key, true, facts, &mut b.screen).unwrap());
+                desk.key(key, false, facts, &mut b.screen).unwrap();
+            }
+            let out = out.unwrap();
+            assert_eq!((out.action, desk.zone()), (Action::Zone(180), 180));
+            desk.tell_time(Some(1_798_398_360)).unwrap();
+            assert!(bar(&desk).contains("  22:06 "), "{}", bar(&desk));
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\nzone=+03:00\n");
         }
 
         #[test]

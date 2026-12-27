@@ -14,6 +14,9 @@
 
 use core::arch::asm;
 
+mod date;
+pub use date::Date;
+
 pub mod sys {
     pub const PUTC: u64 = 4;
     pub const OPEN: u64 = 6;
@@ -60,6 +63,7 @@ pub mod sys {
     pub const NET_SEND: u64 = 70;
     pub const NET_RECEIVE: u64 = 71;
     pub const NET_CLOSE: u64 = 72;
+    pub const TIME: u64 = 73;
 }
 
 /// A system call: the result, or a negative errno.
@@ -86,6 +90,13 @@ pub fn exit(status: i32) -> ! {
 }
 pub fn pid() -> u64 { call(sys::GETPID, 0, 0, 0) as u64 }
 pub fn ticks() -> u64 { call(sys::TICKS, 0, 0, 0) as u64 }
+
+/// Seconds since 1970 in UTC (ADR-0433); an errno without a clock. To
+/// measure how long something took, use `ticks`.
+pub fn time() -> Result<u64, u64> { check(call(sys::TIME, 0, 0, 0)) }
+/// The same as clocks where the user is show it.
+pub fn local_time() -> Result<u64, u64> { check(call(sys::TIME, 1, 0, 0)) }
+
 pub fn sleep(ticks: u64) { call(sys::SLEEP, ticks.clamp(1, 1000), 0, 0); }
 
 /// The CPUs this program may run on, bit per CPU, bit 0 the boot processor

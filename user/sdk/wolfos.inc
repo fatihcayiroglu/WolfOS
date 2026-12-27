@@ -33,6 +33,9 @@
 .equ SYS_AFFINITY_SET, 61  # (0 or own pid, mask) -> 0; another pid: -EACCES
 .equ SYS_CPU, 62           # () -> the CPU it runs on now
 
+# The time of day (ADR-0433).
+.equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970
+
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
 // bit 11 = caller has volatile microphone consent.

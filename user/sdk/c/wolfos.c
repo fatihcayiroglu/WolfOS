@@ -503,3 +503,21 @@ const char *wolf_net_error(i64 error) {
     default: return "failed";
     }
 }
+
+int wolf_date_at(i64 seconds, struct wolf_date *out) {
+    if (seconds < 0 || seconds >= 253402300800) return -EINVAL;
+    u64 days = (u64)seconds / 86400, rest = (u64)seconds % 86400;
+    /* Years counted from March end with the leap day. Day 0 is 0000-03-01;
+     * 400 years are 146097 days. */
+    u64 z = days + 719468, era = z / 146097, doe = z % 146097;
+    u64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    u64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100), m = (5 * doy + 2) / 153;
+    out->day = (int)(doy - (153 * m + 2) / 5) + 1;
+    out->month = (int)(m < 10 ? m + 3 : m - 9);
+    out->year = (int)(yoe + era * 400) + (out->month <= 2);
+    out->hour = (int)(rest / 3600);
+    out->minute = (int)(rest / 60 % 60);
+    out->second = (int)(rest % 60);
+    out->weekday = (int)((days + 3) % 7);
+    return 0;
+}

@@ -266,7 +266,7 @@ fn c_apps(path: &std::path::Path) {
     let runtime = path.join("wolfos-sdk-runtime.o");
     compile("user/sdk/c/crt0.S", &crt0);
     compile("user/sdk/c/wolfos.c", &runtime);
-    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record", "fetch"] {
+    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record", "fetch", "today"] {
         let source = format!("user/apps/{name}.c");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));

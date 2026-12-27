@@ -29,6 +29,7 @@
 //! Limits: boot CPU only (no SMP placement yet), output is a byte stream
 //! to the desktop.
 
+use wolfos_model::civil_time::{self, Wall};
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
@@ -58,7 +59,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 24] = [
+pub static PROGRAMS: [(&str, &str); 25] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -83,10 +84,11 @@ pub static PROGRAMS: [(&str, &str); 24] = [
     ("record", "records from the microphone: record [MS] (C)"),
     ("fetch", "gets a page by HTTP: fetch HOST[:PORT][/PATH] (C)"),
     ("ask", "sends a line and prints the answer: ask HOST PORT WORDS (Rust)"),
+    ("today", "says the day and the time here: today [FILE to save it in] (C)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 24] = [
+static IMAGES: [&[u8]; 25] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -111,6 +113,7 @@ static IMAGES: [&[u8]; 24] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -166,6 +169,8 @@ pub const SYS_SLEEP: u64 = 23;
 pub const SYS_AFFINITY_GET: u64 = 60;
 pub const SYS_AFFINITY_SET: u64 = 61;
 pub const SYS_CPU: u64 = 62;
+/// Seconds since 1970, in UTC or, with 1, local time (ADR-0433).
+pub const SYS_TIME: u64 = 73;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -604,6 +609,28 @@ pub fn start_clock() {
     };
     crate::serial::write_fmt(format_args!("WOLFOS_APP_FPU mode={} xcr0={xcr0:#x} bytes={bytes}\n", mode.name()));
     legacy_pit::set(legacy_pit::MODE2_RATE, legacy_pit::divisor(TICK_HZ));
+}
+
+/// The time of day (ADR-0433): `civil_time::Wall`'s base, and the user's
+/// time zone in minutes east of UTC.
+static WALL: AtomicU64 = AtomicU64::new(0);
+static ZONE: AtomicU64 = AtomicU64::new(0);
+
+/// The clock chip says it is `unix` now.
+pub fn set_wall(unix: u64) {
+    let mut wall = Wall::with(WALL.load(Ordering::Relaxed));
+    wall.follow(unix, ticks());
+    WALL.store(wall.base(), Ordering::Relaxed);
+}
+
+/// Seconds since 1970 in UTC, if the machine has a clock.
+pub fn wall() -> Option<u64> {
+    Wall::with(WALL.load(Ordering::Relaxed)).now(ticks())
+}
+
+/// The time zone programs are told local time in.
+pub fn set_zone(zone: i16) {
+    ZONE.store(zone as u64, Ordering::Relaxed);
 }
 
 /// PIT ticks since `start_clock`.
@@ -2287,6 +2314,15 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             } else {
                 proc.info.affinity = arg1;
                 0
+            };
+            return None;
+        }
+        SYS_TIME => {
+            registers.rax = match (arg0, arg1, wall()) {
+                (0, 0, Some(now)) => now,
+                (1, 0, Some(now)) => civil_time::local(now, ZONE.load(Ordering::Relaxed) as i16),
+                (0 | 1, 0, None) => app_files::ENODEV,
+                _ => user_syscall_abi::EINVAL,
             };
             return None;
         }

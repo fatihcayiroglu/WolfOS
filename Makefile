@@ -453,6 +453,8 @@ desktop-session-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_vfs_smoke.py
 	python3 scripts/qemu_desktop_vfs_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_packages_smoke.py $(OUT)/wolfos-normal.iso
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_clock_smoke.py
+	python3 scripts/qemu_desktop_clock_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_wolfaudio_desktop_smoke.py $(OUT)/wolfos-normal.iso
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_viewport_smoke.py
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480
@@ -1784,6 +1786,8 @@ test:
 	$(OUT)/shared_memory_tests --skip user_heap::
 	rustc --edition=2024 --test kernel/src/wolfir.rs -o $(OUT)/wolfir_tests
 	$(OUT)/wolfir_tests
+	rustc --edition=2024 --test user/sdk/rust/date.rs -o $(OUT)/sdk_date_tests
+	$(OUT)/sdk_date_tests
 	rustc --edition=2024 --test user/sdk/rust/wolfshader.rs -o $(OUT)/wolfshader_tests
 	$(OUT)/wolfshader_tests
 	rustc --edition=2024 --test tests/wolfshader_wolfir_contract.rs -o $(OUT)/wolfshader_wolfir_contract_tests

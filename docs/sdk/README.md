@@ -92,6 +92,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 70 | NET_SEND | handle, buffer, bytes 1 to 1024 | bytes taken, or -EAGAIN |
 | 71 | NET_RECEIVE | handle, buffer, bytes 1 to 1024 | bytes read, 0 at the end, or -EAGAIN |
 | 72 | NET_CLOSE | handle, 0, 0 | 0; what was sent still goes |
+| 73 | TIME | 0 UTC, 1 local | seconds since 1970, or -ENODEV without a clock; for durations use TICKS (ADR-0433) |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |

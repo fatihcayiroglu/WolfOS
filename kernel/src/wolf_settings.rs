@@ -6,6 +6,7 @@
 //! values into the file's text and back.
 
 use wolfos_model::audio_service::Controls;
+use wolfos_model::civil_time::{parse_zone, zone_text};
 use wolfos_model::display_viewport::SCALES;
 
 /// HID usages the settings read.
@@ -69,16 +70,20 @@ pub struct Stored {
     pub muted: Option<bool>,
     /// Percent; 0 follows the screen.
     pub scale: Option<u16>,
+    /// Minutes east of UTC.
+    pub zone: Option<i16>,
 }
 
-/// The file's text for these values, a line each; a scale only if one was
-/// chosen.
+/// The file's text for these values, a line each; a scale and a time zone
+/// only if one was chosen.
 /// `layout` is a place in `LAYOUTS`.
-pub fn store(layout: usize, speed: u8, audio: Controls, scale: u16, out: &mut [u8; FILE_BYTES]) -> usize {
+pub fn store(layout: usize, speed: u8, audio: Controls, scale: u16, zone: i16, out: &mut [u8; FILE_BYTES]) -> usize {
     let mut n = 0;
     let volume = digits(audio.volume().into());
     let percent = digits(scale);
     let chosen: [&[u8]; 3] = if scale == 0 { [b""; 3] } else { [b"scale=", &percent, b"\n"] };
+    let east = zone_text(zone);
+    let place: [&[u8]; 3] = if zone == 0 { [b""; 3] } else { [b"zone=", &east, b"\n"] };
     for part in [
         &b"layout="[..],
         LAYOUTS[layout % LAYOUTS.len()].as_bytes(),
@@ -92,6 +97,9 @@ pub fn store(layout: usize, speed: u8, audio: Controls, scale: u16, out: &mut [u
         chosen[0],
         chosen[1],
         chosen[2],
+        place[0],
+        place[1],
+        place[2],
     ] {
         out[n..n + part.len()].copy_from_slice(part);
         n += part.len();
@@ -127,6 +135,7 @@ pub fn load(text: &[u8]) -> Stored {
             }
             (b"volume", _) => { if let Some(v) = percent(value).filter(|&v| v <= 100) { stored.volume = Some(v as u8); } }
             (b"scale", _) => { if let Some(v) = percent(value).filter(|v| SCALES.contains(v)) { stored.scale = Some(v); } }
+            (b"zone", _) => { if let Some(v) = parse_zone(value) { stored.zone = Some(v); } }
             (b"muted", b"0") => stored.muted = Some(false),
             (b"muted", b"1") => stored.muted = Some(true),
             _ => {}
@@ -299,13 +308,13 @@ mod tests {
         let mut out = [0u8; FILE_BYTES];
         for layout in 0..LAYOUTS.len() {
             for speed in SPEEDS {
-                let n = store(layout, speed, Controls::new(), 0, &mut out);
-                assert_eq!(load(&out[..n]), Stored { layout: Some(layout), speed: Some(speed), volume: Some(100), muted: Some(false), scale: None });
+                let n = store(layout, speed, Controls::new(), 0, 0, &mut out);
+                assert_eq!(load(&out[..n]), Stored { layout: Some(layout), speed: Some(speed), volume: Some(100), muted: Some(false), scale: None, zone: None });
             }
         }
-        let n = store(1, 2, Controls::new(), 0, &mut out);
+        let n = store(1, 2, Controls::new(), 0, 0, &mut out);
         assert_eq!(&out[..n], b"layout=us\nspeed=2\nvolume=100\nmuted=0\n");
-        let n = store(2, 3, Controls::new(), 0, &mut out);
+        let n = store(2, 3, Controls::new(), 0, 0, &mut out);
         assert_eq!(&out[..n], b"layout=de\nspeed=3\nvolume=100\nmuted=0\n");
         // Written by hand: spaces, CRLF and other lines are fine.
         assert_eq!(load(b"# mine\r\n layout = tr-q \r\nspeed=3\r\n"), Stored { layout: Some(0), speed: Some(3), ..Stored::default() });
@@ -325,7 +334,7 @@ mod tests {
         assert!(shown(0).contains("> Interface scale  Auto \x1b[m"));
         assert!(shown(150).contains("> Interface scale  150% \x1b[m"));
         let mut out = [0u8; FILE_BYTES];
-        let n = store(0, 3, Controls::new(), 400, &mut out);
+        let n = store(0, 3, Controls::new(), 400, 0, &mut out);
         assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\n");
         assert_eq!(load(&out[..n]).scale, Some(400));
         for bad in [&b"scale=110"[..], b"scale=1000", b"scale=", b"scale=-1", b"scale=auto"] {
@@ -353,8 +362,8 @@ mod audio_tests {
         audio.set_volume(35);
         audio.set_muted(true);
         let mut bytes = [0; FILE_BYTES];
-        let n = store(1, 2, audio, 0, &mut bytes);
-        assert_eq!(load(&bytes[..n]), Stored { layout: Some(1), speed: Some(2), volume: Some(35), muted: Some(true), scale: None });
+        let n = store(1, 2, audio, 0, 0, &mut bytes);
+        assert_eq!(load(&bytes[..n]), Stored { layout: Some(1), speed: Some(2), volume: Some(35), muted: Some(true), scale: None, zone: None });
         assert_eq!(load(b"volume=101\nvolume=-1\nmuted=2\nmic=allow\n"), Stored::default());
         assert_eq!(load(b"volume=0\nvolume=999\nmuted=1\n"), Stored { volume: Some(0), muted: Some(true), ..Stored::default() });
         let mut state = Settings::new();
@@ -365,5 +374,14 @@ mod audio_tests {
         assert_eq!(state.key(LEFT, true, 1, audio), Change::Volume(0));
         state.key(DOWN, true, 1, audio);
         assert_eq!(state.key(RIGHT, true, 1, audio), Change::Mute(false));
+    }
+
+    #[test]
+    fn a_time_zone_is_kept_and_the_longest_file_fits() {
+        let mut out = [0u8; FILE_BYTES];
+        let n = store(0, 3, Controls::new(), 400, -570, &mut out);
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nzone=-09:30\n");
+        assert_eq!(load(&out[..n]).zone, Some(-570));
+        assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
 }

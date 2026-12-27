@@ -952,6 +952,32 @@ impl Shown {
     }
 }
 
+/// How often the clock chip is read again: every ten minutes.
+const CLOCK_TICKS: u64 = 600 * user_app::TICK_HZ as u64;
+
+/// Read the PC's real-time clock chip, for the time of day (ADR-0433),
+/// unless the firmware says there is none.
+fn set_clock(boot: &Boot) {
+    // FADT IA-PC boot architecture flags (ACPI 6.5, table 5.10).
+    const NO_RTC: u16 = 1 << 5;
+    let absent = boot.power.as_ref().and_then(|plan| plan.fadt.boot_arch).is_some_and(|flags| flags & NO_RTC != 0);
+    let read = if absent { None } else { wolfos_model::civil_time::read(rtc_register) };
+    if let Some(unix) = read {
+        user_app::set_wall(unix);
+    }
+}
+
+fn rtc_register(index: u8) -> u8 {
+    use x86_64::instructions::{interrupts, port::Port};
+    // SAFETY: the clock chip's index and data ports, on the boot CPU with
+    // no handler in between; the registers asked for only read. Bit 7 of
+    // the index stays clear, which leaves NMIs on, as they are at boot.
+    interrupts::without_interrupts(|| unsafe {
+        Port::<u8>::new(0x70).write(index & 0x7f);
+        Port::<u8>::new(0x71).read()
+    })
+}
+
 fn facts(boot: &Boot) -> Facts {
     let stats = crate::pmm::statistics();
     Facts {
@@ -967,6 +993,9 @@ fn facts(boot: &Boot) -> Facts {
         allocated_frames: stats.allocated_frames,
         // The desktop knows it.
         scale: 0,
+        unix: user_app::wall(),
+        // And this.
+        zone: 0,
         power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
     }
 }
@@ -997,6 +1026,7 @@ enum Input {
 /// queues are checked with interrupts off, then `sti; hlt` together. Audio
 /// goes on meanwhile: the clock wakes this loop 100 times a second.
 fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>) -> Input {
+    let idle_until = user_app::ticks() + u64::from(user_app::TICK_HZ);
     loop {
         services.borrow_mut().poll();
         x86_64::instructions::interrupts::disable();
@@ -1026,7 +1056,8 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
                 }
             }
         }
-        if user_app::runnable() {
+        // Once a second even with nothing to run, for the clock shown.
+        if user_app::runnable() || user_app::ticks() >= idle_until {
             x86_64::instructions::interrupts::enable();
             return Input::Idle;
         }
@@ -1061,7 +1092,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Edit | Action::Wait => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Zone(_) | Action::Edit | Action::Wait => {}
         Action::Halt => {
             return true;
         }
@@ -1272,10 +1303,16 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
             ps2_irq::start_with_clock();
         }
     }
+    set_clock(&boot);
+    match user_app::wall() {
+        Some(unix) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_CLOCK unix={unix}\n")),
+        None => serial::write_line("WOLFOS_DESKTOP_CLOCK_UNAVAILABLE"),
+    }
     shown.arrow = found.is_ok();
     shown.surround(boot.width as usize, boot.height as usize);
     match desk.start(facts(&boot), screen) {
         Ok(area) => {
+            user_app::set_zone(desk.zone());
             shown.follow(&desk, &boot);
             shown.show_rect(screen, area);
         }
@@ -1328,6 +1365,8 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
     let mut grid = (desk.grid(), desk.maximized());
     // Ticks when WolfMonitor last showed the processes.
     let mut refreshed = 0u64;
+    // And when it next looks at the clock chip, which counts better.
+    let mut look = CLOCK_TICKS;
     loop {
         match next(&mut keyboard, &mut pointer, &services) {
             Input::Idle => {
@@ -1338,9 +1377,13 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
                 user_app::run_aps();
                 x86_64::instructions::interrupts::enable();
                 let now = user_app::ticks();
+                if now >= look {
+                    look = now + CLOCK_TICKS;
+                    set_clock(&boot);
+                }
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
-                    match desk.after_processes(now, screen) {
+                    match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, screen)) {
                         Ok(repaint) => shown.show_rect(screen, repaint),
                         Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=process reason={error}\n")),
                     }
@@ -1351,6 +1394,7 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
                 for event in set1.feed(byte).as_slice() {
                     match desk.key(event.usage, event.down, || facts(&boot), screen) {
                         Ok(Outcome { repaint, ran, action }) => {
+                            user_app::set_zone(desk.zone());
                             shown.follow(&desk, &boot);
                             shown.show_rect(screen, repaint);
                             if let Some(name) = ran {

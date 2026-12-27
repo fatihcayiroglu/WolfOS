@@ -31,6 +31,7 @@ enum {
     SYS_AFFINITY_GET = 60, SYS_AFFINITY_SET = 61, SYS_CPU = 62,
     SYS_AUDIO_STATUS = 63, SYS_AUDIO_OPEN = 64, SYS_AUDIO_WRITE = 65, SYS_AUDIO_READ = 66, SYS_AUDIO_CLOSE = 67,
     SYS_NET_STATUS = 68, SYS_NET_CONNECT = 69, SYS_NET_SEND = 70, SYS_NET_RECEIVE = 71, SYS_NET_CLOSE = 72,
+    SYS_TIME = 73,
 };
 
 enum {
@@ -204,6 +205,20 @@ int wolf_printf(const char *format, ...);
 #define WOLF_HZ 100
 static inline u64 wolf_millis(void) { return wolf_ticks() * (1000 / WOLF_HZ); }
 static inline i64 wolf_sleep_ms(u64 ms) { return wolf_sleep(ms / (1000 / WOLF_HZ) ? ms / (1000 / WOLF_HZ) : 1); }
+
+/* The day and time (ADR-0433): seconds since 1970 in UTC, or as clocks
+ * where the user is show them; -ENODEV without a clock. The user may set
+ * the zone at any time, so measure how long something took with wolf_ticks. */
+static inline i64 wolf_time(void) { return wolf_call(SYS_TIME, 0, 0, 0); }
+static inline i64 wolf_local_time(void) { return wolf_call(SYS_TIME, 1, 0, 0); }
+struct wolf_date {
+    int year, month, day;      /* 2026, 1 to 12, 1 to 31 */
+    int hour, minute, second;
+    int weekday;               /* 0 Monday to 6 Sunday */
+};
+/* What such seconds are on a calendar; 0, or -EINVAL if negative or past
+ * the year 9999. */
+int wolf_date_at(i64 seconds, struct wolf_date *out);
 
 /* A folder's entries: calls `each` with every name and whether it is a
  * folder; the count, or a negative errno. */
