@@ -2298,7 +2298,12 @@ pub mod desk {
                     // Commands go by key; prompts take the typed text.
                     let typed = delivery.and_then(|d| self.files_window.deliver(d));
                     let typed = typed.as_ref().map_or(&b""[..], super::Encoded::as_bytes);
-                    match self.files.key(code as u16, down, typed) {
+                    let mut pasted = [0u8; PASTE_BYTES];
+                    let event = self.files.key(code as u16, down, paste(typed, self.editor.clipboard(), &mut pasted));
+                    if let Some(copied) = self.files.take_copied() {
+                        self.editor.set_clipboard(copied.as_str());
+                    }
+                    match event {
                         wolf_files::Event::None => {}
                         wolf_files::Event::Opened(bytes) => {
                             self.opened = (self.opened.0 + 1, bytes);
@@ -2390,26 +2395,8 @@ pub mod desk {
                             Some(procs) => procs,
                             None => &mut none,
                         };
-                        // Ctrl+V pastes WolfEditor's clipboard into the line:
-                        // its first line without control bytes, so a paste
-                        // never runs a command or moves the cursor.
                         let mut pasted = [0u8; PASTE_BYTES];
-                        let typed = match bytes {
-                            [CTRL_V] => {
-                                let clip = self.editor.clipboard();
-                                let line = clip.split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(b"");
-                                let mut n = 0;
-                                let text = core::str::from_utf8(line).unwrap_or("");
-                                for c in text.chars().filter(|c| !c.is_control()) {
-                                    if n + c.len_utf8() > PASTE_BYTES {
-                                        break;
-                                    }
-                                    n += c.encode_utf8(&mut pasted[n..]).len();
-                                }
-                                &pasted[..n]
-                            }
-                            typed => typed,
-                        };
+                        let typed = paste(bytes, self.editor.clipboard(), &mut pasted);
                         let reply: Reply = self.shell.input_with(
                             typed,
                             || {
@@ -2424,6 +2411,9 @@ pub mod desk {
                             &mut ShellVolume(&mut *self.files, &mut self.spare),
                             procs,
                         );
+                        if let Some(copied) = self.shell.take_copied() {
+                            self.editor.set_clipboard(copied.as_str());
+                        }
                         self.term.write(&mut self.desktop, reply.as_bytes())?;
                         let (ran, action) = (reply.ran, reply.action);
                         if ran.is_some() {
@@ -3842,9 +3832,12 @@ pub mod desk {
         /// WolfSettings' text for the values in use.
         /// WolfFiles' listing or the file it shows.
         fn show_files(&mut self) -> Result<(), DeskError> {
-            let mut text = [0u8; 2048];
-            let n = self.files.text(FILES_COLS, FILES_ROWS, &mut text).ok_or(Error::InvalidImage)?;
-            self.files_window.write(&mut self.desktop, &text[..n])?;
+            let window = &mut *self.files_window;
+            self.files.text_to(FILES_COLS, FILES_ROWS, &mut |bytes| {
+                window.term.feed(bytes);
+                Some(())
+            });
+            self.files_window.redraw(&mut self.desktop)?;
             Ok(())
         }
 
@@ -3964,6 +3957,24 @@ pub mod desk {
             outputs.attach(n, w, h).map_err(|_| DeskError::Screen)?;
         }
         Ok(outputs)
+    }
+
+    /// Bytes typed for a line of text: for Ctrl+V the clipboard's first line
+    /// without what acts, so that a paste never runs a command or moves the
+    /// cursor.
+    fn paste<'b>(typed: &'b [u8], clipboard: &[u8], room: &'b mut [u8; PASTE_BYTES]) -> &'b [u8] {
+        if typed != [CTRL_V] {
+            return typed;
+        }
+        let line = clipboard.split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(b"");
+        let mut n = 0;
+        for c in core::str::from_utf8(line).unwrap_or("").chars().filter(|&c| !wolfos_model::unicode_text::acts(c)) {
+            if n + c.len_utf8() > PASTE_BYTES {
+                break;
+            }
+            n += c.encode_utf8(&mut room[n..]).len();
+        }
+        &room[..n]
     }
 
     /// The layout a step on from `layout` in WolfSettings' order.
@@ -6293,6 +6304,33 @@ pub mod desk {
             press(&mut desk, ENTER_KEY, &mut b.screen);
             let shown: Vec<String> = (0..ROWS).map(|r| row(&desk, r)).collect();
             assert!(shown.iter().any(|r| r == "pasted ok"), "{shown:?}");
+        }
+
+        #[test]
+        fn what_one_application_copies_another_pastes() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            // A word of the shell's line, copied, is a folder's name.
+            type_us(&mut desk, "echo report", &mut b.screen);
+            for usage in [0xe0, 0xe1] {
+                desk.key(usage, true, facts, &mut b.screen).unwrap();
+            }
+            press(&mut desk, 0x50, &mut b.screen);
+            for usage in [0xe1, 0xe0] {
+                desk.key(usage, false, facts, &mut b.screen).unwrap();
+            }
+            ctrl(&mut desk, 0x06, &mut b.screen);
+            assert_eq!(desk.shell.line(), b"echo report");
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            assert_eq!(desk.focused(), Some(FILES_ID));
+            press(&mut desk, 0x11, &mut b.screen);
+            ctrl(&mut desk, 0x19, &mut b.screen);
+            let last = files_row(&desk, FILES_ROWS - 1);
+            assert!(last.starts_with(" New folder: report"), "{last}");
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!((0..FILES_ROWS).any(|r| files_row(&desk, r).contains("report/")));
         }
 
         #[test]

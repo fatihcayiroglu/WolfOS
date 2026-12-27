@@ -9,6 +9,7 @@
 //! over the path and the text, and the caller writes them in one WolfFS
 //! transaction. Pure: no devices, no allocation.
 
+use wolfos_model::line_edit::{self, Step};
 use wolfos_model::unicode_text;
 
 /// The most text one file can hold in the editor.
@@ -108,6 +109,7 @@ pub struct Editor {
     top: usize,
 }
 
+const CTRL_A: u8 = 0x01;
 const CTRL_C: u8 = 0x03;
 const CTRL_S: u8 = 0x13;
 const CTRL_V: u8 = 0x16;
@@ -157,9 +159,17 @@ impl Editor {
         }
     }
 
-    /// What Ctrl+C or Ctrl+X last copied; other applications may paste it.
+    /// The desktop's clipboard: what Ctrl+C or Ctrl+X last copied, here or
+    /// in another application.
     pub fn clipboard(&self) -> &[u8] {
         self.clip.get()
+    }
+
+    /// Another application copied `text`.
+    pub fn set_clipboard(&mut self, text: &str) {
+        if let Some(clip) = Bytes::of(text.as_bytes()) {
+            self.clip = clip;
+        }
     }
 
     /// An empty text with no file and no history; the clipboard stays.
@@ -253,6 +263,10 @@ impl Editor {
             // With no file yet, the caller names one (`set_path`) or
             // says it can't (`unnamed`).
             [CTRL_S] => Request::Save,
+            [CTRL_A] => {
+                (self.anchor, self.cursor) = (Some(0), self.len);
+                Request::Changed
+            }
             [CTRL_C] => {
                 self.copy();
                 Request::Changed
@@ -308,16 +322,18 @@ impl Editor {
         }
     }
 
-    /// Arrows, Home and End, with Shift (`1;2`) extending the selection.
+    /// Arrows, Home and End, with Shift (`1;2`) extending the selection and
+    /// Ctrl (`1;5`) going by words.
     fn movement(&mut self, rest: &[u8]) -> Request {
-        let (shift, key) = match rest {
-            [b'1', b';', b'2', key] => (true, *key),
-            [key] => (false, *key),
+        let (shift, word, key) = match rest {
+            [b'1', b';', b'2', key] => (true, false, *key),
+            [b'1', b';', b'5', key] => (false, true, *key),
+            [b'1', b';', b'6', key] => (true, true, *key),
+            [key] => (false, false, *key),
             _ => return Request::None,
         };
         let to = match key {
-            b'D' => self.previous(self.cursor),
-            b'C' => self.next(self.cursor),
+            b'C' | b'D' => self.beside(key == b'C', word),
             b'A' => self.vertical(false),
             b'B' => self.vertical(true),
             b'H' => self.line_start(self.cursor),
@@ -413,6 +429,19 @@ impl Editor {
         self.cursor = edit.at + edit.inserted.len;
         self.anchor = None;
         self.dirty = true;
+    }
+
+    /// Where the cursor goes by one letter, or word, to the right or the left
+    /// as the line is seen; from a line's end to the next line.
+    fn beside(&self, right: bool, word: bool) -> usize {
+        let (start, end) = (self.line_start(self.cursor), self.line_end(self.cursor));
+        let line = core::str::from_utf8(&self.text[start..end]).unwrap_or("");
+        match line_edit::step("", line, self.cursor - start, right) {
+            Step::To(to) if word => start + line_edit::word(line, self.cursor - start, to > self.cursor - start),
+            Step::To(to) => start + to,
+            Step::Next => (end + 1).min(self.len),
+            Step::Previous => start.saturating_sub(1),
+        }
     }
 
     /// The start of what shows as one letter before `at`.
@@ -687,7 +716,7 @@ mod tests {
         typed(&mut e, &[DOWN, END, b"\x1b[3~"]);
         assert_eq!(text(&e), "a\n[xb]");
         // Control bytes and unknown sequences are not text.
-        assert_eq!(e.input(&[0x01]), Request::None);
+        assert_eq!(e.input(&[0x02]), Request::None);
         assert_eq!(e.input(b"\x1b[5~"), Request::None);
         assert_eq!(e.input(&[0xff]), Request::None);
         assert_eq!(text(&e), "a\n[xb]");
@@ -704,6 +733,35 @@ mod tests {
         assert_eq!(e.cursor, "hé".len());
         typed(&mut e, &[UP]);
         assert_eq!(e.cursor, "hé".len());
+    }
+
+    #[test]
+    fn everything_is_selected_and_words_are_jumped() {
+        let mut e = editor("bir iki\nüç");
+        typed(&mut e, &[b"\x1b[1;5C", b"\x1b[1;6C", &[CTRL_C]]);
+        assert_eq!(e.clipboard(), b" iki");
+        typed(&mut e, &[&[CTRL_A], &[CTRL_C], b"x"]);
+        assert_eq!((e.clipboard(), text(&e)), ("bir iki\nüç".as_bytes(), "x"));
+        e.set_clipboard("日本");
+        typed(&mut e, &[&[CTRL_V]]);
+        assert_eq!(text(&e), "x日本");
+    }
+
+    #[test]
+    fn arrows_go_the_way_they_point_in_text_from_the_right() {
+        let mut e = editor("אבג\nab אבג cd");
+        // The first line begins at its right side.
+        typed(&mut e, &[LEFT, LEFT, LEFT]);
+        assert_eq!(e.cursor, "אבג".len());
+        // Past its left end the next line begins, and Right goes back.
+        typed(&mut e, &[LEFT]);
+        assert_eq!(e.cursor, "אבג\n".len());
+        // Right from `ab ` comes to the word's left end, its last letter.
+        typed(&mut e, &[HOME, RIGHT, RIGHT, RIGHT]);
+        assert_eq!(e.cursor, "אבג\nab אב".len());
+        // Deleting goes by the text's order in every script.
+        typed(&mut e, &[&[0x7f]]);
+        assert_eq!(text(&e), "אבג\nab אג cd");
     }
 
     #[test]

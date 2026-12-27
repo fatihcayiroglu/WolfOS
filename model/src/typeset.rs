@@ -7,13 +7,13 @@
 //! others are centred in theirs. Characters with a WolfOS design of their
 //! own keep it; the caller draws those.
 
-use crate::bidi::{self, Base, REMOVED, Unit};
+use crate::bidi::{self, Unit};
 use crate::fit::{self, Fit};
 use crate::font::{Font, Scale, cells};
 use crate::ot_layout::{MOST, Run};
 use crate::paint::{Painter, SAMPLES, glyph_key};
 use crate::shape::shape;
-use crate::unicode_text::{Script, bidi_class, mirrored, script};
+use crate::unicode_text::{Script, mirrored, script};
 
 /// Fonts used at most.
 const FONTS: usize = 24;
@@ -188,53 +188,17 @@ impl Typesetter {
         true
     }
 
-    /// Put the line's clusters where they are seen. A line that is all one
-    /// piece of text runs as its first letter does; one with columns, which
-    /// two blanks or a line drawn between them part, keeps those in place
-    /// and runs from the left.
+    /// Put the line's clusters where they are seen ([`bidi::arrange`]).
     pub fn arrange(&mut self) {
         let count = self.count;
         let sign = |n: usize| self.text[usize::from(self.pieces[n].first)];
         let mut any = false;
         for n in 0..count {
             self.signs[n] = sign(n);
-            any |= self.signs[n] >= '\u{590}' && matches!(bidi_class(self.signs[n]), 1 | 2 | 6);
+            any |= bidi::needed([self.signs[n]]);
         }
         if any {
-            let last = self.signs[..count].iter().rposition(|&ch| ch != ' ').map_or(0, |n| n + 1);
-            let from = self.signs[..count].iter().position(|&ch| ch != ' ').unwrap_or(0);
-            let mut parted = false;
-            let mut blank = false;
-            for n in from..last {
-                let is = self.signs[n] == ' ';
-                if is && blank || matches!(self.signs[n], '\u{2500}'..='\u{259f}') {
-                    parted = true;
-                    if is {
-                        self.signs[n - 1] = '\t';
-                    }
-                    self.signs[n] = '\t';
-                }
-                blank = is;
-            }
-            let base = if parted { Base::Left } else { Base::Auto };
-            // Each column is a text of its own.
-            let mut at = 0;
-            while at < count {
-                let end = (at..count).find(|&n| self.signs[n] == '\t').unwrap_or(count);
-                if bidi::levels(&self.signs[at..end], base, &mut self.levels[at..end], &mut self.units[at..end]).is_none() {
-                    self.levels[at..end].fill(0);
-                }
-                if end < count {
-                    self.levels[end] = 0;
-                }
-                at = end + 1;
-            }
-            // Every cluster has its cells, also one that is all direction.
-            let mut before = 0;
-            for level in &mut self.levels[..count] {
-                if *level == REMOVED { *level = before } else { before = *level }
-            }
-            self.seen = bidi::reorder(&self.levels[..count], &mut self.order[..count]);
+            self.seen = bidi::arrange(&mut self.signs[..count], &mut self.levels, &mut self.units, &mut self.order);
         } else {
             self.levels[..count].fill(0);
             for (n, order) in self.order[..count].iter_mut().enumerate() {

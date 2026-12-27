@@ -1141,10 +1141,15 @@ class SplitSession(unittest.TestCase):
         # stand-in uses.
         wolffs = Path(__file__).parent.parent / "kernel" / "src" / "wolffs.rs"
         library = Path(cls.tmp.name) / "libwolffs.rlib"
-        subprocess.run(["rustc", "--edition=2024", "-O", "--crate-type", "lib", "--crate-name", "wolffs",
-                        "--cfg", 'feature="nvme-wolffs-smoke"', "--cfg", "wolffs_writer", str(wolffs), "-o", str(library)],
+        # The model holds what a file may be named.
+        subprocess.run(["rustc", "--edition=2024", "-O", "--crate-type", "lib", "--crate-name", "wolfos_model",
+                        str(wolffs.parents[2] / "model" / "src" / "lib.rs"), "-o", str(Path(cls.tmp.name) / "libwolfos_model.rlib")],
                        check=True)
-        subprocess.run(["rustc", "--edition=2024", "-O", "--extern", f"wolffs={library}", str(source),
+        subprocess.run(["rustc", "--edition=2024", "-O", "--crate-type", "lib", "--crate-name", "wolffs",
+                        "--cfg", 'feature="nvme-wolffs-smoke"', "--cfg", "wolffs_writer", "-L", cls.tmp.name, "--extern", "wolfos_model",
+                        str(wolffs), "-o", str(library)],
+                       check=True)
+        subprocess.run(["rustc", "--edition=2024", "-O", "-L", cls.tmp.name, "--extern", f"wolffs={library}", str(source),
                         "-o", str(cls.host)],
                        check=True)
 

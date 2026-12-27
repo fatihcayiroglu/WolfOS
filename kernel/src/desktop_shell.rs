@@ -22,6 +22,7 @@ mod shell_command;
 use crate::shell_command;
 use shell_command::Command;
 use wolfos_model::screen_modes;
+use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::system_disk::Slot;
 use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
@@ -855,23 +856,11 @@ impl Reply {
     }
 }
 
-/// A saved line owns its storage; edits to a recalled line cannot mutate it.
-#[derive(Clone, Copy)]
-struct SavedLine {
-    bytes: [u8; LINE],
-    len: usize,
-    cursor: usize,
-}
-
-impl SavedLine {
-    const EMPTY: Self = Self { bytes: [0; LINE], len: 0, cursor: 0 };
-}
-
 /// The shell's line and state.
 pub struct Shell {
-    line: [u8; LINE],
-    len: usize,
-    cursor: usize,
+    line: Line<LINE>,
+    /// What Ctrl-C or Ctrl-X took from the line, for the clipboard.
+    copied: Option<Line<LINE>>,
     /// The line outgrew LINE; it runs as too long, never truncated.
     overflow: bool,
     /// A malformed UTF-8 input cannot be silently discarded into a command.
@@ -882,12 +871,12 @@ pub struct Shell {
     escape: Escape,
     escape_params: [u8; 5],
     escape_len: usize,
-    history: [SavedLine; HISTORY],
+    history: [Line<LINE>; HISTORY],
     history_count: usize,
     history_next: usize,
     /// Zero is the editable draft, one is newest history, and so on.
     history_pos: usize,
-    draft: SavedLine,
+    draft: Line<LINE>,
     /// The working folder file commands start from.
     cwd: Path,
     /// The file `edit` asked WolfEditor to open.
@@ -913,11 +902,11 @@ impl Default for Shell {
 impl Shell {
     pub const fn new() -> Self {
         Self {
-            line: [0; LINE], len: 0, cursor: 0, overflow: false, invalid: false,
+            line: Line::EMPTY, copied: None, overflow: false, invalid: false,
             pending: [0; 4], pending_len: 0, pending_need: 0,
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
-            history: [SavedLine::EMPTY; HISTORY], history_count: 0,
-            history_next: 0, history_pos: 0, draft: SavedLine::EMPTY,
+            history: [Line::EMPTY; HISTORY], history_count: 0,
+            history_next: 0, history_pos: 0, draft: Line::EMPTY,
             cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None,
         }
     }
@@ -1589,7 +1578,7 @@ impl Shell {
     /// The line as typed so far.
     #[cfg(test)]
     pub fn line(&self) -> &[u8] {
-        &self.line[..self.len]
+        self.typed().as_bytes()
     }
 
     /// Bytes a key produced. `facts` is read only if a command runs. File
@@ -1632,8 +1621,13 @@ impl Shell {
         for &byte in bytes {
             // Cancellation also recovers from incomplete key sequences and
             // incomplete UTF-8. No partial command may run after cancellation.
+            if byte == 0x03 && self.line.selection().is_some() {
+                // What is selected is copied, not the line dropped.
+                self.copied = self.line.selected().map(Line::of);
+                continue;
+            }
             if byte == 0x03 {
-                self.move_to(self.len, &mut reply);
+                self.move_to(self.typed().len(), &mut reply);
                 reply.put(b"^C\r\n");
                 reply.put(PROMPT);
                 self.reset_line();
@@ -1689,7 +1683,7 @@ impl Shell {
             match byte {
                 0x1b => self.escape = Escape::Started,
                 b'\r' | b'\n' => {
-                    self.move_to(self.len, &mut reply);
+                    self.move_to(self.typed().len(), &mut reply);
                     reply.put(b"\r\n");
                     // Neither a truncated nor malformed line is executable.
                     if self.invalid && !self.overflow {
@@ -1713,19 +1707,27 @@ impl Shell {
                     self.redraw(&mut reply, false);
                 }
                 _ if self.overflow || self.invalid => {}
-                0x7f | 0x08 => self.backspace(&mut reply),
+                0x7f | 0x08 => self.line_key(&[byte], &mut reply),
+                0x18 => { // Ctrl-X
+                    if let Some(selected) = self.line.selected().map(Line::of) {
+                        self.copied = Some(selected);
+                        self.line_key(&[0x7f], &mut reply);
+                    }
+                }
                 0x01 => self.move_to(0, &mut reply), // Ctrl-A
-                0x05 => self.move_to(self.len, &mut reply), // Ctrl-E
+                0x05 => self.move_to(self.typed().len(), &mut reply), // Ctrl-E
                 0x10 => self.recall(true, &mut reply), // Ctrl-P
                 0x0e => self.recall(false, &mut reply), // Ctrl-N
                 0x0b => { // Ctrl-K: delete to end
-                    self.len = self.cursor;
+                    self.line.move_to(self.line.cursor(), false);
+                    self.line.move_to(self.typed().len(), true);
+                    self.line.remove();
                     self.redraw(&mut reply, true);
                 }
                 0x15 => { // Ctrl-U: delete to beginning
-                    self.line.copy_within(self.cursor..self.len, 0);
-                    self.len -= self.cursor;
-                    self.cursor = 0;
+                    self.line.move_to(self.line.cursor(), false);
+                    self.line.move_to(0, true);
+                    self.line.remove();
                     self.redraw(&mut reply, true);
                 }
                 b'\t' => self.complete(&mut reply),
@@ -1747,8 +1749,7 @@ impl Shell {
     }
 
     fn reset_line(&mut self) {
-        self.len = 0;
-        self.cursor = 0;
+        self.line = Line::EMPTY;
         self.overflow = false;
         self.invalid = false;
         self.pending_len = 0;
@@ -1756,34 +1757,20 @@ impl Shell {
         self.escape = Escape::No;
         self.escape_len = 0;
         self.history_pos = 0;
-        self.draft = SavedLine::EMPTY;
-    }
-
-    fn snapshot(&self) -> SavedLine {
-        SavedLine { bytes: self.line, len: self.len, cursor: self.cursor }
-    }
-
-    fn restore(&mut self, saved: SavedLine, reply: &mut Reply) {
-        self.line = saved.bytes;
-        self.len = saved.len;
-        self.cursor = saved.cursor;
-        self.redraw(reply, true);
+        self.draft = Line::EMPTY;
     }
 
     fn remember(&mut self) {
-        let line = trim(&self.line[..self.len]);
+        let line = trim(self.typed().as_bytes());
         // Never put shutdown commands into history. Their exact names still
         // work when explicitly typed, but cannot be accidentally recalled.
         if line.is_empty() || matches!(line, b"halt" | b"poweroff" | b"reboot") {
             return;
         }
-        let mut saved = SavedLine::EMPTY;
-        saved.len = line.len();
-        saved.cursor = saved.len;
-        saved.bytes[..saved.len].copy_from_slice(line);
+        let saved = Line::of(core::str::from_utf8(line).unwrap_or(""));
         if self.history_count != 0 {
             let last = &self.history[(self.history_next + HISTORY - 1) % HISTORY];
-            if last.bytes[..last.len] == saved.bytes[..saved.len] {
+            if last.as_str() == saved.as_str() {
                 return;
             }
         }
@@ -1798,7 +1785,7 @@ impl Shell {
                 return;
             }
             if self.history_pos == 0 {
-                self.draft = self.snapshot();
+                self.draft = self.line;
             }
             self.history_pos += 1;
         } else {
@@ -1807,12 +1794,12 @@ impl Shell {
             }
             self.history_pos -= 1;
         }
-        let saved = if self.history_pos == 0 {
+        self.line = if self.history_pos == 0 {
             self.draft
         } else {
             self.history[(self.history_next + HISTORY - self.history_pos) % HISTORY]
         };
-        self.restore(saved, reply);
+        self.redraw(reply, true);
     }
 
     fn edit_key(&mut self, final_byte: u8, reply: &mut Reply) {
@@ -1822,33 +1809,44 @@ impl Shell {
         match (&self.escape_params[..self.escape_len], final_byte) {
             (b"", b'A') => self.recall(true, reply),
             (b"", b'B') => self.recall(false, reply),
-            (b"", b'C') => self.move_to(self.next_boundary(), reply),
-            (b"", b'D') => self.move_to(self.previous_boundary(), reply),
-            (b"", b'H') | (b"1" | b"7", b'~') => self.move_to(0, reply),
-            (b"", b'F') | (b"4" | b"8", b'~') => self.move_to(self.len, reply),
-            (b"3", b'~') if self.cursor < self.len => {
-                let end = self.next_boundary();
-                self.line.copy_within(end..self.len, self.cursor);
-                self.len -= end - self.cursor;
-                self.redraw(reply, true);
+            (params, _) => {
+                let mut key = [0x1b, b'[', 0, 0, 0, 0, 0, 0];
+                key[2..2 + params.len()].copy_from_slice(params);
+                key[2 + params.len()] = final_byte;
+                self.line_key(&key[..3 + self.escape_len], reply);
             }
-            _ => {}
         }
+    }
+
+    /// Give the line a key, and show what that did.
+    fn line_key(&mut self, bytes: &[u8], reply: &mut Reply) {
+        let before = self.line;
+        let did = self.line.key("wolf:~$ ", bytes);
+        let (was, now) = (before.as_str(), self.typed());
+        let alone = before.selection().is_none() && self.line.selection().is_none();
+        let at_end = before.cursor() == was.len() && self.line.cursor() == now.len();
+        match did {
+            Did::Nothing => {}
+            Did::Full => self.overflow = true,
+            Did::Moved if alone => {
+                let (from, to) = (self.cells_to(before.cursor()), self.cells_to(self.line.cursor()));
+                Self::shift_cursor(reply, from.abs_diff(to), if to < from { b"D" } else { b"C" });
+            }
+            Did::Changed if alone && at_end && now.starts_with(was) => reply.put(&now.as_bytes()[was.len()..]),
+            Did::Changed if alone && at_end && was.starts_with(now)
+                && unicode_text::text_width(was) == unicode_text::text_width(now) + 1 => reply.put(b"\x08 \x08"),
+            Did::Moved | Did::Changed => self.redraw(reply, true),
+        }
+    }
+
+    /// What was copied from the line since this was asked last.
+    pub fn take_copied(&mut self) -> Option<Line<LINE>> {
+        self.copied.take()
     }
 
     /// The line's text. Every editing position is between characters.
     fn typed(&self) -> &str {
-        core::str::from_utf8(&self.line[..self.len]).unwrap_or("")
-    }
-
-    /// Where what shows as one letter before the cursor begins.
-    fn previous_boundary(&self) -> usize {
-        unicode_text::previous_cluster(self.typed(), self.cursor)
-    }
-
-    /// Where what shows as one letter at the cursor ends.
-    fn next_boundary(&self) -> usize {
-        unicode_text::next_cluster(self.typed(), self.cursor).min(self.len)
+        self.line.as_str()
     }
 
     /// Cells before position `at`, as WolfTerminal counts them (ADR-0449).
@@ -1865,72 +1863,52 @@ impl Shell {
     }
 
     fn move_to(&mut self, pos: usize, reply: &mut Reply) {
-        if pos < self.cursor {
-            Self::shift_cursor(reply, self.cells_to(self.cursor) - self.cells_to(pos), b"D");
-        } else if pos > self.cursor {
-            Self::shift_cursor(reply, self.cells_to(pos) - self.cells_to(self.cursor), b"C");
+        let (selected, from) = (self.line.selection().is_some(), self.cells_to(self.line.cursor()));
+        self.line.move_to(pos, false);
+        let to = self.cells_to(pos);
+        if selected {
+            self.redraw(reply, false);
+        } else {
+            Self::shift_cursor(reply, from.abs_diff(to), if to < from { b"D" } else { b"C" });
         }
-        self.cursor = pos;
     }
 
     fn redraw(&self, reply: &mut Reply, erase_tail: bool) {
         reply.put(b"\r");
         reply.put(PROMPT);
-        reply.put(&self.line[..self.len]);
+        let line = self.typed();
+        if let Some((from, to)) = self.line.selection() {
+            reply.put(&line.as_bytes()[..from]);
+            reply.put(b"\x1b[7m");
+            reply.put(&line.as_bytes()[from..to]);
+            reply.put(b"\x1b[m");
+            reply.put(&line.as_bytes()[to..]);
+        } else {
+            reply.put(line.as_bytes());
+        }
         if erase_tail {
             reply.put(b"\x1b[K");
         }
-        Self::shift_cursor(reply, self.cells_to(self.len) - self.cells_to(self.cursor), b"D");
+        Self::shift_cursor(reply, self.cells_to(line.len()) - self.cells_to(self.line.cursor()), b"D");
     }
 
     fn insert(&mut self, bytes: &[u8], reply: &mut Reply) {
-        if self.overflow || self.invalid {
-            return;
-        }
-        if bytes.len() > LINE - self.len {
-            self.overflow = true;
-            return;
-        }
-        let append = self.cursor == self.len;
-        self.line.copy_within(self.cursor..self.len, self.cursor + bytes.len());
-        self.line[self.cursor..self.cursor + bytes.len()].copy_from_slice(bytes);
-        self.cursor += bytes.len();
-        self.len += bytes.len();
-        if append {
-            reply.put(bytes);
-        } else {
-            self.redraw(reply, true);
-        }
-    }
-
-    fn backspace(&mut self, reply: &mut Reply) {
-        if self.cursor == 0 {
-            return;
-        }
-        let at_end = self.cursor == self.len;
-        let cut = self.previous_boundary();
-        let one = self.cells_to(self.cursor) == self.cells_to(cut) + 1;
-        self.line.copy_within(self.cursor..self.len, cut);
-        self.len -= self.cursor - cut;
-        self.cursor = cut;
-        if at_end && one {
-            reply.put(b"\x08 \x08");
-        } else {
-            self.redraw(reply, true);
+        if !self.overflow && !self.invalid {
+            self.line_key(bytes, reply);
         }
     }
 
     fn complete(&mut self, reply: &mut Reply) {
-        if self.cursor != self.len || self.len == 0 {
+        let len = self.typed().len();
+        if self.line.cursor() != len || len == 0 {
             return;
         }
         // Only unique matches extend the line. Tab never runs a command.
-        let prefix = self.snapshot();
         let mut matches = COMPLETIONS.iter().copied()
-            .filter(|candidate| candidate.starts_with(&prefix.bytes[..prefix.len]));
+            .filter(|candidate| candidate.starts_with(self.typed().as_bytes()));
         let Some(candidate) = matches.next() else { return };
         if matches.next().is_none() {
-            self.insert(&candidate[self.len..], reply);
+            self.insert(&candidate[len..], reply);
         }
     }
 
@@ -2030,7 +2008,7 @@ impl Shell {
                         reply.put(b"\"");
                     }
                     if folder {
-                        reply.put(b"/");
+                        reply.put(b"/  folder");
                     } else {
                         reply.put(b"  ");
                         reply.number(bytes);
@@ -2134,7 +2112,7 @@ impl Shell {
     fn run(&mut self, facts: Facts, reply: &mut Reply, volume: &mut dyn Volume, procs: &mut dyn Processes) {
         if !self.overflow {
             let mut copy = [0u8; LINE];
-            let line = trim(&self.line[..self.len]);
+            let line = trim(self.line.as_str().as_bytes());
             // One spelling for a name, however it was typed.
             let spelled = core::str::from_utf8(line).ok().and_then(|line| unicode_text::nfc(line, &mut copy)).map(str::len);
             let n = spelled.unwrap_or(line.len());
@@ -2167,7 +2145,7 @@ impl Shell {
                 return resolution_command(trim(rest), facts, reply);
             }
         }
-        let line = trim(&self.line[..self.len]);
+        let line = trim(self.line.as_str().as_bytes());
         match line {
             b"font" if !self.overflow => {
                 reply.ran = Some("font");
@@ -2637,16 +2615,16 @@ mod tests {
         shell.input("aşİz".as_bytes(), facts);
         assert_eq!(shell.input(b"\x1b[D", facts).as_bytes(), b"\x1b[1D");
         assert_eq!(shell.input(b"\x1b[D", facts).as_bytes(), b"\x1b[1D");
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
         shell.input(b"\x1b[3~", facts);
         assert_eq!(shell.line(), "aşz".as_bytes());
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
         let reply = shell.input(b"x", facts);
         assert!(reply.as_bytes().ends_with("aşxz\x1b[K\x1b[1D".as_bytes()));
         shell.input(b"\x7f", facts);
         shell.input(b"\x7f", facts);
         assert_eq!(shell.line(), b"az");
-        assert_eq!(shell.cursor, 1);
+        assert_eq!(shell.line.cursor(), 1);
     }
 
     #[test]
@@ -2658,16 +2636,16 @@ mod tests {
         shell.input(b"c", facts);
         assert_eq!(shell.line(), b"cab");
         shell.input(b"\x05", facts);
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
         assert!(shell.input(b"\x1b[C\x1b[3~", facts).as_bytes().is_empty());
         shell.input(b"\x01\x1b[C\x0b", facts);
         assert_eq!(shell.line(), b"c");
         shell.input(b"abc", facts);
         shell.input(b"\x1b[D\x1b[D\x15", facts);
         assert_eq!(shell.line(), b"bc");
-        assert_eq!(shell.cursor, 0);
+        assert_eq!(shell.line.cursor(), 0);
         shell.input(b"\x1bOF", facts);
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
     }
 
     #[test]
@@ -2686,7 +2664,47 @@ mod tests {
         let reply = shell.input(b"\x0c", facts);
         assert!(reply.as_bytes().starts_with(b"\x1b[2J\x1b[H"));
         assert!(reply.as_bytes().ends_with(b"cpu\x1b[1D"));
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
+    }
+
+    #[test]
+    fn a_part_of_the_line_is_selected_copied_and_replaced() {
+        let mut shell = Shell::new();
+        shell.input("echo ölçüm x".as_bytes(), facts);
+        shell.input(b"\x1b[1;5D\x1b[1;5D", facts);
+        let reply = shell.input(b"\x1b[1;2C\x1b[1;2C", facts);
+        assert!(text(&reply).ends_with("echo \x1b[7möl\x1b[mçüm x\x1b[K\x1b[5D"), "{:?}", text(&reply));
+        // Ctrl-C copies what is selected and keeps the line.
+        assert_eq!(shell.input(b"\x03", facts).as_bytes(), b"");
+        assert_eq!(shell.take_copied().unwrap().as_str(), "öl");
+        assert!(shell.take_copied().is_none());
+        shell.input(b"\x18", facts);
+        assert_eq!(shell.take_copied().unwrap().as_str(), "öl");
+        assert_eq!(shell.line(), "echo çüm x".as_bytes());
+        // Text typed takes the selection's place, Enter runs the line as it is.
+        shell.input(b"\x1b[1;6C", facts);
+        shell.input(b"hi", facts);
+        assert_eq!(shell.line(), b"echo hi x");
+        shell.input(b"\x1b[1;6D", facts);
+        assert_eq!(shell.input(b"\r", facts).ran, Some("echo"));
+        // Without a selection Ctrl-C still drops the line.
+        shell.input(b"abc", facts);
+        assert!(text(&shell.input(b"\x03", facts)).contains("^C"));
+        assert_eq!(shell.line(), b"");
+    }
+
+    #[test]
+    fn arrows_follow_text_from_the_right() {
+        let mut shell = Shell::new();
+        shell.input("cat שלום".as_bytes(), facts);
+        // The end is right of the word; the arrow goes to its first letter,
+        // which stands there, and on to its last.
+        shell.input(b"\x1b[D", facts);
+        assert_eq!(shell.line.cursor(), 4);
+        shell.input(b"\x1b[D", facts);
+        assert_eq!(shell.line.cursor(), 6);
+        shell.input(b"\x1b[C\x1b[C", facts);
+        assert_eq!(shell.line.cursor(), 12);
     }
 
     #[test]
@@ -2704,7 +2722,7 @@ mod tests {
         assert!(shell.input(b"\x1b[A", facts).as_bytes().is_empty());
         shell.input(b"\x1b[B\x1b[B", facts);
         assert_eq!(shell.line(), b"pci");
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
         assert_eq!(shell.input(b"\r", facts).ran, Some("pci"));
     }
 
@@ -2825,9 +2843,9 @@ mod tests {
         shell.input(b"[", facts);
         assert_eq!(shell.input(b"D", facts).as_bytes(), b"\x1b[1D");
         shell.input(b"\x1b[11111111111111D", facts);
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
         shell.input(b"\x1b[F", facts);
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
     }
 
     #[test]
@@ -2951,7 +2969,7 @@ mod tests {
         // ls shows such names as they are typed.
         let listed = run_on(&mut shell, &mut mem, "ls").0;
         assert!(listed.contains("  \"my notes.txt\"  9 B\r\n"), "{listed}");
-        assert!(listed.contains("  \"old files\"/\r\n"), "{listed}");
+        assert!(listed.contains("  \"old files\"/  folder\r\n"), "{listed}");
         // Unquoted, the same name is two words; an empty pair is no word.
         assert_eq!(run_on(&mut shell, &mut mem, "cat my notes.txt").0, "cat: takes one name\r\n");
         assert_eq!(run_on(&mut shell, &mut mem, "rm \"\"").0, "rm: needs a name\r\n");
@@ -2964,13 +2982,13 @@ mod tests {
     fn file_commands_list_walk_and_read_the_volume() {
         let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
         assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/\r\n");
-        assert_eq!(run_on(&mut shell, &mut mem, "ls"), ("  docs/\r\n  hello.txt  2 B\r\n".into(), Some("ls"), Action::None));
+        assert_eq!(run_on(&mut shell, &mut mem, "ls"), ("  docs/  folder\r\n  hello.txt  2 B\r\n".into(), Some("ls"), Action::None));
         assert_eq!(run_on(&mut shell, &mut mem, "cd docs").0, "");
         assert_eq!(shell.cwd(), "docs");
         assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/docs\r\n");
         assert_eq!(run_on(&mut shell, &mut mem, "cat readme.txt").0, "line one\r\nline two\r\n");
         assert_eq!(run_on(&mut shell, &mut mem, "cat ../hello.txt").0, "hi\r\n");
-        assert_eq!(run_on(&mut shell, &mut mem, "ls /").0, "  docs/\r\n  hello.txt  2 B\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "ls /").0, "  docs/  folder\r\n  hello.txt  2 B\r\n");
         // cd .. and cd alone go up and home; cd into a file or nothing fails.
         run_on(&mut shell, &mut mem, "cd ..");
         assert_eq!(shell.cwd(), "");

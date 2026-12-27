@@ -539,6 +539,50 @@ pub fn reorder(levels: &[u8], order: &mut [u16]) -> usize {
     count
 }
 
+/// The order in which a row's clusters are seen, given the first character
+/// of each: how many places of `order` it takes. A row that is all one piece
+/// of text runs as its first letter does; one with columns, which two blanks
+/// or a line drawn between them part, keeps those in place and runs from the
+/// left. The characters that part them are replaced in `signs`. Every slice
+/// is as long as `signs` at least.
+pub fn arrange(signs: &mut [char], levels: &mut [u8], units: &mut [Unit], order: &mut [u16]) -> usize {
+    let count = signs.len();
+    let last = signs.iter().rposition(|&ch| ch != ' ').map_or(0, |n| n + 1);
+    let from = signs.iter().position(|&ch| ch != ' ').unwrap_or(0);
+    let mut parted = false;
+    let mut blank = false;
+    for n in from..last {
+        let is = signs[n] == ' ';
+        if is && blank || matches!(signs[n], '\u{2500}'..='\u{259f}') {
+            parted = true;
+            if is {
+                signs[n - 1] = '\t';
+            }
+            signs[n] = '\t';
+        }
+        blank = is;
+    }
+    let base = if parted { Base::Left } else { Base::Auto };
+    // Each column is a text of its own.
+    let mut at = 0;
+    while at < count {
+        let end = (at..count).find(|&n| signs[n] == '\t').unwrap_or(count);
+        if self::levels(&signs[at..end], base, &mut levels[at..end], &mut units[at..end]).is_none() {
+            levels[at..end].fill(0);
+        }
+        if end < count {
+            levels[end] = 0;
+        }
+        at = end + 1;
+    }
+    // Every cluster has its cells, also one that is all direction.
+    let mut before = 0;
+    for level in &mut levels[..count] {
+        if *level == REMOVED { *level = before } else { before = *level }
+    }
+    reorder(&levels[..count], &mut order[..count])
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;

@@ -46,6 +46,7 @@ pub mod font;
 pub mod key_layouts;
 mod key_sheets;
 pub mod input_method;
+pub mod line_edit;
 pub mod ot_layout;
 pub mod shape;
 pub mod typeset;
