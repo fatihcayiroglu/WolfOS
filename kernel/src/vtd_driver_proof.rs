@@ -85,6 +85,8 @@ use crate::iommu_backend::{
 use crate::ahci_iommu_smoke as driver;
 #[cfg(feature = "nvme-iommu-smoke")]
 use crate::nvme_iommu_smoke as driver;
+#[cfg(feature = "usb-audio-iommu-smoke")]
+use crate::xhci_smoke::translated as driver;
 #[cfg(any(feature = "wolfaudio-hda-iommu-smoke", feature = "wolfaudio-desktop-smoke"))]
 use crate::wolfaudio_hda_smoke::translated as driver;
 pub(crate) use driver::{CLASS, NAME, TAG};
@@ -1050,7 +1052,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         return fail("invalid_cr3_or_hhdm");
     };
     // The device's register pages, then the unit's.
-    let mut all = [(IOMMU_SLOT, unit_info.base); 3];
+    let mut all = [(IOMMU_SLOT, unit_info.base); 4];
     all[..count].copy_from_slice(&registers[..count]);
     let pages = &all[..=count];
     for (index, (slot, base)) in pages.iter().copied().enumerate() {

@@ -172,11 +172,13 @@ def check_pace(packets):
         raise ValueError(f"{sum(window)} frames in 200 ms, the device asked for {FRAMES_PER_MS * 200}")
 
 
-def run(iso: Path, version: int) -> str:
+def run(iso: Path, version: int, machine=("-smp", "2"), check=None) -> str:
+    """One device's whole run on `machine`; `check` finds what else is wrong
+    with the serial output."""
     with tempfile.TemporaryDirectory(prefix="wolfos-usb-audio-") as tmp:
         root = Path(tmp)
         control, wav = root / "qmp.sock", root / "sound.wav"
-        cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std", "-nic", "none",
+        cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", *machine, "-vga", "std", "-nic", "none",
                "-cdrom", str(iso.resolve()), "-boot", "d", "-serial", "stdio", "-monitor", "none", "-display", "none",
                "-no-reboot", "-qmp", f"unix:{control},server=on,wait=off",
                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-device", "qemu-xhci,id=xhci"]
@@ -215,7 +217,7 @@ def run(iso: Path, version: int) -> str:
                     continue
                 text = line.decode(errors="replace").rstrip("\r")
                 line.clear()
-                if text == "WOLFOS_XHCI_TEST_FAILED":
+                if text.startswith(("WOLFOS_XHCI_TEST_FAILED", "WOLFOS_QEMU_IOMMU_FAIL")):
                     raise ValueError(f"the kernel's proof failed; device: {headset and headset.failure!r}\n" + output.decode(errors="replace"))
                 if DETACH.fullmatch(text):
                     if headset:
@@ -245,7 +247,7 @@ def run(iso: Path, version: int) -> str:
                 raise ValueError(f"the device refused the guest: {headset.failure!r}")
         if code != 33:
             raise ValueError(f"QEMU exit {code}, expected 33: {qemu.stderr.read().decode(errors='replace')}")
-        problem = check_output(text, version)
+        problem = check_output(text, version) or (check and check(text))
         if problem:
             raise ValueError(problem)
         if headset:
@@ -264,29 +266,34 @@ def run(iso: Path, version: int) -> str:
         return f"the second sound joined at frame {joined}{said}; {cut} frames before the unplug, {AGAIN} after the plug"
 
 
-def main() -> int:
-    if len(sys.argv) not in (2, 3) or not Path(sys.argv[1]).is_file():
-        print("Usage: usb_audio_smoke.py ISO [1|2]")
-        return 2
+def side_by_side(jobs) -> int:
+    """Run (name, function) pairs at once, as they share nothing, and tell
+    how each went."""
     results = {}
 
-    def one(version):
+    def one(name, job):
         try:
-            results[version] = (True, run(Path(sys.argv[1]), version))
+            results[name] = (True, job())
         except ValueError as error:
-            results[version] = (False, str(error))
+            results[name] = (False, str(error))
 
-    versions = [int(sys.argv[2])] if len(sys.argv) == 3 else [1, 2]
-    # The two machines share nothing: run them side by side.
-    threads = [threading.Thread(target=one, args=(v,)) for v in versions]
+    threads = [threading.Thread(target=one, args=job) for job in jobs]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    for version in versions:
-        good, text = results.get(version, (False, "the run died"))
-        print(f"{'PASS' if good else 'FAIL'}: USB Audio Class {version}: {text}")
-    return 0 if all(good for good, _ in results.values()) and len(results) == len(versions) else 1
+    for name, _ in jobs:
+        good, text = results.get(name, (False, "the run died"))
+        print(f"{'PASS' if good else 'FAIL'}: {name}: {text}")
+    return 0 if len(results) == len(jobs) and all(good for good, _ in results.values()) else 1
+
+
+def main() -> int:
+    if len(sys.argv) not in (2, 3) or not Path(sys.argv[1]).is_file():
+        print("Usage: usb_audio_smoke.py ISO [1|2]")
+        return 2
+    versions = [int(sys.argv[2])] if len(sys.argv) == 3 else [1, 2]
+    return side_by_side([(f"USB Audio Class {v}", lambda v=v: run(Path(sys.argv[1]), v)) for v in versions])
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@
 //! packet carries. A device that is unplugged ends every stream and gives
 //! its slot back; one plugged in is enumerated and offered anew.
 //!
-//! This is the xHCI proof's controller, whose rings live at untranslated
-//! addresses: nothing here admits USB audio on a normal boot.
+//! This is the xHCI proof's controller: nothing here admits USB audio on a
+//! normal boot. `xhci_iommu_smoke` runs the same behind a remapping unit.
 use super::*;
 use wolfos_model::audio_mixer::{Fifo, Mixer, Queues};
 use wolfos_model::audio_service::*;
@@ -21,6 +21,11 @@ const LANES: usize = 3;
 /// Each lane's transfer ring, then its packets' pages: first and count.
 const RINGS: [usize; LANES] = [AUDIO, AUDIO + 1, AUDIO + 2];
 const PACKETS: [(usize, usize); LANES] = [(AUDIO + 4, 4), (AUDIO + 8, 4), (AUDIO + 3, 1)];
+/// The pages only the device writes: capture's, first and end, and feedback's.
+#[cfg(xhci_translated)]
+pub(super) const CAPTURE_PACKETS: (usize, usize) = (PACKETS[RECORD].0, PACKETS[RECORD].0 + PACKETS[RECORD].1);
+#[cfg(xhci_translated)]
+pub(super) const FEEDBACK_PACKETS: usize = PACKETS[FEEDBACK].0;
 /// Transfers queued ahead: 32 ms, or what fits a ring of one page.
 const AHEAD_MS: usize = 32;
 const MOST: usize = 248;
@@ -90,7 +95,7 @@ impl Lane {
     /// Hand transfer `submitted`'s packet, already filled, to the ring.
     fn submit(&mut self, frames: &Frames, caps: &Capabilities, lane: usize, length: usize) -> Result<(), &'static str> {
         let reason = |error: device::DeviceError| error.reason();
-        let dma = |role: usize| caps.reachable(frames.phys[role]).map_err(|error| error.reason());
+        let dma = |role: usize| caps.reachable(frames.dma[role]).map_err(|error| error.reason());
         let slot = self.slot(self.submitted);
         let each = PAGE_BYTES / self.stride;
         let buffer = dma(PACKETS[lane].0 + slot / each)? + (slot % each * self.stride) as u64;
@@ -192,7 +197,7 @@ impl<'a, 'b> Usb<'a, 'b> {
         let frames = self.controller.frames;
         let Some(attached) = &mut self.attached else { return Ok(()) };
         let Some(lane) = &mut attached.lanes[at] else { return Ok(()) };
-        let done = lane.finish(frames.phys[RINGS[at]], event.trb)?;
+        let done = lane.finish(frames.dma[RINGS[at]], event.trb)?;
         let good = matches!(event.code, device::CC_SUCCESS | device::CC_SHORT_PACKET);
         if good { lane.failures = 0; } else {
             lane.failures += 1;
@@ -276,8 +281,8 @@ impl<'a, 'b> Usb<'a, 'b> {
         let frames = self.controller.frames;
         let (role, buffer_role) = (device_role(self.index, RING), device_role(self.index, BUFFER));
         let caps = self.controller.caps;
-        let base = caps.reachable(frames.phys[role]).map_err(|error| error.reason())?;
-        let buffer = caps.reachable(frames.phys[buffer_role]).map_err(|error| error.reason())?;
+        let base = caps.reachable(frames.dma[role]).map_err(|error| error.reason())?;
+        let buffer = caps.reachable(frames.dma[buffer_role]).map_err(|error| error.reason())?;
         let Some(attached) = &mut self.attached else { return Err("usb_audio_detached") };
         let (slot, ring) = (attached.slot, &mut attached.ep0);
         let put = |ring: &mut TransferRing, trb: &dyn Fn(bool) -> Result<[u32; 4], device::DeviceError>| {
@@ -429,7 +434,7 @@ impl<'a, 'b> Usb<'a, 'b> {
     fn configure(&mut self, drop: u32, add: &[usize]) -> Result<(), &'static str> {
         let reason = |error: device::DeviceError| error.reason();
         let (frames, caps) = (self.controller.frames, self.controller.caps);
-        let dma = |role: usize| caps.reachable(frames.phys[role]).map_err(|error| error.reason());
+        let dma = |role: usize| caps.reachable(frames.dma[role]).map_err(|error| error.reason());
         let input_role = device_role(self.index, INPUT);
         let input = dma(input_role)?;
         let Some(attached) = &self.attached else { return Err("usb_audio_detached") };

@@ -343,15 +343,23 @@ fn main() {
     {
         println!("cargo::rustc-cfg=wolffs_writer");
     }
+    // The xHCI driver and its USB audio on translated addresses, behind VT-d
+    // or AMD-Vi (ADR-0427).
+    let usb_vtd = env::var_os("CARGO_FEATURE_USB_AUDIO_IOMMU_SMOKE").is_some();
+    let usb_amd = env::var_os("CARGO_FEATURE_USB_AUDIO_AMDVI_SMOKE").is_some();
+    println!("cargo::rustc-check-cfg=cfg(xhci_translated)");
+    if usb_vtd || usb_amd {
+        println!("cargo::rustc-cfg=xhci_translated");
+    }
     // The VT-d translation proof (ADR-0395): one driver behind the unit.
     println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || audio_vtd || audio_desktop {
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || audio_vtd || audio_desktop {
         println!("cargo::rustc-cfg=vtd_driver_proof");
     }
     // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
     // after the EDU proof.
     println!("cargo::rustc-check-cfg=cfg(amdvi_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some() {
+    if env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some() || usb_amd {
         println!("cargo::rustc-cfg=amdvi_driver_proof");
     }
     println!("cargo::rustc-check-cfg=cfg(wolfaudio_translated)");

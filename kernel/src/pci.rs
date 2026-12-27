@@ -395,6 +395,18 @@ pub(crate) fn qemu_iommu_quiesce_boot_devices(summary: PciSummary) -> bool {
             return false;
         }
     }
+    // ADR-0427: the USB audio proof's controller, likewise.
+    #[cfg(feature = "usb-audio-amdvi-smoke")]
+    {
+        let Some(xhci) = qemu_single_class_on_bus0(crate::xhci_smoke::translated::CLASS) else {
+            serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL xhci_count");
+            return false;
+        };
+        if !qemu_iommu_disable_bus_master(xhci, 0x1b36, 0x000d) {
+            serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL command");
+            return false;
+        }
+    }
 
     let mut enabled = 0usize;
     for bus in 0u16..=255 {

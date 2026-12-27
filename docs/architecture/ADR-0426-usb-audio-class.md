@@ -47,8 +47,8 @@ run.
 
 ## Limits
 
-- Only the proof's controller exists: its rings are at untranslated
-  addresses, so nothing here is offered on a normal boot.
+- Only the proof's controller exists, so nothing here is offered on a
+  normal boot. ADR-0427 runs the same proof behind an IOMMU.
 - One device, on a root port, at full or high speed. No SuperSpeed, no
   implicit feedback, no audio class interrupts (a volume knob), no service
   intervals above 1 ms, and no capture packets above 1 KiB.

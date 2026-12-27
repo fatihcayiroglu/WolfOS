@@ -398,6 +398,8 @@ jobs:
         run: make xhci-hotplug-smoke
       - name: USB Audio Class 1 and 2 devices behind the mixer, unplugged and back
         run: make usb-audio-smoke
+      - name: The same USB audio with every xHCI access translated, behind VT-d and AMD-Vi
+        run: make usb-audio-iommu-smoke
       - name: Native AHCI driver core resets QEMU's ICH9 AHCI, reads, writes, flushes, has a read past the end refused, recovers the port and stops it; host checks the disk image
         run: make ahci-driver-smoke
       - name: WolfFS formats, changes and remounts a SATA disk through the native AHCI driver across three boots; host checks every file on the image

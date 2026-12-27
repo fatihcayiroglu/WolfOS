@@ -70,8 +70,10 @@
 use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
+#[cfg(not(xhci_translated))]
 use limine::memmap::Entry;
 use x86_64::structures::idt::InterruptStackFrame;
+#[cfg(not(xhci_translated))]
 use x86_64::structures::paging::OffsetPageTable;
 
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
@@ -88,14 +90,17 @@ use crate::hid_report::{self, PointerLayout, PointerState};
 use crate::hid_report::KeyboardLayout;
 #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 use crate::input_event::{self, Event as InputEvent, EventQueue, KeyEvent, Source};
+#[cfg(not(xhci_translated))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::lapic_irq_layout;
 use crate::msi_layout::{
     MSIX_ENTRY_ADDRESS_HIGH, MSIX_ENTRY_ADDRESS_LOW, MSIX_ENTRY_DATA, MSIX_ENTRY_VECTOR_CONTROL,
-    MSIX_VECTOR_MASKED, MsixCapability, find_msi, find_msix, msix_entry_field,
+    MSIX_VECTOR_MASKED, MsixCapability, MsixWindow, find_msi, find_msix, msix_entry_field,
     msix_pba_window_any_bar, msix_pending_bit, msix_table_window_any_bar, xapic_message,
 };
-use crate::pci::{self, PciAddress, config_read_u16, config_read_u32, config_snapshot};
+use crate::pci::{PciAddress, config_read_u16, config_read_u32};
+#[cfg(not(xhci_translated))]
+use crate::pci::{self, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 use crate::shell_command::Command;
@@ -118,7 +123,9 @@ const REGISTER_SLOT: u64 = 0x0000_4000_001c_0000;
 const RUNTIME_SLOT: u64 = REGISTER_SLOT + PAGE_BYTES as u64;
 const DOORBELL_SLOT: u64 = REGISTER_SLOT + 2 * PAGE_BYTES as u64;
 /// The MSI-X table page and, when it has a page of its own, the PBA page.
+#[cfg(not(xhci_translated))]
 const TABLE_SLOT: u64 = REGISTER_SLOT + 3 * PAGE_BYTES as u64;
+#[cfg(not(xhci_translated))]
 const PBA_SLOT: u64 = REGISTER_SLOT + 4 * PAGE_BYTES as u64;
 /// Interrupter 0 signals through MSI-X entry 0, aimed at the BSP on this
 /// vector while a line is typed: priority class 4, outside both 8259 ranges
@@ -135,10 +142,10 @@ const SETTLE_SPINS: u64 = 2_000_000;
 /// the controller writes the event before it signals.
 const EVENT_AFTER_IRQ_SPINS: u64 = 1_000_000;
 const XHCI_CLASS: u32 = 0x0c_03_30;
-const PCI_COMMAND: u8 = 0x04;
-const COMMAND_MEMORY: u16 = 1 << 1;
-const COMMAND_BUS_MASTER: u16 = 1 << 2;
-const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+pub(crate) const PCI_COMMAND: u8 = 0x04;
+pub(crate) const COMMAND_MEMORY: u16 = 1 << 1;
+pub(crate) const COMMAND_BUS_MASTER: u16 = 1 << 2;
+pub(crate) const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 /// The largest register window this driver accepts the capability
 /// registers to describe.
 const WINDOW: usize = 0x1_0000;
@@ -182,7 +189,9 @@ const UNIT_READY_TRIES: u32 = 3;
 const TAG_FIRST: &[u8; 16] = b"WOLFOS-USB-HEAD.";
 const TAG_LAST: &[u8; 16] = b"WOLFOS-USB-TAIL.";
 const TAG_WRITE: &[u8; 16] = b"WOLFOS-USB-WROT.";
-const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES + AUDIO_FRAMES;
+pub(crate) const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES + AUDIO_FRAMES + PROBE_FRAMES;
+/// Where the translated proof reads to, and what it revokes.
+const PROBE_FRAMES: usize = if cfg!(xhci_translated) { 2 } else { 0 };
 /// The rings and packets of the one audio device, after the others' frames.
 const AUDIO_FRAMES: usize = if cfg!(feature = "usb-audio-smoke") { 12 } else { 0 };
 /// Entries in endpoint 0's transfer ring: its whole page, so a hub's
@@ -209,10 +218,11 @@ const INTERRUPT_ENTRIES: u16 = 8;
 /// Longest HID report descriptor this proof reads whole.
 const REPORT_DESCRIPTOR_MAX: usize = 256;
 
-fn device_role(device: usize, frame: usize) -> usize {
+const fn device_role(device: usize, frame: usize) -> usize {
     4 + device * DEVICE_FRAMES + frame
 }
 
+#[cfg(not(xhci_translated))]
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_XHCI_ERROR reason={}\n", reason));
     false
@@ -345,16 +355,20 @@ fn wait_for(spins: u64, done: impl Fn() -> bool) -> bool {
 }
 
 /// Kernel-owned frames for the array and rings, reached through the HHDM.
-struct Frames {
-    phys: [u64; FRAMES],
+pub(crate) struct Frames {
+    pub(crate) phys: [u64; FRAMES],
+    /// Where the controller finds each frame: its physical address, or the
+    /// address a remapping unit translates to it.
+    pub(crate) dma: [u64; FRAMES],
     count: usize,
     hhdm: u64,
 }
 
 impl Frames {
-    fn allocate(hhdm: u64) -> Option<Self> {
+    pub(crate) fn allocate(hhdm: u64) -> Option<Self> {
         let mut frames = Self {
             phys: [0; FRAMES],
+            dma: [0; FRAMES],
             count: 0,
             hhdm,
         };
@@ -364,24 +378,30 @@ impl Frames {
                 return None;
             };
             frames.phys[frames.count] = frame;
+            frames.dma[frames.count] = frame;
             frames.count += 1;
             frames.page(frames.count - 1).fill(0);
         }
         Some(frames)
     }
 
-    fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
+    pub(crate) fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
         // SAFETY: the frame was allocated for this proof and is mapped by
         // the HHDM; callers never hold two references to one role at once.
         unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; PAGE_BYTES]) }
     }
 
+    /// The controller's address of a TRB, as events name it.
     fn trb_address(&self, role: usize, index: u16) -> u64 {
-        self.phys[role] + u64::from(index) * TRB_BYTES as u64
+        self.dma[role] + u64::from(index) * TRB_BYTES as u64
+    }
+
+    fn trb_entry(&self, role: usize, index: u16) -> u64 {
+        self.hhdm + self.phys[role] + u64::from(index) * TRB_BYTES as u64
     }
 
     fn write_trb(&self, role: usize, index: u16, trb: Trb) {
-        let entry = (self.hhdm + self.trb_address(role, index)) as *mut u32;
+        let entry = self.trb_entry(role, index) as *mut u32;
         let words = trb.words();
         // Control (with the cycle bit) last, so the controller never sees a
         // valid cycle bit over a half-written TRB.
@@ -395,7 +415,7 @@ impl Frames {
     }
 
     fn read_trb(&self, role: usize, index: u16) -> Trb {
-        let entry = (self.hhdm + self.trb_address(role, index)) as *const u32;
+        let entry = self.trb_entry(role, index) as *const u32;
         let mut words = [0u32; 4];
         // Control first: it carries the cycle bit that hands the TRB over.
         // SAFETY: the TRB lies inside this frame.
@@ -435,7 +455,7 @@ impl Frames {
         }
     }
 
-    fn release(&mut self) -> bool {
+    pub(crate) fn release(&mut self) -> bool {
         let mut released = true;
         while self.count > 0 {
             self.count -= 1;
@@ -453,7 +473,8 @@ struct Controller<'a> {
     events: EventRing,
     port_events: [u8; MAX_RESET_PORTS],
     port_event_count: usize,
-    msix: MsixPath,
+    /// None where the proof's owner did not map the table: all is polled.
+    msix: Option<MsixPath>,
     /// Interrupter 0 has IMAN.IE and USBCMD.INTE set: every acknowledgement
     /// must keep IE.
     interrupts: bool,
@@ -600,6 +621,7 @@ impl MsixPath {
 
 /// Everything `interrupts_on` changed, to be put back by `interrupts_off`.
 struct Session {
+    msix: MsixPath,
     svr: u32,
     pic: u16,
     control: u16,
@@ -658,7 +680,7 @@ impl Controller<'_> {
     /// Aim MSI-X entry 0 at the BSP, enable MSI-X, the LAPIC and
     /// interrupter 0 (IMOD 0, IMAN.IE, USBCMD.INTE), with the 8259 masked.
     fn interrupts_on(&mut self) -> Result<Session, &'static str> {
-        let msix = self.msix;
+        let msix = self.msix.ok_or("msix_not_mapped")?;
         if lapic::tpr_blocks(VECTOR) {
             return Err("tpr_blocks_vector");
         }
@@ -667,6 +689,7 @@ impl Controller<'_> {
         }
         let svr_offset = lapic_irq_layout::SPURIOUS_VECTOR_OFFSET;
         let session = Session {
+            msix,
             svr: lapic_read(svr_offset),
             pic: pic_masks(),
             control: msix.control(),
@@ -709,7 +732,7 @@ impl Controller<'_> {
     /// were delivered.
     #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
     fn interrupts_off(&mut self, session: &Session) -> MsixDelivery {
-        let msix = self.msix;
+        let msix = session.msix;
         let enabled = msix.control() == msix.cap.enabled_unmasked();
         let (pending_after, lapic_idle, restored) = self.restore_interrupts(session);
         MsixDelivery {
@@ -731,7 +754,7 @@ impl Controller<'_> {
     /// entry was still pending, whether the LAPIC vector is idle, and
     /// whether every register was put back.
     fn restore_interrupts(&mut self, session: &Session) -> (bool, bool, bool) {
-        let msix = self.msix;
+        let msix = session.msix;
         self.interrupts = false;
         let usbcmd = self.regs.op(layout::OP_USBCMD);
         self.regs
@@ -807,7 +830,7 @@ impl Controller<'_> {
     fn place(&mut self, build: impl FnOnce(bool) -> Result<Trb, &'static str>) -> Result<u64, &'static str> {
         let placement = self.commands.place();
         if let Some((index, cycle)) = placement.link {
-            let target = self.frames.phys[COMMANDS];
+            let target = self.frames.dma[COMMANDS];
             let link = layout::link(target, cycle).map_err(|error| error.reason())?;
             self.frames.write_trb(COMMANDS, index, link);
         }
@@ -862,7 +885,7 @@ impl Controller<'_> {
         self.frames.page(buffer_role).fill(0);
         let buffer = self
             .caps
-            .reachable(self.frames.phys[buffer_role])
+            .reachable(self.frames.dma[buffer_role])
             .map_err(|error| error.reason())?;
         let first = ring.reserve(3).map_err(reason)?;
         let cycle = ring.cycle;
@@ -989,11 +1012,11 @@ impl Controller<'_> {
         self.frames.page(buffer_role).fill(0);
         let buffer = self
             .caps
-            .reachable(self.frames.phys[buffer_role])
+            .reachable(self.frames.dma[buffer_role])
             .map_err(|error| error.reason())?;
         let ring_base = self
             .caps
-            .reachable(self.frames.phys[ring_role])
+            .reachable(self.frames.dma[ring_role])
             .map_err(|error| error.reason())?;
         let (at, link) = ring.next_wrapping().map_err(reason)?;
         self.frames.write_words(
@@ -1177,7 +1200,7 @@ enum HidReports {
     Idle { report: [u8; 16], length: usize },
 }
 
-struct Evidence {
+pub(crate) struct Evidence {
     caps: Capabilities,
     map: PortMap,
     legacy_handoff: bool,
@@ -1220,7 +1243,9 @@ fn run(
     frames: &Frames,
     regs: Regs,
     caps: Capabilities,
-    msix: MsixPath,
+    msix: Option<MsixPath>,
+    controller_was_running: &mut bool,
+    #[cfg(xhci_translated)] probes: impl FnOnce(&mut Controller<'_>, &PortEvidence, u32) -> Result<(), &'static str>,
 ) -> Result<Evidence, &'static str> {
     let error = |error: layout::LayoutError| error.reason();
     caps.require_no_scratchpad().map_err(error)?;
@@ -1241,6 +1266,7 @@ fn run(
     }
 
     let was_running = regs.usbsts() & layout::USBSTS_HCH == 0;
+    *controller_was_running = was_running;
     stop_and_reset(regs)?;
     if regs.usbsts() & layout::USBSTS_HCH == 0 {
         return Err("not_halted_after_reset");
@@ -1253,26 +1279,26 @@ fn run(
     let max_slots = layout::max_slots_enabled(caps.slots, MAX_SLOTS_WANTED);
     regs.op_write(layout::OP_CONFIG, max_slots);
     let dcbaa =
-        layout::dcbaap(caps.reachable(frames.phys[DCBAA]).map_err(error)?).map_err(error)?;
+        layout::dcbaap(caps.reachable(frames.dma[DCBAA]).map_err(error)?).map_err(error)?;
     regs.op_write64(layout::OP_DCBAAP, dcbaa);
     if regs.op_read64(layout::OP_DCBAAP) != dcbaa {
         return Err("dcbaap_readback");
     }
     let commands = CommandRing::new(COMMAND_ENTRIES).map_err(error)?;
-    let command_base = caps.reachable(frames.phys[COMMANDS]).map_err(error)?;
+    let command_base = caps.reachable(frames.dma[COMMANDS]).map_err(error)?;
     regs.op_write64(
         layout::OP_CRCR,
         layout::crcr(command_base, commands.cycle).map_err(error)?,
     );
 
-    let event_base = caps.reachable(frames.phys[EVENTS]).map_err(error)?;
+    let event_base = caps.reachable(frames.dma[EVENTS]).map_err(error)?;
     let events = EventRing::new(event_base, EVENT_ENTRIES).map_err(error)?;
     let entry = layout::erst_entry(event_base, EVENT_ENTRIES).map_err(error)?;
     let erst = frames.page(ERST);
     for (index, word) in entry.iter().enumerate() {
         erst[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());
     }
-    let erst_base = caps.reachable(frames.phys[ERST]).map_err(error)?;
+    let erst_base = caps.reachable(frames.dma[ERST]).map_err(error)?;
     // Interrupter 0 polled: IE stays clear. ERSTBA last, as the
     // specification orders it.
     regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
@@ -1425,6 +1451,8 @@ fn run(
     hotplug(&mut controller, &map, &devices, max_slots)?;
     #[cfg(feature = "usb-audio-smoke")]
     audio::prove(&mut controller, &ports, &devices, max_slots)?;
+    #[cfg(xhci_translated)]
+    probes(&mut controller, ports[0].as_ref().ok_or("no_connected_port")?, max_slots)?;
     // Nothing further may be pending.
     if controller
         .events
@@ -1595,13 +1623,13 @@ fn introduce(
         return Err("doorbell_outside_page");
     }
     let output = caps
-        .reachable(frames.phys[device_role(index, OUTPUT)])
+        .reachable(frames.dma[device_role(index, OUTPUT)])
         .map_err(error)?;
     let input = caps
-        .reachable(frames.phys[device_role(index, INPUT)])
+        .reachable(frames.dma[device_role(index, INPUT)])
         .map_err(error)?;
     let ring_base = caps
-        .reachable(frames.phys[device_role(index, RING)])
+        .reachable(frames.dma[device_role(index, RING)])
         .map_err(error)?;
     frames.write_u64(DCBAA, 8 * usize::from(slot), output);
     let mut context =
@@ -1806,9 +1834,9 @@ impl Controller<'_> {
         }
         let buffer = self
             .caps
-            .reachable(self.frames.phys[device_role(index, BUFFER)] + offset as u64)
+            .reachable(self.frames.dma[device_role(index, BUFFER)] + offset as u64)
             .map_err(|error| error.reason())?;
-        let ring_base = self.caps.reachable(self.frames.phys[pipe.role]).map_err(|error| error.reason())?;
+        let ring_base = self.caps.reachable(self.frames.dma[pipe.role]).map_err(|error| error.reason())?;
         let (at, link) = pipe.ring.next_wrapping().map_err(reason)?;
         self.frames.write_words(pipe.role, at, device::normal_trb(buffer, length, pipe.ring.cycle).map_err(reason)?);
         if let Some((link_at, link_cycle)) = link {
@@ -1871,7 +1899,7 @@ fn configure_storage(
     let reason = |error: device::DeviceError| error.reason();
     let frames = controller.frames;
     let caps = controller.caps;
-    let reachable = |role: usize| caps.reachable(frames.phys[device_role(index, role)]).map_err(|error| error.reason());
+    let reachable = |role: usize| caps.reachable(frames.dma[device_role(index, role)]).map_err(|error| error.reason());
     let (ring_in, ring_out, input) = (reachable(INTERRUPT_RING)?, reachable(BULK_OUT_RING)?, reachable(INPUT)?);
     let (mut context, dci_in, dci_out) =
         device::configure_bulk_input(port.port, port.speed, pair, ring_in, ring_out, true).map_err(reason)?;
@@ -2003,9 +2031,9 @@ fn configure_hub(
     let bytes = controller.control_in(slot, index, ep0, device::get_hub_descriptor())?;
     let hub = device::parse_hub_descriptor(bytes).map_err(reason)?;
     let ring_base = caps
-        .reachable(frames.phys[device_role(index, INTERRUPT_RING)])
+        .reachable(frames.dma[device_role(index, INTERRUPT_RING)])
         .map_err(|error| error.reason())?;
-    let input = caps.reachable(frames.phys[device_role(index, INPUT)]).map_err(|error| error.reason())?;
+    let input = caps.reachable(frames.dma[device_role(index, INPUT)]).map_err(|error| error.reason())?;
     if config.endpoint_address & 0x80 == 0 {
         return Err("hub_endpoint_not_in");
     }
@@ -2109,10 +2137,10 @@ fn configure_hid(
     let frames = controller.frames;
     let caps = controller.caps;
     let ring_base = caps
-        .reachable(frames.phys[device_role(index, INTERRUPT_RING)])
+        .reachable(frames.dma[device_role(index, INTERRUPT_RING)])
         .map_err(|error| error.reason())?;
     let input = caps
-        .reachable(frames.phys[device_role(index, INPUT)])
+        .reachable(frames.dma[device_role(index, INPUT)])
         .map_err(|error| error.reason())?;
     let (mut context, dci) =
         device::configure_interrupt_input(port.port, port.speed, config, ring_base, true)
@@ -3536,6 +3564,24 @@ fn report_layout(device: &DeviceEvidence, hid: &HidEvidence) {
 }
 
 /// BSP only, interrupts disabled, after the APs park.
+/// MSI-X and where entry 0 and its pending bit are; no message interrupt may
+/// be on yet.
+fn msix_windows(config: &[u8; 256]) -> Result<(MsixCapability, MsixWindow, MsixWindow), &'static str> {
+    let windows = find_msix(config).and_then(|cap| {
+        Ok((
+            cap,
+            msix_table_window_any_bar(config, cap, MSIX_ENTRY + 1)?,
+            msix_pba_window_any_bar(config, cap, MSIX_ENTRY + 1)?,
+        ))
+    });
+    let (cap, table, pba) = windows.map_err(|error| error.reason())?;
+    if cap.enabled() || find_msi(config).is_ok_and(|msi| msi.enabled()) {
+        return Err("message_interrupts_already_enabled");
+    }
+    Ok((cap, table, pba))
+}
+
+#[cfg(not(xhci_translated))]
 pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     x86_64::instructions::interrupts::disable();
     let Some(function) = pci::qemu_single_class_on_bus0(XHCI_CLASS) else {
@@ -3555,22 +3601,11 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     if bar0 == 0 || bar0 % PAGE_BYTES as u64 != 0 {
         return fail("bar0_not_assigned");
     }
-    // MSI-X entry 0 and its pending bit, on pages of their own: interrupter 0
-    // signals through it while a line is typed.
-    let msix_windows = find_msix(&config).and_then(|cap| {
-        Ok((
-            cap,
-            msix_table_window_any_bar(&config, cap, MSIX_ENTRY + 1)?,
-            msix_pba_window_any_bar(&config, cap, MSIX_ENTRY + 1)?,
-        ))
-    });
-    let (msix_cap, table, pba) = match msix_windows {
+    // Interrupter 0 signals through MSI-X entry 0 while a line is typed.
+    let (msix_cap, table, pba) = match msix_windows(&config) {
         Ok(windows) => windows,
-        Err(error) => return fail(error.reason()),
+        Err(reason) => return fail(reason),
     };
-    if msix_cap.enabled() || find_msi(&config).is_ok_and(|msi| msi.enabled()) {
-        return fail("message_interrupts_already_enabled");
-    }
     // SAFETY: only the BSP changes the page tables; the APs and this CPU's
     // interrupt handlers never touch them, and no other mapper is live.
     let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
@@ -3704,7 +3739,7 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         PCI_COMMAND,
         original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
     );
-    let outcome = run(&frames, regs, caps, msix);
+    let outcome = run(&frames, regs, caps, Some(msix), &mut false);
     let quiesced = quiesce(function, original_command, Some(regs));
     // Frames go back only once the device can no longer master the bus;
     // otherwise they are kept, as a device still running may write them.
@@ -3724,6 +3759,12 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     if !unmapped {
         return fail("unmap_failed");
     }
+    report(&evidence);
+    true
+}
+
+/// What the finished proof showed, once everything is given back.
+fn report(evidence: &Evidence) {
     let caps = evidence.caps;
     serial::write_fmt(format_args!(
         "WOLFOS_XHCI_CAPS version={:#06x} caplength={:#x} slots={} interrupters={} ports={} erst_max={} scratchpad={} ac64={} context_bytes={} runtime={:#x} doorbell={:#x}\n",
@@ -3835,5 +3876,9 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         evidence.events,
         u8::from(evidence.registers_cleared),
     ));
-    true
 }
+
+/// The same driver behind a remapping unit (ADR-0427).
+#[cfg(xhci_translated)]
+#[path = "xhci_iommu_smoke.rs"]
+pub(crate) mod translated;
