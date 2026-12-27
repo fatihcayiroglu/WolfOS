@@ -397,7 +397,7 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke", wolfaudio_translated))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke", wolfaudio_translated, e1000e))]
 mod qemu_pci_write;
 #[cfg(any(feature = "wolfaudio-hda-smoke", wolfaudio_translated))]
 mod wolfaudio_hda;
@@ -424,20 +424,36 @@ mod wolfaudio_mixer;
     )
 ))]
 compile_error!("virtio-net-smoke must be built without the other PCI and IOMMU proofs: it owns the network function's COMMAND register and bus mastering, and hands the device untranslated physical addresses");
-#[cfg(feature = "virtio-net-smoke")]
+#[cfg(net_session)]
 mod net;
-#[cfg(feature = "virtio-net-smoke")]
+#[cfg(net_session)]
 mod dhcp;
-#[cfg(feature = "virtio-net-smoke")]
+#[cfg(net_session)]
 mod tcp;
-#[cfg(feature = "virtio-net-smoke")]
+#[cfg(net_session)]
 mod dns;
-#[cfg(feature = "virtio-net-smoke")]
+#[cfg(net_session)]
 mod entropy;
-#[cfg(feature = "virtio-net-smoke")]
+#[cfg(net_session)]
 mod dns_wire;
-#[cfg(feature = "virtio-net-smoke")]
+#[cfg(net_session)]
 mod dns_udp;
+#[cfg(net_session)]
+mod net_session;
+#[cfg(e1000e)]
+mod e1000e_smoke;
+#[cfg(all(e1000e, any(
+    feature = "virtio-net-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "ahci-iommu-smoke",
+    feature = "nvme-amdvi-smoke",
+    feature = "ahci-amdvi-smoke",
+    feature = "xhci-smoke",
+    feature = "vtd-ir-smoke",
+    wolfaudio_translated,
+    all(feature = "e1000e-iommu-smoke", feature = "qemu-amdvi-smoke")
+)))]
+compile_error!("the e1000e proofs must be built without the other IOMMU and network proofs: each owns its remapping unit, its function's bus mastering and the network device slots");
 #[cfg(feature = "virtio-net-smoke")]
 mod virtio_pci;
 #[cfg(feature = "virtio-net-smoke")]
@@ -2326,6 +2342,21 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
         fb.address().cast::<u8>(),
     ));
+    #[cfg(e1000e)]
+    if !e1000e_smoke::prepare(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_E1000E_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "e1000e-iommu-smoke")]
+    if !vtd_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_E1000E_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "e1000e-amdvi-smoke")]
+    if !amdvi_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_E1000E_TEST_FAILED");
+        halt_forever();
+    }
     #[cfg(feature = "usb-audio-iommu-smoke")]
     if !vtd_driver_proof::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_XHCI_TEST_FAILED");

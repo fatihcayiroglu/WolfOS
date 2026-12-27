@@ -129,7 +129,7 @@ pub enum Error {
     NoRoom,
     /// Nothing to send in the client's present state: `resend` with no
     /// exchange under way, or `link_restored` with no lease held.
-    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+    #[cfg(any(test, net_link))]
     NotWaiting,
 }
 
@@ -349,7 +349,7 @@ pub enum State {
     /// The link came back: asking any server, by broadcast, whether the
     /// address held is still right for this network (INIT-REBOOT, RFC 2131
     /// 3.2). It stays the client's until the lease ends.
-    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+    #[cfg(any(test, net_link))]
     Rebooting(Lease),
     /// A server refused with DHCPNAK; any address held is no longer the
     /// client's.
@@ -385,7 +385,7 @@ enum Message {
     Extend { address: Ipv4Addr, server: Option<(Ipv4Addr, Mac)> },
     /// DHCPREQUEST in INIT-REBOOT: from 0.0.0.0, broadcast, `ciaddr` empty,
     /// naming the address held and no server (RFC 2131 4.3.2).
-    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+    #[cfg(any(test, net_link))]
     Confirm { address: Ipv4Addr },
 }
 
@@ -462,7 +462,7 @@ impl Client {
     /// one, so a lease still held is confirmed before it is trusted again
     /// (RFC 2131 3.2). Returns the DHCPREQUEST to send, or `NotWaiting`
     /// when no lease is held.
-    #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+    #[cfg(any(test, net_link))]
     pub fn link_restored(&mut self, now: u64, out: &mut [u8]) -> Result<usize, Error> {
         self.advance(now);
         let lease = match self.state {
@@ -500,7 +500,7 @@ impl Client {
         let now = self.now;
         let message = match self.state {
             State::Idle | State::Refused => return Step::Ignored,
-            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            #[cfg(any(test, net_link))]
             State::Rebooting(lease) => {
                 if now > self.bound_at.saturating_add(u64::from(lease.seconds)) {
                     self.state = State::Idle;
@@ -619,7 +619,7 @@ impl Client {
                 }
                 self.bind(&reply, lease.address, server, sender)
             }
-            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            #[cfg(any(test, net_link))]
             (State::Rebooting(lease), Kind::Ack) => {
                 let Some(server) = reply.server else {
                     return Step::Dropped(Error::Incomplete);
@@ -629,7 +629,7 @@ impl Client {
                 }
                 self.bind(&reply, lease.address, server, sender)
             }
-            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            #[cfg(any(test, net_link))]
             (State::Rebooting(_), Kind::Nak) => {
                 self.state = State::Refused;
                 Step::Refused
@@ -680,7 +680,7 @@ impl Client {
                 Some(Message::Extend { address: lease.address, server: Some((lease.server, self.server_mac)) })
             }
             State::Rebinding(lease) => Some(Message::Extend { address: lease.address, server: None }),
-            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            #[cfg(any(test, net_link))]
             State::Rebooting(lease) => Some(Message::Confirm { address: lease.address }),
             State::Idle | State::Bound(_) | State::Refused => None,
         }
@@ -742,7 +742,7 @@ impl Client {
         // `ciaddr` holds an address only when the client owns it.
         let (source, destination, mac) = match kind {
             Message::Discover | Message::Select { .. } => (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, Mac::BROADCAST),
-            #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+            #[cfg(any(test, net_link))]
             Message::Confirm { .. } => (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, Mac::BROADCAST),
             Message::Extend { address, server } => {
                 message[CIADDR..CIADDR + 4].copy_from_slice(&address.0);
@@ -770,7 +770,7 @@ impl Client {
             put(&[OPT_SERVER_ID, 4]);
             put(&server.0);
         }
-        #[cfg(any(test, feature = "virtio-net-link-smoke"))]
+        #[cfg(any(test, net_link))]
         if let Message::Confirm { address } = kind {
             put(&[OPT_REQUESTED_ADDRESS, 4]);
             put(&address.0);

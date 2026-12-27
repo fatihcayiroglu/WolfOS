@@ -187,6 +187,10 @@ else ifeq ($(FLAVOR),xhci)
 FEATURES := --features xhci-smoke
 else ifeq ($(FLAVOR),xhci-hotplug)
 FEATURES := --features xhci-hotplug-smoke
+else ifeq ($(FLAVOR),e1000e-iommu)
+FEATURES := --features e1000e-iommu-smoke
+else ifeq ($(FLAVOR),e1000e-amdvi)
+FEATURES := --features e1000e-amdvi-smoke
 else ifeq ($(FLAVOR),usb-audio-iommu)
 FEATURES := --features usb-audio-iommu-smoke
 else ifeq ($(FLAVOR),usb-audio-amdvi)
@@ -989,6 +993,12 @@ usb-audio-smoke:
 	$(MAKE) iso FLAVOR=usb-audio
 	python3 scripts/usb_audio_smoke.py $(OUT)/wolfos-usb-audio.iso
 
+.PHONY: e1000e-smoke
+e1000e-smoke:
+	$(MAKE) iso FLAVOR=e1000e-iommu
+	$(MAKE) iso FLAVOR=e1000e-amdvi
+	python3 scripts/e1000e_smoke.py $(OUT)/wolfos-e1000e-iommu.iso $(OUT)/wolfos-e1000e-amdvi.iso
+
 .PHONY: usb-audio-iommu-smoke
 usb-audio-iommu-smoke:
 	$(MAKE) iso FLAVOR=usb-audio-iommu
@@ -1572,6 +1582,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_xhci_hub_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_usb_audio_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_usb_audio_iommu_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_e1000e_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_vtd_ir_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_driver_admission_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_edu_msi_smoke.py' -v

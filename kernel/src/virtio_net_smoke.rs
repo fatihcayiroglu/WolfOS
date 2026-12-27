@@ -42,25 +42,25 @@
 //! writes kernel frames by physical address without an IOMMU domain, so
 //! `driver_security::native_binding_available` stays false. It shows only
 //! that the code works with QEMU's model of the device.
+//!
+//! The session from DHCP to DNS is `net_session`, which every NIC's proof runs.
 
 use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
 use x86_64::structures::paging::OffsetPageTable;
 
-use crate::dhcp;
-use crate::dns;
-use crate::dns_udp::{Exchange, Progress, TimedError, TimedExchange};
-use crate::hpet_clock;
 use crate::entropy;
+use crate::hpet_clock;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
-use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
+use crate::net::{self, Mac};
+use crate::net_session::{self as session, Nic, Session, TX_BUFFERS, WAIT_SPINS};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
-use crate::tcp::{self, Connection};
 use crate::virtio_pci::{self, Capabilities, Region, common, feature, status};
 use crate::virtqueue::{self, Buffer, Queue};
 use crate::{pmm, serial};
 
+const TAG: &str = "VIRTIO_NET";
 const PAGE: usize = 4096;
 /// First of 16 slots for BAR pages; distinct from every other proof slot.
 const SLOT_BASE: u64 = 0x0000_4000_0050_0000;
@@ -77,7 +77,6 @@ const QUEUE_SIZE: u16 = 8;
 /// Every buffer holds the 12-byte header and the longest frame.
 const BUFFER_BYTES: u32 = (virtio_pci::NET_HEADER + net::ETH_MAX_FRAME) as u32;
 const BUFFER_STRIDE: usize = 2048;
-const TX_BUFFERS: usize = 4;
 
 /// Frame roles: two ring pages, four pages of receive buffers (two each),
 /// two pages of transmit buffers.
@@ -86,81 +85,9 @@ const TX_RING: usize = 1;
 const RX_DATA: usize = 2;
 const TX_DATA: usize = 6;
 const FRAMES: usize = 8;
-
-/// QEMU user networking: the guest, its gateway and the gateway's
-/// Ethernet address (`refs/libslirp-v4.7.0/slirp.c`, `special_ethaddr`
-/// followed by the IPv4 address).
-const GUEST_IP: Ipv4Addr = Ipv4Addr([10, 0, 2, 15]);
-const GATEWAY_IP: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
-const GATEWAY_MAC: Mac = Mac([0x52, 0x55, 10, 0, 2, 2]);
-/// UDP to the gateway goes to the host's loopback
-/// (`refs/libslirp-v4.7.0/socket.c`, `sotranslate_out4`).
-const ECHO_PORT: u16 = 47011;
-const LOCAL_PORT: u16 = 40000;
-const PING_ID: u16 = 0x574f;
-const PINGS: u16 = 4;
-/// The link proof's pings: three while the link is down, one after.
-#[cfg(feature = "virtio-net-link-smoke")]
-const LINK_PINGS: u16 = 4;
-#[cfg(not(feature = "virtio-net-link-smoke"))]
-const LINK_PINGS: u16 = 0;
 /// `status` in the network device's configuration (VirtIO 1.2 5.1.4).
 #[cfg(feature = "virtio-net-link-smoke")]
 const LINK_STATUS: usize = 6;
-const PING_DATA: &[u8] = b"WOLFOS-VIRTIO-NET-PING-0123456789";
-const ROUND_TRIPS: usize = 20;
-const BATCH: usize = TX_BUFFERS;
-const DATAGRAMS: usize = ROUND_TRIPS + BATCH;
-const REQUEST_TAG: &[u8] = b"WOLFOS-NET-";
-const REPLY_TAG: &[u8] = b"ECHO:";
-/// The validator answers DNS queries on this port of the host's loopback,
-/// so the answer does not depend on the CI machine's own resolver.
-const DIRECT_PORT: u16 = 47054;
-const DNS_PORT: u16 = 47053;
-/// The resolver's source port is drawn from the dynamic range (RFC 6335,
-/// section 6), so an off-path sender has to guess it as well as the id.
-const DNS_PORT_LOW: u16 = 49152;
-const DNS_PORT_HIGH: u16 = 65535;
-const DNS_NAME: &str = "wolfos.test";
-/// What the validator's responder gives for `DNS_NAME`: a CNAME to
-/// `host.wolfos.test`, and one A record for it.
-const DNS_ADDRESS: Ipv4Addr = Ipv4Addr([192, 0, 2, 10]);
-const DNS_ALIASES: usize = 1;
-/// The validator's TCP echo server, reached through the gateway (ADR-0386).
-const TCP_PORT: u16 = 47012;
-const TCP_BYTES: usize = 3000;
-/// Retransmission timing for a link inside one machine: short, so a lost
-/// segment costs little.
-const TCP_TIMING: tcp::Timing = tcp::Timing { rto_ms: 200, max_rto_ms: 1600, retries: 4, time_wait_ms: 1000 };
-type Tcp = Connection<4096, 4096>;
-
-/// Polls per wait. QEMU answers from its main loop, so the polling CPU
-/// only waits for another host thread.
-const WAIT_SPINS: u64 = 400_000_000 / 64;
-
-/// The kernel's generator, seeded from the CPU's RDSEED, or RDRAND where
-/// RDSEED is missing or has no value, through the health checks in
-/// `entropy`. The line counts the draws that came from the fallback.
-fn seed() -> Result<entropy::Generator, &'static str> {
-    let cpu = entropy::Cpu::detect().ok_or("entropy_unavailable")?;
-    let instruction = cpu.instruction();
-    let fallback = cpu.fallback().map_or("none", entropy::Instruction::name);
-    let mut source = entropy::Checked::new(cpu);
-    let mut random = entropy::Generator::new();
-    random.seed_from(&mut source).map_err(|error| match error {
-        entropy::Error::Unavailable => "entropy_source_ran_dry",
-        _ => "entropy_source_failed",
-    })?;
-    serial::write_fmt(format_args!(
-        "WOLFOS_ENTROPY source={} fallback={} self_test={} seeded_bits={} fallbacks={}\n",
-        instruction.name(),
-        fallback,
-        entropy::SELF_TEST_DRAWS,
-        random.credited(),
-        source.source().fallbacks(),
-    ));
-    Ok(random)
-}
 
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_VIRTIO_NET_ERROR reason={}\n", reason));
@@ -412,6 +339,7 @@ fn set_up_queue(device: Device, frames: &Frames, role: usize, index: u16) -> Res
     Ok(Live { queue, ring, notify, index, max_size })
 }
 
+/// What the device said of itself.
 #[derive(Default)]
 struct Evidence {
     mac: [u8; 6],
@@ -420,77 +348,23 @@ struct Evidence {
     rx_max: u16,
     tx_max: u16,
     num_queues: u16,
-    gateway: [u8; 6],
-    pings: u16,
-    replies: usize,
-    rx_frames: u64,
-    tx_frames: u64,
-    ignored: u64,
-    dropped: u64,
-    answered: u64,
-    max_tx_in_flight: usize,
-    max_rx_held_back: usize,
-    /// The DHCP exchange: its transaction id, drawn from the kernel's
-    /// generator, the messages sent and the lease granted.
-    dhcp_xid: u32,
-    dhcp_sent: u64,
-    lease: Option<dhcp::Lease>,
-    /// Acknowledgements that extended the lease, and the client times at
-    /// which the renewal and the rebinding were sent.
-    dhcp_extended: u64,
-    renewed_at: u64,
-    rebound_at: u64,
-    /// The query's id and source port, both drawn from the generator, and
-    /// the resolver's answer for `DNS_NAME`.
-    dns_id: u16,
-    dns_port: u16,
-    dns: Option<dns::Answer>,
-    /// The TCP connection: its local port and initial sequence number, both
-    /// drawn from the generator, the MSS agreed, the segments sent and
-    /// taken, the bytes echoed back and its last state.
-    tcp_port: u16,
-    tcp_iss: u32,
-    tcp_mss: u16,
-    tcp_sent: u32,
-    tcp_accepted: u32,
-    tcp_dropped: u32,
-    tcp_retransmitted: u32,
-    tcp_echoed: usize,
-    tcp_state: Option<tcp::State>,
     /// Waits that ended because an MSI-X message arrived.
     #[cfg(feature = "virtio-net-msix-smoke")]
     wakeups: u64,
 }
 
-fn guest_ms() -> Result<u64, &'static str> {
-    hpet_clock::now_ms().ok_or("missing_hpet")
-}
-
-struct Driver<'a> {
-    direct: Option<TimedExchange>,
-    direct_port: u16,
-    direct_reply: bool,
+/// The device, its queues and their buffers, for the network session.
+struct Port<'a> {
     device: Device,
     frames: &'a Frames,
     rx: Live,
     tx: Live,
     tx_free: [bool; TX_BUFFERS],
-    host: Host,
-    dhcp: dhcp::Client,
-    /// The DHCP client's clock: 0 for the first lease, then the times the
-    /// proof hands it for the renewal and the rebinding.
-    dhcp_now: u64,
-    evidence: Evidence,
-    /// Echo replies seen, by sequence number.
-    pinged: [bool; (PINGS + LINK_PINGS) as usize + 1],
-    /// UDP answers seen, by datagram number.
-    answered: [bool; DATAGRAMS],
-    tcp: Option<Tcp>,
-    /// What the echo server sent back so far.
-    tcp_echo: [u8; TCP_BYTES],
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    wakeups: u64,
 }
 
-impl Driver<'_> {
+impl Port<'_> {
     fn post_rx(&mut self, index: usize) -> Result<(), &'static str> {
         let (addr, _) = self.frames.buffer(RX_DATA, index);
         self.rx
@@ -500,8 +374,20 @@ impl Driver<'_> {
         Ok(())
     }
 
-    /// Takes back finished transmit buffers.
-    fn reclaim_tx(&mut self) -> Result<(), &'static str> {
+    /// Give the device every receive buffer.
+    fn listen(&mut self) -> Result<(), &'static str> {
+        for index in 0..usize::from(QUEUE_SIZE) {
+            self.post_rx(index)?;
+        }
+        self.device.notify(self.rx.index, self.rx.notify);
+        Ok(())
+    }
+}
+
+impl Nic for Port<'_> {
+    const TAG: &'static str = TAG;
+
+    fn reclaim(&mut self) -> Result<(), &'static str> {
         while let Some(used) = self.tx.queue.take(&self.tx.ring).map_err(|_| "tx_device_fault")? {
             let index = self
                 .frames
@@ -517,7 +403,7 @@ impl Driver<'_> {
     fn send(&mut self, build: impl FnOnce(&mut [u8]) -> Result<usize, net::Error>) -> Result<(), &'static str> {
         let mut index = None;
         for _ in 0..WAIT_SPINS {
-            self.reclaim_tx()?;
+            self.reclaim()?;
             index = self.tx_free.iter().position(|free| *free);
             if index.is_some() {
                 break;
@@ -536,591 +422,55 @@ impl Driver<'_> {
             .post(&mut self.tx.ring, Buffer { addr, len: (virtio_pci::NET_HEADER + length) as u32, writable: false })
             .map_err(|_| "tx_post")?;
         self.device.notify(self.tx.index, self.tx.notify);
-        self.evidence.tx_frames += 1;
-        let in_flight = self.tx_free.iter().filter(|free| !**free).count();
-        self.evidence.max_tx_in_flight = self.evidence.max_tx_in_flight.max(in_flight);
         Ok(())
     }
 
-    /// Handles every received frame waiting in the receive queue, then
-    /// gives the buffers back. Returns how many frames there were.
-    fn poll(&mut self) -> Result<usize, &'static str> {
-        let mut seen = 0;
-        while let Some(used) = self.rx.queue.take(&self.rx.ring).map_err(|_| "rx_device_fault")? {
-            seen += 1;
-            self.evidence.rx_frames += 1;
-            let index = self
-                .frames
-                .index_of(RX_DATA, usize::from(QUEUE_SIZE), used.buffer.addr)
-                .ok_or("rx_unknown_buffer")?;
-            let written = used.written as usize;
-            if written < virtio_pci::NET_HEADER {
-                return Err("rx_short_header");
-            }
-            let (_, bytes) = self.frames.buffer(RX_DATA, index);
-            virtio_pci::check_net_header(&bytes[..virtio_pci::NET_HEADER]).map_err(|_| "rx_offload_header")?;
-            let mut copy = [0u8; net::ETH_MAX_FRAME];
-            let length = written - virtio_pci::NET_HEADER;
-            if length > copy.len() {
-                return Err("rx_frame_too_long");
-            }
-            copy[..length].copy_from_slice(&bytes[virtio_pci::NET_HEADER..written]);
-            // The buffer goes back before the frame is handled, so the
-            // device always holds every receive buffer but this one.
-            self.post_rx(index)?;
-            self.device.notify(self.rx.index, self.rx.notify);
-            self.handle(&copy[..length])?;
-        }
-        self.evidence.max_rx_held_back = self.evidence.max_rx_held_back.max(seen);
-        Ok(seen)
-    }
-
-    fn handle(&mut self, frame: &[u8]) -> Result<(), &'static str> {
-        let now = guest_ms()?;
-        if !self.host.neighbours.advance(now) {
-            return Err("arp_clock_regressed");
-        }
-        if let Some(timed) = self.direct.as_mut()
-            && let Ok(eth) = Ethernet::parse(frame)
-            && eth.ethertype == net::ETHERTYPE_IPV4
-            && let Ok(ip) = Ipv4::parse(eth.payload)
-            && ip.protocol == net::PROTO_UDP
-            && let Ok(udp) = net::Udp::parse(ip.payload, ip.source, ip.destination)
-            && udp.destination_port == self.direct_port
-        {
-            if eth.source != GATEWAY_MAC || eth.destination != self.host.mac
-                || ip.source != GATEWAY_IP || ip.destination != self.host.ip
-                || udp.source_port != DIRECT_PORT || self.direct_reply {
-                return Err("direct_endpoint");
-            }
-            match timed.receive_at(now, eth.payload) {
-                Ok(answer) if answer.address == [192, 0, 2, 42] && answer.ttl == 60 => {}
-                Err(TimedError::Cancelled) => {}
-                _ => return Err("direct_answer"),
-            }
-            self.direct_reply = true;
-            return Ok(());
-        }
-        // While bound the client ignores every frame; it reads only the
-        // answers it waits for.
-        let mut out = [0u8; dhcp::FRAME_BYTES];
-        match self.dhcp.handle(self.dhcp_now, frame, &mut out) {
-            dhcp::Step::Ignored => {}
-            dhcp::Step::Dropped(_) => {
-                self.evidence.dropped += 1;
-                return Ok(());
-            }
-            dhcp::Step::Send(length) => return self.send_dhcp(&out[..length]),
-            dhcp::Step::Bound(lease) => {
-                if self.evidence.lease.is_some() {
-                    self.evidence.dhcp_extended += 1;
-                }
-                self.evidence.lease = Some(lease);
-                return Ok(());
-            }
-            dhcp::Step::Refused => return Err("dhcp_refused"),
-            dhcp::Step::Expired => return Err("dhcp_expired"),
-        }
-        if let Some(sequence) = echo_reply(frame, self.host.mac) {
-            if sequence == 0 || sequence > PINGS + LINK_PINGS || self.pinged[usize::from(sequence)] {
-                return Err("unexpected_echo_reply");
-            }
-            self.pinged[usize::from(sequence)] = true;
-            // The link proof's own pings are counted apart.
-            if sequence <= PINGS {
-                self.evidence.pings += 1;
-            }
-            return Ok(());
-        }
-        let mut out = [0u8; net::ETH_MAX_FRAME];
-        match self.host.handle(frame, &mut out) {
-            Handled::Ignored => self.evidence.ignored += 1,
-            Handled::Dropped(_) => self.evidence.dropped += 1,
-            Handled::Send(length) => {
-                self.evidence.answered += 1;
-                self.send(|buffer| {
-                    buffer[..length].copy_from_slice(&out[..length]);
-                    Ok(length)
-                })?;
-            }
-            Handled::Segment { from, bytes } => {
-                if from != GATEWAY_IP {
-                    return Err("tcp_from_elsewhere");
-                }
-                let connection = self.tcp.as_mut().ok_or("tcp_segment_without_connection")?;
-                let segment = tcp::Segment::parse(bytes, from, self.host.ip).map_err(|_| "tcp_segment_refused")?;
-                connection.input(from, &segment, now).map_err(|_| "tcp_segment_not_ours")?;
-                let echoed = self.evidence.tcp_echoed;
-                let got = connection.read(&mut self.tcp_echo[echoed..]);
-                self.evidence.tcp_echoed += got;
-                if connection.read(&mut [0u8; 1]) != 0 {
-                    return Err("tcp_echo_too_long");
-                }
-            }
-            Handled::Datagram { from, udp }
-                if from == GATEWAY_IP && udp.source_port == DNS_PORT && udp.destination_port == self.evidence.dns_port =>
-            {
-                if self.evidence.dns.is_some() {
-                    return Err("dns_answered_twice");
-                }
-                let answer = dns::Answer::parse(self.evidence.dns_id, DNS_NAME, udp.data).map_err(|_| "dns_answer_refused")?;
-                self.evidence.dns = Some(answer);
-            }
-            Handled::Datagram { from, udp } => {
-                if from != GATEWAY_IP || udp.source_port != ECHO_PORT || udp.destination_port != LOCAL_PORT {
-                    return Err("datagram_from_elsewhere");
-                }
-                let number = reply_number(udp.data).ok_or("datagram_not_an_echo")?;
-                if self.answered[number] {
-                    return Err("datagram_answered_twice");
-                }
-                self.answered[number] = true;
-                self.evidence.replies += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Look at the used rings only after a message: the count is read
-    /// before the look, so a message that lands during it is not lost.
-    #[cfg(feature = "virtio-net-msix-smoke")]
-    fn wait(&mut self, done: impl Fn(&Self) -> bool, reason: &'static str) -> Result<(), &'static str> {
-        let mut budget = WAIT_SPINS;
-        loop {
-            let seen = irq::messages();
-            self.poll()?;
-            self.reclaim_tx()?;
-            if done(self) {
-                return Ok(());
-            }
-            if !irq::wait_past(seen, &mut budget) {
-                return Err(reason);
-            }
-            self.evidence.wakeups += 1;
-        }
-    }
-
-    #[cfg(not(feature = "virtio-net-msix-smoke"))]
-    fn wait(&mut self, done: impl Fn(&Self) -> bool, reason: &'static str) -> Result<(), &'static str> {
-        for _ in 0..WAIT_SPINS {
-            self.poll()?;
-            self.reclaim_tx()?;
-            if done(self) {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err(reason)
-    }
-
-    fn send_dhcp(&mut self, frame: &[u8]) -> Result<(), &'static str> {
-        self.send(|buffer| {
-            buffer[..frame.len()].copy_from_slice(frame);
-            Ok(frame.len())
-        })?;
-        self.evidence.dhcp_sent += 1;
-        Ok(())
-    }
-
-    fn send_arp_request(&mut self) -> Result<(), &'static str> {
-        let request = net::Arp {
-            op: ArpOp::Request,
-            sender_mac: self.host.mac,
-            sender_ip: GUEST_IP,
-            target_mac: Mac::ZERO,
-            target_ip: GATEWAY_IP,
+    fn receive(&mut self, frame: &mut [u8; net::ETH_MAX_FRAME]) -> Result<Option<usize>, &'static str> {
+        let Some(used) = self.rx.queue.take(&self.rx.ring).map_err(|_| "rx_device_fault")? else {
+            return Ok(None);
         };
-        let mac = self.host.mac;
-        self.send(|out| {
-            let length = request.write(&mut out[net::ETH_HEADER..])?;
-            net::write_ethernet(out, Mac::BROADCAST, mac, net::ETHERTYPE_ARP, length)
-        })
-    }
-
-    fn send_ping(&mut self, gateway: Mac, sequence: u16) -> Result<(), &'static str> {
-        let mac = self.host.mac;
-        self.send(|out| {
-            let icmp = net::ETH_HEADER + net::IPV4_HEADER;
-            let echo = net::Echo { reply: false, identifier: PING_ID, sequence, data: PING_DATA };
-            let length = echo.write(&mut out[icmp..])?;
-            let length = net::write_ipv4(&mut out[net::ETH_HEADER..], GUEST_IP, GATEWAY_IP, net::PROTO_ICMP, sequence, length)?;
-            net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
-        })
-    }
-
-    fn direct_send(&mut self, gateway: Mac) -> Result<(), &'static str> {
-        let mut packet = [0u8; 600];
-        let exchange = self.direct.as_mut().ok_or("no_direct_exchange")?;
-        let n = exchange.write_at(guest_ms()?, 0x5744, &mut packet).map_err(|_| "direct_write")?;
-        let mac = self.host.mac;
-        self.send(|out| {
-            out.get_mut(net::ETH_HEADER..net::ETH_HEADER + n)
-                .ok_or(net::Error::NoRoom)?.copy_from_slice(&packet[..n]);
-            net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, n)
-        })
-    }
-
-    // Only HPET advances a DNS deadline. No ring polling during a silent
-    // interval in the MSI-X proof. Bound the wait even if HPET stalls.
-    fn await_timer(&mut self, expected: Progress) -> Result<(), &'static str> {
-        let timed = self.direct.as_mut().ok_or("no_direct_exchange")?;
-        for _ in 0..WAIT_SPINS {
-            match timed.poll(guest_ms()?).map_err(|_| "direct_clock")? {
-                state if state == expected => return Ok(()),
-                Progress::Waiting => core::hint::spin_loop(),
-                _ => return Err("direct_timer_state"),
-            }
+        let index = self
+            .frames
+            .index_of(RX_DATA, usize::from(QUEUE_SIZE), used.buffer.addr)
+            .ok_or("rx_unknown_buffer")?;
+        let written = used.written as usize;
+        if written < virtio_pci::NET_HEADER {
+            return Err("rx_short_header");
         }
-        Err("direct_timer_stalled")
-    }
-
-    fn check_direct_dns(&mut self, gateway: Mac) -> Result<(), &'static str> {
-        // Separate dynamic ports keep each late reply away from later waits.
-        for case in 1..=3u16 {
-            let port = DNS_PORT_LOW + ((self.evidence.dns_port - DNS_PORT_LOW + case) % 16384);
-            let id = self.evidence.dns_id.wrapping_add(case);
-            let exchange = Exchange::for_smoke(self.host.ip, GATEWAY_IP, port, DIRECT_PORT, id, DNS_NAME)
-                .map_err(|_| "direct_create")?;
-            self.direct_port = port;
-            self.direct_reply = false;
-            self.direct = Some(TimedExchange::new(exchange, guest_ms()?, 200, 2)
-                .map_err(|_| "direct_policy")?);
-            self.direct_send(gateway)?;
-            let expected = match case {
-                1 => {
-                    self.await_timer(Progress::RetryDue)?;
-                    self.direct_send(gateway)?;
-                    self.wait(|d| d.direct_reply, "direct_retry_reply")?;
-                    Progress::Completed
-                }
-                2 => {
-                    self.await_timer(Progress::RetryDue)?;
-                    self.direct_send(gateway)?;
-                    self.await_timer(Progress::TimedOut)?;
-                    Progress::TimedOut
-                }
-                _ => {
-                    let timed = self.direct.as_mut().ok_or("no_direct_exchange")?;
-                    if timed.cancel(guest_ms()?) != Ok(Progress::Cancelled) {
-                        return Err("direct_cancel");
-                    }
-                    self.wait(|d| d.direct_reply, "direct_late_reply")?;
-                    Progress::Cancelled
-                }
-            };
-            let mut timed = self.direct.take().ok_or("no_direct_exchange")?;
-            if timed.poll(guest_ms()?) != Ok(expected)
-                || timed.attempts() != if case == 3 { 1 } else { 2 } {
-                return Err("direct_outcome");
-            }
+        let (_, bytes) = self.frames.buffer(RX_DATA, index);
+        virtio_pci::check_net_header(&bytes[..virtio_pci::NET_HEADER]).map_err(|_| "rx_offload_header")?;
+        let length = written - virtio_pci::NET_HEADER;
+        if length > frame.len() {
+            return Err("rx_frame_too_long");
         }
-        Ok(())
+        frame[..length].copy_from_slice(&bytes[virtio_pci::NET_HEADER..written]);
+        // The buffer goes back before the frame is handled, so the device
+        // always holds every receive buffer but this one.
+        self.post_rx(index)?;
+        self.device.notify(self.rx.index, self.rx.notify);
+        Ok(Some(length))
     }
 
-    fn send_dns_query(&mut self, gateway: Mac) -> Result<(), &'static str> {
-        let mut buffer = [0u8; dns::HEADER + dns::MAX_NAME + 4];
-        let length = dns::query(self.evidence.dns_id, DNS_NAME, &mut buffer).map_err(|_| "dns_query")?;
-        let query = &buffer[..length];
-        let mac = self.host.mac;
-        let ip = self.host.ip;
-        let port = self.evidence.dns_port;
-        self.send(|out| {
-            let data = net::ETH_HEADER + net::IPV4_HEADER + net::UDP_HEADER;
-            let length = query.len();
-            out.get_mut(data..data + length).ok_or(net::Error::NoRoom)?.copy_from_slice(query);
-            let length =
-                net::write_udp(&mut out[net::ETH_HEADER + net::IPV4_HEADER..], ip, GATEWAY_IP, port, DNS_PORT, length)?;
-            let length = net::write_ipv4(&mut out[net::ETH_HEADER..], ip, GATEWAY_IP, net::PROTO_UDP, 0x200, length)?;
-            net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
-        })
+    fn in_flight(&self) -> usize {
+        self.tx_free.iter().filter(|free| !**free).count()
     }
 
-    /// Send every segment the TCP connection has for now.
-    fn tcp_output(&mut self, gateway: Mac) -> Result<(), &'static str> {
-        let mac = self.host.mac;
-        loop {
-            let now = guest_ms()?;
-            let mut segment = [0u8; net::ETH_MAX_FRAME - net::ETH_HEADER - net::IPV4_HEADER];
-            let connection = self.tcp.as_mut().ok_or("tcp_no_connection")?;
-            let Some(length) = connection.output(now, &mut segment).map_err(|_| "tcp_output")? else {
-                return Ok(());
-            };
-            self.evidence.tcp_sent += 1;
-            let identification = 0x200 + self.evidence.tcp_sent as u16;
-            self.send(|out| {
-                let start = net::ETH_HEADER + net::IPV4_HEADER;
-                out[start..start + length].copy_from_slice(&segment[..length]);
-                let length = net::write_ipv4(&mut out[net::ETH_HEADER..], GUEST_IP, GATEWAY_IP, net::PROTO_TCP, identification, length)?;
-                net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
-            })?;
-        }
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    fn messages(&self) -> u64 {
+        irq::messages()
     }
 
-    /// Send what the connection has, then wait until `done` holds or the
-    /// connection has more to send; again until `done` holds.
-    fn tcp_until(&mut self, gateway: Mac, done: impl Fn(&Self) -> bool, reason: &'static str) -> Result<(), &'static str> {
-        loop {
-            self.tcp_output(gateway)?;
-            if done(self) {
-                return Ok(());
-            }
-            if self.tcp.as_ref().is_some_and(|c| c.ended().is_some()) {
-                return Err("tcp_connection_ended");
-            }
-            let now = guest_ms()?;
-            self.wait(|d| done(d) || d.tcp.as_ref().is_some_and(|c| c.wants_output(now)), reason)?;
-        }
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    fn idle(&mut self, seen: u64, budget: &mut u64) -> bool {
+        let woken = irq::wait_past(seen, budget);
+        self.wakeups += u64::from(woken);
+        woken
     }
 
-    fn send_datagram(&mut self, gateway: Mac, number: usize) -> Result<(), &'static str> {
-        let mac = self.host.mac;
-        self.send(|out| {
-            let data = net::ETH_HEADER + net::IPV4_HEADER + net::UDP_HEADER;
-            let length = request_payload(number, &mut out[data..]);
-            let length = net::write_udp(
-                &mut out[net::ETH_HEADER + net::IPV4_HEADER..],
-                GUEST_IP,
-                GATEWAY_IP,
-                LOCAL_PORT,
-                ECHO_PORT,
-                length,
-            )?;
-            let length = net::write_ipv4(
-                &mut out[net::ETH_HEADER..],
-                GUEST_IP,
-                GATEWAY_IP,
-                net::PROTO_UDP,
-                0x100 + number as u16,
-                length,
-            )?;
-            net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
-        })
-    }
-}
-
-/// What the TCP proof sends: `WOLFOS-TCP-` and then bytes counting up.
-fn tcp_payload(out: &mut [u8; TCP_BYTES]) {
-    const TAG: &[u8] = b"WOLFOS-TCP-";
-    out[..TAG.len()].copy_from_slice(TAG);
-    for (n, byte) in out[TAG.len()..].iter_mut().enumerate() {
-        *byte = (n % 251) as u8;
-    }
-}
-
-/// `WOLFOS-NET-` and the datagram number as two decimal digits.
-fn request_payload(number: usize, out: &mut [u8]) -> usize {
-    let tag = REQUEST_TAG.len();
-    out[..tag].copy_from_slice(REQUEST_TAG);
-    out[tag] = b'0' + (number / 10) as u8;
-    out[tag + 1] = b'0' + (number % 10) as u8;
-    tag + 2
-}
-
-/// The datagram number an echo answers: `ECHO:` and the request.
-fn reply_number(data: &[u8]) -> Option<usize> {
-    let rest = data.strip_prefix(REPLY_TAG)?.strip_prefix(REQUEST_TAG)?;
-    let [tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = rest else {
-        return None;
-    };
-    let number = usize::from(tens - b'0') * 10 + usize::from(ones - b'0');
-    (number < DATAGRAMS).then_some(number)
-}
-
-/// The sequence number of an echo reply to this proof's ping, if `frame`
-/// is one with the data sent.
-fn echo_reply(frame: &[u8], mac: Mac) -> Option<u16> {
-    let ethernet = Ethernet::parse(frame).ok()?;
-    if ethernet.destination != mac || ethernet.ethertype != net::ETHERTYPE_IPV4 {
-        return None;
-    }
-    let ip = Ipv4::parse(ethernet.payload).ok()?;
-    if ip.protocol != net::PROTO_ICMP || ip.source != GATEWAY_IP || ip.destination != GUEST_IP {
-        return None;
-    }
-    let echo = net::Echo::parse(ip.payload).ok()?;
-    (echo.reply && echo.identifier == PING_ID && echo.data == PING_DATA).then_some(echo.sequence)
-}
-
-/// Everything after DRIVER_OK.
-fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
-    for index in 0..usize::from(QUEUE_SIZE) {
-        driver.post_rx(index)?;
-    }
-    driver.device.notify(driver.rx.index, driver.rx.notify);
-
-    // The address comes from QEMU's DHCP server, not from this file: the
-    // host owns no address, and answers nothing, until the lease is bound.
-    let mut discover = [0u8; dhcp::FRAME_BYTES];
-    let length = driver.dhcp.discover(driver.dhcp_now, &mut discover).map_err(|_| "dhcp_discover")?;
-    driver.send_dhcp(&discover[..length])?;
-    driver.wait(|d| d.evidence.lease.is_some(), "no_dhcp_lease")?;
-    let lease = driver.evidence.lease.ok_or("no_dhcp_lease")?;
-    if lease.address != GUEST_IP || lease.server != GATEWAY_IP || lease.router != Some(GATEWAY_IP) {
-        return Err("dhcp_lease_unexpected");
-    }
-    driver.host.ip = lease.address;
-
-    // The lease's later life, on the client's own clock: bound at 0, it
-    // renews with the granting server at T1 and, that answered, rebinds
-    // with any server just after the new T2. QEMU answers both, so each
-    // is sent once.
-    let mut out = [0u8; dhcp::FRAME_BYTES];
-    driver.evidence.renewed_at = u64::from(lease.renew_seconds);
-    driver.dhcp_now = driver.evidence.renewed_at;
-    let dhcp::Step::Send(length) = driver.dhcp.poll(driver.dhcp_now, 0, &mut out) else {
-        return Err("dhcp_no_renewal");
-    };
-    if driver.dhcp.state() != dhcp::State::Renewing(lease) {
-        return Err("dhcp_not_renewing");
-    }
-    driver.send_dhcp(&out[..length])?;
-    driver.wait(|d| d.evidence.dhcp_extended == 1, "no_dhcp_renewal")?;
-    let renewed = driver.evidence.lease.ok_or("no_dhcp_lease")?;
-    if driver.dhcp.bound_at() != driver.evidence.renewed_at || renewed != lease {
-        return Err("dhcp_renewal_unexpected");
-    }
-    driver.evidence.rebound_at = driver.dhcp.bound_at() + u64::from(renewed.rebind_seconds) + 1;
-    driver.dhcp_now = driver.evidence.rebound_at;
-    let dhcp::Step::Send(length) = driver.dhcp.poll(driver.dhcp_now, 0, &mut out) else {
-        return Err("dhcp_no_rebinding");
-    };
-    if driver.dhcp.state() != dhcp::State::Rebinding(renewed) {
-        return Err("dhcp_not_rebinding");
-    }
-    driver.send_dhcp(&out[..length])?;
-    driver.wait(|d| d.evidence.dhcp_extended == 2, "no_dhcp_rebinding")?;
-    if driver.evidence.lease != Some(lease) || driver.dhcp.bound_at() != driver.evidence.rebound_at {
-        return Err("dhcp_rebinding_unexpected");
-    }
-
-    driver.send_arp_request()?;
-    driver.wait(|d| d.host.neighbours.lookup(GATEWAY_IP).is_some(), "no_arp_reply")?;
-    let gateway = driver.host.neighbours.lookup(GATEWAY_IP).ok_or("no_gateway")?;
-    driver.evidence.gateway = gateway.0;
-    if gateway != GATEWAY_MAC {
-        return Err("gateway_mac_unexpected");
-    }
-
-    for sequence in 1..=PINGS {
-        driver.send_ping(gateway, sequence)?;
-        driver.wait(|d| d.pinged[usize::from(sequence)], "no_echo_reply")?;
-    }
-
-    for number in 0..ROUND_TRIPS {
-        driver.send_datagram(gateway, number)?;
-        driver.wait(|d| d.answered[number], "no_udp_answer")?;
-    }
-    // Every transmit buffer with the device at once.
-    for number in ROUND_TRIPS..DATAGRAMS {
-        driver.send_datagram(gateway, number)?;
-    }
-    driver.wait(|d| d.answered.iter().all(|seen| *seen), "no_udp_batch_answer")?;
-
-    // TCP to the validator's echo server: connect, send, read the echo,
-    // close, and take the server's close.
-    let local = (GUEST_IP, driver.evidence.tcp_port);
-    driver.tcp = Some(Tcp::open(local, (GATEWAY_IP, TCP_PORT), driver.evidence.tcp_iss, TCP_TIMING));
-    let state = |d: &Driver<'_>| d.tcp.as_ref().map(Tcp::state);
-    driver.tcp_until(gateway, |d| state(d) == Some(tcp::State::Established), "no_tcp_connection")?;
-    let mut payload = [0u8; TCP_BYTES];
-    tcp_payload(&mut payload);
-    let connection = driver.tcp.as_mut().ok_or("tcp_no_connection")?;
-    if connection.write(&payload) != TCP_BYTES {
-        return Err("tcp_write_short");
-    }
-    connection.close();
-    driver.tcp_until(
-        gateway,
-        |d| d.evidence.tcp_echoed == TCP_BYTES && state(d) == Some(tcp::State::TimeWait),
-        "no_tcp_echo_or_close",
-    )?;
-    if driver.tcp_echo != payload {
-        return Err("tcp_echo_differs");
-    }
-    let connection = driver.tcp.as_ref().ok_or("tcp_no_connection")?;
-    driver.evidence.tcp_mss = connection.mss();
-    driver.evidence.tcp_accepted = connection.accepted;
-    driver.evidence.tcp_dropped = connection.dropped;
-    driver.evidence.tcp_retransmitted = connection.retransmitted;
-    driver.evidence.tcp_state = Some(connection.state());
-    if connection.unacknowledged() != 0 {
-        return Err("tcp_data_unacknowledged");
-    }
-
-    driver.check_direct_dns(gateway)?;
-    if !driver.host.neighbours.advance(guest_ms()?)
-        || driver.host.neighbours.lookup(GATEWAY_IP) != Some(gateway) {
-        return Err("gateway_expired");
-    }
-    driver.send_dns_query(gateway)?;
-    driver.wait(|d| d.evidence.dns.is_some(), "no_dns_answer")?;
-    let answer = driver.evidence.dns.ok_or("no_dns_answer")?;
-    if answer.count != 1 || answer.more || answer.addresses[0] != DNS_ADDRESS || answer.aliases != DNS_ALIASES {
-        return Err("dns_answer_unexpected");
-    }
     #[cfg(feature = "virtio-net-link-smoke")]
-    link_flap(driver, gateway)?;
-    // Let the device finish with every transmit buffer.
-    driver.wait(|d| d.tx_free.iter().all(|free| *free), "tx_not_returned")?;
-    Ok(())
-}
-
-/// The cable is pulled and put back (QMP `set_link`). While the device
-/// says the link is down, pings go unanswered; once it is up again, the
-/// lease is confirmed with an INIT-REBOOT DHCPREQUEST before it is trusted,
-/// and a ping is answered again.
-#[cfg(feature = "virtio-net-link-smoke")]
-fn link_flap(driver: &mut Driver<'_>, gateway: Mac) -> Result<(), &'static str> {
-    const DOWN_PINGS: u16 = 3;
-    let wait_link = |driver: &mut Driver<'_>, up: bool| -> Result<(), &'static str> {
-        for _ in 0..WAIT_SPINS {
-            if driver.device.link_up().ok_or("link_status_unstable")? == up {
-                return Ok(());
-            }
-            driver.poll()?;
-            driver.reclaim_tx()?;
-            core::hint::spin_loop();
-        }
-        Err(if up { "link_never_up" } else { "link_never_down" })
-    };
-    if driver.device.link_up() != Some(true) {
-        return Err("link_down_at_start");
+    fn link_up(&self) -> Option<bool> {
+        self.device.link_up()
     }
-    crate::serial::write_line("WOLFOS_VIRTIO_NET_LINK stage=down");
-    wait_link(driver, false)?;
-    let lease = driver.evidence.lease.ok_or("no_dhcp_lease")?;
-    for sequence in PINGS + 1..=PINGS + DOWN_PINGS {
-        driver.send_ping(gateway, sequence)?;
-    }
-    // Long enough for the gateway to have answered, had they gone out.
-    driver.wait(|d| d.tx_free.iter().all(|free| *free), "tx_not_returned")?;
-    let deadline = guest_ms()? + 500;
-    while guest_ms()? < deadline {
-        driver.poll()?;
-    }
-    let answered_while_down = (PINGS + 1..=PINGS + DOWN_PINGS).filter(|s| driver.pinged[usize::from(*s)]).count();
-    crate::serial::write_line("WOLFOS_VIRTIO_NET_LINK stage=up");
-    wait_link(driver, true)?;
-    // Another network may be behind the cable now: confirm the lease.
-    let extended = driver.evidence.dhcp_extended;
-    let mut out = [0u8; dhcp::FRAME_BYTES];
-    let length = driver.dhcp.link_restored(driver.dhcp_now, &mut out).map_err(|_| "dhcp_confirm")?;
-    driver.send_dhcp(&out[..length])?;
-    driver.wait(|d| d.evidence.dhcp_extended == extended + 1, "no_dhcp_confirmation")?;
-    if driver.evidence.lease != Some(lease) || driver.dhcp.state() != dhcp::State::Bound(lease) {
-        return Err("dhcp_confirmation_unexpected");
-    }
-    let after = PINGS + DOWN_PINGS + 1;
-    driver.send_ping(gateway, after)?;
-    driver.wait(|d| d.pinged[usize::from(after)], "no_echo_after_link_up")?;
-    crate::serial::write_fmt(format_args!(
-        "WOLFOS_VIRTIO_NET_LINK_OK down_seen=1 up_seen=1 sent_while_down={DOWN_PINGS} answered_while_down={answered_while_down} lease_confirmed=1 address={}.{}.{}.{} answered_after=1\n",
-        lease.address.0[0], lease.address.0[1], lease.address.0[2], lease.address.0[3],
-    ));
-    if answered_while_down != 0 {
-        return Err("answered_while_link_down");
-    }
-    Ok(())
 }
 
 /// Device handshake, queues and the exchange. The device is reset by the
@@ -1129,6 +479,7 @@ fn run(
     device: Device,
     frames: &Frames,
     evidence: &mut Evidence,
+    session: &mut session::Evidence,
     random: &mut entropy::Generator,
     #[cfg(feature = "virtio-net-msix-smoke")] msix: &irq::Path,
 ) -> Result<(), &'static str> {
@@ -1173,19 +524,7 @@ fn run(
         return Err("mac_not_unicast");
     }
     evidence.mac = mac.0;
-    // Unpredictable per boot (RFC 2131, section 4.1: "a random number"),
-    // like the DNS id and source port; the DHCP and DNS lines name them,
-    // and the validator matches the capture to those lines.
-    evidence.dhcp_xid = random.u32().map_err(|_| "entropy_not_seeded")?;
-    evidence.dns_id = random.u16().map_err(|_| "entropy_not_seeded")?;
-    evidence.dns_port = random.u16_in(DNS_PORT_LOW, DNS_PORT_HIGH).map_err(|_| "entropy_not_seeded")?;
-    // RFC 9293 section 3.4.1 and RFC 6056: an unpredictable initial
-    // sequence number and an ephemeral port, apart from the DNS one.
-    evidence.tcp_iss = random.u32().map_err(|_| "entropy_not_seeded")?;
-    evidence.tcp_port = evidence.dns_port;
-    while evidence.tcp_port == evidence.dns_port {
-        evidence.tcp_port = random.u16_in(DNS_PORT_LOW, DNS_PORT_HIGH).map_err(|_| "entropy_not_seeded")?;
-    }
+    *session = session::Evidence::draw(random)?;
     #[cfg(feature = "virtio-net-msix-smoke")]
     if !msix.unmask() {
         return Err("msix_unmask_readback");
@@ -1195,30 +534,25 @@ fn run(
         return Err("device_needs_reset");
     }
 
-    let mut driver = Driver {
-        direct: None,
-        direct_port: 0,
-        direct_reply: false,
+    let port = Port {
         device,
         frames,
         rx,
         tx,
         tx_free: [true; TX_BUFFERS],
-        host: Host::new(mac, Ipv4Addr::UNSPECIFIED),
-        dhcp: dhcp::Client::new(mac, evidence.dhcp_xid),
-        dhcp_now: 0,
-        evidence: core::mem::take(evidence),
-        pinged: [false; (PINGS + LINK_PINGS) as usize + 1],
-        answered: [false; DATAGRAMS],
-        tcp: None,
-        tcp_echo: [0; TCP_BYTES],
+        #[cfg(feature = "virtio-net-msix-smoke")]
+        wakeups: 0,
     };
-    let outcome = exchange(&mut driver);
-    if driver.device.status() & (status::NEEDS_RESET | status::FAILED) != 0 && outcome.is_ok() {
-        *evidence = driver.evidence;
+    let mut live = Session::new(port, mac, core::mem::take(session));
+    let outcome = live.nic.listen().and_then(|()| session::exchange(&mut live));
+    *session = live.evidence;
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    {
+        evidence.wakeups = live.nic.wakeups;
+    }
+    if device.status() & (status::NEEDS_RESET | status::FAILED) != 0 && outcome.is_ok() {
         return Err("device_needs_reset");
     }
-    *evidence = driver.evidence;
     outcome
 }
 
@@ -1289,28 +623,6 @@ fn unmap_all(mapper: &mut OffsetPageTable<'_>, base: u64, mapped: &mut [bool; BA
     unmapped
 }
 
-/// An IPv4 address in dotted decimal, or `none`.
-struct Dotted(Option<Ipv4Addr>);
-
-impl core::fmt::Display for Dotted {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self.0 {
-            Some(Ipv4Addr([a, b, c, d])) => write!(f, "{a}.{b}.{c}.{d}"),
-            None => f.write_str("none"),
-        }
-    }
-}
-
-fn hex(bytes: [u8; 6]) -> [u8; 17] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [b':'; 17];
-    for (index, byte) in bytes.iter().enumerate() {
-        out[3 * index] = DIGITS[usize::from(byte >> 4)];
-        out[3 * index + 1] = DIGITS[usize::from(byte & 0xf)];
-    }
-    out
-}
-
 /// BSP only, interrupts disabled, after the APs park.
 pub fn verify(
     // Only the MSI-X flavor routes vectors to the BSP.
@@ -1324,7 +636,7 @@ pub fn verify(
     }
     // Seeded before the device is touched: without a working CPU source
     // the proof stops here, with nothing to undo.
-    let mut random = match seed() {
+    let mut random = match session::seed() {
         Ok(random) => random,
         Err(reason) => return fail(reason),
     };
@@ -1399,14 +711,15 @@ pub fn verify(
     );
     let device = Device { caps };
     let mut evidence = Evidence::default();
+    let mut said = session::Evidence::default();
     #[cfg(not(feature = "virtio-net-msix-smoke"))]
-    let outcome = run(device, &frames, &mut evidence, &mut random);
+    let outcome = run(device, &frames, &mut evidence, &mut said, &mut random);
     #[cfg(feature = "virtio-net-msix-smoke")]
     let (outcome, delivery) = {
         let path = irq::Path::new(function, &windows, bsp_lapic_id);
         match irq::on(&path) {
             Ok(session) => {
-                let outcome = run(device, &frames, &mut evidence, &mut random, &path);
+                let outcome = run(device, &frames, &mut evidence, &mut said, &mut random, &path);
                 // Stop the queues before the entries change back, so no
                 // message is in flight towards a restored entry.
                 let stopped = device.reset();
@@ -1427,7 +740,7 @@ pub fn verify(
     if let Err(reason) = outcome {
         serial::write_fmt(format_args!(
             "WOLFOS_VIRTIO_NET_PROGRESS rx_frames={} tx_frames={} pings={} replies={}\n",
-            evidence.rx_frames, evidence.tx_frames, evidence.pings, evidence.replies
+            said.rx_frames, said.tx_frames, said.pings, said.replies
         ));
         #[cfg(feature = "virtio-net-msix-smoke")]
         if let Some(delivery) = &delivery {
@@ -1455,8 +768,7 @@ pub fn verify(
         },
         None => return fail("msix_not_on"),
     };
-    let mac = hex(evidence.mac);
-    let gateway = hex(evidence.gateway);
+    let mac = session::hex(evidence.mac);
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_NET_DEVICE mac={} features_offered={:#018x} features_accepted={:#018x} num_queues={} rx_max={} tx_max={} queue_size={}\n",
         core::str::from_utf8(&mac).unwrap_or("?"),
@@ -1469,73 +781,9 @@ pub fn verify(
     ));
     #[cfg(feature = "virtio-net-msix-smoke")]
     delivery.report(evidence.wakeups);
-    let Some(lease) = evidence.lease else {
-        return fail("no_dhcp_lease");
-    };
-    serial::write_fmt(format_args!(
-        "WOLFOS_VIRTIO_NET_DHCP xid={:#010x} address={} server={} netmask={} router={} dns={} lease={} t1={} t2={} renewed_at={} rebound_at={} extended={} sent={}\n",
-        evidence.dhcp_xid,
-        Dotted(Some(lease.address)),
-        Dotted(Some(lease.server)),
-        Dotted(lease.netmask),
-        Dotted(lease.router),
-        Dotted(lease.dns),
-        lease.seconds,
-        lease.renew_seconds,
-        lease.rebind_seconds,
-        evidence.renewed_at,
-        evidence.rebound_at,
-        evidence.dhcp_extended,
-        evidence.dhcp_sent,
-    ));
-    serial::write_line("WOLFOS_DNS_TIMED clock=hpet retry=2 timeout=2 cancelled=1 late_rejected=1");
-    let Some(answer) = evidence.dns else {
-        return fail("no_dns_answer");
-    };
-    serial::write_fmt(format_args!(
-        "WOLFOS_VIRTIO_NET_DNS id={:#06x} local_port={} name={} server={}:{} address={} addresses={} aliases={} ttl={}\n",
-        evidence.dns_id,
-        evidence.dns_port,
-        DNS_NAME,
-        Dotted(Some(GATEWAY_IP)),
-        DNS_PORT,
-        Dotted(Some(answer.addresses[0])),
-        answer.count,
-        answer.aliases,
-        answer.ttl,
-    ));
-    let Some(tcp_state) = evidence.tcp_state else {
-        return fail("no_tcp_connection");
-    };
-    serial::write_fmt(format_args!(
-        "WOLFOS_VIRTIO_NET_TCP local_port={} iss={:#010x} server={}:{} mss={} sent_bytes={} echoed_bytes={} segments_sent={} segments_taken={} dropped={} retransmitted={} state={:?}\n",
-        evidence.tcp_port,
-        evidence.tcp_iss,
-        Dotted(Some(GATEWAY_IP)),
-        TCP_PORT,
-        evidence.tcp_mss,
-        TCP_BYTES,
-        evidence.tcp_echoed,
-        evidence.tcp_sent,
-        evidence.tcp_accepted,
-        evidence.tcp_dropped,
-        evidence.tcp_retransmitted,
-        tcp_state,
-    ));
-    serial::write_fmt(format_args!(
-        "WOLFOS_VIRTIO_NET_OK gateway={} pings={} datagrams={} replies={} batch={} rx_frames={} tx_frames={} answered={} ignored={} dropped={} max_tx_in_flight={} reset=1 bus_master_left=0 frames_returned=1 unmapped=1\n",
-        core::str::from_utf8(&gateway).unwrap_or("?"),
-        evidence.pings,
-        DATAGRAMS,
-        evidence.replies,
-        BATCH,
-        evidence.rx_frames,
-        evidence.tx_frames,
-        evidence.answered,
-        evidence.ignored,
-        evidence.dropped,
-        evidence.max_tx_in_flight,
-    ));
+    if let Err(reason) = session::report::<Port>(&said, " reset=1 bus_master_left=0 frames_returned=1 unmapped=1") {
+        return fail(reason);
+    }
     true
 }
 

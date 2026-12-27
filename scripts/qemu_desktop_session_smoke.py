@@ -825,6 +825,7 @@ def validate(output: str, events: list[dict], returncode: int, adapters: str = "
         "WOLFOS_DESKTOP_COMMAND name=help",
         "WOLFOS_DESKTOP_COMMAND name=help",
         "WOLFOS_DESKTOP_COMMAND name=pci",
+        "WOLFOS_DESKTOP_COMMAND name=devices",
         "WOLFOS_DESKTOP_COMMAND name=clear",
         "WOLFOS_DESKTOP_COMMAND name=font",
         "WOLFOS_DESKTOP_FOCUS window=1",
@@ -1294,6 +1295,7 @@ def main() -> int:
                 # The normal desktop uses Turkish Q, where the physical
                 # US apostrophe key emits dotted ASCII i.
                 (("p", "c", "apostrophe", "up", "down", "ret"), "pci"),
+                (("d", "e", "v", "apostrophe", "c", "e", "s", "ret"), "devices"),
                 (("c", "l", "e", "a", "r", "ret"), "clear"),
                 (("f", "o", "n", "t", "ret"), "font"),
             ]:

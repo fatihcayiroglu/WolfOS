@@ -351,15 +351,29 @@ fn main() {
     if usb_vtd || usb_amd {
         println!("cargo::rustc-cfg=xhci_translated");
     }
+    // The Intel 82574L driver, behind VT-d or AMD-Vi only (ADR-0428); the
+    // network session every NIC's proof runs; and its cable test.
+    let nic_vtd = env::var_os("CARGO_FEATURE_E1000E_IOMMU_SMOKE").is_some();
+    let nic_amd = env::var_os("CARGO_FEATURE_E1000E_AMDVI_SMOKE").is_some();
+    println!("cargo::rustc-check-cfg=cfg(e1000e, net_session, net_link)");
+    if nic_vtd || nic_amd {
+        println!("cargo::rustc-cfg=e1000e");
+    }
+    if nic_vtd || nic_amd || env::var_os("CARGO_FEATURE_VIRTIO_NET_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=net_session");
+    }
+    if nic_vtd || nic_amd || env::var_os("CARGO_FEATURE_VIRTIO_NET_LINK_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=net_link");
+    }
     // The VT-d translation proof (ADR-0395): one driver behind the unit.
     println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || audio_vtd || audio_desktop {
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || nic_vtd || audio_vtd || audio_desktop {
         println!("cargo::rustc-cfg=vtd_driver_proof");
     }
     // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
     // after the EDU proof.
     println!("cargo::rustc-check-cfg=cfg(amdvi_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some() || usb_amd {
+    if env::var_os("CARGO_FEATURE_NVME_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_AMDVI_SMOKE").is_some() || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some() || usb_amd || nic_amd {
         println!("cargo::rustc-cfg=amdvi_driver_proof");
     }
     println!("cargo::rustc-check-cfg=cfg(wolfaudio_translated)");

@@ -96,7 +96,7 @@ impl Frames {
     }
 }
 
-pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usize), &'static str> {
+pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 4], usize), &'static str> {
     let dword = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
     if !matches!(dword(0), 0x2668_8086 | 0x293e_8086) || dword(8) >> 8 != CLASS {
         return Err("unsupported_hda_controller");
@@ -111,7 +111,7 @@ pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usi
     if address == 0 || address & 0xfff != 0 || address >= (1 << 52) {
         return Err("hda_bar_invalid");
     }
-    Ok(([(SLOT, address), (0, 0), (0, 0)], 1))
+    Ok(([(SLOT, address), (0, 0), (0, 0), (0, 0)], 1))
 }
 
 fn write8(at: usize, value: u8) {

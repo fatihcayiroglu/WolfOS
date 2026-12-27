@@ -46,7 +46,7 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
 
 /// BAR0's register, runtime and doorbell pages, by (slot, physical address),
 /// where QEMU's qemu-xhci has them; `run` checks that it does.
-pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usize), &'static str> {
+pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 4], usize), &'static str> {
     let dword = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
     let low = dword(0x10);
     if low & 0x7 != 0b100 {
@@ -63,7 +63,7 @@ pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usi
     if [table.page, pba.page].iter().any(|at| (bar0..bar0 + 3 * page).contains(at)) {
         return Err("msix_shares_a_register_page");
     }
-    Ok(([(REGISTER_SLOT, bar0), (RUNTIME_SLOT, bar0 + page), (DOORBELL_SLOT, bar0 + 2 * page)], 3))
+    Ok(([(REGISTER_SLOT, bar0), (RUNTIME_SLOT, bar0 + page), (DOORBELL_SLOT, bar0 + 2 * page), (0, 0)], 3))
 }
 
 fn registers() -> Result<(Regs, Capabilities), &'static str> {

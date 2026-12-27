@@ -40,7 +40,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"sound",
+    b"sound", b"devices",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -62,6 +62,21 @@ pub struct Facts {
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
 }
+
+/// One PCI function, as `devices` shows it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceInfo {
+    /// Bus, device, function.
+    pub at: (u8, u8, u8),
+    /// Vendor, device.
+    pub ids: (u16, u16),
+    pub kind: &'static str,
+    /// What WolfOS does with it.
+    pub support: &'static str,
+}
+
+/// As many as one reply holds.
+const DEVICES_PER_PAGE: usize = 12;
 
 /// What the kernel must do after the shell's output is shown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,6 +237,11 @@ pub trait Processes {
     /// Explicit trusted desktop consent for one live, verified PID.
     fn microphone(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
         Err("microphone consent unavailable")
+    }
+    /// The PCI functions found at boot; how many there were, which can be
+    /// more than are given.
+    fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
+        0
     }
     /// Every open audio stream; whether there is an audio device.
     fn sounds(&mut self, _each: &mut dyn FnMut(&SoundInfo)) -> bool {
@@ -515,6 +535,31 @@ impl Reply {
         }
         self.put(b"0x");
         self.put(&digits);
+    }
+
+    /// `00:02.0 8086:10d3 Ethernet                  82574L, held`
+    fn device(&mut self, device: &DeviceInfo) {
+        let nibbles = |value: u16, digits: u32, out: &mut Self| {
+            for i in (0..digits).rev() {
+                out.put(&[b"0123456789abcdef"[usize::from(value >> (4 * i) & 0xf)]]);
+            }
+        };
+        nibbles(device.at.0.into(), 2, self);
+        self.put(b":");
+        nibbles(device.at.1.into(), 2, self);
+        self.put(b".");
+        nibbles(device.at.2.into(), 1, self);
+        self.put(b" ");
+        nibbles(device.ids.0, 4, self);
+        self.put(b":");
+        nibbles(device.ids.1, 4, self);
+        self.put(b" ");
+        self.put(device.kind.as_bytes());
+        for _ in device.kind.len()..26 {
+            self.put(b" ");
+        }
+        self.put(device.support.as_bytes());
+        self.put(b"\r\n");
     }
 
     /// A CPU mask in hexadecimal, as short as it can be: `0x6`.
@@ -851,6 +896,36 @@ impl Shell {
                     }
                 } else {
                     reply.put(b"mic allow PID | mic deny PID (verified built-in only)\r\n");
+                }
+                return true;
+            }
+            [b'd', b'e', b'v', b'i', b'c', b'e', b's', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                reply.ran = Some("devices");
+                let page = match trim(rest) {
+                    b"" => Some(1),
+                    text => core::str::from_utf8(text).ok().and_then(|t| t.parse::<usize>().ok()).filter(|&p| p != 0),
+                };
+                let Some(page) = page else {
+                    reply.put(b"devices [PAGE]\r\n");
+                    return true;
+                };
+                let first = (page - 1).saturating_mul(DEVICES_PER_PAGE);
+                let mut listed = 0;
+                let total = procs.devices(&mut |device| {
+                    if (first..first.saturating_add(DEVICES_PER_PAGE)).contains(&listed) {
+                        reply.device(device);
+                    }
+                    listed += 1;
+                });
+                if total == 0 || first >= listed {
+                    reply.put(b"no devices here\r\n");
+                } else if first + DEVICES_PER_PAGE < listed {
+                    reply.put(b"more: devices ");
+                    reply.number(page as u64 + 1);
+                    reply.put(b"\r\n");
+                } else if listed < total {
+                    reply.number((total - listed) as u64);
+                    reply.put(b" more were found and are not listed\r\n");
                 }
                 return true;
             }
@@ -1748,7 +1823,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2547,7 +2622,7 @@ mod tests {
     #[test]
     fn sound_lists_streams_and_changes_one_program_only() {
         #[derive(Default)]
-        struct Loud { streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)> }
+        struct Loud { devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)> }
         impl Processes for Loud {
             fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
             fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
@@ -2558,6 +2633,12 @@ mod tests {
             fn microphone(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
                 self.mic.push((pid, allow));
                 Ok(())
+            }
+            fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
+                for n in 0..self.devices {
+                    each(&DeviceInfo { at: (0, n as u8, 0), ids: (0x8086, 0x10d3), kind: "Ethernet", support: "82574L, held" });
+                }
+                self.devices + self.unlisted
             }
             fn sounds(&mut self, each: &mut dyn FnMut(&SoundInfo)) -> bool {
                 self.streams.iter().for_each(|s| each(s));
@@ -2596,6 +2677,20 @@ mod tests {
         run("mic allow 3", &mut procs);
         run("mic deny 3", &mut procs);
         assert_eq!(procs.mic, [(3, true), (3, false)]);
+        assert!(run("devices", &mut procs).contains("no devices here\r\n"));
+        procs.devices = 14;
+        let first = run("devices", &mut procs);
+        assert!(first.contains("\r\n00:0b.0 8086:10d3 Ethernet                  82574L, held\r\nmore: devices 2\r\n"), "{first}");
+        assert!(!first.contains("00:0c.0"));
+        let second = run("devices 2", &mut procs);
+        assert!(second.contains("00:0c.0") && second.contains("00:0d.0") && !second.contains("more"), "{second}");
+        assert!(run("devices 3", &mut procs).contains("no devices here\r\n"));
+        procs.unlisted = 5;
+        assert!(run("devices 2", &mut procs).contains("5 more were found and are not listed\r\n"));
+        for bad in ["devices 0", "devices x", "devices 1 2", "devices 99999999999999999999999"] {
+            assert!(run(bad, &mut procs).contains("devices [PAGE]\r\n"), "{bad}");
+        }
+        assert!(run(&format!("devices {}", usize::MAX), &mut procs).contains("no devices here\r\n"));
         // The help still fits one reply, its last line included.
         assert!(run("help", &mut procs).contains("sound [PID 0-100|mute|unmute]\r\n"));
         assert!(run("help", &mut procs).contains("Ctrl-L clears\r\n"));

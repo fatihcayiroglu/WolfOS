@@ -29,6 +29,22 @@ const MAX_LOGGED: usize = 20;
 /// the incomplete enumeration rather than guess.
 pub const MAX_DISPLAY_IDENTITIES: usize = 4;
 
+/// The functions kept for the desktop's `devices` command.
+#[cfg(wolfos_desktop)]
+pub type Inventory = wolfos_model::hardware::Inventory<64>;
+/// Filled once by `discover`; not part of the summary, which is copied on
+/// the boot stack.
+#[cfg(wolfos_desktop)]
+static mut INVENTORY: Inventory = Inventory::new();
+
+/// The functions `discover` found.
+#[cfg(wolfos_desktop)]
+pub fn inventory() -> &'static Inventory {
+    // SAFETY: only `discover` writes it, on the boot CPU before the desktop,
+    // the only reader, starts.
+    unsafe { &*(&raw const INVENTORY) }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PciAddress {
     pub bus: u8,
@@ -391,6 +407,18 @@ pub(crate) fn qemu_iommu_quiesce_boot_devices(summary: PciSummary) -> bool {
             return false;
         };
         if !qemu_iommu_disable_bus_master(nvme, 0x1b36, 0x0010) {
+            serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL command");
+            return false;
+        }
+    }
+    // ADR-0428: the Ethernet proof's controller, likewise.
+    #[cfg(feature = "e1000e-amdvi-smoke")]
+    {
+        let Some(nic) = qemu_single_class_on_bus0(crate::e1000e_smoke::CLASS) else {
+            serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL nic_count");
+            return false;
+        };
+        if !qemu_iommu_disable_bus_master(nic, 0x8086, 0x10d3) {
             serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL command");
             return false;
         }
@@ -865,6 +893,18 @@ fn record(
         ));
     }
     summary.devices += 1;
+    #[cfg(wolfos_desktop)]
+    // SAFETY: boot CPU only, during `discover`; no reference is alive.
+    unsafe { &mut *(&raw mut INVENTORY) }.record(wolfos_model::hardware::Found {
+        bus,
+        device: slot,
+        function,
+        vendor_id: vendor,
+        device_id: device,
+        class,
+        subclass,
+        interface: prog_if,
+    });
     match class {
         0x01 => summary.storage += 1,
         0x02 => summary.networks += 1,

@@ -136,33 +136,39 @@ MSIX = re.compile(
     r"config_vector=none apic=([0-9]+) rx_messages=([0-9]+) tx_messages=([0-9]+) eoi=([0-9]+) "
     r"wakeups=([0-9]+) spurious=0 pending_after=0 lapic_idle=1 restored=1\r?$"
 )
-OK = re.compile(
-    r"(?m)^WOLFOS_VIRTIO_NET_OK gateway=([0-9a-f:]{17}) pings=([0-9]+) datagrams=([0-9]+) "
-    r"replies=([0-9]+) batch=([0-9]+) rx_frames=([0-9]+) tx_frames=([0-9]+) "
-    r"answered=([0-9]+) ignored=([0-9]+) dropped=([0-9]+) max_tx_in_flight=([0-9]+) "
-    r"reset=1 bus_master_left=0 frames_returned=1 unmapped=1\r?$"
-)
 
 
-DHCP = re.compile(
-    r"(?m)^WOLFOS_VIRTIO_NET_DHCP xid=(0x[0-9a-f]{8}) address=([0-9.]+) server=([0-9.]+) "
-    r"netmask=([0-9.]+|none) router=([0-9.]+|none) dns=([0-9.]+|none) lease=([0-9]+) "
-    r"t1=([0-9]+) t2=([0-9]+) renewed_at=([0-9]+) rebound_at=([0-9]+) extended=([0-9]+) "
-    r"sent=([0-9]+)\r?$"
-)
+def session_patterns(tag: str, tail: str) -> dict:
+    """The lines `net_session::report` prints for the NIC proof `tag`, the
+    last of them ending with `tail`."""
+    start = rf"(?m)^WOLFOS_{tag}_"
+    return {
+        "DHCP": re.compile(
+            start + r"DHCP xid=(0x[0-9a-f]{8}) address=([0-9.]+) server=([0-9.]+) "
+            r"netmask=([0-9.]+|none) router=([0-9.]+|none) dns=([0-9.]+|none) lease=([0-9]+) "
+            r"t1=([0-9]+) t2=([0-9]+) renewed_at=([0-9]+) rebound_at=([0-9]+) extended=([0-9]+) "
+            r"sent=([0-9]+)\r?$"
+        ),
+        "DNS": re.compile(
+            start + r"DNS id=(0x[0-9a-f]{4}) local_port=([0-9]+) name=(\S+) "
+            r"server=([0-9.]+):([0-9]+) address=([0-9.]+) addresses=([0-9]+) aliases=([0-9]+) ttl=([0-9]+)\r?$"
+        ),
+        "TCP": re.compile(
+            start + r"TCP local_port=([0-9]+) iss=(0x[0-9a-f]{8}) server=([0-9.]+):([0-9]+) "
+            r"mss=([0-9]+) sent_bytes=([0-9]+) echoed_bytes=([0-9]+) segments_sent=([0-9]+) "
+            r"segments_taken=([0-9]+) dropped=([0-9]+) retransmitted=([0-9]+) state=(\w+)\r?$"
+        ),
+        "OK": re.compile(
+            start + r"OK gateway=([0-9a-f:]{17}) pings=([0-9]+) datagrams=([0-9]+) "
+            r"replies=([0-9]+) batch=([0-9]+) rx_frames=([0-9]+) tx_frames=([0-9]+) "
+            r"answered=([0-9]+) ignored=([0-9]+) dropped=([0-9]+) max_tx_in_flight=([0-9]+)"
+            + tail + r"\r?$"
+        ),
+    }
 
 
-TCP = re.compile(
-    r"(?m)^WOLFOS_VIRTIO_NET_TCP local_port=([0-9]+) iss=(0x[0-9a-f]{8}) server=([0-9.]+):([0-9]+) "
-    r"mss=([0-9]+) sent_bytes=([0-9]+) echoed_bytes=([0-9]+) segments_sent=([0-9]+) "
-    r"segments_taken=([0-9]+) dropped=([0-9]+) retransmitted=([0-9]+) state=(\w+)\r?$"
-)
-
-
-DNS = re.compile(
-    r"(?m)^WOLFOS_VIRTIO_NET_DNS id=(0x[0-9a-f]{4}) local_port=([0-9]+) name=(\S+) "
-    r"server=([0-9.]+):([0-9]+) address=([0-9.]+) addresses=([0-9]+) aliases=([0-9]+) ttl=([0-9]+)\r?$"
-)
+SESSION = session_patterns("VIRTIO_NET", " reset=1 bus_master_left=0 frames_returned=1 unmapped=1")
+OK = SESSION["OK"]
 
 
 def dns_name(name: str) -> bytes:
@@ -230,7 +236,8 @@ def dotted(address: bytes) -> str:
     return ".".join(str(octet) for octet in address)
 
 
-def check_dhcp(line) -> str | None:
+def check_dhcp(line, confirmed: int = 0) -> str | None:
+    """`confirmed` counts leases confirmed after the link came back."""
     want = [dotted(GUEST_IP), dotted(GATEWAY_IP), dotted(NETMASK), dotted(GATEWAY_IP), dotted(DHCP_DNS)]
     if [line.group(i) for i in range(2, 7)] != want:
         return "the DHCP lease is not QEMU's (address, server, netmask, router, dns): " + " ".join(
@@ -241,9 +248,9 @@ def check_dhcp(line) -> str | None:
     if times != [RENEW_SECONDS, REBIND_SECONDS, RENEWED_AT, REBOUND_AT]:
         return f"lease times t1, t2, renewed_at, rebound_at are {times}, want " + str(
             [RENEW_SECONDS, REBIND_SECONDS, RENEWED_AT, REBOUND_AT])
-    if int(line.group(12)) != 2:
+    if int(line.group(12)) != 2 + confirmed:
         return f"the lease was extended {line.group(12)} times, want a renewal and a rebinding"
-    if int(line.group(13)) != DHCP_SENT:
+    if int(line.group(13)) != DHCP_SENT + confirmed:
         return f"{line.group(13)} DHCP messages sent, want a discover, a request, a renewal and a rebinding"
     return None
 
@@ -281,60 +288,99 @@ def check_msix(msix) -> str | None:
     return None
 
 
+def check_session(output: str, patterns: dict, flapped: bool = False):
+    """The lines of one network session: (problem, matches by name, counts).
+    `flapped` sessions end with the link pulled and put back: three pings
+    into the void, the lease confirmed and one more ping."""
+    entropy, problem = one(ENTROPY, output, "ENTROPY")
+    if problem:
+        return problem, None, None
+    source, fallback, fallbacks = entropy.group(1), entropy.group(2), int(entropy.group(3))
+    if source == "rdrand" and fallback != "none":
+        return "RDRAND named as the fallback of itself", None, None
+    if fallback == "none" and fallbacks:
+        return f"{fallbacks} draws from a fallback the kernel says it does not have", None, None
+    if fallbacks > SEED_DRAWS:
+        return f"{fallbacks} fallback draws, more than the {SEED_DRAWS} draws seeding takes", None, None
+    ok, problem = one(patterns["OK"], output, "OK")
+    if problem:
+        return problem, None, None
+    dhcp, problem = one(patterns["DHCP"], output, "DHCP")
+    if problem:
+        return problem, None, None
+    problem = check_dhcp(dhcp, int(flapped))
+    if problem:
+        return problem, None, None
+    dns, problem = one(patterns["DNS"], output, "DNS")
+    if problem:
+        return problem, None, None
+    problem = check_dns(dns)
+    if problem:
+        return problem, None, None
+    timed, problem = one(TIMED, output, "timed DNS")
+    if problem or output.count("WOLFOS_DNS_TIMED") != 1:
+        return "missing or duplicate timed DNS proof", None, None
+    tcp, problem = one(patterns["TCP"], output, "TCP")
+    if problem:
+        return problem, None, None
+    tcp_port, tcp_iss, segments = int(tcp.group(1)), int(tcp.group(2), 16), int(tcp.group(8))
+    if not DNS_PORT_LOW <= tcp_port <= DNS_PORT_HIGH or tcp_port == int(dns.group(2)):
+        return f"TCP local port {tcp_port} is not a dynamic port of its own", None, None
+    if (tcp.group(3), int(tcp.group(4))) != ("10.0.2.2", TCP_PORT):
+        return "the TCP server is not the gateway's echo port", None, None
+    if int(tcp.group(5)) != TCP_LOCAL_MSS:
+        return f"TCP MSS {tcp.group(5)}, want {TCP_LOCAL_MSS}, which QEMU and the guest both take", None, None
+    if (int(tcp.group(6)), int(tcp.group(7))) != (TCP_BYTES, TCP_BYTES):
+        return f"TCP sent {tcp.group(6)} and had {tcp.group(7)} echoed, want {TCP_BYTES}", None, None
+    if tcp.group(12) != "TimeWait":
+        return f"TCP ended in {tcp.group(12)}, want TimeWait after both closes", None, None
+    if ok.group(1) != mac_text(GATEWAY_MAC):
+        return f"gateway {ok.group(1)}, want QEMU's {mac_text(GATEWAY_MAC)}", None, None
+    if int(ok.group(2)) != PINGS:
+        return f"{ok.group(2)} ping replies, want {PINGS}", None, None
+    if (int(ok.group(3)), int(ok.group(4))) != (DATAGRAMS, DATAGRAMS):
+        return f"{ok.group(4)} of {ok.group(3)} datagrams answered, want {DATAGRAMS}", None, None
+    if int(ok.group(5)) != BATCH:
+        return f"batch {ok.group(5)}, want {BATCH}", None, None
+    rx, tx, answered = (int(ok.group(i)) for i in (6, 7, 8))
+    if int(ok.group(10)) != 0:
+        return f"{ok.group(10)} received frames dropped as malformed", None, None
+    after = 5 if flapped else 0
+    if tx != after + DHCP_SENT + 1 + PINGS + DATAGRAMS + 6 + answered + segments:
+        return (f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, six DNS queries, "
+                "answers and TCP segments"), None, None
+    # The server's SYN-ACK, its echo in MSS-sized segments and its FIN.
+    tcp_least = 1 + -(-TCP_BYTES // TCP_LOCAL_MSS) + 1
+    if rx < DHCP_SENT + 1 + PINGS + DATAGRAMS + 3 + tcp_least:
+        return f"rx_frames={rx}, fewer than the replies needed", None, None
+    if rx < 3 * QUEUE_SIZE:
+        return "the receive ring did not wrap", None, None
+    if not 1 <= int(ok.group(11)) <= BATCH:
+        return f"max_tx_in_flight={ok.group(11)} outside 1..{BATCH}", None, None
+    found = {"entropy": entropy, "dhcp": dhcp, "timed": timed, "dns": dns, "tcp": tcp, "ok": ok}
+    return None, found, {
+        "rx": rx, "tx": tx, "answered": answered, "entropy": source, "fallback": fallback, "fallbacks": fallbacks,
+        "xid": int(dhcp.group(1), 16), "dns_id": int(dns.group(1), 16), "dns_port": int(dns.group(2)),
+        "tcp_port": tcp_port, "tcp_iss": tcp_iss, "tcp_segments": segments,
+        "tcp_retransmitted": int(tcp.group(11)),
+    }
+
+
 def check_evidence(output: str, msix: bool = False):
     """Returns (problem, counts) where counts are the kernel's rx/tx/answered."""
     for marker in FORBIDDEN:
         if marker in output:
             return f"forbidden marker {marker}", None
-    entropy, problem = one(ENTROPY, output, "ENTROPY")
+    problem, found, counts = check_session(output, SESSION)
     if problem:
         return problem, None
-    source, fallback, fallbacks = entropy.group(1), entropy.group(2), int(entropy.group(3))
-    if source == "rdrand" and fallback != "none":
-        return "RDRAND named as the fallback of itself", None
-    if fallback == "none" and fallbacks:
-        return f"{fallbacks} draws from a fallback the kernel says it does not have", None
-    if fallbacks > SEED_DRAWS:
-        return f"{fallbacks} fallback draws, more than the {SEED_DRAWS} draws seeding takes", None
     begin, problem = one(BEGIN, output, "BEGIN")
     if problem:
         return problem, None
     device, problem = one(DEVICE, output, "DEVICE")
     if problem:
         return problem, None
-    ok, problem = one(OK, output, "OK")
-    if problem:
-        return problem, None
-    dhcp, problem = one(DHCP, output, "DHCP")
-    if problem:
-        return problem, None
-    problem = check_dhcp(dhcp)
-    if problem:
-        return problem, None
-    dns, problem = one(DNS, output, "DNS")
-    if problem:
-        return problem, None
-    problem = check_dns(dns)
-    if problem:
-        return problem, None
-    timed, problem = one(TIMED, output, "timed DNS")
-    if problem or output.count("WOLFOS_DNS_TIMED") != 1:
-        return "missing or duplicate timed DNS proof", None
-    tcp, problem = one(TCP, output, "TCP")
-    if problem:
-        return problem, None
-    tcp_port, tcp_iss, segments = int(tcp.group(1)), int(tcp.group(2), 16), int(tcp.group(8))
-    if not DNS_PORT_LOW <= tcp_port <= DNS_PORT_HIGH or tcp_port == int(dns.group(2)):
-        return f"TCP local port {tcp_port} is not a dynamic port of its own", None
-    if (tcp.group(3), int(tcp.group(4))) != ("10.0.2.2", TCP_PORT):
-        return "the TCP server is not the gateway's echo port", None
-    if int(tcp.group(5)) != TCP_LOCAL_MSS:
-        return f"TCP MSS {tcp.group(5)}, want {TCP_LOCAL_MSS}, which QEMU and the guest both take", None
-    if (int(tcp.group(6)), int(tcp.group(7))) != (TCP_BYTES, TCP_BYTES):
-        return f"TCP sent {tcp.group(6)} and had {tcp.group(7)} echoed, want {TCP_BYTES}", None
-    if tcp.group(12) != "TimeWait":
-        return f"TCP ended in {tcp.group(12)}, want TimeWait after both closes", None
-    lines = [entropy, begin, device, dhcp, timed, dns, tcp, ok]
+    lines = [found["entropy"], begin, device, *(found[name] for name in ("dhcp", "timed", "dns", "tcp", "ok"))]
     if msix:
         interrupts, problem = one(MSIX, output, "MSIX")
         if problem:
@@ -368,38 +414,11 @@ def check_evidence(output: str, msix: bool = False):
         return f"queue size {device.group(7)}, want {QUEUE_SIZE}", None
     if min(int(device.group(5)), int(device.group(6))) < QUEUE_SIZE:
         return "the device's queues are smaller than the proof's", None
-    if ok.group(1) != mac_text(GATEWAY_MAC):
-        return f"gateway {ok.group(1)}, want QEMU's {mac_text(GATEWAY_MAC)}", None
-    if int(ok.group(2)) != PINGS:
-        return f"{ok.group(2)} ping replies, want {PINGS}", None
-    if (int(ok.group(3)), int(ok.group(4))) != (DATAGRAMS, DATAGRAMS):
-        return f"{ok.group(4)} of {ok.group(3)} datagrams answered, want {DATAGRAMS}", None
-    if int(ok.group(5)) != BATCH:
-        return f"batch {ok.group(5)}, want {BATCH}", None
-    rx, tx, answered = (int(ok.group(i)) for i in (6, 7, 8))
-    if int(ok.group(10)) != 0:
-        return f"{ok.group(10)} received frames dropped as malformed", None
-    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + 6 + answered + segments:
-        return (f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, six DNS queries, "
-                "answers and TCP segments"), None
-    # The server's SYN-ACK, its echo in MSS-sized segments and its FIN.
-    tcp_least = 1 + -(-TCP_BYTES // TCP_LOCAL_MSS) + 1
-    if rx < DHCP_SENT + 1 + PINGS + DATAGRAMS + 3 + tcp_least:
-        return f"rx_frames={rx}, fewer than the replies needed", None
-    if rx < 3 * QUEUE_SIZE:
-        return "the receive ring did not wrap", None
-    if not 1 <= int(ok.group(11)) <= BATCH:
-        return f"max_tx_in_flight={ok.group(11)} outside 1..{BATCH}", None
     order = [m.start() for m in lines]
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof", None
-    return None, {
-        "rx": rx, "tx": tx, "answered": answered, "entropy": source, "fallback": fallback, "fallbacks": fallbacks,
-        "xid": int(dhcp.group(1), 16), "dns_id": int(dns.group(1), 16), "dns_port": int(dns.group(2)),
-        "tcp_port": tcp_port, "tcp_iss": tcp_iss, "tcp_segments": segments,
-        "tcp_retransmitted": int(tcp.group(11)),
-    }
+    return None, counts
 
 
 def frames_from_pcap(data: bytes):

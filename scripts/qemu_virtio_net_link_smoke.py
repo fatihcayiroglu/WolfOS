@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from qemu_virtio_net_smoke import (
@@ -32,6 +33,7 @@ DOWN = (5, 6, 7)
 AFTER = 8
 LINK_OK = ("WOLFOS_VIRTIO_NET_LINK_OK down_seen=1 up_seen=1 sent_while_down=3 answered_while_down=0 "
            "lease_confirmed=1 address=10.0.2.15 answered_after=1")
+STAGE = re.compile(r"WOLFOS_\w+_LINK stage=(down|up)")
 STAGES = ["WOLFOS_VIRTIO_NET_LINK stage=down", "WOLFOS_VIRTIO_NET_LINK stage=up"]
 
 
@@ -119,23 +121,29 @@ class Qmp:
                 return
 
 
-def main() -> int:
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
-        print("Usage: qemu_virtio_net_link_smoke.py ISO")
-        return 2
-    with tempfile.TemporaryDirectory(prefix="wolfos-virtio-net-link-") as tmp:
+class Run:
+    """What one boot of a NIC proof with its cable pulled gave."""
+    output, code, frames = "", None, ()
+    received, queries, direct, tcp_received = (), (), (), ()
+
+
+def boot(iso: Path, machine: list[str], nic: str) -> Run:
+    """Boot `iso` with the network device `nic` and the servers its session
+    talks to, and move the link when the kernel says so."""
+    run = Run()
+    with tempfile.TemporaryDirectory(prefix="wolfos-net-link-") as tmp:
         control = Path(tmp) / "qmp.sock"
         capture = Path(tmp) / "net.pcap"
         cmd = [
-            "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2",
+            "qemu-system-x86_64", "-M", "q35", "-m", "512M", *machine,
             "-cpu", "qemu64,+rdrand,+rdseed,enforce",
-            "-vga", "std", "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
+            "-vga", "std", "-cdrom", str(iso.resolve()), "-boot", "d",
             "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
             "-qmp", f"unix:{control},server=on,wait=off",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-nic", "none",
             "-netdev", "user,id=n0,ipv6=off",
-            "-device", f"virtio-net-pci,disable-legacy=on,netdev=n0,mac={mac_text(GUEST_MAC)},id=nic0",
+            "-device", f"{nic},netdev=n0,mac={mac_text(GUEST_MAC)},id=nic0",
             "-object", f"filter-dump,id=d0,netdev=n0,file={capture}",
         ]
 
@@ -147,52 +155,53 @@ def main() -> int:
 
         output = bytearray()
         try:
-            with (EchoServer(), EchoServer(DNS_PORT, dns_response), EchoServer(DIRECT_PORT, respond) as direct,
-                  TcpEchoServer()):
-                qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with (EchoServer() as echo, EchoServer(DNS_PORT, dns_response) as resolver,
+                  EchoServer(DIRECT_PORT, respond) as direct, TcpEchoServer() as tcp_server,
+                  open(Path(tmp) / "qemu.err", "wb") as errors):
+                qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+                # A kernel that hangs silently ends here, not in `read`.
+                watchdog = threading.Timer(120, qemu.kill)
+                watchdog.start()
                 try:
                     for _ in range(100):
                         if control.exists():
                             break
                         time.sleep(0.1)
                     qmp = Qmp(control)
-                    deadline = time.monotonic() + 120
-                    line = bytearray()
-                    while time.monotonic() < deadline:
-                        byte = qemu.stdout.read(1)
-                        if not byte:
-                            break
-                        output += byte
-                        if byte != b"\n":
-                            line += byte
-                            continue
-                        text = line.decode(errors="replace").rstrip("\r")
-                        line.clear()
-                        if text in STAGES:
-                            qmp.run("set_link", name="nic0", up=text == STAGES[1])
-                    code = qemu.wait(timeout=30)
+                    for line in qemu.stdout:
+                        output += line
+                        text = line.decode(errors="replace").strip()
+                        if (stage := STAGE.fullmatch(text)):
+                            qmp.run("set_link", name="nic0", up=stage[1] == "up")
+                    run.code = qemu.wait(timeout=30)
                 finally:
+                    watchdog.cancel()
                     if qemu.poll() is None:
                         qemu.kill()
                         qemu.wait()
-        except (OSError, subprocess.TimeoutExpired) as error:
-            print(output.decode(errors="replace"))
-            print(f"FAIL: virtio-net link run: {error}")
-            return 1
-        text = output.decode(errors="replace")
-        print(text)
-        problem = check_output(text, code)
-        if problem is None:
-            try:
-                problem = check_capture(frames_from_pcap(capture.read_bytes()))
-            except (OSError, ValueError) as error:
-                problem = f"capture unreadable: {error}"
-        if problem:
-            print(f"FAIL: {problem}")
-            return 1
-        print("PASS: the virtio-net driver saw QEMU pull its link and put it back; no ping reached the wire while "
-              "it was down, and once it was up the lease was confirmed by INIT-REBOOT before a ping was answered")
-        return 0
+                run.received, run.queries = list(echo.received), list(resolver.received)
+                run.direct, run.tcp_received = list(direct.received), list(tcp_server.received)
+            run.frames = frames_from_pcap(capture.read_bytes())
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            output += f"\nboot: {error}\n".encode()
+            run.code = None
+        run.output = output.decode(errors="replace")
+    return run
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        print("Usage: qemu_virtio_net_link_smoke.py ISO")
+        return 2
+    run = boot(Path(sys.argv[1]), ["-smp", "2"], "virtio-net-pci,disable-legacy=on")
+    print(run.output)
+    problem = check_output(run.output, run.code) or check_capture(run.frames)
+    if problem:
+        print(f"FAIL: {problem}")
+        return 1
+    print("PASS: the virtio-net driver saw QEMU pull its link and put it back; no ping reached the wire while "
+          "it was down, and once it was up the lease was confirmed by INIT-REBOOT before a ping was answered")
+    return 0
 
 
 if __name__ == "__main__":
