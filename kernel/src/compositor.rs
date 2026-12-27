@@ -449,6 +449,18 @@ impl<'a, const N: usize> Compositor<'a, N> {
         (self.width, self.height)
     }
 
+    /// Show the windows on a screen of another size, repainted in full. They
+    /// stay where they are.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_size(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        if width == 0 || height == 0 || width > MAX_PIXELS || height > MAX_PIXELS {
+            return Err(Error::InvalidScreen);
+        }
+        (self.width, self.height) = (width, height);
+        self.damage = self.screen();
+        Ok(())
+    }
+
     /// Bring a window to the top.
     pub fn raise(&mut self, id: u32) -> Result<(), Error> {
         let index = self.find(id)?;

@@ -763,8 +763,11 @@ struct Buffers {
     /// The depth buffer programs' lists draw with (ADR-0359).
     program_depth: [u16; desk::PROGRAM_PIXELS],
     program_images: [u32; desk::IMAGE_POOL],
-    image_memory: desk::ImageMemory,
 }
+
+/// The image pool's ledger, apart from `BUFFERS`: it is not zero, and one
+/// such field would put every buffer into the kernel image.
+static mut IMAGE_MEMORY: desk::ImageMemory = desk::ImageMemory::new(desk::IMAGE_POOL as u32, desk::IMAGE_ALIGN);
 
 /// WolfTerminal's window, opened in place (ADR-0333).
 static mut TERMINAL_WINDOW: desk::Term = desk::Term::closed(crate::hid_keymap::Layout::TurkishQ);
@@ -840,7 +843,6 @@ static mut BUFFERS: Buffers = Buffers {
     program_frames: [[0; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
     program_depth: [0; desk::PROGRAM_PIXELS],
     program_images: [0; desk::IMAGE_POOL],
-    image_memory: desk::ImageMemory::new(desk::IMAGE_POOL as u32, desk::IMAGE_ALIGN),
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -883,6 +885,23 @@ impl Shown {
                 }
             }
         }
+    }
+
+    /// Follow a change of the interface scale, before anything composed for
+    /// it is shown; whether there was one.
+    fn follow(&mut self, desk: &Desk<'_>, boot: &Boot) -> bool {
+        let Some(view) = desk.view().filter(|view| *view != self.view) else { return false };
+        self.view = view;
+        let (x, y) = desk.pointer_at();
+        self.pointer = (x as u32, y as u32);
+        self.surround(boot.width as usize, boot.height as usize);
+        let ((width, height), p) = (view.logical_size(), view.physical());
+        let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
+        serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_SCALE percent={} logical={width}x{height} physical={},{}:{}x{} terminal={tx},{ty}\n",
+            desk.scale(), p.x, p.y, p.width, p.height,
+        ));
+        true
     }
 
     fn show_rect(&self, screen: &[u32], rect: Option<crate::gfx_raster::Rect>) {
@@ -946,6 +965,8 @@ fn facts(boot: &Boot) -> Facts {
         total_frames: stats.total_frames,
         metadata_frames: stats.metadata_frames,
         allocated_frames: stats.allocated_frames,
+        // The desktop knows it.
+        scale: 0,
         power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
     }
 }
@@ -1040,7 +1061,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Edit | Action::Wait => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Edit | Action::Wait => {}
         Action::Halt => {
             return true;
         }
@@ -1210,7 +1231,8 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
         program_frames: buffers.program_frames.each_mut().map(|p| &mut p[..]),
         program_depth: &mut buffers.program_depth,
         program_images: &mut buffers.program_images,
-        image_memory: &mut buffers.image_memory,
+        // SAFETY: as for the windows above.
+        image_memory: unsafe { &mut *(&raw mut IMAGE_MEMORY) },
     };
     let mut kernel = KernelProcs { services: &services };
     let mut desk = match Desk::open(width, height, windows) {
@@ -1226,7 +1248,9 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
     }
     let mut on_disk = desk.files_on_disk();
     desk.set_programs(&user_app::PROGRAMS, &mut kernel);
-    let screen = &mut buffers.screen[..(width * height) as usize];
+    desk.set_display(boot.width, boot.height);
+    // Large enough for any interface scale.
+    let screen = &mut buffers.screen[..];
     let mut shown = Shown {
         framebuffer: boot.framebuffer.cast::<u32>(),
         stride: (boot.pitch / 4) as usize,
@@ -1251,12 +1275,17 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
     shown.arrow = found.is_ok();
     shown.surround(boot.width as usize, boot.height as usize);
     match desk.start(facts(&boot), screen) {
-        Ok(area) => shown.show_rect(screen, area),
+        Ok(area) => {
+            shown.follow(&desk, &boot);
+            shown.show_rect(screen, area);
+        }
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={error}\n"));
             crate::halt_forever()
         }
     }
+    let view = shown.view;
+    let (width, height) = view.logical_size();
     let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
     let (mx, my, _, _) = desk.window(desk::MONITOR_ID).unwrap_or((0, 0, 0, 0));
     let (sx, sy, _, _) = desk.window(desk::SETTINGS_ID).unwrap_or((0, 0, 0, 0));
@@ -1322,6 +1351,7 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
                 for event in set1.feed(byte).as_slice() {
                     match desk.key(event.usage, event.down, || facts(&boot), screen) {
                         Ok(Outcome { repaint, ran, action }) => {
+                            shown.follow(&desk, &boot);
                             shown.show_rect(screen, repaint);
                             if let Some(name) = ran {
                                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));

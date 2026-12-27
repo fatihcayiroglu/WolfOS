@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Probe the normal boot desktop, not the isolated VirtIO scanout scene."""
+"""Probe the normal boot desktop, not the isolated VirtIO scanout scene.
+
+With `--scales` the interface scale is then changed by typing `scale N` in
+WolfTerminal, and the picture is checked again for each (ADR-0432)."""
 import argparse
 import os
 from pathlib import Path
@@ -14,8 +17,10 @@ from qemu_wolfdisplay_dual_head_smoke import Qmp, connected_loopback, ppm
 
 READY = re.compile(r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+)")
 VIEW = re.compile(r"WOLFOS_DESKTOP_VIEWPORT logical=(\d+)x(\d+) framebuffer=(\d+)x(\d+) physical=(\d+),(\d+):(\d+)x(\d+) pitch=(\d+)")
+SCALE = re.compile(rb"WOLFOS_DESKTOP_SCALE percent=(\d+) logical=(\d+)x(\d+) physical=(\d+),(\d+):(\d+)x(\d+) terminal=(\d+),(\d+)\r?\n")
 BG = bytes((0x1b, 0x24, 0x33))
 BAR = bytes((0x10, 0x14, 0x1c))
+KEYS = {" ": "spc"}
 
 
 def validate_capture(shot, physical, logical, terminal):
@@ -72,6 +77,17 @@ def make_requested_iso(root, limine, work, requested):
     return iso
 
 
+def check_scale(row, percent, screen):
+    """The canvas and the terminal's corner of a SCALE line, if they are what
+    `percent` of `screen` must give; whole hundreds leave no border."""
+    got, lw, lh, x, y, pw, ph, tx, ty = map(int, row)
+    if (got, lw, lh) != (percent, screen[0] * 100 // percent, screen[1] * 100 // percent):
+        raise ValueError(f"wrong canvas {lw}x{lh} at {got}%, asked for {percent}%")
+    if (x, y, pw, ph) != (0, 0, *screen):
+        raise ValueError(f"the canvas does not fill the screen: {x},{y} {pw}x{ph}")
+    return (lw, lh), (tx, ty)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path, nargs="?")
@@ -80,6 +96,7 @@ def main():
     parser.add_argument("--resolution", default="1920x1080")
     parser.add_argument("--bios", type=Path)
     parser.add_argument("--virtio", action="store_true")
+    parser.add_argument("--scales", default="", help="interface scales to try, as 100,200")
     args = parser.parse_args()
     requested = tuple(map(int, args.resolution.split("x")))
     if requested not in ((640,480),(800,600),(1280,720),(1920,1080),(2560,1440),(3840,2160),(5120,2880),(7680,4320)):
@@ -145,6 +162,25 @@ def main():
             print(ready.group(0))
             print(view.group(0))
             print(f"PASS: normal WolfDesktop {lw}x{lh} canvas filled {fbw}x{fbh}; all pixels, taskbar and terminal verified")
+            for percent in (int(p) for p in args.scales.split(",") if p):
+                start = len(out)
+                qmp.run("cont")
+                for key in (*(KEYS.get(c, c) for c in f"scale {percent}"), "ret"):
+                    qmp.run("send-key", keys=[{"type": "qcode", "data": key}])
+                    time.sleep(0.12)
+                # The settings are saved after the new picture is out.
+                while b"WOLFOS_DESKTOP_SETTINGS_SAVED " not in out[start:]:
+                    if deadline <= time.monotonic() or not select.select([proc.stdout], [], [], 20)[0]:
+                        raise TimeoutError(f"no scale {percent}: {bytes(out[start:])!r}")
+                    out.extend(os.read(proc.stdout.fileno(), 65536))
+                rows = SCALE.findall(out, start)
+                if len(rows) != 1 or b"WOLFOS_DESKTOP_ERROR" in out:
+                    raise ValueError(f"{len(rows)} scale changes for one")
+                canvas, corner = check_scale(rows[0], percent, requested)
+                qmp.run("stop")
+                qmp.run("screendump", filename=str(dump))
+                validate_capture(ppm(dump), requested, canvas, corner)
+                print(f"PASS: scale {percent}% gave a {canvas[0]}x{canvas[1]} canvas; all pixels, taskbar and terminal verified")
             return 0
         except (OSError, ValueError, RuntimeError, TimeoutError) as error:
             print(out.decode(errors="replace"))

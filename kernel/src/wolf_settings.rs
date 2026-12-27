@@ -6,6 +6,7 @@
 //! values into the file's text and back.
 
 use wolfos_model::audio_service::Controls;
+use wolfos_model::display_viewport::SCALES;
 
 /// HID usages the settings read.
 const RIGHT: u16 = 0x4f;
@@ -25,9 +26,10 @@ pub enum Row {
     Speed,
     Volume,
     Mute,
+    Scale,
 }
 
-const ROWS: [Row; 4] = [Row::Layout, Row::Speed, Row::Volume, Row::Mute];
+const ROWS: [Row; 5] = [Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale];
 
 /// What a key asks the desktop to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +44,9 @@ pub enum Change {
     Speed(u8),
     Volume(u8),
     Mute(bool),
+    /// The next larger interface scale the screen has room for (+1) or the
+    /// one before (-1).
+    Scale(i8),
 }
 
 /// The file the desktop keeps its settings in, at the volume's root.
@@ -62,13 +67,18 @@ pub struct Stored {
     pub speed: Option<u8>,
     pub volume: Option<u8>,
     pub muted: Option<bool>,
+    /// Percent; 0 follows the screen.
+    pub scale: Option<u16>,
 }
 
-/// The file's text for these values: `layout=` and `speed=` lines.
+/// The file's text for these values, a line each; a scale only if one was
+/// chosen.
 /// `layout` is a place in `LAYOUTS`.
-pub fn store(layout: usize, speed: u8, audio: Controls, out: &mut [u8; FILE_BYTES]) -> usize {
+pub fn store(layout: usize, speed: u8, audio: Controls, scale: u16, out: &mut [u8; FILE_BYTES]) -> usize {
     let mut n = 0;
-    let volume = digits(audio.volume());
+    let volume = digits(audio.volume().into());
+    let percent = digits(scale);
+    let chosen: [&[u8]; 3] = if scale == 0 { [b""; 3] } else { [b"scale=", &percent, b"\n"] };
     for part in [
         &b"layout="[..],
         LAYOUTS[layout % LAYOUTS.len()].as_bytes(),
@@ -79,6 +89,9 @@ pub fn store(layout: usize, speed: u8, audio: Controls, out: &mut [u8; FILE_BYTE
         b"\nmuted=",
         if audio.muted() { b"1" } else { b"0" },
         b"\n",
+        chosen[0],
+        chosen[1],
+        chosen[2],
     ] {
         out[n..n + part.len()].copy_from_slice(part);
         n += part.len();
@@ -86,16 +99,15 @@ pub fn store(layout: usize, speed: u8, audio: Controls, out: &mut [u8; FILE_BYTE
     n
 }
 
-fn digits(value: u8) -> [u8; 3] {
-    [b'0' + value / 100, b'0' + value / 10 % 10, b'0' + value % 10]
+fn digits(value: u16) -> [u8; 3] {
+    [100, 10, 1].map(|place| b'0' + (value / place % 10) as u8)
 }
 
-fn percent(value: &[u8]) -> Option<u8> {
+fn percent(value: &[u8]) -> Option<u16> {
     if value.is_empty() || value.len() > 3 || !value.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let parsed = value.iter().fold(0u16, |n, b| n * 10 + u16::from(b - b'0'));
-    (parsed <= 100).then_some(parsed as u8)
+    Some(value.iter().fold(0u16, |n, b| n * 10 + u16::from(b - b'0')))
 }
 
 /// Read the file's text: unknown lines, unknown values and anything that
@@ -113,7 +125,8 @@ pub fn load(text: &[u8]) -> Stored {
             (b"speed", [digit]) if SPEEDS.contains(&digit.wrapping_sub(b'0')) => {
                 stored.speed = Some(digit - b'0');
             }
-            (b"volume", _) => { if let Some(v) = percent(value) { stored.volume = Some(v); } }
+            (b"volume", _) => { if let Some(v) = percent(value).filter(|&v| v <= 100) { stored.volume = Some(v as u8); } }
+            (b"scale", _) => { if let Some(v) = percent(value).filter(|v| SCALES.contains(v)) { stored.scale = Some(v); } }
             (b"muted", b"0") => stored.muted = Some(false),
             (b"muted", b"1") => stored.muted = Some(true),
             _ => {}
@@ -173,11 +186,12 @@ impl Settings {
             }
             Row::Volume => Change::Volume((isize::from(audio.volume()) + step * 5).clamp(0, 100) as u8),
             Row::Mute => Change::Mute(!audio.muted()),
+            Row::Scale => Change::Scale(step as i8),
         }
     }
 
     /// The window's text for the current values, as terminal output.
-    pub fn text(&self, layout: &[u8], speed: u8, audio: Controls, out: &mut impl FnMut(&[u8])) {
+    pub fn text(&self, layout: &[u8], speed: u8, audio: Controls, scale: u16, out: &mut impl FnMut(&[u8])) {
         out(b"\x1b[H\x1b[2J \x1b[1mWolfSettings\x1b[m\r\n\r\n");
         for (index, row) in ROWS.iter().enumerate() {
             out(if index == self.row { b" \x1b[7m> " } else { b"   " });
@@ -192,7 +206,7 @@ impl Settings {
                 }
                 Row::Volume => {
                     out(b"Output volume    ");
-                    let value = digits(audio.volume());
+                    let value = digits(audio.volume().into());
                     let start = if audio.volume() < 10 { 2 } else if audio.volume() < 100 { 1 } else { 0 };
                     out(&value[start..]);
                     out(b"%");
@@ -200,6 +214,15 @@ impl Settings {
                 Row::Mute => {
                     out(b"Output mute      ");
                     out(if audio.muted() { b"On" } else { b"Off" });
+                }
+                Row::Scale => {
+                    out(b"Interface scale  ");
+                    if scale == 0 {
+                        out(b"Auto");
+                    } else {
+                        out(&digits(scale));
+                        out(b"%");
+                    }
                 }
             }
             out(if index == self.row { b" \x1b[m\r\n" } else { b"\r\n" });
@@ -214,7 +237,7 @@ mod tests {
 
     fn text(s: &Settings, layout: &[u8], speed: u8) -> String {
         let mut bytes = Vec::new();
-        s.text(layout, speed, Controls::new(), &mut |b: &[u8]| bytes.extend_from_slice(b));
+        s.text(layout, speed, Controls::new(), 0, &mut |b: &[u8]| bytes.extend_from_slice(b));
         String::from_utf8(bytes).unwrap()
     }
 
@@ -229,12 +252,14 @@ mod tests {
         assert_eq!(s.key(DOWN, true, 1, Controls::new()), Change::Selection);
         assert_eq!(s.selected(), Row::Volume);
         s.key(DOWN, true, 1, Controls::new());
-        s.key(DOWN, true, 1, Controls::new());
         assert_eq!(s.selected(), Row::Mute);
+        s.key(DOWN, true, 1, Controls::new());
+        s.key(DOWN, true, 1, Controls::new());
+        assert_eq!(s.selected(), Row::Scale);
         // Releases and other keys do nothing.
         assert_eq!(s.key(UP, false, 1, Controls::new()), Change::None);
         assert_eq!(s.key(0x04, true, 1, Controls::new()), Change::None);
-        assert_eq!(s.selected(), Row::Mute);
+        assert_eq!(s.selected(), Row::Scale);
     }
 
     #[test]
@@ -274,16 +299,39 @@ mod tests {
         let mut out = [0u8; FILE_BYTES];
         for layout in 0..LAYOUTS.len() {
             for speed in SPEEDS {
-                let n = store(layout, speed, Controls::new(), &mut out);
-                assert_eq!(load(&out[..n]), Stored { layout: Some(layout), speed: Some(speed), volume: Some(100), muted: Some(false) });
+                let n = store(layout, speed, Controls::new(), 0, &mut out);
+                assert_eq!(load(&out[..n]), Stored { layout: Some(layout), speed: Some(speed), volume: Some(100), muted: Some(false), scale: None });
             }
         }
-        let n = store(1, 2, Controls::new(), &mut out);
+        let n = store(1, 2, Controls::new(), 0, &mut out);
         assert_eq!(&out[..n], b"layout=us\nspeed=2\nvolume=100\nmuted=0\n");
-        let n = store(2, 3, Controls::new(), &mut out);
+        let n = store(2, 3, Controls::new(), 0, &mut out);
         assert_eq!(&out[..n], b"layout=de\nspeed=3\nvolume=100\nmuted=0\n");
         // Written by hand: spaces, CRLF and other lines are fine.
         assert_eq!(load(b"# mine\r\n layout = tr-q \r\nspeed=3\r\n"), Stored { layout: Some(0), speed: Some(3), ..Stored::default() });
+    }
+
+    #[test]
+    fn a_chosen_scale_is_shown_kept_and_checked() {
+        let mut s = Settings::new();
+        for _ in 0..4 { s.key(DOWN, true, 1, Controls::new()); }
+        assert_eq!(s.key(RIGHT, true, 1, Controls::new()), Change::Scale(1));
+        assert_eq!(s.key(LEFT, true, 1, Controls::new()), Change::Scale(-1));
+        let shown = |scale| {
+            let mut bytes = Vec::new();
+            s.text(b"US", 1, Controls::new(), scale, &mut |b: &[u8]| bytes.extend_from_slice(b));
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(shown(0).contains("> Interface scale  Auto \x1b[m"));
+        assert!(shown(150).contains("> Interface scale  150% \x1b[m"));
+        let mut out = [0u8; FILE_BYTES];
+        let n = store(0, 3, Controls::new(), 400, &mut out);
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\n");
+        assert_eq!(load(&out[..n]).scale, Some(400));
+        for bad in [&b"scale=110"[..], b"scale=1000", b"scale=", b"scale=-1", b"scale=auto"] {
+            assert_eq!(load(bad), Stored::default());
+        }
+        assert_eq!(load(b"scale=0").scale, Some(0));
     }
 
     #[test]
@@ -305,8 +353,8 @@ mod audio_tests {
         audio.set_volume(35);
         audio.set_muted(true);
         let mut bytes = [0; FILE_BYTES];
-        let n = store(1, 2, audio, &mut bytes);
-        assert_eq!(load(&bytes[..n]), Stored { layout: Some(1), speed: Some(2), volume: Some(35), muted: Some(true) });
+        let n = store(1, 2, audio, 0, &mut bytes);
+        assert_eq!(load(&bytes[..n]), Stored { layout: Some(1), speed: Some(2), volume: Some(35), muted: Some(true), scale: None });
         assert_eq!(load(b"volume=101\nvolume=-1\nmuted=2\nmic=allow\n"), Stored::default());
         assert_eq!(load(b"volume=0\nvolume=999\nmuted=1\n"), Stored { volume: Some(0), muted: Some(true), ..Stored::default() });
         let mut state = Settings::new();

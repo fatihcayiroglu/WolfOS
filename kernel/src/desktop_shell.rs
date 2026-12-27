@@ -21,6 +21,7 @@ mod shell_command;
 #[cfg(not(test))]
 use crate::shell_command;
 use shell_command::Command;
+use wolfos_model::display_viewport::{self, Viewport};
 
 #[cfg(test)]
 #[path = "unicode_width.rs"]
@@ -36,7 +37,7 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"scale auto", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
@@ -59,6 +60,8 @@ pub struct Facts {
     pub total_frames: usize,
     pub metadata_frames: usize,
     pub allocated_frames: usize,
+    /// The interface scale in use, in percent; 0 follows the screen.
+    pub scale: u16,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
 }
@@ -89,9 +92,45 @@ pub enum Action {
     Edit,
     /// Switch the terminal's keyboard layout.
     Layout(KeyLayout),
+    /// Show the interface at this scale, in percent; 0 follows the screen.
+    Scale(u16),
     /// A foreground process runs; the prompt waits for
     /// [`Shell::ended`] to report it.
     Wait,
+}
+
+/// `scale`: what fits this screen, and the one in use; `scale auto` or
+/// `scale 150` asks the desktop for it (ADR-0432).
+fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("scale");
+    let fits = |percent| Viewport::scaled(facts.width, facts.height, percent);
+    let percent = match wanted.strip_suffix(b"%").unwrap_or(wanted) {
+        b"auto" => Some(display_viewport::AUTO),
+        text => core::str::from_utf8(text).ok().and_then(|t| t.parse().ok()).filter(|&p| p != display_viewport::AUTO),
+    };
+    if let Some(view) = percent.and_then(fits) {
+        let (width, height) = view.logical_size();
+        reply.action = Action::Scale(percent.unwrap_or(display_viewport::AUTO));
+        reply.put(b"interface: ");
+        reply.number(width.into());
+        reply.put(b"x");
+        reply.number(height.into());
+        return reply.put(b"\r\n");
+    }
+    reply.put(b"scale auto");
+    for percent in display_viewport::SCALES {
+        if percent != display_viewport::AUTO && fits(percent).is_some() {
+            reply.put(b" | ");
+            reply.number(percent.into());
+        }
+    }
+    reply.put(b"\r\nnow ");
+    if facts.scale == display_viewport::AUTO {
+        reply.put(b"auto\r\n");
+    } else {
+        reply.number(facts.scale.into());
+        reply.put(b"%\r\n");
+    }
 }
 
 /// How a Ring 3 process ended (ADR-0340, ADR-0341).
@@ -1879,6 +1918,11 @@ impl Shell {
             {
                 return;
             }
+            if let [b's', b'c', b'a', b'l', b'e', rest @ ..] = &copy[..n]
+                && (rest.is_empty() || rest[0] == b' ')
+            {
+                return scale_command(trim(rest), facts, reply);
+            }
         }
         let line = trim(&self.line[..self.len]);
         match line {
@@ -1919,7 +1963,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2092,6 +2136,7 @@ mod tests {
             total_frames: 131_072,
             metadata_frames: 4,
             allocated_frames: 1_020,
+            scale: 0,
             power_plan: true,
         }
     }
@@ -2713,6 +2758,25 @@ mod tests {
         // The help lists them; commands that only share a prefix are not.
         assert!(run_on(&mut shell, &mut mem, "help").0.contains("files: pwd ls cd cat"));
         assert_eq!(run_on(&mut shell, &mut mem, "lsx").1, Some("unknown"));
+    }
+
+    #[test]
+    fn scale_offers_what_fits_and_asks_for_it() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"scale\r");
+        assert_eq!((reply.ran, reply.action), (Some("scale"), Action::None));
+        assert!(text(&reply).contains("scale auto | 100 | 125 | 150\r\nnow auto\r\n"), "{}", text(&reply));
+        for (line, percent, size) in [(&b"scale 150\r"[..], 150, "853x533"), (b" scale 100% \r", 100, "1280x800"), (b"scale auto\r", 0, "800x600")] {
+            let reply = typed(&mut shell, line);
+            assert_eq!(reply.action, Action::Scale(percent));
+            assert!(text(&reply).contains(&format!("interface: {size}\r\n")));
+        }
+        for bad in [&b"scale 0\r"[..], b"scale 200\r", b"scale 110\r", b"scale 99999\r", b"scale 100 1\r", b"scale big\r"] {
+            let reply = typed(&mut shell, bad);
+            assert_eq!(reply.action, Action::None);
+            assert!(text(&reply).contains("now auto"));
+        }
+        assert_eq!(typed(&mut shell, b"scales\r").ran, Some("unknown"));
     }
 
     #[test]
