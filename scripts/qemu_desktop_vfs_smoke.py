@@ -2,6 +2,7 @@
 """Normal desktop: Ring 3 reads the boot archive and WolfFS through one ABI."""
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,50 @@ from qemu_desktop_session_smoke import APP_EXIT, APP_SPAWN, HELLO_TEXT, Qmp, rea
 from qemu_wolfdisplay_dual_head_smoke import connected_loopback
 
 README = b"WolfOS boot files are read-only. Built-in applications: /system/apps.\n"
+
+PROGRAM_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "user_app.rs"
+APPS_PATH = "/system/apps"
+LIST_BYTES = 256  # SYS_LIST ABI and wolf_each_entry's buffer.
+
+
+def builtin_programs(source):
+    """Read the declared boot archive manifest, not the observed guest output."""
+    declarations = re.findall(
+        r'^pub static PROGRAMS: \[\(&str, &str\); (\d+)\] = \[\n(.*?)^\];',
+        source, re.MULTILINE | re.DOTALL,
+    )
+    if len(declarations) != 1:
+        raise ValueError("expected exactly one built-in archive manifest")
+    count, body = declarations[0]
+    names = []
+    for line in body.splitlines():
+        entry = re.fullmatch(r'\s*\("([A-Za-z0-9_-]{1,28})", "(?:[^"\\]|\\.)*"\),\s*', line)
+        if not entry:
+            raise ValueError(f"invalid built-in archive manifest entry: {line!r}")
+        names.append(entry.group(1))
+    if not names or len(names) != int(count) or len(set(names)) != len(names):
+        raise ValueError("missing, duplicate or inconsistent built-in archive entries")
+    return names
+
+
+def apps_ls_calls(programs):
+    """Exact ls syscall count: PUTC per byte, whole-entry LIST pages, EXIT."""
+    filenames = [name + ".elf" for name in sorted(programs)]
+    # The VFS fills complete newline-delimited entries up to LIST_BYTES;
+    # wolf_each_entry asks again with the count already consumed, including
+    # one final zero-length result. The mount lists only regular files.
+    pages, used = 0, 0
+    for name in filenames:
+        need = len(name.encode("ascii")) + 1
+        if used + need > LIST_BYTES:
+            pages += 1
+            used = 0
+        used += need
+    pages += bool(used)
+    printed = (APPS_PATH + ":\n"
+               + "".join("  " + name + "\n" for name in filenames)
+               + f"0 folders, {len(filenames)} files\n")
+    return len(printed.encode("ascii")) + pages + 1 + 1  # empty LIST, EXIT
 
 
 def keys(text):
@@ -102,7 +147,8 @@ def main():
                 return 0
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 1, "reader",
                     0, reader_run(1, len(README))[3])
-            run_app(proc, qmp, out, deadline, "run ls /system/apps", 2, "ls", 0, 257)
+            run_app(proc, qmp, out, deadline, f"run ls {APPS_PATH}", 2, "ls", 0,
+                    apps_ls_calls(builtin_programs(PROGRAM_SOURCE.read_text())))
             rows = run_app(proc, qmp, out, deadline, "run note hello wolf", 3, "note", 0, 23)
             if "WOLFOS_APP_SAVED pid=3 path=data/note/note.txt bytes=11" not in rows:
                 raise ValueError("WolfFS backend write not observed")
