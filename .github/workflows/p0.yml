@@ -408,6 +408,8 @@ jobs:
         run: make e1000e-desktop-smoke
       - name: The desktop keeps its files on NVMe and SATA disks behind VT-d; a power cut, a refused write, denied DMA; host checks the images
         run: make desktop-disk-iommu-smoke
+      - name: The desktop uses a disk, the network and sound at once, each behind VT-d in its own domain; stray and neighbouring DMA denied; without a unit none is used
+        run: make protected-desktop-smoke
       - name: Native AHCI driver core resets QEMU's ICH9 AHCI, reads, writes, flushes, has a read past the end refused, recovers the port and stops it; host checks the disk image
         run: make ahci-driver-smoke
       - name: WolfFS formats, changes and remounts a SATA disk through the native AHCI driver across three boots; host checks every file on the image

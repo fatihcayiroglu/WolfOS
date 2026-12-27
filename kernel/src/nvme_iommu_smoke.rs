@@ -12,7 +12,11 @@ use crate::nvme_driver_smoke::{
     Queue, REGISTER_SLOT, Regs,
 };
 #[cfg(nvme_desktop)]
-pub(crate) use desktop::{Evidence, check_read, report, run};
+pub(crate) use desktop::{check_read, report};
+#[cfg(all(nvme_desktop, not(protected_desktop)))]
+pub(crate) use desktop::{Evidence, run};
+#[cfg(protected_desktop)]
+pub(crate) use desktop::serve;
 #[cfg(not(nvme_desktop))]
 pub(crate) use crate::nvme_driver_smoke::Evidence;
 pub(crate) use crate::nvme_driver_smoke::{
@@ -23,10 +27,12 @@ use crate::nvme_layout as layout;
 #[cfg(not(nvme_desktop))]
 use crate::serial;
 
+#[cfg(not(protected_desktop))]
 pub(crate) const TAG: &str = "NVME";
 pub(crate) const NAME: &str = "nvme";
 pub(crate) const CLASS: u32 = nvme::NVME_CLASS;
 /// The remapping unit's register page, after the NVMe proofs' four slots.
+#[cfg(not(protected_desktop))]
 pub(crate) const IOMMU_SLOT: u64 = REGISTER_SLOT + 4 * layout::PAGE_BYTES as u64;
 /// The frame a good read lands in after the bypass probe, and the read
 /// target the proof revokes.
@@ -124,7 +130,9 @@ pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_on
 #[cfg(nvme_desktop)]
 mod desktop {
     use super::{DATA_A, DATA_C, Frames, Io, NSID, Queue, Regs, layout, nvme};
-    use crate::desktop_disk::{self, BLOCK, Drive, Failure};
+    use crate::desktop_disk::{BLOCK, Drive, Failure};
+    #[cfg(not(protected_desktop))]
+    use crate::desktop_disk;
     use crate::serial;
 
     pub(crate) struct Evidence {
@@ -172,11 +180,22 @@ mod desktop {
         if frames.page(role) == frames.page(DATA_C) { Ok(()) } else { Err("read_mismatch") }
     }
 
-    /// WolfDesktop with its files on the namespace, then `probes` on the
-    /// live I/O queue. The disk's own contents are read, never assumed.
+    /// WolfDesktop with its files on the namespace, then `probes`.
+    #[cfg(not(protected_desktop))]
     pub(crate) fn run(
         frames: &Frames,
         controller_was_enabled: &mut bool,
+        probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
+    ) -> Result<Evidence, &'static str> {
+        serve(frames, controller_was_enabled, |drive| desktop_disk::alone("nvme", drive), probes)
+    }
+
+    /// `desktop` with the namespace, then `probes` on the live I/O queue.
+    /// The disk's own contents are read, never assumed.
+    pub(crate) fn serve(
+        frames: &Frames,
+        controller_was_enabled: &mut bool,
+        desktop: impl FnOnce(&mut dyn Drive) -> Result<(), &'static str>,
         probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
     ) -> Result<Evidence, &'static str> {
         let mut controller = nvme::bring_up_polled(frames, controller_was_enabled)?;
@@ -184,7 +203,7 @@ mod desktop {
         if namespace.block_bytes as usize != BLOCK {
             return Err("namespace_blocks_not_512_bytes");
         }
-        desktop_disk::run("nvme", &mut Namespace { io: &mut controller.io, regs, frames, blocks: namespace.size_blocks })?;
+        desktop(&mut Namespace { io: &mut controller.io, regs, frames, blocks: namespace.size_blocks })?;
         let mut io = Io { queue: &mut controller.io, regs, blocks: (layout::PAGE_BYTES / BLOCK) as u32 };
         if io.read(frames.dma[DATA_C])? != 0 {
             return Err("reference_read_failed");

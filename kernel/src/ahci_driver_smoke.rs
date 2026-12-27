@@ -679,7 +679,11 @@ pub(crate) mod translated {
     #[cfg(not(ahci_desktop))]
     use crate::serial;
     #[cfg(ahci_desktop)]
-    pub(crate) use desktop::{Evidence, check_read, report, run_translated};
+    pub(crate) use desktop::{check_read, report};
+    #[cfg(all(ahci_desktop, not(protected_desktop)))]
+    pub(crate) use desktop::{Evidence, run_translated};
+    #[cfg(protected_desktop)]
+    pub(crate) use desktop::serve;
 
     /// Sectors a probe's page takes.
     const SECTORS_PER_PAGE: u16 = (PAGE_BYTES / super::SECTOR) as u16;
@@ -802,7 +806,9 @@ pub(crate) mod translated {
     mod desktop {
         use super::super::{Refusal, SECTOR};
         use super::{DATA_A, DATA_C, FRAMES, Found, Frames, Io, Port, layout, read32, recover, run};
-        use crate::desktop_disk::{self, BLOCK, Drive, Failure};
+        #[cfg(not(protected_desktop))]
+        use crate::desktop_disk;
+        use crate::desktop_disk::{BLOCK, Drive, Failure};
         use crate::serial;
 
         const _: () = assert!(SECTOR == BLOCK);
@@ -861,14 +867,26 @@ pub(crate) mod translated {
             if frames.page(role) == frames.page(DATA_C) { Ok(()) } else { Err("read_mismatch") }
         }
 
+        /// WolfDesktop with its files on the disk, then `probes`.
+        #[cfg(not(protected_desktop))]
         pub(crate) fn run_translated(
             frames: &Frames,
             controller_was_enabled: &mut bool,
             probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
         ) -> Result<Evidence, &'static str> {
+            serve(frames, controller_was_enabled, |drive| desktop_disk::alone("ahci", drive), probes)
+        }
+
+        /// `desktop` with the disk, then `probes` on the started port.
+        pub(crate) fn serve(
+            frames: &Frames,
+            controller_was_enabled: &mut bool,
+            desktop: impl FnOnce(&mut dyn Drive) -> Result<(), &'static str>,
+            probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
+        ) -> Result<Evidence, &'static str> {
             *controller_was_enabled = read32(layout::REG_GHC) & layout::GHC_AE != 0;
             let (found, (), commands) = run(frames, |port, identity| {
-                desktop_disk::run("ahci", &mut Sata { port, sectors: identity.sectors })?;
+                desktop(&mut Sata { port, sectors: identity.sectors })?;
                 let mut io = Io { port };
                 if io.read(frames.dma[DATA_C])? != 0 {
                     return Err("reference_read_failed");

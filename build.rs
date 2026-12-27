@@ -330,6 +330,7 @@ fn main() {
         name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT" && name != "CARGO_FEATURE_DESKTOP_AP_STALL"
             && name != "CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE" && name != "CARGO_FEATURE_E1000E_DESKTOP_SMOKE"
             && name != "CARGO_FEATURE_NVME_DESKTOP_SMOKE" && name != "CARGO_FEATURE_AHCI_DESKTOP_SMOKE"
+            && name != "CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE"
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");
@@ -359,10 +360,12 @@ fn main() {
     if usb_vtd || usb_amd {
         println!("cargo::rustc-cfg=xhci_translated");
     }
-    // The desktop with its files on a disk behind VT-d (ADR-0434).
-    let nvme_desktop = env::var_os("CARGO_FEATURE_NVME_DESKTOP_SMOKE").is_some();
-    let ahci_desktop = env::var_os("CARGO_FEATURE_AHCI_DESKTOP_SMOKE").is_some();
-    println!("cargo::rustc-check-cfg=cfg(nvme_desktop, ahci_desktop, desktop_device)");
+    // The desktop with its files on a disk behind VT-d (ADR-0434), or with all of its devices, each in a domain of its own (ADR-0435).
+    let protected = env::var_os("CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE").is_some();
+    let nvme_alone = env::var_os("CARGO_FEATURE_NVME_DESKTOP_SMOKE").is_some();
+    let ahci_alone = env::var_os("CARGO_FEATURE_AHCI_DESKTOP_SMOKE").is_some();
+    let (nvme_desktop, ahci_desktop) = (nvme_alone || protected, ahci_alone || protected);
+    println!("cargo::rustc-check-cfg=cfg(nvme_desktop, ahci_desktop, desktop_device, protected_desktop)");
     if nvme_desktop {
         println!("cargo::rustc-cfg=nvme_desktop");
     }
@@ -375,12 +378,16 @@ fn main() {
     let nic_amd = env::var_os("CARGO_FEATURE_E1000E_AMDVI_SMOKE").is_some();
     println!("cargo::rustc-check-cfg=cfg(e1000e, net_session, net_link, net_stack)");
     // The desktop over that driver (ADR-0431), and nothing else beside it.
-    let nic_desktop = env::var_os("CARGO_FEATURE_E1000E_DESKTOP_SMOKE").is_some();
+    let nic_alone = env::var_os("CARGO_FEATURE_E1000E_DESKTOP_SMOKE").is_some();
+    let nic_desktop = nic_alone || protected;
     // One device's proof runs the desktop: each owns the remapping unit.
-    let devices = [nic_desktop, audio_desktop, nvme_desktop, ahci_desktop].into_iter().filter(|&on| on).count();
+    let devices = [nic_alone, audio_desktop, nvme_alone, ahci_alone, protected].into_iter().filter(|&on| on).count();
     if devices != 0 {
         assert!(devices == 1 && !flavor, "a desktop with a device behind VT-d must be built alone");
         println!("cargo::rustc-cfg=desktop_device");
+        if protected {
+            println!("cargo::rustc-cfg=protected_desktop");
+        }
     }
     if nic_desktop {
         println!("cargo::rustc-cfg=net_stack");
@@ -396,7 +403,7 @@ fn main() {
     }
     // The VT-d translation proof (ADR-0395): one driver behind the unit.
     println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || nic_vtd || nic_desktop || audio_vtd || audio_desktop || nvme_desktop || ahci_desktop {
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || nic_vtd || nic_desktop || audio_vtd || audio_desktop || protected || nvme_desktop || ahci_desktop {
         println!("cargo::rustc-cfg=vtd_driver_proof");
     }
     // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
@@ -406,7 +413,7 @@ fn main() {
         println!("cargo::rustc-cfg=amdvi_driver_proof");
     }
     println!("cargo::rustc-check-cfg=cfg(wolfaudio_translated)");
-    if audio_vtd || audio_amd || audio_desktop {
+    if audio_vtd || audio_amd || audio_desktop || protected {
         println!("cargo::rustc-cfg=wolfaudio_translated");
     }
     // The AHCI driver core on translated addresses, behind VT-d

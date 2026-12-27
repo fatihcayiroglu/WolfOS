@@ -41,6 +41,8 @@ else ifeq ($(FLAVOR),nvme-desktop)
 FEATURES := --features nvme-desktop-smoke
 else ifeq ($(FLAVOR),ahci-desktop)
 FEATURES := --features ahci-desktop-smoke
+else ifeq ($(FLAVOR),protected-desktop)
+FEATURES := --features protected-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-desktop)
 FEATURES := --features wolfaudio-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-amdvi)
@@ -1014,6 +1016,13 @@ desktop-disk-iommu-smoke:
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-ahci-desktop --max-kib 32
 	python3 scripts/desktop_disk_iommu_smoke.py nvme $(OUT)/wolfos-nvme-desktop.iso
 	python3 scripts/desktop_disk_iommu_smoke.py ahci $(OUT)/wolfos-ahci-desktop.iso
+
+.PHONY: protected-desktop-smoke
+protected-desktop-smoke:
+	$(MAKE) iso FLAVOR=protected-desktop
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_protected_desktop_smoke.py
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-protected-desktop --max-kib 32
+	python3 scripts/protected_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
 
 .PHONY: e1000e-desktop-smoke
 e1000e-desktop-smoke:

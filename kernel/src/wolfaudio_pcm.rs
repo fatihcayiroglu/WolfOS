@@ -10,11 +10,11 @@ pub const FORMAT: u16 = 0x0011; // 48 kHz base, 16-bit, 2 channels.
 /// Four data pages followed by two guard pages. The engine must stop in
 /// the second guard before a wrap. A missed poll is a fault, never a
 /// permission to assume a completion or to touch DMA memory.
-#[cfg(any(test, wolfaudio_translated))]
+#[cfg(any(test, all(wolfaudio_translated, not(protected_desktop))))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowStep { Pending, Guard, Fault }
 
-#[cfg(any(test, wolfaudio_translated))]
+#[cfg(any(test, all(wolfaudio_translated, not(protected_desktop))))]
 #[derive(Clone, Copy)]
 pub struct WindowProgress {
     start: u32,
@@ -22,7 +22,7 @@ pub struct WindowProgress {
     previous: usize,
 }
 
-#[cfg(any(test, wolfaudio_translated))]
+#[cfg(any(test, all(wolfaudio_translated, not(protected_desktop))))]
 impl WindowProgress {
     pub const ENTRIES: usize = 6;
     pub const DATA_BYTES: usize = PAGE_BYTES * 4;

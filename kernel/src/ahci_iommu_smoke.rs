@@ -9,18 +9,23 @@
 
 use crate::ahci_driver_smoke::{ABAR, ABAR_SLOT};
 pub(crate) use crate::ahci_driver_smoke::translated::{
-    CLASS, Evidence, READ_TARGET, REVOKED, ROLE_ACCESS, check_read, report,
-    run_translated as run,
+    CLASS, READ_TARGET, REVOKED, ROLE_ACCESS, check_read, report,
 };
+#[cfg(not(protected_desktop))]
+pub(crate) use crate::ahci_driver_smoke::translated::{Evidence, run_translated as run};
+#[cfg(protected_desktop)]
+pub(crate) use crate::ahci_driver_smoke::translated::serve;
 /// Stopping bus mastering is all that is left: the driver stops the port.
 pub(crate) use crate::ahci_driver_smoke::{
     COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, FRAMES, Frames, PCI_COMMAND, quiesce,
 };
 
+#[cfg(not(protected_desktop))]
 pub(crate) const TAG: &str = "AHCI";
 pub(crate) const NAME: &str = "ahci";
 const PAGE: u64 = 4096;
 /// The remapping unit's register page, right after ABAR's.
+#[cfg(not(protected_desktop))]
 pub(crate) const IOMMU_SLOT: u64 = ABAR_SLOT + PAGE;
 
 /// ABAR's first page, by (slot, physical address): a 32-bit memory BAR,

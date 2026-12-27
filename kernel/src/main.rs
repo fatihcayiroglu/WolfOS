@@ -405,7 +405,7 @@ mod wolfaudio_hda;
 mod wolfaudio_hda_smoke;
 #[cfg(any(feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
 mod wolfaudio_pcm;
-#[cfg(any(feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
+#[cfg(any(feature = "wolfaudio-hda-playback-smoke", all(wolfaudio_translated, not(protected_desktop))))]
 mod wolfaudio_mixer;
 #[cfg(all(
     feature = "virtio-net-smoke",
@@ -458,7 +458,7 @@ mod e1000e_smoke;
     feature = "ahci-amdvi-smoke",
     feature = "xhci-smoke",
     feature = "vtd-ir-smoke",
-    wolfaudio_translated,
+    all(wolfaudio_translated, not(protected_desktop)),
     all(feature = "e1000e-iommu-smoke", feature = "qemu-amdvi-smoke")
 )))]
 compile_error!("the e1000e proofs must be built without the other IOMMU and network proofs: each owns its remapping unit, its function's bus mastering and the network device slots");
@@ -600,8 +600,13 @@ compile_error!("ahci-amdvi-smoke must be built without the other AHCI, PCI and I
 #[cfg(amdvi_driver_proof)]
 mod amdvi_driver_proof;
 // The VT-d translation proof shared by the NVMe and AHCI drivers (ADR-0395).
-#[cfg(vtd_driver_proof)]
+#[cfg(all(vtd_driver_proof, not(protected_desktop)))]
 mod vtd_driver_proof;
+#[cfg(vtd_driver_proof)]
+mod vtd_unit;
+// Several drivers behind the one unit, around the desktop (ADR-0435).
+#[cfg(protected_desktop)]
+mod vtd_devices;
 #[cfg(all(
     feature = "ahci-iommu-smoke",
     any(
@@ -2454,10 +2459,13 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         desktop_session::run(boot, &mut wolfos_model::audio_service::NoDevice, &mut wolfos_model::net_service::NoDevice, None);
         // QEMU-only (ADR-0425, ADR-0431, ADR-0434): the same desktop, run by one
         // device's driver while the sealed VT-d proof keeps translation live
-        // around it.
+        // around it, or by several, each in its own domain (ADR-0435).
         #[cfg(desktop_device)]
         {
             desktop_session::prepare(boot);
+            #[cfg(protected_desktop)]
+            vtd_devices::run(hhdm.offset, entries);
+            #[cfg(not(protected_desktop))]
             if !vtd_driver_proof::verify(hhdm.offset, entries) {
                 serial::write_fmt(format_args!("WOLFOS_{}_IOMMU_TEST_FAILED\n", vtd_driver_proof::TAG));
             }

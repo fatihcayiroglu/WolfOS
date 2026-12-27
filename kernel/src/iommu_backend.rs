@@ -291,7 +291,7 @@ pub const VTD_GSTS_ROOT_TABLE_SET: u32 = 1 << 30;
 /// VT-d Global Command TE: written to request translation enable;
 /// the matching GSTS TE bit is the readback. (Same encoding the
 /// VT-d QEMU smoke writes after publishing the root table.)
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 pub const VTD_GCMD_TRANSLATION_ENABLE: u32 = 1 << 31;
 /// AMD-Vi Control IommuEn: firmware left the unit switched on.
 pub const AMDVI_CONTROL_IOMMU_ENABLE: u64 = 1;
@@ -2014,7 +2014,9 @@ mod vtd_ir_runtime;
 #[cfg(any(feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
 #[cfg(feature = "qemu-iommu-smoke")]
-pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, attach_vtd_domain_queued};
+pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte};
+#[cfg(any(feature = "qemu-iommu-smoke", protected_desktop))]
+pub use vtd_ir_runtime::attach_vtd_domain_queued;
 #[cfg(any(feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub use vtd_ir_runtime::VTD_IR_TABLE_ENTRIES;
 #[cfg(test)]
@@ -2066,7 +2068,7 @@ pub fn revoke_vtd_root_table_verified(owner: &mut VtdUnitOwner) {
 /// VT-d Global Status QIES: queued invalidation is enabled. While it
 /// is set, register-based invalidation must not be used, so the
 /// register-based domain flush below refuses the unit.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 pub const VTD_GSTS_QUEUED_INVALIDATION: u32 = 1 << 26;
 /// VT-d Capability ND (bits 2:0): the unit supports
 /// `2^(4 + 2*ND)` domain ids; 7 is reserved.
@@ -2075,32 +2077,32 @@ const VTD_CAP_ND_MASK: u64 = 0b111;
 /// VT-d Extended Capability IRO (bits 17:8): offset of the IOTLB
 /// register set in 16-byte units. IVA is the first quadword, the
 /// IOTLB invalidate register the second.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_ECAP_IRO_SHIFT: u32 = 8;
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_ECAP_IRO_MASK: u64 = 0x3ff;
 /// Smallest IOTLB-register offset accepted: an IRO that would place
 /// the IOTLB register over the architected VERSION..FSTS block is a
 /// corrupt capability, not a register.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_MIN_OFFSET: u64 = 0x48;
 /// IOTLB register IVT (bit 63): set to start an invalidation,
 /// hardware clears it on completion.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_INVALIDATE: u64 = 1 << 63;
 /// IOTLB register IIRG (bits 61:60) = 10b, domain-selective.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
 /// IOTLB register IAIG (bits 58:57): actual granularity reported by
 /// hardware on completion. 00b means the request was not performed.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_ACTUAL_MASK: u64 = 3 << 57;
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_ACTUAL_GLOBAL: u64 = 1 << 57;
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_ACTUAL_DOMAIN: u64 = 2 << 57;
 /// IOTLB register DID (bits 47:32).
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_DID_SHIFT: u32 = 32;
 /// Capability DWD (bit 54) and DRD (bit 55): the unit can drain pending
 /// DMA writes / reads as part of an IOTLB invalidation. Bit positions
@@ -2116,9 +2118,9 @@ const VTD_CAP_DRAIN_READ: u64 = 1 << 55;
 /// / reads before reporting the invalidation complete. Linux v6.12
 /// (DMA_TLB_WRITE_DRAIN / READ_DRAIN) and FreeBSD 14.1 (DMAR_IOTLB_DW /
 /// DR) agree. Set only when the matching capability bit is set (ADR-0155).
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_DRAIN_WRITE: u64 = 1 << 48;
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 const VTD_IOTLB_DRAIN_READ: u64 = 1 << 49;
 
 /// Which pending DMA the unit drained as part of an IOTLB invalidation
@@ -2138,6 +2140,7 @@ pub struct VtdDmaDrain {
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub enum VtdIotlbGranularity {
     Domain,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
     Global,
 }
 
@@ -2227,7 +2230,7 @@ impl VtdDomainIotlbFlushed {
 /// GSTS must show the unit translating with a root table and
 /// register-based invalidation available: TES and RTPS set, QIES
 /// clear.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 fn vtd_require_register_invalidation(gsts: u32) -> Result<(), IommuError> {
     if gsts == u32::MAX {
         return Err(IommuError::UnresponsiveRegisters);
@@ -2257,7 +2260,7 @@ fn vtd_require_register_invalidation(gsts: u32) -> Result<(), IommuError> {
 /// 61:60, IAIG 58:57, DID 47:32 (cross-checked against QEMU 8.2.2
 /// `intel_iommu_internal.h`, kept in the project reference set).
 /// Draining (DR/DW) is not requested; see ADR-0140.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
@@ -2343,7 +2346,7 @@ fn vtd_flush_preflight(
 /// write: CAP.ND bounds the domain id, ECAP.IRO places the IOTLB
 /// register past the architectural minimum, and no IOTLB invalidation
 /// is already in flight. Returns CAP and the IOTLB register offset.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 fn vtd_iotlb_ready<R: IommuUnitRegisters>(
     regs: &mut R,
     domain_id: u16,
@@ -2378,7 +2381,7 @@ fn vtd_cap_bounds_domain<R: IommuUnitRegisters>(regs: &mut R, domain_id: u16) ->
 /// Issue one domain-selective IOTLB invalidation (with the DR/DW drain
 /// CAP allows, ADR-0155) and poll it to completion. Refuses a poll
 /// timeout and an actual granularity other than domain or global.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 fn vtd_domain_iotlb_issue<R: IommuUnitRegisters>(
     regs: &mut R,
     cap: u64,
@@ -2797,7 +2800,7 @@ pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
 /// write: owner still live, token minted for this owner at the
 /// current generation, RTADDR still reads the token's table, and
 /// GSTS shows only RTPS. Returns the fresh before-snapshot.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 fn vtd_recheck_root<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     token: &VtdRootTableVerified,
@@ -2827,7 +2830,7 @@ fn vtd_recheck_root<R: IommuUnitRegisters>(
 /// transition. GSTS showing only RTPS means TE is the only
 /// persistent command bit in play, so writing TE alone preserves
 /// state exactly.
-#[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", all(vtd_driver_proof, not(protected_desktop))))]
 pub fn enable_vtd_unit_os_after_root_verified<R: IommuUnitRegisters>(
     owner: &mut VtdUnitOwner,
     regs: &mut R,

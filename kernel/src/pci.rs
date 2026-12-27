@@ -164,13 +164,22 @@ pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
     found
 }
 
-/// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
-/// None if absent or if more than one is present.
-#[cfg(any(vtd_driver_proof, amdvi_driver_proof))]
 /// Clear bus mastering on every bus-0 function except `keep`. Returns how
 /// many had it on. Bridges would put functions out of reach of this scan,
 /// so one is refused rather than skipped.
+#[cfg(all(any(vtd_driver_proof, amdvi_driver_proof), not(protected_desktop)))]
 pub(crate) fn qemu_quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, &'static str> {
+    quiesce_bus_masters(Some(keep))
+}
+
+/// The same for every bus-0 function.
+#[cfg(protected_desktop)]
+pub(crate) fn qemu_quiesce_bus_masters() -> Result<usize, &'static str> {
+    quiesce_bus_masters(None)
+}
+
+#[cfg(any(vtd_driver_proof, amdvi_driver_proof))]
+fn quiesce_bus_masters(keep: Option<PciAddress>) -> Result<usize, &'static str> {
     const BUS_MASTER: u16 = 1 << 2;
     const BRIDGE_CLASS: u32 = 0x06_04;
     let mut cleared = 0;
@@ -197,7 +206,7 @@ pub(crate) fn qemu_quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, 
             if config_read_u32(address, 0x08) >> 16 == BRIDGE_CLASS {
                 return Err("pci_bridge_present");
             }
-            if address == keep {
+            if Some(address) == keep {
                 continue;
             }
             let command = config_read_u32(address, 0x04) as u16;
@@ -213,6 +222,8 @@ pub(crate) fn qemu_quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, 
     Ok(cleared)
 }
 
+/// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
+/// None if absent or if more than one is present.
 #[cfg(any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
 pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
     qemu_single_function_on_bus0(0x11e8_1234)
