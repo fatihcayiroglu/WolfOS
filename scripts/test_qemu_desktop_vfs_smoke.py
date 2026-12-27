@@ -17,8 +17,8 @@ class ArchiveListingEvidenceTests(unittest.TestCase):
         names = ["hello", "fault", "count", "spin", "reader", "note", "paint",
                  "heap", "pingd", "ping", "cinfo", "ls", "plot", "rinfo",
                  "board", "peek", "cube", "simd", "gallery"]
-        self.assertEqual(apps_ls_calls(builtin_programs(manifest(names))), 257)
-        self.assertEqual(apps_ls_calls(builtin_programs(manifest(names + ["audiocheck"]))), 274)
+        self.assertEqual(apps_ls_calls(builtin_programs(manifest(names))), 258)
+        self.assertEqual(apps_ls_calls(builtin_programs(manifest(names + ["audiocheck"]))), 275)
         # The live source oracle follows future manifest changes rather
         # than accepting arbitrary syscall counts from QEMU.
         actual = builtin_programs(PROGRAM_SOURCE.read_text())
@@ -29,12 +29,12 @@ class ArchiveListingEvidenceTests(unittest.TestCase):
         # Eight 32-byte filenames + their newlines need two LIST pages
         # (7 * 33 fits in 256); each row prints 35 bytes.
         names = [f"{i:028d}" for i in range(8)]
-        self.assertEqual(apps_ls_calls(names), 14 + 8 * 35 + 19 + 2 + 1 + 1)
+        self.assertEqual(apps_ls_calls(names), 14 + 8 * 35 + 19 + 2 + 1 + 1 + 1)
         # Exactly 256 bytes fills one LIST page, not two.
         exact = [f"{i:027d}" for i in range(8)]
-        self.assertEqual(apps_ls_calls(exact), 14 + 8 * 34 + 19 + 1 + 1 + 1)
+        self.assertEqual(apps_ls_calls(exact), 14 + 8 * 34 + 19 + 1 + 1 + 1 + 1)
         # Ninth entry spills to a second page.
-        self.assertEqual(apps_ls_calls(exact + ["z" * 27]), 14 + 9 * 34 + 19 + 2 + 1 + 1)
+        self.assertEqual(apps_ls_calls(exact + ["z" * 27]), 14 + 9 * 34 + 19 + 2 + 1 + 1 + 1)
 
     def test_manifest_parser_fails_closed(self):
         for bad in ("", manifest([]), manifest(["ls"], 2), manifest(["ls", "ls"]),
