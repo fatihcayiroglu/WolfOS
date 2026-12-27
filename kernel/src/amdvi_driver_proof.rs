@@ -82,7 +82,7 @@ use crate::ahci_iommu_smoke as driver;
 use crate::nvme_iommu_smoke as driver;
 #[cfg(feature = "e1000e-amdvi-smoke")]
 use crate::e1000e_smoke as driver;
-#[cfg(feature = "usb-audio-amdvi-smoke")]
+#[cfg(any(feature = "usb-audio-amdvi-smoke", feature = "bluetooth-amdvi-smoke"))]
 use crate::xhci_smoke::translated as driver;
 #[cfg(feature = "wolfaudio-hda-amdvi-smoke")]
 use crate::wolfaudio_hda_smoke::translated as driver;

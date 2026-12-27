@@ -432,8 +432,10 @@ mod dhcp;
 mod tcp;
 #[cfg(net_session)]
 mod dns;
-#[cfg(net_session)]
+#[cfg(any(net_session, bluetooth))]
 mod entropy;
+#[cfg(any(net_session, bluetooth))]
+mod entropy_seed;
 #[cfg(net_session)]
 mod dns_wire;
 #[cfg(net_session)]
@@ -683,8 +685,9 @@ mod nvme_update_smoke;
         feature = "nvme-amdvi-smoke",
         feature = "ahci-iommu-smoke",
         feature = "ahci-amdvi-smoke",
-        all(feature = "usb-audio-iommu-smoke", feature = "qemu-amdvi-smoke"),
-        all(feature = "qemu-amdvi-smoke", not(feature = "usb-audio-amdvi-smoke"))
+        all(any(feature = "usb-audio-iommu-smoke", feature = "bluetooth-iommu-smoke"), feature = "qemu-amdvi-smoke"),
+        all(bluetooth, feature = "usb-audio-smoke"),
+        all(feature = "qemu-amdvi-smoke", not(any(feature = "usb-audio-amdvi-smoke", feature = "bluetooth-amdvi-smoke")))
     )
 ))]
 compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings live at untranslated physical addresses");
@@ -2357,12 +2360,12 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_E1000E_TEST_FAILED");
         halt_forever();
     }
-    #[cfg(feature = "usb-audio-iommu-smoke")]
+    #[cfg(any(feature = "usb-audio-iommu-smoke", feature = "bluetooth-iommu-smoke"))]
     if !vtd_driver_proof::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_XHCI_TEST_FAILED");
         halt_forever();
     }
-    #[cfg(feature = "usb-audio-amdvi-smoke")]
+    #[cfg(any(feature = "usb-audio-amdvi-smoke", feature = "bluetooth-amdvi-smoke"))]
     if !amdvi_driver_proof::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_XHCI_TEST_FAILED");
         halt_forever();

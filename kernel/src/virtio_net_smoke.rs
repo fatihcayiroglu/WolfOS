@@ -636,7 +636,7 @@ pub fn verify(
     }
     // Seeded before the device is touched: without a working CPU source
     // the proof stops here, with nothing to undo.
-    let mut random = match session::seed() {
+    let mut random = match crate::entropy_seed::seed() {
         Ok(random) => random,
         Err(reason) => return fail(reason),
     };

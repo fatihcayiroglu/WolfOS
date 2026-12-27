@@ -237,6 +237,10 @@ usb-audio-smoke = ["xhci-smoke"]
 # VT-d or AMD-Vi (ADR-0427).
 usb-audio-iommu-smoke = ["usb-audio-smoke"]
 usb-audio-amdvi-smoke = ["usb-audio-smoke", "qemu-amdvi-smoke"]
+# QEMU-only: a USB Bluetooth controller and the Low Energy host, behind VT-d
+# or AMD-Vi (ADR-0430).
+bluetooth-iommu-smoke = ["xhci-smoke"]
+bluetooth-amdvi-smoke = ["xhci-smoke", "qemu-amdvi-smoke"]
 # QEMU-only: the Intel 82574L Ethernet driver and the network session, behind
 # VT-d or AMD-Vi (ADR-0428).
 e1000e-iommu-smoke = ["smoke-exit"]

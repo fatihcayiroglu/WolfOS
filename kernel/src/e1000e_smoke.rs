@@ -345,7 +345,7 @@ pub(crate) fn run(
     controller_was_enabled: &mut bool,
     probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
 ) -> Result<Evidence, &'static str> {
-    let mut random = session::seed()?;
+    let mut random = crate::entropy_seed::seed()?;
     let reason = e1000e::Error::reason;
     *controller_was_enabled = Regs.read(e1000e::RCTL) & 2 != 0 || Regs.read(e1000e::TCTL) & 2 != 0;
     e1000e::reset(&mut Regs).map_err(reason)?;

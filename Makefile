@@ -195,6 +195,10 @@ else ifeq ($(FLAVOR),usb-audio-iommu)
 FEATURES := --features usb-audio-iommu-smoke
 else ifeq ($(FLAVOR),usb-audio-amdvi)
 FEATURES := --features usb-audio-amdvi-smoke
+else ifeq ($(FLAVOR),bluetooth-iommu)
+FEATURES := --features bluetooth-iommu-smoke
+else ifeq ($(FLAVOR),bluetooth-amdvi)
+FEATURES := --features bluetooth-amdvi-smoke
 else ifeq ($(FLAVOR),usb-audio)
 FEATURES := --features usb-audio-smoke
 else ifeq ($(FLAVOR),ahci-driver)
@@ -1005,6 +1009,14 @@ usb-audio-iommu-smoke:
 	$(MAKE) iso FLAVOR=usb-audio-amdvi
 	python3 scripts/usb_audio_iommu_smoke.py $(OUT)/wolfos-usb-audio-iommu.iso $(OUT)/wolfos-usb-audio-amdvi.iso
 
+# A Bluetooth controller over USB and the Low Energy host (ADR-0430), behind
+# VT-d and AMD-Vi only.
+.PHONY: bluetooth-smoke
+bluetooth-smoke:
+	$(MAKE) iso FLAVOR=bluetooth-iommu
+	$(MAKE) iso FLAVOR=bluetooth-amdvi
+	python3 scripts/bluetooth_smoke.py $(OUT)/wolfos-bluetooth-iommu.iso $(OUT)/wolfos-bluetooth-amdvi.iso
+
 # ADR-0384: the native AHCI driver core on QEMU's ICH9 AHCI.
 ahci-driver-smoke:
 	$(MAKE) iso FLAVOR=ahci-driver
@@ -1582,6 +1594,8 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_xhci_hub_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_usb_audio_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_usb_audio_iommu_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_usbredir_device.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_bluetooth_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_e1000e_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_vtd_ir_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_driver_admission_evidence.py' -v

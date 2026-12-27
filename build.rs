@@ -347,7 +347,14 @@ fn main() {
     // or AMD-Vi (ADR-0427).
     let usb_vtd = env::var_os("CARGO_FEATURE_USB_AUDIO_IOMMU_SMOKE").is_some();
     let usb_amd = env::var_os("CARGO_FEATURE_USB_AUDIO_AMDVI_SMOKE").is_some();
-    println!("cargo::rustc-check-cfg=cfg(xhci_translated)");
+    // A Bluetooth controller on the same driver, only translated (ADR-0430).
+    let bluetooth_vtd = env::var_os("CARGO_FEATURE_BLUETOOTH_IOMMU_SMOKE").is_some();
+    let bluetooth_amd = env::var_os("CARGO_FEATURE_BLUETOOTH_AMDVI_SMOKE").is_some();
+    let (usb_vtd, usb_amd) = (usb_vtd || bluetooth_vtd, usb_amd || bluetooth_amd);
+    println!("cargo::rustc-check-cfg=cfg(xhci_translated, bluetooth)");
+    if bluetooth_vtd || bluetooth_amd {
+        println!("cargo::rustc-cfg=bluetooth");
+    }
     if usb_vtd || usb_amd {
         println!("cargo::rustc-cfg=xhci_translated");
     }

@@ -21,11 +21,12 @@ const LANES: usize = 3;
 /// Each lane's transfer ring, then its packets' pages: first and count.
 const RINGS: [usize; LANES] = [AUDIO, AUDIO + 1, AUDIO + 2];
 const PACKETS: [(usize, usize); LANES] = [(AUDIO + 4, 4), (AUDIO + 8, 4), (AUDIO + 3, 1)];
-/// The pages only the device writes: capture's, first and end, and feedback's.
+/// The pages only the device writes: the capture's and the feedback's.
 #[cfg(xhci_translated)]
-pub(super) const CAPTURE_PACKETS: (usize, usize) = (PACKETS[RECORD].0, PACKETS[RECORD].0 + PACKETS[RECORD].1);
-#[cfg(xhci_translated)]
-pub(super) const FEEDBACK_PACKETS: usize = PACKETS[FEEDBACK].0;
+pub(super) const fn written(role: usize) -> bool {
+    let (capture, count) = PACKETS[RECORD];
+    role >= capture && role < capture + count || role == PACKETS[FEEDBACK].0
+}
 /// Transfers queued ahead: 32 ms, or what fits a ring of one page.
 const AHEAD_MS: usize = 32;
 const MOST: usize = 248;
