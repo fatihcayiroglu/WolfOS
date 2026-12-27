@@ -429,6 +429,7 @@ desktop-session-smoke:
 	# The desktop runs on the 128 KiB boot stack (ADR-0145, ADR-0333).
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_vfs_smoke.py
 	python3 scripts/qemu_desktop_vfs_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_packages_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_wolfaudio_desktop_smoke.py $(OUT)/wolfos-normal.iso
@@ -1507,6 +1508,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_session_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_vfs_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_smp_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_disk_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
