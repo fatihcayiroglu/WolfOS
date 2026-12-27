@@ -275,6 +275,8 @@ mod desktop_session;
 // Its screens' sizes, and a second screen (ADR-0436).
 #[cfg(wolfos_desktop)]
 mod desktop_screens;
+#[cfg(wolfos_desktop)]
+mod start_medium;
 // Application packages for the desktop (ADR-0417).
 #[cfg(wolfos_desktop)]
 mod wolfpkg;
@@ -2458,6 +2460,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             pci: pci_summary,
             power,
             hhdm: hhdm.offset,
+            medium: start_medium::find(),
         };
         #[cfg(not(desktop_device))]
         let adapters = boot.adapters();

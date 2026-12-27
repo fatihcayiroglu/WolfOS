@@ -637,7 +637,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, CORES, CoreState, CoreTicks, Facts, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
+    use super::desktop_shell::{Action, CORES, CoreState, CoreTicks, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
@@ -652,6 +652,7 @@ pub mod desk {
     use wolfos_model::civil_time::{local, Civil};
     use wolfos_model::display_layout::{self, Arrangement};
     use wolfos_model::display_viewport::{self, Viewport};
+    use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
@@ -1176,8 +1177,12 @@ pub mod desk {
     }
 
     /// WolfFS as WolfShell's file commands use it.
+    fn installed(state: system_disk::State) -> Installed {
+        Installed { active: state.active, previous: state.previous }
+    }
+
     /// WolfFiles' volume, and a blank persistent disk waiting for
-    /// `disk format` (ADR-0342).
+    /// `disk format` (ADR-0342) or `disk install` (ADR-0437).
     struct ShellVolume<'f>(&'f mut Files<'static>, &'f mut Option<&'static mut dyn wolf_files::Disk>);
 
     impl ShellVolume<'_> {
@@ -1288,7 +1293,36 @@ pub mod desk {
                 persistent: self.0.on_disk(),
                 kib: self.0.capacity_kib(),
                 spare_sectors: self.1.as_ref().map(|disk| disk.blocks()),
+                system: self.0.system().map(|state| match state {
+                    Ok(state) => Ok(installed(state)),
+                    Err(why) => Err(wolf_files::system_error_name(wolf_files::SystemError::Disk(why))),
+                }),
             }
+        }
+        fn install_system(&mut self) -> Result<u64, &'static [u8]> {
+            let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;
+            match self.0.install(disk) {
+                Ok(()) => Ok(self.0.capacity_kib()),
+                Err((disk, why)) => {
+                    *self.1 = Some(disk);
+                    Err(wolf_files::system_error_name(why))
+                }
+            }
+        }
+        fn update_system(&mut self) -> Result<Installed, &'static [u8]> {
+            self.0.update_system().map(installed).map_err(wolf_files::system_error_name)
+        }
+        fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
+            self.0.rollback_system().map(installed).map_err(wolf_files::system_error_name)
+        }
+        fn check_system(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
+            let Some(state) = self.0.system() else { return Ok(()) };
+            let name = |why| wolf_files::system_error_name(wolf_files::SystemError::Disk(why));
+            let state = state.map_err(name)?;
+            for slot in [state.active, state.active.other()].into_iter().take(1 + usize::from(state.previous)) {
+                each(slot, self.0.kernel_intact(&state, slot).map_err(name)?);
+            }
+            Ok(())
         }
         fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
             let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;

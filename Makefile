@@ -406,6 +406,7 @@ iso: limine/limine kernel
 	cp boot/limine.conf $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine.conf
 	cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin $(OUT)/iso-root-$(FLAVOR)/boot/limine/
 	cp limine/BOOTX64.EFI $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT/
+	python3 scripts/limine_bios_stages.py limine/limine-bios-hdd.h $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine-bios-hdd.bin
 	xorriso -as mkisofs -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image --protective-msdos-label -o $(OUT)/wolfos-$(FLAVOR).iso $(OUT)/iso-root-$(FLAVOR)
 	./limine/limine bios-install $(OUT)/wolfos-$(FLAVOR).iso
 
@@ -470,6 +471,10 @@ desktop-session-smoke:
 	# Its size at run time, up to 8K, and a second screen (ADR-0436).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_screens_smoke.py
 	python3 scripts/qemu_desktop_screens_smoke.py $(OUT)/wolfos-normal.iso
+	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_limine_bios_stages.py
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py
+	python3 scripts/qemu_desktop_install_smoke.py $(OUT)/wolfos-normal.iso --iso-root $(OUT)/iso-root-normal
 
 # The same session with no network adapter in the machine (ADR-0391).
 .PHONY: desktop-offline-smoke
@@ -1532,7 +1537,7 @@ test:
 	$(OUT)/wolf_settings_tests
 	rustc --edition=2024 --test kernel/src/launcher.rs -o $(OUT)/launcher_tests
 	$(OUT)/launcher_tests
-	rustc --edition=2024 --test kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
 	$(OUT)/wolf_files_tests --skip wolffs::
 	rustc --edition=2024 --test kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
 	$(OUT)/wolf_editor_tests --skip unicode_width::

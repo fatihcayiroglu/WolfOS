@@ -45,6 +45,9 @@ mod boot_image_check;
 #[path = "boot_slots.rs"]
 mod boot_slots;
 
+use wolfos_model::gpt::{self, Header, guid, read_header, u64_at};
+pub use wolfos_model::gpt::{BlockDevice, DATA_TYPE, Extent, GptError, IoError};
+
 use crate::boot_image_check::{
     ImageKey, MANIFEST_BYTES, Measure, SignatureCheck, SignedImage, SlotEvidence,
     TRUSTED_IMAGE_KEYS,
@@ -55,33 +58,6 @@ use crate::boot_slots::{self as slots, Decision, RECORD_BYTES, Record};
 use crate::boot_image_check::{self as image_check, ImageRefusal, Measurement, SystemImageManifest};
 #[cfg(any(test, feature = "nvme-update-smoke"))]
 use crate::boot_slots::{Manifest, PolicyError, Slot, SlotState};
-
-pub trait BlockDevice {
-    /// Bytes per block: 512 or 4096.
-    fn block_size(&self) -> usize;
-    fn blocks(&self) -> u64;
-    /// Read exactly one block.
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError>;
-    /// Write exactly one block.
-    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError>;
-    /// Persist all prior successful writes before permitting later writes
-    /// to publish any references to them. No default no-op on real disks.
-    fn flush(&mut self) -> Result<(), IoError>;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IoError;
-
-/// A GUID as stored on disk: the first three fields little-endian.
-pub const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
-    let a = a.to_le_bytes();
-    let b = b.to_le_bytes();
-    let c = c.to_le_bytes();
-    [
-        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6],
-        d[7],
-    ]
-}
 
 /// 5a3c1e70-9b2d-4f61-8e47-1d0c6a2b9f30
 pub const RECORD_TYPE: [u8; 16] = guid(
@@ -104,76 +80,12 @@ pub const SLOT_B_TYPE: [u8; 16] = guid(
     0x4f61,
     [0x8e, 0x47, 0x1d, 0x0c, 0x6a, 0x2b, 0x9f, 0x32],
 );
-/// 5a3c1e70-9b2d-4f61-8e47-1d0c6a2b9f33
-pub const DATA_TYPE: [u8; 16] = guid(
-    0x5a3c_1e70,
-    0x9b2d,
-    0x4f61,
-    [0x8e, 0x47, 0x1d, 0x0c, 0x6a, 0x2b, 0x9f, 0x33],
-);
 
-const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
-const GPT_REVISION: u32 = 0x0001_0000;
-const GPT_HEADER_MIN: usize = 92;
-const MAX_ENTRIES: u32 = 1024;
 const SLOT_MAGIC: [u8; 4] = *b"WSIS";
 const SLOT_FORMAT: u8 = 1;
 const SLOT_MANIFEST_AT: usize = 8;
 const SLOT_SIGNATURE_AT: usize = SLOT_MANIFEST_AT + MANIFEST_BYTES;
 pub const SLOT_HEADER_BYTES: usize = SLOT_SIGNATURE_AT + 64;
-
-/// CRC-32 (IEEE, as `boot_slots::crc32`), fed in pieces.
-#[derive(Clone, Copy)]
-struct Crc32(u32);
-
-impl Crc32 {
-    const fn new() -> Self {
-        Self(!0)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (self.0 & 1).wrapping_neg();
-                self.0 = (self.0 >> 1) ^ (0xedb8_8320 & mask);
-            }
-        }
-    }
-
-    const fn finish(self) -> u32 {
-        !self.0
-    }
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    let mut word = [0u8; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(word)
-}
-
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    let mut word = [0u8; 8];
-    word.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(word)
-}
-
-/// Inclusive block range of a partition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Extent {
-    pub first: u64,
-    pub last: u64,
-}
-
-impl Extent {
-    pub const fn blocks(&self) -> u64 {
-        self.last - self.first + 1
-    }
-
-    const fn overlaps(&self, other: &Extent) -> bool {
-        self.first <= other.last && other.first <= self.last
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -181,21 +93,6 @@ pub struct Layout {
     pub slots: [Extent; 2],
     /// The optional user data partition.
     pub data: Option<Extent>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GptError {
-    Io,
-    BlockSize,
-    ProtectiveMbr,
-    Signature,
-    Revision,
-    HeaderSize,
-    HeaderCrc,
-    Location,
-    Bounds,
-    EntryShape,
-    EntriesCrc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,15 +115,6 @@ pub enum VolumeError {
     Scratch,
 }
 
-struct Header {
-    first_usable: u64,
-    last_usable: u64,
-    entries_lba: u64,
-    entries: u32,
-    entry_size: u32,
-    entries_crc: u32,
-}
-
 fn check_block_size(dev: &impl BlockDevice, scratch: &[u8]) -> Result<usize, VolumeError> {
     let size = dev.block_size();
     if size != 512 && size != 4096 {
@@ -241,139 +129,26 @@ fn check_block_size(dev: &impl BlockDevice, scratch: &[u8]) -> Result<usize, Vol
     Ok(size)
 }
 
-fn read_header(
-    dev: &mut impl BlockDevice,
-    scratch: &mut [u8],
-    at: u64,
-) -> Result<Header, GptError> {
-    let size = dev.block_size();
-    let block = &mut scratch[..size];
-    dev.read(at, block).map_err(|_| GptError::Io)?;
-    if block[0..8] != GPT_SIGNATURE {
-        return Err(GptError::Signature);
-    }
-    if u32_at(block, 8) != GPT_REVISION {
-        return Err(GptError::Revision);
-    }
-    let header_size = u32_at(block, 12) as usize;
-    if !(GPT_HEADER_MIN..=size).contains(&header_size) {
-        return Err(GptError::HeaderSize);
-    }
-    let stored = u32_at(block, 16);
-    let mut crc = Crc32::new();
-    crc.update(&block[..16]);
-    crc.update(&[0; 4]);
-    crc.update(&block[20..header_size]);
-    if crc.finish() != stored {
-        return Err(GptError::HeaderCrc);
-    }
-    if u64_at(block, 24) != at {
-        return Err(GptError::Location);
-    }
-    let header = Header {
-        first_usable: u64_at(block, 40),
-        last_usable: u64_at(block, 48),
-        entries_lba: u64_at(block, 72),
-        entries: u32_at(block, 80),
-        entry_size: u32_at(block, 84),
-        entries_crc: u32_at(block, 88),
-    };
-    let entry_size = header.entry_size as usize;
-    if entry_size < 128 || !entry_size.is_power_of_two() || size % entry_size != 0 {
-        return Err(GptError::EntryShape);
-    }
-    if header.entries == 0 || header.entries > MAX_ENTRIES {
-        return Err(GptError::EntryShape);
-    }
-    let blocks = dev.blocks();
-    let array_bytes = u64::from(header.entries) * entry_size as u64;
-    let array_blocks = array_bytes.div_ceil(size as u64);
-    let array = Extent {
-        first: header.entries_lba,
-        last: header
-            .entries_lba
-            .checked_add(array_blocks - 1)
-            .ok_or(GptError::Bounds)?,
-    };
-    let usable = Extent {
-        first: header.first_usable,
-        last: header.last_usable,
-    };
-    if header.first_usable < 2
-        || header.first_usable > header.last_usable
-        || header.last_usable >= blocks.saturating_sub(1)
-        || array.first < 1
-        || array.last >= blocks
-        || array.overlaps(&usable)
-        || (array.first..=array.last).contains(&at)
-    {
-        return Err(GptError::Bounds);
-    }
-    Ok(header)
-}
-
 fn read_layout(
     dev: &mut impl BlockDevice,
     scratch: &mut [u8],
     header: &Header,
 ) -> Result<Layout, VolumeError> {
-    let size = dev.block_size();
-    let entry_size = header.entry_size as usize;
-    let per_block = size / entry_size;
     let mut found: [Option<Extent>; 4] = [None; 4];
-    let mut crc = Crc32::new();
-    let mut seen = 0u32;
-    let mut lba = header.entries_lba;
-    let usable = Extent {
-        first: header.first_usable,
-        last: header.last_usable,
-    };
-    while seen < header.entries {
-        let block = &mut scratch[..size];
-        dev.read(lba, block).map_err(|_| VolumeError::NoGpt {
-            primary: GptError::Io,
-            backup: GptError::Io,
-        })?;
-        for index in 0..per_block {
-            if seen == header.entries {
-                break;
-            }
-            let entry = &block[index * entry_size..(index + 1) * entry_size];
-            crc.update(entry);
-            seen += 1;
-            let which = if entry[0..16] == RECORD_TYPE {
-                0
-            } else if entry[0..16] == SLOT_A_TYPE {
-                1
-            } else if entry[0..16] == SLOT_B_TYPE {
-                2
-            } else if entry[0..16] == DATA_TYPE {
-                3
-            } else {
-                continue;
-            };
-            let extent = Extent {
-                first: u64_at(entry, 32),
-                last: u64_at(entry, 40),
-            };
-            if extent.first > extent.last
-                || extent.first < usable.first
-                || extent.last > usable.last
-            {
-                return Err(VolumeError::PartitionBounds);
-            }
-            if found[which].replace(extent).is_some() {
-                return Err(VolumeError::PartitionDuplicate);
-            }
+    let entries = gpt::each_entry(dev, scratch, header, |entry| {
+        let kinds = [RECORD_TYPE, SLOT_A_TYPE, SLOT_B_TYPE, DATA_TYPE];
+        let Some(which) = kinds.iter().position(|kind| *kind == entry.kind) else {
+            return Ok(());
+        };
+        if !entry.usable {
+            return Err(VolumeError::PartitionBounds);
         }
-        lba += 1;
-    }
-    if crc.finish() != header.entries_crc {
-        return Err(VolumeError::NoGpt {
-            primary: GptError::EntriesCrc,
-            backup: GptError::EntriesCrc,
-        });
-    }
+        if found[which].replace(entry.extent).is_some() {
+            return Err(VolumeError::PartitionDuplicate);
+        }
+        Ok(())
+    });
+    entries.map_err(|why| VolumeError::NoGpt { primary: why, backup: why })??;
     let [Some(record), Some(a), Some(b), data] = found else {
         return Err(VolumeError::PartitionMissing);
     };
@@ -394,10 +169,7 @@ fn read_layout(
 pub fn find_layout(dev: &mut impl BlockDevice, scratch: &mut [u8]) -> Result<Layout, VolumeError> {
     let size = check_block_size(dev, scratch)?;
     let block = &mut scratch[..size];
-    let mbr_ok = dev.read(0, block).is_ok()
-        && block[510] == 0x55
-        && block[511] == 0xaa
-        && (0..4).any(|entry| block[446 + entry * 16 + 4] == 0xee);
+    let mbr_ok = dev.read(0, block).is_ok() && gpt::is_protective(block);
     if !mbr_ok {
         return Err(VolumeError::NoGpt {
             primary: GptError::ProtectiveMbr,
@@ -859,6 +631,7 @@ pub(crate) fn confirm_started_with_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wolfos_model::gpt::{Crc32, GPT_REVISION, GPT_SIGNATURE};
     use crate::boot_image_check::SystemImageManifest;
     use crate::boot_slots::{Manifest, Refusal, Slot, SlotState};
     use ed25519_dalek::{Signer, SigningKey};

@@ -22,6 +22,7 @@ mod shell_command;
 use crate::shell_command;
 use shell_command::Command;
 use wolfos_model::screen_modes;
+use wolfos_model::system_disk::Slot;
 use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
 use wolfos_model::display_viewport::{self, Viewport};
 
@@ -41,7 +42,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"scale auto", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"date", b"date zone ", b"smp", b"taskset",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"sound", b"devices", b"net", b"net allow", b"net deny",
 ];
@@ -569,6 +570,24 @@ pub trait Volume {
     fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
         Err(b"no_disk")
     }
+    /// Make the waiting blank disk start WolfOS and hold the volume; its
+    /// size in KiB (ADR-0437).
+    fn install_system(&mut self) -> Result<u64, &'static [u8]> {
+        Err(b"no_disk")
+    }
+    /// Give the installed disk the kernel that runs now.
+    fn update_system(&mut self) -> Result<Installed, &'static [u8]> {
+        Err(b"no_disk")
+    }
+    /// Let the installed disk start its previous kernel again.
+    fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
+        Err(b"no_disk")
+    }
+    /// Whether each kernel on the installed disk is whole, given to `each`
+    /// by its slot, the one that starts first.
+    fn check_system(&mut self, _each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
+        Ok(())
+    }
     /// Read every file against its checksum, giving `bad` the path of each
     /// that fails and why: how many files, their bytes, and how many failed.
     fn check(&mut self, _bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
@@ -585,6 +604,18 @@ pub struct Storage {
     pub kib: u64,
     /// A disk found at boot and not yet a WolfFS volume: its sectors.
     pub spare_sectors: Option<u64>,
+    /// What the disk starts, if WolfOS is installed on it: `Err` if its
+    /// start-up files make no sense.
+    pub system: Option<Result<Installed, &'static [u8]>>,
+}
+
+/// The kernels of an installed disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Installed {
+    /// The one it starts.
+    pub active: Slot,
+    /// Whether the other one is kept as the previous version.
+    pub previous: bool,
 }
 
 /// No volume: every file command says so. The desk always has one; tests
@@ -797,6 +828,18 @@ impl Reply {
         self.number(value);
     }
 
+    /// What an installed disk starts.
+    fn installed(&mut self, system: Installed) {
+        self.put(b"the disk starts WolfOS from slot ");
+        self.put(system.active.name().as_bytes());
+        if system.previous {
+            self.put(b"; the previous version\r\nis kept in slot ");
+            self.put(system.active.other().name().as_bytes());
+            self.put(b" and in the start-up menu");
+        }
+        self.put(b"\r\n");
+    }
+
     fn number(&mut self, mut value: u64) {
         let mut digits = [0u8; 20];
         let mut at = digits.len();
@@ -992,9 +1035,18 @@ impl Shell {
                     Some(sectors) => {
                         reply.put(b"blank disk waiting: ");
                         reply.number(sectors * 512 / 1024);
-                        reply.put(b" KiB; disk format makes it the volume\r\n");
+                        reply.put(b" KiB; disk install puts WolfOS and\r\nyour files on it, disk format your files alone\r\n");
                     }
                     None if !storage.persistent => reply.put(b"no persistent disk attached\r\n"),
+                    None => {}
+                }
+                match storage.system {
+                    Some(Ok(system)) => reply.installed(system),
+                    Some(Err(why)) => {
+                        reply.put(b"WolfOS on it: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
                     None => {}
                 }
                 return true;
@@ -1027,6 +1079,55 @@ impl Shell {
                     }
                     Err(why) => {
                         reply.put(b"disk check: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                let result = volume.check_system(&mut |slot, whole| {
+                    if !whole {
+                        reply.ran = Some("disk_check_damaged");
+                    }
+                    reply.put(b"WolfOS in slot ");
+                    reply.put(slot.name().as_bytes());
+                    reply.put(if whole { b": whole\r\n" } else { b": damaged\r\n" });
+                });
+                if let Err(why) = result {
+                    reply.ran = Some("disk_check_damaged");
+                    reply.put(b"WolfOS on it: ");
+                    reply.put(why);
+                    reply.put(b"\r\n");
+                }
+                return true;
+            }
+            b"disk install" => {
+                match volume.install_system() {
+                    Ok(kib) => {
+                        reply.ran = Some("disk_install");
+                        reply.put(b"installed: this machine can start WolfOS from the disk now.\r\nYour files live there too, ");
+                        reply.number(kib);
+                        reply.put(b" KiB\r\n(the RAM disk's files were not copied)\r\n");
+                    }
+                    Err(why) => {
+                        reply.ran = Some("disk_install_refused");
+                        reply.put(b"disk install: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
+            b"disk update" | b"disk rollback" => {
+                let update = line == b"disk update";
+                let result = if update { volume.update_system() } else { volume.rollback_system() };
+                match result {
+                    Ok(system) => {
+                        reply.ran = Some(if update { "disk_update" } else { "disk_rollback" });
+                        reply.put(if update { b"updated. " } else { b"rolled back. " });
+                        reply.installed(system);
+                    }
+                    Err(why) => {
+                        reply.ran = Some(if update { "disk_update_refused" } else { "disk_rollback_refused" });
+                        reply.put(if update { b"disk update: " } else { b"disk rollback: " });
                         reply.put(why);
                         reply.put(b"\r\n");
                     }
@@ -2098,7 +2199,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format, disk check\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3415,7 +3516,46 @@ mod tests {
     #[derive(Default)]
     struct Disk(Vec<(String, Vec<u8>)>, Option<Storage>);
 
+    impl Disk {
+        fn system(&mut self) -> Result<&mut Installed, &'static [u8]> {
+            match self.1.as_mut().and_then(|storage| storage.system.as_mut()) {
+                Some(Ok(system)) => Ok(system),
+                Some(Err(why)) => Err(why),
+                None => Err(b"not installed"),
+            }
+        }
+    }
+
     impl Volume for Disk {
+        fn install_system(&mut self) -> Result<u64, &'static [u8]> {
+            let kib = self.format_spare()?;
+            self.1.as_mut().unwrap().system = Some(Ok(Installed { active: Slot::A, previous: false }));
+            Ok(kib)
+        }
+        fn update_system(&mut self) -> Result<Installed, &'static [u8]> {
+            let system = self.system()?;
+            *system = Installed { active: system.active.other(), previous: true };
+            Ok(*system)
+        }
+        fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
+            let system = self.system()?;
+            if !system.previous {
+                return Err(b"no previous");
+            }
+            system.active = system.active.other();
+            Ok(*system)
+        }
+        fn check_system(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
+            if self.1.is_none_or(|storage| storage.system.is_none()) {
+                return Ok(());
+            }
+            let system = *self.system()?;
+            each(system.active, true);
+            if system.previous {
+                each(system.active.other(), false);
+            }
+            Ok(())
+        }
         fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
             Ok(())
         }
@@ -3458,7 +3598,7 @@ mod tests {
         fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
             let storage = self.1.as_mut().ok_or(&b"no_disk"[..])?;
             let sectors = storage.spare_sectors.take().ok_or(&b"no_blank_disk"[..])?;
-            *storage = Storage { persistent: true, kib: sectors / 2, spare_sectors: None };
+            *storage = Storage { persistent: true, kib: sectors / 2, spare_sectors: None, system: None };
             self.0.clear();
             Ok(sectors / 2)
         }
@@ -3500,8 +3640,8 @@ mod tests {
         assert_eq!(ran, Some("disk"));
         assert!(shown.contains("on the RAM disk (lost at power off), 0 KiB\r\nno persistent disk attached"), "{shown}");
         assert!(cmd(&mut none, "disk format").1.contains("disk format: no_disk"));
-        let mut waiting = Disk(Vec::new(), Some(Storage { persistent: false, kib: 256, spare_sectors: Some(16384) }));
-        assert!(cmd(&mut waiting, "disk").1.contains("blank disk waiting: 8192 KiB; disk format makes it the volume"));
+        let mut waiting = Disk(Vec::new(), Some(Storage { persistent: false, kib: 256, spare_sectors: Some(16384), system: None }));
+        assert!(cmd(&mut waiting, "disk").1.contains("blank disk waiting: 8192 KiB; disk install puts WolfOS and\r\nyour files on it, disk format your files alone\r\n"));
         let (ran, shown) = cmd(&mut waiting, "disk format");
         assert_eq!(ran, Some("disk_format"));
         assert!(shown.contains("files now live on the persistent disk, 8192 KiB"), "{shown}");
@@ -3509,6 +3649,40 @@ mod tests {
         assert!(shown.contains("on the persistent disk, 8192 KiB\r\n"), "{shown}");
         assert!(!shown.contains("no persistent disk"));
         assert!(cmd(&mut waiting, "disk format").1.contains("disk format: no_blank_disk"));
+    }
+
+    #[test]
+    fn disk_installs_updates_rolls_back_and_checks_the_kernels() {
+        let mut shell = Shell::new();
+        let mut procs = Fake::new();
+        let mut cmd = |disk: &mut Disk, text: &str| {
+            let reply = shell.input_with(&[text.as_bytes(), b"\r"].concat(), facts, disk, &mut procs);
+            (reply.ran.unwrap(), String::from_utf8(reply.as_bytes().to_vec()).unwrap())
+        };
+        let mut disk = Disk::default();
+        for (text, ran) in [("disk install", "disk_install_refused"), ("disk update", "disk_update_refused"), ("disk rollback", "disk_rollback_refused")] {
+            let (got, shown) = cmd(&mut disk, text);
+            assert_eq!(got, ran);
+            assert!(shown.contains(&format!("{text}: no")), "{shown}");
+        }
+        disk.1 = Some(Storage { persistent: false, kib: 256, spare_sectors: Some(16384), system: None });
+        let (ran, shown) = cmd(&mut disk, "disk install");
+        assert_eq!(ran, "disk_install");
+        assert!(shown.contains("can start WolfOS from the disk now.\r\nYour files live there too, 8192 KiB"), "{shown}");
+        assert!(cmd(&mut disk, "disk").1.contains("the disk starts WolfOS from slot a\r\n"));
+        assert_eq!(cmd(&mut disk, "disk rollback").0, "disk_rollback_refused");
+        let (ran, shown) = cmd(&mut disk, "disk update");
+        assert_eq!(ran, "disk_update");
+        assert!(shown.contains("updated. the disk starts WolfOS from slot b; the previous version\r\nis kept in slot a and in"), "{shown}");
+        let (ran, shown) = cmd(&mut disk, "disk check");
+        assert_eq!(ran, "disk_check_damaged");
+        assert!(shown.contains("WolfOS in slot b: whole\r\nWolfOS in slot a: damaged\r\n"), "{shown}");
+        let (ran, shown) = cmd(&mut disk, "disk rollback");
+        assert_eq!(ran, "disk_rollback");
+        assert!(shown.contains("rolled back. the disk starts WolfOS from slot a;"), "{shown}");
+        disk.1.as_mut().unwrap().system = Some(Err(b"changed"));
+        assert!(cmd(&mut disk, "disk").1.contains("WolfOS on it: changed\r\n"));
+        assert!(cmd(&mut disk, "disk check").1.contains("WolfOS on it: changed\r\n"));
     }
 
     #[test]

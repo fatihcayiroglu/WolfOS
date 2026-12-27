@@ -21,6 +21,10 @@ pub mod ring3_runqueue;
 
 // Storage proofs: the page patterns host validators write and drivers read.
 pub mod disk_pattern;
+// Partition tables, and the disk WolfOS is installed on and starts from.
+pub mod blake2b;
+pub mod gpt;
+pub mod system_disk;
 
 // Display selection: policy, EDID parsing, verified mode catalogs,
 // mode-change transactions and the multi-output layout.

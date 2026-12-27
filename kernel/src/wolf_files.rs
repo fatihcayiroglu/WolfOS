@@ -17,6 +17,8 @@ pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
 pub use wolffs::Error;
 use wolffs::{Entry, IoError, NAME_BYTES, Volume};
+use wolfos_model::gpt::{self, Extent};
+use wolfos_model::system_disk::{self, Slot};
 
 /// Bytes per RAM disk block.
 pub const BLOCK: usize = 512;
@@ -91,37 +93,78 @@ impl Disk for RamDisk<'_> {
 enum Store<'a> {
     Ram(RamDisk<'a>),
     Disk(&'a mut dyn Disk),
+    /// The data partition of a disk WolfOS is installed on (ADR-0437).
+    System(&'a mut dyn Disk, Extent),
+}
+
+/// A block of `extent`, if there is one `lba` blocks into it.
+fn inside(extent: &Extent, lba: u64) -> Result<u64, IoError> {
+    if lba < extent.blocks() { Ok(extent.first + lba) } else { Err(IoError) }
+}
+
+/// A whole disk, for what looks past its volume.
+struct Whole<'d, 'a>(&'d mut (dyn Disk + 'a));
+
+impl gpt::BlockDevice for Whole<'_, '_> {
+    fn block_size(&self) -> usize {
+        self.0.block_size()
+    }
+    fn blocks(&self) -> u64 {
+        self.0.blocks()
+    }
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), gpt::IoError> {
+        self.0.read(lba, block).map_err(|_| gpt::IoError)
+    }
+    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), gpt::IoError> {
+        self.0.write(lba, block).map_err(|_| gpt::IoError)
+    }
+    fn flush(&mut self) -> Result<(), gpt::IoError> {
+        self.0.flush().map_err(|_| gpt::IoError)
+    }
+}
+
+/// What this start of WolfOS brings for a disk of its own.
+#[derive(Clone, Copy)]
+pub struct Medium {
+    pub files: system_disk::Files<'static>,
+    /// The slot this kernel came from, if an installed disk started it.
+    pub slot: Option<Slot>,
+    /// Different at every start: an installed disk's identifiers.
+    pub seed: [u8; 16],
 }
 
 impl Disk for Store<'_> {
     fn block_size(&self) -> usize {
         match self {
             Store::Ram(ram) => ram.block_size(),
-            Store::Disk(disk) => disk.block_size(),
+            Store::Disk(disk) | Store::System(disk, _) => disk.block_size(),
         }
     }
     fn blocks(&self) -> u64 {
         match self {
             Store::Ram(ram) => ram.blocks(),
             Store::Disk(disk) => disk.blocks(),
+            Store::System(_, data) => data.blocks(),
         }
     }
     fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
         match self {
             Store::Ram(ram) => ram.read(lba, block),
             Store::Disk(disk) => disk.read(lba, block),
+            Store::System(disk, data) => disk.read(inside(data, lba)?, block),
         }
     }
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
         match self {
             Store::Ram(ram) => ram.write(lba, block),
             Store::Disk(disk) => disk.write(lba, block),
+            Store::System(disk, data) => disk.write(inside(data, lba)?, block),
         }
     }
     fn flush(&mut self) -> Result<(), IoError> {
         match self {
             Store::Ram(ram) => ram.flush(),
-            Store::Disk(disk) => disk.flush(),
+            Store::Disk(disk) | Store::System(disk, _) => disk.flush(),
         }
     }
 }
@@ -138,6 +181,39 @@ pub enum DiskError {
     /// It holds data and is not a WolfFS volume: left as it is.
     NotBlank,
     Fs(Error),
+}
+
+/// Why a disk was not made to start WolfOS, or not changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemError {
+    /// Limine did not hand over the files an installation needs.
+    NoMedium,
+    /// This kernel came from an installed disk itself.
+    FromDisk,
+    Disk(system_disk::Error),
+    Volume(Error),
+}
+
+pub fn system_error_name(error: SystemError) -> &'static [u8] {
+    use system_disk::Error as Why;
+    match error {
+        SystemError::NoMedium => b"this start brought no files to install",
+        SystemError::FromDisk => b"this WolfOS came from the installed disk; start the newer one from its own medium",
+        SystemError::Volume(error) => error_name(error),
+        SystemError::Disk(why) => match why {
+            Why::Io => b"the disk reported an error",
+            Why::BlockSize => b"its blocks are not 512 bytes",
+            Why::TooSmall => b"it is smaller than 71 MiB",
+            Why::NotBlank => b"it holds data and was left untouched",
+            Why::Files => b"the files of this start are not usable",
+            Why::Verify => b"what was written reads back differently",
+            Why::NotInstalled => b"WolfOS is not installed on it",
+            Why::Changed => b"its start-up files were changed by something else",
+            Why::Same => b"it has this version already",
+            Why::NoPrevious => b"there is no previous version",
+            Why::Damaged => b"the previous version is damaged",
+        },
+    }
 }
 
 /// What a key did.
@@ -307,6 +383,7 @@ pub struct Files<'a> {
     volume: Option<Volume>,
     /// Why the volume is missing, if it is.
     error: Option<Error>,
+    medium: Option<Medium>,
     /// The directory shown; 0 is the root.
     dir: u16,
     archive: Option<Archive>,
@@ -355,6 +432,7 @@ impl<'a> Files<'a> {
             volume: None,
             error: Some(Error::NotFormatted),
             dir: 0,
+            medium: None,
             archive: None,
             archive_dir: ArchiveDir::Primary,
             selected: 0,
@@ -409,13 +487,13 @@ impl<'a> Files<'a> {
     fn disk_bytes(&mut self) -> &mut [u8] {
         match &mut self.disk {
             Store::Ram(ram) => ram.bytes,
-            Store::Disk(_) => &mut [],
+            Store::Disk(_) | Store::System(..) => &mut [],
         }
     }
 
     /// Whether the volume is on a persistent disk.
     pub fn on_disk(&self) -> bool {
-        matches!(self.disk, Store::Disk(_))
+        matches!(self.disk, Store::Disk(_) | Store::System(..))
     }
 
     /// Use the WolfFS volume on `disk` from now on, in place of the RAM
@@ -424,14 +502,17 @@ impl<'a> Files<'a> {
         if disk.block_size() != BLOCK {
             return Err((disk, DiskError::BlockSize));
         }
-        let mut store = Store::Disk(disk);
+        let mut store = match system_disk::open(&mut Whole(disk)) {
+            Ok(system) => Store::System(disk, system.data),
+            Err(_) => Store::Disk(disk),
+        };
         match Volume::mount(&mut store, &mut self.scratch) {
             Ok(volume) => {
                 self.switch(store, volume);
                 Ok(())
             }
             Err(error) => match store {
-                Store::Disk(disk) => Err((disk, DiskError::Fs(error))),
+                Store::Disk(disk) | Store::System(disk, _) => Err((disk, DiskError::Fs(error))),
                 Store::Ram(_) => unreachable!("built as a disk"),
             },
         }
@@ -461,8 +542,67 @@ impl<'a> Files<'a> {
                 Ok(())
             }
             (Err(error), Store::Disk(disk)) => Err((disk, DiskError::Fs(error))),
-            (Err(_), Store::Ram(_)) => unreachable!("built as a disk"),
+            (Err(_), Store::Ram(_) | Store::System(..)) => unreachable!("built as a disk"),
         }
+    }
+
+    /// The files of this start, for `install` and `update_system`.
+    pub fn set_medium(&mut self, medium: Medium) {
+        self.medium = Some(medium);
+    }
+
+    /// Make `disk`, which must be blank, one that WolfOS starts from by
+    /// itself, and use the new, empty volume on it. The RAM disk's files
+    /// are not copied. Whatever fails, the disk starts nothing.
+    pub fn install(&mut self, disk: &'a mut dyn Disk) -> Result<(), (&'a mut dyn Disk, SystemError)> {
+        let Some(Medium { files, seed, .. }) = self.medium else { return Err((disk, SystemError::NoMedium)) };
+        let data = match system_disk::prepare(&mut Whole(disk), &files) {
+            Ok(system) => system.data,
+            Err(why) => return Err((disk, SystemError::Disk(why))),
+        };
+        let mut store = Store::System(disk, data);
+        let made = wolffs::format(&mut store, &mut self.scratch)
+            .and_then(|()| Volume::mount(&mut store, &mut self.scratch));
+        let Store::System(disk, _) = store else { unreachable!("built as a system disk") };
+        let volume = match made {
+            Ok(volume) => volume,
+            Err(why) => return Err((disk, SystemError::Volume(why))),
+        };
+        if let Err(why) = system_disk::publish(&mut Whole(disk), &files, seed) {
+            return Err((disk, SystemError::Disk(why)));
+        }
+        self.switch(Store::System(disk, data), volume);
+        Ok(())
+    }
+
+    /// The kernels of the installed disk in use; `None` if the files are on
+    /// no such disk.
+    pub fn system(&mut self) -> Option<Result<system_disk::State, system_disk::Error>> {
+        let Store::System(disk, _) = &mut self.disk else { return None };
+        Some(system_disk::state(&mut Whole(*disk)))
+    }
+
+    /// Whether the kernel in `slot` of that disk is whole.
+    pub fn kernel_intact(&mut self, state: &system_disk::State, slot: Slot) -> Result<bool, system_disk::Error> {
+        let Store::System(disk, _) = &mut self.disk else { return Err(system_disk::Error::NotInstalled) };
+        system_disk::intact(&mut Whole(*disk), state, slot)
+    }
+
+    /// Put the kernel that runs now on the installed disk, to start from
+    /// there next time. It must have come from somewhere else.
+    pub fn update_system(&mut self) -> Result<system_disk::State, SystemError> {
+        let Store::System(disk, _) = &mut self.disk else { return Err(SystemError::Disk(system_disk::Error::NotInstalled)) };
+        let medium = self.medium.as_ref().ok_or(SystemError::NoMedium)?;
+        if medium.slot.is_some() {
+            return Err(SystemError::FromDisk);
+        }
+        system_disk::update(&mut Whole(*disk), medium.files.kernel).map_err(SystemError::Disk)
+    }
+
+    /// Start the installed disk's previous kernel from now on.
+    pub fn rollback_system(&mut self) -> Result<system_disk::State, SystemError> {
+        let Store::System(disk, _) = &mut self.disk else { return Err(SystemError::Disk(system_disk::Error::NotInstalled)) };
+        system_disk::rollback(&mut Whole(*disk)).map_err(SystemError::Disk)
     }
 
     fn switch(&mut self, store: Store<'a>, volume: Volume) {
@@ -1858,6 +1998,66 @@ mod tests {
         let mut out = [0u8; 64];
         let n = again.read_file("apps/keep.txt", &mut out).unwrap();
         assert_eq!(&out[..n], b"kept across a reboot");
+    }
+
+    /// Installed, the disk holds the volume in its data partition; the
+    /// kernels beside it change without touching the person's files.
+    #[test]
+    fn an_installed_disk_keeps_files_across_an_update_and_a_rollback() {
+        let mut stages = vec![0u8; 2000];
+        stages[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let stages: &'static [u8] = stages.leak();
+        let medium = |kernel: &'static [u8], slot| Medium {
+            files: system_disk::Files { kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ" },
+            slot,
+            seed: [3; 16],
+        };
+        let blocks = system_disk::MIN_BLOCKS as usize + 4000;
+        let disk = platter(blocks);
+        let raw: *mut Platter = disk;
+        // SAFETY: the test owns the leaked platter, and each WolfFiles below
+        // is done with it before the next one starts.
+        let again = || unsafe { &mut *raw };
+        let mut files = started();
+        let Err((disk, SystemError::NoMedium)) = files.install(disk) else { panic!("no files, no installation") };
+        files.set_medium(medium(b"\x7fELF one", None));
+        let small = platter(4096);
+        assert!(matches!(files.install(small), Err((_, SystemError::Disk(system_disk::Error::TooSmall)))));
+        assert!(files.system().is_none() && !files.on_disk());
+        assert!(files.install(disk).is_ok());
+        assert!(files.on_disk());
+        assert!(files.capacity_kib() >= 4096 && files.capacity_kib() < 6144);
+        files.write_file("keep.txt", b"kept").unwrap();
+        assert_eq!(files.update_system(), Err(SystemError::Disk(system_disk::Error::Same)));
+        assert_eq!(files.rollback_system(), Err(SystemError::Disk(system_disk::Error::NoPrevious)));
+
+        let mut out = [0u8; 16];
+        // Started from the disk itself it mounts, and offers no update.
+        let mut files = started();
+        files.set_medium(medium(b"\x7fELF one", Some(Slot::A)));
+        files.use_disk(again()).ok().unwrap();
+        assert_eq!(files.read_file("keep.txt", &mut out), Ok(4));
+        assert_eq!(files.update_system(), Err(SystemError::FromDisk));
+        // From a newer medium.
+        let mut files = started();
+        files.set_medium(medium(b"\x7fELF two", None));
+        files.use_disk(again()).ok().unwrap();
+        let state = files.update_system().unwrap();
+        assert_eq!((state.active, state.previous), (Slot::B, true));
+        assert_eq!(files.system(), Some(Ok(state)));
+        assert_eq!(files.kernel_intact(&state, Slot::A), Ok(true));
+        assert_eq!(files.rollback_system().unwrap().active, Slot::A);
+        assert_eq!(files.read_file("keep.txt", &mut out), Ok(4));
+        files.write_file("keep.txt", b"kept on").unwrap();
+        // It is no blank disk any more, for either command.
+        let mut files = started();
+        files.set_medium(medium(b"\x7fELF two", None));
+        assert!(matches!(files.format_disk(again()), Err((_, DiskError::NotBlank))));
+        assert!(matches!(files.install(again()), Err((_, SystemError::Disk(system_disk::Error::NotBlank)))));
+        files.use_disk(again()).ok().unwrap();
+        assert_eq!(files.read_file("keep.txt", &mut out), Ok(7));
+        assert!(system_error_name(SystemError::Disk(system_disk::Error::TooSmall)).ends_with(b"71 MiB"));
+        assert_eq!((system_disk::MIN_BLOCKS * 512).div_ceil(1 << 20), 71);
     }
 
     #[test]

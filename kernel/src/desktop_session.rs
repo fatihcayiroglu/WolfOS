@@ -26,6 +26,7 @@ use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{Area as ViewArea, Viewport};
 use wolfos_model::screen_modes::SCREENS;
+use wolfos_model::system_disk;
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -48,6 +49,9 @@ pub struct Boot {
     pub power: Option<acpi_walk::PowerPlan>,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
+    /// The files that make a disk start WolfOS, and the slot of such a disk
+    /// that this kernel came from.
+    pub medium: (Option<system_disk::Files<'static>>, Option<system_disk::Slot>),
 }
 
 impl Boot {
@@ -1032,16 +1036,19 @@ impl Shown {
 /// How often the clock chip is read again: every ten minutes.
 const CLOCK_TICKS: u64 = 600 * user_app::TICK_HZ as u64;
 
-/// Read the PC's real-time clock chip, for the time of day (ADR-0433),
-/// unless the firmware says there is none.
+/// Read the PC's real-time clock chip, for the time of day (ADR-0433).
 fn set_clock(boot: &Boot) {
+    if let Some(unix) = read_clock(boot) {
+        user_app::set_wall(unix);
+    }
+}
+
+/// The clock chip's time, unless the firmware says there is none.
+fn read_clock(boot: &Boot) -> Option<u64> {
     // FADT IA-PC boot architecture flags (ACPI 6.5, table 5.10).
     const NO_RTC: u16 = 1 << 5;
     let absent = boot.power.as_ref().and_then(|plan| plan.fadt.boot_arch).is_some_and(|flags| flags & NO_RTC != 0);
-    let read = if absent { None } else { wolfos_model::civil_time::read(rtc_register) };
-    if let Some(unix) = read {
-        user_app::set_wall(unix);
-    }
+    if absent { None } else { wolfos_model::civil_time::read(rtc_register) }
 }
 
 fn rtc_register(index: u8) -> u8 {
@@ -1306,6 +1313,14 @@ pub fn run(
     // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
     let buffers = unsafe { &mut *(&raw mut BUFFERS) };
     let wolf_files = start_files(&mut buffers.ram_disk);
+    let (files, slot) = boot.medium;
+    if let Some(files) = files {
+        let mut seed = [0; 16];
+        // SAFETY: reading the time-stamp counter has no effect.
+        seed[..8].copy_from_slice(&unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
+        seed[8..].copy_from_slice(&read_clock(&boot).unwrap_or(0).to_le_bytes());
+        wolf_files.set_medium(wolf_files::Medium { files, slot, seed });
+    }
     // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
     // disk waits for `disk format`; any other disk is left alone.
     let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
@@ -1316,6 +1331,16 @@ pub fn run(
                 serial::write_fmt(format_args!("WOLFOS_DISK_NOT_MOUNTED reason={why:?}\n"));
                 spare = Some(disk);
             }
+        }
+    }
+    if let Some(state) = wolf_files.system() {
+        let from = slot.map_or("medium", system_disk::Slot::name);
+        match state {
+            Ok(state) => serial::write_fmt(format_args!(
+                "WOLFOS_SYSTEM_DISK active={} previous={} started_from={from}\n",
+                state.active.name(), u8::from(state.previous),
+            )),
+            Err(why) => serial::write_fmt(format_args!("WOLFOS_SYSTEM_DISK reason={why:?} started_from={from}\n")),
         }
     }
     let storage = if wolf_files.on_disk() { "disk" } else { "ram" };
