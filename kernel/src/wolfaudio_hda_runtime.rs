@@ -1,6 +1,6 @@
-//! Service adapter for the sealed, emulator-only HDA DMA proof.
-//! One direction and one two-page burst at a time: the BDL is shared.
-//! No application pointers, arbitrary IOVAs, or production admission.
+//! Guarded full-duplex finite PCM windows inside the sealed QEMU proof.
+//! The two directions have disjoint descriptor tables, payload and guard
+//! frames. Neither CPU nor user code touches a running lane's DMA memory.
 use super::*;
 use wolfos_model::audio_service::{
     Backend, CAPTURE, Controls, Direction, Error, FORMAT_PCM16_STEREO_48K, MAX_BYTES, MIC_ALLOWED,
@@ -8,23 +8,29 @@ use wolfos_model::audio_service::{
     Service, UserMemory,
 };
 
-const BURST: usize = pcm::STREAM_BYTES as usize;
-const LIMIT: u32 = 4_800_000; // 200 ms on the HDA 24 MHz wall clock
+const BURST: usize = pcm::WindowProgress::DATA_BYTES;
+const ENTRIES: usize = pcm::WindowProgress::ENTRIES;
+use pcm::{WindowProgress, WindowStep};
 
 #[derive(Clone, Copy)]
-struct Active {
-    start: u32,
-    previous: u32,
-    changes: u32,
+struct Lane {
+    open: bool,
+    active: Option<WindowProgress>,
+    // Output: staged bytes. Input: unread bytes in a completed window.
+    bytes: usize,
+}
+impl Lane {
+    const EMPTY: Self = Self {
+        open: false,
+        active: None,
+        bytes: 0,
+    };
 }
 
 struct Runtime<'a> {
     frames: &'a Frames,
     output: usize,
-    direction: Option<Direction>,
-    active: Option<Active>,
-    // Output: staged bytes. Input: unread bytes in a completed burst.
-    bytes: usize,
+    lanes: [Lane; 2],
     healthy: bool,
 }
 impl<'a> Runtime<'a> {
@@ -32,11 +38,15 @@ impl<'a> Runtime<'a> {
         Self {
             frames,
             output,
-            direction: None,
-            active: None,
-            bytes: 0,
+            lanes: [Lane::EMPTY; 2],
             healthy: true,
         }
+    }
+    fn index(direction: Direction) -> usize {
+        if direction == Direction::Input { 0 } else { 1 }
+    }
+    fn lane(&self, direction: Direction) -> Lane {
+        self.lanes[Self::index(direction)]
     }
     fn stream(&self, direction: Direction) -> usize {
         if direction == Direction::Input {
@@ -45,19 +55,37 @@ impl<'a> Runtime<'a> {
             self.output
         }
     }
-    fn roles(direction: Direction) -> [usize; 2] {
+    fn roles(direction: Direction) -> [usize; 4] {
         if direction == Direction::Input {
-            [READ_TARGET, SCRATCH]
+            INPUT_DATA
         } else {
-            [OUTPUT_A, OUTPUT_B]
+            OUTPUT_DATA
+        }
+    }
+    fn guards(direction: Direction) -> [usize; 2] {
+        if direction == Direction::Input {
+            INPUT_GUARD
+        } else {
+            OUTPUT_GUARD
+        }
+    }
+    fn table(direction: Direction) -> usize {
+        if direction == Direction::Input {
+            BDL
+        } else {
+            OUTPUT_BDL
         }
     }
     fn clear(&self, direction: Direction) {
-        // Only after RUN has been proven clear; no simultaneous stream.
-        for role in Self::roles(direction) {
+        // Separate leases allow a stopped lane to be wiped while its peer
+        // runs. Never touch a buffer or BDL of an active lane.
+        for role in Self::roles(direction)
+            .into_iter()
+            .chain(Self::guards(direction))
+        {
             self.frames.page(role).fill(0);
         }
-        self.frames.page(BDL).fill(0);
+        self.frames.page(Self::table(direction)).fill(0);
     }
     fn write_pages(&self, direction: Direction, offset: usize, data: &[u8]) {
         let mut at = offset;
@@ -87,37 +115,45 @@ impl<'a> Runtime<'a> {
         }
     }
     fn poison(&mut self) {
-        // Leave all leased memory untouched. The shared proof owns reset,
-        // domain revocation, and quarantine on a teardown failure.
+        // Both streams are stopped if possible. Leave all leased memory
+        // untouched; the shared proof owns reset, revocation, quarantine.
+        let _ = stop_stream(STREAM);
+        let _ = stop_stream(self.output);
         self.healthy = false;
-        self.bytes = 0;
-        self.active = None;
-        self.direction = None;
+        self.lanes = [Lane::EMPTY; 2];
     }
     fn start(&mut self, direction: Direction) -> Result<(), &'static str> {
         let stream = self.stream(direction);
-        if !stop_stream(STREAM) || !stop_stream(self.output) {
+        if !stop_stream(stream) {
             return Err("audio_api_start_not_stopped");
         }
         let roles = Self::roles(direction);
+        let guards = Self::guards(direction);
         if direction == Direction::Input {
-            for role in roles {
+            for role in roles.into_iter().chain(guards) {
                 self.frames.page(role).fill(MARK);
             }
+        } else {
+            for role in guards {
+                self.frames.page(role).fill(0);
+            }
         }
-        let table = self.frames.dma[BDL];
+        let table_role = Self::table(direction);
+        let table = self.frames.dma[table_role];
+        let all = [roles[0], roles[1], roles[2], roles[3], guards[0], guards[1]];
         if !pcm::encode_bdl(
             table,
-            roles.map(|r| self.frames.dma[r]),
+            all.map(|r| self.frames.dma[r]),
             true,
-            self.frames.page(BDL),
+            self.frames.page(table_role),
         ) {
             return Err("audio_api_bdl");
         }
-        setup(
+        setup_window(
             stream,
             table,
             if direction == Direction::Input { 1 } else { 2 },
+            ENTRIES,
         )?;
         let start = read32(WALCLK);
         fence(Ordering::SeqCst);
@@ -125,65 +161,66 @@ impl<'a> Runtime<'a> {
         if !wait(|| read16(stream) & RUN != 0) {
             return Err("audio_api_start");
         }
-        self.active = Some(Active {
-            start,
-            previous: 0,
-            changes: 0,
-        });
+        self.lanes[Self::index(direction)].active = Some(WindowProgress::new(start));
         Ok(())
     }
-    /// Poll outside the service calls; never wait for the next DMA period
-    /// in a user transfer. Register transitions use the bounded HDA waits.
+    fn poll_lane(&mut self, direction: Direction) -> Result<(), &'static str> {
+        let i = Self::index(direction);
+        let lane = self.lanes[i];
+        if !lane.open {
+            return Ok(());
+        }
+        let Some(mut active) = lane.active else {
+            let ready = match direction {
+                Direction::Output => lane.bytes == BURST,
+                Direction::Input => lane.bytes == 0,
+            };
+            return if ready { self.start(direction) } else { Ok(()) };
+        };
+        let stream = self.stream(direction);
+        let position = read32(stream + 4) as usize;
+        let clock = read32(WALCLK);
+        if read16(stream) & RUN == 0 || read8(stream + 3) & 0x18 != 0 {
+            return Err("audio_api_window_engine_fault");
+        }
+        let step = active.observe(position, clock);
+        if step == WindowStep::Fault {
+            return Err("audio_api_window_fault");
+        }
+        if step == WindowStep::Guard {
+            if !stop_stream(stream) {
+                return Err("audio_api_window_stop");
+            }
+            // The stopped position must still be inside the guard, never
+            // past a cyclic wrap. No CPU buffer access occurs before this.
+            let stopped = read32(stream + 4) as usize;
+            if !active.stopped_in_guard(stopped) {
+                return Err("audio_api_wrapped_on_stop");
+            }
+            self.lanes[i].active = None;
+            if direction == Direction::Input {
+                self.lanes[i].bytes = BURST;
+            } else {
+                self.clear(direction);
+                self.lanes[i].bytes = 0;
+            }
+        } else {
+            self.lanes[i].active = Some(active);
+        }
+        Ok(())
+    }
+    /// Poll outside service calls. Both independent engines can advance in
+    /// one pass. A missed observation or an invalid cursor poisons the pair.
     fn poll(&mut self) -> Result<(), &'static str> {
         if !self.healthy {
             return Err("audio_api_poisoned");
         }
-        let Some(direction) = self.direction else {
-            return Ok(());
-        };
-        let Some(mut active) = self.active else {
-            let ready = match direction {
-                Direction::Output => self.bytes == BURST,
-                Direction::Input => self.bytes == 0,
-            };
-            if ready {
-                if let Err(e) = self.start(direction) {
-                    self.poison();
-                    return Err(e);
-                }
+        for direction in [Direction::Output, Direction::Input] {
+            if let Err(e) = self.poll_lane(direction) {
+                self.poison();
+                return Err(e);
             }
-            return Ok(());
-        };
-        let stream = self.stream(direction);
-        let position = read32(stream + 4);
-        if read16(stream) & RUN == 0
-            || read8(stream + 3) & 0x18 != 0
-            || position >= pcm::STREAM_BYTES
-            || read32(WALCLK).wrapping_sub(active.start) >= LIMIT
-        {
-            let _ = stop_stream(stream);
-            self.poison();
-            return Err("audio_api_period_fault");
         }
-        if position != active.previous {
-            active.changes = active.changes.saturating_add(1);
-            if position < active.previous && active.changes >= 2 {
-                if !stop_stream(stream) {
-                    self.poison();
-                    return Err("audio_api_period_stop");
-                }
-                self.active = None;
-                if direction == Direction::Input {
-                    self.bytes = BURST;
-                } else {
-                    self.clear(direction);
-                    self.bytes = 0;
-                }
-                return Ok(());
-            }
-            active.previous = position;
-        }
-        self.active = Some(active);
         Ok(())
     }
 }
@@ -198,67 +235,76 @@ impl Backend for Runtime<'_> {
         if !self.healthy {
             return Err(Error::NoDevice);
         }
-        if self.direction.is_some() {
+        let i = Self::index(direction);
+        if self.lanes[i].open {
             return Err(Error::Busy);
         }
-        // Prior close/period completion proved stop. Initial proof calls
-        // Runtime only after both earlier input and output have stopped.
+        if read16(self.stream(direction)) & RUN != 0 {
+            self.poison();
+            return Err(Error::Io);
+        }
         self.clear(direction);
-        self.direction = Some(direction);
-        self.bytes = 0;
+        self.lanes[i] = Lane {
+            open: true,
+            ..Lane::EMPTY
+        };
         Ok(())
     }
     fn close(&mut self, direction: Direction) {
-        if !self.healthy || self.direction != Some(direction) {
+        let i = Self::index(direction);
+        if !self.healthy || !self.lanes[i].open {
             return;
         }
-        if self.active.is_some() && !stop_stream(self.stream(direction)) {
+        if !stop_stream(self.stream(direction)) {
             self.poison();
             return;
         }
-        self.active = None;
         self.clear(direction);
-        self.bytes = 0;
-        self.direction = None;
+        self.lanes[i] = Lane::EMPTY;
     }
     fn write(&mut self, data: &[u8]) -> Result<(), Error> {
-        if !self.healthy || self.direction != Some(Direction::Output) {
+        let i = Self::index(Direction::Output);
+        let lane = self.lanes[i];
+        if !self.healthy || !lane.open {
             return Err(Error::NoDevice);
         }
         if data.is_empty() || data.len() % 4 != 0 || data.len() > MAX_BYTES {
             return Err(Error::Invalid);
         }
-        if self.active.is_some() || data.len() > BURST - self.bytes {
+        if lane.active.is_some() || data.len() > BURST - lane.bytes {
             return Err(Error::Again);
         }
-        self.write_pages(Direction::Output, self.bytes, data);
-        self.bytes += data.len();
+        self.write_pages(Direction::Output, lane.bytes, data);
+        self.lanes[i].bytes += data.len();
         Ok(())
     }
     fn peek(&mut self, data: &mut [u8]) -> Result<usize, Error> {
-        if !self.healthy || self.direction != Some(Direction::Input) {
+        let lane = self.lane(Direction::Input);
+        if !self.healthy || !lane.open {
             return Err(Error::NoDevice);
         }
-        if self.active.is_some() || self.bytes == 0 {
+        if lane.active.is_some() || lane.bytes == 0 {
             return Err(Error::Again);
         }
-        let n = data.len().min(self.bytes);
+        let n = data.len().min(lane.bytes);
         if n == 0 || n % 4 != 0 || n > MAX_BYTES {
             return Err(Error::Invalid);
         }
-        self.read_pages(BURST - self.bytes, &mut data[..n]);
+        self.read_pages(BURST - lane.bytes, &mut data[..n]);
         Ok(n)
     }
     fn consume(&mut self, bytes: usize) {
-        if !self.healthy || self.direction != Some(Direction::Input) || self.active.is_some() {
+        let i = Self::index(Direction::Input);
+        let lane = self.lanes[i];
+        if !self.healthy || !lane.open || lane.active.is_some() {
             return;
         }
-        if bytes > self.bytes || bytes % 4 != 0 {
+        if bytes > lane.bytes || bytes % 4 != 0 {
             self.poison();
             return;
         }
-        self.bytes -= bytes;
-        if self.bytes == 0 {
+        self.lanes[i].bytes -= bytes;
+        if self.lanes[i].bytes == 0 {
             self.clear(Direction::Input);
         }
     }
@@ -287,10 +333,11 @@ impl UserMemory for Memory {
 fn err(error: Error) -> u64 {
     (-(error as i64)) as u64
 }
-fn finish_period(backend: &mut Runtime<'_>) -> Result<(), &'static str> {
+
+fn finish_windows(backend: &mut Runtime<'_>) -> Result<(), &'static str> {
     for _ in 0..20_000_000 {
         backend.poll()?;
-        if backend.active.is_none() {
+        if backend.lanes.iter().all(|lane| lane.active.is_none()) {
             return Ok(());
         }
         core::hint::spin_loop();
@@ -299,9 +346,15 @@ fn finish_period(backend: &mut Runtime<'_>) -> Result<(), &'static str> {
     Err("audio_api_poll_timeout")
 }
 
-/// Exercise the real service boundary against the hardware adapter, not a
-/// mock. The copy fixture is kernel-owned, not a CPL3 process; the desktop
-/// separately tests the real CPL3 ABI against the unadmitted backend.
+// Distinct nonmusical data for each page. The host independently checks
+// that the four pages arrive in order without replay or a missing page.
+fn output_pair(page: usize, frame: usize) -> (i16, i16) {
+    let (l, r) = pcm::sample(frame);
+    (l + page as i16 * 8192, r - page as i16 * 4096)
+}
+
+/// Exercise the same service as the desktop, with actual translated DMA,
+/// not a mocked Backend. The copy fixture is kernel-owned, not CPL3.
 pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), &'static str> {
     let mut backend = Runtime::new(frames, output);
     let mut service = Service::<2>::new();
@@ -329,24 +382,32 @@ pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), 
     {
         return Err("audio_api_initial_status");
     }
+
     let out = call!(1, SYS_AUDIO_OPEN, [0, FORMAT_PCM16_STEREO_48K, 0]);
-    if out == 0 || out > i64::MAX as u64 {
-        return Err("audio_api_output_open");
-    }
     service
         .microphone(1, true, &mut backend)
         .map_err(|_| "audio_api_grant")?;
-    if call!(1, SYS_AUDIO_OPEN, [1, FORMAT_PCM16_STEREO_48K, 0]) != err(Error::Busy)
+    let input = call!(1, SYS_AUDIO_OPEN, [1, FORMAT_PCM16_STEREO_48K, 0]);
+    if out == 0
+        || out > i64::MAX as u64
+        || input == 0
+        || input > i64::MAX as u64
+        || call!(2, SYS_AUDIO_OPEN, [0, FORMAT_PCM16_STEREO_48K, 0]) != err(Error::Busy)
         || call!(2, SYS_AUDIO_WRITE, [out, 4096, 4]) != err(Error::BadHandle)
+        || call!(2, SYS_AUDIO_READ, [input, 4096, 4]) != err(Error::Denied)
+        || call!(1, SYS_AUDIO_STATUS, [0, 0, 0]) != (status | MIC_ALLOWED)
+        || call!(1, SYS_AUDIO_READ, [input, 4096, 4]) != err(Error::Again)
     {
-        return Err("audio_api_exclusive");
+        return Err("audio_api_duplex_open");
     }
-    for (i, pair) in memory.data.chunks_exact_mut(4).enumerate() {
-        let (l, r) = pcm::sample(i);
-        pair[..2].copy_from_slice(&l.to_le_bytes());
-        pair[2..].copy_from_slice(&r.to_le_bytes());
-    }
-    for _ in 0..BURST / MAX_BYTES {
+
+    for block in 0..BURST / MAX_BYTES {
+        let page = block * MAX_BYTES / pcm::PAGE_BYTES;
+        for (i, pair) in memory.data.chunks_exact_mut(4).enumerate() {
+            let (l, r) = output_pair(page, i);
+            pair[..2].copy_from_slice(&l.to_le_bytes());
+            pair[2..].copy_from_slice(&r.to_le_bytes());
+        }
         if call!(1, SYS_AUDIO_WRITE, [out, 4096, MAX_BYTES as u64]) != MAX_BYTES as u64 {
             return Err("audio_api_write");
         }
@@ -356,45 +417,42 @@ pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), 
     {
         return Err("audio_api_backpressure");
     }
-    // The 50% volume is applied by Service, not by the fixture or HDA.
-    for role in [OUTPUT_A, OUTPUT_B] {
+    for (page, role) in OUTPUT_DATA.into_iter().enumerate() {
         for (i, pair) in frames.page(role).chunks_exact(4).enumerate() {
-            let (l, r) = pcm::sample(i);
+            let (l, r) = output_pair(page, i);
             if pair[..2] != (l / 2).to_le_bytes() || pair[2..] != (r / 2).to_le_bytes() {
                 return Err("audio_api_gain");
             }
         }
     }
     backend.poll()?;
-    if backend.active.is_none() || call!(1, SYS_AUDIO_WRITE, [out, 4096, 4]) != err(Error::Again) {
-        return Err("audio_api_output_running");
-    }
-    finish_period(&mut backend)?;
-    if backend.bytes != 0 || call!(1, SYS_AUDIO_CLOSE, [out, 0, 0]) != 0 {
-        return Err("audio_api_output_close");
-    }
-
-    let input = call!(1, SYS_AUDIO_OPEN, [1, FORMAT_PCM16_STEREO_48K, 0]);
-    if input == 0
-        || input > i64::MAX as u64
-        || call!(1, SYS_AUDIO_STATUS, [0, 0, 0]) != (status | MIC_ALLOWED)
-        || call!(2, SYS_AUDIO_READ, [input, 4096, 4]) != err(Error::Denied)
+    if backend.lanes.iter().any(|lane| lane.active.is_none())
+        || read16(STREAM) & RUN == 0
+        || read16(output) & RUN == 0
+        || call!(1, SYS_AUDIO_WRITE, [out, 4096, 4]) != err(Error::Again)
         || call!(1, SYS_AUDIO_READ, [input, 4096, 4]) != err(Error::Again)
     {
-        return Err("audio_api_input_open");
+        return Err("audio_api_duplex_running");
     }
-    backend.poll()?;
-    if backend.active.is_none() {
-        return Err("audio_api_input_start");
+    finish_windows(&mut backend)?;
+    if backend.lane(Direction::Output).bytes != 0 || backend.lane(Direction::Input).bytes != BURST {
+        return Err("audio_api_guarded_completion");
     }
-    finish_period(&mut backend)?;
-    let capture = capture(frames, READ_TARGET)?;
-    if matches!(capture, pcm::Capture::Signal(_)) != signal {
+    // All four payload pages must be complete, exact, same phase. The
+    // capture guard pages aren't exposed to the user.
+    let capture =
+        pcm::classify_capture(frames.page(INPUT_DATA[0])).ok_or("audio_api_capture_data")?;
+    if matches!(capture, pcm::Capture::Signal(_)) != signal
+        || INPUT_DATA
+            .into_iter()
+            .any(|role| pcm::classify_capture(frames.page(role)) != Some(capture))
+    {
         return Err("audio_api_source");
     }
+
     memory.writable = false;
     if call!(1, SYS_AUDIO_READ, [input, 4096, MAX_BYTES as u64]) != err(Error::Fault)
-        || backend.bytes != BURST
+        || backend.lane(Direction::Input).bytes != BURST
     {
         return Err("audio_api_copy_fault");
     }
@@ -416,41 +474,57 @@ pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), 
     if call!(1, SYS_AUDIO_READ, [input, 4096, 4]) != err(Error::Again) {
         return Err("audio_api_input_drained");
     }
-    // Revocation while DMA is active must stop the engine before zeroing.
-    backend.poll()?;
-    if backend.active.is_none() {
-        return Err("audio_api_revoke_not_running");
+
+    // Start a second, muted output window and a new capture. Revoke
+    // capture after observable input progress, while playback remains live.
+    controls.set_muted(true);
+    for _ in 0..BURST / MAX_BYTES {
+        if call!(1, SYS_AUDIO_WRITE, [out, 4096, MAX_BYTES as u64]) != MAX_BYTES as u64 {
+            return Err("audio_api_muted_write");
+        }
     }
-    // Require observable DMA progress, not merely a RUN bit set before
-    // the device has transferred any bytes. Do not inspect active pages.
+    if OUTPUT_DATA
+        .into_iter()
+        .any(|role| frames.page(role).iter().any(|&b| b != 0))
+    {
+        return Err("audio_api_mute_data");
+    }
+    backend.poll()?;
     let mut progressed = false;
     for _ in 0..20_000_000 {
         backend.poll()?;
-        if backend.active.is_none() {
+        if backend.lanes.iter().any(|lane| lane.active.is_none()) {
             break;
         }
-        if read32(STREAM + 4) > 0 {
+        if read32(STREAM + 4) > 0 && read32(output + 4) > 0 {
             progressed = true;
             break;
         }
         core::hint::spin_loop();
     }
-    if !progressed || read16(STREAM) & RUN == 0 {
+    if !progressed {
         return Err("audio_api_revoke_no_progress");
     }
     service
         .microphone(1, false, &mut backend)
         .map_err(|_| "audio_api_revoke")?;
     if !backend.healthy
-        || backend.active.is_some()
-        || backend.direction.is_some()
+        || backend.lane(Direction::Input).open
         || read16(STREAM) & RUN != 0
-        || [READ_TARGET, SCRATCH, BDL]
+        || read16(output) & RUN == 0
+        || backend.lane(Direction::Output).active.is_none()
+        || INPUT_DATA
             .into_iter()
+            .chain(INPUT_GUARD)
+            .chain([BDL])
             .any(|role| frames.page(role).iter().any(|&b| b != 0))
         || call!(1, SYS_AUDIO_READ, [input, 4096, 4]) != err(Error::Denied)
     {
         return Err("audio_api_revoke_purge");
+    }
+    finish_windows(&mut backend)?;
+    if call!(1, SYS_AUDIO_CLOSE, [out, 0, 0]) != 0 {
+        return Err("audio_api_output_close");
     }
     service
         .microphone(1, true, &mut backend)
@@ -472,7 +546,7 @@ pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), 
         return Err("audio_api_revoked_frame_changed");
     }
     serial::write_fmt(format_args!(
-        "WOLFOS_AUDIO_API_OK source={} playback_frames=2048 capture_frames=2048 gain=50 exclusive=1 backpressure=1 copy_fault=1 revoked_running=1 purged=1 fresh_handle=1\n",
+        "WOLFOS_AUDIO_API_OK source={} playback_frames=4096 capture_frames=4096 gain=50 duplex=1 guard_stop=1 backpressure=1 copy_fault=1 revoked_running=1 peer_running=1 purged=1 fresh_handle=1 muted_window=1\n",
         if signal { "pattern" } else { "silence" },
     ));
     Ok(())
