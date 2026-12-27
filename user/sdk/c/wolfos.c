@@ -422,3 +422,28 @@ void gfx_image(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int 
     bytes(l, &id, 4);
     s16(l, sx), s16(l, sy), s16(l, w), s16(l, h), s16(l, x), s16(l, y);
 }
+
+/* WolfAudio (ADR-0425). */
+static i64 audio_all(i64 (*move)(i64, char *, size_t), i64 handle, char *pcm, size_t bytes) {
+    while (bytes) {
+        i64 n = move(handle, pcm, bytes < 1024 ? bytes : 1024);
+        if (n == -EAGAIN) {
+            wolf_sleep(1);
+        } else if (n <= 0) {
+            return n ? n : -EIO;
+        } else {
+            pcm += n;
+            bytes -= (size_t)n;
+        }
+    }
+    return 0;
+}
+static i64 audio_write(i64 handle, char *pcm, size_t n) { return wolf_audio_write(handle, pcm, n); }
+static i64 audio_read(i64 handle, char *pcm, size_t n) { return wolf_audio_read(handle, pcm, n); }
+i64 wolf_audio_play(i64 handle, const void *pcm, size_t bytes) { return audio_all(audio_write, handle, (char *)pcm, bytes); }
+i64 wolf_audio_record(i64 handle, void *pcm, size_t bytes) { return audio_all(audio_read, handle, pcm, bytes); }
+i64 wolf_audio_drain(i64 handle) {
+    i64 queued;
+    while ((queued = wolf_audio_queued(handle)) > 0) wolf_sleep(1);
+    return queued;
+}

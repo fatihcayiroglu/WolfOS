@@ -82,8 +82,8 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 52 | PORT_SEND | port, message, length 0 to 64 | 0; -EAGAIN when 8 already wait |
 | 53 | PORT_RECEIVE | port, record, timeout 0 to 1000 | 1 with an 80-byte record (sender pid, length, message), 0 if none came |
 | 54 | PORT_CLOSE | port | 0 |
-| 63 | AUDIO_STATUS | none | packed volume, mute, device availability and own microphone consent |
-| 64 | AUDIO_OPEN | direction (0 output, 1 input), format 1, 0 | exclusive stream handle or negative errno |
+| 63 | AUDIO_STATUS | what, handle | 0: packed volume, mute, device availability and own microphone consent; 1: the program's own volume and mute; 2: bytes queued in a stream; 3: times it ran dry or lost input |
+| 64 | AUDIO_OPEN | direction (0 output, 1 input), format 1, 0 | stream handle or negative errno; at most two a direction per program |
 | 65 | AUDIO_WRITE | handle, buffer, bytes | whole PCM frames accepted, 4–1024 bytes |
 | 66 | AUDIO_READ | handle, buffer, bytes | whole PCM frames read, 4–1024 bytes |
 | 67 | AUDIO_CLOSE | handle, 0, 0 | 0; only the caller's handle |
@@ -114,6 +114,22 @@ persisted or inherited and never granted to a file-launched executable,
 even one copied from a built-in. No user syscall grants consent.
 Revocation closes and purges the input stream and capture rechecks
 consent on every read.
+
+Programs share the device (ADR-0425): each stream has its own queue,
+about 42 ms for playing and 170 ms for recording, and the desktop mixes
+them, saturating once. Playing starts
+with the first write. A queue that empties is counted and playing goes on
+with the next write; a recording program that reads too late loses half
+its queue, is told by the count, and does not hold up the others. `CLOSE`
+drops what is still queued, so drain first. A handle is dead (`-EBADF`)
+once its device is gone.
+
+`wolf_audio_play`, `wolf_audio_record` and `wolf_audio_drain` (Rust:
+`audio::play`, `record`, `drain`) move whole buffers and sleep while they
+have to wait. `run play tone 440 1000`, `run play FILE.wav` and
+`run record 1000` use them. In WolfTerminal `sound` lists every open
+stream, and `sound PID 0-100`, `mute` or `unmute` sets one program's
+volume under the master volume.
 
 Normal boot deliberately advertises no admitted audio device; the HDA
 hardware proof is isolated from this desktop ABI. `run audiocheck`

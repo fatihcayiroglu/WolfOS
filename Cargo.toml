@@ -69,6 +69,9 @@ acpi-s3-smoke = ["acpi-poweroff-smoke", "smoke-exit"]
 wolfaudio-hda-smoke = ["smoke-exit"]
 wolfaudio-hda-playback-smoke = ["wolfaudio-hda-smoke"]
 wolfaudio-hda-iommu-smoke = ["smoke-exit"]
+# QEMU-only: the whole desktop with the HDA device behind VT-d (ADR-0425).
+# It ends in the desktop, not in a debug exit.
+wolfaudio-desktop-smoke = []
 wolfaudio-hda-amdvi-smoke = ["smoke-exit", "qemu-amdvi-smoke"]
 # QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
 pmm-high-memory-smoke = ["smoke-exit"]

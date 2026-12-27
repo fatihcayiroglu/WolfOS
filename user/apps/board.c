@@ -5,8 +5,8 @@
  * the port "board". A program that sends it the id of a port of its own
  * is granted read-only use of the region (the kernel stamps who sent the
  * message, so the grant goes to that process and no other) and gets the
- * region's id back. When it says "done", board takes the grant back and
- * exits 0. It gives up after ten seconds with no client: exit 1.
+ * region's id back. When it says "done", board takes the grant back,
+ * keeps the page until that program has gone, and exits 0. It gives up after ten seconds with no client: exit 1.
  */
 #include "wolfos.h"
 
@@ -61,6 +61,13 @@ int main(void) {
     r = wolf_shm_grant(region, client, 0);
     if (r < 0) return fail("SHM_GRANT revoke", r);
     printf("board: shared with pid %lu, revoked\n", (unsigned long)client);
+    /* Keep the page until the client is gone: its port closes with it. */
+    for (int tries = 0; tries < 50; tries++) {
+        r = wolf_port_send((i64)reply, "", 0);
+        if (r < 0 && r != -EAGAIN) break;
+        wolf_sleep(2);
+    }
+    wolf_sleep(10);
     wolf_shm_detach(page);
     wolf_port_close(port);
     return 0;

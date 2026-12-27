@@ -32,6 +32,12 @@ API = re.compile(
     r"capture_frames=4096 gain=50 duplex=1 guard_stop=1 backpressure=1 copy_fault=1 "
     r"revoked_running=1 peer_running=1 purged=1 fresh_handle=1 muted_window=1\r?$"
 )
+PLAYED, RESUMED = 48000, 4096  # frames, as in wolfaudio_hda_stream.rs
+STREAM = re.compile(
+    r"(?m)^WOLFOS_AUDIO_STREAM_OK source=(silence|pattern) programs=3 volumes=100,100,50 "
+    rf"played={PLAYED} resumed={RESUMED} laps=([0-9]+) underruns=0 recorded=([0-9]+) "
+    r"slow_reader_drops=([0-9]+) revoked_one=1 recorded_after_revoke=1 dry=1 stall_restarts=2 purged=1\r?$"
+)
 BDF = r"00:([0-9a-f]{2})\.([0-7])"
 BEGIN = re.compile(
     rf"(?m)^WOLFOS_AUDIO_IOMMU_BEGIN bdf={BDF} unit=0x[0-9a-f]+ "
@@ -83,6 +89,11 @@ def validate(output, backend, source):
     api = one(API, output, "service-to-HDA proof")
     if api.group(1) != source:
         raise ValueError("wrong service capture source")
+    stream = one(STREAM, output, "continuous stream proof")
+    laps, recorded, dropped = map(int, stream.group(2, 3, 4))
+    # 48000 frames are 7.8 laps of the 6144-frame ring, less what it holds.
+    if stream.group(1) != source or laps < 6 or recorded < PLAYED // 2 or dropped < 1:
+        raise ValueError("incomplete continuous stream proof")
     error = check_driver(driver, source)
     if error:
         raise ValueError(error)
@@ -122,7 +133,7 @@ def validate(output, backend, source):
                   output, "input route")
     audit = one(re.compile(r"(?m)^WOLFOS_PMM_AUDIT_OK .+\r?$"), output, "PMM audit")
     boot = one(re.compile(r"(?m)^WOLFOS_BOOT_OK\r?$"), output, "boot")
-    if not begin.start() < codec.start() < capture.start() < api.start() < driver.start() < ok.start() < audit.start() < boot.start():
+    if not begin.start() < codec.start() < capture.start() < api.start() < stream.start() < driver.start() < ok.start() < audit.start() < boot.start():
         raise ValueError("capture, teardown or PMM evidence out of order")
 
 
@@ -137,12 +148,49 @@ def service_sample(index):
     return ((left + 8192 * page) // 2, (right - 4096 * page) // 2)
 
 
+def tone(program, i):
+    def ramp(step, period, scale):
+        return (i * step % period - period // 2) * scale
+    return ((ramp(7, 12289, 1), ramp(1, 8191, 1)),
+            (ramp(3, 4099, 1), ramp(5, 6007, 1)),
+            (ramp(1, 977, 8), ramp(11, 1999, 1)))[program]
+
+
+def mixed_programs(i):
+    """Three programs, the third at half volume, rounded towards zero."""
+    one, two, three = (tone(p, i) for p in range(3))
+    return tuple(a + b + int(c / 2) for a, b, c in zip(one, two, three))
+
+
+def skip_silence(frames, at):
+    while at < len(frames) and frames[at] == (0, 0):
+        at += 1
+    return at
+
+
+def validate_stream_pcm(frames, at):
+    """One unbroken second of three mixed programs, silence, then the first
+    program alone, and nothing else. Every frame once and in order."""
+    for name, length, pattern in (("mixed programs", PLAYED, mixed_programs),
+                                  ("resumed program", RESUMED, lambda i: tone(1, i))):
+        at = skip_silence(frames, at)
+        for i in range(length):
+            if at + i >= len(frames) or frames[at + i] != pattern(i):
+                raise ValueError(f"{name}: frame {i} is missing, repeated or wrong")
+        at += length
+        if at < len(frames) and frames[at] != (0, 0):
+            raise ValueError(f"{name}: no silence after the end")
+    if skip_silence(frames, at) != len(frames):
+        raise ValueError("unexpected PCM after the last program")
+
+
 def validate_api_pcm(raw):
     """Keep the original >=4096 mixed-frame gate and require a distinct
-    subsequent four-page guarded window, exactly once and in order.
+    subsequent four-page guarded window, exactly once and in order, and
+    after it the continuous programs of `validate_stream_pcm`.
     No unexplained nonzero samples, including after the muted window,
     are accepted."""
-    if len(raw) > 1024 * 1024 or len(raw) % 4:
+    if len(raw) > 2 * 1024 * 1024 or len(raw) % 4:
         raise ValueError("invalid raw stereo PCM size")
     frames = list(struct.iter_unpack("<hh", raw))
     def segment(start, pattern, minimum):
@@ -164,8 +212,10 @@ def validate_api_pcm(raw):
     expected = [service_sample(i) for i in range(4096)]
     if frames[end:end + len(expected)] != expected:
         raise ValueError("missing, reordered, replayed or corrupted service PCM")
-    if any(frame != (0, 0) for frame in frames[end + len(expected):]):
+    end += len(expected)
+    if frames[end:end + 1] != [(0, 0)]:
         raise ValueError("unexpected PCM after guarded service window")
+    validate_stream_pcm(frames, end)
     return mixed, len(expected)
 
 
@@ -217,10 +267,10 @@ def fixture(iso, backend, source):
             raise
         mixed = ""
         if source == "pattern":
-            if not sink.is_file() or sink.stat().st_size > 1024 * 1024:
+            if not sink.is_file() or sink.stat().st_size > 2 * 1024 * 1024:
                 raise ValueError("missing or oversized translated playback capture")
             old_frames, api_frames = validate_api_pcm(sink.read_bytes())
-            mixed = f", {old_frames} mixed + {api_frames} service exact output frames"
+            mixed = f", {old_frames} mixed + {api_frames} service + {PLAYED + RESUMED} continuous exact output frames"
         print(f"PASS: {backend}/{source}: 6144 original + 4096 service exact input frames{mixed}, DMA denial/revocation, reclaimed", flush=True)
 
 
@@ -228,10 +278,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso_vtd", type=Path)
     parser.add_argument("iso_amdvi", type=Path)
+    parser.add_argument("--only", choices=[f"{b}/{s}" for b in ("vtd", "amdvi") for s in ("silence", "pattern")],
+                        help="run one of the four guests; the gate runs all")
     args = parser.parse_args()
     for backend, iso in (("vtd", args.iso_vtd), ("amdvi", args.iso_amdvi)):
         for source in ("silence", "pattern"):
-            fixture(iso, backend, source)
+            if args.only in (None, f"{backend}/{source}"):
+                fixture(iso, backend, source)
 
 
 if __name__ == "__main__":

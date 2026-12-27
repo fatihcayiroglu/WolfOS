@@ -1195,6 +1195,12 @@ class Qmp:
 
     def send(self, *events: dict) -> None:
         self.execute("input-send-event", events=list(events))
+        if any(event["type"] in ("rel", "btn") for event in events):
+            # QEMU's PS/2 mouse holds five packets. A motion that does not
+            # fit is merged with the next event and takes that event's
+            # buttons, so a drag sent faster than the guest reads loses
+            # its end. A hand is slower than this.
+            time.sleep(0.05)
 
 
 def key(name: str, down: bool) -> dict:

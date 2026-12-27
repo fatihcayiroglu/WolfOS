@@ -2,7 +2,9 @@
 //
 // Prints "count 1" to "count 5", sleeping 5 ticks (50 ms) after each
 // line, then exits with status 0. It runs while other processes run:
-// every SLEEP gives the CPU to the next one.
+// every SLEEP gives the CPU to the next one. Before each line it computes
+// for 150 million TSC cycles, so next to a program that never yields it
+// keeps a CPU contended long enough for the balancer to see (ADR-0364).
 //   21 GETPID, 4 PUTC, 23 SLEEP(ticks), 9 EXIT_STATUS.
 
 .intel_syntax noprefix
@@ -18,6 +20,16 @@ _start:
 
     mov r12d, 1
 line:
+    rdtsc
+    shl rdx, 32
+    lea r13, [rax + rdx + 150000000]
+work:
+    pause
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    cmp rax, r13
+    jb work
     lea rbx, [rip + label]
 print:
     movzx edi, byte ptr [rbx]
