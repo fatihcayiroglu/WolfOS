@@ -733,6 +733,12 @@ pub fn function_identity(address: PciAddress) -> PciIdentity {
     }
 }
 
+/// One 32-bit base address register, read-only.
+#[cfg(wolfos_desktop)]
+pub fn bar(address: PciAddress, offset: u8) -> u32 {
+    read_u32(address.bus, address.device, address.function, offset)
+}
+
 /// The function's COMMAND register, read-only.
 pub fn command_register(address: PciAddress) -> u16 {
     read_u32(address.bus, address.device, address.function, 0x04) as u16

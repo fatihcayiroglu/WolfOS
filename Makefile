@@ -467,6 +467,9 @@ desktop-session-smoke:
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 800x600
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 1920x1080 --scales 100,200
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 3840x2160 --scales 200,400
+	# Its size at run time, up to 8K, and a second screen (ADR-0436).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_screens_smoke.py
+	python3 scripts/qemu_desktop_screens_smoke.py $(OUT)/wolfos-normal.iso
 
 # The same session with no network adapter in the machine (ADR-0391).
 .PHONY: desktop-offline-smoke

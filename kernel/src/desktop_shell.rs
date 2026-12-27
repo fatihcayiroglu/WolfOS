@@ -21,6 +21,7 @@ mod shell_command;
 #[cfg(not(test))]
 use crate::shell_command;
 use shell_command::Command;
+use wolfos_model::screen_modes;
 use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
 use wolfos_model::display_viewport::{self, Viewport};
 
@@ -38,7 +39,7 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"scale auto", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"scale auto", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
@@ -63,6 +64,8 @@ pub struct Facts {
     pub allocated_frames: usize,
     /// The interface scale in use, in percent; 0 follows the screen.
     pub scale: u16,
+    /// What each screen shows and could show (ADR-0436).
+    pub screens: [screen_modes::Info; screen_modes::SCREENS],
     /// Seconds since 1970 in UTC, if the machine has a clock.
     pub unix: Option<u64>,
     /// The user's time zone, in minutes east of UTC.
@@ -99,6 +102,8 @@ pub enum Action {
     Layout(KeyLayout),
     /// Show the interface at this scale, in percent; 0 follows the screen.
     Scale(u16),
+    /// Try this size on a screen; none switches the second one off.
+    Resolution(usize, Option<(u32, u32)>),
     /// Show times this many minutes east of UTC.
     Zone(i16),
     /// A foreground process runs; the prompt waits for
@@ -137,6 +142,49 @@ fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     } else {
         reply.number(facts.scale.into());
         reply.put(b"%\r\n");
+    }
+}
+
+/// `resolution`: what each screen shows and can show; `resolution 1280x720`
+/// tries a size on the first and `resolution 2 1280x720`, or `off`, on the
+/// second. The desktop takes it back unless it is confirmed (ADR-0436).
+fn resolution_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("resolution");
+    let (screen, size) = match wanted {
+        [b'1', rest @ ..] if rest.first().is_none_or(|&b| b == b' ') => (0, trim(rest)),
+        [b'2', rest @ ..] if rest.first().is_none_or(|&b| b == b' ') => (1, trim(rest)),
+        size => (0, size),
+    };
+    let info = facts.screens[screen];
+    let mut text = [0u8; 11];
+    if size == b"off" && screen == 1 && info.size.is_some() {
+        reply.action = Action::Resolution(1, None);
+        return reply.put(b"second screen off\r\n");
+    }
+    if let Some(size) = screen_modes::parse(size).filter(|&size| info.offers(size)) {
+        reply.action = Action::Resolution(screen, Some(size));
+        reply.put(b"trying ");
+        reply.put(screen_modes::text(size, &mut text));
+        return reply.put(b": Enter keeps it, Esc goes back\r\n");
+    }
+    for (n, info) in facts.screens.into_iter().enumerate() {
+        reply.put(b"screen ");
+        reply.number(n as u64 + 1);
+        reply.put(b": ");
+        match info.size {
+            Some(size) => reply.put(screen_modes::text(size, &mut text)),
+            None => reply.put(if info.offered != 0 { b"off" } else { b"none" }),
+        }
+        if info.offered == 0 {
+            reply.put(if info.size.is_some() { b", set by the firmware\r\n" } else { b"\r\n" });
+            continue;
+        }
+        reply.put(b", of");
+        for mode in info.modes() {
+            reply.put(b" ");
+            reply.put(screen_modes::text(mode, &mut text));
+        }
+        reply.put(b"\r\n");
     }
 }
 
@@ -2005,6 +2053,11 @@ impl Shell {
             {
                 return date_command(trim(rest), facts, reply);
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"resolution")
+                && (rest.is_empty() || rest[0] == b' ')
+            {
+                return resolution_command(trim(rest), facts, reply);
+            }
         }
         let line = trim(&self.line[..self.len]);
         match line {
@@ -2045,7 +2098,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format, disk check\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format, disk check\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2219,6 +2272,7 @@ mod tests {
             metadata_frames: 4,
             allocated_frames: 1_020,
             scale: 0,
+            screens: Default::default(),
             unix: Some(1_798_398_309),
             zone: 180,
             power_plan: true,
@@ -2861,6 +2915,32 @@ mod tests {
         let reply = shell.input_with(b"date\r", || Facts { unix: None, ..facts() }, &mut NoVolume, &mut Fake::new());
         assert!(text(&reply).contains("no clock"), "{}", text(&reply));
         assert_eq!(typed(&mut shell, b"dates\r").ran, Some("unknown"));
+    }
+
+    #[test]
+    fn resolution_lists_the_screens_and_asks_for_a_size() {
+        let run = |line: &[u8], facts: Facts| {
+            let mut reply = Reply::new();
+            resolution_command(line, facts, &mut reply);
+            assert_eq!(reply.ran, Some("resolution"));
+            (reply.action, text(&reply).to_string())
+        };
+        let on = screen_modes::Info { size: Some((1280, 800)), offered: 0b111 };
+        let both = Facts { screens: [on, screen_modes::Info { size: None, ..on }], ..facts() };
+        let list = "screen 1: 1280x800, of 640x480 800x600 1024x768\r\nscreen 2: off, of 640x480 800x600 1024x768\r\n";
+        for line in [&b""[..], b"1920x1080", b"off", b"2", b"2 off", b"1 off", b"3 640x480", b"2640x480", b"big"] {
+            assert_eq!(run(line, both), (Action::None, list.into()), "{line:?}");
+        }
+        assert_eq!(run(b"800x600", both), (Action::Resolution(0, Some((800, 600))), "trying 800x600: Enter keeps it, Esc goes back\r\n".into()));
+        assert_eq!(run(b"1 800x600", both).0, Action::Resolution(0, Some((800, 600))));
+        assert_eq!(run(b"2 640x480", both).0, Action::Resolution(1, Some((640, 480))));
+        let lit = Facts { screens: [on; 2], ..facts() };
+        assert_eq!(run(b"2 off", lit).0, Action::Resolution(1, None));
+        let fixed = Facts { screens: [screen_modes::Info { offered: 0, ..on }, Default::default()], ..facts() };
+        assert_eq!(run(b"640x480", fixed), (Action::None, "screen 1: 1280x800, set by the firmware\r\nscreen 2: none\r\n".into()));
+        let mut shell = Shell::new();
+        assert_eq!(typed(&mut shell, b"resolution\r").ran, Some("resolution"));
+        assert_eq!(typed(&mut shell, b"resolutions\r").ran, Some("unknown"));
     }
 
     #[test]

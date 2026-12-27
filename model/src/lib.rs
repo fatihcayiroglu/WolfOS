@@ -32,6 +32,7 @@ pub mod display_mode_policy;
 pub mod display_mode_transaction;
 pub mod display_multi_connector;
 pub mod display_viewport;
+pub mod screen_modes;
 
 // VirtIO-GPU wire and completion contracts, and the desktop presentation
 // model with its damage, surface and scene parts.

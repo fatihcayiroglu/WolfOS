@@ -650,14 +650,17 @@ pub mod desk {
     use super::wolfgfx;
     use super::{Keymap, encode};
     use wolfos_model::civil_time::{local, Civil};
+    use wolfos_model::display_layout::{self, Arrangement};
     use wolfos_model::display_viewport::{self, Viewport};
+    use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
     /// The logical canvas is bounded independently of the physical mode.
     pub use wolfos_model::display_viewport::{MAX_WIDTH, MAX_HEIGHT};
     #[cfg(test)]
     use wolfos_model::display_viewport::{MIN_WIDTH, MIN_HEIGHT};
-    pub const SCREEN_PIXELS: usize = (MAX_WIDTH * MAX_HEIGHT) as usize;
+    /// Both screens side by side, each showing the largest canvas.
+    pub const SCREEN_PIXELS: usize = SCREENS * (MAX_WIDTH * MAX_HEIGHT) as usize;
     pub const BACKGROUND: u32 = 0xff1b_2433;
 
     pub const STATUS_ID: u32 = 1;
@@ -724,7 +727,7 @@ pub mod desk {
     const MONITOR_PROCS: usize = 4;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
     pub const SETTINGS_COLS: usize = 40;
-    pub const SETTINGS_ROWS: usize = 12;
+    pub const SETTINGS_ROWS: usize = 14;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub const SETTINGS_PIXELS: usize = SettingsWindow::PIXELS;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }>;
@@ -760,6 +763,7 @@ pub mod desk {
     const MOVE_KEY: u32 = 0xe3;
     const LEFT_ALT: u16 = 0xe2;
     const RIGHT_ALT: u16 = 0xe6;
+    const ENTER: u16 = 0x28;
     const TAB: u16 = 0x2b;
     const F4: u16 = 0x3d;
     const UP: u16 = 0x52;
@@ -811,6 +815,24 @@ pub mod desk {
         fn from(error: RouteError) -> Self {
             Self::Route(error)
         }
+    }
+
+    /// The machine's screens, as the kernel drives them (ADR-0436): the one
+    /// the desktop started on, then a second.
+    pub trait Screens {
+        fn info(&self, screen: usize) -> Info;
+        /// Show `size`, or nothing. False when the adapter didn't take it and
+        /// shows what it did before, if it can.
+        fn set(&mut self, screen: usize, size: Option<(u32, u32)>) -> bool;
+    }
+
+    /// A screen size waiting to be confirmed.
+    struct Trying {
+        trial: Trial,
+        /// The interface scale to go back to with it.
+        scale: u16,
+        /// The seconds the status bar shows.
+        left: u64,
     }
 
     /// What one input did.
@@ -919,6 +941,16 @@ pub mod desk {
         /// in use, in percent.
         display: Option<(u64, u64)>,
         scale: u16,
+        /// The screens themselves, if the kernel can set their sizes; the
+        /// second one's size while it is on; and where each one's canvas is.
+        screens: Option<&'a mut dyn Screens>,
+        second: Option<(u64, u64)>,
+        outputs: display_layout::Layout,
+        /// A size being tried, and those the user has chosen.
+        trying: Option<Trying>,
+        chosen: wolf_settings::Screens,
+        /// Enter is held.
+        enter: bool,
         /// The user's time zone, minutes east of UTC, and the minute the
         /// status bar shows, counted from 1970 (ADR-0433).
         zone: i16,
@@ -1449,6 +1481,12 @@ pub mod desk {
                 speed: 1,
                 display: None,
                 scale: display_viewport::AUTO,
+                screens: None,
+                second: None,
+                outputs: arrange((width, height), None)?,
+                trying: None,
+                chosen: [None; SCREENS],
+                enter: false,
                 zone: 0,
                 minute: None,
                 running: [true, true, false, false, false, false, false],
@@ -1588,6 +1626,12 @@ pub mod desk {
                 self.cores.take(procs.cores());
             }
             self.now = now;
+            match self.trying.as_ref().map(|trying| (trying.trial.left(now), trying.left)) {
+                // Not confirmed: whoever is there may see nothing.
+                Some((None, _)) => self.put_screen_back()?,
+                Some((Some(left), shown)) if left != shown => self.show_status()?,
+                _ => {}
+            }
             if self.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
                 self.notice = None;
                 self.show_status()?;
@@ -1647,10 +1691,126 @@ pub mod desk {
             }
         }
 
-        /// Say what screen the desktop is shown on, before `start`: its
-        /// interface scales can then be chosen.
+        /// Say how large the one screen is, before `start`.
+        #[cfg(test)]
         pub fn set_display(&mut self, width: u64, height: u64) {
             self.display = Some((width, height));
+        }
+
+        /// The kernel's hold on the screens, before `start`: their sizes can
+        /// then be changed, and a second one shows more desktop.
+        pub fn set_screens(&mut self, screens: &'a mut dyn Screens) {
+            self.screens = Some(screens);
+            self.read_screens();
+        }
+
+        fn infos(&self) -> [Info; SCREENS] {
+            match self.screens.as_deref() {
+                Some(screens) => core::array::from_fn(|n| screens.info(n)),
+                None => {
+                    let size = self.display.map(|(w, h)| (w as u32, h as u32));
+                    [Info { size, offered: 0 }, Info::default()]
+                }
+            }
+        }
+
+        fn read_screens(&mut self) {
+            let [first, second] = self.infos();
+            let wide = |(w, h): (u32, u32)| (w.into(), h.into());
+            if let Some(size) = first.size {
+                self.display = Some(wide(size));
+            }
+            self.second = second.size.map(wide);
+        }
+
+        /// The size of the canvas both screens show, and which part of it
+        /// each one does.
+        pub fn canvas(&self) -> (u32, u32) {
+            self.desktop.size()
+        }
+
+        /// How the second screen shows its part of the canvas, and where that
+        /// part starts from the left.
+        pub fn second_view(&self) -> Option<(Viewport, u32)> {
+            let (w, h) = self.second?;
+            let view = Viewport::scaled(w, h, self.scale).or_else(|| Viewport::for_screen(w, h))?;
+            Some((view, self.outputs.area(1)?.x as u32))
+        }
+
+        /// Set a screen's size now and lay the desktop out for it. False, with
+        /// the desktop as it was, when the adapter refuses.
+        fn set_screen(&mut self, screen: usize, size: Option<(u32, u32)>) -> Result<bool, DeskError> {
+            let Some(screens) = self.screens.as_deref_mut() else { return Ok(false) };
+            let took = screens.set(screen, size);
+            // Whatever it shows now, taken or not, is what there is to fill.
+            self.read_screens();
+            self.lay_out()?;
+            self.desktop.damage_all();
+            Ok(took)
+        }
+
+        /// Try a size the user asked for: it goes back by itself unless it is
+        /// confirmed. Switching the second screen off needs no trial.
+        fn try_screen(&mut self, screen: usize, size: Option<(u32, u32)>) -> Result<(), DeskError> {
+            let info = self.infos()[screen];
+            if info.size == size || self.trying.is_some() || size.is_some_and(|size| !info.offers(size)) || (size.is_none() && screen == 0) {
+                return Ok(());
+            }
+            let scale = self.scale;
+            if !self.set_screen(screen, size)? {
+                self.scale = scale;
+                self.lay_out()?;
+                self.notify(b"The screen did not take that size")?;
+            } else if size.is_none() {
+                self.chosen[screen] = Some(None);
+                self.store_settings()?;
+            } else {
+                let trial = Trial::new(screen, info.size, self.now, self.enter);
+                self.trying = Some(Trying { trial, scale, left: 0 });
+                self.show_status()?;
+            }
+            self.show_settings()
+        }
+
+        fn keep_screen(&mut self) -> Result<(), DeskError> {
+            let Some(trying) = self.trying.take() else { return Ok(()) };
+            let screen = trying.trial.screen;
+            self.chosen[screen] = Some(self.infos()[screen].size);
+            self.show_status()?;
+            self.store_settings()
+        }
+
+        fn put_screen_back(&mut self) -> Result<(), DeskError> {
+            let Some(trying) = self.trying.take() else { return Ok(()) };
+            self.scale = trying.scale;
+            self.set_screen(trying.trial.screen, trying.trial.before)?;
+            self.notify(b"The screen has its size from before again")?;
+            self.show_settings()
+        }
+
+        fn notify(&mut self, text: &[u8]) -> Result<(), DeskError> {
+            let mut line = Line::new();
+            line.put(text);
+            self.notice = Some((line, self.now + NOTICE_TICKS));
+            self.show_status()
+        }
+
+        /// It is clock tick `now`: a size tried from here on has its time
+        /// counted from it, however long the desktop was busy with input.
+        pub fn tell_ticks(&mut self, now: u64) {
+            self.now = now;
+        }
+
+        /// The size being tried, for the status bar.
+        pub fn trying(&self) -> Option<(usize, (u32, u32))> {
+            let screen = self.trying.as_ref()?.trial.screen;
+            Some((screen, self.infos()[screen].size?))
+        }
+
+        /// `facts` with what only the desktop knows.
+        fn complete(&self, facts: Facts) -> Facts {
+            let (width, height) = self.display.unwrap_or((facts.width, facts.height));
+            Facts { width, height, scale: self.scale, zone: self.zone, screens: self.infos(), ..facts }
         }
 
         /// How the desktop is shown on that screen now.
@@ -1685,24 +1845,41 @@ pub mod desk {
         /// Show the interface at `percent`; false, with nothing changed,
         /// when this screen has no room for it.
         fn set_scale(&mut self, percent: u16) -> Result<bool, DeskError> {
-            let Some(view) = self.display.and_then(|(w, h)| Viewport::scaled(w, h, percent)) else {
+            if self.display.and_then(|(w, h)| Viewport::scaled(w, h, percent)).is_none() {
                 return Ok(false);
-            };
+            }
             self.scale = percent;
-            let (width, height) = view.logical_size();
-            self.resize_screen(width, height)?;
+            self.lay_out()?;
             Ok(true)
         }
 
-        /// Lay the desktop out on a canvas of another size: windows keep
-        /// their size and place where they fit, maximised ones fill the new
-        /// work area, and nothing is left where it can't be reached.
-        fn resize_screen(&mut self, width: u32, height: u32) -> Result<(), DeskError> {
-            if (width, height) == (self.width, self.height) {
+        /// Lay the desktop out for the screens and the scale there are now:
+        /// windows keep their size and place on their screen where they fit,
+        /// maximised ones fill its new work area, and nothing is left where
+        /// it can't be reached. A scale the first screen has no room for
+        /// becomes automatic.
+        fn lay_out(&mut self) -> Result<(), DeskError> {
+            let Some((w, h)) = self.display else { return Ok(()) };
+            if Viewport::scaled(w, h, self.scale).is_none() {
+                self.scale = display_viewport::AUTO;
+            }
+            let (width, height) = Viewport::scaled(w, h, self.scale).ok_or(DeskError::Screen)?.logical_size();
+            let second = self.second.and_then(|(w, h)| {
+                Viewport::scaled(w, h, self.scale).or_else(|| Viewport::for_screen(w, h))
+            });
+            let old = self.outputs;
+            let outputs = arrange((width, height), second.map(Viewport::logical_size))?;
+            if [0, 1].map(|n| outputs.area(n)) == [0, 1].map(|n| old.area(n)) {
                 return Ok(());
             }
-            let old = (self.width as i32, self.height as i32);
-            self.desktop.set_size(width, height)?;
+            // Each window stays on its screen while that is there.
+            let mut homes = [0u8; APPS.len()];
+            for (home, app) in homes.iter_mut().zip(APPS) {
+                *home = Some(self.home(app)?).filter(|&n| outputs.area(n).is_some()).unwrap_or(0);
+            }
+            let canvas = outputs.bounds().ok_or(DeskError::Screen)?;
+            self.desktop.set_size(canvas.w, canvas.h)?;
+            self.outputs = outputs;
             (self.width, self.height) = (width, height);
             self.drag = None;
             let mut drawn = None;
@@ -1717,41 +1894,49 @@ pub mod desk {
             self.desktop.move_to(STATUS_ID, ((width - Status::WIDTH) / 2) as i32, STATUS_Y)?;
             let menu = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
             self.desktop.move_to(LAUNCHER_ID, menu, bar - LauncherWindow::HEIGHT as i32)?;
-            for app in APPS {
+            for (app, on) in APPS.into_iter().zip(homes) {
+                let (_, _, w0, h0) = self.work(on);
                 let filled = if let Some(slot) = program(app) {
                     let filled = self.program_restore[slot].is_some();
                     if let Some((w, h)) = self.windows.size(slot) {
                         // `program_resize` keeps it within the work area.
-                        let (w, h) = if filled { (width, height) } else { (w, h) };
-                        self.program_resize(slot, w, h)?;
+                        let (w, h) = if filled { (w0, h0) } else { (w, h) };
+                        self.program_resize(slot, on, w, h)?;
                     }
                     filled
                 } else if app == TERMINAL_ID || app == EDITOR_ID {
                     let filled = self.restore[sized(app)].is_some();
                     let (cols, rows) = if filled {
-                        self.fit()
+                        self.fit(on)
                     } else if app == EDITOR_ID {
                         self.editor_window.grid()
                     } else {
                         self.term.grid()
                     };
-                    self.resize_app(app, cols, rows)?;
+                    self.resize_app(app, on, cols, rows)?;
                     filled
                 } else {
                     false
                 };
                 let (x, y, w, h) = self.desktop.bounds(app + FRAME)?;
-                let top = BELOW_STATUS as i32;
+                let (left, top, _, _) = self.work(on);
+                let (right, bottom) = (left + w0 as i32 - w as i32, top + h0 as i32 - h as i32);
+                let from = old.area(on).map_or(left, |area| area.x);
                 let (x, y) = if filled {
-                    (0, top)
+                    (left, top)
                 } else {
-                    (x.clamp(0, (width as i32 - w as i32).max(0)), y.clamp(top, (bar - h as i32).max(top)))
+                    ((x - from + left).clamp(left, right.max(left)), y.clamp(top, bottom.max(top)))
                 };
                 self.place(app, x, y)?;
             }
-            // The pointer stays over the same part of the screen.
+            // The pointer stays over the same part of its screen.
             let (x, y) = self.router.pointer();
-            let (x, y) = (x * width as i32 / old.0, y * height as i32 / old.1);
+            let (x, y) = old.locate(x, y)
+                .and_then(|on| {
+                    let (was, is) = (old.area(on.connector)?, self.outputs.area(on.connector)?);
+                    Some((is.x + (on.x * is.w / was.w) as i32, is.y + (on.y * is.h / was.h) as i32))
+                })
+                .unwrap_or(((width / 2) as i32, (height / 2) as i32));
             self.router.handle(&mut self.desktop, Event::PointerTo { x, y })?;
             self.desktop.damage_all();
             Ok(())
@@ -1805,7 +1990,8 @@ pub mod desk {
         /// Banner, prompt, status line, monitor, frames and taskbar,
         /// composed in full.
         pub fn start(&mut self, facts: Facts, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
-            self.facts = facts;
+            self.lay_out()?;
+            self.facts = self.complete(facts);
             let reply = self.shell.start();
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             self.show_status()?;
@@ -1821,14 +2007,15 @@ pub mod desk {
             self.compose(screen)
         }
 
-        /// Repaint what changed into `screen` (`width` x `height`, no
+        /// Repaint what changed into `screen` (the canvas's size, no
         /// padding) and say where.
         pub fn compose(&mut self, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
-            let pixels = (self.width * self.height) as usize;
+            let (width, height) = self.desktop.size();
+            let pixels = (width * height) as usize;
             let mut target = Surface {
-                width: self.width,
-                height: self.height,
-                pitch: self.width,
+                width,
+                height,
+                pitch: width,
                 color: screen.get_mut(..pixels).ok_or(Error::InvalidImage)?,
                 depth: None,
             };
@@ -1851,6 +2038,21 @@ pub mod desk {
                 desk.after()?;
                 Ok(Outcome { repaint: desk.compose(screen)?, ran: None, action: Action::None })
             };
+            if usage == ENTER {
+                self.enter = down;
+            }
+            // A size being tried asks for an answer first; releases still
+            // reach the window that saw the press.
+            if let Some(trying) = self.trying.as_mut() {
+                match trying.trial.key(usage, down) {
+                    Verdict::Keep => self.keep_screen()?,
+                    Verdict::Back => self.put_screen_back()?,
+                    Verdict::Wait => {}
+                }
+                if down {
+                    return quiet(self, screen);
+                }
+            }
             if usage == LEFT_ALT || usage == RIGHT_ALT {
                 self.alt = down;
             }
@@ -1984,6 +2186,11 @@ pub mod desk {
                                 self.store_settings()?;
                             }
                         }
+                        Change::Screen(screen, step) => {
+                            if let Some(size) = self.infos()[screen].next(step, screen > 0) {
+                                self.try_screen(screen, size)?;
+                            }
+                        }
                     }
                 }
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
@@ -1991,7 +2198,8 @@ pub mod desk {
                 }
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
-                        let (mut seen, scale, zone) = (None, self.scale, self.zone);
+                        let mut seen = None;
+                        let own = self.complete(Facts::default());
                         let before = self.files.summary();
                         let mut none = NoProcesses;
                         let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
@@ -2021,7 +2229,11 @@ pub mod desk {
                         let reply: Reply = self.shell.input_with(
                             typed,
                             || {
-                                let read = Facts { scale, zone, ..facts() };
+                                let (mut read, known) = (facts(), self.display.is_some());
+                                if known {
+                                    (read.width, read.height) = (own.width, own.height);
+                                }
+                                (read.scale, read.zone, read.screens) = (own.scale, own.zone, own.screens);
                                 seen = Some(read);
                                 read
                             },
@@ -2047,6 +2259,9 @@ pub mod desk {
                             && self.set_scale(percent)?
                         {
                             self.store_settings()?;
+                        }
+                        if let Action::Resolution(screen, size) = action {
+                            self.try_screen(screen, size)?;
                         }
                         if let Action::Zone(zone) = action {
                             self.zone = zone;
@@ -2165,7 +2380,7 @@ pub mod desk {
                     if let Some(restore) = self.restore[0].take() {
                         self.place(TERMINAL_ID, restore.x, restore.y)?;
                     }
-                    self.resize_app(TERMINAL_ID, COLS, ROWS)?;
+                    self.resize_app(TERMINAL_ID, self.home(TERMINAL_ID)?, COLS, ROWS)?;
                     self.term.write(&mut self.desktop, b"\x1b[2J\x1b[H")?;
                 }
                 SETTINGS_ID => {
@@ -2180,7 +2395,7 @@ pub mod desk {
                     if let Some(restore) = self.restore[1].take() {
                         self.place(EDITOR_ID, restore.x, restore.y)?;
                     }
-                    self.resize_app(EDITOR_ID, EDITOR_COLS, EDITOR_ROWS)?;
+                    self.resize_app(EDITOR_ID, self.home(EDITOR_ID)?, EDITOR_COLS, EDITOR_ROWS)?;
                     self.editor.clear();
                     self.show_editor()?;
                 }
@@ -2388,11 +2603,25 @@ pub mod desk {
             Ok(())
         }
 
-        /// The largest grid WolfTerminal can take on this screen: the
-        /// work area between the status bar and the taskbar.
-        fn fit(&self) -> (usize, usize) {
-            let work = self.height - BELOW_STATUS - taskbar::HEIGHT;
-            let (w, h) = window_frame::inner_resizable(self.width, work);
+        /// The screen that shows the middle of an application's title bar.
+        fn home(&self, app: u32) -> Result<u8, DeskError> {
+            let (x, y, w, _) = self.desktop.bounds(app + FRAME)?;
+            Ok(self.outputs.locate(x + (w / 2) as i32, y.max(0)).map_or(0, |on| on.connector))
+        }
+
+        /// The part of the canvas windows can fill on a screen: between the
+        /// status bar and the taskbar on the first, all of the second.
+        fn work(&self, on: u8) -> (i32, i32, u32, u32) {
+            match self.outputs.area(on) {
+                Some(area) if on != 0 => (area.x, area.y, area.w, area.h),
+                _ => (0, BELOW_STATUS as i32, self.width, self.height - BELOW_STATUS - taskbar::HEIGHT),
+            }
+        }
+
+        /// The largest grid WolfTerminal can take on a screen.
+        fn fit(&self, on: u8) -> (usize, usize) {
+            let (_, _, w, h) = self.work(on);
+            let (w, h) = window_frame::inner_resizable(w, h);
             ((w as usize / CELL_W).min(MAX_COLS), (h as usize / CELL_H).min(MAX_ROWS))
         }
 
@@ -2407,10 +2636,10 @@ pub mod desk {
         }
 
         /// Give WolfTerminal a `cols` x `rows` grid, kept between the
-        /// smallest grid and the largest that fits the screen; its frame
+        /// smallest grid and the largest that fits screen `on`; its frame
         /// grows or shrinks around it. Returns whether the size changed.
-        fn resize_app(&mut self, app: u32, cols: usize, rows: usize) -> Result<bool, DeskError> {
-            let (max_cols, max_rows) = self.fit();
+        fn resize_app(&mut self, app: u32, on: u8, cols: usize, rows: usize) -> Result<bool, DeskError> {
+            let (max_cols, max_rows) = self.fit(on);
             let (cols, rows) = (cols.clamp(MIN_COLS, max_cols), rows.clamp(MIN_ROWS, max_rows));
             let window = if app == EDITOR_ID { &mut *self.editor_window } else { &mut *self.term };
             if window.grid() == (cols, rows) {
@@ -2436,32 +2665,43 @@ pub mod desk {
         /// Maximise WolfTerminal or WolfEditor over the work area, or put
         /// it back where and as large as it was.
         fn toggle_maximize(&mut self, app: u32) -> Result<(), DeskError> {
+            let on = self.home(app)?;
+            let (left, top, work_w, work_h) = self.work(on);
             if let Some(slot) = program(app) {
                 if let Some((x, y, w, h)) = self.program_restore[slot].take() {
-                    self.program_resize(slot, w, h)?;
-                    self.place(app, x, y)?;
+                    self.program_resize(slot, on, w, h)?;
+                    self.put_back(app, x, y)?;
                 } else if let Some((w, h)) = self.windows.size(slot) {
                     let (x, y, _, _) = self.desktop.bounds(app + FRAME)?;
                     self.program_restore[slot] = Some((x, y, w, h));
-                    self.place(app, 0, BELOW_STATUS as i32)?;
-                    let work = self.height - BELOW_STATUS - taskbar::HEIGHT;
-                    let (w, h) = window_frame::inner_resizable(self.width, work);
-                    self.program_resize(slot, w, h)?;
+                    self.place(app, left, top)?;
+                    let (w, h) = window_frame::inner_resizable(work_w, work_h);
+                    self.program_resize(slot, on, w, h)?;
                 }
                 return self.focus_app(app);
             }
             if let Some(restore) = self.restore[sized(app)].take() {
-                self.resize_app(app, restore.cols, restore.rows)?;
-                self.place(app, restore.x, restore.y)?;
+                self.resize_app(app, on, restore.cols, restore.rows)?;
+                self.put_back(app, restore.x, restore.y)?;
             } else {
                 let (x, y, _, _) = self.desktop.bounds(app + FRAME)?;
                 let (cols, rows) = if app == EDITOR_ID { self.editor_window.grid() } else { self.term.grid() };
                 self.restore[sized(app)] = Some(Restore { x, y, cols, rows });
-                self.place(app, 0, BELOW_STATUS as i32)?;
-                let (cols, rows) = self.fit();
-                self.resize_app(app, cols, rows)?;
+                self.place(app, left, top)?;
+                let (cols, rows) = self.fit(on);
+                self.resize_app(app, on, cols, rows)?;
             }
             self.focus_app(app)
+        }
+
+        /// Move a frame to where it was, or to the first screen if no screen
+        /// shows that place any more.
+        fn put_back(&mut self, app: u32, x: i32, y: i32) -> Result<(), DeskError> {
+            let (_, _, w, h) = self.desktop.bounds(app + FRAME)?;
+            let kept = self.outputs.reachable(display_layout::Rect { x, y, w, h });
+            let (x, y) = kept.map_or((x, y), |kept| (kept.x, kept.y));
+            let covered = y < BELOW_STATUS as i32 && self.outputs.locate(x.max(0), y.max(0)).is_none_or(|on| on.connector == 0);
+            self.place(app, x, if covered { BELOW_STATUS as i32 } else { y })
         }
 
         /// Follow a grip drag: the frame's bottom-right corner stays under
@@ -2472,11 +2712,12 @@ pub mod desk {
             let w = (px - drag.grab.0 - fx).max(0) as u32;
             let h = (py - drag.grab.1 - fy).max(0) as u32;
             let (cw, ch) = window_frame::inner_resizable(w, h);
+            let on = self.home(drag.app)?;
             if let Some(slot) = program(drag.app) {
-                self.program_resize(slot, cw, ch)?;
+                self.program_resize(slot, on, cw, ch)?;
                 return Ok(());
             }
-            self.resize_app(drag.app, cw as usize / CELL_W, ch as usize / CELL_H)?;
+            self.resize_app(drag.app, on, cw as usize / CELL_W, ch as usize / CELL_H)?;
             Ok(())
         }
 
@@ -2583,7 +2824,17 @@ pub mod desk {
         ) -> Result<Option<Rect>, DeskError> {
             let (dx, dy) = (dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
             if dx != 0 || dy != 0 {
-                let moved = self.router.handle(&mut self.desktop, Event::PointerBy { dx, dy })?;
+                let event = if self.second.is_none() {
+                    Event::PointerBy { dx, dy }
+                } else {
+                    // Screens of different heights leave corners of the
+                    // canvas that neither shows.
+                    let from = self.router.pointer();
+                    let to = (from.0.saturating_add(dx), from.1.saturating_add(dy));
+                    let (x, y) = self.outputs.pointer(from, to).unwrap_or(from);
+                    Event::PointerTo { x, y }
+                };
+                let moved = self.router.handle(&mut self.desktop, event)?;
                 if let Some(Delivery::Pointer { id, x, y, buttons }) = moved
                     && let Some(slot) = program(id)
                 {
@@ -2723,12 +2974,12 @@ pub mod desk {
         }
 
         /// Give a program window `width` x `height` pixels, kept within its
-        /// limits and the work area; it is cleared, its frame redrawn, and
+        /// limits and the work area of screen `on`; it is cleared, its frame redrawn, and
         /// the program told the size it now has.
-        fn program_resize(&mut self, slot: usize, width: u32, height: u32) -> Result<(), DeskError> {
+        fn program_resize(&mut self, slot: usize, on: u8, width: u32, height: u32) -> Result<(), DeskError> {
             let app = PROGRAM_IDS[slot];
-            let work = self.height - BELOW_STATUS - taskbar::HEIGHT;
-            let (fit_w, fit_h) = window_frame::inner_resizable(self.width, work);
+            let (_, _, work_w, work_h) = self.work(on);
+            let (fit_w, fit_h) = window_frame::inner_resizable(work_w, work_h);
             let (w, h) = (width.min(fit_w), height.min(fit_h));
             let Some((w, h)) = self.windows.set_size(slot, w, h) else {
                 return Ok(());
@@ -2781,7 +3032,7 @@ pub mod desk {
                 return Err(ProgramError::Desk);
             }
             // The fit keeps it inside the work area if the screen is small.
-            let _ = self.program_resize(slot, width, height);
+            let _ = self.program_resize(slot, 0, width, height);
             let (fx, fy) = (MARGIN as i32 + 60 + 40 * slot as i32, (BELOW_STATUS + MARGIN + 40) as i32 + 30 * slot as i32);
             self.place(app, fx, fy).map_err(|_| ProgramError::Desk)?;
             self.running[self::slot(app)] = true;
@@ -2979,7 +3230,24 @@ pub mod desk {
                 line.put(b"  ");
                 line.put(&text[11..]);
             }
+            let trying = self.trying().map(|(screen, size)| {
+                let left = self.trying.as_mut().map_or(0, |trying| {
+                    trying.left = trying.trial.left(self.now).unwrap_or(0);
+                    trying.left
+                });
+                (screen, size, left)
+            });
             match &self.notice {
+                _ if let Some((screen, size, left)) = trying => {
+                    let mut text = [0u8; 11];
+                    line.put(b"\r\n\x1b[2K \x1b[7m Screen ");
+                    line.number(screen as u64 + 1);
+                    line.put(b" \x1b[m ");
+                    line.put(screen_modes::text(size, &mut text));
+                    line.put(b": Enter keeps it, Esc goes back. Back by itself in ");
+                    line.number(left);
+                    line.put(b" s");
+                }
                 Some((notice, _)) => {
                     line.put(b"\r\n\x1b[2K \x1b[7m Notice \x1b[m ");
                     line.put(notice.as_bytes());
@@ -3239,7 +3507,7 @@ pub mod desk {
         /// WolfMonitor shows them, and what WolfFS and the desktop are
         /// using, at once. Returns what to repaint.
         pub fn sample(&mut self, facts: Facts, irqs: (usize, usize), screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
-            self.facts = facts;
+            self.facts = self.complete(facts);
             self.tell_time(facts.unix)?;
             self.irqs = irqs;
             self.show_monitor()?;
@@ -3259,7 +3527,7 @@ pub mod desk {
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
-            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale, self.zone, &mut text);
+            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale, self.zone, self.chosen, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
             self.stored = Some(written);
             self.settings_saves += u64::from(written);
@@ -3287,6 +3555,15 @@ pub mod desk {
             if let Some(volume) = stored.volume { self.audio.set_volume(volume); }
             if let Some(muted) = stored.muted { self.audio.set_muted(muted); }
             if let Some(zone) = stored.zone { self.zone = zone; }
+            // Sizes the user confirmed, where the screen still offers them.
+            for (screen, chosen) in stored.screens.into_iter().enumerate() {
+                let Some(size) = chosen else { continue };
+                self.chosen[screen] = chosen;
+                let info = self.infos()[screen];
+                if info.size != size && size.is_none_or(|size| info.offers(size)) {
+                    self.set_screen(screen, size)?;
+                }
+            }
             if let Some(scale) = stored.scale {
                 // Kept from another screen, it may not fit this one.
                 self.set_scale(scale)?;
@@ -3348,12 +3625,22 @@ pub mod desk {
 
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let mut text = Line::<512>::new();
-            self.settings.text(layout_name(self.layout), self.speed, self.audio, self.scale, &mut |bytes| text.put(bytes));
+            self.settings.text(layout_name(self.layout), self.speed, self.audio, self.scale, self.infos(), &mut |bytes| text.put(bytes));
             text.put(b"\r\n");
             text.put(wolf_settings::stored_note(self.stored));
             self.settings_window.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
         }
+    }
+
+    /// The canvas of each screen on one desktop: the second to the right of
+    /// the first, their tops level.
+    fn arrange(first: (u32, u32), second: Option<(u32, u32)>) -> Result<display_layout::Layout, DeskError> {
+        let mut outputs = display_layout::Layout::new(Arrangement::Extended);
+        for (n, (w, h)) in [Some(first), second].into_iter().enumerate().filter_map(|(n, size)| Some((n as u8, size?))) {
+            outputs.attach(n, w, h).map_err(|_| DeskError::Screen)?;
+        }
+        Ok(outputs)
     }
 
     fn free_mib(facts: &Facts) -> u64 {
@@ -3512,6 +3799,7 @@ pub mod desk {
                 metadata_frames: 4,
                 allocated_frames: 1_024,
                 scale: 0,
+                screens: Default::default(),
                 unix: None,
                 zone: 0,
                 power_plan: true,
@@ -4500,11 +4788,11 @@ pub mod desk {
             assert_eq!(desk.grid(), (MAX_COLS, MAX_ROWS));
             desk.compose(&mut b.screen).unwrap();
             run(&mut desk, b"scale 200\r", &mut b.screen);
-            assert_eq!(desk.grid(), desk.fit());
+            assert_eq!(desk.grid(), desk.fit(0));
             assert!(desk.grid().1 < grid.1 + 10);
             laid_out(&mut desk, &mut b.screen, 960, 540);
             run(&mut desk, b"scale 150\r", &mut b.screen);
-            assert_eq!(desk.grid(), desk.fit());
+            assert_eq!(desk.grid(), desk.fit(0));
             laid_out(&mut desk, &mut b.screen, 1280, 720);
             desk.toggle_maximize(TERMINAL_ID).unwrap();
             assert_eq!(desk.grid(), grid);
@@ -4513,6 +4801,207 @@ pub mod desk {
             let out = run(&mut desk, b"scale 400\r", &mut b.screen);
             assert_eq!((out.action, desk.scale()), (Action::None, 150));
             laid_out(&mut desk, &mut b.screen, 1280, 720);
+        }
+
+        /// Two adapters' worth of screens; `stuck` ones refuse every change.
+        struct TwoScreens {
+            size: [Option<(u32, u32)>; 2],
+            offered: [u16; 2],
+            stuck: bool,
+            sets: usize,
+        }
+
+        impl Screens for core::cell::RefCell<TwoScreens> {
+            fn info(&self, screen: usize) -> Info {
+                let own = self.borrow();
+                Info { size: own.size[screen], offered: own.offered[screen] }
+            }
+            fn set(&mut self, screen: usize, size: Option<(u32, u32)>) -> bool {
+                let own = self.get_mut();
+                own.sets += 1;
+                if !own.stuck {
+                    own.size[screen] = size;
+                }
+                !own.stuck
+            }
+        }
+
+        fn two(first: (u32, u32), second: Option<(u32, u32)>, offered: [u16; 2]) -> core::cell::RefCell<TwoScreens> {
+            core::cell::RefCell::new(TwoScreens { size: [Some(first), second], offered, stuck: false, sets: 0 })
+        }
+
+        fn say(desk: &mut Desk<'_>, line: &[u8], screen: &mut [u32]) {
+            for &c in line {
+                // The dotted i of the Turkish layout.
+                let key = if c == b'i' { 0x34 } else { usage(c) };
+                desk.key(key, true, facts, screen).unwrap();
+                desk.key(key, false, facts, screen).unwrap();
+            }
+        }
+
+        fn hint(desk: &Desk<'_>) -> String {
+            (0..COLS).map(|x| desk.status().cell(1, x).ch()).collect()
+        }
+
+        #[test]
+        fn a_new_screen_size_is_kept_by_enter_and_goes_back_without_it() {
+            let mut b = bufs();
+            let mut screens = two((1024, 768), None, [0x7f, 0]);
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(desk.canvas(), (800, 600));
+            // Busy with input since tick 400: the time to answer still
+            // starts at the request.
+            desk.after_processes(400, &mut b.screen).unwrap();
+            desk.tell_ticks(1000);
+            say(&mut desk, b"resolution 1920x1080", &mut b.screen);
+            // The Enter that asks for it, held, does not also confirm it.
+            for _ in 0..3 {
+                desk.key(0x28, true, facts, &mut b.screen).unwrap();
+            }
+            assert_eq!(desk.trying(), Some((0, (1920, 1080))));
+            desk.key(0x28, false, facts, &mut b.screen).unwrap();
+            assert_eq!(desk.view().unwrap().physical().width, 1920);
+            laid_out(&mut desk, &mut b.screen, 1280, 720);
+            assert!(hint(&desk).contains("Screen 1  1920x1080: Enter keeps it, Esc goes back. Back by itself in 15 s"), "{}", hint(&desk));
+            // Nothing typed meanwhile reaches a window or is saved.
+            say(&mut desk, b"halt", &mut b.screen);
+            desk.after_processes(2400, &mut b.screen).unwrap();
+            assert!(hint(&desk).contains("in 1 s"), "{}", hint(&desk));
+            assert!(!desk.files.exists(wolf_settings::FILE));
+            let all = desk.after_processes(2500, &mut b.screen).unwrap().unwrap();
+            assert_eq!((all.x, all.y, all.width, all.height), (0, 0, 800, 600));
+            assert_eq!((desk.trying(), desk.canvas()), (None, (800, 600)));
+            assert!(hint(&desk).contains("its size from before"));
+            laid_out(&mut desk, &mut b.screen, 800, 600);
+            // Esc takes it back at once, with the scale it had to give up.
+            assert!(desk.set_scale(125).unwrap());
+            say(&mut desk, b"resolution 640x480\r", &mut b.screen);
+            assert_eq!((desk.scale(), desk.canvas()), (0, (640, 480)));
+            laid_out(&mut desk, &mut b.screen, 640, 480);
+            desk.key(0x29, true, facts, &mut b.screen).unwrap();
+            assert_eq!((desk.trying(), desk.scale(), desk.canvas()), (None, 125, (819, 614)));
+            // Kept, it is what the next start uses.
+            say(&mut desk, b"resolution 1920x1080\r", &mut b.screen);
+            desk.key(0x28, true, facts, &mut b.screen).unwrap();
+            assert_eq!(desk.trying(), None);
+            let file = read(&mut desk, "settings.conf");
+            assert_eq!(file, b"layout=tr-q\nspeed=1\nvolume=100\nmuted=0\nscale=125\nscreen=1920x1080\n");
+            desk.after_processes(9000, &mut b.screen).unwrap();
+            assert_eq!(desk.canvas(), (1536, 864));
+
+            for (offered, size) in [(0x7f, (1536, 864)), (0x0f, (819, 614))] {
+                let mut b = bufs();
+                b.wolf_files.write_file(wolf_settings::FILE, &file).unwrap();
+                let mut screens = two((1024, 768), None, [offered, 0]);
+                let mut desk = open!(800, 600, b).unwrap();
+                desk.set_screens(&mut screens);
+                let all = desk.start(facts(), &mut b.screen).unwrap().unwrap();
+                assert_eq!((all.width, all.height), size);
+                assert_eq!(desk.trying(), None);
+                // A choice this screen can't follow is not forgotten.
+                desk.store_settings().unwrap();
+                assert_eq!(read(&mut desk, "settings.conf"), file);
+            }
+        }
+
+        #[test]
+        fn a_refused_size_changes_nothing() {
+            let mut b = bufs();
+            let mut screens = two((1024, 768), None, [0x7f, 0]);
+            screens.get_mut().stuck = true;
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            say(&mut desk, b"resolution 640x480\r", &mut b.screen);
+            assert_eq!((desk.trying(), desk.canvas()), (None, (800, 600)));
+            assert!(hint(&desk).contains("did not take that size"));
+            // Not offered, never asked for; the one shown is no change.
+            say(&mut desk, b"resolution 3840x2160\rresolution 1024x768\rresolution 2 off\r", &mut b.screen);
+            drop(desk);
+            assert_eq!(screens.get_mut().sets, 1);
+        }
+
+        #[test]
+        fn a_second_screen_shows_more_desktop() {
+            let mut b = bufs();
+            let mut screens = two((1280, 720), Some((800, 600)), [0x7f; 2]);
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.set_screens(&mut screens);
+            let all = desk.start(facts(), &mut b.screen).unwrap().unwrap();
+            assert_eq!((all.width, all.height), (2080, 720));
+            assert_eq!(desk.second_view().map(|(view, x)| (view.logical_size(), x)), Some(((800, 600), 1280)));
+            // The bars stay on the first screen.
+            assert_eq!(desk.window(TASKBAR_ID), Some((0, 700, 1280, 20)));
+            // The pointer crosses, and stops at the shorter screen's edge.
+            let mut held = 0;
+            let mut go = |desk: &mut Desk<'_>, dx, dy, buttons, screen: &mut [u32]| {
+                desk.pointer(dx, dy, buttons, &mut held, screen).unwrap();
+                desk.pointer_at()
+            };
+            assert_eq!(go(&mut desk, 1000, 0, 0, &mut b.screen), (1640, 360));
+            assert_eq!(go(&mut desk, 0, 500, 0, &mut b.screen), (1640, 599));
+            assert_eq!(go(&mut desk, 5000, 0, 0, &mut b.screen), (2079, 599));
+            // From below its bottom edge there is no way across.
+            assert_eq!(go(&mut desk, -1000, 0, 0, &mut b.screen), (1079, 599));
+            assert_eq!(go(&mut desk, 0, 90, 0, &mut b.screen), (1079, 689));
+            assert_eq!(go(&mut desk, 400, 0, 0, &mut b.screen), (1279, 689));
+            // A window dragged over is drawn there and fills it when maximised.
+            let grid = desk.grid();
+            desk.place(TERMINAL_ID, 1400, 50).unwrap();
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            assert_eq!(desk.grid(), desk.fit(1));
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).map(|(x, y, _, _)| (x, y)), Some((1280, 0)));
+            desk.compose(&mut b.screen).unwrap();
+            assert_ne!(b.screen[2080 * 5 + 1300], BACKGROUND);
+            // Another scale keeps it there.
+            assert!(desk.set_scale(150).unwrap());
+            assert_eq!(desk.canvas().0, 853 + 800, "the second falls back to its own scale");
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).map(|(x, y, _, _)| (x, y)), Some((853, 0)));
+            assert!(desk.set_scale(0).unwrap());
+            // Switched off, everything comes back to the first, for good.
+            desk.focus_app(TERMINAL_ID).unwrap();
+            say(&mut desk, b"resolution 2 off\r", &mut b.screen);
+            assert_eq!((desk.canvas(), desk.trying(), desk.second_view().is_none()), ((1280, 720), None, true));
+            assert_eq!(desk.grid(), desk.fit(0));
+            laid_out(&mut desk, &mut b.screen, 1280, 720);
+            assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("screen2=off\n"));
+            // Restored, it does not go to where only the second screen was.
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            assert_eq!(desk.grid(), grid);
+            desk.compose(&mut b.screen).unwrap();
+            laid_out(&mut desk, &mut b.screen, 1280, 720);
+            // On again is tried like any size.
+            say(&mut desk, b"resolution 2 1920x1080\r", &mut b.screen);
+            assert_eq!((desk.canvas(), desk.trying()), ((2560, 720), Some((1, (1920, 1080)))));
+            desk.key(0x29, true, facts, &mut b.screen).unwrap();
+            assert_eq!((desk.canvas(), desk.infos()[1].size), ((1280, 720), None));
+        }
+
+        #[test]
+        fn wolfsettings_steps_the_screens() {
+            let mut b = bufs();
+            let mut screens = two((1280, 720), None, [0x7f; 2]);
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            for _ in 0..5 { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            assert!(set_row(&desk, 7).contains("> Screen size      1280x720"), "{}", set_row(&desk, 7));
+            press(&mut desk, 0x4f, &mut b.screen);
+            assert_eq!(desk.trying(), Some((0, (1280, 800))));
+            assert!(set_row(&desk, 7).contains("1280x800"));
+            press(&mut desk, 0x28, &mut b.screen);
+            assert_eq!(desk.trying(), None);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            assert!(set_row(&desk, 8).contains("> Second screen    Off"));
+            // Left from off is the largest it offers.
+            press(&mut desk, 0x50, &mut b.screen);
+            assert_eq!(desk.trying(), Some((1, (2560, 1440))));
+            press(&mut desk, 0x28, &mut b.screen);
+            assert!(set_row(&desk, 13).contains("Saved to WolfFS"));
+            assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("screen=1280x800\nscreen2=2560x1440\n"));
         }
 
         #[test]
@@ -4549,14 +5038,14 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
-            assert!(set_row(&desk, 11).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 11));
+            assert!(set_row(&desk, 13).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 13));
             assert!(!desk.files.exists(wolf_settings::FILE));
             // Each change is written at once, in one transaction.
             let before = desk.files_summary().unwrap();
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\n");
             assert_eq!(desk.files_summary().unwrap().1, before.1 + 1);
-            assert!(set_row(&desk, 11).contains("Saved to WolfFS: settings.conf"));
+            assert!(set_row(&desk, 13).contains("Saved to WolfFS: settings.conf"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=2\nvolume=100\nmuted=0\n");
@@ -4597,7 +5086,7 @@ pub mod desk {
             taskbar_button(&mut desk, 2, &mut b.screen);
             assert!(set_row(&desk, 4).contains("Output volume    40%"));
             assert!(set_row(&desk, 5).contains("Output mute      On"));
-            assert!(set_row(&desk, 8).contains("no admitted device"));
+            assert!(set_row(&desk, 10).contains("no admitted device"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
