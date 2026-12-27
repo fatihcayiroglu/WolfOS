@@ -8,17 +8,41 @@ pub const FORMAT: u16 = 0x0011; // 48 kHz base, 16-bit, 2 channels.
 
 /// A short, non-musical electrical test pattern. Distinct channel values
 /// expose byte-order and channel swaps; a 64-frame period fits each page.
+#[cfg(any(test, feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
 pub fn sample(frame: usize) -> (i16, i16) {
     let i = (frame % 64) as i16;
     ((i - 32) * 192, ((i * 13) % 64 - 32) * 128)
 }
 
+#[cfg(test)]
 pub fn fill(page: &mut [u8; PAGE_BYTES]) {
     for (i, frame) in page.chunks_exact_mut(4).enumerate() {
         let (left, right) = sample(i);
         frame[..2].copy_from_slice(&left.to_le_bytes());
         frame[2..].copy_from_slice(&right.to_le_bytes());
     }
+}
+
+/// The guest test accepts either a complete silent capture or the original
+/// non-musical host fixture, never unchanged marker bytes or a partial page.
+/// The host validator requires the expected source for each separate boot.
+#[cfg(any(test, wolfaudio_translated))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Capture { Silence, Signal(usize) }
+
+#[cfg(any(test, wolfaudio_translated))]
+pub fn classify_capture(page: &[u8; PAGE_BYTES]) -> Option<Capture> {
+    if page.iter().all(|&byte| byte == 0) {
+        return Some(Capture::Silence);
+    }
+    let pair = |bytes: &[u8]| (
+        i16::from_le_bytes([bytes[0], bytes[1]]),
+        i16::from_le_bytes([bytes[2], bytes[3]]),
+    );
+    let phase = (0..64).find(|&i| pair(&page[..4]) == sample(i))?;
+    page.chunks_exact(4).enumerate()
+        .all(|(index, bytes)| pair(bytes) == sample(index + phase))
+        .then_some(Capture::Signal(phase))
 }
 
 /// Only full, distinct, aligned pages may enter the DMA list. The table
@@ -56,6 +80,21 @@ mod tests {
         assert_ne!(sample(1).0,sample(1).1);
         assert_eq!(sample(0),sample(64));
         assert_eq!(FORMAT,0x11);
+    }
+    #[test]
+    fn capture_rejects_partial_marker_and_corruption() {
+        let mut page = [0xee; PAGE_BYTES];
+        assert_eq!(classify_capture(&page), None);
+        page[..PAGE_BYTES / 2].fill(0);
+        assert_eq!(classify_capture(&page), None);
+        page.fill(0);
+        assert_eq!(classify_capture(&page), Some(Capture::Silence));
+        fill(&mut page);
+        assert_eq!(classify_capture(&page), Some(Capture::Signal(0)));
+        page.rotate_left(7 * 4);
+        assert_eq!(classify_capture(&page), Some(Capture::Signal(7)));
+        page[200] ^= 1;
+        assert_eq!(classify_capture(&page), None);
     }
     #[test]
     fn bdl_validates_complete_range_aliases_and_width() {

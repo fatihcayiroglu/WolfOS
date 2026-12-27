@@ -397,14 +397,16 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke", wolfaudio_translated))]
 mod qemu_pci_write;
-#[cfg(feature = "wolfaudio-hda-smoke")]
+#[cfg(any(feature = "wolfaudio-hda-smoke", wolfaudio_translated))]
 mod wolfaudio_hda;
-#[cfg(feature = "wolfaudio-hda-smoke")]
+#[cfg(any(feature = "wolfaudio-hda-smoke", wolfaudio_translated))]
 mod wolfaudio_hda_smoke;
-#[cfg(feature = "wolfaudio-hda-playback-smoke")]
+#[cfg(any(feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
 mod wolfaudio_pcm;
+#[cfg(any(feature = "wolfaudio-hda-playback-smoke", wolfaudio_translated))]
+mod wolfaudio_mixer;
 #[cfg(all(
     feature = "virtio-net-smoke",
     any(
@@ -2294,6 +2296,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "ahci-amdvi-smoke")]
     if !amdvi_driver_proof::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_AHCI_AMDVI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "wolfaudio-hda-iommu-smoke")]
+    if !vtd_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_AUDIO_IOMMU_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "wolfaudio-hda-amdvi-smoke")]
+    if !amdvi_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_AUDIO_AMDVI_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "vtd-ir-smoke")]

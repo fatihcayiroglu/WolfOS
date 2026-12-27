@@ -20,7 +20,7 @@ FIXTURES = {
     "playback": ("ich9-intel-hda", "hda-output", 0, 0x1af40011, 2),
 }
 PCI = re.compile(r"WOLFOS_AUDIO_PCI vendor=0x8086 device=(0x[0-9a-f]{4}) bar=(0x[0-9a-f]+) bus_master=0")
-PLAY = re.compile(r"WOLFOS_AUDIO_PLAYBACK_OK rate=48000 bits=16 channels=2 ring_bytes=8192 positions=([0-9]+) frames_returned=3 bus_master=0 isolated=1")
+PLAY = re.compile(r"WOLFOS_AUDIO_PLAYBACK_OK rate=48000 bits=16 channels=2 ring_bytes=8192 positions=([0-9]+) mixed_streams=2 gains_q8=192,96 master_q8=224 frames_returned=3 bus_master=0 isolated=1")
 FORBIDDEN = ("WOLFOS_PANIC", "WOLFOS_AUDIO_ERROR", "WOLFOS_AUDIO_TEST_FAILED", "WOLFOS_PMM_AUDIT_FAILED")
 
 
@@ -60,9 +60,18 @@ def validate_trace(log, rc, mode):
         raise ValueError(f"wrong HDA evidence\nexpected {expected}\ngot {marks}")
 
 
-def sample(i):
+def source(i):
     i %= 64
     return (i - 32) * 192, ((i * 13) % 64 - 32) * 128
+
+
+def sample(i):
+    # Independent fixed-point reference for two sources then master volume.
+    # Avoid Python floor division on negative values: Rust truncates to zero.
+    def truncate(n):
+        return (abs(n) // 65536) * (-1 if n < 0 else 1)
+    return tuple(max(-32768, min(32767, truncate((a * 192 + b * 96) * 224)))
+                 for a, b in zip(source(i), source(i * 3 + 17)))
 
 
 def validate_pcm(path):
@@ -77,6 +86,12 @@ def validate_pcm(path):
         raw = wav.readframes(count)
         if len(raw) != count * 4:
             raise ValueError("truncated WAV data")
+    return validate_pcm_raw(raw)
+
+
+def validate_pcm_raw(raw):
+    if len(raw) > 1024 * 1024 or len(raw) % 4:
+        raise ValueError("invalid raw stereo PCM size")
     frames = list(struct.iter_unpack("<hh", raw))
     # Backend may prepend/append silence, but no nonzero samples may be
     # discarded. Derive phase from the first nonzero signed stereo pair.

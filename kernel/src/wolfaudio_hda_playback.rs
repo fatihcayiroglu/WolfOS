@@ -101,6 +101,7 @@ fn stream_setup(stream: usize, table: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+
 fn play(
     function: PciAddress, decode: u16, stream: usize, transport: &mut Immediate,
     route: Route, frames: &mut Frames, wide: bool,
@@ -108,8 +109,8 @@ fn play(
     let table = frames.phys[0];
     let data = [frames.phys[1], frames.phys[2]];
     if !pcm::encode_bdl(table, data, wide, frames.page(0)) { return Err("bdl_geometry"); }
-    pcm::fill(frames.page(1));
-    pcm::fill(frames.page(2));
+    fill_mixed(frames.page(1))?;
+    fill_mixed(frames.page(2))?;
     configure_codec(transport, route)?;
     stream_setup(stream, table)?;
     // No CORB/RIRB or position buffer DMA. Only stream BDL+PCM frames.
@@ -174,7 +175,7 @@ pub(super) fn prove(
     }
     let changes = outcome?;
     serial::write_fmt(format_args!(
-        "WOLFOS_AUDIO_PLAYBACK_OK rate=48000 bits=16 channels=2 ring_bytes={} positions={} frames_returned=3 bus_master=0 isolated=1\n",
+        "WOLFOS_AUDIO_PLAYBACK_OK rate=48000 bits=16 channels=2 ring_bytes={} positions={} mixed_streams=2 gains_q8=192,96 master_q8=224 frames_returned=3 bus_master=0 isolated=1\n",
         pcm::STREAM_BYTES, changes,
     ));
     Ok(())
