@@ -106,6 +106,9 @@ pub trait Backend {
     fn consume(&mut self, stream: usize, bytes: usize);
     /// Output bytes the device should be given now to go on playing.
     fn demand(&self) -> usize { usize::MAX }
+    /// With no more output than this queued, about 32 ms, the device must
+    /// be fed now or it will run dry.
+    fn low(&self) -> usize { 6144 }
     fn stats(&self, _stream: usize, _direction: Direction) -> StreamStats { StreamStats::default() }
 }
 

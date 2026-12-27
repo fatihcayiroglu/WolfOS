@@ -60,3 +60,5 @@ pub mod vfs_path;
 pub mod audio_mixer;
 pub mod audio_ring;
 pub mod audio_service;
+// USB Audio Class descriptors, requests and packets.
+pub mod usb_audio;

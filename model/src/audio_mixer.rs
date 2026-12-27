@@ -16,9 +16,6 @@ pub const OUTPUT_BYTES: usize = 8192;
 const BLOCK: usize = 512;
 /// About 21 ms: what a sound gathers before it joins others.
 const LEAD: usize = 4096;
-/// About 32 ms: with no more than this in the device, a program that has
-/// nothing ready is no longer waited for.
-const LOW: usize = 6144;
 /// About 85 ms of silence after the last sound. A device has taken a
 /// sample from memory before its codec has played it, and stopping it
 /// drops the difference: QEMU's codec holds up to 43 ms.
@@ -26,12 +23,24 @@ const TAIL: usize = 16 * 1024;
 /// More than any device ring holds, so a pump always ends.
 const MAX_BLOCKS: usize = 256;
 
-struct Fifo { data: [u8; FIFO_BYTES], head: usize, len: usize }
+/// A bounded byte queue, also for a device whose transfers are no ring of
+/// their own.
+pub struct Fifo { data: [u8; FIFO_BYTES], head: usize, len: usize }
 
 impl Fifo {
-    const EMPTY: Self = Self { data: [0; FIFO_BYTES], head: 0, len: 0 };
+    pub const EMPTY: Self = Self { data: [0; FIFO_BYTES], head: 0, len: 0 };
 
-    fn push(&mut self, pcm: &[u8]) -> bool {
+    pub const fn len(&self) -> usize { self.len }
+    pub const fn is_empty(&self) -> bool { self.len == 0 }
+
+    /// Drop everything, and leave no sample behind.
+    pub fn wipe(&mut self) {
+        self.data.fill(0);
+        (self.head, self.len) = (0, 0);
+    }
+
+    /// All of `pcm` or, without room for it, none.
+    pub fn push(&mut self, pcm: &[u8]) -> bool {
         if pcm.len() > FIFO_BYTES - self.len { return false; }
         let at = (self.head + self.len) % FIFO_BYTES;
         let first = pcm.len().min(FIFO_BYTES - at);
@@ -41,7 +50,7 @@ impl Fifo {
         true
     }
 
-    fn peek(&self, pcm: &mut [u8]) -> usize {
+    pub fn peek(&self, pcm: &mut [u8]) -> usize {
         let n = pcm.len().min(self.len);
         let first = n.min(FIFO_BYTES - self.head);
         pcm[..first].copy_from_slice(&self.data[self.head..self.head + first]);
@@ -49,7 +58,7 @@ impl Fifo {
         n
     }
 
-    fn drop_oldest(&mut self, n: usize) {
+    pub fn drop_oldest(&mut self, n: usize) {
         let n = n.min(self.len);
         self.head = (self.head + n) % FIFO_BYTES;
         self.len -= n;
@@ -73,8 +82,8 @@ impl Slot {
 
     fn reset(&mut self, direction: Option<Direction>) {
         self.direction = direction;
-        self.fifo.data.fill(0);
-        (self.fifo.head, self.fifo.len, self.xruns) = (0, 0, 0);
+        self.fifo.wipe();
+        self.xruns = 0;
         (self.playing, self.mixed, self.held) = (false, false, 0);
     }
 
@@ -165,7 +174,8 @@ impl<D: Backend + ?Sized> Mixer<'_, D> {
         }
         for _ in 0..MAX_BLOCKS {
             let want = self.device.demand().min(BLOCK) & !3;
-            let urgent = self.device.stats(0, Direction::Output).queued <= LOW;
+            // Then a program that has nothing ready is no longer waited for.
+            let urgent = self.device.stats(0, Direction::Output).queued <= self.device.low();
             let active = self.streams(Direction::Output).any(|s| s.playing && (!urgent || s.fifo.len != 0));
             let (mut shortest, mut longest) = (usize::MAX, 0);
             for s in self.streams(Direction::Output) {
@@ -542,7 +552,7 @@ mod tests {
         // alone, and the gap belongs to the one that stopped.
         m.pump();
         assert_eq!(m.stats(1, Output).queued, 4096);
-        m.device.queued = LOW;
+        m.device.queued = m.device.low();
         m.pump();
         assert_eq!([0, 1].map(|s| m.stats(s, Output).xruns), [1, 0]);
         assert_eq!(m.device.heard.last(), Some(&100));

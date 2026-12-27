@@ -143,8 +143,11 @@ const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 /// registers to describe.
 const WINDOW: usize = 0x1_0000;
 const COMMAND_ENTRIES: u16 = 8;
-const EVENT_ENTRIES: u16 = 16;
-const NOOPS: usize = 20;
+/// Isochronous capture raises an event for every packet, 8000 a second at
+/// high speed: the audio flavor's ring holds 25 ms of both directions.
+const EVENT_ENTRIES: u16 = if cfg!(feature = "usb-audio-smoke") { 256 } else { 16 };
+/// Enough to take both rings through their wrap.
+const NOOPS: usize = if cfg!(feature = "usb-audio-smoke") { 260 } else { 20 };
 const MAX_SLOTS_WANTED: u8 = 8;
 /// A slot the proof never enables.
 const NOT_ENABLED_SLOT: u8 = 2;
@@ -179,7 +182,9 @@ const UNIT_READY_TRIES: u32 = 3;
 const TAG_FIRST: &[u8; 16] = b"WOLFOS-USB-HEAD.";
 const TAG_LAST: &[u8; 16] = b"WOLFOS-USB-TAIL.";
 const TAG_WRITE: &[u8; 16] = b"WOLFOS-USB-WROT.";
-const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES;
+const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES + AUDIO_FRAMES;
+/// The rings and packets of the one audio device, after the others' frames.
+const AUDIO_FRAMES: usize = if cfg!(feature = "usb-audio-smoke") { 12 } else { 0 };
 /// Entries in endpoint 0's transfer ring: its whole page, so a hub's
 /// requests (a descriptor, power and status for every port, the resets)
 /// fit after the descriptor reads without a Link TRB.
@@ -191,7 +196,7 @@ const KEY_WAIT_SPINS: u64 = 40 * WAIT_SPINS;
 /// keyboard: its report then arrives without any input.
 const IDLE_DURATION: u8 = 1;
 /// Longest configuration this proof reads whole.
-const CONFIG_MAX: u16 = 256;
+const CONFIG_MAX: u16 = 1024;
 /// The typed line's capacity, and the most keyboard reports read while
 /// waiting for its Enter.
 #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
@@ -306,6 +311,14 @@ impl Regs {
 
     fn usbsts(self) -> u32 {
         self.op(layout::OP_USBSTS)
+    }
+
+    /// The running count of microframes (xHCI 5.5.1), 14 bits.
+    #[cfg(feature = "usb-audio-smoke")]
+    fn mfindex(self) -> u16 {
+        // SAFETY: the runtime page is mapped, and the audio proof checked
+        // that its first register lies in the same page.
+        unsafe { (Self::at(RUNTIME_SLOT, self.runtime) as *const u32).read_volatile() as u16 & 0x3fff }
     }
 
     fn portsc(self, caps: &Capabilities, port: u8) -> u32 {
@@ -789,12 +802,9 @@ impl Controller<'_> {
         Ok(trb)
     }
 
-    /// Place one command, ring doorbell 0 and wait for its completion,
-    /// which must name the command TRB itself.
-    fn execute(
-        &mut self,
-        build: impl FnOnce(bool) -> Result<Trb, &'static str>,
-    ) -> Result<(u8, u8), &'static str> {
+    /// Place one command and ring doorbell 0; the address its completion
+    /// will name.
+    fn place(&mut self, build: impl FnOnce(bool) -> Result<Trb, &'static str>) -> Result<u64, &'static str> {
         let placement = self.commands.place();
         if let Some((index, cycle)) = placement.link {
             let target = self.frames.phys[COMMANDS];
@@ -802,9 +812,18 @@ impl Controller<'_> {
             self.frames.write_trb(COMMANDS, index, link);
         }
         let trb = build(placement.cycle)?;
-        let address = self.frames.trb_address(COMMANDS, placement.index);
         self.frames.write_trb(COMMANDS, placement.index, trb);
         self.regs.ring_command_doorbell();
+        Ok(self.frames.trb_address(COMMANDS, placement.index))
+    }
+
+    /// Place one command and wait for its completion, which must name the
+    /// command TRB itself.
+    fn execute(
+        &mut self,
+        build: impl FnOnce(bool) -> Result<Trb, &'static str>,
+    ) -> Result<(u8, u8), &'static str> {
+        let address = self.place(build)?;
         loop {
             match self.next_event()? {
                 Event::CommandCompletion {
@@ -1404,6 +1423,8 @@ fn run(
     }
     #[cfg(feature = "xhci-hotplug-smoke")]
     hotplug(&mut controller, &map, &devices, max_slots)?;
+    #[cfg(feature = "usb-audio-smoke")]
+    audio::prove(&mut controller, &ports, &devices, max_slots)?;
     // Nothing further may be pending.
     if controller
         .events
@@ -1445,7 +1466,7 @@ fn run(
 
 /// Wait for the next Port Status Change event, which must be for `port`,
 /// and clear the port's change bits.
-#[cfg(feature = "xhci-hotplug-smoke")]
+#[cfg(any(feature = "xhci-hotplug-smoke", feature = "usb-audio-smoke"))]
 fn port_change(controller: &mut Controller<'_>, port: u8) -> Result<layout::PortStatus, &'static str> {
     // The host acts when it reads the stage line: allow it seconds.
     match layout::parse_event(&controller.next_trb_within(WAIT_SPINS * 64)?) {
@@ -1535,14 +1556,29 @@ fn hotplug(
     Ok(())
 }
 
-/// Address every reset port's device in a slot of its own, read its device
-/// and configuration descriptors over endpoint 0, configure a HID device
-/// and read its reports; once all are done, disable the slots.
-fn enumerate(
+/// A device addressed in a slot of its own and read: what it is, and its
+/// endpoint 0 ring, ready for more.
+struct Introduced {
+    slot: u8,
+    address: u8,
+    max_packet0: u8,
+    ep0_evaluated: bool,
+    descriptor: DeviceDescriptor,
+    config: ConfigSummary,
+    /// The whole configuration, in the device's buffer page until the next
+    /// control transfer.
+    whole: &'static [u8],
+    ring: TransferRing,
+}
+
+/// Address the device on `port` in a new slot, with device `index`'s frames,
+/// and read its device and configuration descriptors.
+fn introduce(
     controller: &mut Controller<'_>,
-    ports: &[Option<PortEvidence>; MAX_RESET_PORTS],
+    index: usize,
+    port: &PortEvidence,
     max_slots: u32,
-) -> Result<[Option<DeviceEvidence>; MAX_RESET_PORTS], &'static str> {
+) -> Result<Introduced, &'static str> {
     let error = |error: layout::LayoutError| error.reason();
     let reason = |error: device::DeviceError| error.reason();
     let frames = controller.frames;
@@ -1551,119 +1587,134 @@ fn enumerate(
     if caps.context_bytes != device::CONTEXT_BYTES {
         return Err("64_byte_contexts_unsupported");
     }
+    let (enable_cc, slot) = controller.execute(|cycle| Ok(layout::enable_slot(cycle)))?;
+    if enable_cc != layout::CC_SUCCESS || slot == 0 || u32::from(slot) > max_slots {
+        return Err("enable_slot_for_device_failed");
+    }
+    if page_of(regs.doorbell + 4 * usize::from(slot)) != page_of(regs.doorbell) {
+        return Err("doorbell_outside_page");
+    }
+    let output = caps
+        .reachable(frames.phys[device_role(index, OUTPUT)])
+        .map_err(error)?;
+    let input = caps
+        .reachable(frames.phys[device_role(index, INPUT)])
+        .map_err(error)?;
+    let ring_base = caps
+        .reachable(frames.phys[device_role(index, RING)])
+        .map_err(error)?;
+    frames.write_u64(DCBAA, 8 * usize::from(slot), output);
+    let mut context =
+        device::input_context(port.port, port.speed, ring_base, true).map_err(reason)?;
+    device::route_context(&mut context, port.route).map_err(reason)?;
+    frames.write_u32s(device_role(index, INPUT), &context);
+    let (address_cc, addressed) = controller.execute(|cycle| {
+        device::address_device(input, slot, false, cycle)
+            .map(Trb::from_words)
+            .map_err(reason)
+    })?;
+    if address_cc != layout::CC_SUCCESS || addressed != slot {
+        return Err("address_device_failed");
+    }
+    fence(Ordering::Acquire);
+    let (state, address) = device::slot_output(frames.read_u32(device_role(index, OUTPUT), 3));
+    let ep0_state = device::endpoint_state(
+        frames.read_u32(device_role(index, OUTPUT), device::CONTEXT_BYTES / 4),
+    );
+    if state != device::SLOT_STATE_ADDRESSED || address == 0 {
+        return Err("slot_not_addressed");
+    }
+    if ep0_state != device::EP_STATE_RUNNING {
+        return Err("endpoint0_not_running");
+    }
+
+    let mut ring = TransferRing::new(TRANSFER_ENTRIES);
+    let prefix = controller.control_in(
+        slot,
+        index,
+        &mut ring,
+        device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, 8),
+    )?;
+    let max_packet0 = device::max_packet0_from_prefix(prefix).map_err(reason)?;
+    // A device whose endpoint 0 differs from the speed's default, as a
+    // full-speed device with 64-byte packets does, gets its real size
+    // through Evaluate Context before the next request (xHCI 4.6.7).
+    let ep0_bytes = device::ep0_packet_bytes(port.speed, max_packet0).map_err(reason)?;
+    let ep0_evaluated = ep0_bytes != device::default_max_packet0(port.speed).map_err(reason)?;
+    if ep0_evaluated {
+        let context = device::evaluate_ep0_input(max_packet0).map_err(reason)?;
+        frames.write_u32s(device_role(index, INPUT), &context);
+        let (evaluate_cc, evaluated) = controller.execute(|cycle| {
+            device::evaluate_context(input, slot, cycle).map(Trb::from_words).map_err(reason)
+        })?;
+        if evaluate_cc != layout::CC_SUCCESS || evaluated != slot {
+            return Err("evaluate_context_failed");
+        }
+        fence(Ordering::Acquire);
+        let ep0 = frames.read_u32(device_role(index, OUTPUT), device::CONTEXT_BYTES / 4 + 1);
+        if ep0 >> 16 != u32::from(max_packet0) {
+            return Err("evaluate_context_not_applied");
+        }
+    }
+    let bytes = controller.control_in(
+        slot,
+        index,
+        &mut ring,
+        device::get_descriptor(
+            device::DESCRIPTOR_DEVICE,
+            0,
+            device::DEVICE_DESCRIPTOR_BYTES,
+        ),
+    )?;
+    let descriptor = device::parse_device_descriptor(bytes).map_err(reason)?;
+    if descriptor.max_packet0 != max_packet0 || descriptor.configurations == 0 {
+        return Err("device_descriptor_inconsistent");
+    }
+    let header = controller.control_in(
+        slot,
+        index,
+        &mut ring,
+        device::get_descriptor(
+            device::DESCRIPTOR_CONFIGURATION,
+            0,
+            device::CONFIG_HEADER_BYTES,
+        ),
+    )?;
+    let total = device::config_total_length(header).map_err(reason)?;
+    if total > CONFIG_MAX {
+        return Err("configuration_too_long");
+    }
+    let whole = controller.control_in(
+        slot,
+        index,
+        &mut ring,
+        device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, total),
+    )?;
+    let config = device::parse_configuration(whole).map_err(reason)?;
+    Ok(Introduced { slot, address, max_packet0, ep0_evaluated, descriptor, config, whole, ring })
+}
+
+/// Address every reset port's device in a slot of its own, read its device
+/// and configuration descriptors over endpoint 0, configure a HID device
+/// and read its reports; once all are done, disable the slots.
+fn enumerate(
+    controller: &mut Controller<'_>,
+    ports: &[Option<PortEvidence>; MAX_RESET_PORTS],
+    max_slots: u32,
+) -> Result<[Option<DeviceEvidence>; MAX_RESET_PORTS], &'static str> {
+    let reason = |error: device::DeviceError| error.reason();
+    let frames = controller.frames;
     let mut devices: [Option<DeviceEvidence>; MAX_RESET_PORTS] = [None, None, None, None];
     // Devices found behind a hub join the list after it.
     let mut ports = *ports;
     for index in 0..MAX_RESET_PORTS {
         let Some(port) = ports[index] else { continue };
         let port = &port;
-        let (enable_cc, slot) = controller.execute(|cycle| Ok(layout::enable_slot(cycle)))?;
-        if enable_cc != layout::CC_SUCCESS || slot == 0 || u32::from(slot) > max_slots {
-            return Err("enable_slot_for_device_failed");
-        }
+        let Introduced { slot, address, max_packet0, ep0_evaluated, descriptor, config, whole, mut ring } =
+            introduce(controller, index, port, max_slots)?;
         if devices.iter().flatten().any(|device| device.slot == slot) {
             return Err("slot_reused_while_enabled");
         }
-        if page_of(regs.doorbell + 4 * usize::from(slot)) != page_of(regs.doorbell) {
-            return Err("doorbell_outside_page");
-        }
-        let output = caps
-            .reachable(frames.phys[device_role(index, OUTPUT)])
-            .map_err(error)?;
-        let input = caps
-            .reachable(frames.phys[device_role(index, INPUT)])
-            .map_err(error)?;
-        let ring_base = caps
-            .reachable(frames.phys[device_role(index, RING)])
-            .map_err(error)?;
-        frames.write_u64(DCBAA, 8 * usize::from(slot), output);
-        let mut context =
-            device::input_context(port.port, port.speed, ring_base, true).map_err(reason)?;
-        device::route_context(&mut context, port.route).map_err(reason)?;
-        frames.write_u32s(device_role(index, INPUT), &context);
-        let (address_cc, addressed) = controller.execute(|cycle| {
-            device::address_device(input, slot, false, cycle)
-                .map(Trb::from_words)
-                .map_err(reason)
-        })?;
-        if address_cc != layout::CC_SUCCESS || addressed != slot {
-            return Err("address_device_failed");
-        }
-        fence(Ordering::Acquire);
-        let (state, address) = device::slot_output(frames.read_u32(device_role(index, OUTPUT), 3));
-        let ep0_state = device::endpoint_state(
-            frames.read_u32(device_role(index, OUTPUT), device::CONTEXT_BYTES / 4),
-        );
-        if state != device::SLOT_STATE_ADDRESSED || address == 0 {
-            return Err("slot_not_addressed");
-        }
-        if ep0_state != device::EP_STATE_RUNNING {
-            return Err("endpoint0_not_running");
-        }
-
-        let mut ring = TransferRing::new(TRANSFER_ENTRIES);
-        let prefix = controller.control_in(
-            slot,
-            index,
-            &mut ring,
-            device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, 8),
-        )?;
-        let max_packet0 = device::max_packet0_from_prefix(prefix).map_err(reason)?;
-        // A device whose endpoint 0 differs from the speed's default, as a
-        // full-speed device with 64-byte packets does, gets its real size
-        // through Evaluate Context before the next request (xHCI 4.6.7).
-        let ep0_bytes = device::ep0_packet_bytes(port.speed, max_packet0).map_err(reason)?;
-        let ep0_evaluated = ep0_bytes != device::default_max_packet0(port.speed).map_err(reason)?;
-        if ep0_evaluated {
-            let context = device::evaluate_ep0_input(max_packet0).map_err(reason)?;
-            frames.write_u32s(device_role(index, INPUT), &context);
-            let (evaluate_cc, evaluated) = controller.execute(|cycle| {
-                device::evaluate_context(input, slot, cycle).map(Trb::from_words).map_err(reason)
-            })?;
-            if evaluate_cc != layout::CC_SUCCESS || evaluated != slot {
-                return Err("evaluate_context_failed");
-            }
-            fence(Ordering::Acquire);
-            let ep0 = frames.read_u32(device_role(index, OUTPUT), device::CONTEXT_BYTES / 4 + 1);
-            if ep0 >> 16 != u32::from(max_packet0) {
-                return Err("evaluate_context_not_applied");
-            }
-        }
-        let bytes = controller.control_in(
-            slot,
-            index,
-            &mut ring,
-            device::get_descriptor(
-                device::DESCRIPTOR_DEVICE,
-                0,
-                device::DEVICE_DESCRIPTOR_BYTES,
-            ),
-        )?;
-        let descriptor = device::parse_device_descriptor(bytes).map_err(reason)?;
-        if descriptor.max_packet0 != max_packet0 || descriptor.configurations == 0 {
-            return Err("device_descriptor_inconsistent");
-        }
-        let header = controller.control_in(
-            slot,
-            index,
-            &mut ring,
-            device::get_descriptor(
-                device::DESCRIPTOR_CONFIGURATION,
-                0,
-                device::CONFIG_HEADER_BYTES,
-            ),
-        )?;
-        let total = device::config_total_length(header).map_err(reason)?;
-        if total > CONFIG_MAX {
-            return Err("configuration_too_long");
-        }
-        let whole = controller.control_in(
-            slot,
-            index,
-            &mut ring,
-            device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, total),
-        )?;
-        let config = device::parse_configuration(whole).map_err(reason)?;
         let bulk = if config.interface_class == device::MASS_STORAGE_CLASS {
             Some(device::bulk_pair(whole).map_err(reason)?)
         } else {
@@ -1731,6 +1782,11 @@ fn enumerate(
     }
     Ok(devices)
 }
+
+/// USB Audio Class devices, and the WolfAudio backend over them (ADR-0426).
+#[cfg(feature = "usb-audio-smoke")]
+#[path = "usb_audio_smoke.rs"]
+mod audio;
 
 /// A bulk endpoint's transfer ring: its frame and its place.
 struct Pipe {
