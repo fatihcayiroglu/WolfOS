@@ -74,6 +74,9 @@ wolfaudio-hda-iommu-smoke = ["smoke-exit"]
 wolfaudio-desktop-smoke = []
 # QEMU-only (ADR-0431): the desktop with the 82574L behind the network service.
 e1000e-desktop-smoke = []
+# QEMU-only (ADR-0434): the desktop with its files on an NVMe or SATA disk.
+nvme-desktop-smoke = []
+ahci-desktop-smoke = []
 wolfaudio-hda-amdvi-smoke = ["smoke-exit", "qemu-amdvi-smoke"]
 # QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
 pmm-high-memory-smoke = ["smoke-exit"]

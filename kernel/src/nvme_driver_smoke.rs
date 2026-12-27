@@ -51,7 +51,7 @@ use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::nvme_layout::{
     self as layout, Command, Completion, LayoutError, NamespaceIdentity, PAGE_BYTES, QueuePair,
 };
-#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+#[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 use crate::nvme_layout::ControllerIdentity;
 use crate::pci::{PciAddress, config_read_u32};
 #[cfg(any(
@@ -85,15 +85,16 @@ pub(crate) const IO_QID: u16 = 1;
 pub(crate) const NSID: u32 = 1;
 /// Pages the namespace must hold: first, written, and last.
 pub(crate) const MIN_PAGES: u64 = 3;
-#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+#[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 const BATCH: usize = 4;
 /// Reads that wrap the 16-entry I/O completion ring at least twice.
-#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+#[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 pub(crate) const RING_READS: usize = 2 * IO_ENTRIES as usize + 3;
 /// Spins per wait. QEMU completes commands in its main loop, so the polling
 /// CPU only waits for another host thread.
 pub(crate) const WAIT_SPINS: u64 = 400_000_000;
 pub(crate) const FATAL_CHECK_EVERY: u64 = 1 << 16;
+#[cfg(not(nvme_desktop))]
 pub(crate) const MARK: u8 = 0xee;
 
 /// Frame roles.
@@ -379,7 +380,7 @@ impl Queue {
     }
 }
 
-#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+#[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 pub(crate) struct Evidence {
     pub(crate) version: u32,
     pub(crate) controller: ControllerIdentity,
@@ -403,7 +404,7 @@ pub(crate) fn layout_error(error: LayoutError) -> &'static str {
 /// Read one page at `lba` into `role` and compare it with the pattern for
 /// `tag` and the LBA.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+#[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 fn read_and_check(
     io: &mut Queue,
     regs: Regs,
@@ -424,7 +425,7 @@ fn read_and_check(
 #[cfg(any(
     test,
     feature = "nvme-driver-smoke", feature = "nvme-fault-smoke",
-    nvme_translated,
+    all(nvme_translated, not(nvme_desktop)),
     feature = "nvme-msix-ap-smoke",
 ))]
 pub(crate) fn check_pattern(
@@ -449,13 +450,13 @@ pub(crate) fn check_pattern(
 /// block-device proofs use the queues and namespace only.
 pub(crate) struct Controller {
     pub(crate) regs: Regs,
-    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
     pub(crate) version: u32,
     pub(crate) admin: Queue,
-    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
     pub(crate) controller: ControllerIdentity,
     pub(crate) namespace: NamespaceIdentity,
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", all(nvme_translated, not(nvme_desktop)), feature = "nvme-msix-ap-smoke"))]
     pub(crate) blocks: u32,
 }
 
@@ -475,7 +476,7 @@ pub(crate) fn bring_up(
     let regs = Regs {
         stride: caps.doorbell_stride,
     };
-    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
     let version = Regs::read32(layout::REG_VS);
 
     // Reset whatever firmware left running before pointing the controller
@@ -510,9 +511,9 @@ pub(crate) fn bring_up(
     })?;
     // Every flavor refuses a malformed identify page; only the reporting
     // proofs keep what it says.
-    #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
     let controller = layout::parse_controller(frames.page(IDENTIFY)).map_err(layout_error)?;
-    #[cfg(not(any(test, feature = "nvme-driver-smoke", nvme_translated)))]
+    #[cfg(not(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop)))))]
     layout::parse_controller(frames.page(IDENTIFY)).map_err(layout_error)?;
     frames.page(IDENTIFY).fill(0);
     admin.require(regs, "identify_namespace_failed", |cid| {
@@ -520,19 +521,19 @@ pub(crate) fn bring_up(
     })?;
     let namespace = layout::parse_namespace(frames.page(IDENTIFY)).map_err(layout_error)?;
     // Every flavor refuses a namespace whose blocks cannot fill the pages.
-    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke"))]
+    #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", all(nvme_translated, not(nvme_desktop)), feature = "nvme-msix-ap-smoke"))]
     let blocks = namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
-    #[cfg(not(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke")))]
+    #[cfg(not(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", all(nvme_translated, not(nvme_desktop)), feature = "nvme-msix-ap-smoke")))]
     namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
     Ok(Controller {
         regs,
-        #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+        #[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
         version,
         admin,
-        #[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+        #[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
         controller,
         namespace,
-        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", nvme_translated, feature = "nvme-msix-ap-smoke"))]
+        #[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-fault-smoke", all(nvme_translated, not(nvme_desktop)), feature = "nvme-msix-ap-smoke"))]
         blocks,
     })
 }
@@ -558,17 +559,17 @@ pub(crate) fn delete_io_and_shut_down(admin: &mut Queue, regs: Regs) -> Result<(
 
 /// A reset, enabled and identified controller with one polled I/O queue,
 /// for the proofs that use the namespace as a block device.
-#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(nvme_desktop, feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
 pub(crate) struct PolledController {
-    regs: Regs,
-    namespace: NamespaceIdentity,
-    admin: Queue,
-    io: Queue,
+    pub(crate) regs: Regs,
+    pub(crate) namespace: NamespaceIdentity,
+    pub(crate) admin: Queue,
+    pub(crate) io: Queue,
 }
 
 /// [`bring_up`] with pin-based vector 0 masked, then I/O queue `IO_QID`
 /// created for polled completions.
-#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(nvme_desktop, feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
 pub(crate) fn bring_up_polled(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -595,7 +596,7 @@ pub(crate) fn bring_up_polled(
     })
 }
 
-#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", nvme_desktop))]
 impl PolledController {
     /// Delete the I/O queues and perform a normal shutdown.
     pub(crate) fn shut_down(&mut self) -> Result<(), &'static str> {
@@ -611,7 +612,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
 /// The polled proof. `extra` runs on the live I/O queue after every other
 /// check passed and before the queues are deleted; it gets the queue, the
 /// doorbells, the frames and the blocks per page.
-#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+#[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 pub(crate) fn run_with(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -826,7 +827,7 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
     disabled && (config_read_u32(function, PCI_COMMAND) as u16) == command
 }
 
-#[cfg(any(test, feature = "nvme-driver-smoke", nvme_translated))]
+#[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
     let len = layout::text_field(field, out);
     core::str::from_utf8(&out[..len]).unwrap_or("?")

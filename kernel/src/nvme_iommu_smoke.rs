@@ -4,17 +4,23 @@
 //! driver proof runs on translated addresses (reset, identify, a polled I/O
 //! queue, reads, a write the host later finds in the disk image, flush, a
 //! batch, an out-of-range read and two completion ring wraps); the probes
-//! run on its live I/O queue.
+//! run on its live I/O queue. The desktop flavor runs WolfDesktop with its
+//! files on the namespace in the driver proof's place (ADR-0434).
 
 use crate::nvme_driver_smoke::{
     self as nvme, ACQ, ASQ, DATA_A, DATA_B, DATA_C, DOORBELL_SLOT, IDENTIFY, IOCQ, IOSQ, NSID,
     Queue, REGISTER_SLOT, Regs,
 };
+#[cfg(nvme_desktop)]
+pub(crate) use desktop::{Evidence, check_read, report, run};
+#[cfg(not(nvme_desktop))]
+pub(crate) use crate::nvme_driver_smoke::Evidence;
 pub(crate) use crate::nvme_driver_smoke::{
-    COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, Evidence, FRAMES, Frames,
+    COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, FRAMES, Frames,
     PCI_COMMAND, quiesce,
 };
 use crate::nvme_layout as layout;
+#[cfg(not(nvme_desktop))]
 use crate::serial;
 
 pub(crate) const TAG: &str = "NVME";
@@ -75,11 +81,13 @@ impl Io<'_> {
 }
 
 /// What a good read of LBA 0 leaves in `role`.
+#[cfg(not(nvme_desktop))]
 pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static str> {
     nvme::check_pattern(frames, role, 0, layout::TAG_FIRST, "read_mismatch")
 }
 
 /// The driver proof, with `probes` on its live I/O queue.
+#[cfg(not(nvme_desktop))]
 pub(crate) fn run(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -90,6 +98,7 @@ pub(crate) fn run(
     })
 }
 
+#[cfg(not(nvme_desktop))]
 pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_only, write_only, read_write): (usize, usize, usize)) {
     serial::write_fmt(format_args!(
         "WOLFOS_NVME_IOMMU_DRIVER_OK version={:#010x} serial=\"{}\" blocks={} block_bytes={} tail_lba={} write_lba={} out_of_range_status={:#x} io_wraps={} admin_commands={} io_commands={} shutdown={} controller_was_enabled={} mapped={} read_only={} write_only={} read_write={} faults_during_io=0\n",
@@ -110,4 +119,89 @@ pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_on
         write_only,
         read_write,
     ));
+}
+
+#[cfg(nvme_desktop)]
+mod desktop {
+    use super::{DATA_A, DATA_C, Frames, Io, NSID, Queue, Regs, layout, nvme};
+    use crate::desktop_disk::{self, BLOCK, Drive, Failure};
+    use crate::serial;
+
+    pub(crate) struct Evidence {
+        blocks: u64,
+        admin_commands: u64,
+        io_commands: u64,
+    }
+
+    struct Namespace<'a> {
+        io: &'a mut Queue,
+        regs: Regs,
+        frames: &'a Frames,
+        blocks: u64,
+    }
+
+    impl Namespace<'_> {
+        fn command(&mut self, build: impl FnOnce(u16) -> layout::Command) -> Result<(), Failure> {
+            let completion = self.io.execute(self.regs, build).map_err(Failure::Broken)?;
+            if completion.succeeded() { Ok(()) } else { Err(Failure::Refused) }
+        }
+    }
+
+    impl Drive for Namespace<'_> {
+        fn blocks(&self) -> u64 {
+            self.blocks
+        }
+        fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
+            let buffer = self.frames.dma[DATA_A];
+            self.command(|cid| layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1))?;
+            block.copy_from_slice(&self.frames.page(DATA_A)[..BLOCK]);
+            Ok(())
+        }
+        fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), Failure> {
+            self.frames.page(DATA_C)[..BLOCK].copy_from_slice(block);
+            let buffer = self.frames.dma[DATA_C];
+            self.command(|cid| layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, 1))
+        }
+        fn flush(&mut self) -> Result<(), Failure> {
+            self.command(|cid| layout::flush(cid, NSID))
+        }
+    }
+
+    /// The first page as the disk gave it before the probes, in DATA_C.
+    pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static str> {
+        if frames.page(role) == frames.page(DATA_C) { Ok(()) } else { Err("read_mismatch") }
+    }
+
+    /// WolfDesktop with its files on the namespace, then `probes` on the
+    /// live I/O queue. The disk's own contents are read, never assumed.
+    pub(crate) fn run(
+        frames: &Frames,
+        controller_was_enabled: &mut bool,
+        probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
+    ) -> Result<Evidence, &'static str> {
+        let mut controller = nvme::bring_up_polled(frames, controller_was_enabled)?;
+        let (regs, namespace) = (controller.regs, controller.namespace);
+        if namespace.block_bytes as usize != BLOCK {
+            return Err("namespace_blocks_not_512_bytes");
+        }
+        desktop_disk::run("nvme", &mut Namespace { io: &mut controller.io, regs, frames, blocks: namespace.size_blocks })?;
+        let mut io = Io { queue: &mut controller.io, regs, blocks: (layout::PAGE_BYTES / BLOCK) as u32 };
+        if io.read(frames.dma[DATA_C])? != 0 {
+            return Err("reference_read_failed");
+        }
+        probes(&mut io, frames)?;
+        controller.shut_down()?;
+        Ok(Evidence {
+            blocks: namespace.size_blocks,
+            admin_commands: controller.admin.commands,
+            io_commands: controller.io.commands,
+        })
+    }
+
+    pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_only, write_only, read_write): (usize, usize, usize)) {
+        serial::write_fmt(format_args!(
+            "WOLFOS_NVME_IOMMU_DESKTOP_OK blocks={} admin_commands={} io_commands={} shutdown=1 controller_was_enabled={} mapped={} read_only={read_only} write_only={write_only} read_write={read_write} faults_during_io=0\n",
+            evidence.blocks, evidence.admin_commands, evidence.io_commands, u8::from(controller_was_enabled), super::FRAMES,
+        ));
+    }
 }

@@ -397,7 +397,7 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke", wolfaudio_translated, e1000e))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke", wolfaudio_translated, e1000e, nvme_translated, ahci_translated))]
 mod qemu_pci_write;
 #[cfg(any(feature = "wolfaudio-hda-smoke", wolfaudio_translated))]
 mod wolfaudio_hda;
@@ -524,21 +524,19 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
 #[cfg(any(
     feature = "nvme-driver-smoke",
     feature = "nvme-msix-ap-smoke",
-    feature = "nvme-iommu-smoke",
     feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-wolffs-smoke",
     feature = "nvme-fault-smoke",
-    feature = "nvme-amdvi-smoke"
+    nvme_translated
 ))]
 mod nvme_driver_smoke;
 #[cfg(any(
     feature = "nvme-driver-smoke",
     feature = "nvme-msix-ap-smoke",
-    feature = "nvme-iommu-smoke",
     feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
     feature = "nvme-wolffs-smoke",
     feature = "nvme-fault-smoke",
-    feature = "nvme-amdvi-smoke"
+    nvme_translated
 ))]
 mod nvme_layout;
 // The NVMe fault proof drives the driver's error paths with faults the
@@ -578,6 +576,8 @@ compile_error!("nvme-fault-smoke must be built without the other NVMe, PCI and I
 compile_error!("nvme-amdvi-smoke must be built without the other NVMe, PCI and IOMMU proofs: it owns the NVMe function, its bus mastering and the AMD-Vi unit");
 #[cfg(nvme_translated)]
 mod nvme_iommu_smoke;
+#[cfg(any(nvme_desktop, ahci_desktop))]
+mod desktop_disk;
 // The AHCI AMD-Vi proof owns the AHCI function, its bus mastering and the
 // AMD-Vi unit once the EDU proof has shut the unit down.
 #[cfg(all(
@@ -2450,12 +2450,12 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             power,
             hhdm: hhdm.offset,
         };
-        #[cfg(not(any(feature = "wolfaudio-desktop-smoke", feature = "e1000e-desktop-smoke")))]
-        desktop_session::run(boot, &mut wolfos_model::audio_service::NoDevice, &mut wolfos_model::net_service::NoDevice);
-        // QEMU-only (ADR-0425, ADR-0431): the same desktop, run by one
+        #[cfg(not(desktop_device))]
+        desktop_session::run(boot, &mut wolfos_model::audio_service::NoDevice, &mut wolfos_model::net_service::NoDevice, None);
+        // QEMU-only (ADR-0425, ADR-0431, ADR-0434): the same desktop, run by one
         // device's driver while the sealed VT-d proof keeps translation live
         // around it.
-        #[cfg(any(feature = "wolfaudio-desktop-smoke", feature = "e1000e-desktop-smoke"))]
+        #[cfg(desktop_device)]
         {
             desktop_session::prepare(boot);
             if !vtd_driver_proof::verify(hhdm.offset, entries) {

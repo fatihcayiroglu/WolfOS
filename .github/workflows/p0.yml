@@ -17,10 +17,10 @@ concurrency:
 jobs:
   build-and-boot:
     runs-on: ubuntu-24.04
-    # The whole gate runs in one required job: about 40 minutes on a
+    # The whole gate runs in one required job: 35 to 60 minutes on a
     # typical runner, with each QEMU step bounded by its own timeout. This
     # limit only stops a job that hangs between them.
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - name: Install VM build tools
@@ -406,6 +406,8 @@ jobs:
         run: make e1000e-smoke
       - name: Ring 3 programs use the network from the desktop behind VT-d; a page, a pulled cable, consent taken back, forged DNS and lost segments
         run: make e1000e-desktop-smoke
+      - name: The desktop keeps its files on NVMe and SATA disks behind VT-d; a power cut, a refused write, denied DMA; host checks the images
+        run: make desktop-disk-iommu-smoke
       - name: Native AHCI driver core resets QEMU's ICH9 AHCI, reads, writes, flushes, has a read past the end refused, recovers the port and stops it; host checks the disk image
         run: make ahci-driver-smoke
       - name: WolfFS formats, changes and remounts a SATA disk through the native AHCI driver across three boots; host checks every file on the image

@@ -37,6 +37,10 @@ else ifeq ($(FLAVOR),wolfaudio-hda-iommu)
 FEATURES := --features wolfaudio-hda-iommu-smoke
 else ifeq ($(FLAVOR),e1000e-desktop)
 FEATURES := --features e1000e-desktop-smoke
+else ifeq ($(FLAVOR),nvme-desktop)
+FEATURES := --features nvme-desktop-smoke
+else ifeq ($(FLAVOR),ahci-desktop)
+FEATURES := --features ahci-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-desktop)
 FEATURES := --features wolfaudio-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-amdvi)
@@ -1000,6 +1004,16 @@ xhci-hotplug-smoke:
 usb-audio-smoke:
 	$(MAKE) iso FLAVOR=usb-audio
 	python3 scripts/usb_audio_smoke.py $(OUT)/wolfos-usb-audio.iso
+
+.PHONY: desktop-disk-iommu-smoke
+desktop-disk-iommu-smoke:
+	$(MAKE) iso FLAVOR=nvme-desktop
+	$(MAKE) iso FLAVOR=ahci-desktop
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_desktop_disk_iommu_smoke.py
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-nvme-desktop --max-kib 32
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-ahci-desktop --max-kib 32
+	python3 scripts/desktop_disk_iommu_smoke.py nvme $(OUT)/wolfos-nvme-desktop.iso
+	python3 scripts/desktop_disk_iommu_smoke.py ahci $(OUT)/wolfos-ahci-desktop.iso
 
 .PHONY: e1000e-desktop-smoke
 e1000e-desktop-smoke:

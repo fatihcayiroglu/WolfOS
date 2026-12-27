@@ -198,7 +198,7 @@ pub(crate) fn desktop<N: Nic>(nic: &mut N, mac: Mac, random: &mut Generator) -> 
     stack.start(mac, random.u32().map_err(|_| "entropy_failed")?);
     let now = hpet_clock::now_ms().ok_or("network_clock_stopped")?;
     let mut online = Online { nic, stack, random, now, spread: 0, fault: None };
-    crate::desktop_session::run_prepared(&mut wolfos_model::audio_service::NoDevice, &mut online)?;
+    crate::desktop_session::run_prepared(&mut wolfos_model::audio_service::NoDevice, &mut online, None)?;
     if let Some(why) = online.fault {
         return Err(why);
     }

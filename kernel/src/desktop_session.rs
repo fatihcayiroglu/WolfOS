@@ -1172,27 +1172,37 @@ fn layout_name(layout: KeyLayout) -> &'static str {
 }
 
 /// The boot facts, kept while a device's proof sets itself up.
-#[cfg(any(feature = "wolfaudio-desktop-smoke", feature = "e1000e-desktop-smoke"))]
+#[cfg(desktop_device)]
 static mut PREPARED: Option<Boot> = None;
 
-#[cfg(any(feature = "wolfaudio-desktop-smoke", feature = "e1000e-desktop-smoke"))]
+#[cfg(desktop_device)]
 pub fn prepare(boot: Boot) {
     // SAFETY: boot CPU only, before `run_prepared`.
     unsafe { (&raw mut PREPARED).write(Some(boot)) };
 }
 
-#[cfg(any(feature = "wolfaudio-desktop-smoke", feature = "e1000e-desktop-smoke"))]
-pub fn run_prepared(device: &mut dyn Backend, link: &mut dyn net_service::Backend) -> Result<(), &'static str> {
+#[cfg(desktop_device)]
+pub fn run_prepared(
+    device: &mut dyn Backend,
+    link: &mut dyn net_service::Backend,
+    disk: Option<&'static mut dyn wolf_files::Disk>,
+) -> Result<(), &'static str> {
     // SAFETY: boot CPU only; `prepare` has returned.
     let boot = unsafe { (*(&raw mut PREPARED)).take() }.ok_or("desktop_not_prepared")?;
-    run(boot, device, link);
+    run(boot, device, link, disk);
     Ok(())
 }
 
 /// Show the desktop and run it with `device` behind WolfAudio and `link`
 /// behind the network service, until the
-/// `halt` command; interrupts are off again on return. Called once.
-pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Backend) {
+/// `halt` command; interrupts are off again on return. Its files live on
+/// `disk`, or on the legacy IDE disk if there is one. Called once.
+pub fn run(
+    boot: Boot,
+    device: &mut dyn Backend,
+    link: &mut dyn net_service::Backend,
+    disk: Option<&'static mut dyn wolf_files::Disk>,
+) {
     // SAFETY: boot CPU only, called once; nothing else names these.
     let (service, queues, network) = unsafe { (&mut *(&raw mut AUDIO), &mut *(&raw mut AUDIO_QUEUES), &mut *(&raw mut NETWORK)) };
     let services = RefCell::new(Services { service, queues, device, network, link });
@@ -1217,7 +1227,7 @@ pub fn run(boot: Boot, device: &mut dyn Backend, link: &mut dyn net_service::Bac
     // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
     // disk waits for `disk format`; any other disk is left alone.
     let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
-    if let Some(disk) = find_disk() {
+    if let Some(disk) = disk.or_else(|| find_disk().map(|disk| disk as _)) {
         match wolf_files.use_disk(disk) {
             Ok(()) => {}
             Err((disk, why)) => {
