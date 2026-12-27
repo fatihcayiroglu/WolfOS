@@ -61,6 +61,7 @@ WolfOS is an independent Rust OS, not a Linux distribution. Build and own our na
 - Larger files and folders (ADR-0440): programs read and write files of up to 4 MiB, volumes hold 1024 files and folders, and a copy is one checked transaction of any size, whole after a power cut at any write; QEMU evidence. Files are written when closed, and the desktop waits.
 - Larger programs (ADR-0441): code and data of up to 248 KiB, twice as much as before, with every launch check kept. QEMU evidence.
 - Files for programs (ADR-0442): programs remove, rename and replace files and make folders inside their own folder, one transaction each, and ask for a file's size. QEMU evidence.
+- Larger program windows (ADR-0443): four at once of up to 1024x768 pixels, and room for pictures that fill one. QEMU evidence.
 - QEMU 10.0.13 TCG can set the resume flag in the saved frame for an external x86 interrupt. That emulator change accounts for the observed `RFLAGS=0x10202` rejection on unchanged `main`. The same six Ring3 fixtures passed on CI QEMU 8.2.2 with the original flag checks. [QEMU source change](https://github.com/qemu/qemu/commit/69cb498c56263a5ae484fd4fef920d3d3eea04c8)
 - Compare against Windows, Linux and macOS using reproducible boot, latency, energy, security, crash recovery, workload and compatibility benchmarks. Do not promise universal compatibility, zero bugs or superiority without evidence.
 - This proposal adds no executable code, changes no CI gates, and does not supersede existing acceptance criteria.

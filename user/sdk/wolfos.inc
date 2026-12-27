@@ -118,11 +118,11 @@
 .equ MSG_DATA, 16          # the message
 .equ MSG_RECORD, 80        # a record's size
 
-// Window sizes: 64x48 to 480x320 pixels, titles of 1 to 32 bytes.
+// Window sizes: 64x48 to 1024x768 pixels, titles of 1 to 32 bytes.
 .equ WIN_MIN_W, 64
 .equ WIN_MIN_H, 48
-.equ WIN_MAX_W, 480
-.equ WIN_MAX_H, 320
+.equ WIN_MAX_W, 1024
+.equ WIN_MAX_H, 768
 
 // A 16-byte event record (WIN_EVENT): offsets and kinds.
 .equ EV_KIND, 0            # byte: one of EV_* below

@@ -677,11 +677,16 @@ pub mod desk {
     pub const FRAME: u32 = 10;
     /// Windows that Ring 3 programs own (ADR-0349), one per
     /// `app_windows` slot.
-    pub const PROGRAM_IDS: [u32; app_windows::SLOTS] = [9, 20];
+    pub const PROGRAM_IDS: [u32; app_windows::SLOTS] = [9, 20, 21, 22];
     /// The applications, in Alt-Tab and taskbar order: the desktop's own,
     /// then the programs' windows.
-    pub const APPS: [u32; 7] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID, FILES_ID, EDITOR_ID, PROGRAM_IDS[0], PROGRAM_IDS[1]];
-    /// How many of `APPS` are the desktop's own.
+    pub const APPS: [u32; 5 + app_windows::SLOTS] = [
+        TERMINAL_ID, MONITOR_ID, SETTINGS_ID, FILES_ID, EDITOR_ID,
+        PROGRAM_IDS[0], PROGRAM_IDS[1], PROGRAM_IDS[2], PROGRAM_IDS[3],
+    ];
+    /// Every window the desk keeps: each application's and its frame, the
+    /// status bar, the taskbar and the launcher.
+    const WINDOWS: usize = 2 * APPS.len() + 3;
     /// A program window's largest content, and its frame's.
     pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
@@ -690,11 +695,13 @@ pub mod desk {
         wolfgpu::Kind::Surface { width: app_windows::MAX_W as u16, height: app_windows::MAX_H as u16 };
     /// Images programs keep in WolfGPU (ADR-0382): this many at once among
     /// all programs, each at most `IMAGE_SIDE` on a side.
-    pub const IMAGES: usize = 16;
+    pub const IMAGES: usize = 32;
     pub const IMAGE_SIDE: u32 = 256;
     /// WolfGPU graphics memory for images (ADR-0389): one pool every image
-    /// takes a range of, as large as four of the largest images.
-    pub const IMAGE_POOL: usize = 4 * (IMAGE_SIDE * IMAGE_SIDE) as usize;
+    /// takes a range of, as large as `LARGE_IMAGES` of the largest; twelve
+    /// of those fill the largest window (ADR-0443).
+    const LARGE_IMAGES: usize = 16;
+    pub const IMAGE_POOL: usize = LARGE_IMAGES * (IMAGE_SIDE * IMAGE_SIDE) as usize;
     /// Image ranges start on 64-pixel (256-byte) boundaries.
     pub const IMAGE_ALIGN: u32 = 64;
     /// Blocks the pool can be in: every image's range with a free one on
@@ -888,6 +895,8 @@ pub mod desk {
         /// Which ranges of `program_images` each image holds; reset when
         /// the desktop opens.
         pub image_memory: &'a mut ImageMemory,
+        /// The programs' windows' records, with their waiting input.
+        pub program_windows: &'a mut AppWindows,
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -910,7 +919,7 @@ pub mod desk {
     }
 
     pub struct Desk<'a> {
-        desktop: Compositor<'a, 17>,
+        desktop: Compositor<'a, WINDOWS>,
         status: Status,
         term: &'a mut Term,
         monitor: Monitor,
@@ -1005,7 +1014,7 @@ pub mod desk {
         /// A blank persistent disk found at boot, for `disk format`.
         spare: Option<&'static mut dyn wolf_files::Disk>,
         /// The programs' windows (ADR-0349): owner, size, title, input.
-        windows: AppWindows,
+        windows: &'a mut AppWindows,
         /// The keyboard layout for keys a program window receives.
         program_keys: Keymap,
         /// Where a maximised program window goes back to: frame corner
@@ -1108,13 +1117,14 @@ pub mod desk {
 
     /// The `app_windows` slot of a program window.
     const fn program(app: u32) -> Option<usize> {
-        if app == PROGRAM_IDS[0] {
-            Some(0)
-        } else if app == PROGRAM_IDS[1] {
-            Some(1)
-        } else {
-            None
+        let mut slot = 0;
+        while slot < PROGRAM_IDS.len() {
+            if app == PROGRAM_IDS[slot] {
+                return Some(slot);
+            }
+            slot += 1;
         }
+        None
     }
 
     /// A resizable application's place in `Desk::restore`.
@@ -1215,15 +1225,15 @@ pub mod desk {
                 Fail::TooLarge => b"too_large",
                 Fail::Io => b"io",
                 Fail::Full => b"no_space",
+                Fail::Exists => b"already_exists",
+                Fail::NotEmpty => b"not_empty",
+                Fail::BadPlace => b"into_itself",
             }
         }
     }
 
     impl super::desktop_shell::Volume for ShellVolume<'_> {
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
-                Fail::Exists => b"already_exists",
-                Fail::NotEmpty => b"not_empty",
-                Fail::BadPlace => b"into_itself",
             #[cfg(wolfos_desktop)]
             if self.system(path) {
                 return Self::boot().list(path, each).map_err(Self::boot_error);
@@ -1392,6 +1402,7 @@ pub mod desk {
                 program_depth,
                 program_images,
                 image_memory,
+                program_windows,
             } = buffers;
             if program_images.len() < IMAGE_POOL {
                 return Err(Error::InvalidImage.into());
@@ -1410,7 +1421,7 @@ pub mod desk {
             }
             taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
             taskbar::draw_start(bar, width, width, false).ok_or(Error::InvalidImage)?;
-            let mut desktop = Compositor::<17>::new(width, height, BACKGROUND)?;
+            let mut desktop = Compositor::<WINDOWS>::new(width, height, BACKGROUND)?;
             let sx = ((width - Status::WIDTH) / 2) as i32;
             let status = Status::open(&mut desktop, STATUS_ID, sx, STATUS_Y, status, Layout::Us)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
@@ -1524,7 +1535,7 @@ pub mod desk {
                 enter: false,
                 zone: 0,
                 minute: None,
-                running: [true, true, false, false, false, false, false],
+                running: APPS.map(|app| app == TERMINAL_ID || app == MONITOR_ID),
                 shown: None,
                 pending: (None, Action::None),
                 facts: Facts::default(),
@@ -1550,7 +1561,10 @@ pub mod desk {
                 now: 0,
                 notice: None,
                 spare: None,
-                windows: AppWindows::new(),
+                windows: {
+                    *program_windows = AppWindows::new();
+                    program_windows
+                },
                 program_keys: Keymap::new(Layout::TurkishQ),
                 program_restore: [None; app_windows::SLOTS],
                 program_depth,
@@ -1594,12 +1608,6 @@ pub mod desk {
             self.files.make_folder(path)
         }
 
-        /// Check the primary volume for a mount-name collision.
-        #[cfg(wolfos_desktop)]
-        pub fn primary_entry_exists(&self, path: &str) -> bool {
-            self.files.entry(path).is_some()
-        }
-
         /// Remove a file or empty folder for a program (ADR-0442).
         #[cfg(wolfos_desktop)]
         pub fn remove_entry(&mut self, path: &str) -> Result<(), wolf_files::Error> {
@@ -1616,6 +1624,12 @@ pub mod desk {
         #[cfg(wolfos_desktop)]
         pub fn entry_info(&self, path: &str) -> Option<(u64, bool)> {
             self.files.entry(path).map(|entry| (entry.size, entry.is_dir()))
+        }
+
+        /// Check the primary volume for a mount-name collision.
+        #[cfg(wolfos_desktop)]
+        pub fn primary_entry_exists(&self, path: &str) -> bool {
+            self.files.entry(path).is_some()
         }
 
         /// Whether `path` is a folder.
@@ -3885,6 +3899,7 @@ pub mod desk {
             program_depth: Vec<u16>,
             program_images: Vec<u32>,
             image_memory: ImageMemory,
+            program_windows: AppWindows,
         }
 
         fn bufs() -> Bufs {
@@ -3914,6 +3929,7 @@ pub mod desk {
                 program_images: vec![0; IMAGE_POOL],
                 // Stale on purpose: opening the desktop must reset it.
                 image_memory: ImageMemory::new(IMAGE_ALIGN, IMAGE_ALIGN),
+                program_windows: AppWindows::new(),
             }
         }
 
@@ -3943,16 +3959,15 @@ pub mod desk {
                         editor_window: &mut $b.editor_window,
                         wolf_editor: &mut $b.wolf_editor,
                         programs: {
-                            let [a, b] = &mut $b.programs;
-                            [a.as_mut_slice(), b.as_mut_slice()]
+                            $b.programs.each_mut().map(|pixels| pixels.as_mut_slice())
                         },
                         program_frames: {
-                            let [a, b] = &mut $b.program_frames;
-                            [a.as_mut_slice(), b.as_mut_slice()]
+                            $b.program_frames.each_mut().map(|pixels| pixels.as_mut_slice())
                         },
                         program_depth: &mut $b.program_depth,
                         program_images: &mut $b.program_images,
                         image_memory: &mut $b.image_memory,
+                        program_windows: &mut $b.program_windows,
                     },
                 )
             };
@@ -4245,6 +4260,10 @@ pub mod desk {
                     PROGRAM_IDS[0],
                     PROGRAM_IDS[1] + FRAME,
                     PROGRAM_IDS[1],
+                    PROGRAM_IDS[2] + FRAME,
+                    PROGRAM_IDS[2],
+                    PROGRAM_IDS[3] + FRAME,
+                    PROGRAM_IDS[3],
                     MONITOR_ID + FRAME,
                     MONITOR_ID,
                     SETTINGS_ID + FRAME,
@@ -4385,6 +4404,10 @@ pub mod desk {
                     PROGRAM_IDS[0],
                     PROGRAM_IDS[1] + FRAME,
                     PROGRAM_IDS[1],
+                    PROGRAM_IDS[2] + FRAME,
+                    PROGRAM_IDS[2],
+                    PROGRAM_IDS[3] + FRAME,
+                    PROGRAM_IDS[3],
                     SETTINGS_ID + FRAME,
                     SETTINGS_ID,
                     FILES_ID + FRAME,
@@ -4477,7 +4500,8 @@ pub mod desk {
             // Maximise gives it the work area, as large as it may be.
             frame_button(&mut desk, app, CLOSE + 14, &mut b.screen);
             let (_, _, w, h) = desk.window(app).unwrap();
-            assert_eq!((w, h), (app_windows::MAX_W, app_windows::MAX_H));
+            let (_, _, work_w, work_h) = desk.work(0);
+            assert_eq!((w, h), window_frame::inner_resizable(work_w, work_h));
             assert!(events(&mut desk, pid, handle).contains(&app_windows::Event::resize(w, h)));
             frame_button(&mut desk, app, CLOSE + 14, &mut b.screen);
             assert_eq!(desk.window(app).unwrap().2, 200);
@@ -4494,10 +4518,13 @@ pub mod desk {
             desk.start(facts(), &mut b.screen).unwrap();
             let one = desk.program_create(6, 100, 80, b"One").unwrap();
             let two = desk.program_create(6, 100, 80, b"Two").unwrap();
+            for _ in 2..app_windows::SLOTS {
+                desk.program_create(6, 100, 80, b"More").unwrap();
+            }
             assert_eq!(desk.program_create(7, 100, 80, b"Three"), Err(ProgramError::Window(app_windows::Fail::Full)));
             assert_eq!(desk.program_create(7, 10, 80, b"Tiny"), Err(ProgramError::Window(app_windows::Fail::Size)));
-            assert_eq!(desk.state(PROGRAM_IDS[1]), State::Focused);
-            assert_eq!(desk.programs_ended(6).unwrap(), 2);
+            assert_eq!(desk.state(PROGRAM_IDS[app_windows::SLOTS - 1]), State::Focused);
+            assert_eq!(desk.programs_ended(6).unwrap(), app_windows::SLOTS);
             for app in PROGRAM_IDS {
                 assert_eq!(desk.state(app), State::Closed);
             }
@@ -4589,11 +4616,11 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             let side = IMAGE_SIDE;
-            let whole = [0; 4].map(|_| desk.image_create(6, side, side).unwrap());
-            // The pool holds four of the largest images and nothing more.
+            let whole = [0; LARGE_IMAGES].map(|_| desk.image_create(6, side, side).unwrap());
+            // The pool holds so many of the largest images and nothing more.
             assert_eq!(desk.image_create(6, 1, 1), Err(ProgramError::Memory(wolfgpu_memory::Error::NoRoom)));
             // A refused image holds nothing in WolfGPU either.
-            assert_eq!(desk.gpu.held(6), 4 * 4 * u64::from(side * side));
+            assert_eq!(desk.gpu.held(6), 4 * LARGE_IMAGES as u64 * u64::from(side * side));
             let pixel = 0xff40_4040;
             desk.image_write(6, whole[2], side - 1, &vec![pixel; side as usize]).unwrap();
             desk.image_destroy(6, whole[1]).unwrap();

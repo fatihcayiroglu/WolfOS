@@ -877,6 +877,8 @@ struct Buffers {
 /// The image pool's ledger, apart from `BUFFERS`: it is not zero, and one
 /// such field would put every buffer into the kernel image.
 static mut IMAGE_MEMORY: desk::ImageMemory = desk::ImageMemory::new(desk::IMAGE_POOL as u32, desk::IMAGE_ALIGN);
+/// The programs' windows' records.
+static mut PROGRAM_WINDOWS: app_windows::AppWindows = app_windows::AppWindows::new();
 
 /// WolfTerminal's window, opened in place (ADR-0333).
 static mut TERMINAL_WINDOW: desk::Term = desk::Term::closed(crate::hid_keymap::Layout::TurkishQ);
@@ -1472,6 +1474,8 @@ pub fn run(
         program_images: &mut buffers.program_images,
         // SAFETY: as for the windows above.
         image_memory: unsafe { &mut *(&raw mut IMAGE_MEMORY) },
+        // SAFETY: as for the windows above.
+        program_windows: unsafe { &mut *(&raw mut PROGRAM_WINDOWS) },
     };
     let mut kernel = KernelProcs { services: &services };
     let adapters = RefCell::new(adapters);

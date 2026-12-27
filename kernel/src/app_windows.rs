@@ -24,10 +24,10 @@
 //! | 15 | events still waiting after this one, at most 255 (every kind) | | | | |
 
 /// Windows that programs may have at once.
-pub const SLOTS: usize = 2;
-/// The largest and smallest content a program window can have.
-pub const MAX_W: u32 = 480;
-pub const MAX_H: u32 = 320;
+pub const SLOTS: usize = 4;
+/// The largest (ADR-0443) and smallest content a program window can have.
+pub const MAX_W: u32 = 1024;
+pub const MAX_H: u32 = 768;
 pub const MIN_W: u32 = 64;
 pub const MIN_H: u32 = 48;
 /// Longest window title.
@@ -316,9 +316,11 @@ mod tests {
         assert_eq!(windows.create(1, 100, 100, &[0xff]), Err(Fail::Title));
         let (a, _) = windows.create(1, 100, 100, b"one").unwrap();
         let (b, _) = windows.create(2, 100, 100, b"two").unwrap();
-        assert_eq!(windows.create(3, 100, 100, b"three"), Err(Fail::Full));
+        let rest: Vec<_> = (2..SLOTS).map(|_| windows.create(3, MAX_W, MAX_H, b"more").unwrap().0).collect();
+        assert_eq!(windows.create(4, 100, 100, b"last"), Err(Fail::Full));
         assert_eq!(windows.owned(1).collect::<Vec<_>>(), [a]);
         assert_eq!(windows.owned(2).collect::<Vec<_>>(), [b]);
+        assert_eq!(windows.owned(3).collect::<Vec<_>>(), rest);
         assert_eq!(windows.set_size(a, 10_000, 1), Some((MAX_W, MIN_H)));
     }
 
