@@ -514,6 +514,7 @@ desktop-disk-smoke:
 .PHONY: ps2-desktop-terminal-smoke
 ps2-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=ps2-desktop-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-ps2-desktop-terminal --max-kib 32
 	python3 scripts/qemu_desktop_terminal_live_smoke.py $(OUT)/wolfos-ps2-desktop-terminal.iso
 
 .PHONY: ps2-graphics-irq-smoke
@@ -888,11 +889,13 @@ qemu-stdvga-compositor-smoke:
 .PHONY: qemu-stdvga-terminal-smoke
 qemu-stdvga-terminal-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-qemu-stdvga-terminal --max-kib 32
 	python3 scripts/qemu_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-terminal.iso
 
 .PHONY: qemu-stdvga-desktop-terminal-smoke
 qemu-stdvga-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-desktop-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-qemu-stdvga-desktop-terminal --max-kib 32
 	python3 scripts/qemu_desktop_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-desktop-terminal.iso
 
 .PHONY: address-space-retirement-smoke
@@ -1099,11 +1102,13 @@ ahci-wolffs-smoke:
 .PHONY: usb-desktop-terminal-smoke
 usb-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=usb-desktop-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-usb-desktop-terminal --max-kib 32
 	python3 scripts/qemu_usb_desktop_terminal_smoke.py $(OUT)/wolfos-usb-desktop-terminal.iso
 
 .PHONY: usb-desktop-pointer-smoke
 usb-desktop-pointer-smoke:
 	$(MAKE) iso FLAVOR=usb-desktop-pointer
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-usb-desktop-pointer --max-kib 32
 	python3 scripts/qemu_usb_desktop_pointer_smoke.py $(OUT)/wolfos-usb-desktop-pointer.iso
 
 edu-msi-smoke:

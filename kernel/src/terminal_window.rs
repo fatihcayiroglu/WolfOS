@@ -346,7 +346,10 @@ pub mod scene {
     pub const TERMINAL_ID: u32 = 7;
     pub const COLS: usize = 30;
     pub const ROWS: usize = 10;
-    pub type Term = TerminalWindow<COLS, ROWS>;
+    /// Clusters of several characters it shows at once. The session is built
+    /// on the boot stack, which has no room for the table of a large window.
+    const NAMES: usize = 32;
+    pub type Term = TerminalWindow<COLS, ROWS, NAMES>;
     pub const TERMINAL_AT: (i32, i32) = (110, 70);
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
 
