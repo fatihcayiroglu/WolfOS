@@ -50,7 +50,7 @@ fn packages(path: &std::path::Path) {
     for (name, program, version, requested) in [("hello", "hello", 0x01_00_00u32, 0u32), ("reader", "reader", 0x01_01_00, 0b1)] {
         let elf = path.join(format!("wolfos-app-{program}.elf"));
         let payload = fs::read(&elf).expect("read program for its package");
-        assert!(payload.len() < 32 * 1024, "{program} does not fit a package");
+        assert!(payload.len() <= 1024 * 1024, "{program} does not fit a package");
         let out = Command::new("sha256sum").arg(&elf).output().expect("run sha256sum");
         assert!(out.status.success(), "sha256sum failed");
         let hex = String::from_utf8(out.stdout).expect("sha256sum output");
@@ -267,7 +267,7 @@ fn c_apps(path: &std::path::Path) {
     let runtime = path.join("wolfos-sdk-runtime.o");
     compile("user/sdk/c/crt0.S", &crt0);
     compile("user/sdk/c/wolfos.c", &runtime);
-    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record", "fetch", "today"] {
+    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record", "fetch", "today", "disktest"] {
         let source = format!("user/apps/{name}.c");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));

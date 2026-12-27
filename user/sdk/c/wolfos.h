@@ -119,7 +119,8 @@ i64 wolf_net_read(i64 net, void *buf, size_t n);
 /* A short reason for a negative errno of these calls. */
 const char *wolf_net_error(i64 error);
 
-/* Files: read anywhere, write only in data/PROGRAM/. */
+/* Files of up to 4 MiB: read anywhere, write only in data/PROGRAM/. A read
+ * or write moves up to 4096 bytes and returns how many (ADR-0440). */
 static inline i64 wolf_open(const char *path, size_t len) { return wolf_call(SYS_OPEN, (u64)path, len, 0); }
 static inline i64 wolf_create(const char *name, size_t len) { return wolf_call(SYS_CREATE, (u64)name, len, 0); }
 static inline i64 wolf_read(i64 fd, void *buf, size_t n) { return wolf_call(SYS_READ, (u64)fd, (u64)buf, n); }

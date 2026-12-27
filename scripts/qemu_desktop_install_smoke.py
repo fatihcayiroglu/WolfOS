@@ -76,9 +76,11 @@ def check(rows: list[str], commands: list[str], system: tuple[str, str, str] | N
 
 
 def boot(disk: Path | None, commands: list[str], cd: Path | None = None, bios: Path | None = None,
-         menu: tuple[str, ...] = (), before_poweroff: str = "") -> list[str]:
+         menu: tuple[str, ...] = (), before_poweroff: str = "",
+         after: dict[str, str] | None = None) -> list[str]:
     """Start, type each command once the one before it has run, and power off,
-    after `before_poweroff` was logged."""
+    after `before_poweroff` was logged. After a command that starts with a word
+    of `after`, wait for its line too."""
     with tempfile.TemporaryDirectory(prefix="wolfos-install-qmp-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
         cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std",
@@ -115,6 +117,9 @@ def boot(disk: Path | None, commands: list[str], cd: Path | None = None, bios: P
                 begin = len(output)
                 qmp.keys(*keys(text))
                 wait_for(proc, output, COMMAND.encode(), deadline, start=begin)
+                if line := (after or {}).get(text.split()[0]):
+                    wait_for(proc, output, line.encode(), deadline, start=begin)
+                    time.sleep(0.5)
             qmp.drain()
             proc.wait(timeout=max(1.0, deadline - time.monotonic()))
             output.extend(proc.stdout.read())

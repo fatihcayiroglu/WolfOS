@@ -90,7 +90,7 @@ pub fn walk(
 /// All physical memory reads/writes are performed through a caller owned
 /// provider, never through the raw user VA. Staging prevents a failed later
 /// translation or physical read from partly overwriting the destination.
-#[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop))]
+#[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke"))]
 pub fn copy_from(
     root: u64,
     addr: u64,
@@ -108,7 +108,7 @@ pub fn copy_from(
     Ok(())
 }
 
-#[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop))]
+#[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke"))]
 pub fn copy_to(
     root: u64,
     addr: u64,
@@ -126,6 +126,42 @@ pub fn copy_to(
         access(phys, Some(b)).ok_or(CopyError::BadPhysical)?;
     }
     Ok(())
+}
+
+/// The most bytes `locate` answers for: at most two pages' worth.
+#[cfg(any(test, wolfos_desktop))]
+pub const MAX_LOCATED: usize = 4096;
+
+/// The one or two parts of `[addr, addr + len)`, each in one page, walked
+/// once a page (ADR-0440). `own` gives the caller's handle on a part's first
+/// byte, or `None` if the frame is not the process's; it is asked right
+/// after that page's walk. Every part is found before any is returned, so a
+/// range that is not wholly there is copied not at all.
+#[cfg(any(test, wolfos_desktop))]
+pub fn locate<P: Copy>(
+    root: u64,
+    addr: u64,
+    len: usize,
+    access: Access,
+    mut entry: impl FnMut(u64) -> Option<u64>,
+    mut own: impl FnMut(u64) -> Option<P>,
+) -> Result<[Option<(P, usize)>; 2], CopyError> {
+    if len > MAX_LOCATED { return Err(CopyError::Oversized) }
+    checked_range(addr, 0)?;
+    if addr.checked_add(len as u64).is_none_or(|end| end > USER_END) {
+        return Err(CopyError::InvalidRange)
+    }
+    let mut parts = [None; 2];
+    let (mut at, mut left) = (addr, len);
+    for part in &mut parts {
+        if left == 0 { break }
+        let take = left.min(4096 - (at & 4095) as usize);
+        let physical = walk(root, at, access, &mut entry)?;
+        *part = Some((own(physical).ok_or(CopyError::BadPhysical)?, take));
+        at += take as u64;
+        left -= take;
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -267,5 +303,29 @@ mod tests {
         copy_from(0x1000,0x403000,&mut out,|a|p.pte(a),
             |phys|p.data.get(usize::try_from(phys.checked_sub(0x6000)?).ok()?).copied()).unwrap();
         assert_eq!(&out,b"safe");
+    }
+    #[test]
+    fn locate_walks_each_page_once_and_answers_only_for_a_whole_range() {
+        let mut p=Pages::new();
+        p.tables[3][4]=0x7000|7;
+        let walks=core::cell::Cell::new(0);
+        let find=|p: &Pages,addr,len,access| locate(0x1000,addr,len,access,
+            |a|{walks.set(walks.get()+1);p.pte(a)},
+            |phys| (0x6000..0x8000).contains(&phys).then_some(phys));
+        assert_eq!(find(&p,0x403ffe,4096,Access::Write),Ok([Some((0x6ffe,2)),Some((0x7000,4094))]));
+        assert_eq!(walks.get(),8);
+        assert_eq!(find(&p,0x403000,4096,Access::Read),Ok([Some((0x6000,4096)),None]));
+        assert_eq!(find(&p,0x403010,0,Access::Read),Ok([None,None]));
+        // The next page is absent, not the process's, or read-only.
+        assert_eq!(find(&p,0x404001,4096,Access::Read),Err(CopyError::NotPresent));
+        p.tables[3][4]=0x9000|7;
+        assert_eq!(find(&p,0x403ffe,3,Access::Read),Err(CopyError::BadPhysical));
+        p.tables[3][4]=(0x7000|7)&!WRITE;
+        assert_eq!(find(&p,0x403ffe,3,Access::Write),Err(CopyError::ReadOnly));
+        assert!(find(&p,0x403ffe,3,Access::Read).is_ok());
+        for (addr,len) in [(0x403000,4097),(0,1),(0x7fff_ffff_ffff,2),(0x8000_0000_0000,0),(u64::MAX,1)] {
+            let want=if len>4096 {CopyError::Oversized} else {CopyError::InvalidRange};
+            assert_eq!(find(&p,addr,len,Access::Read),Err(want),"{addr:#x}");
+        }
     }
 }

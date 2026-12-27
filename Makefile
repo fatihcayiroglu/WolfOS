@@ -474,6 +474,9 @@ desktop-session-smoke:
 	# Programs that start, wait for and end others (ADR-0439).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_family_smoke.py
 	python3 scripts/qemu_desktop_family_smoke.py $(OUT)/wolfos-normal.iso
+	# A 4 MiB file and more than 128 entries on a disk (ADR-0440).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_storage_smoke.py
+	python3 scripts/qemu_desktop_storage_smoke.py $(OUT)/wolfos-normal.iso
 	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_limine_bios_stages.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py
@@ -1446,7 +1449,7 @@ test:
 	rustc --edition=2024 --crate-type lib --crate-name wolfos_model model/src/lib.rs -o $(OUT)/libwolfos_model.rlib
 	rustc --edition=2024 --test kernel/src/boot_slots.rs -o $(OUT)/boot_slots_tests
 	$(OUT)/boot_slots_tests
-	rustc --edition=2024 --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
+	rustc --edition=2024 -O -C debug-assertions=on --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
 	$(OUT)/wolffs_tests
 	rustc --edition=2024 --test kernel/src/net.rs -o $(OUT)/net_tests
 	$(OUT)/net_tests
@@ -1466,7 +1469,7 @@ test:
 	$(OUT)/virtqueue_tests
 	rustc --edition=2024 --test kernel/src/virtio_pci.rs -o $(OUT)/virtio_pci_tests
 	$(OUT)/virtio_pci_tests
-	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
+	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
 	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
 	$(OUT)/wolfbrowser_navigation_tests
@@ -1540,7 +1543,7 @@ test:
 	$(OUT)/wolf_settings_tests
 	rustc --edition=2024 --test kernel/src/launcher.rs -o $(OUT)/launcher_tests
 	$(OUT)/launcher_tests
-	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
+	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
 	$(OUT)/wolf_files_tests --skip wolffs::
 	rustc --edition=2024 --test kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
 	$(OUT)/wolf_editor_tests --skip unicode_width::
@@ -1828,7 +1831,7 @@ test:
 	$(OUT)/wolfshader_tests
 	rustc --edition=2024 --test tests/wolfshader_wolfir_contract.rs -o $(OUT)/wolfshader_wolfir_contract_tests
 	$(OUT)/wolfshader_wolfir_contract_tests
-	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/file_io_host.rs -o $(OUT)/file_io_host_tests
+	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/file_io_host.rs -o $(OUT)/file_io_host_tests
 	$(OUT)/file_io_host_tests
 	rustc --edition=2024 --test kernel/src/user_syscall_abi.rs -o $(OUT)/user_syscall_abi_tests
 	$(OUT)/user_syscall_abi_tests

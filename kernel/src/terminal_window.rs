@@ -1225,16 +1225,14 @@ pub mod desk {
             if self.system(path) {
                 return Self::boot().list(path, each).map_err(Self::boot_error);
             }
-            let mut entries = [None; wolf_files::MAX_LIST];
-            let n = self.0.folder(path, &mut entries).map_err(wolf_files::error_name)?;
             let mut add_mount = path.is_empty() && self.mounted();
-            for entry in entries[..n].iter().flatten() {
+            self.0.folder(path, &mut |entry| {
                 if add_mount && (!entry.is_dir() || entry.name() > "system") {
                     each("system", true, 0);
                     add_mount = false;
                 }
                 each(entry.name(), entry.is_dir(), entry.size);
-            }
+            }).map_err(wolf_files::error_name)?;
             if add_mount { each("system", true, 0); }
             Ok(())
         }
@@ -1605,15 +1603,9 @@ pub mod desk {
         }
 
         /// Each entry of the folder at `path` (`""` is the root), as
-        /// WolfFiles lists it: folders first, then files by name; at most
-        /// `wolf_files::MAX_LIST` (ADR-0354).
+        /// WolfFiles lists it: folders first, then files by name (ADR-0354).
         pub fn list_folder(&self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), wolf_files::Error> {
-            let mut entries = [None; wolf_files::MAX_LIST];
-            let n = self.files.folder(path, &mut entries)?;
-            for entry in entries[..n].iter().flatten() {
-                each(entry.name(), entry.is_dir());
-            }
-            Ok(())
+            self.files.folder(path, &mut |entry| each(entry.name(), entry.is_dir()))
         }
 
         /// A whole file a program saved (ADR-0345), in one transaction.

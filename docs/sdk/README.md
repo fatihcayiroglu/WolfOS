@@ -59,7 +59,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 3 | EXIT_ZERO | none | does not return |
 | 4 | PUTC | byte | 0; a printable ASCII byte or newline goes to WolfTerminal, any other byte -EINVAL |
 | 6 | OPEN | path, length | descriptor; read-only, anywhere on the volume |
-| 7 | READ | fd, buffer, count | bytes read, at most 256; 0 at the end |
+| 7 | READ | fd, buffer, count | bytes read, at most 4096; 0 at the end |
 | 8 | CLOSE | fd | 0; a file being written is saved now |
 | 9 | EXIT_STATUS | status | does not return |
 | 20 | YIELD | none | 0; gives up the rest of the slice |
@@ -67,7 +67,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 22 | TICKS | none | 100 Hz clock ticks |
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
 | 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
-| 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 32 KiB a file |
+| 25 | WRITE | fd, buffer, count | bytes taken, at most 4096; 4 MiB a file (ADR-0440) |
 | 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
 | 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
 | 40 | MEM_MAP | count 1 to 1024, prot | the first address of fresh zeroed pages; -ENOMEM past 2048 pages (ADR-0438) |

@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 26] = [
+pub static PROGRAMS: [(&str, &str); 27] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -86,10 +86,11 @@ pub static PROGRAMS: [(&str, &str); 26] = [
     ("ask", "sends a line and prints the answer: ask HOST PORT WORDS (Rust)"),
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
+    ("disktest", "writes files, reads them back and checks them (C)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 26] = [
+static IMAGES: [&[u8]; 27] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -116,6 +117,7 @@ static IMAGES: [&[u8]; 26] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -2158,42 +2160,53 @@ impl UserPages<'_> {
         (self.frames[self.tables..self.count].contains(&frame) || (frame != 0 && self.heap_frame.get() == frame))
             .then_some((self.hhdm + physical) as *mut u8)
     }
+
+    fn locate(&self, addr: u64, len: usize, access: user_copy::Access) -> Option<[Option<(*mut u8, usize)>; 2]> {
+        user_copy::locate(self.root, addr, len, access, |entry| self.table_entry(entry), |byte| self.data(byte)).ok()
+    }
 }
 
 impl app_files::UserMemory for UserPages<'_> {
     fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
-        let this = &*self;
-        user_copy::copy_from(
-            this.root,
-            addr,
-            dst,
-            |entry| this.table_entry(entry),
-            // SAFETY: a byte of one of the process's own leaf frames.
-            |physical| this.data(physical).map(|byte| unsafe { core::ptr::read_volatile(byte) }),
-        )
-        .is_ok()
+        let Some(parts) = self.locate(addr, dst.len(), user_copy::Access::Read) else { return false };
+        let mut at = 0;
+        for (from, len) in parts.into_iter().flatten() {
+            for (n, byte) in dst[at..at + len].iter_mut().enumerate() {
+                // SAFETY: `len` bytes from `from` lie in one of the
+                // process's own leaf frames.
+                *byte = unsafe { core::ptr::read_volatile(from.add(n)) };
+            }
+            at += len;
+        }
+        true
     }
 
     fn write(&mut self, addr: u64, src: &[u8]) -> bool {
-        let this = &*self;
-        user_copy::copy_to(
-            this.root,
-            addr,
-            src,
-            |entry| this.table_entry(entry),
-            |physical, value| {
-                let byte = this.data(physical)?;
-                // SAFETY: a byte of one of the process's own leaf frames,
-                // which the walk found user-writable.
-                unsafe {
-                    if let Some(value) = value {
-                        core::ptr::write_volatile(byte, value);
-                    }
-                    Some(core::ptr::read_volatile(byte))
-                }
-            },
-        )
-        .is_ok()
+        let Some(parts) = self.locate(addr, src.len(), user_copy::Access::Write) else { return false };
+        let mut at = 0;
+        for (to, len) in parts.into_iter().flatten() {
+            for (n, byte) in src[at..at + len].iter().enumerate() {
+                // SAFETY: as in `read`, and the walk found the page
+                // user-writable.
+                unsafe { core::ptr::write_volatile(to.add(n), *byte) };
+            }
+            at += len;
+        }
+        true
+    }
+}
+
+/// The memory of `pid`, which waits on a call, found anew for each copy:
+/// unlike in `user_memory`, interrupts stay on between copies, for a call
+/// that reads or writes a disk meanwhile (ADR-0440).
+pub struct WaitingMemory(pub u64);
+
+impl app_files::UserMemory for WaitingMemory {
+    fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
+        user_memory(self.0, |memory| u64::from(memory.read(addr, dst))) == 1
+    }
+    fn write(&mut self, addr: u64, src: &[u8]) -> bool {
+        user_memory(self.0, |memory| u64::from(memory.write(addr, src))) == 1
     }
 }
 

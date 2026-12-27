@@ -154,7 +154,7 @@ fn info(info: &user_app::Info) -> ProcInfo {
 }
 
 /// Every program's open files: 8 at most in all, 2 of them being written.
-static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
+static mut APP_FILES: app_files::AppFiles<8, 2, 2048> = app_files::AppFiles::new();
 /// Message ports between programs (ADR-0351).
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
 /// Which program started which (ADR-0439).
@@ -372,8 +372,7 @@ fn fail(error: crate::wolf_files::Error) -> app_files::Fail {
 /// An ELF file read for `run FILE.elf`, or a whole file a program reads;
 /// zero at boot (.bss).
 static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
-/// The largest ELF file `run` loads.
-const ELF_FILE_BYTES: usize = 32 * 1024;
+const ELF_FILE_BYTES: usize = app_files::MAX_FILE;
 
 impl KernelProcs<'_, '_> {
     fn start(&mut self, name: &str, image: &[u8], args: &[u8], approved: Option<&'static [u8]>) -> Result<u64, &'static str> {
@@ -413,10 +412,10 @@ impl Processes for KernelProcs<'_, '_> {
         // SAFETY: boot CPU only, and only here; the launch reads the bytes
         // before this returns, so the buffer is free again afterwards.
         let buffer = unsafe { &mut *(&raw mut ELF_FILE) };
-        let n = volume.read(path, buffer).map_err(|_| "cannot read the file")?;
-        if n == ELF_FILE_BYTES {
-            return Err("the file is larger than 32 KiB");
-        }
+        let n = volume.read(path, buffer).map_err(|why| match why {
+            b"too_large" => "the file is larger than 4 MiB",
+            _ => "cannot read the file",
+        })?;
         serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
         let confine = package_confinement(name, path, &buffer[..n], volume)?;
         let pid = self.start(name, &buffer[..n], args, None)?;
@@ -733,14 +732,14 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
         }
         // SAFETY: as above, the boot CPU alone serves calls.
         let files = unsafe { &mut *(&raw mut APP_FILES) };
-        let value = user_app::user_memory(request.pid, |memory| {
-            let program = request.name;
-            let mounted = !desk.primary_entry_exists("system");
-            let boot = boot_files();
-            let mut primary = DeskFiles(desk);
-            let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
-            files.call(request.pid, program.as_str(), request.number, request.args, memory, &mut store, scratch)
-        });
+        let mounted = !desk.primary_entry_exists("system");
+        let boot = boot_files();
+        let mut primary = DeskFiles(desk);
+        let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
+        let mut memory = user_app::WaitingMemory(request.pid);
+        let value = files.call(
+            request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
+        );
         if let Some(saved) = files.take_saved() {
             serial::write_fmt(format_args!(
                 "WOLFOS_APP_SAVED pid={} path={} bytes={}\n",

@@ -641,6 +641,12 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             catalog.compare(now, old)
 
+    def test_a_full_volume_is_a_whole_catalog(self):
+        # As many files as a WolfFS volume holds (ADR-0440).
+        self.assertEqual(catalog.MAX_FILES, 1024)
+        full = catalog.read_catalog(self.lines(rows=tuple((str(i), b"") for i in range(1024))))
+        self.assertEqual(len(full.records), 1024)
+
     def test_catalog_is_exact_and_empty_is_supported(self):
         empty = catalog.read_catalog(self.lines(rows=()))
         self.assertEqual(empty.records, ())
@@ -663,7 +669,7 @@ class CatalogTests(unittest.TestCase):
             good[:-1] + ["WOLF_CATALOG_ABORT discard incomplete metadata\n"],
             self.lines(rows=(("x", b"1"), ("x", b"2"))),
             self.lines(rows=(("x", b"1"), ("x/y", b"2"))),
-            self.lines(rows=tuple((str(i), b"") for i in range(129))),
+            self.lines(rows=tuple((str(i), b"") for i in range(catalog.MAX_FILES + 1))),
             self.lines(rows=(("a//b", b"1"),)),
         ]
         for n, lines in enumerate(invalid):
