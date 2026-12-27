@@ -15,7 +15,7 @@ pub mod terminal;
 #[cfg(not(test))]
 use crate::terminal;
 
-use terminal::{BOLD, Cell, INVERSE, Terminal, UNDERLINE};
+use terminal::{BOLD, Cell, INVERSE, Rows, Terminal, UNDERLINE};
 
 pub const GLYPH_COLS: usize = 5;
 pub const GLYPH_ROWS: usize = 9;
@@ -392,6 +392,7 @@ pub fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
     })
 }
 
+#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The buffer is smaller than its geometry, or the pitch is short.
@@ -400,6 +401,7 @@ pub enum Error {
     TooSmall,
 }
 
+#[cfg(not(wolfos_desktop))]
 pub struct Target<'a> {
     pub width: usize,
     pub height: usize,
@@ -408,9 +410,10 @@ pub struct Target<'a> {
     pub pixels: &'a mut [u32],
 }
 
+#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
-    pub rows: u128,
+    pub rows: Rows,
     pub cells: u32,
 }
 
@@ -428,6 +431,7 @@ impl Renderer {
     }
 
     /// Draw every row that changed since the last frame.
+    #[cfg(not(wolfos_desktop))]
     pub fn frame<const COLS: usize, const ROWS: usize>(
         &mut self,
         term: &mut Terminal<COLS, ROWS>,
@@ -435,26 +439,41 @@ impl Renderer {
     ) -> Result<Frame, Error> {
         let (cols, rows_used) = term.size();
         check(cols, rows_used, target)?;
-        let cursor = term.cursor_visible().then(|| term.cursor());
-        let mut rows = term.take_dirty();
-        for (row, _) in [self.drawn_cursor, cursor].into_iter().flatten() {
-            if self.drawn_cursor != cursor {
-                rows |= 1 << row;
-            }
-        }
+        let rows = self.changes(term);
+        let cursor = self.drawn_cursor;
         let mut frame = Frame { rows, cells: 0 };
-        for row in (0..rows_used).filter(|row| rows & (1 << row) != 0) {
+        for row in (0..rows_used).filter(|&row| rows.has(row)) {
             for col in 0..cols {
                 let inverted = cursor == Some((row, col));
                 draw_cell(target, row, col, term.cell(row, col), inverted);
                 frame.cells += 1;
             }
         }
-        self.drawn_cursor = cursor;
         Ok(frame)
+    }
+
+    /// Where the cursor was when the rows were last asked for.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        self.drawn_cursor
+    }
+
+    /// The rows that look different since the last call; they count as
+    /// drawn from now on.
+    pub fn changes<const COLS: usize, const ROWS: usize>(&mut self, term: &mut Terminal<COLS, ROWS>) -> Rows {
+        let cursor = term.cursor_visible().then(|| term.cursor());
+        let mut rows = term.take_dirty();
+        if self.drawn_cursor != cursor {
+            for (row, _) in [self.drawn_cursor, cursor].into_iter().flatten() {
+                rows.add(row);
+            }
+        }
+        self.drawn_cursor = cursor;
+        rows
     }
 }
 
+#[cfg(not(wolfos_desktop))]
 fn check(cols: usize, rows: usize, target: &Target<'_>) -> Result<(), Error> {
     let needed = target
         .pitch
@@ -482,6 +501,53 @@ pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
     (fg, bg)
 }
 
+/// Draw the cells of `term` that the painter's tile shows, each
+/// `CELL_W` x `CELL_H` units (ADR-0445). At 100% this is what
+/// [`Renderer::frame`] draws.
+#[cfg(any(test, wolfos_desktop))]
+pub fn paint<const COLS: usize, const ROWS: usize>(
+    term: &Terminal<COLS, ROWS>,
+    cursor: Option<(usize, usize)>,
+    painter: &mut wolfos_model::paint::Painter<'_, '_>,
+) {
+    let (width, height) = (CELL_W as u32, CELL_H as u32);
+    let (cols, rows) = painter.cells((width, height));
+    let (all_cols, all_rows) = term.size();
+    let cols = cols.start..cols.end.min(all_cols);
+    for row in rows.start..rows.end.min(all_rows) {
+        let look = |col: usize| colours(term.cell(row, col), cursor == Some((row, col)));
+        let y = (row * CELL_H) as i32;
+        // Backgrounds first, in runs of one colour.
+        let mut from = cols.start;
+        while from < cols.end {
+            let (_, bg) = look(from);
+            let to = (from + 1..cols.end).find(|&col| look(col).1 != bg).unwrap_or(cols.end);
+            painter.fill((from * CELL_W) as i32, y, ((to - from) * CELL_W) as u32, height, bg);
+            from = to;
+        }
+        for col in cols.clone() {
+            let cell = term.cell(row, col);
+            let (fg, _) = look(col);
+            let x = (col * CELL_W) as i32;
+            if cell.ch() != ' ' && cell.ch() != terminal::WIDE_TAIL {
+                paint_glyph(painter, x, y, &unicode_glyph(cell.ch()), fg);
+            }
+            if cell.attrs() & UNDERLINE != 0 {
+                painter.fill(x, y + CELL_H as i32 - 1, width, 1, fg);
+            }
+        }
+    }
+}
+
+/// Draw one glyph's strokes in the cell at (`x`, `y`) of the window.
+#[cfg(any(test, wolfos_desktop))]
+pub fn paint_glyph(painter: &mut wolfos_model::paint::Painter<'_, '_>, x: i32, y: i32, rows: &[u8; GLYPH_ROWS], colour: u32) {
+    let rows = rows.map(u16::from);
+    let pattern = wolfos_model::paint::Pattern { rows: &rows, cols: GLYPH_COLS as u8, pitch: (CELL_W as u8, CELL_H as u8) };
+    painter.pattern(x, y, CELL_W as u32, CELL_H as u32, pattern, colour);
+}
+
+#[cfg(not(wolfos_desktop))]
 fn draw_cell(target: &mut Target<'_>, row: usize, col: usize, cell: Cell, cursor: bool) {
     let (fg, bg) = colours(cell, cursor);
     // A wide character's second cell is drawn blank, in its colours.
@@ -574,6 +640,38 @@ pub mod scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At 100% a painted terminal is what the renderer draws, pixel for
+    /// pixel, whatever tiles it is painted in.
+    #[test]
+    fn painted_cells_are_the_rendered_ones() {
+        use wolfos_model::{display_viewport::{Area, Viewport}, paint::{self, Glyphs, Map, Painter}};
+        const COLS: usize = 14;
+        const ROWS: usize = 4;
+        let (width, height) = ((COLS * CELL_W) as u32, (ROWS * CELL_H) as u32);
+        let mut term = Terminal::<COLS, ROWS>::new();
+        term.feed("Aa\x1b[7mQg\x1b[m \x1b[4mund\x1b[m\r\n\x1b[1;32mşİ€\x1b[44m xy".as_bytes());
+        let mut renderer = Renderer::new();
+        let mut drawn = vec![0; (width * height) as usize];
+        renderer.frame(&mut term, &mut Target { pixels: &mut drawn, width: width as usize, height: height as usize, pitch: width as usize }).unwrap();
+        assert!(renderer.cursor().is_some());
+        let (mut slots, mut samples, mut pool) = (vec![None; paint::SLOTS], vec![0; paint::SAMPLES], vec![0; paint::POOL]);
+        let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
+        let map = Map::new(Viewport::scaled(640, 480, 100).unwrap(), 0, 0);
+        for (tile_w, tile_h) in [(width, height), (7, 5), (33, 10)] {
+            for (x, y) in (0..height).step_by(tile_h as usize).flat_map(|y| (0..width).step_by(tile_w as usize).map(move |x| (x, y))) {
+                let (w, h) = (tile_w.min(width - x), tile_h.min(height - y));
+                let mut tile = vec![0; (w * h) as usize];
+                let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
+                painter.enter(0, 0, width, height);
+                paint(&term, renderer.cursor(), &mut painter);
+                for (row, line) in tile.chunks(w as usize).enumerate() {
+                    let at = (y as usize + row) * width as usize + x as usize;
+                    assert_eq!(line, &drawn[at..at + w as usize], "{x},{y} row {row}");
+                }
+            }
+        }
+    }
 
     const COLS: usize = 8;
     const ROWS: usize = 3;
@@ -748,7 +846,7 @@ mod tests {
         let mut small = Target { width: w, height: h, pitch: w, pixels: &mut pixels };
         let mut r = Renderer::new();
         let frame = r.frame(&mut term, &mut small).unwrap();
-        assert_eq!(frame, Frame { rows: 0b11, cells: 6 });
+        assert_eq!(frame, Frame { rows: Rows::of(&[0, 1]), cells: 6 });
         assert!(pixels[..w * h].iter().all(|p| *p != CANARY));
         assert_eq!(pixels[w * h], CANARY);
         assert_eq!(read_cell_pitch(&pixels, w, 0, 2, PALETTE[7]), expected(b'c'));
@@ -770,7 +868,7 @@ mod tests {
         assert_eq!(
             frame,
             Frame {
-                rows: 0b111,
+                rows: Rows::of(&[0, 1, 2]),
                 cells: (COLS * ROWS) as u32
             }
         );
@@ -813,7 +911,7 @@ mod tests {
 
         term.feed(b"\x1b[3;2H");
         let frame = renderer.frame(&mut term, &mut target(&mut pixels)).unwrap();
-        assert_eq!(frame.rows, 0b101);
+        assert_eq!(frame.rows, Rows::of(&[0, 2]));
         assert_eq!(read_cell(&pixels, 0, 0, PALETTE[7]), [0; CELL_H]);
         assert_eq!(read_cell(&pixels, 2, 1, PALETTE[7]), [0x3f; CELL_H]);
 
@@ -825,7 +923,7 @@ mod tests {
                 .frame(&mut term, &mut target(&mut pixels))
                 .unwrap()
                 .rows,
-            0b100
+            Rows::of(&[2])
         );
         assert_eq!(read_cell(&pixels, 2, 1, PALETTE[7]), expected(b'Z'));
         assert_eq!(&pixels[CELL_H * PITCH..2 * CELL_H * PITCH], &row1[..]);
@@ -926,7 +1024,7 @@ mod tests {
         );
         // Nothing was drawn and the dirty rows are still pending.
         assert!(pixels.iter().all(|p| *p == CANARY));
-        assert_eq!(term.take_dirty(), 0b111);
+        assert_eq!(term.take_dirty(), Rows::of(&[0, 1, 2]));
     }
 
     #[test]

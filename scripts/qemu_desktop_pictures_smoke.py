@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from qemu_desktop_screens_smoke import FIRST, READY, Guest, inside
+from qemu_desktop_screens_smoke import FIRST, READY, Guest, whole
 
 DISK_BYTES = 64 << 20
 KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus", "+": "shift equal", "*": "shift 8", "(": "shift 9",
@@ -93,13 +93,19 @@ def run(iso, work):
         guest.wait("WOLFOS_DESKTOP_WINDOW app=3 state=closed", start)
         corner(guest)
 
-        canvas = FIRST.search(guest.text)
+        # A desktop that fits in a program's window whole.
+        start = guest.mark()
+        command(guest, "resolution 800x600")
+        canvas = guest.wait(FIRST, start)
+        guest.press("ret")
+        guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
+        corner(guest)
         pictures = []
         for number, ask in ((1, lambda: command(guest, "screenshot")), (2, lambda: guest.press("print"))):
             start = guest.mark()
             ask()
             shot = guest.wait(SHOT, start)
-            pictures.append(inside(guest.capture("one"), canvas.groups()))
+            pictures.append(whole(guest.capture("one"), canvas.groups()))
             if tuple(map(int, shot.groups()[:4])) != (number, *pictures[-1][:2], 24):
                 raise ValueError(f"wrong picture: {shot[0]} of a desktop of {pictures[-1][:2]}")
             if number == 1:
@@ -128,7 +134,7 @@ def run(iso, work):
         for number in (2, 1, 2):
             deadline = time.monotonic() + 20
             while True:
-                shot = inside(guest.capture("one"), canvas.groups())
+                shot = whole(guest.capture("one"), canvas.groups())
                 found = [len(places(shot, picture)) for picture in pictures]
                 if found == [int(number == 1), int(number == 2)]:
                     break

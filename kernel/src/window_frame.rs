@@ -14,7 +14,8 @@ mod terminal_render;
 
 #[cfg(not(test))]
 use crate::terminal_render;
-use terminal_render::{CELL_W, GLYPH_COLS, GLYPH_ROWS, glyph};
+use terminal_render::{CELL_W, GLYPH_ROWS, glyph, paint_glyph};
+use wolfos_model::paint::{Painter, Pattern};
 
 /// Height of the title bar, border included.
 pub const TITLE_H: u32 = 16;
@@ -36,21 +37,17 @@ struct Colours {
 const ACTIVE: Colours = Colours { edge: 0xff5b_8fd6, title: 0xff2f_6db5, text: 0xffff_ffff };
 const INACTIVE: Colours = Colours { edge: 0xff4a_505c, title: 0xff3a_3f4a, text: 0xffa8_aeb8 };
 
+/// What shows between a window's edge and its content where the scale
+/// leaves a pixel to neither.
+const INSIDE: u32 = 0xff00_0000;
+
 /// Write up to `room` characters of `bytes` with their top-left corner at
-/// (`x`, `y`), one 6-pixel column each, lit pixels only. Characters
-/// outside printable ASCII show as `?`. The caller makes sure the text fits.
-pub fn text(pixels: &mut [u32], pitch: u32, x: u32, y: u32, bytes: &[u8], room: usize, colour: u32) {
+/// (`x`, `y`), one 6-unit column each. Characters outside printable ASCII
+/// show as `?`. The caller makes sure the text fits.
+pub fn text(painter: &mut Painter<'_, '_>, x: i32, y: i32, bytes: &[u8], room: usize, colour: u32) {
     for (n, &ch) in bytes.iter().take(room).enumerate() {
         let ch = if (0x20..0x7f).contains(&ch) { ch } else { b'?' };
-        let x0 = x + (n * CELL_W) as u32;
-        for (dy, bits) in glyph(ch).iter().enumerate() {
-            let line = (y + dy as u32) * pitch;
-            for dx in 0..GLYPH_COLS as u32 {
-                if bits & (0x10 >> dx) != 0 {
-                    pixels[(line + x0 + dx) as usize] = colour;
-                }
-            }
-        }
+        paint_glyph(painter, x + (n * CELL_W) as i32, y, glyph(ch), colour);
     }
 }
 
@@ -170,103 +167,87 @@ pub const fn title_colour(focused: bool) -> u32 {
     if focused { ACTIVE.title } else { INACTIVE.title }
 }
 
-/// Draw a whole frame of `width` x `height` (its outer size) into
-/// `pixels`, `pitch` pixels to a row. The inside, which the content
-/// covers, is filled with the edge colour so the frame stays opaque.
-/// Characters outside printable ASCII show as `?`; a title too long for
-/// the bar is cut. Returns `None` if the buffer or size is unusable.
-pub fn draw(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
-    paint(pixels, width, height, pitch, title, focused, false)
-}
+/// The signs on the buttons, six points on a side.
+const CLOSE: [u16; 6] = [0b100001, 0b010010, 0b001100, 0b001100, 0b010010, 0b100001];
+const MAXIMIZE: [u16; 6] = [0b111111, 0b111111, 0b100001, 0b100001, 0b100001, 0b111111];
+const MINIMIZE: [u16; 6] = [0, 0, 0, 0, 0, 0b111111];
+/// The three diagonals in a grip strip's corner, as many rows as it has.
+const GRIP_MARKS: [u16; GRIP as usize] = [0, 0b000100, 0b001010, 0b010101, 0b101010];
 
-/// Draw a resizable frame: like [`draw`], with a maximise button and the
-/// grip strip, whose bottom-right corner carries three diagonal marks.
-pub fn draw_resizable(
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
-    pitch: u32,
-    title: &[u8],
-    focused: bool,
-) -> Option<()> {
-    paint(pixels, width, height, pitch, title, focused, true)
-}
-
-fn paint(
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
-    pitch: u32,
-    title: &[u8],
-    focused: bool,
-    resizable: bool,
-) -> Option<()> {
-    let (min_width, min_height) = if resizable {
-        (MIN_RESIZABLE_WIDTH, TITLE_H + GRIP)
-    } else {
-        (MIN_WIDTH, TITLE_H + BORDER)
-    };
-    if width < min_width || height < min_height || pitch < width {
-        return None;
-    }
-    let needed = pitch as usize * (height as usize - 1) + width as usize;
-    if pixels.len() < needed {
+/// Draw a frame of `width` x `height`, its outer size, in the window the
+/// painter is at; a resizable one has a maximise button and the grip strip.
+/// Characters outside printable ASCII show as `?`; a title too long for the
+/// bar is cut. None, with nothing drawn, if the buttons have no room.
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8], focused: bool, resizable: bool) -> Option<()> {
+    let least = if resizable { (MIN_RESIZABLE_WIDTH, TITLE_H + GRIP) } else { (MIN_WIDTH, TITLE_H + BORDER) };
+    if width < least.0 || height < least.1 {
         return None;
     }
     let colours = if focused { ACTIVE } else { INACTIVE };
-    for y in 0..height {
-        let row = &mut pixels[(y * pitch) as usize..(y * pitch + width) as usize];
-        row.fill(colours.edge);
-        if (1..TITLE_H).contains(&y) {
-            row[BORDER as usize..(width - BORDER) as usize].fill(colours.title);
-        }
+    let (w, h) = (width as i32, height as i32);
+    painter.fill(0, 0, width, height, INSIDE);
+    painter.fill(0, 0, width, TITLE_H, colours.title);
+    if resizable {
+        painter.fill(0, h - GRIP as i32, width, GRIP, colours.edge);
+    }
+    edge(painter, width, height, focused);
+    if resizable {
+        painter.pattern(w - 7, h - GRIP as i32, 6, GRIP, Pattern { rows: &GRIP_MARKS, cols: 6, pitch: (6, GRIP as u8) }, colours.text);
     }
     let x_of = |button| if resizable { resizable_button_x(button, width) } else { button_x(button, width) };
+    let buttons: &[(Part, &[u16; 6])] = if resizable {
+        &[(Part::Minimize, &MINIMIZE), (Part::Maximize, &MAXIMIZE), (Part::Close, &CLOSE)]
+    } else {
+        &[(Part::Minimize, &MINIMIZE), (Part::Close, &CLOSE)]
+    };
+    for &(button, rows) in buttons {
+        let (x, y) = (x_of(button) as i32, BUTTON_Y as i32);
+        painter.outline(x, y, BUTTON, BUTTON, colours.text);
+        painter.pattern(x + 3, y + 3, 6, 6, Pattern { rows, cols: 6, pitch: (6, 6) }, colours.text);
+    }
     // The title stops before the buttons.
     let room = (x_of(Part::Minimize).saturating_sub(TEXT_X + BUTTON_GAP) / CELL_W as u32) as usize;
-    let buttons: &[Part] = if resizable {
-        &[Part::Minimize, Part::Maximize, Part::Close]
-    } else {
-        &[Part::Minimize, Part::Close]
-    };
-    for &button in buttons {
-        let x0 = x_of(button);
-        for dy in 0..BUTTON {
-            let line = ((BUTTON_Y + dy) * pitch + x0) as usize;
-            for dx in 0..BUTTON {
-                let edge = dx == 0 || dy == 0 || dx == BUTTON - 1 || dy == BUTTON - 1;
-                // Close is an X, minimise a bar along the bottom, maximise
-                // a box with a thick top.
-                let mark = match button {
-                    Part::Close => (3..BUTTON - 3).contains(&dx) && (dx == dy || dx + dy == BUTTON - 1),
-                    Part::Maximize => {
-                        let inside = (3..BUTTON - 3).contains(&dx) && (3..BUTTON - 3).contains(&dy);
-                        inside && (dx == 3 || dx == BUTTON - 4 || dy <= 4 || dy == BUTTON - 4)
-                    }
-                    _ => (3..BUTTON - 3).contains(&dx) && dy == BUTTON - 4,
-                };
-                pixels[line + dx as usize] = if edge || mark { colours.text } else { colours.title };
-            }
-        }
+    text(painter, TEXT_X as i32, TEXT_Y as i32, title, room, colours.text);
+    Some(())
+}
+
+/// Draw a frame's outer edge alone.
+pub fn edge(painter: &mut Painter<'_, '_>, width: u32, height: u32, focused: bool) {
+    painter.outline(0, 0, width, height, if focused { ACTIVE } else { INACTIVE }.edge);
+}
+
+/// Paint `draw` at 100% into a `width` x `height` picture, `pitch` pixels to
+/// a row; None if it has no room for that.
+#[cfg(test)]
+pub fn picture(pixels: &mut [u32], width: u32, height: u32, pitch: u32, draw: impl FnOnce(&mut Painter<'_, '_>) -> Option<()>) -> Option<()> {
+    use wolfos_model::{display_viewport::{Area, Viewport}, paint::{self, Glyphs, Map}};
+    if pitch < width || pixels.len() < pitch as usize * (height as usize - 1) + width as usize {
+        return None;
     }
-    if resizable {
-        // Three short diagonals in the strip's bottom-right corner.
-        for n in 0..3u32 {
-            for step in 0..=n + 1 {
-                let (x, y) = (width - 2 - 2 * n + step, height - 1 - step);
-                if y >= height - GRIP {
-                    pixels[(y * pitch + x - 1) as usize] = colours.text;
-                }
-            }
-        }
+    let map = Map::new(Viewport::scaled(width.max(640).into(), height.max(480).into(), 100)?, 0, 0);
+    let (mut slots, mut samples, mut pool) = (vec![None; paint::SLOTS], vec![0; paint::SAMPLES], vec![0; paint::POOL]);
+    let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
+    let mut tile = vec![0; (width * height) as usize];
+    let mut painter = Painter::new(&mut tile, map, Area { x: 0, y: 0, width, height }, &mut glyphs)?;
+    painter.enter(0, 0, width, height);
+    draw(&mut painter)?;
+    for (to, from) in pixels.chunks_mut(pitch as usize).zip(tile.chunks(width as usize)) {
+        to[..width as usize].copy_from_slice(from);
     }
-    text(pixels, pitch, TEXT_X, TEXT_Y, title, room, colours.text);
     Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, focused, false))
+    }
+
+    fn draw_resizable(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, focused, true))
+    }
 
     const W: u32 = 120;
     const H: u32 = 60;
@@ -302,8 +283,8 @@ mod tests {
             assert_eq!(at(&p, 0, 30), c.edge);
             assert_eq!(at(&p, 1, 1), c.title);
             assert_eq!(at(&p, W - 2, TITLE_H - 1), c.title);
-            // The inside is opaque edge colour, covered by the content.
-            assert_eq!(at(&p, 50, 30), c.edge);
+            // The inside is opaque and covered by the content.
+            assert_eq!(at(&p, 50, 30), INSIDE);
             assert!(p.iter().all(|&px| px >> 24 == 0xff));
         }
         assert_ne!(title_colour(true), title_colour(false));

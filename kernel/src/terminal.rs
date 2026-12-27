@@ -51,8 +51,8 @@ pub const DEFAULT_FG: u8 = 7;
 pub const DEFAULT_BG: u8 = 0;
 
 /// 21 bits for the Unicode scalar, 4 + 4 for palette indices and 3
-/// for attributes. Keeping the original four-byte footprint matters for
-/// the 100x40 desktop grid on the guarded BSP stack.
+/// for attributes, all relative to a blank cell, which is zero: a large
+/// grid of blanks takes no room in the kernel's file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell(u32);
 
@@ -60,49 +60,54 @@ const SCALAR_MASK: u32 = 0x1f_ffff;
 const FG_SHIFT: u32 = 21;
 const BG_SHIFT: u32 = 25;
 const ATTR_SHIFT: u32 = 29;
+const BLANK_BITS: u32 = ' ' as u32 | (DEFAULT_FG as u32) << FG_SHIFT | (DEFAULT_BG as u32) << BG_SHIFT;
 
 impl Cell {
     const fn new(ch: char, fg: u8, bg: u8, attrs: u8) -> Self {
-        Self((ch as u32) | ((fg as u32 & 15) << FG_SHIFT)
-            | ((bg as u32 & 15) << BG_SHIFT) | ((attrs as u32 & 7) << ATTR_SHIFT))
+        Self(((ch as u32) | ((fg as u32 & 15) << FG_SHIFT)
+            | ((bg as u32 & 15) << BG_SHIFT) | ((attrs as u32 & 7) << ATTR_SHIFT)) ^ BLANK_BITS)
+    }
+
+    const fn bits(self) -> u32 {
+        self.0 ^ BLANK_BITS
     }
 
     /// The actual decoded scalar, regardless of the available font.
     pub fn ch(self) -> char {
-        char::from_u32(self.0 & SCALAR_MASK).unwrap_or('\u{fffd}')
+        char::from_u32(self.bits() & SCALAR_MASK).unwrap_or('\u{fffd}')
     }
 
     pub const fn fg(self) -> u8 {
-        ((self.0 >> FG_SHIFT) & 15) as u8
+        ((self.bits() >> FG_SHIFT) & 15) as u8
     }
 
     pub const fn bg(self) -> u8 {
-        ((self.0 >> BG_SHIFT) & 15) as u8
+        ((self.bits() >> BG_SHIFT) & 15) as u8
     }
 
     pub const fn attrs(self) -> u8 {
-        (self.0 >> ATTR_SHIFT) as u8
+        (self.bits() >> ATTR_SHIFT) as u8
     }
 
     fn with_char(self, ch: char) -> Self {
-        Self((self.0 & !SCALAR_MASK) | ch as u32)
+        Self(((self.bits() & !SCALAR_MASK) | ch as u32) ^ BLANK_BITS)
     }
 
     fn with_fg(self, fg: u8) -> Self {
-        Self((self.0 & !(15 << FG_SHIFT)) | (u32::from(fg & 15) << FG_SHIFT))
+        Self(((self.bits() & !(15 << FG_SHIFT)) | (u32::from(fg & 15) << FG_SHIFT)) ^ BLANK_BITS)
     }
 
     fn with_bg(self, bg: u8) -> Self {
-        Self((self.0 & !(15 << BG_SHIFT)) | (u32::from(bg & 15) << BG_SHIFT))
+        Self(((self.bits() & !(15 << BG_SHIFT)) | (u32::from(bg & 15) << BG_SHIFT)) ^ BLANK_BITS)
     }
 
     fn with_attrs(self, attrs: u8) -> Self {
-        Self((self.0 & !(7 << ATTR_SHIFT)) | (u32::from(attrs & 7) << ATTR_SHIFT))
+        Self(((self.bits() & !(7 << ATTR_SHIFT)) | (u32::from(attrs & 7) << ATTR_SHIFT)) ^ BLANK_BITS)
     }
 }
 
 pub const BLANK: Cell = Cell::new(' ', DEFAULT_FG, DEFAULT_BG, 0);
-const _: () = assert!(core::mem::size_of::<Cell>() == 4);
+const _: () = assert!(core::mem::size_of::<Cell>() == 4 && BLANK.0 == 0);
 
 /// Canonical compositions (Unicode NFC) of a letter and one mark, for the
 /// marks Latin, Turkish and Greek text use: each mark with pairs of base
@@ -155,6 +160,38 @@ struct Cursor {
     pending_wrap: bool,
 }
 
+/// A set of a grid's rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rows([u64; Rows::MOST / 64]);
+
+impl Rows {
+    /// The most rows a grid has.
+    pub const MOST: usize = 576;
+    pub const NONE: Self = Self([0; Self::MOST / 64]);
+
+    pub fn add(&mut self, row: usize) {
+        self.0[row / 64] |= 1 << (row % 64);
+    }
+
+    #[cfg(test)]
+    pub fn of(rows: &[usize]) -> Self {
+        rows.iter().fold(Self::NONE, |mut all, &row| { all.add(row); all })
+    }
+
+    #[cfg(not(wolfos_desktop))]
+    pub fn has(&self, row: usize) -> bool {
+        self.0[row / 64] & 1 << (row % 64) != 0
+    }
+
+    /// The first and the last of them.
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+    pub fn ends(&self) -> Option<(usize, usize)> {
+        let first = self.0.iter().position(|&word| word != 0)?;
+        let last = self.0.iter().rposition(|&word| word != 0)?;
+        Some((first * 64 + self.0[first].trailing_zeros() as usize, last * 64 + 63 - self.0[last].leading_zeros() as usize))
+    }
+}
+
 pub struct Terminal<const COLS: usize, const ROWS: usize> {
     cells: [[Cell; COLS]; ROWS],
     /// The grid in use: at most `COLS` x `ROWS`, changed by `resize`.
@@ -178,7 +215,7 @@ pub struct Terminal<const COLS: usize, const ROWS: usize> {
     utf8_value: u32,
     utf8_len: u8,
     /// One bit per row that changed since `take_dirty`.
-    dirty: u128,
+    dirty: Rows,
 }
 
 /// The ISO-8859-9 (Latin-5) byte for a printable code point: ASCII, and
@@ -205,7 +242,7 @@ impl<const COLS: usize, const ROWS: usize> Default for Terminal<COLS, ROWS> {
 }
 
 impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
-    const VALID: () = assert!(COLS >= 2 && COLS <= 1024 && ROWS >= 2 && ROWS <= 128);
+    const VALID: () = assert!(COLS >= 2 && COLS <= 2048 && ROWS >= 2 && ROWS <= Rows::MOST);
 
     pub const fn new() -> Self {
         let () = Self::VALID;
@@ -236,11 +273,48 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         }
     }
 
-    const fn all_rows(rows: usize) -> u128 {
-        if rows == 128 {
-            u128::MAX
-        } else {
-            (1u128 << rows) - 1
+    const fn all_rows(rows: usize) -> Rows {
+        let mut all = Rows::NONE;
+        let mut row = 0;
+        while row < rows {
+            all.0[row / 64] |= 1 << (row % 64);
+            row += 1;
+        }
+        all
+    }
+
+    /// A new terminal in place: a large grid would not fit on the stack.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let () = Self::VALID;
+        // Taken apart, so that a field added later can't be forgotten here.
+        let Terminal::<2, 2> {
+            cells: _, cols: _, rows: _, top: _, bottom: _, dirty: _,
+            cursor, saved, cursor_visible, application_cursor, state, params, count, private,
+            utf8_left, utf8_value, utf8_len,
+        } = Terminal::<2, 2>::new();
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` is valid for writes and each field is written once;
+        // a zero cell is `BLANK`. All fields are then initialised.
+        unsafe {
+            (&raw mut (*p).cells).write_bytes(0, 1);
+            (&raw mut (*p).cols).write(COLS);
+            (&raw mut (*p).rows).write(ROWS);
+            (&raw mut (*p).top).write(0);
+            (&raw mut (*p).bottom).write(ROWS - 1);
+            (&raw mut (*p).dirty).write(Self::all_rows(ROWS));
+            (&raw mut (*p).cursor).write(cursor);
+            (&raw mut (*p).saved).write(saved);
+            (&raw mut (*p).cursor_visible).write(cursor_visible);
+            (&raw mut (*p).application_cursor).write(application_cursor);
+            (&raw mut (*p).state).write(state);
+            (&raw mut (*p).params).write(params);
+            (&raw mut (*p).count).write(count);
+            (&raw mut (*p).private).write(private);
+            (&raw mut (*p).utf8_left).write(utf8_left);
+            (&raw mut (*p).utf8_value).write(utf8_value);
+            (&raw mut (*p).utf8_len).write(utf8_len);
+            slot.assume_init_mut()
         }
     }
 
@@ -248,9 +322,10 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     /// grid in use. In place, because a whole new terminal would be built
     /// on the stack first, and the desktop's is tens of KiB.
     pub fn reset(&mut self) {
-        let rows = self.rows;
-        for line in self.cells.iter_mut() {
-            line.fill(BLANK);
+        let (cols, rows) = (self.cols, self.rows);
+        // Everything outside the grid is blank already.
+        for line in &mut self.cells[..rows] {
+            line[..cols].fill(BLANK);
         }
         let cursor = Cursor {
             row: 0,
@@ -298,9 +373,10 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         }
         // Everything outside both the old and the new grid is blank.
         let (keep_cols, keep_rows) = (cols.min(self.cols), rows.min(self.rows));
-        for (r, line) in self.cells.iter_mut().enumerate() {
+        let (used_cols, used_rows) = (cols.max(self.cols), rows.max(self.rows));
+        for (r, line) in self.cells[..used_rows].iter_mut().enumerate() {
             let from = if r < keep_rows { keep_cols } else { 0 };
-            line[from..].fill(BLANK);
+            line[from..used_cols].fill(BLANK);
         }
         (self.cols, self.rows) = (cols, rows);
         (self.top, self.bottom) = (0, rows - 1);
@@ -350,12 +426,12 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     }
 
     /// Rows changed since the last call, one bit per row.
-    pub fn take_dirty(&mut self) -> u128 {
+    pub fn take_dirty(&mut self) -> Rows {
         core::mem::take(&mut self.dirty)
     }
 
     fn touch(&mut self, row: usize) {
-        self.dirty |= 1 << row;
+        self.dirty.add(row);
     }
 
     fn touch_rows(&mut self, from: usize, to: usize) {
@@ -814,6 +890,44 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_terminal_built_in_place_is_a_new_one() {
+        let mut slot = Box::<Terminal<9, 4>>::new_uninit();
+        // Not zeros, so that a field left out would show.
+        // SAFETY: any bytes may stand in a `MaybeUninit`.
+        unsafe { slot.as_mut_ptr().write_bytes(0xa5, 1) };
+        let placed = Terminal::place(&mut slot);
+        let mut new = Terminal::<9, 4>::new();
+        for bytes in [&b""[..], b"ab\x1b[7mc\r\n\x1b[2;3r\xc5\x9f", b"1\r\n2\r\n3\r\n4"] {
+            placed.feed(bytes);
+            new.feed(bytes);
+            assert_eq!(placed.take_dirty(), new.take_dirty());
+            assert_eq!((placed.size(), placed.cursor()), (new.size(), new.cursor()));
+            for (row, col) in (0..4).flat_map(|row| (0..9).map(move |col| (row, col))) {
+                assert_eq!(placed.cell(row, col), new.cell(row, col));
+            }
+        }
+        placed.reset();
+        assert_eq!(placed.take_dirty(), Rows::of(&[0, 1, 2, 3]));
+    }
+
+    fn bits(rows: Rows) -> u32 {
+        assert!(rows.0[1..].iter().all(|&word| word == 0));
+        rows.0[0] as u32
+    }
+
+    #[test]
+    fn a_set_of_rows_knows_its_ends() {
+        let mut rows = Rows::NONE;
+        assert_eq!(rows.ends(), None);
+        for row in [70, 3, 575, 64] {
+            rows.add(row);
+        }
+        assert_eq!(rows.ends(), Some((3, 575)));
+        assert!(rows.has(64) && rows.has(575) && !rows.has(65));
+    }
+
+
     type T = Terminal<10, 4>;
 
     fn rows<const C: usize, const R: usize>(t: &Terminal<C, R>) -> Vec<String> {
@@ -860,7 +974,7 @@ mod tests {
         assert!(t.resize(4, 2));
         assert_eq!(t.size(), (4, 2));
         assert_eq!(t.cursor(), (1, 2));
-        assert_eq!(t.take_dirty(), 0b11);
+        assert_eq!(bits(t.take_dirty()), 0b11);
         assert_eq!(rows(&t), ["cd        ", "ef        ", "          ", "          "]);
         // Text now wraps and scrolls inside the smaller grid.
         t.feed(b"gh");
@@ -876,7 +990,7 @@ mod tests {
         t.feed(b"\x1b[1;1HWXYZ");
         assert!(t.resize(10, 4));
         assert_eq!(rows(&t), ["WXYZ      ", "          ", "          ", "          "]);
-        assert_eq!(t.take_dirty(), 0b1111);
+        assert_eq!(bits(t.take_dirty()), 0b1111);
         // Insert and delete characters stay inside the grid.
         assert!(t.resize(6, 3));
         t.feed(b"\x1b[1;2H\x1b[2@");
@@ -1157,14 +1271,14 @@ mod tests {
     #[test]
     fn only_changed_rows_are_reported() {
         let mut t = T::new();
-        assert_eq!(t.take_dirty(), 0b1111);
-        assert_eq!(t.take_dirty(), 0);
+        assert_eq!(bits(t.take_dirty()), 0b1111);
+        assert_eq!(bits(t.take_dirty()), 0);
         t.feed(b"\x1b[3;1Hx");
-        assert_eq!(t.take_dirty(), 0b0100);
+        assert_eq!(bits(t.take_dirty()), 0b0100);
         t.feed(b"\x1b[H\x1b[5C");
-        assert_eq!(t.take_dirty(), 0, "moving the cursor changes no cell");
+        assert_eq!(bits(t.take_dirty()), 0, "moving the cursor changes no cell");
         t.feed(b"\x1b[4;1H\n");
-        assert_eq!(t.take_dirty(), 0b1111);
+        assert_eq!(bits(t.take_dirty()), 0b1111);
     }
 
     #[test]

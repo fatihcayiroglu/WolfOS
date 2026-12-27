@@ -272,6 +272,9 @@ mod ps2_mouse;
 // The normal boot's desktop and the pieces only it uses (ADR-0328).
 #[cfg(wolfos_desktop)]
 mod desktop_session;
+// What it shows, painted at each screen's own resolution (ADR-0445).
+#[cfg(wolfos_desktop)]
+mod desktop_output;
 // Its screens' sizes, and a second screen (ADR-0436).
 #[cfg(wolfos_desktop)]
 mod desktop_screens;

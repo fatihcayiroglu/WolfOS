@@ -149,7 +149,7 @@ GRIP = 5
 BELOW_STATUS = 32
 CELL = (6, 10)
 TERMINAL_GRID = (100, 40)
-MAX_GRID = (133, 52)
+MAX_GRID = (1706, 568)
 # A grip drag of 120 left and 55 up: 20 columns and 5.5 rows fewer.
 GRIP_DRAG = (-120, -55)
 GRIP_GRID = (80, 34)
@@ -788,8 +788,8 @@ def check_offline(rows: list[str], adapters: str) -> None:
 
 
 def check_session_viewport(rows: list[str], at: int, r: Ready) -> str:
-    """The full desktop session uses the unscaled, centered viewport.
-    Scaled modes have a separate pixel-exact viewport test."""
+    """The full desktop session fills its screen unscaled. Scaled modes have
+    a viewport test of their own."""
     found = [(i, VIEWPORT.fullmatch(row)) for i, row in enumerate(rows)
              if row.startswith("WOLFOS_DESKTOP_VIEWPORT")]
     if len(found) != 1 or found[0][0] != at + 1 or found[0][1] is None:
@@ -797,9 +797,9 @@ def check_session_viewport(rows: list[str], at: int, r: Ready) -> str:
     lw, lh, fw, fh, x, y, pw, ph, pitch = map(int, found[0][1].groups())
     if ((lw, lh, x, y) != (r.width, r.height, r.x0, r.y0)
             or (pw, ph) != (lw, lh) or min(lw, lh) <= 0
-            or fw < pw or fh < ph or (x, y) != ((fw-pw)//2, (fh-ph)//2)
+            or (fw, fh) != (pw, ph) or (x, y) != (0, 0)
             or pitch < fw*4 or pitch % 4):
-        raise ValueError("desktop session viewport is not the declared centered unscaled mode")
+        raise ValueError("desktop session viewport is not the whole screen, unscaled")
     return rows[at+1]
 
 
@@ -1094,8 +1094,8 @@ def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
     """The arrow at the pointer, the background where the terminal was,
     the taskbar along the desktop's bottom edge."""
     width, height, pixels = ppm(image)
-    if width < r.x0 + r.width or height < r.y0 + r.height:
-        raise ValueError("screendump smaller than the desktop")
+    if (r.x0, r.y0) != (0, 0) or (width, height) != (r.width, r.height):
+        raise ValueError("the screendump size is not the desktop's")
 
     def at(x: int, y: int) -> tuple[int, int, int]:
         i = (y * width + x) * 3
@@ -1117,8 +1117,6 @@ def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
         raise ValueError(f"no taskbar at the desktop's bottom-left corner: {at(r.x0, r.y0 + r.height - 1)}")
     if at(r.x0, r.y0 + r.height - 1 - TASKBAR_H) != BACKGROUND:
         raise ValueError("desktop corner above the taskbar is not the background")
-    if r.x0 > 0 and at(0, 0) != BACKGROUND:
-        raise ValueError("framebuffer around the desktop is not the background")
     # After clear, the prompt and font command are on row zero. The next
     # row begins with ΩЖяπ€; verify all six-by-ten pixels of each glyph,
     # independently of the guest's report and away from the mouse cursor.
@@ -1199,6 +1197,11 @@ class Qmp:
             self.execute("send-key", keys=[{"type": "qcode", "data": part} for part in parts])
 
     def send(self, *events: dict) -> None:
+        motion = [abs(event["data"]["value"]) for event in events if event["type"] == "rel"]
+        if motion and max(motion) > MOST_MOTION:
+            for step in strides(events, MOST_MOTION):
+                self.send(*step)
+            return
         self.execute("input-send-event", events=list(events))
         if any(event["type"] in ("rel", "btn") for event in events):
             # QEMU's PS/2 mouse holds five packets. A motion that does not
@@ -1214,6 +1217,22 @@ def key(name: str, down: bool) -> dict:
 
 def button(down: bool) -> dict:
     return {"type": "btn", "data": {"down": down, "button": "left"}}
+
+
+# A PS/2 packet moves at most 127, and QEMU's mouse holds five packets.
+MOST_MOTION = 500
+
+
+def strides(events: tuple[dict, ...], most: int) -> list[list[dict]]:
+    """A long motion as several, none longer than `most` along an axis."""
+    count = max(-(-abs(event["data"]["value"]) // most) for event in events)
+    steps = []
+    for n in range(count):
+        parts = ((event["data"], event["data"]["value"]) for event in events)
+        # Whole numbers that add up to the motion, whatever its sign.
+        steps.append([{"type": "rel", "data": {**data, "value": value * (n + 1) // count - value * n // count}}
+                      for data, value in parts])
+    return steps
 
 
 def rel(dx: int, dy: int) -> list[dict]:

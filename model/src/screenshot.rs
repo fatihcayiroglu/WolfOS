@@ -35,12 +35,10 @@ fn pitch(width: u32, bits: u16) -> usize {
     (width as usize * bits as usize).div_ceil(32) * 4
 }
 
-/// Write `canvas`, `width` opaque pixels to a row, as `plan` says; the
-/// file's length, or none if a buffer is too small for it.
-pub fn write(plan: &Plan, canvas: &[u32], width: u32, out: &mut [u8]) -> Option<usize> {
+/// Start the file `plan` describes in `out`; none if it has no room there.
+pub fn start(plan: &Plan, out: &mut [u8]) -> Option<()> {
     let out = out.get_mut(..plan.bytes)?;
-    let pitch = pitch(plan.width, plan.bits);
-    let start = plan.bytes - pitch * plan.height as usize;
+    let start = plan.bytes - pitch(plan.width, plan.bits) * plan.height as usize;
     out[..start].fill(0);
     out[..2].copy_from_slice(b"BM");
     let mut put = |at: usize, value: u32| out[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -58,22 +56,35 @@ pub fn write(plan: &Plan, canvas: &[u32], width: u32, out: &mut [u8]) -> Option<
         put(62, 0x001f);
     }
     put(34, (plan.bytes - start) as u32);
+    Some(())
+}
+
+/// Put row `y` of the canvas, all of its opaque pixels, into the file; none
+/// if the row or the file is too short.
+pub fn row(plan: &Plan, y: u32, pixels: &[u32], out: &mut [u8]) -> Option<()> {
+    if y % plan.step != 0 {
+        return Some(());
+    }
+    let pitch = pitch(plan.width, plan.bits);
     // The file's first row is the bottom one.
-    for (row, line) in out[start..].chunks_exact_mut(pitch).enumerate() {
-        let y = (plan.height as usize - 1 - row) * plan.step as usize;
-        let from = canvas.get(y * width as usize..(y + 1) * width as usize)?;
-        line[pitch - 3..].fill(0);
-        for (x, pixel) in from.iter().step_by(plan.step as usize).enumerate() {
-            let [b, g, r, _] = pixel.to_le_bytes();
-            if plan.bits == 24 {
-                line[3 * x..3 * x + 3].copy_from_slice(&[b, g, r]);
-            } else {
-                let short = u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3);
-                line[2 * x..2 * x + 2].copy_from_slice(&short.to_le_bytes());
-            }
+    let below = (y / plan.step).checked_add(1).filter(|&rows| rows <= plan.height)?;
+    let at = plan.bytes - below as usize * pitch;
+    // Counted from the end, the last row of the file is the top one.
+    let line = out.get_mut(at..at + pitch)?;
+    if pixels.len().div_ceil(plan.step as usize) < plan.width as usize {
+        return None;
+    }
+    line[pitch - 3..].fill(0);
+    for (x, pixel) in pixels.iter().step_by(plan.step as usize).take(plan.width as usize).enumerate() {
+        let [b, g, r, _] = pixel.to_le_bytes();
+        if plan.bits == 24 {
+            line[3 * x..3 * x + 3].copy_from_slice(&[b, g, r]);
+        } else {
+            let short = u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3);
+            line[2 * x..2 * x + 2].copy_from_slice(&short.to_le_bytes());
         }
     }
-    Some(plan.bytes)
+    Some(())
 }
 
 #[cfg(test)]
@@ -82,6 +93,14 @@ mod tests {
     use crate::bmp::Picture;
 
     const FILE: usize = 4 << 20;
+
+    fn write(plan: &Plan, canvas: &[u32], width: u32, out: &mut [u8]) -> Option<usize> {
+        start(plan, out)?;
+        for (y, line) in canvas.chunks(width as usize).enumerate() {
+            row(plan, y as u32, line, out)?;
+        }
+        Some(plan.bytes)
+    }
 
     #[test]
     fn every_canvas_fits_a_file() {

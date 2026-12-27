@@ -10,6 +10,7 @@ pub mod window_frame;
 #[cfg(not(test))]
 use crate::window_frame;
 use window_frame::text;
+use wolfos_model::paint::Painter;
 
 /// Height of the bar.
 pub const HEIGHT: u32 = 20;
@@ -84,25 +85,6 @@ pub fn on_start(x: i32, y: i32, width: u32) -> bool {
     (x0..x0 + START_W as i32).contains(&x) && (0..HEIGHT as i32).contains(&y)
 }
 
-/// Draw the Wolf button on a bar `width` wide, lit while the launcher is
-/// open. Returns `None` if the buffer is too small for the bar.
-pub fn draw_start(pixels: &mut [u32], width: u32, pitch: u32, open: bool) -> Option<()> {
-    if pitch < width || width < START_W + 2 * GAP {
-        return None;
-    }
-    if pixels.len() < (pitch * (HEIGHT - 1) + width) as usize {
-        return None;
-    }
-    let c = colours(if open { State::Focused } else { State::Open });
-    let x0 = start_x(width);
-    for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
-        let line = (y * pitch + x0) as usize;
-        pixels[line..line + START_W as usize].fill(c.button);
-    }
-    text(pixels, pitch, x0 + (START_W - 4 * 6) / 2, TEXT_Y, b"Wolf", 4, c.text);
-    Some(())
-}
-
 /// The button under bar coordinates (`x`, `y`), among `count` buttons.
 pub fn button_at(x: i32, y: i32, count: usize) -> Option<usize> {
     if x < 0 || y < 0 || y as u32 >= HEIGHT {
@@ -114,57 +96,52 @@ pub fn button_at(x: i32, y: i32, count: usize) -> Option<usize> {
     (index < count && inside).then_some(index)
 }
 
-/// Draw the bar, `width` x `HEIGHT`, `pitch` pixels to a row, with one
-/// button per `(label, state)`. A minimised application's label is shown in
-/// brackets. Returns `None` if the buffer is too small or the buttons
-/// don't fit.
-pub fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State)]) -> Option<()> {
-    if pitch < width || buttons.len() > capacity(width) {
+/// Draw the bar, `width` x `HEIGHT`, in the window the painter is at: one
+/// button per `(label, state)`, and the Wolf button, lit while the launcher
+/// is open. None, with nothing drawn, if the buttons don't fit. A minimised application's label is shown in
+/// brackets, a closed one's button as an outline.
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State)], open: bool) -> Option<()> {
+    if buttons.len() > capacity(width) {
         return None;
     }
-    let needed = (pitch * (HEIGHT - 1) + width) as usize;
-    if pixels.len() < needed {
-        return None;
-    }
-    for y in 0..HEIGHT {
-        let row = &mut pixels[(y * pitch) as usize..(y * pitch + width) as usize];
-        row.fill(if y == 0 { TOP_EDGE } else { BAR });
-    }
+    painter.fill(0, 0, width, HEIGHT, BAR);
+    painter.fill(0, 0, width, 1, TOP_EDGE);
     for (index, &(label, state)) in buttons.iter().enumerate() {
         let c = colours(state);
-        let x0 = button_x(index);
-        for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
-            let line = (y * pitch + x0) as usize;
-            pixels[line..line + BUTTON_W as usize].fill(c.button);
-        }
+        let x = button_x(index) as i32;
+        painter.fill(x, BUTTON_Y as i32, BUTTON_W, BUTTON_H, c.button);
         if state == State::Closed {
-            // An outline, so a closed application still reads as a button.
-            for x in x0..x0 + BUTTON_W {
-                pixels[(BUTTON_Y * pitch + x) as usize] = TOP_EDGE;
-                pixels[((BUTTON_Y + BUTTON_H - 1) * pitch + x) as usize] = TOP_EDGE;
-            }
-            for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
-                pixels[(y * pitch + x0) as usize] = TOP_EDGE;
-                pixels[(y * pitch + x0 + BUTTON_W - 1) as usize] = TOP_EDGE;
-            }
+            painter.outline(x, BUTTON_Y as i32, BUTTON_W, BUTTON_H, TOP_EDGE);
         }
-        let x = x0 + TEXT_DX;
+        let (x, y) = (x + TEXT_DX as i32, TEXT_Y as i32);
         if state == State::Minimized {
             let room = LABEL.saturating_sub(2);
             let shown = label.len().min(room);
-            text(pixels, pitch, x, TEXT_Y, b"[", 1, c.text);
-            text(pixels, pitch, x + 6, TEXT_Y, label, room, c.text);
-            text(pixels, pitch, x + 6 * (shown as u32 + 1), TEXT_Y, b"]", 1, c.text);
+            text(painter, x, y, b"[", 1, c.text);
+            text(painter, x + 6, y, label, room, c.text);
+            text(painter, x + 6 * (shown as i32 + 1), y, b"]", 1, c.text);
         } else {
-            text(pixels, pitch, x, TEXT_Y, label, LABEL, c.text);
+            text(painter, x, y, label, LABEL, c.text);
         }
     }
+    let c = colours(if open { State::Focused } else { State::Open });
+    let x = start_x(width) as i32;
+    painter.fill(x, BUTTON_Y as i32, START_W, BUTTON_H, c.button);
+    text(painter, x + (START_W as i32 - 4 * 6) / 2, TEXT_Y as i32, b"Wolf", 4, c.text);
     Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State)]) -> Option<()> {
+        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, buttons, false))
+    }
+
+    fn draw_start(pixels: &mut [u32], width: u32, pitch: u32, open: bool) -> Option<()> {
+        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, &[], open))
+    }
 
     #[test]
     fn the_wolf_button_sits_at_the_right_end_clear_of_the_others() {
@@ -252,7 +229,7 @@ mod tests {
     fn labels_are_drawn_and_a_minimised_one_is_bracketed() {
         let open = bar(&[(b"Term", State::Open)]);
         let minimised = bar(&[(b"Term", State::Minimized)]);
-        let lit = |p: &[u32], colour: u32| (0..HEIGHT).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| at(p, x, y) == colour).count();
+        let lit = |p: &[u32], colour: u32| (0..HEIGHT).flat_map(|y| (0..start_x(W)).map(move |x| (x, y))).filter(|&(x, y)| at(p, x, y) == colour).count();
         assert!(lit(&open, colours(State::Open).text) > 10);
         // Brackets add lit pixels the plain label doesn't have.
         assert!(lit(&minimised, colours(State::Minimized).text) > lit(&open, colours(State::Open).text));

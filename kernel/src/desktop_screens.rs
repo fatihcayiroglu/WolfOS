@@ -227,8 +227,8 @@ impl desk::Screens for Shared<'_> {
     fn info(&self, screen: usize) -> Info {
         let adapters = self.0.borrow();
         match &adapters.cards[screen] {
-            Some(card) => Info { size: card.size, offered: card.offered },
-            None => Info { size: adapters.frame(screen).map(|frame| (frame.width, frame.height)), offered: 0 },
+            Some(card) => Info { size: card.size, offered: card.offered, millimetres: None },
+            None => Info { size: adapters.frame(screen).map(|frame| (frame.width, frame.height)), ..Info::default() },
         }
     }
 

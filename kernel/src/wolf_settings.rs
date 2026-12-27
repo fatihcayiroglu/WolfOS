@@ -254,7 +254,8 @@ impl Settings {
                     if scale == 0 {
                         out(b"Auto");
                     } else {
-                        out(&digits(scale));
+                        let value = digits(scale);
+                        out(&value[usize::from(scale < 100)..]);
                         out(b"%");
                     }
                 }
@@ -441,7 +442,7 @@ mod audio_tests {
             s.text(b"US", 1, Controls::new(), 0, screens, &mut |b: &[u8]| bytes.extend_from_slice(b));
             String::from_utf8(bytes).unwrap()
         };
-        let on = Info { size: Some((1920, 1080)), offered: 0x7f };
+        let on = Info { size: Some((1920, 1080)), offered: 0x7f, millimetres: None };
         let t = shown(&s, [on, Info { size: None, ..on }]);
         assert!(t.contains("> Screen size      1920x1080 \x1b[m") && t.contains("   Second screen    Off\r\n"), "{t:?}");
         s.key(DOWN, true, 1, Controls::new());

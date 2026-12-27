@@ -13,13 +13,13 @@ from qemu_desktop_session_smoke import (
     check_launcher, launcher_corner, start_point, SELECTED,
     check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE, EDITED,
     plan, ppm, ready, taskbar_point, validate, check_apps, check_paint_screen, PAINT_BLUE, PAINT_STRIP,
-    check_cube_screen, cube_colours, CUBE_BACKGROUND, check_gallery_screen, GALLERY_DISC, GALLERY_RING,
+    rel, strides, MOST_MOTION, check_cube_screen, cube_colours, CUBE_BACKGROUND, check_gallery_screen, GALLERY_DISC, GALLERY_RING,
     GALLERY_BACKGROUND, check_smp, check_recall, SMP_ONLINE, SMP_PREPARED,
 )
 
-READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
+READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=0,0 terminal=100,116 monitor=587,52 settings=320,185 "
               "keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal")
-VIEWPORT_LINE = "WOLFOS_DESKTOP_VIEWPORT logical=800x600 framebuffer=1024x768 physical=112,84:800x600 pitch=4096"
+VIEWPORT_LINE = "WOLFOS_DESKTOP_VIEWPORT logical=800x600 framebuffer=800x600 physical=0,0:800x600 pitch=3200"
 
 INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_dropped=0 keyboard_lost=0 "
               "mouse_irqs=33 mouse_eois=33 mouse_dropped=0 mouse_lost=0 mouse_resync=0 mouse_overflow=0")
@@ -336,7 +336,7 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
     return "\r\n".join(rows) + "\r\n"
 
 
-def image(width=1024, height=768, paint=None):
+def image(width=800, height=600, paint=None):
     pixels = bytearray(bytes(BACKGROUND) * (width * height))
 
     def put(x, y, rgb):
@@ -344,7 +344,7 @@ def image(width=1024, height=768, paint=None):
         pixels[i:i + 3] = bytes(rgb)
 
     # The arrow at the dragged pointer: centre (400, 300) + DRAG.
-    x, y = 112 + 400 + DRAG[0], 84 + 300 + DRAG[1]
+    x, y = 400 + DRAG[0], 300 + DRAG[1]
     put(x, y, ARROW_OUTLINE)
     put(x + 1, y + 2, ARROW_FILL)
     # Independent sample fixture: each row spells the five expected glyphs.
@@ -360,8 +360,8 @@ def image(width=1024, height=768, paint=None):
         for row in range(10):
             bits = glyph[row] if row < len(glyph) else "00000"
             for col, bit in enumerate(bits + "0"):
-                put(112 + 100 + DRAG[0] + c * 6 + col,
-                    84 + 116 + DRAG[1] + 10 + row,
+                put(100 + DRAG[0] + c * 6 + col,
+                    116 + DRAG[1] + 10 + row,
                     (170, 170, 170) if bit == "1" else (0, 0, 0))
     if paint:
         paint(put)
@@ -388,13 +388,21 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
         summary = validate(log(), SHUTDOWN, 0)
         self.assertIn("terminal dragged to 60,100", summary)
 
+    def test_a_long_motion_is_split_and_arrives_whole(self):
+        for dx, dy in ((-848, 12), (1279, -799), (501, 0), (500, -500), (3, 0)):
+            steps = strides(tuple(rel(dx, dy)), MOST_MOTION)
+            moved = [[event["data"]["value"] for event in step] for step in steps]
+            self.assertEqual([sum(axis) for axis in zip(*moved)], [dx, dy])
+            self.assertTrue(all(abs(value) <= MOST_MOTION for step in moved for value in step))
+            self.assertEqual([event["data"]["axis"] for event in steps[0]], ["x", "y"])
+
     def test_viewport_is_mandatory_unique_ordered_and_matches_ready(self):
         for replacement in ("", VIEWPORT_LINE + "\r\n" + VIEWPORT_LINE,
                             VIEWPORT_LINE.replace("logical=800x600", "logical=640x480"),
-                            VIEWPORT_LINE.replace("physical=112,84", "physical=113,84"),
+                            VIEWPORT_LINE.replace("physical=0,0", "physical=1,0"),
                             VIEWPORT_LINE.replace("800x600 pitch", "801x600 pitch"),
-                            VIEWPORT_LINE.replace("pitch=4096", "pitch=4095"),
-                            VIEWPORT_LINE.replace("framebuffer=1024x768", "framebuffer=800x600")):
+                            VIEWPORT_LINE.replace("pitch=3200", "pitch=3199"),
+                            VIEWPORT_LINE.replace("framebuffer=800x600", "framebuffer=1024x768")):
             with self.assertRaises(ValueError):
                 validate(log().replace(VIEWPORT_LINE, replacement), SHUTDOWN, 0)
         late = log().replace(VIEWPORT_LINE + "\r\n", "").replace(
@@ -404,7 +412,7 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
 
     def test_ready_line_is_parsed_and_strict(self):
         r = ready(log())
-        self.assertEqual((r.width, r.height, r.x0, r.y0, r.tx, r.ty), (800, 600, 112, 84, 100, 116))
+        self.assertEqual((r.width, r.height, r.x0, r.y0, r.tx, r.ty), (800, 600, 0, 0, 100, 116))
         for bad in (READY_LINE.replace("pointer=ps2-irq12", "pointer=none"),
                     READY_LINE.replace("layout=tr-q", "layout=us"),
                     READY_LINE.replace("focus=terminal", "focus=none"),
@@ -498,32 +506,31 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
 
         def with_bar(paint=None, **size):
             def both(put):
-                put(112, 84 + 599, bar)
+                put(0, 599, bar)
                 if paint:
                     paint(put)
             return image(paint=both, **size)
 
         self.assertIn("arrow at 360,284", check_screen(with_bar(), r, bar))
-        no_arrow = with_bar(paint=lambda put: put(112 + 360, 84 + 284, BACKGROUND))
+        no_arrow = with_bar(paint=lambda put: put(360, 284, BACKGROUND))
         with self.assertRaises(ValueError):
             check_screen(no_arrow, r, bar)
-        corner = with_bar(paint=lambda put: put(112 + 100 + 599, 84 + 116 + 399, (0, 0, 0)))
+        corner = with_bar(paint=lambda put: put(100 + 599, 116 + 399, (0, 0, 0)))
         with self.assertRaises(ValueError):
             check_screen(corner, r, bar)
-        border = with_bar(paint=lambda put: put(0, 0, (0, 0, 0)))
-        with self.assertRaises(ValueError):
-            check_screen(border, r, bar)
+        with self.assertRaisesRegex(ValueError, "screendump size"):
+            check_screen(with_bar(width=1024, height=768), r, bar)
         with self.assertRaises(ValueError):
             check_screen(with_bar(width=640, height=480), r, bar)
-        bad_font = with_bar(paint=lambda put: put(112 + 100 + DRAG[0] + 1,
-                                                  84 + 116 + DRAG[1] + 10,
+        bad_font = with_bar(paint=lambda put: put(100 + DRAG[0] + 1,
+                                                  116 + DRAG[1] + 10,
                                                   (0, 0, 0)))
         with self.assertRaisesRegex(ValueError, "Unicode sample pixel mismatch"):
             check_screen(bad_font, r, bar)
         # No taskbar at the bottom edge, or the background missing above it.
         with self.assertRaisesRegex(ValueError, "no taskbar"):
             check_screen(image(), r, bar)
-        above = with_bar(paint=lambda put: put(112, 84 + 599 - 20, bar))
+        above = with_bar(paint=lambda put: put(0, 599 - 20, bar))
         with self.assertRaisesRegex(ValueError, "above the taskbar"):
             check_screen(above, r, bar)
         with self.assertRaisesRegex(ValueError, "exactly once"):
@@ -541,7 +548,7 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
 class WindowFrameEvidenceTests(unittest.TestCase):
     COLOURS = frame_colours(FRAME_SOURCE.read_text())
 
-    def frames(self, width=1024, height=768, paint=None):
+    def frames(self, width=800, height=600, paint=None):
         r = ready(log())
         pixels = bytearray(bytes(BACKGROUND) * (width * height))
 
@@ -549,8 +556,8 @@ class WindowFrameEvidenceTests(unittest.TestCase):
             i = (y * width + x) * 3
             pixels[i:i + 3] = bytes(rgb)
 
-        put(112 + 587 + MONITOR_DRAG[0] - 1 + 2, 84 + 52 + MONITOR_DRAG[1] - 16 + 2, self.COLOURS["ACTIVE"])
-        put(112 + 100 + DRAG[0] - 1 + 2, 84 + 116 + DRAG[1] - 16 + 2, self.COLOURS["INACTIVE"])
+        put(587 + MONITOR_DRAG[0] - 1 + 2, 52 + MONITOR_DRAG[1] - 16 + 2, self.COLOURS["ACTIVE"])
+        put(100 + DRAG[0] - 1 + 2, 116 + DRAG[1] - 16 + 2, self.COLOURS["INACTIVE"])
         if paint:
             paint(put)
         return r, b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels)
@@ -571,16 +578,16 @@ class WindowFrameEvidenceTests(unittest.TestCase):
         r, shot = self.frames()
         self.assertIn("WolfMonitor moved", check_frames(shot, r, self.COLOURS))
         # The monitor's bar not active, or the terminal's active, fails.
-        mx, my = 112 + 587 + MONITOR_DRAG[0] + 1, 84 + 52 + MONITOR_DRAG[1] - 14
+        mx, my = 587 + MONITOR_DRAG[0] + 1, 52 + MONITOR_DRAG[1] - 14
         r, shot = self.frames(paint=lambda put: put(mx, my, self.COLOURS["INACTIVE"]))
         with self.assertRaises(ValueError):
             check_frames(shot, r, self.COLOURS)
-        tx, ty = 112 + 100 + DRAG[0] + 1, 84 + 116 + DRAG[1] - 14
+        tx, ty = 100 + DRAG[0] + 1, 116 + DRAG[1] - 14
         r, shot = self.frames(paint=lambda put: put(tx, ty, self.COLOURS["ACTIVE"]))
         with self.assertRaises(ValueError):
             check_frames(shot, r, self.COLOURS)
         # Something left where the monitor's bar was fails.
-        r, shot = self.frames(paint=lambda put: put(112 + 587 + 40, 84 + 52 - 14, self.COLOURS["INACTIVE"]))
+        r, shot = self.frames(paint=lambda put: put(587 + 40, 52 - 14, self.COLOURS["INACTIVE"]))
         with self.assertRaises(ValueError):
             check_frames(shot, r, self.COLOURS)
 
@@ -589,15 +596,15 @@ class TaskbarEvidenceTests(unittest.TestCase):
     COLOURS = frame_colours(FRAME_SOURCE.read_text())
     FOCUSED = focused_button_colour(TASKBAR_SOURCE.read_text())
 
-    def shot(self, paint=None, width=1024, height=768):
+    def shot(self, paint=None, width=800, height=600):
         pixels = bytearray(bytes(BACKGROUND) * (width * height))
 
         def put(x, y, rgb):
             i = (y * width + x) * 3
             pixels[i:i + 3] = bytes(rgb)
 
-        put(112 + 320 - 1 + 2, 84 + 185 - 16 + 2, self.COLOURS["ACTIVE"])
-        put(112 + 256 + 80, 84 + 590, self.FOCUSED)
+        put(320 - 1 + 2, 185 - 16 + 2, self.COLOURS["ACTIVE"])
+        put(256 + 80, 590, self.FOCUSED)
         if paint:
             paint(put)
         return b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels)
@@ -614,10 +621,10 @@ class TaskbarEvidenceTests(unittest.TestCase):
     def test_settings_on_screen(self):
         r = ready(log())
         self.assertIn("WolfSettings launched", check_settings(self.shot(), r, self.COLOURS, self.FOCUSED))
-        bad_frame = self.shot(lambda put: put(112 + 320 + 1, 84 + 185 - 14, self.COLOURS["INACTIVE"]))
+        bad_frame = self.shot(lambda put: put(320 + 1, 185 - 14, self.COLOURS["INACTIVE"]))
         with self.assertRaises(ValueError):
             check_settings(bad_frame, r, self.COLOURS, self.FOCUSED)
-        bad_button = self.shot(lambda put: put(112 + 256 + 80, 84 + 590, BACKGROUND))
+        bad_button = self.shot(lambda put: put(256 + 80, 590, BACKGROUND))
         with self.assertRaises(ValueError):
             check_settings(bad_button, r, self.COLOURS, self.FOCUSED)
 
@@ -648,18 +655,18 @@ class TaskbarEvidenceTests(unittest.TestCase):
         r = ready(log())
         colours = frame_colours(FRAME_SOURCE.read_text())
         bar = taskbar_colour(TASKBAR_SOURCE.read_text())
-        corner = (112 + 1 + 133 * CELL[0] - 1, 84 + BELOW_STATUS + 16 + 52 * CELL[1] - 1)
+        corner = (1 + 133 * CELL[0] - 1, BELOW_STATUS + 16 + 52 * CELL[1] - 1)
 
         def shot(title=True, content=True, below=False, taskbar=True):
             def paint(put):
                 if title:
-                    put(112 + 2, 84 + BELOW_STATUS + 2, colours["ACTIVE"])
+                    put(2, BELOW_STATUS + 2, colours["ACTIVE"])
                 if content:
                     put(*corner, TERMINAL_BG)
                 if below:
                     put(corner[0], corner[1] + GRIP + 1, TERMINAL_BG)
                 if taskbar:
-                    put(112, 84 + 599, bar)
+                    put(0, 599, bar)
             return image(paint=paint)
 
         self.assertIn("maximised to 133x52", check_maximized(shot(), r, colours, bar))
@@ -694,8 +701,8 @@ class TaskbarEvidenceTests(unittest.TestCase):
         r = ready(log())
         lit = focused_button_colour(TASKBAR_SOURCE.read_text())
         lx, ly = launcher_corner(r)
-        sel = (112 + lx + 132 - 3, 84 + ly + 15)
-        button = (112 + 800 - 4 - 52 + 2, 84 + 590)
+        sel = (lx + 132 - 3, ly + 15)
+        button = (800 - 4 - 52 + 2, 590)
 
         def shot(selected=True, heading=False, second=False, button_lit=True):
             def paint(put):
@@ -905,7 +912,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
 class PaintScreenEvidenceTests(unittest.TestCase):
     def shot(self, box=144, strip=240 * 22):
         r = ready(log())
-        width, height = 1024, 768
+        width, height = 800, 600
         pixels = bytearray(bytes(BACKGROUND) * (width * height))
         for n, colour in enumerate([PAINT_BLUE] * box + [PAINT_STRIP] * strip):
             pixels[n * 3:n * 3 + 3] = bytes(colour)
@@ -923,7 +930,7 @@ class PaintScreenEvidenceTests(unittest.TestCase):
 class CubeScreenEvidenceTests(unittest.TestCase):
     def shot(self, faces, background=240 * 200):
         r = ready(log())
-        width, height = 1024, 768
+        width, height = 800, 600
         pixels = bytearray(bytes(BACKGROUND) * (width * height))
         lit = {light: colour for colour, light in cube_colours().items()}
         colours = [CUBE_BACKGROUND] * background
@@ -946,7 +953,7 @@ class CubeScreenEvidenceTests(unittest.TestCase):
 class GalleryScreenEvidenceTests(unittest.TestCase):
     def shot(self, disc, ring, background=240 * 160):
         r = ready(log())
-        width, height = 1024, 768
+        width, height = 800, 600
         pixels = bytearray(bytes(BACKGROUND) * (width * height))
         colours = [GALLERY_DISC] * disc + [GALLERY_RING] * ring + [GALLERY_BACKGROUND] * background
         for n, colour in enumerate(colours):

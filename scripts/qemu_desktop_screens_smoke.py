@@ -3,7 +3,7 @@
 
 On QEMU's standard VGA with a second one beside it: a size nobody confirms
 goes back by itself, each offered size up to 8K is set and confirmed from
-WolfTerminal and checked pixel by pixel, the pointer crosses to the second
+WolfTerminal and its picture checked, the pointer crosses to the second
 screen, and that one is resized and switched off. Then on a VirtIO adapter,
 whose size WolfOS can't set, with a `bochs-display` as the second screen."""
 import argparse
@@ -14,12 +14,12 @@ import tempfile
 import threading
 import time
 
-from qemu_desktop_viewport_smoke import BG, READY, SCALE, validate_capture
+from qemu_desktop_viewport_smoke import BG, READY, SCALE, canvas_of, check_scale, validate_capture
 from qemu_wolfdisplay_dual_head_smoke import Qmp, connected_loopback, ppm
 
 SIZES = ("640x480", "800x600", "1024x768", "1280x720", "1280x800",
          "1920x1080", "2560x1440", "3840x2160", "7680x4320")
-LINE = r"WOLFOS_DESKTOP_SCREEN screen=(%s) size=(\d+x\d+|off)(?: logical=(\d+)x(\d+) left=(\d+) physical=(\d+),(\d+):(\d+)x(\d+))?\r?\n"
+LINE = r"WOLFOS_DESKTOP_SCREEN screen=(%s) size=(\d+x\d+|off)(?: logical=(\d+)x(\d+) left=(\d+) percent=(\d+))?\r?\n"
 # A change of the first also moves the second's part of the desktop.
 FIRST, SECOND = (re.compile(LINE % n) for n in "12")
 ADAPTER = re.compile(r"WOLFOS_DESKTOP_ADAPTER screen=(\d) size=(\d+x\d+) offered=0x([0-9a-f]+) dma=0\r?\n")
@@ -33,22 +33,11 @@ def size_of(text):
     return width, height
 
 
-def inside(shot, row):
-    """The canvas's part of a capture whose size and border are what the
-    SCREEN line `row` says."""
-    width, height, data = shot
-    left, top, w, h = map(int, row[5:9])
-    if (width, height) != size_of(row[1]):
-        raise ValueError(f"captured {width}x{height}, the desktop says {row[1]}")
-    if (left, top, w, h) == (0, 0, width, height):
-        return shot
-    stride = width * 3
-    for y in range(height):
-        line = data[y * stride:(y + 1) * stride]
-        border = line if not top <= y < top + h else line[:left * 3] + line[(left + w) * 3:]
-        if border != BG * (len(border) // 3):
-            raise ValueError(f"row {y} is not background outside the canvas")
-    return w, h, b"".join(data[y * stride + left * 3:y * stride + (left + w) * 3] for y in range(top, top + h))
+def whole(shot, row):
+    """A capture of the size the SCREEN line `row` says."""
+    if shot[:2] != size_of(row[1]):
+        raise ValueError(f"captured {shot[0]}x{shot[1]}, the desktop says {row[1]}")
+    return shot
 
 
 def blank(shot):
@@ -134,9 +123,11 @@ def check_first(guest, row, start):
     scale = list(SCALE.finditer(guest.text[start:].encode()))
     if not scale:
         raise ValueError("the first screen changed without a SCALE line")
-    logical = (int(row[2]), int(row[3]))
-    shot = inside(guest.capture("one"), row)
-    validate_capture(shot, shot[:2], logical, (int(scale[-1][8]), int(scale[-1][9])))
+    screen = size_of(row[1])
+    percent, corner = check_scale(scale[-1].groups(), 0, screen)
+    if (tuple(map(int, row[2:4])), row[4], int(row[5])) != (canvas_of(screen, percent), "0", percent):
+        raise ValueError(f"wrong canvas for {row[1]}: {row}")
+    validate_capture(whole(guest.capture("one"), row), screen, percent, corner)
 
 
 def standard(iso, work):
@@ -186,7 +177,7 @@ def standard(iso, work):
             guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
             check_first(guest, row.groups(), start)
             shown = size
-            print(f"PASS: {size} set, confirmed and kept; {row[3]}x{row[4]} canvas verified pixel by pixel")
+            print(f"PASS: {size} set, confirmed and kept; {row[3]}x{row[4]} canvas at {row[6]}% verified")
 
         start = guest.mark()
         guest.type("resolution 2 1920x1080")

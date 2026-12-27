@@ -270,11 +270,27 @@ fn own_folder(path: &str, program: &str) -> bool {
 }
 
 impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
+    #[cfg(test)]
     pub const fn new() -> Self {
         const { assert!(C <= u16::MAX as usize) };
         Self { open: [None; N], pool: Pool { bytes: [[0; CHUNK]; C], used: [false; C] },
             chunks: [[0; FILE_CHUNKS]; N], generation: 0, saved: None,
             confined: [0; CONFINED] }
+    }
+
+    /// No file open, in place: the pool is megabytes, which must neither
+    /// pass through the stack nor lie in the kernel's file.
+    pub fn place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        const { assert!(C <= u16::MAX as usize) };
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` is valid for writes. Zero is what `new` gives every
+        // field but the two options, which are written.
+        unsafe {
+            p.write_bytes(0, 1);
+            (&raw mut (*p).open).write([None; N]);
+            (&raw mut (*p).saved).write(None);
+            slot.assume_init_mut()
+        }
     }
 
     /// From now on `pid` opens and lists only inside its own folder.
@@ -915,6 +931,18 @@ mod tests {
     fn call(files: &mut Small, store: &mut Files, pid: u64, number: u64, args: [u64; 3], page: &mut Page) -> u64 {
         let mut scratch = vec![0u8; 6 * CHUNK];
         files.call(pid, "note", number, args, page, store, &mut scratch)
+    }
+
+    #[test]
+    fn a_table_made_in_place_is_a_new_one() {
+        let mut slot = Box::<Small>::new_uninit();
+        // Not zeros, so that a field left out would show.
+        // SAFETY: any bytes may stand in a `MaybeUninit`.
+        unsafe { slot.as_mut_ptr().write_bytes(0xa5, 1) };
+        let (placed, new) = (Small::place(&mut slot), Small::new());
+        assert!(placed.open.iter().all(Option::is_none) && placed.saved.is_none());
+        assert_eq!((placed.pool.bytes, placed.pool.used), (new.pool.bytes, new.pool.used));
+        assert_eq!((placed.chunks, placed.generation, placed.confined), (new.chunks, new.generation, new.confined));
     }
 
     #[test]

@@ -118,7 +118,8 @@ pub enum Action {
 /// `scale 150` asks the desktop for it (ADR-0432).
 fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.ran = Some("scale");
-    let fits = |percent| Viewport::scaled(facts.width, facts.height, percent);
+    let density = (|| display_viewport::density(facts.screens[0].size?, facts.screens[0].millimetres?))();
+    let fits = |percent| Viewport::chosen(facts.width, facts.height, percent, density);
     let percent = match wanted.strip_suffix(b"%").unwrap_or(wanted) {
         b"auto" => Some(display_viewport::AUTO),
         text => core::str::from_utf8(text).ok().and_then(|t| t.parse().ok()).filter(|&p| p != display_viewport::AUTO),
@@ -3066,7 +3067,7 @@ mod tests {
             assert_eq!(reply.ran, Some("resolution"));
             (reply.action, text(&reply).to_string())
         };
-        let on = screen_modes::Info { size: Some((1280, 800)), offered: 0b111 };
+        let on = screen_modes::Info { size: Some((1280, 800)), offered: 0b111, millimetres: None };
         let both = Facts { screens: [on, screen_modes::Info { size: None, ..on }], ..facts() };
         let list = "screen 1: 1280x800, of 640x480 800x600 1024x768\r\nscreen 2: off, of 640x480 800x600 1024x768\r\n";
         for line in [&b""[..], b"1920x1080", b"off", b"2", b"2 off", b"1 off", b"3 640x480", b"2640x480", b"big"] {
@@ -3089,8 +3090,8 @@ mod tests {
         let mut shell = Shell::new();
         let reply = typed(&mut shell, b"scale\r");
         assert_eq!((reply.ran, reply.action), (Some("scale"), Action::None));
-        assert!(text(&reply).contains("scale auto | 100 | 125 | 150\r\nnow auto\r\n"), "{}", text(&reply));
-        for (line, percent, size) in [(&b"scale 150\r"[..], 150, "853x533"), (b" scale 100% \r", 100, "1280x800"), (b"scale auto\r", 0, "800x600")] {
+        assert!(text(&reply).contains("scale auto | 75 | 100 | 125 | 150\r\nnow auto\r\n"), "{}", text(&reply));
+        for (line, percent, size) in [(&b"scale 150\r"[..], 150, "853x533"), (b" scale 100% \r", 100, "1280x800"), (b"scale auto\r", 0, "1280x800")] {
             let reply = typed(&mut shell, line);
             assert_eq!(reply.action, Action::Scale(percent));
             assert!(text(&reply).contains(&format!("interface: {size}\r\n")));

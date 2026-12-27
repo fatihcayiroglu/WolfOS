@@ -49,6 +49,8 @@ pub struct Info {
     /// Bit `n`: `MODES[n]` can be set. None for a screen whose size only the
     /// firmware chooses, and for an absent one.
     pub offered: u16,
+    /// How large it says it is, across and down.
+    pub millimetres: Option<(u32, u32)>,
 }
 
 impl Info {
@@ -324,7 +326,7 @@ mod tests {
 
     #[test]
     fn stepping_goes_through_what_is_offered() {
-        let mut info = Info { size: Some((2560, 1440)), offered: fitting(16 << 20) };
+        let mut info = Info { size: Some((2560, 1440)), offered: fitting(16 << 20), millimetres: None };
         assert_eq!(info.next(1, false), Some(Some((640, 480))));
         assert_eq!(info.next(1, true), Some(None));
         assert_eq!(info.next(-1, true), Some(Some((1920, 1080))));

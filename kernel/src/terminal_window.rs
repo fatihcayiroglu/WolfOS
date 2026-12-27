@@ -63,24 +63,42 @@ use terminal_render::terminal;
 use compositor::{Compositor, Error};
 use desktop_input::Delivery;
 use hid_keymap::{Keymap, Layout};
-use terminal::{DEFAULT_BG, Terminal};
+use terminal::Terminal;
+#[cfg(not(wolfos_desktop))]
+use terminal::DEFAULT_BG;
 use terminal_keys::{Encoded, encode};
-use terminal_render::{CELL_H, CELL_W, PALETTE, Renderer, Target};
+use terminal_render::{CELL_H, CELL_W, Renderer};
+#[cfg(not(wolfos_desktop))]
+use terminal_render::{PALETTE, Target};
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::paint::Painter;
 
 pub struct TerminalWindow<const COLS: usize, const ROWS: usize> {
     id: u32,
     term: Terminal<COLS, ROWS>,
     renderer: Renderer,
     keys: Keymap,
+    /// It has no pixels of its own, as in the desktop; the flavors' have.
+    #[cfg(test)]
+    painted: bool,
+}
+
+/// The part of a window `width` wide that holds `rows`, if there are any.
+fn part(width: u32, rows: terminal::Rows) -> Option<gfx_raster::Rect> {
+    let (first, last) = rows.ends()?;
+    let y = (first * CELL_H) as u32;
+    Some(gfx_raster::Rect { x: 0, y, width, height: ((last + 1) * CELL_H) as u32 - y })
 }
 
 impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
     pub const WIDTH: u32 = (COLS * CELL_W) as u32;
     pub const HEIGHT: u32 = (ROWS * CELL_H) as u32;
     /// Pixels the window's buffer must hold.
+    #[cfg(not(wolfos_desktop))]
     pub const PIXELS: usize = COLS * CELL_W * ROWS * CELL_H;
 
     /// Put a new terminal window on top of the desktop, drawn and focused.
+    #[cfg(not(wolfos_desktop))]
     pub fn open<'a, const N: usize>(
         desktop: &mut Compositor<'a, N>,
         id: u32,
@@ -100,51 +118,73 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
             term: Terminal::new(),
             renderer: Renderer::default(),
             keys: Keymap::new(layout),
+            #[cfg(test)]
+            painted: false,
         };
         window.redraw(desktop)?;
         Ok(window)
     }
 
-    /// A window on no desktop yet, built at compile time: a large one can
-    /// sit in a static and be opened there with
-    /// [`open_in_place`](Self::open_in_place), never passing through the
-    /// stack, which is 128 KiB at boot.
+    /// A window on no desktop yet, built where it stays until
+    /// [`open_painted`](Self::open_painted): a large one never passes
+    /// through the stack, which is 128 KiB at boot.
     #[cfg(any(test, wolfos_desktop))]
-    pub const fn closed(layout: Layout) -> Self {
-        Self { id: 0, term: Terminal::new(), renderer: Renderer::new(), keys: Keymap::new(layout) }
+    pub fn closed(slot: &mut core::mem::MaybeUninit<Self>, layout: Layout) -> &mut Self {
+        use core::mem::MaybeUninit;
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` is valid for writes, `MaybeUninit` has its content's
+        // layout, and every field are written.
+        unsafe {
+            Terminal::place(&mut *(&raw mut (*p).term).cast::<MaybeUninit<Terminal<COLS, ROWS>>>());
+            (&raw mut (*p).id).write(0);
+            (&raw mut (*p).renderer).write(Renderer::new());
+            (&raw mut (*p).keys).write(Keymap::new(layout));
+            #[cfg(test)]
+            (&raw mut (*p).painted).write(true);
+            slot.assume_init_mut()
+        }
     }
 
-    /// Like [`open`](Self::open), in place and using a `cols` x `rows`
-    /// part of the grid from the start; the buffer still holds the whole
-    /// grid, so the window can later grow to it. The terminal starts
-    /// afresh. `InvalidImage` for a size the terminal can't take.
+    /// The same for a window small enough to pass through the stack.
     #[cfg(any(test, wolfos_desktop))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_in_place<'a, const N: usize>(
+    pub const fn small(layout: Layout) -> Self {
+        Self {
+            id: 0,
+            term: Terminal::new(),
+            renderer: Renderer::new(),
+            keys: Keymap::new(layout),
+            #[cfg(test)]
+            painted: true,
+        }
+    }
+
+    /// Open the window with a `cols` x `rows` part of its grid, blank. It
+    /// has no pixels: [`paint`](Self::paint) draws it when it is shown
+    /// (ADR-0445). `InvalidImage` for a size the terminal can't take.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn open_painted<const N: usize>(
         &mut self,
-        desktop: &mut Compositor<'a, N>,
+        desktop: &mut Compositor<'_, N>,
         id: u32,
         x: i32,
         y: i32,
-        pixels: &'a mut [u32],
-        layout: Layout,
-        cols: usize,
-        rows: usize,
+        (cols, rows): (usize, usize),
     ) -> Result<(), Error> {
-        if pixels.len() < Self::PIXELS || !(2..=COLS).contains(&cols) || !(2..=ROWS).contains(&rows) {
+        self.term.reset();
+        if !self.term.resize(cols, rows) {
             return Err(Error::InvalidImage);
         }
-        let (width, height) = ((cols * CELL_W) as u32, (rows * CELL_H) as u32);
-        let size = width as usize * height as usize;
-        pixels[..size].fill(PALETTE[usize::from(DEFAULT_BG)]);
-        desktop.add_editable(id, x, y, width, height, pixels, true)?;
+        let (width, height) = self.pixel_size();
+        desktop.add_painted(id, x, y, width, height)?;
         self.id = id;
-        self.term.reset();
-        let sized = self.term.resize(cols, rows);
-        debug_assert!(sized, "checked above");
         self.renderer = Renderer::default();
-        self.keys = Keymap::new(layout);
         self.redraw(desktop)
+    }
+
+    /// Draw what the painter's tile shows of the window it is at.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn paint(&self, painter: &mut Painter<'_, '_>) {
+        terminal_render::paint(&self.term, self.renderer.cursor(), painter);
     }
 
     #[cfg(test)]
@@ -172,8 +212,24 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         self.redraw(desktop)
     }
 
-    /// Draw the rows that changed into the window and mark them for repaint.
+    /// Mark the rows that changed for repaint, drawn into the window if it
+    /// has pixels.
     fn redraw<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<(), Error> {
+        #[cfg(test)]
+        if !self.painted {
+            return self.draw(desktop);
+        }
+        #[cfg(any(test, wolfos_desktop))]
+        return match part(self.pixel_size().0, self.renderer.changes(&mut self.term)) {
+            Some(part) => desktop.changed(self.id, part),
+            None => Ok(()),
+        };
+        #[cfg(not(any(test, wolfos_desktop)))]
+        self.draw(desktop)
+    }
+
+    #[cfg(not(wolfos_desktop))]
+    fn draw<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<(), Error> {
         let (w, h) = self.pixel_size();
         let (term, renderer) = (&mut self.term, &mut self.renderer);
         desktop.edit(self.id, |pixels, width| {
@@ -186,17 +242,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
             let frame = renderer
                 .frame(term, &mut target)
                 .expect("the window is exactly the terminal's size");
-            if frame.rows == 0 {
-                return None;
-            }
-            let first = frame.rows.trailing_zeros();
-            let last = u128::BITS - 1 - frame.rows.leading_zeros();
-            Some(gfx_raster::Rect {
-                x: 0,
-                y: first * CELL_H as u32,
-                width: w,
-                height: (last - first + 1) * CELL_H as u32,
-            })
+            part(w, frame.rows)
         })?;
         Ok(())
     }
@@ -214,7 +260,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
     }
 
     /// Use a `cols` x `rows` grid, at most `COLS` x `ROWS`: the window
-    /// takes the new size and is drawn again in full. False, with nothing
+    /// takes the new size, which must be a painted one. False, with nothing
     /// changed, for a size the terminal can't take.
     #[cfg(any(test, wolfos_desktop))]
     pub fn resize<const N: usize>(
@@ -231,9 +277,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
             return Ok(false);
         }
         let (w, h) = self.pixel_size();
-        if let Err(error) = desktop.resize(self.id, w, h, |pixels, _| {
-            pixels.fill(PALETTE[usize::from(DEFAULT_BG)]);
-        }) {
+        if let Err(error) = desktop.resize_painted(self.id, w, h) {
             self.term.resize(before.0, before.1);
             return Err(error);
         }
@@ -635,10 +679,11 @@ pub mod scene {
 #[cfg(any(test, wolfos_desktop))]
 pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
-    use super::compositor::{Compositor, Error, MAX_OFFSET};
+    use super::compositor::{Changes, Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
     use super::desktop_shell::{Action, CORES, CoreState, CoreTicks, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
-    use super::gfx_raster::{Rect, Surface};
+    use super::gfx_raster::Rect;
+    use wolfos_model::paint::{Covers, Painter};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
@@ -660,8 +705,6 @@ pub mod desk {
     pub use wolfos_model::display_viewport::{MAX_WIDTH, MAX_HEIGHT};
     #[cfg(test)]
     use wolfos_model::display_viewport::{MIN_WIDTH, MIN_HEIGHT};
-    /// Both screens side by side, each showing the largest canvas.
-    pub const SCREEN_PIXELS: usize = SCREENS * (MAX_WIDTH * MAX_HEIGHT) as usize;
     pub const BACKGROUND: u32 = 0xff1b_2433;
 
     pub const STATUS_ID: u32 = 1;
@@ -712,8 +755,6 @@ pub mod desk {
     /// What one process may hold in WolfGPU: a surface for each window
     /// slot and the whole image pool.
     const GPU_QUOTA: u64 = SURFACE.bytes() * app_windows::SLOTS as u64 + 4 * IMAGE_POOL as u64;
-    const PROGRAM_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(app_windows::MAX_W, app_windows::MAX_H);
-    pub const PROGRAM_FRAME_PIXELS: usize = (PROGRAM_FRAME_MAX.0 * PROGRAM_FRAME_MAX.1) as usize;
     /// What a program window shows before it draws.
     const PROGRAM_BACKGROUND: u32 = 0xff20_2028;
 
@@ -737,36 +778,22 @@ pub mod desk {
     pub const SETTINGS_COLS: usize = 40;
     pub const SETTINGS_ROWS: usize = 14;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
-    pub const SETTINGS_PIXELS: usize = SettingsWindow::PIXELS;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }>;
-    pub const LAUNCHER_PIXELS: usize = LauncherWindow::PIXELS;
     const SETTINGS_FRAME: (u32, u32) = window_frame::outer(SettingsWindow::WIDTH, SettingsWindow::HEIGHT);
-    pub const SETTINGS_FRAME_PIXELS: usize = (SETTINGS_FRAME.0 * SETTINGS_FRAME.1) as usize;
     pub const FILES_COLS: usize = 50;
     pub const FILES_ROWS: usize = 16;
     pub type FilesWindow = TerminalWindow<FILES_COLS, FILES_ROWS>;
-    pub const FILES_PIXELS: usize = FilesWindow::PIXELS;
     const FILES_FRAME: (u32, u32) = window_frame::outer(FilesWindow::WIDTH, FilesWindow::HEIGHT);
-    pub const FILES_FRAME_PIXELS: usize = (FILES_FRAME.0 * FILES_FRAME.1) as usize;
     /// WolfEditor's grid when it opens; like WolfTerminal's, its window
     /// can grow to the whole work area.
     pub const EDITOR_COLS: usize = 72;
     pub const EDITOR_ROWS: usize = 24;
     pub type EditorWindow = TerminalWindow<MAX_COLS, MAX_ROWS>;
-    pub const EDITOR_PIXELS: usize = EditorWindow::PIXELS;
     const EDITOR_FRAME: (u32, u32) =
         window_frame::outer_resizable((EDITOR_COLS * CELL_W) as u32, (EDITOR_ROWS * CELL_H) as u32);
-    pub const EDITOR_FRAME_PIXELS: usize = TERMINAL_FRAME_PIXELS;
-    pub const TASKBAR_PIXELS: usize = (MAX_WIDTH * taskbar::HEIGHT) as usize;
-    pub const TERMINAL_PIXELS: usize = Term::PIXELS;
-    pub const STATUS_PIXELS: usize = Status::PIXELS;
-    pub const MONITOR_PIXELS: usize = Monitor::PIXELS;
     /// The terminal's frame when it opens.
     const TERMINAL_FRAME: (u32, u32) = window_frame::outer_resizable((COLS * CELL_W) as u32, (ROWS * CELL_H) as u32);
-    const TERMINAL_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(Term::WIDTH, Term::HEIGHT);
     const MONITOR_FRAME: (u32, u32) = window_frame::outer(Monitor::WIDTH, Monitor::HEIGHT);
-    pub const TERMINAL_FRAME_PIXELS: usize = (TERMINAL_FRAME_MAX.0 * TERMINAL_FRAME_MAX.1) as usize;
-    pub const MONITOR_FRAME_PIXELS: usize = (MONITOR_FRAME.0 * MONITOR_FRAME.1) as usize;
     /// Left GUI: held while dragging moves a window by its content.
     const MOVE_KEY: u32 = 0xe3;
     const LEFT_ALT: u16 = 0xe2;
@@ -838,8 +865,8 @@ pub mod desk {
     /// A screen size waiting to be confirmed.
     struct Trying {
         trial: Trial,
-        /// The interface scale to go back to with it.
-        scale: u16,
+        /// The interface scales to go back to with it.
+        scale: [u16; SCREENS],
         /// The seconds the status bar shows.
         left: u64,
     }
@@ -855,39 +882,25 @@ pub mod desk {
         pub action: Action,
     }
 
-    /// The pixel buffers the desktop's windows are drawn into; the caller
-    /// owns them for the desktop's lifetime.
+    /// Shows the desktop: the kernel on its screens, a test in a picture.
+    pub trait Output {
+        /// `changes` of the canvas look different now; [`Desk::paint`] draws
+        /// them.
+        fn show(&mut self, desk: &Desk<'_>, changes: &Changes);
+    }
+
+    /// What is too large for the boot stack; the caller owns it for the
+    /// desktop's lifetime. The windows with grids are built with
+    /// `TerminalWindow::closed` and opened by the desk.
     pub struct Buffers<'a> {
-        pub status: &'a mut [u32],
-        pub terminal: &'a mut [u32],
-        pub terminal_frame: &'a mut [u32],
-        pub monitor: &'a mut [u32],
-        pub monitor_frame: &'a mut [u32],
-        pub settings: &'a mut [u32],
-        pub settings_frame: &'a mut [u32],
-        /// WolfSettings grew; keep its cells off the boot stack as well.
         pub settings_window: &'a mut SettingsWindow,
-        pub taskbar: &'a mut [u32],
-        pub launcher: &'a mut [u32],
-        /// WolfTerminal's window, tens of KiB: the caller keeps it off the
-        /// boot stack (in a static built with `Term::closed`) and the desk
-        /// opens it in place.
         pub terminal_window: &'a mut Term,
-        pub files: &'a mut [u32],
-        pub files_frame: &'a mut [u32],
         /// WolfFiles' volume and browser, started by the caller.
         pub wolf_files: &'a mut Files<'static>,
-        pub editor: &'a mut [u32],
-        pub editor_frame: &'a mut [u32],
-        /// WolfEditor's window and text, each kept off the boot stack by
-        /// the caller (statics built with `EditorWindow::closed` and
-        /// `Editor::new`).
         pub editor_window: &'a mut EditorWindow,
         pub wolf_editor: &'a mut Editor,
-        /// The programs' windows and their frames, `PROGRAM_PIXELS` and
-        /// `PROGRAM_FRAME_PIXELS` each (ADR-0349).
+        /// The programs' windows, `PROGRAM_PIXELS` each (ADR-0349).
         pub programs: [&'a mut [u32]; app_windows::SLOTS],
-        pub program_frames: [&'a mut [u32]; app_windows::SLOTS],
         /// The depth buffer a program's list draws with (ADR-0359),
         /// `PROGRAM_PIXELS` long; it holds only one list's depths at a time.
         pub program_depth: &'a mut [u16],
@@ -949,9 +962,11 @@ pub mod desk {
         /// Pointer motion is multiplied by this (WolfSettings).
         speed: u8,
         /// The physical screen's size, once known, and the interface scale
-        /// in use, in percent.
+        /// chosen for each, in percent.
         display: Option<(u64, u64)>,
-        scale: u16,
+        scales: [u16; SCREENS],
+        /// Pixels to the inch of each screen, where it says so.
+        densities: [Option<u32>; SCREENS],
         /// The screens themselves, if the kernel can set their sizes; the
         /// second one's size while it is on; and where each one's canvas is.
         screens: Option<&'a mut dyn Screens>,
@@ -1084,8 +1099,7 @@ pub mod desk {
     /// The desktop's logical canvas on a physical screen.
     #[cfg(test)]
     pub fn size(width: u64, height: u64) -> Option<(u32, u32)> {
-        let v = wolfos_model::display_viewport::Viewport::for_screen(width, height)?;
-        Some(v.logical_size())
+        Some(Viewport::chosen(width, height, display_viewport::AUTO, None)?.logical_size())
     }
 
     /// The application a window belongs to: itself or the one it frames.
@@ -1094,17 +1108,6 @@ pub mod desk {
             Some(id)
         } else {
             id.checked_sub(FRAME).filter(|app| APPS.contains(app))
-        }
-    }
-
-    const fn frame_size(app: u32) -> (u32, u32) {
-        match app {
-            MONITOR_ID => MONITOR_FRAME,
-            SETTINGS_ID => SETTINGS_FRAME,
-            FILES_ID => FILES_FRAME,
-            EDITOR_ID => EDITOR_FRAME,
-            _ if program(app).is_some() => window_frame::outer_resizable(app_windows::MIN_W, app_windows::MIN_H),
-            _ => TERMINAL_FRAME,
         }
     }
 
@@ -1131,16 +1134,6 @@ pub mod desk {
     /// A resizable application's place in `Desk::restore`.
     const fn sized(app: u32) -> usize {
         if app == EDITOR_ID { 1 } else { 0 }
-    }
-
-    /// Draw an application's frame, `width` x `height`, with `label`
-    /// as its title.
-    fn draw_frame(pixels: &mut [u32], width: u32, height: u32, pitch: u32, app: u32, label: &[u8], focused: bool) -> Option<()> {
-        if resizable(app) {
-            window_frame::draw_resizable(pixels, width, height, pitch, label, focused)
-        } else {
-            window_frame::draw(pixels, width, height, pitch, label, focused)
-        }
     }
 
     const fn title(app: u32) -> &'static [u8] {
@@ -1380,26 +1373,12 @@ pub mod desk {
                 return Err(DeskError::Screen);
             }
             let Buffers {
-                status,
-                terminal,
-                terminal_frame,
-                monitor,
-                monitor_frame,
-                settings,
-                settings_frame,
                 settings_window,
-                taskbar: bar,
-                launcher: menu_pixels,
                 terminal_window,
-                files,
-                files_frame,
                 wolf_files,
-                editor,
-                editor_frame,
                 editor_window,
                 wolf_editor,
                 programs,
-                program_frames,
                 program_depth,
                 program_images,
                 image_memory,
@@ -1408,101 +1387,71 @@ pub mod desk {
             if program_images.len() < IMAGE_POOL {
                 return Err(Error::InvalidImage.into());
             }
-            // Frames and the taskbar are drawn before they are added: a
-            // window must be opaque when it goes on. Frames start unfocused.
-            for (app, pixels) in [
-                (TERMINAL_ID, &mut *terminal_frame),
-                (MONITOR_ID, &mut *monitor_frame),
-                (SETTINGS_ID, &mut *settings_frame),
-                (FILES_ID, &mut *files_frame),
-                (EDITOR_ID, &mut *editor_frame),
-            ] {
-                let (w, h) = frame_size(app);
-                draw_frame(pixels, w, h, w, app, title(app), false).ok_or(Error::InvalidImage)?;
-            }
-            taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
-            taskbar::draw_start(bar, width, width, false).ok_or(Error::InvalidImage)?;
             let mut desktop = Compositor::<WINDOWS>::new(width, height, BACKGROUND)?;
             let sx = ((width - Status::WIDTH) / 2) as i32;
-            let status = Status::open(&mut desktop, STATUS_ID, sx, STATUS_Y, status, Layout::Us)?;
+            let mut status = Status::small(Layout::Us);
+            status.open_painted(&mut desktop, STATUS_ID, sx, STATUS_Y, (COLS, 2))?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
             // The programs' windows wait hidden at their smallest size
             // until a program asks for one (ADR-0349), below every other
             // window.
-            for (slot, (pixels, frame)) in programs.into_iter().zip(program_frames).enumerate() {
+            for (slot, pixels) in programs.into_iter().enumerate() {
                 let app = PROGRAM_IDS[slot];
                 let (w, h) = (app_windows::MIN_W, app_windows::MIN_H);
                 let (fw, fh) = window_frame::outer_resizable(w, h);
-                if pixels.len() < PROGRAM_PIXELS || frame.len() < PROGRAM_FRAME_PIXELS {
+                if pixels.len() < PROGRAM_PIXELS {
                     return Err(Error::InvalidImage.into());
                 }
                 pixels[..(w * h) as usize].fill(PROGRAM_BACKGROUND);
-                draw_frame(frame, fw, fh, fw, app, b"", false).ok_or(Error::InvalidImage)?;
                 let (fx, fy) = (MARGIN as i32 + 60 + 40 * slot as i32, (BELOW_STATUS + MARGIN + 40) as i32 + 30 * slot as i32);
-                desktop.add_editable(app + FRAME, fx, fy, fw, fh, frame, true)?;
+                desktop.add_painted(app + FRAME, fx, fy, fw, fh)?;
                 desktop.add_editable(app, fx + OFFSET.0, fy + OFFSET.1, w, h, pixels, true)?;
                 desktop.set_hidden(app + FRAME, true)?;
                 desktop.set_hidden(app, true)?;
             }
             let (mw, mh) = MONITOR_FRAME;
             let (mx, my) = ((width - mw - MARGIN) as i32, (BELOW_STATUS + MARGIN) as i32);
-            desktop.add_editable(MONITOR_ID + FRAME, mx, my, mw, mh, monitor_frame, true)?;
-            let monitor = Monitor::open(&mut desktop, MONITOR_ID, mx + OFFSET.0, my + OFFSET.1, monitor, Layout::Us)?;
+            desktop.add_painted(MONITOR_ID + FRAME, mx, my, mw, mh)?;
+            let mut monitor = Monitor::small(Layout::Us);
+            monitor.open_painted(&mut desktop, MONITOR_ID, mx + OFFSET.0, my + OFFSET.1, (MONITOR_COLS, MONITOR_ROWS))?;
             // WolfSettings starts closed, its windows hidden in place.
             let (sw, sh) = SETTINGS_FRAME;
             let (ex, ey) = (((width - sw) / 2) as i32 + 40, (BELOW_STATUS + work / 4) as i32);
-            desktop.add_editable(SETTINGS_ID + FRAME, ex, ey, sw, sh, settings_frame, true)?;
-            settings_window.open_in_place(
-                &mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, settings,
-                Layout::Us, SETTINGS_COLS, SETTINGS_ROWS,
+            desktop.add_painted(SETTINGS_ID + FRAME, ex, ey, sw, sh)?;
+            settings_window.open_painted(
+                &mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, (SETTINGS_COLS, SETTINGS_ROWS),
             )?;
             desktop.set_hidden(SETTINGS_ID + FRAME, true)?;
             desktop.set_hidden(SETTINGS_ID, true)?;
             // WolfFiles starts closed too, at the left of the work area.
             let (fw, fh) = FILES_FRAME;
             let (fx, fy) = (MARGIN as i32, (BELOW_STATUS + work - fh - MARGIN) as i32);
-            desktop.add_editable(FILES_ID + FRAME, fx, fy, fw, fh, files_frame, true)?;
-            let files_window = FilesWindow::open(&mut desktop, FILES_ID, fx + OFFSET.0, fy + OFFSET.1, files, Layout::Us)?;
+            desktop.add_painted(FILES_ID + FRAME, fx, fy, fw, fh)?;
+            let mut files_window = FilesWindow::small(Layout::Us);
+            files_window.open_painted(&mut desktop, FILES_ID, fx + OFFSET.0, fy + OFFSET.1, (FILES_COLS, FILES_ROWS))?;
             desktop.set_hidden(FILES_ID + FRAME, true)?;
             desktop.set_hidden(FILES_ID, true)?;
             // WolfEditor starts closed, near the top of the work area.
             let (dw, dh) = EDITOR_FRAME;
             let (dx, dy) = (((width - dw) / 2) as i32, (BELOW_STATUS + MARGIN) as i32);
-            desktop.add_editable(EDITOR_ID + FRAME, dx, dy, dw, dh, editor_frame, true)?;
-            editor_window.open_in_place(
-                &mut desktop,
-                EDITOR_ID,
-                dx + OFFSET.0,
-                dy + OFFSET.1,
-                editor,
-                Layout::TurkishQ,
-                EDITOR_COLS,
-                EDITOR_ROWS,
-            )?;
+            desktop.add_painted(EDITOR_ID + FRAME, dx, dy, dw, dh)?;
+            editor_window.open_painted(&mut desktop, EDITOR_ID, dx + OFFSET.0, dy + OFFSET.1, (EDITOR_COLS, EDITOR_ROWS))?;
             desktop.set_hidden(EDITOR_ID + FRAME, true)?;
             desktop.set_hidden(EDITOR_ID, true)?;
             // The launcher starts closed, right above the Wolf button.
             let by = (height - taskbar::HEIGHT) as i32;
             let lx = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
             let ly = by - LauncherWindow::HEIGHT as i32;
-            let launcher_window = LauncherWindow::open(&mut desktop, LAUNCHER_ID, lx, ly, menu_pixels, Layout::Us)?;
+            let mut launcher_window = LauncherWindow::small(Layout::Us);
+            launcher_window.open_painted(&mut desktop, LAUNCHER_ID, lx, ly, (launcher::COLS, launcher::ROWS))?;
             desktop.set_hidden(LAUNCHER_ID, true)?;
             let (tw, th) = TERMINAL_FRAME;
             let tx = ((width - tw) / 2) as i32;
             let ty = (BELOW_STATUS + (work - th) / 2) as i32;
-            desktop.add_editable(TERMINAL_ID + FRAME, tx, ty, tw, th, terminal_frame, true)?;
-            terminal_window.open_in_place(
-                &mut desktop,
-                TERMINAL_ID,
-                tx + OFFSET.0,
-                ty + OFFSET.1,
-                terminal,
-                Layout::TurkishQ,
-                COLS,
-                ROWS,
-            )?;
+            desktop.add_painted(TERMINAL_ID + FRAME, tx, ty, tw, th)?;
+            terminal_window.open_painted(&mut desktop, TERMINAL_ID, tx + OFFSET.0, ty + OFFSET.1, (COLS, ROWS))?;
             let term = terminal_window;
-            desktop.add_editable(TASKBAR_ID, 0, by, width, taskbar::HEIGHT, bar, true)?;
+            desktop.add_painted(TASKBAR_ID, 0, by, width, taskbar::HEIGHT)?;
             desktop.focus(TERMINAL_ID)?;
             desktop.raise(TASKBAR_ID)?;
             Ok(Self {
@@ -1527,7 +1476,8 @@ pub mod desk {
                 gui_tap: false,
                 speed: 1,
                 display: None,
-                scale: display_viewport::AUTO,
+                scales: [display_viewport::AUTO; SCREENS],
+                densities: [None; SCREENS],
                 screens: None,
                 second: None,
                 outputs: arrange((width, height), None)?,
@@ -1700,7 +1650,7 @@ pub mod desk {
         }
 
         /// After processes ran: WolfMonitor again, and what to repaint.
-        pub fn after_processes(&mut self, now: u64, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+        pub fn after_processes(&mut self, now: u64, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             if let Some(procs) = self.procs.as_deref_mut() {
                 self.cpu.take(now, procs);
                 self.cores.take(procs.cores());
@@ -1789,7 +1739,7 @@ pub mod desk {
                 Some(screens) => core::array::from_fn(|n| screens.info(n)),
                 None => {
                     let size = self.display.map(|(w, h)| (w as u32, h as u32));
-                    [Info { size, offered: 0 }, Info::default()]
+                    [Info { size, ..Info::default() }, Info::default()]
                 }
             }
         }
@@ -1801,6 +1751,7 @@ pub mod desk {
                 self.display = Some(wide(size));
             }
             self.second = second.size.map(wide);
+            self.densities = [first, second].map(|info| display_viewport::density(info.size?, info.millimetres?));
         }
 
         /// The size of the canvas both screens show, and which part of it
@@ -1813,8 +1764,7 @@ pub mod desk {
         /// part starts from the left.
         pub fn second_view(&self) -> Option<(Viewport, u32)> {
             let (w, h) = self.second?;
-            let view = Viewport::scaled(w, h, self.scale).or_else(|| Viewport::for_screen(w, h))?;
-            Some((view, self.outputs.area(1)?.x as u32))
+            Some((self.shown_as(1, (w, h), self.scales[1])?, self.outputs.area(1)?.x as u32))
         }
 
         /// Set a screen's size now and lay the desktop out for it. False, with
@@ -1836,9 +1786,9 @@ pub mod desk {
             if info.size == size || self.trying.is_some() || size.is_some_and(|size| !info.offers(size)) || (size.is_none() && screen == 0) {
                 return Ok(());
             }
-            let scale = self.scale;
+            let scale = self.scales;
             if !self.set_screen(screen, size)? {
-                self.scale = scale;
+                self.scales = scale;
                 self.lay_out()?;
                 self.notify(b"The screen did not take that size")?;
             } else if size.is_none() {
@@ -1862,7 +1812,7 @@ pub mod desk {
 
         fn put_screen_back(&mut self) -> Result<(), DeskError> {
             let Some(trying) = self.trying.take() else { return Ok(()) };
-            self.scale = trying.scale;
+            self.scales = trying.scale;
             self.set_screen(trying.trial.screen, trying.trial.before)?;
             self.notify(b"The screen has its size from before again")?;
             self.show_settings()
@@ -1892,12 +1842,17 @@ pub mod desk {
         /// `facts` with what only the desktop knows.
         fn complete(&self, facts: Facts) -> Facts {
             let (width, height) = self.display.unwrap_or((facts.width, facts.height));
-            Facts { width, height, scale: self.scale, zone: self.zone, screens: self.infos(), ..facts }
+            Facts { width, height, scale: self.scales[0], zone: self.zone, screens: self.infos(), ..facts }
         }
 
         /// How the desktop is shown on that screen now.
         pub fn view(&self) -> Option<Viewport> {
-            self.display.and_then(|(w, h)| Viewport::scaled(w, h, self.scale))
+            self.shown_as(0, self.display?, self.scales[0])
+        }
+
+        /// How a screen of that size shows the desktop at `scale`, if it can.
+        fn shown_as(&self, screen: usize, (width, height): (u64, u64), scale: u16) -> Option<Viewport> {
+            Viewport::chosen(width, height, scale, self.densities[screen])
         }
 
         /// The user's time zone, in minutes east of UTC.
@@ -1921,16 +1876,16 @@ pub mod desk {
 
         /// The interface scale in percent, or `AUTO`.
         pub const fn scale(&self) -> u16 {
-            self.scale
+            self.scales[0]
         }
 
         /// Show the interface at `percent`; false, with nothing changed,
         /// when this screen has no room for it.
         fn set_scale(&mut self, percent: u16) -> Result<bool, DeskError> {
-            if self.display.and_then(|(w, h)| Viewport::scaled(w, h, percent)).is_none() {
+            if self.display.and_then(|size| self.shown_as(0, size, percent)).is_none() {
                 return Ok(false);
             }
-            self.scale = percent;
+            self.scales = [percent; SCREENS];
             self.lay_out()?;
             Ok(true)
         }
@@ -1942,13 +1897,13 @@ pub mod desk {
         /// becomes automatic.
         fn lay_out(&mut self) -> Result<(), DeskError> {
             let Some((w, h)) = self.display else { return Ok(()) };
-            if Viewport::scaled(w, h, self.scale).is_none() {
-                self.scale = display_viewport::AUTO;
+            for (n, size) in [Some((w, h)), self.second].into_iter().enumerate() {
+                if size.is_some_and(|size| self.shown_as(n, size, self.scales[n]).is_none()) {
+                    self.scales[n] = display_viewport::AUTO;
+                }
             }
-            let (width, height) = Viewport::scaled(w, h, self.scale).ok_or(DeskError::Screen)?.logical_size();
-            let second = self.second.and_then(|(w, h)| {
-                Viewport::scaled(w, h, self.scale).or_else(|| Viewport::for_screen(w, h))
-            });
+            let (width, height) = self.shown_as(0, (w, h), self.scales[0]).ok_or(DeskError::Screen)?.logical_size();
+            let second = self.second.and_then(|size| self.shown_as(1, size, self.scales[1]));
             let old = self.outputs;
             let outputs = arrange((width, height), second.map(Viewport::logical_size))?;
             if [0, 1].map(|n| outputs.area(n)) == [0, 1].map(|n| old.area(n)) {
@@ -1964,12 +1919,8 @@ pub mod desk {
             self.outputs = outputs;
             (self.width, self.height) = (width, height);
             self.drag = None;
-            let mut drawn = None;
-            self.desktop.resize(TASKBAR_ID, width, taskbar::HEIGHT, |pixels, pitch| {
-                drawn = taskbar::draw(pixels, width, pitch, &[]).and_then(|()| taskbar::draw_start(pixels, width, pitch, false));
-            })?;
-            drawn.ok_or(Error::InvalidImage)?;
-            // Drawn with its buttons in `taskbar`.
+            self.desktop.resize_painted(TASKBAR_ID, width, taskbar::HEIGHT)?;
+            // Its buttons are laid out in `taskbar`.
             self.shown = None;
             let bar = (height - taskbar::HEIGHT) as i32;
             self.desktop.move_to(TASKBAR_ID, 0, bar)?;
@@ -2071,7 +2022,7 @@ pub mod desk {
 
         /// Banner, prompt, status line, monitor, frames and taskbar,
         /// composed in full.
-        pub fn start(&mut self, facts: Facts, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+        pub fn start(&mut self, facts: Facts, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             self.lay_out()?;
             self.facts = self.complete(facts);
             let reply = self.shell.start();
@@ -2089,19 +2040,75 @@ pub mod desk {
             self.compose(screen)
         }
 
-        /// Repaint what changed into `screen` (the canvas's size, no
-        /// padding) and say where.
-        pub fn compose(&mut self, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
-            let (width, height) = self.desktop.size();
-            let pixels = (width * height) as usize;
-            let mut target = Surface {
-                width,
-                height,
-                pitch: width,
-                color: screen.get_mut(..pixels).ok_or(Error::InvalidImage)?,
-                depth: None,
-            };
-            Ok(self.desktop.compose(&mut target)?.map(|repaint| repaint.area))
+        /// Have what changed shown on `screen`, and say where it was.
+        pub fn compose(&mut self, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            let changes = self.desktop.take_changes();
+            let bounds = changes.bounds();
+            if bounds.is_some() {
+                screen.show(self, &changes);
+            }
+            Ok(bounds)
+        }
+
+        /// Draw what the painter's tile shows of the desktop.
+        pub fn paint(&self, painter: &mut Painter<'_, '_>) {
+            // Everything below the topmost window that fills the tile is
+            // hidden.
+            let covers = |&(_, x, y, w, h): &(u32, i32, i32, u32, u32)| painter.covers(x, y, w, h);
+            let hidden = self.desktop.shown().rev().position(|window| covers(&window) == Covers::All);
+            let count = self.desktop.shown().count();
+            let first = hidden.map_or(0, |from_top| count - 1 - from_top);
+            if hidden.is_none() {
+                painter.clear(self.desktop.background());
+            }
+            for window in self.desktop.shown().skip(first) {
+                let (id, x, y, width, height) = window;
+                if painter.covers(x, y, width, height) != Covers::Nothing {
+                    painter.enter(x, y, width, height);
+                    self.paint_window(id, width, height, painter);
+                    // Below 100% the content's first pixels may be those of
+                    // the edge around it, which must not have gaps.
+                    if let Some(app) = app_of(id)
+                        && let Ok((x, y, width, height)) = self.desktop.bounds(app + FRAME)
+                    {
+                        painter.enter(x, y, width, height);
+                        window_frame::edge(painter, width, height, self.active == Some(app));
+                    }
+                }
+            }
+        }
+
+        fn paint_window(&self, id: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
+            match id {
+                STATUS_ID => self.status.paint(painter),
+                TERMINAL_ID => self.term.paint(painter),
+                MONITOR_ID => self.monitor.paint(painter),
+                SETTINGS_ID => self.settings_window.paint(painter),
+                FILES_ID => self.files_window.paint(painter),
+                EDITOR_ID => self.editor_window.paint(painter),
+                LAUNCHER_ID => self.launcher_window.paint(painter),
+                TASKBAR_ID => {
+                    let (states, open) = self.shown.unwrap_or(([State::Closed; APPS.len()], false));
+                    let (apps, count) = self.bar_apps();
+                    let buttons: [(&[u8], State); APPS.len()] =
+                        core::array::from_fn(|i| (label(self.windows, apps[i]), states[slot(apps[i])]));
+                    // `bar_apps` gives as many as fit.
+                    let _ = taskbar::paint(painter, width, &buttons[..count], open);
+                }
+                _ if program(id).is_some() => {
+                    if let Ok(pixels) = self.desktop.pixels(id) {
+                        painter.image(width, height, pixels);
+                    }
+                }
+                _ => {
+                    if let Some(app) = app_of(id) {
+                        // No window is smaller than its frame's buttons.
+                        let _ = window_frame::paint(
+                            painter, width, height, label(self.windows, app), self.active == Some(app), resizable(app),
+                        );
+                    }
+                }
+            }
         }
 
         /// One press or release of a USB HID keyboard usage. `facts` is
@@ -2114,9 +2121,9 @@ pub mod desk {
             usage: u16,
             down: bool,
             facts: impl FnOnce() -> Facts,
-            screen: &mut [u32],
+            screen: &mut dyn Output,
         ) -> Result<Outcome, DeskError> {
-            let quiet = |desk: &mut Self, screen: &mut [u32]| -> Result<Outcome, DeskError> {
+            let quiet = |desk: &mut Self, screen: &mut dyn Output| -> Result<Outcome, DeskError> {
                 desk.after()?;
                 Ok(Outcome { repaint: desk.compose(screen)?, ran: None, action: Action::None })
             };
@@ -2274,7 +2281,7 @@ pub mod desk {
                         }
                         Change::Scale(step) => {
                             if let Some((w, h)) = self.display {
-                                self.set_scale(Viewport::next_scale(w, h, self.scale, step))?;
+                                self.set_scale(Viewport::next_scale(w, h, self.scales[0], step))?;
                                 self.store_settings()?;
                             }
                         }
@@ -2738,12 +2745,7 @@ pub mod desk {
                 return Ok(false);
             }
             let (w, h) = window_frame::outer_resizable((cols * CELL_W) as u32, (rows * CELL_H) as u32);
-            let focused = self.active == Some(app);
-            let mut drawn = None;
-            self.desktop.resize(app + FRAME, w, h, |pixels, pitch| {
-                drawn = draw_frame(pixels, w, h, pitch, app, title(app), focused);
-            })?;
-            drawn.ok_or(Error::InvalidImage)?;
+            self.desktop.resize_painted(app + FRAME, w, h)?;
             if !window.resize(&mut self.desktop, cols, rows)? {
                 return Err(Error::InvalidImage.into());
             }
@@ -2850,13 +2852,10 @@ pub mod desk {
                 }
             }
             for app in APPS {
-                let focused = now == Some(app);
-                let (_, _, w, h) = self.desktop.bounds(app + FRAME)?;
-                let text = label(&self.windows, app);
-                self.desktop.edit(app + FRAME, |pixels, pitch| {
-                    draw_frame(pixels, w, h, pitch, app, text, focused)?;
-                    Some(Rect { x: 0, y: 0, width: w, height: h })
-                })?;
+                if self.active.is_none() || self.active == Some(app) || now == Some(app) {
+                    let (_, _, width, height) = self.desktop.bounds(app + FRAME)?;
+                    self.desktop.changed(app + FRAME, Rect { x: 0, y: 0, width, height })?;
+                }
             }
             self.active = now;
             Ok(())
@@ -2884,18 +2883,7 @@ pub mod desk {
             if self.shown == Some((states, open)) {
                 return Ok(());
             }
-            let (apps, count) = self.bar_apps();
-            let buttons: [(&[u8], State); APPS.len()] =
-                core::array::from_fn(|i| (label(&self.windows, apps[i]), states[slot(apps[i])]));
-            let width = self.width;
-            self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
-                taskbar::draw(pixels, width, pitch, &buttons[..count])?;
-                Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
-            })?;
-            self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
-                taskbar::draw_start(pixels, width, pitch, open)?;
-                Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
-            })?;
+            self.desktop.changed(TASKBAR_ID, Rect { x: 0, y: 0, width: self.width, height: taskbar::HEIGHT })?;
             self.shown = Some((states, open));
             Ok(())
         }
@@ -2912,7 +2900,7 @@ pub mod desk {
             dy: i32,
             buttons: u8,
             held: &mut u8,
-            screen: &mut [u32],
+            screen: &mut dyn Output,
         ) -> Result<Option<Rect>, DeskError> {
             let (dx, dy) = (dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
             if dx != 0 || dy != 0 {
@@ -3081,13 +3069,7 @@ pub mod desk {
                 return Ok(());
             }
             let (fw, fh) = window_frame::outer_resizable(w, h);
-            let focused = self.active == Some(app);
-            let text = label(&self.windows, app);
-            let mut drawn = None;
-            self.desktop.resize(app + FRAME, fw, fh, |pixels, pitch| {
-                drawn = draw_frame(pixels, fw, fh, pitch, app, text, focused);
-            })?;
-            drawn.ok_or(Error::InvalidImage)?;
+            self.desktop.resize_painted(app + FRAME, fw, fh)?;
             self.desktop.resize(app, w, h, |pixels, _| pixels.fill(PROGRAM_BACKGROUND))?;
             self.windows.push(slot, app_windows::Event::resize(w, h));
             Ok(())
@@ -3110,15 +3092,11 @@ pub mod desk {
             // Whatever the last window in this slot was, this one starts
             // at its own size with its own title and a fresh keymap state.
             let (fw, fh) = window_frame::outer_resizable(width, height);
-            let text = label(&self.windows, app);
-            let mut drawn = None;
             let made = self
                 .desktop
-                .resize(app + FRAME, fw, fh, |pixels, pitch| {
-                    drawn = draw_frame(pixels, fw, fh, pitch, app, text, false);
-                })
+                .resize_painted(app + FRAME, fw, fh)
                 .and_then(|()| self.desktop.resize(app, width, height, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
-            if made.is_err() || drawn.is_none() {
+            if made.is_err() {
                 self.release_surface(slot, pid);
                 self.windows.destroy(slot);
                 return Err(ProgramError::Desk);
@@ -3598,7 +3576,7 @@ pub mod desk {
         /// The machine read again and the input interrupts counted so far:
         /// WolfMonitor shows them, and what WolfFS and the desktop are
         /// using, at once. Returns what to repaint.
-        pub fn sample(&mut self, facts: Facts, irqs: (usize, usize), screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+        pub fn sample(&mut self, facts: Facts, irqs: (usize, usize), screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             self.facts = self.complete(facts);
             self.tell_time(facts.unix)?;
             self.irqs = irqs;
@@ -3619,7 +3597,7 @@ pub mod desk {
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
-            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale, self.zone, self.chosen, &mut text);
+            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale(), self.zone, self.chosen, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
             self.stored = Some(written);
             self.settings_saves += u64::from(written);
@@ -3717,7 +3695,7 @@ pub mod desk {
 
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let mut text = Line::<512>::new();
-            self.settings.text(layout_name(self.layout), self.speed, self.audio, self.scale, self.infos(), &mut |bytes| text.put(bytes));
+            self.settings.text(layout_name(self.layout), self.speed, self.audio, self.scale(), self.infos(), &mut |bytes| text.put(bytes));
             text.put(b"\r\n");
             text.put(wolf_settings::stored_note(self.stored));
             self.settings_window.write(&mut self.desktop, text.as_bytes())?;
@@ -3898,28 +3876,44 @@ pub mod desk {
             }
         }
 
+        const SCREEN_PIXELS: usize = SCREENS * (MAX_WIDTH * MAX_HEIGHT) as usize;
+
+        /// The canvas at 100%, its rows one after another.
+        impl Output for Vec<u32> {
+            fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
+                use wolfos_model::{display_viewport::{Area, Viewport}, paint::{self, Glyphs, Map}};
+                let (width, _) = desk.canvas();
+                let (mut slots, mut samples, mut pool) = (vec![None; paint::SLOTS], vec![0; paint::SAMPLES], vec![0; paint::POOL]);
+                let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
+                let map = Map::new(Viewport::scaled(1920, 1080, 100).unwrap(), 0, 0);
+                let mut tile = Vec::new();
+                for Rect { x, y, width: w, height: h } in changes.iter() {
+                    tile.resize((w * h) as usize, 0);
+                    let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
+                    desk.paint(&mut painter);
+                    for (row, line) in tile.chunks(w as usize).enumerate() {
+                        let at = (y as usize + row) * width as usize + x as usize;
+                        self[at..at + w as usize].copy_from_slice(line);
+                    }
+                }
+            }
+        }
+
+        fn closed<const C: usize, const R: usize>(layout: Layout) -> Box<TerminalWindow<C, R>> {
+            let mut slot = Box::new_uninit();
+            TerminalWindow::closed(&mut slot, layout);
+            // SAFETY: `closed` wrote all of it.
+            unsafe { slot.assume_init() }
+        }
+
         struct Bufs {
             screen: Vec<u32>,
-            status: Vec<u32>,
-            terminal: Vec<u32>,
-            terminal_frame: Vec<u32>,
-            monitor: Vec<u32>,
-            monitor_frame: Vec<u32>,
-            settings: Vec<u32>,
-            settings_frame: Vec<u32>,
             settings_window: Box<SettingsWindow>,
-            taskbar: Vec<u32>,
-            launcher: Vec<u32>,
             terminal_window: Box<Term>,
-            files: Vec<u32>,
-            files_frame: Vec<u32>,
             wolf_files: Box<Files<'static>>,
-            editor: Vec<u32>,
-            editor_frame: Vec<u32>,
             editor_window: Box<EditorWindow>,
             wolf_editor: Box<Editor>,
             programs: [Vec<u32>; app_windows::SLOTS],
-            program_frames: [Vec<u32>; app_windows::SLOTS],
             program_depth: Vec<u16>,
             program_images: Vec<u32>,
             image_memory: ImageMemory,
@@ -3929,26 +3923,12 @@ pub mod desk {
         fn bufs() -> Bufs {
             Bufs {
                 screen: vec![0; SCREEN_PIXELS],
-                status: vec![0; STATUS_PIXELS],
-                terminal: vec![0; TERMINAL_PIXELS],
-                terminal_frame: vec![0; TERMINAL_FRAME_PIXELS],
-                monitor: vec![0; MONITOR_PIXELS],
-                monitor_frame: vec![0; MONITOR_FRAME_PIXELS],
-                settings: vec![0; SETTINGS_PIXELS],
-                settings_frame: vec![0; SETTINGS_FRAME_PIXELS],
-                settings_window: Box::new(SettingsWindow::closed(Layout::Us)),
-                taskbar: vec![0; TASKBAR_PIXELS],
-                launcher: vec![0; LAUNCHER_PIXELS],
-                terminal_window: Box::new(Term::closed(Layout::TurkishQ)),
-                files: vec![0; FILES_PIXELS],
-                files_frame: vec![0; FILES_FRAME_PIXELS],
+                settings_window: closed(Layout::Us),
+                terminal_window: closed(Layout::TurkishQ),
                 wolf_files: Box::new(Files::start(Box::leak(vec![0u8; wolf_files::RAM_BYTES].into_boxed_slice()))),
-                editor: vec![0; EDITOR_PIXELS],
-                editor_frame: vec![0; EDITOR_FRAME_PIXELS],
-                editor_window: Box::new(EditorWindow::closed(Layout::TurkishQ)),
+                editor_window: closed(Layout::TurkishQ),
                 wolf_editor: Box::new(Editor::new()),
                 programs: core::array::from_fn(|_| vec![0; PROGRAM_PIXELS]),
-                program_frames: core::array::from_fn(|_| vec![0; PROGRAM_FRAME_PIXELS]),
                 program_depth: vec![0; PROGRAM_PIXELS],
                 program_images: vec![0; IMAGE_POOL],
                 // Stale on purpose: opening the desktop must reset it.
@@ -3964,29 +3944,13 @@ pub mod desk {
                     $w,
                     $h,
                     Buffers {
-                        status: &mut $b.status,
-                        terminal: &mut $b.terminal,
-                        terminal_frame: &mut $b.terminal_frame,
-                        monitor: &mut $b.monitor,
-                        monitor_frame: &mut $b.monitor_frame,
-                        settings: &mut $b.settings,
-                        settings_frame: &mut $b.settings_frame,
                         settings_window: &mut $b.settings_window,
-                        taskbar: &mut $b.taskbar,
-                        launcher: &mut $b.launcher,
                         terminal_window: &mut $b.terminal_window,
-                        files: &mut $b.files,
-                        files_frame: &mut $b.files_frame,
                         wolf_files: &mut $b.wolf_files,
-                        editor: &mut $b.editor,
-                        editor_frame: &mut $b.editor_frame,
                         editor_window: &mut $b.editor_window,
                         wolf_editor: &mut $b.wolf_editor,
                         programs: {
                             $b.programs.each_mut().map(|pixels| pixels.as_mut_slice())
-                        },
-                        program_frames: {
-                            $b.program_frames.each_mut().map(|pixels| pixels.as_mut_slice())
                         },
                         program_depth: &mut $b.program_depth,
                         program_images: &mut $b.program_images,
@@ -4009,7 +3973,7 @@ pub mod desk {
             }
         }
 
-        fn type_line(desk: &mut Desk<'_>, line: &[u8], screen: &mut [u32]) -> Outcome {
+        fn type_line(desk: &mut Desk<'_>, line: &[u8], screen: &mut dyn Output) -> Outcome {
             let mut last = None;
             for &c in line {
                 desk.key(usage(c), true, facts, screen).unwrap();
@@ -4048,16 +4012,19 @@ pub mod desk {
         }
 
         #[test]
-        fn the_desktop_fits_small_screens_and_stops_growing() {
+        fn the_desktop_fits_every_screen() {
             assert_eq!(size(639, 480), None);
             assert_eq!(size(640, 479), None);
             assert_eq!(size(640, 480), Some((640, 480)));
             assert_eq!(size(1920, 1080), Some((1280, 720)));
-            assert_eq!(size(7680, 4320), Some((1280, 720)));
+            // No canvas is cut to a size known beforehand.
+            assert_eq!(size(1366, 768), Some((1366, 768)));
+            assert_eq!(size(3440, 1440), Some((1720, 720)));
+            assert_eq!(size(7680, 4320), Some((1920, 1080)));
             let mut b = bufs();
             assert!(matches!(open!(639, 480, b), Err(DeskError::Screen)));
             assert!(matches!(open!(MAX_WIDTH + 1, 600, b), Err(DeskError::Screen)));
-            for (w, h) in [(MIN_WIDTH, MIN_HEIGHT), (800, 600), (1280, 720)] {
+            for (w, h) in [(MIN_WIDTH, MIN_HEIGHT), (800, 600), (1280, 720), (1366, 768), (3440, 1440), (MAX_WIDTH, MAX_HEIGHT)] {
                 let mut b = bufs();
                 let mut desk = open!(w, h, b).unwrap();
                 let area = desk.start(facts(), &mut b.screen).unwrap().unwrap();
@@ -4242,21 +4209,21 @@ pub mod desk {
         }
 
         /// Move the pointer to (`x`, `y`) from wherever it is.
-        fn to(desk: &mut Desk<'_>, x: i32, y: i32, held: &mut u8, screen: &mut [u32]) {
+        fn to(desk: &mut Desk<'_>, x: i32, y: i32, held: &mut u8, screen: &mut dyn Output) {
             let (px, py) = desk.pointer_at();
             let buttons = *held;
             desk.pointer(x - px, y - py, buttons, held, screen).unwrap();
             assert_eq!(desk.pointer_at(), (x, y));
         }
 
-        fn click(desk: &mut Desk<'_>, x: i32, y: i32, screen: &mut [u32]) {
+        fn click(desk: &mut Desk<'_>, x: i32, y: i32, screen: &mut dyn Output) {
             let mut held = 0;
             to(desk, x, y, &mut held, screen);
             desk.pointer(0, 0, 1, &mut held, screen).unwrap();
             desk.pointer(0, 0, 0, &mut held, screen).unwrap();
         }
 
-        fn alt_tab(desk: &mut Desk<'_>, screen: &mut [u32]) {
+        fn alt_tab(desk: &mut Desk<'_>, screen: &mut dyn Output) {
             for (usage, down) in [(LEFT_ALT, true), (TAB, true), (TAB, false), (LEFT_ALT, false)] {
                 let out = desk.key(usage, down, facts, screen).unwrap();
                 assert_eq!(out.ran, None);
@@ -4666,12 +4633,12 @@ pub mod desk {
             assert_eq!(desk.gpu.in_use(), 0);
         }
 
-        fn taskbar_button(desk: &mut Desk<'_>, index: i32, screen: &mut [u32]) {
+        fn taskbar_button(desk: &mut Desk<'_>, index: i32, screen: &mut dyn Output) {
             let (_, by, _, _) = desk.window(TASKBAR_ID).unwrap();
             click(desk, 4 + index * (taskbar::BUTTON_W as i32 + 4) + 20, by + 10, screen);
         }
 
-        fn frame_button(desk: &mut Desk<'_>, app: u32, from_right: i32, screen: &mut [u32]) {
+        fn frame_button(desk: &mut Desk<'_>, app: u32, from_right: i32, screen: &mut dyn Output) {
             let (fx, fy, fw, _) = desk.window(app + FRAME).unwrap();
             click(desk, fx + fw as i32 - from_right, fy + 6, screen);
         }
@@ -4804,7 +4771,7 @@ pub mod desk {
         /// Every shown frame lies in the work area, the bar at the bottom and
         /// the status bar centred, and what was painted piece by piece is
         /// what a repaint in full gives.
-        fn laid_out(desk: &mut Desk<'_>, screen: &mut [u32], width: u32, height: u32) {
+        fn laid_out(desk: &mut Desk<'_>, screen: &mut Vec<u32>, width: u32, height: u32) {
             assert_eq!((desk.width, desk.height), (width, height));
             let bar = (height - taskbar::HEIGHT) as i32;
             assert_eq!(desk.window(TASKBAR_ID), Some((0, bar, width, taskbar::HEIGHT)));
@@ -4819,7 +4786,8 @@ pub mod desk {
             }
             let (px, py) = desk.pointer_at();
             assert!((0..width as i32).contains(&px) && (0..height as i32).contains(&py));
-            let shown = (width * height) as usize;
+            let (canvas, height) = desk.canvas();
+            let shown = (canvas * height) as usize;
             let before = screen[..shown].to_vec();
             desk.desktop.damage_all();
             desk.compose(screen).unwrap();
@@ -4866,7 +4834,7 @@ pub mod desk {
             desk.set_display(1920, 1080);
             desk.start(facts(), &mut b.screen).unwrap();
             let facts = || Facts { width: 1920, height: 1080, ..facts() };
-            let run = |desk: &mut Desk<'_>, line: &[u8], screen: &mut [u32]| {
+            let run = |desk: &mut Desk<'_>, line: &[u8], screen: &mut dyn Output| {
                 let mut out = None;
                 for &c in line {
                     out = Some(desk.key(usage(c), true, facts, screen).unwrap());
@@ -4890,7 +4858,7 @@ pub mod desk {
             desk.toggle_maximize(PROGRAM_IDS[0]).unwrap();
             assert_eq!(desk.windows.size(0), Some((app_windows::MAX_W, app_windows::MAX_H)));
             desk.focus_app(TERMINAL_ID).unwrap();
-            assert_eq!(desk.grid(), (MAX_COLS, MAX_ROWS));
+            assert_eq!(desk.grid(), (319, 100));
             desk.compose(&mut b.screen).unwrap();
             run(&mut desk, b"scale 200\r", &mut b.screen);
             assert_eq!(desk.grid(), desk.fit(0));
@@ -4919,7 +4887,7 @@ pub mod desk {
         impl Screens for core::cell::RefCell<TwoScreens> {
             fn info(&self, screen: usize) -> Info {
                 let own = self.borrow();
-                Info { size: own.size[screen], offered: own.offered[screen] }
+                Info { size: own.size[screen], offered: own.offered[screen], millimetres: None }
             }
             fn set(&mut self, screen: usize, size: Option<(u32, u32)>) -> bool {
                 let own = self.get_mut();
@@ -4935,7 +4903,7 @@ pub mod desk {
             core::cell::RefCell::new(TwoScreens { size: [Some(first), second], offered, stuck: false, sets: 0 })
         }
 
-        fn say(desk: &mut Desk<'_>, line: &[u8], screen: &mut [u32]) {
+        fn say(desk: &mut Desk<'_>, line: &[u8], screen: &mut dyn Output) {
             for &c in line {
                 // The dotted i of the Turkish layout.
                 let key = if c == b'i' { 0x34 } else { usage(c) };
@@ -4955,7 +4923,7 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.set_screens(&mut screens);
             desk.start(facts(), &mut b.screen).unwrap();
-            assert_eq!(desk.canvas(), (800, 600));
+            assert_eq!(desk.canvas(), (1024, 768));
             // Busy with input since tick 400: the time to answer still
             // starts at the request.
             desk.after_processes(400, &mut b.screen).unwrap();
@@ -4976,10 +4944,10 @@ pub mod desk {
             assert!(hint(&desk).contains("in 1 s"), "{}", hint(&desk));
             assert!(!desk.files.exists(wolf_settings::FILE));
             let all = desk.after_processes(2500, &mut b.screen).unwrap().unwrap();
-            assert_eq!((all.x, all.y, all.width, all.height), (0, 0, 800, 600));
-            assert_eq!((desk.trying(), desk.canvas()), (None, (800, 600)));
+            assert_eq!((all.x, all.y, all.width, all.height), (0, 0, 1024, 768));
+            assert_eq!((desk.trying(), desk.canvas()), (None, (1024, 768)));
             assert!(hint(&desk).contains("its size from before"));
-            laid_out(&mut desk, &mut b.screen, 800, 600);
+            laid_out(&mut desk, &mut b.screen, 1024, 768);
             // Esc takes it back at once, with the scale it had to give up.
             assert!(desk.set_scale(125).unwrap());
             say(&mut desk, b"resolution 640x480\r", &mut b.screen);
@@ -5020,7 +4988,7 @@ pub mod desk {
             desk.set_screens(&mut screens);
             desk.start(facts(), &mut b.screen).unwrap();
             say(&mut desk, b"resolution 640x480\r", &mut b.screen);
-            assert_eq!((desk.trying(), desk.canvas()), (None, (800, 600)));
+            assert_eq!((desk.trying(), desk.canvas()), (None, (1024, 768)));
             assert!(hint(&desk).contains("did not take that size"));
             // Not offered, never asked for; the one shown is no change.
             say(&mut desk, b"resolution 3840x2160\rresolution 1024x768\rresolution 2 off\r", &mut b.screen);
@@ -5041,7 +5009,7 @@ pub mod desk {
             assert_eq!(desk.window(TASKBAR_ID), Some((0, 700, 1280, 20)));
             // The pointer crosses, and stops at the shorter screen's edge.
             let mut held = 0;
-            let mut go = |desk: &mut Desk<'_>, dx, dy, buttons, screen: &mut [u32]| {
+            let mut go = |desk: &mut Desk<'_>, dx, dy, buttons, screen: &mut dyn Output| {
                 desk.pointer(dx, dy, buttons, &mut held, screen).unwrap();
                 desk.pointer_at()
             };
@@ -5117,13 +5085,13 @@ pub mod desk {
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
             for _ in 0..4 { press(&mut desk, DOWN_KEY, &mut b.screen); }
-            for want in [100, 125, 150, 175, 200, 0, 100] {
+            for want in [75, 100, 125, 150, 175, 200, 0, 75] {
                 press(&mut desk, 0x4f, &mut b.screen);
                 assert_eq!(desk.scale(), want);
             }
-            assert!(set_row(&desk, 6).contains("Interface scale  100%"));
+            assert!(set_row(&desk, 6).contains("Interface scale  75%"));
             assert_eq!(desk.focused(), Some(SETTINGS_ID));
-            laid_out(&mut desk, &mut b.screen, 1920, 1080);
+            laid_out(&mut desk, &mut b.screen, 2559, 1439);
 
             // The next start uses it, unless the screen has changed.
             for (screen, open, scale, canvas) in [((3840, 2160), (1280, 720), 200, (1920, 1080)), ((800, 600), (800, 600), 0, (800, 600))] {
@@ -5323,7 +5291,7 @@ pub mod desk {
         const TERMINAL_MINIMIZE: i32 = CLOSE + 28;
 
         /// Press on WolfTerminal's grip strip and drag by (`dx`, `dy`).
-        fn grip_drag(desk: &mut Desk<'_>, steps: &[(i32, i32)], screen: &mut [u32]) {
+        fn grip_drag(desk: &mut Desk<'_>, steps: &[(i32, i32)], screen: &mut dyn Output) {
             let (fx, fy, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
             let mut held = 0;
             to(desk, fx + fw as i32 - 3, fy + fh as i32 - 2, &mut held, screen);
@@ -5357,8 +5325,8 @@ pub mod desk {
 
         #[test]
         fn maximise_fills_the_work_area_and_puts_the_terminal_back() {
-            assert_eq!((MAX_COLS, MAX_ROWS), (319, 100));
-            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40)), (1280, 720, (213, 64)), (1920, 1080, (319, 100))] {
+            assert_eq!((MAX_COLS, MAX_ROWS), (1706, 568));
+            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40)), (1280, 720, (213, 64)), (1920, 1080, (319, 100)), (MAX_WIDTH, MAX_HEIGHT, (MAX_COLS, MAX_ROWS))] {
                 let mut b = bufs();
                 let mut desk = open!(w, h, b).unwrap();
                 desk.start(facts(), &mut b.screen).unwrap();
@@ -5463,7 +5431,7 @@ pub mod desk {
         const ENTER_KEY: u16 = 0x28;
 
         /// Press and release a key; what the press did.
-        fn press(desk: &mut Desk<'_>, usage: u16, screen: &mut [u32]) -> Outcome {
+        fn press(desk: &mut Desk<'_>, usage: u16, screen: &mut dyn Output) -> Outcome {
             let out = desk.key(usage, true, facts, screen).unwrap();
             let release = desk.key(usage, false, facts, screen).unwrap();
             assert_eq!((release.ran, release.action), (None, Action::None));
@@ -5474,7 +5442,7 @@ pub mod desk {
             latin5(&desk.launcher_window.terminal().row_text(row))
         }
 
-        fn wolf_button(desk: &mut Desk<'_>, screen: &mut [u32]) {
+        fn wolf_button(desk: &mut Desk<'_>, screen: &mut dyn Output) {
             let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
             click(desk, (taskbar::start_x(bw) + 10) as i32, by + 10, screen);
         }
@@ -5673,7 +5641,7 @@ pub mod desk {
         }
 
         /// A key pressed with Left Ctrl held.
-        fn ctrl(desk: &mut Desk<'_>, usage: u16, screen: &mut [u32]) {
+        fn ctrl(desk: &mut Desk<'_>, usage: u16, screen: &mut dyn Output) {
             desk.key(0xe0, true, facts, screen).unwrap();
             press(desk, usage, screen);
             desk.key(0xe0, false, facts, screen).unwrap();
@@ -5846,7 +5814,7 @@ pub mod desk {
         }
 
         /// Type ASCII on the US layout: a-z, digits, space, `/`, `.`, Enter.
-        fn type_us(desk: &mut Desk<'_>, text: &str, screen: &mut [u32]) {
+        fn type_us(desk: &mut Desk<'_>, text: &str, screen: &mut dyn Output) {
             for c in text.bytes() {
                 let code = match c {
                     b'1'..=b'9' => 0x1e + u16::from(c - b'1'),
@@ -5995,7 +5963,7 @@ pub mod desk {
         }
 
         /// A key pressed with a modifier held.
-        fn with(desk: &mut Desk<'_>, modifier: u16, usage: u16, screen: &mut [u32]) {
+        fn with(desk: &mut Desk<'_>, modifier: u16, usage: u16, screen: &mut dyn Output) {
             desk.key(modifier, true, facts, screen).unwrap();
             press(desk, usage, screen);
             desk.key(modifier, false, facts, screen).unwrap();
