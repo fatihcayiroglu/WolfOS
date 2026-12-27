@@ -171,6 +171,8 @@ pub const SYS_AFFINITY_SET: u64 = 61;
 pub const SYS_CPU: u64 = 62;
 /// Seconds since 1970, in UTC or, with 1, local time (ADR-0433).
 pub const SYS_TIME: u64 = 73;
+/// No such device: TIME's answer without a clock.
+const ENODEV: u64 = (-19i64) as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -2321,7 +2323,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             registers.rax = match (arg0, arg1, wall()) {
                 (0, 0, Some(now)) => now,
                 (1, 0, Some(now)) => civil_time::local(now, ZONE.load(Ordering::Relaxed) as i16),
-                (0 | 1, 0, None) => app_files::ENODEV,
+                (0 | 1, 0, None) => ENODEV,
                 _ => user_syscall_abi::EINVAL,
             };
             return None;

@@ -50,8 +50,6 @@ pub const MAX_PATH: usize = wolfos_model::vfs_path::WOLF_PATH_BYTES + 1;
 pub const MAX_READ: usize = 256;
 
 pub const ENOENT: u64 = (-2i64) as u64;
-/// No such device: here, no clock (ADR-0433).
-pub const ENODEV: u64 = (-19i64) as u64;
 pub const EIO: u64 = (-5i64) as u64;
 pub const EBADF: u64 = (-9i64) as u64;
 pub const ENOMEM: u64 = (-12i64) as u64;
