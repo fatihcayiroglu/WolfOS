@@ -11,6 +11,7 @@ use wolfos_model::display_viewport::{Area as PixelArea, Viewport};
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot;
+use wolfos_model::typeset::Typesetter;
 
 use crate::compositor::Changes;
 use crate::desktop_cursor::{self as cursor, Arrow};
@@ -30,6 +31,7 @@ struct Memory {
     samples: [u16; paint::SAMPLES],
     pool: [u8; paint::POOL],
     arrows: [Arrow; SCREENS],
+    type_setter: Typesetter,
 }
 
 static mut MEMORY: Memory = Memory {
@@ -38,6 +40,7 @@ static mut MEMORY: Memory = Memory {
     samples: [0; paint::SAMPLES],
     pool: [0; paint::POOL],
     arrows: [const { Arrow::new() }; SCREENS],
+    type_setter: Typesetter::new(),
 };
 
 /// One screen: where its pixels go and which part of the canvas it shows.
@@ -77,10 +80,15 @@ impl desk::Output for Shown<'_> {
 }
 
 impl<'a> Shown<'a> {
-    /// Nothing is shown until the desk says what to. Called once.
-    pub fn new(adapters: &'a RefCell<Adapters>) -> Self {
+    /// Nothing is shown until the desk says what to. Called once. `fonts`
+    /// are for the characters without a design of WolfOS's own.
+    pub fn new(adapters: &'a RefCell<Adapters>, fonts: Option<&'static [u8]>) -> Self {
         // SAFETY: boot CPU only, called once; nothing else names MEMORY.
         let memory = unsafe { &mut *(&raw mut MEMORY) };
+        let mut glyphs = Glyphs::new(&mut memory.slots, &mut memory.samples, &mut memory.pool);
+        let count = fonts.map_or(0, |file| memory.type_setter.load(file));
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_FONTS count={count} bytes={}\n", fonts.map_or(0, <[u8]>::len)));
+        glyphs.type_setter = Some(&mut memory.type_setter);
         Self {
             adapters,
             outputs: [None; SCREENS],
@@ -88,7 +96,7 @@ impl<'a> Shown<'a> {
             pointer: (0, 0),
             arrow: false,
             tile: &mut memory.tile,
-            glyphs: Glyphs::new(&mut memory.slots, &mut memory.samples, &mut memory.pool),
+            glyphs,
             arrows: &mut memory.arrows,
         }
     }

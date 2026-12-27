@@ -108,6 +108,7 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State
     painter.fill(0, 0, width, 1, TOP_EDGE);
     for (index, &(label, state)) in buttons.iter().enumerate() {
         let c = colours(state);
+        let look = (c.text, c.button);
         let x = button_x(index) as i32;
         painter.fill(x, BUTTON_Y as i32, BUTTON_W, BUTTON_H, c.button);
         if state == State::Closed {
@@ -116,18 +117,17 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State
         let (x, y) = (x + TEXT_DX as i32, TEXT_Y as i32);
         if state == State::Minimized {
             let room = LABEL.saturating_sub(2);
-            let shown = label.len().min(room);
-            text(painter, x, y, b"[", 1, c.text);
-            text(painter, x + 6, y, label, room, c.text);
-            text(painter, x + 6 * (shown as i32 + 1), y, b"]", 1, c.text);
+            text(painter, x, y, b"[", 1, look);
+            let shown = text(painter, x + 6, y, label, room, look);
+            text(painter, x + 6 * (shown as i32 + 1), y, b"]", 1, look);
         } else {
-            text(painter, x, y, label, LABEL, c.text);
+            text(painter, x, y, label, LABEL, look);
         }
     }
     let c = colours(if open { State::Focused } else { State::Open });
     let x = start_x(width) as i32;
     painter.fill(x, BUTTON_Y as i32, START_W, BUTTON_H, c.button);
-    text(painter, x + (START_W as i32 - 4 * 6) / 2, TEXT_Y as i32, b"Wolf", 4, c.text);
+    text(painter, x + (START_W as i32 - 4 * 6) / 2, TEXT_Y as i32, b"Wolf", 4, (c.text, c.button));
     Some(())
 }
 

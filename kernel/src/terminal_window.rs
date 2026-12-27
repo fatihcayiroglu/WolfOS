@@ -73,9 +73,10 @@ use terminal_render::{PALETTE, Target};
 #[cfg(any(test, wolfos_desktop))]
 use wolfos_model::paint::Painter;
 
-pub struct TerminalWindow<const COLS: usize, const ROWS: usize> {
+/// `NAMES`: as for a [`Terminal`].
+pub struct TerminalWindow<const COLS: usize, const ROWS: usize, const NAMES: usize = { terminal::CLUSTERS }> {
     id: u32,
-    term: Terminal<COLS, ROWS>,
+    term: Terminal<COLS, ROWS, NAMES>,
     renderer: Renderer,
     keys: Keymap,
     /// It has no pixels of its own, as in the desktop; the flavors' have.
@@ -90,7 +91,7 @@ fn part(width: u32, rows: terminal::Rows) -> Option<gfx_raster::Rect> {
     Some(gfx_raster::Rect { x: 0, y, width, height: ((last + 1) * CELL_H) as u32 - y })
 }
 
-impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
+impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<COLS, ROWS, NAMES> {
     pub const WIDTH: u32 = (COLS * CELL_W) as u32;
     pub const HEIGHT: u32 = (ROWS * CELL_H) as u32;
     /// Pixels the window's buffer must hold.
@@ -135,7 +136,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         // SAFETY: `p` is valid for writes, `MaybeUninit` has its content's
         // layout, and every field are written.
         unsafe {
-            Terminal::place(&mut *(&raw mut (*p).term).cast::<MaybeUninit<Terminal<COLS, ROWS>>>());
+            Terminal::place(&mut *(&raw mut (*p).term).cast::<MaybeUninit<Terminal<COLS, ROWS, NAMES>>>());
             (&raw mut (*p).id).write(0);
             (&raw mut (*p).renderer).write(Renderer::new());
             (&raw mut (*p).keys).write(Keymap::new(layout));
@@ -199,7 +200,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
     }
 
     #[cfg(test)]
-    pub fn terminal(&self) -> &Terminal<COLS, ROWS> {
+    pub fn terminal(&self) -> &Terminal<COLS, ROWS, NAMES> {
         &self.term
     }
 
@@ -775,16 +776,18 @@ pub mod desk {
     pub const MIN_COLS: usize = 20;
     pub const MIN_ROWS: usize = 5;
     pub type Term = TerminalWindow<MAX_COLS, MAX_ROWS>;
-    pub type Status = TerminalWindow<COLS, 2>;
+    /// Clusters for the windows that show little but WolfOS's own words.
+    const FEW: usize = 16;
+    pub type Status = TerminalWindow<COLS, 2, FEW>;
     pub const MONITOR_COLS: usize = 34;
     pub const MONITOR_ROWS: usize = 17;
     /// Processes WolfMonitor lists, one a row.
     const MONITOR_PROCS: usize = 4;
-    pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
+    pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS, FEW>;
     pub const SETTINGS_COLS: usize = 40;
     pub const SETTINGS_ROWS: usize = 14;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
-    pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }>;
+    pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }, FEW>;
     const SETTINGS_FRAME: (u32, u32) = window_frame::outer(SettingsWindow::WIDTH, SettingsWindow::HEIGHT);
     pub const FILES_COLS: usize = 50;
     pub const FILES_ROWS: usize = 16;
@@ -905,6 +908,7 @@ pub mod desk {
         pub terminal_window: &'a mut Term,
         /// WolfFiles' volume and browser, started by the caller.
         pub wolf_files: &'a mut Files<'static>,
+        pub files_window: &'a mut FilesWindow,
         pub editor_window: &'a mut EditorWindow,
         pub wolf_editor: &'a mut Editor,
         /// The programs' windows, `PROGRAM_PIXELS` each (ADR-0349).
@@ -946,7 +950,7 @@ pub mod desk {
         term: &'a mut Term,
         monitor: Monitor,
         settings_window: &'a mut SettingsWindow,
-        files_window: FilesWindow,
+        files_window: &'a mut FilesWindow,
         files: &'a mut Files<'static>,
         /// Files read in WolfFiles so far, and the last one's size.
         opened: (u64, usize),
@@ -1384,6 +1388,7 @@ pub mod desk {
                 settings_window,
                 terminal_window,
                 wolf_files,
+                files_window,
                 editor_window,
                 wolf_editor,
                 programs,
@@ -1435,7 +1440,6 @@ pub mod desk {
             let (fw, fh) = FILES_FRAME;
             let (fx, fy) = (MARGIN as i32, (BELOW_STATUS + work - fh - MARGIN) as i32);
             desktop.add_painted(FILES_ID + FRAME, fx, fy, fw, fh)?;
-            let mut files_window = FilesWindow::small(Layout::Us);
             files_window.open_painted(&mut desktop, FILES_ID, fx + OFFSET.0, fy + OFFSET.1, (FILES_COLS, FILES_ROWS))?;
             desktop.set_hidden(FILES_ID + FRAME, true)?;
             desktop.set_hidden(FILES_ID, true)?;
@@ -2004,12 +2008,12 @@ pub mod desk {
         }
 
         #[cfg(test)]
-        pub fn status(&self) -> &super::terminal::Terminal<COLS, 2> {
+        pub fn status(&self) -> &super::terminal::Terminal<COLS, 2, FEW> {
             self.status.terminal()
         }
 
         #[cfg(test)]
-        pub fn monitor(&self) -> &super::terminal::Terminal<MONITOR_COLS, MONITOR_ROWS> {
+        pub fn monitor(&self) -> &super::terminal::Terminal<MONITOR_COLS, MONITOR_ROWS, FEW> {
             self.monitor.terminal()
         }
 
@@ -3928,6 +3932,7 @@ pub mod desk {
             settings_window: Box<SettingsWindow>,
             terminal_window: Box<Term>,
             wolf_files: Box<Files<'static>>,
+            files_window: Box<FilesWindow>,
             editor_window: Box<EditorWindow>,
             wolf_editor: Box<Editor>,
             programs: [Vec<u32>; app_windows::SLOTS],
@@ -3943,6 +3948,7 @@ pub mod desk {
                 settings_window: closed(Layout::Us),
                 terminal_window: closed(Layout::TurkishQ),
                 wolf_files: Box::new(Files::start(Box::leak(vec![0u8; wolf_files::RAM_BYTES].into_boxed_slice()))),
+                files_window: closed(Layout::Us),
                 editor_window: closed(Layout::TurkishQ),
                 wolf_editor: Box::new(Editor::new()),
                 programs: core::array::from_fn(|_| vec![0; PROGRAM_PIXELS]),
@@ -3964,6 +3970,7 @@ pub mod desk {
                         settings_window: &mut $b.settings_window,
                         terminal_window: &mut $b.terminal_window,
                         wolf_files: &mut $b.wolf_files,
+                        files_window: &mut $b.files_window,
                         editor_window: &mut $b.editor_window,
                         wolf_editor: &mut $b.wolf_editor,
                         programs: {

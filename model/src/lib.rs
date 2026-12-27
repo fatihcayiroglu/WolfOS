@@ -44,6 +44,7 @@ pub mod bidi;
 pub mod font;
 pub mod ot_layout;
 pub mod shape;
+pub mod typeset;
 pub mod unicode_tables;
 pub mod unicode_text;
 pub mod screen_modes;

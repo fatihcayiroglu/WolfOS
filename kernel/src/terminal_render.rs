@@ -440,9 +440,9 @@ impl Renderer {
 
     /// Draw every row that changed since the last frame.
     #[cfg(not(wolfos_desktop))]
-    pub fn frame<const COLS: usize, const ROWS: usize>(
+    pub fn frame<const COLS: usize, const ROWS: usize, const NAMES: usize>(
         &mut self,
-        term: &mut Terminal<COLS, ROWS>,
+        term: &mut Terminal<COLS, ROWS, NAMES>,
         target: &mut Target<'_>,
     ) -> Result<Frame, Error> {
         let (cols, rows_used) = term.size();
@@ -468,7 +468,7 @@ impl Renderer {
 
     /// The rows that look different since the last call; they count as
     /// drawn from now on.
-    pub fn changes<const COLS: usize, const ROWS: usize>(&mut self, term: &mut Terminal<COLS, ROWS>) -> Rows {
+    pub fn changes<const COLS: usize, const ROWS: usize, const NAMES: usize>(&mut self, term: &mut Terminal<COLS, ROWS, NAMES>) -> Rows {
         let cursor = term.cursor_visible().then(|| term.cursor());
         let mut rows = term.take_dirty();
         if self.drawn_cursor != cursor {
@@ -520,8 +520,8 @@ fn colours_on(cell: Cell, cursor: bool, ground: u32) -> (u32, u32) {
 /// `CELL_W` x `CELL_H` units (ADR-0445). At 100% this is what
 /// [`Renderer::frame`] draws, on `ground` where that is black.
 #[cfg(any(test, wolfos_desktop))]
-pub fn paint<const COLS: usize, const ROWS: usize>(
-    term: &Terminal<COLS, ROWS>,
+pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
+    term: &Terminal<COLS, ROWS, NAMES>,
     cursor: Option<(usize, usize)>,
     ground: u32,
     painter: &mut wolfos_model::paint::Painter<'_, '_>,
@@ -533,6 +533,13 @@ pub fn paint<const COLS: usize, const ROWS: usize>(
     for row in rows.start..rows.end.min(all_rows) {
         let look = |col: usize| colours_on(term.cell(row, col), cursor == Some((row, col)), ground);
         let y = (row * CELL_H) as i32;
+        // A line with anything the designs here don't have is set as a whole.
+        if (0..all_cols).any(|col| needs_type(term, term.cell(row, col))) && let Some(setter) = painter.take_typesetter() {
+            set_line(term, row, look, setter);
+            setter.draw(painter, 0, y, |painter, x, ch, fg| paint_glyph(painter, x, y, &unicode_glyph(ch), fg));
+            painter.put_typesetter(setter);
+            continue;
+        }
         // Backgrounds first, in runs of one colour.
         let mut from = cols.start;
         while from < cols.end {
@@ -553,6 +560,42 @@ pub fn paint<const COLS: usize, const ROWS: usize>(
             }
         }
     }
+}
+
+/// Whether there is a design of a character here.
+#[cfg(any(test, wolfos_desktop))]
+pub fn has_glyph(ch: char) -> bool {
+    unicode_glyph(ch) != MISSING
+}
+
+/// Whether a cell shows as it should only by a font and in its line.
+#[cfg(any(test, wolfos_desktop))]
+fn needs_type<const COLS: usize, const ROWS: usize, const NAMES: usize>(term: &Terminal<COLS, ROWS, NAMES>, cell: Cell) -> bool {
+    let ch = cell.ch();
+    ch > '~' && ch != terminal::WIDE_TAIL && (term.is_cluster(cell) || !has_glyph(ch))
+}
+
+/// Give the clusters of a row to `setter`, in the order they are read.
+#[cfg(any(test, wolfos_desktop))]
+fn set_line<const COLS: usize, const ROWS: usize, const NAMES: usize>(
+    term: &Terminal<COLS, ROWS, NAMES>, row: usize, look: impl Fn(usize) -> (u32, u32), setter: &mut wolfos_model::typeset::Typesetter,
+) {
+    let (cols, _) = term.size();
+    let mut all = ['\0'; terminal::CLUSTER];
+    setter.begin();
+    let mut col = 0;
+    while col < cols {
+        let cell = term.cell(row, col);
+        let count = term.cluster(cell, &mut all);
+        let cells = 1 + usize::from(col + 1 < cols && term.cell(row, col + 1).ch() == terminal::WIDE_TAIL && !term.is_cluster(term.cell(row, col + 1)));
+        let (fg, bg) = look(col);
+        let designed = count == 1 && has_glyph(all[0]);
+        if !setter.push(&all[..count], cells as u8, designed, (fg, bg, cell.attrs() & UNDERLINE != 0)) {
+            break;
+        }
+        col += cells;
+    }
+    setter.arrange();
 }
 
 /// Draw one glyph's strokes in the cell at (`x`, `y`) of the window.

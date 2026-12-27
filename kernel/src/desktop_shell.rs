@@ -22,15 +22,10 @@ mod shell_command;
 use crate::shell_command;
 use shell_command::Command;
 use wolfos_model::screen_modes;
+use wolfos_model::unicode_text;
 use wolfos_model::system_disk::Slot;
 use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
 use wolfos_model::display_viewport::{self, Viewport};
-
-#[cfg(test)]
-#[path = "unicode_width.rs"]
-mod unicode_width;
-#[cfg(not(test))]
-use crate::unicode_width;
 
 /// Longest line the shell keeps, in bytes.
 pub const LINE: usize = 64;
@@ -1845,54 +1840,24 @@ impl Shell {
         }
     }
 
-    /// The start of the character before the cursor, with the combining
-    /// marks after it: one step for what shows as one letter.
+    /// The line's text. Every editing position is between characters.
+    fn typed(&self) -> &str {
+        core::str::from_utf8(&self.line[..self.len]).unwrap_or("")
+    }
+
+    /// Where what shows as one letter before the cursor begins.
     fn previous_boundary(&self) -> usize {
-        let mut cut = self.cursor;
-        loop {
-            while cut > 0 {
-                cut -= 1;
-                if self.line[cut] & 0xc0 != 0x80 {
-                    break;
-                }
-            }
-            if cut == 0 || !self.mark_at(cut) {
-                return cut;
-            }
-        }
+        unicode_text::previous_cluster(self.typed(), self.cursor)
     }
 
-    /// The end of the character at the cursor, its combining marks included.
+    /// Where what shows as one letter at the cursor ends.
     fn next_boundary(&self) -> usize {
-        let mut end = self.cursor;
-        loop {
-            if end < self.len {
-                end += 1;
-                while end < self.len && self.line[end] & 0xc0 == 0x80 {
-                    end += 1;
-                }
-            }
-            if end >= self.len || !self.mark_at(end) {
-                return end;
-            }
-        }
+        unicode_text::next_cluster(self.typed(), self.cursor).min(self.len)
     }
 
-    /// Whether a combining mark starts at byte `at` of the line.
-    fn mark_at(&self, at: usize) -> bool {
-        let end = (at + 4).min(self.len);
-        let text = match core::str::from_utf8(&self.line[at..end]) {
-            Ok(text) => text,
-            Err(error) => core::str::from_utf8(&self.line[at..at + error.valid_up_to()]).unwrap_or(""),
-        };
-        text.chars().next().is_some_and(unicode_width::is_combining)
-    }
-
-    fn cells(bytes: &[u8]) -> usize {
-        // Cells as WolfTerminal counts them (ADR-0338): none for a
-        // combining mark, two for a wide character. All editing positions
-        // are code point boundaries.
-        core::str::from_utf8(bytes).map_or(0, |text| text.chars().map(unicode_width::width).sum())
+    /// Cells before position `at`, as WolfTerminal counts them (ADR-0449).
+    fn cells_to(&self, at: usize) -> usize {
+        self.typed().get(..at).map_or(0, unicode_text::text_width)
     }
 
     fn shift_cursor(reply: &mut Reply, count: usize, direction: &[u8]) {
@@ -1905,9 +1870,9 @@ impl Shell {
 
     fn move_to(&mut self, pos: usize, reply: &mut Reply) {
         if pos < self.cursor {
-            Self::shift_cursor(reply, Self::cells(&self.line[pos..self.cursor]), b"D");
+            Self::shift_cursor(reply, self.cells_to(self.cursor) - self.cells_to(pos), b"D");
         } else if pos > self.cursor {
-            Self::shift_cursor(reply, Self::cells(&self.line[self.cursor..pos]), b"C");
+            Self::shift_cursor(reply, self.cells_to(pos) - self.cells_to(self.cursor), b"C");
         }
         self.cursor = pos;
     }
@@ -1919,7 +1884,7 @@ impl Shell {
         if erase_tail {
             reply.put(b"\x1b[K");
         }
-        Self::shift_cursor(reply, Self::cells(&self.line[self.cursor..self.len]), b"D");
+        Self::shift_cursor(reply, self.cells_to(self.len) - self.cells_to(self.cursor), b"D");
     }
 
     fn insert(&mut self, bytes: &[u8], reply: &mut Reply) {
@@ -1948,10 +1913,11 @@ impl Shell {
         }
         let at_end = self.cursor == self.len;
         let cut = self.previous_boundary();
+        let one = self.cells_to(self.cursor) == self.cells_to(cut) + 1;
         self.line.copy_within(self.cursor..self.len, cut);
         self.len -= self.cursor - cut;
         self.cursor = cut;
-        if at_end {
+        if at_end && one {
             reply.put(b"\x08 \x08");
         } else {
             self.redraw(reply, true);
@@ -2210,9 +2176,13 @@ impl Shell {
                     "Greek: Ελληνικά\r\n",
                     "Cyrillic: Привет, Україна\r\n",
                     "Latin: İstanbul, français, Español\r\n",
-                    "Unsupported glyphs: 漢 😀\r\n",
+                    "Han, kana, Hangul: 漢字 かな カナ 한국어\r\n",
+                    "Arabic: السلام عليكم\r\n",
+                    "Hebrew: שָׁלוֹם עולם\r\n",
+                    "Devanagari: नमस्ते हिन्दी\r\n",
+                    "Thai: สวัสดี\r\n",
+                    "No glyph: \u{13000}\r\n",
                 ).as_bytes());
-                reply.put(b"Wide characters take two cells; no CJK glyphs or shaping yet.\r\n");
                 return;
             }
             b"layout tr" if !self.overflow => {
@@ -2499,7 +2469,8 @@ mod tests {
         assert!(text(&reply).contains("ΩЖяπ€ → ✓\r\n"));
         assert!(text(&reply).contains("Ελληνικά"));
         assert!(text(&reply).contains("Привет, Україна"));
-        assert!(text(&reply).contains("Unsupported glyphs: 漢 😀"));
+        assert!(text(&reply).contains("한국어"));
+        assert!(text(&reply).contains("No glyph: \u{13000}"));
         assert!(!reply.truncated());
     }
 

@@ -17,6 +17,7 @@ pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
 pub use wolffs::Error;
 use wolffs::{Entry, IoError, NAME_BYTES};
+use wolfos_model::unicode_text;
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::system_disk::{self, Slot};
 
@@ -605,7 +606,7 @@ impl<'a> Files<'a> {
         if medium.slot.is_some() {
             return Err(SystemError::FromDisk);
         }
-        system_disk::update(&mut Whole(*disk), medium.files.kernel).map_err(SystemError::Disk)
+        system_disk::update(&mut Whole(*disk), medium.files.kernel, medium.files.fonts).map_err(SystemError::Disk)
     }
 
     /// Start the installed disk's previous kernel from now on.
@@ -1282,11 +1283,11 @@ impl<'a> Files<'a> {
             w.put(if selected { b"\x1b[7m > " } else { b"   " })?;
             let name = entry.name().as_bytes();
             let width = cols.saturating_sub(14).min(NAME_BYTES + 1);
-            w.fit(name, width)?;
+            let shown = w.fit(name, width)?;
             if entry.is_dir() {
                 w.put(b"/")?;
             }
-            let used = 3 + name.len().min(width) + usize::from(entry.is_dir());
+            let used = 3 + shown + usize::from(entry.is_dir());
             for _ in used..cols.saturating_sub(10) {
                 w.put(b" ")?;
             }
@@ -1318,8 +1319,12 @@ impl<'a> Files<'a> {
             };
             w.put(lead)?;
             let room = cols.saturating_sub(lead.len() + 1);
-            let text = &prompt.text[prompt.len.saturating_sub(room)..prompt.len];
-            w.fit(text, room)?;
+            // The end of a long one, from a whole letter on.
+            let mut text = prompt.as_str();
+            while unicode_text::text_width(text) > room {
+                text = &text[unicode_text::next_cluster(text, 0)..];
+            }
+            w.fit(text.as_bytes(), room)?;
             return w.put(b"_\x1b[m");
         }
         if self.note == Note::Properties {
@@ -1379,9 +1384,7 @@ impl<'a> Files<'a> {
         w.put(b";1H\x1b[2K\x1b[7m")?;
         let mut left = cols;
         for part in [lead, held.as_ref().map_or(&b""[..], |h| h.name().as_bytes()), tail] {
-            let take = part.len().min(left);
-            w.fit(&part[..take], take)?;
-            left -= take;
+            left -= w.fit(part, left)?;
         }
         w.put(b"\x1b[m")
     }
@@ -1468,12 +1471,29 @@ impl Writer<'_> {
         Some(())
     }
 
-    /// Up to `width` bytes, printable ASCII only.
-    fn fit(&mut self, bytes: &[u8], width: usize) -> Option<()> {
-        for &b in bytes.iter().take(width) {
-            self.put(&[if (0x20..0x7f).contains(&b) { b } else { b'?' }])?;
+    /// As much of `bytes`, as text, as `width` cells hold; the cells it takes.
+    fn fit(&mut self, bytes: &[u8], width: usize) -> Option<usize> {
+        let mut clusters = unicode_text::Clusters::new();
+        let mut used = 0;
+        // The cluster at hand goes back out if it grows past the room.
+        let (mut from, mut cells, mut chars) = (self.n, 0, 0);
+        for ch in unicode_text::shown(bytes) {
+            if clusters.begins(ch) {
+                (from, chars) = (self.n, 0);
+                used += cells;
+                cells = 0;
+            }
+            if chars < unicode_text::CLUSTER {
+                cells = (cells + unicode_text::width(ch)).min(2);
+                chars += 1;
+            }
+            if used + cells > width {
+                self.n = from;
+                return Some(used);
+            }
+            self.put(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
         }
-        Some(())
+        Some(used + cells)
     }
 
     fn number(&mut self, mut value: u64) -> Option<()> {
@@ -2090,7 +2110,7 @@ mod tests {
         stages[510..512].copy_from_slice(&[0x55, 0xaa]);
         let stages: &'static [u8] = stages.leak();
         let medium = |kernel: &'static [u8], slot| Medium {
-            files: system_disk::Files { kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ" },
+            files: system_disk::Files { kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ", fonts: b"fonts" },
             slot,
             seed: [3; 16],
         };

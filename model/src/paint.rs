@@ -10,6 +10,8 @@
 //! drawn point by point; at any other size the points become the joints of
 //! strokes, whose edges are smoothed ([`Glyphs`]). Whole numbers only.
 
+use crate::font::{Filler, Font, Scale};
+use crate::typeset::Typesetter;
 use crate::display_viewport::{Area, Viewport};
 
 /// How one screen shows its part of the canvas.
@@ -99,13 +101,15 @@ pub struct Glyphs<'a> {
     /// Sixteen samples of each pixel of the pattern being worked out.
     samples: &'a mut [u16],
     pool: &'a mut [u8],
+    /// The fonts, for characters the patterns have no design of (ADR-0449).
+    pub type_setter: Option<&'a mut Typesetter>,
 }
 
 impl<'a> Glyphs<'a> {
     /// In the caller's memory: `SLOTS`, `SAMPLES` and `POOL` long.
     pub fn new(slots: &'a mut [Option<Slot>], samples: &'a mut [u16], pool: &'a mut [u8]) -> Self {
         slots.fill(None);
-        Self { slots, count: 0, used: 0, samples, pool }
+        Self { slots, count: 0, used: 0, samples, pool, type_setter: None }
     }
 
     /// How much of each of `width` x `height` pixels the pattern covers, in
@@ -124,6 +128,18 @@ impl<'a> Glyphs<'a> {
             shape: (pattern.cols, pattern.pitch.0, pattern.pitch.1),
             size: (width as u16, height as u16),
         };
+        self.kept(key, |samples, mask| {
+            smooth(pattern, width, height, &mut samples[..size]);
+            for (out, samples) in mask.iter_mut().zip(samples) {
+                *out = (samples.count_ones() * 255 / 16) as u8;
+            }
+        })
+    }
+
+    /// The mask of `key`, made if it is not there. Its size is at most
+    /// [`SAMPLES`] pixels, and not none.
+    fn kept(&mut self, key: Key, make: impl FnOnce(&mut [u16], &mut [u8])) -> Option<&[u8]> {
+        let size = usize::from(key.size.0) * usize::from(key.size.1);
         let mut at = self.place(&key);
         if self.slots[at].is_none() {
             if self.used + size > self.pool.len() || self.count >= self.slots.len() * 3 / 4 {
@@ -132,10 +148,7 @@ impl<'a> Glyphs<'a> {
                 at = self.place(&key);
             }
             let from = self.used;
-            smooth(pattern, width, height, &mut self.samples[..size]);
-            for (out, samples) in self.pool[from..from + size].iter_mut().zip(&*self.samples) {
-                *out = (samples.count_ones() * 255 / 16) as u8;
-            }
+            make(self.samples, &mut self.pool[from..from + size]);
             self.slots[at] = Some(Slot { key, at: from as u32 });
             self.used += size;
             self.count += 1;
@@ -421,17 +434,63 @@ impl<'a, 'g> Painter<'a, 'g> {
             return;
         }
         let Some(mask) = self.glyphs.mask(pattern, w, h) else { return };
-        for row in part.y0..part.y1 {
-            let from = (row - top) as usize * w as usize + (part.x0 - left) as usize;
-            let at = first(row);
-            for (pixel, &cover) in self.pixels[at..at + count].iter_mut().zip(&mask[from..from + count]) {
-                match cover {
-                    0 => {}
-                    255 => *pixel = colour,
-                    _ => *pixel = mix(colour, *pixel, u32::from(cover)),
-                }
-            }
+        cover(self.pixels, tile_width, self.tile, (left, top, w), part, mask, colour);
+    }
+
+    /// The typesetter, to draw with here, if there is one. It goes back with
+    /// [`Self::put_typesetter`].
+    pub fn take_typesetter(&mut self) -> Option<&'g mut Typesetter> {
+        self.glyphs.type_setter.take()
+    }
+
+    pub fn put_typesetter(&mut self, setter: &'g mut Typesetter) {
+        self.glyphs.type_setter = Some(setter);
+    }
+
+    /// Pixels of a unit, in 256ths, and where a place in the window is, in
+    /// 256ths of a pixel across and pixels down.
+    pub(crate) fn fine(&self, x: i32, y: i32) -> (i32, (i32, i32)) {
+        let percent = i32::from(self.map.view.percent());
+        (percent * 256 / 100, (self.map.x(self.origin.0 + x) * 256, self.map.y(self.origin.1 + y)))
+    }
+
+    /// Whether the tile shows any of these rows of pixels.
+    pub(crate) fn shows(&self, top: i32, bottom: i32) -> bool {
+        !self.clip.empty() && top < self.clip.y1 && bottom > self.clip.y0
+    }
+
+    /// Draw a glyph's outline, its origin at `x` (in 256ths of a pixel) and
+    /// `y`, only in the rows from `rows.0` to before `rows.1`.
+    pub(crate) fn outline_glyph(
+        &mut self, font: (u8, &Font<'_>), glyph: u16, scale: Scale, (x, y): (i32, i32), rows: (i32, i32),
+        cells: &mut [i32], colour: u32,
+    ) {
+        let Some(bounds) = font.1.bounds(glyph) else { return };
+        // On a quarter of a pixel, so that joined letters meet.
+        let x = x + 32;
+        let scale = Scale { shift: (x.rem_euclid(256) / 64 * 64) as u8, ..scale };
+        let area = scale.pixels(bounds);
+        let (left, top) = (x.div_euclid(256) + area.0, y + area.1);
+        let part = Span { x0: left, y0: top.max(rows.0), x1: left + area.2 as i32, y1: (top + area.3 as i32).min(rows.1) }.within(self.clip);
+        if part.empty() || area.2 as usize * area.3 as usize > SAMPLES.min(self.glyphs.pool.len()) || area.2.max(area.3) > 1 << 12 {
+            return;
         }
+        let key = Key {
+            points: u128::from(glyph) << 80 | u128::from(scale.across) << 48 | u128::from(scale.down) << 16 | u128::from(scale.shift),
+            shape: (0xff, font.0, 0),
+            size: (area.2 as u16, area.3 as u16),
+        };
+        let made = self.glyphs.kept(key, |_, mask| {
+            mask.fill(0);
+            if let Some(mut filler) = Filler::new(cells, area, scale) {
+                // A damaged outline shows as far as it goes.
+                let _ = font.1.draw(glyph, &mut filler);
+                filler.finish(mask);
+            }
+        });
+        let Some(mask) = made else { return };
+        let tile_width = (self.tile.x1 - self.tile.x0) as usize;
+        cover(self.pixels, tile_width, self.tile, (left, top, area.2), part, mask, colour);
     }
 
     /// Show an image of `width` x `height` pixels in as many units, from the
@@ -467,6 +526,23 @@ impl<'a, 'g> Painter<'a, 'g> {
             for (at, pixel) in self.row_mut(row, part.x0, part.x1).iter_mut().enumerate() {
                 let (x0, x1) = shows(part.x0 - whole.x0 + at as i32, whole.x1 - whole.x0, width);
                 *pixel = average(texels, width, (x0, x1), (y0, y1));
+            }
+        }
+    }
+}
+
+/// Draw the `part` of a mask at (`left`, `top`), `width` pixels wide, that a
+/// tile shows.
+fn cover(pixels: &mut [u32], tile_width: usize, tile: Span, (left, top, width): (i32, i32, u32), part: Span, mask: &[u8], colour: u32) {
+    let count = (part.x1 - part.x0) as usize;
+    for row in part.y0..part.y1 {
+        let from = (row - top) as usize * width as usize + (part.x0 - left) as usize;
+        let at = (row - tile.y0) as usize * tile_width + (part.x0 - tile.x0) as usize;
+        for (pixel, &cover) in pixels[at..at + count].iter_mut().zip(&mask[from..from + count]) {
+            match cover {
+                0 => {}
+                255 => *pixel = colour,
+                _ => *pixel = mix(colour, *pixel, u32::from(cover)),
             }
         }
     }

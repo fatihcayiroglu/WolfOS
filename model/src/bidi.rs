@@ -65,6 +65,10 @@ pub struct Unit {
     pair: u16,
 }
 
+impl Unit {
+    pub const NONE: Self = Self { class: 0, was: 0, pair: 0 };
+}
+
 const fn isolate(class: u8) -> bool {
     matches!(class, LRI | RLI | FSI)
 }

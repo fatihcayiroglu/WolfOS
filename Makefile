@@ -404,6 +404,7 @@ iso: limine/limine kernel
 	mkdir -p $(OUT)/iso-root-$(FLAVOR)/boot/limine $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT
 	cp $(OUT)/wolfos-kernel-$(FLAVOR) $(OUT)/iso-root-$(FLAVOR)/boot/wolfos-kernel
 	cp boot/limine.conf $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine.conf
+	if grep -q wolf-fonts.ttc $(OUT)/wolfos-kernel-$(FLAVOR); then cp boot/wolf-fonts.ttc $(OUT)/iso-root-$(FLAVOR)/boot/; fi
 	cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin $(OUT)/iso-root-$(FLAVOR)/boot/limine/
 	cp limine/BOOTX64.EFI $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT/
 	python3 scripts/limine_bios_stages.py limine/limine-bios-hdd.h $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine-bios-hdd.bin
@@ -1516,7 +1517,7 @@ test:
 	$(OUT)/prefixed_lines_tests
 	rustc --edition=2024 --test kernel/src/display_scale.rs -o $(OUT)/display_scale_tests
 	$(OUT)/display_scale_tests
-	rustc --edition=2024 --test kernel/src/terminal.rs -o $(OUT)/terminal_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal.rs -o $(OUT)/terminal_tests
 	$(OUT)/terminal_tests
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_render.rs -o $(OUT)/terminal_render_tests
 	$(OUT)/terminal_render_tests --skip terminal::
@@ -1548,7 +1549,7 @@ test:
 	$(OUT)/launcher_tests
 	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
 	$(OUT)/wolf_files_tests --skip wolffs::
-	rustc --edition=2024 --test kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
 	$(OUT)/wolf_editor_tests --skip unicode_width::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
 	$(OUT)/desktop_shell_tests --skip unicode_width::

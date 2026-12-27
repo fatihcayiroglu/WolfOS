@@ -423,13 +423,15 @@ pub struct Scale {
     pub down: u32,
     /// What both are over.
     pub per: u32,
+    /// 256ths of a pixel to the right.
+    pub shift: u8,
 }
 
 impl Scale {
     fn fine(self, (x, y): (i32, i32)) -> (i32, i32) {
         let by = |v: i32, n: u32| (i64::from(v) * i64::from(n) * i64::from(FINE)).div_euclid(i64::from(self.per.max(1)))
             .clamp(-(1 << 24), 1 << 24) as i32;
-        (by(x, self.across), -by(y, self.down))
+        (by(x, self.across) + i32::from(self.shift), -by(y, self.down))
     }
 
     /// The pixels a glyph with these bounds touches: left, top, width and
@@ -456,7 +458,7 @@ pub struct Filler<'a> {
 }
 
 /// `cells` a mask of `width` x `height` needs.
-pub fn cells(width: u32, height: u32) -> usize {
+pub const fn cells(width: u32, height: u32) -> usize {
     (width as usize + 2) * height as usize
 }
 
@@ -578,7 +580,7 @@ pub mod tests {
     }
 
     fn mask(font: &Font<'_>, glyph: u16, size: u32) -> (u32, Vec<u8>) {
-        let scale = Scale { across: size, down: size, per: font.units.into() };
+        let scale = Scale { across: size, down: size, per: font.units.into(), shift: 0 };
         let area = scale.pixels(font.bounds(glyph).unwrap());
         let mut room = vec![0; cells(area.2, area.3)];
         let mut filler = Filler::new(&mut room, area, scale).unwrap();
@@ -605,7 +607,7 @@ pub mod tests {
 
     #[test]
     fn a_box_covers_its_pixels_exactly() {
-        let scale = Scale { across: 1, down: 1, per: 4 };
+        let scale = Scale { across: 1, down: 1, per: 4, shift: 0 };
         let mut room = vec![0; cells(4, 3)];
         // Two and a half pixels wide from the first's middle, two tall; then
         // a hole of one pixel, the other way around.
@@ -672,7 +674,7 @@ pub mod tests {
                 font.glyph(char::from_u32(random(0x3000) as u32).unwrap());
                 font.advance(glyph);
                 if let Some(bounds) = font.bounds(glyph) {
-                    let scale = Scale { across: 9, down: 9, per: font.units.into() };
+                    let scale = Scale { across: 9, down: 9, per: font.units.into(), shift: 0 };
                     let area = scale.pixels(bounds);
                     let area = (area.0, area.1, area.2.min(64), area.3.min(64));
                     let mut room = vec![0; cells(area.2, area.3)];

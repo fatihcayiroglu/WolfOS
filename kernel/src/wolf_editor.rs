@@ -9,13 +9,7 @@
 //! over the path and the text, and the caller writes them in one WolfFS
 //! transaction. Pure: no devices, no allocation.
 
-#[cfg(test)]
-#[path = "unicode_width.rs"]
-mod unicode_width;
-#[cfg(not(test))]
-use crate::unicode_width;
-
-use unicode_width::is_combining;
+use wolfos_model::unicode_text;
 
 /// The most text one file can hold in the editor.
 pub const TEXT_BYTES: usize = 8192;
@@ -421,51 +415,36 @@ impl Editor {
         self.dirty = true;
     }
 
-    /// The start of the letter before `at`: a character and the
-    /// combining marks after it go together.
+    /// The start of what shows as one letter before `at`.
     fn previous(&self, at: usize) -> usize {
-        let mut at = self.previous_scalar(at);
-        while at > 0 && self.scalar_at(at).is_some_and(is_combining) {
-            at = self.previous_scalar(at);
+        let start = self.line_start(at);
+        if start == at {
+            return at.saturating_sub(1);
         }
-        at
+        core::str::from_utf8(&self.text[start..at]).map_or(at, |line| start + unicode_text::previous_cluster(line, at - start))
     }
 
-    /// The end of the letter at `at`, its combining marks included.
+    /// The end of what shows as one letter at `at`.
     fn next(&self, at: usize) -> usize {
-        let mut at = self.next_scalar(at);
-        while at < self.len && self.scalar_at(at).is_some_and(is_combining) {
-            at = self.next_scalar(at);
+        if at >= self.len || self.text[at] == b'\n' {
+            return (at + 1).min(self.len);
         }
-        at
-    }
-
-    fn previous_scalar(&self, at: usize) -> usize {
-        let mut at = at;
-        while at > 0 {
-            at -= 1;
-            if self.text[at] & 0xc0 != 0x80 {
+        let mut clusters = unicode_text::Clusters::new();
+        let mut end = at;
+        while end < self.len {
+            let Some(ch) = self.scalar_at(end) else { return end + 1 };
+            if clusters.begins(ch) && end != at {
                 break;
             }
+            end += ch.len_utf8();
         }
-        at
-    }
-
-    fn next_scalar(&self, at: usize) -> usize {
-        let mut at = at;
-        if at < self.len {
-            at += 1;
-            while at < self.len && self.text[at] & 0xc0 == 0x80 {
-                at += 1;
-            }
-        }
-        at
+        end
     }
 
     /// The scalar starting at byte `at`.
     fn scalar_at(&self, at: usize) -> Option<char> {
-        let end = self.next_scalar(at);
-        core::str::from_utf8(self.text.get(at..end)?).ok()?.chars().next()
+        let end = (at + 4).min(self.len);
+        self.text.get(at..end)?.utf8_chunks().next()?.valid().chars().next()
     }
 
     fn line_start(&self, at: usize) -> usize {
@@ -618,11 +597,9 @@ impl Default for Editor {
     }
 }
 
-/// Cells `bytes` take in the terminal: none for a combining mark, which
-/// joins the character before it, two for a wide character, one for the
-/// rest (`unicode_width`, as the terminal counts them).
+/// Cells `bytes` take in the terminal.
 fn chars(bytes: &[u8]) -> usize {
-    core::str::from_utf8(bytes).map_or(0, |text| text.chars().map(unicode_width::width).sum())
+    core::str::from_utf8(bytes).map_or(0, unicode_text::text_width)
 }
 
 struct Writer<'o> {

@@ -105,6 +105,125 @@ pub fn previous_cluster(text: &str, at: usize) -> usize {
     before[from..].char_indices().filter(|&(_, ch)| clusters.begins(ch)).last().map_or(0, |(n, _)| from + n)
 }
 
+/// Wide and fullwidth characters: Hangul Jamo initials, CJK punctuation,
+/// kana, ideographs, Yi, Hangul syllables, compatibility ideographs,
+/// vertical and small forms, fullwidth forms, and the emoji blocks.
+pub const fn is_wide(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115f
+            | 0x2e80..=0x303e
+            | 0x3041..=0x33ff
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xa000..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe30..=0xfe4f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1f64f
+            | 0x1f900..=0x1f9ff
+            | 0x20000..=0x2fffd
+            | 0x30000..=0x3fffd
+    )
+}
+
+/// Characters without a place of their own: marks above, below and around
+/// the character before them, joiners, the later parts of a Hangul syllable,
+/// and the marks that say which way text runs, which are not followed.
+fn zero(ch: char) -> bool {
+    if ch < '\u{300}' {
+        return ch == '\u{ad}';
+    }
+    let stands = match indic(ch) {
+        // Vowels that stand beside their consonant take room.
+        (_, 1 | 2 | 3 | 4 | 8..=14) => true,
+        _ => false,
+    };
+    crate::ot_layout::ignorable(ch as u32)
+        || matches!(ch as u32, 0x1160..=0x11ff | 0xd7b0..=0xd7fb)
+        || is_mark(ch) && !stands
+}
+
+/// Cells one character takes: 0, 1 or 2 (ADR-0338).
+pub fn width(ch: char) -> usize {
+    if ch < '\u{300}' && ch != '\u{ad}' { 1 } else if zero(ch) { 0 } else if is_wide(ch) { 2 } else { 1 }
+}
+
+/// Characters of a cluster that are kept; more change nothing.
+pub const CLUSTER: usize = 12;
+
+/// Cells a grapheme cluster takes (ADR-0449): two for an East Asian one or
+/// one with more than one letter in it, one for the rest, and none for what
+/// shows nothing.
+pub fn cluster_width(cluster: impl IntoIterator<Item = char>) -> usize {
+    cluster.into_iter().take(CLUSTER).map(width).sum::<usize>().min(2)
+}
+
+/// Cells `text` takes, cluster by cluster.
+pub fn text_width(text: &str) -> usize {
+    let (mut clusters, mut sum, mut cluster, mut count) = (Clusters::new(), 0, 0, 0);
+    for ch in text.chars() {
+        if clusters.begins(ch) {
+            sum += cluster;
+            (cluster, count) = (0, 0);
+        }
+        if count < CLUSTER {
+            cluster = (cluster + width(ch)).min(2);
+            count += 1;
+        }
+    }
+    sum + cluster
+}
+
+/// The one character a cluster is equivalent to, if there is one.
+pub fn composed(cluster: &[char]) -> Option<char> {
+    let (&first, marks) = cluster.split_first()?;
+    marks.iter().try_fold(first, |ch, &mark| compose(ch, mark))
+}
+
+/// How much of `text`, in whole clusters, `room` cells hold: bytes, and
+/// the cells those take.
+pub fn fit(text: &str, room: usize) -> (usize, usize) {
+    let (mut at, mut used) = (0, 0);
+    while at < text.len() {
+        let end = next_cluster(text, at);
+        let cells = cluster_width(text[at..end].chars());
+        if used + cells > room {
+            break;
+        }
+        (at, used) = (end, used + cells);
+    }
+    (at, used)
+}
+
+/// `bytes` as text to show on one line: what is no text, and characters
+/// that would act on the terminal or on the order of what is around them,
+/// become U+FFFD; a tab becomes a blank.
+pub fn shown(bytes: &[u8]) -> impl Iterator<Item = char> {
+    bytes.utf8_chunks().flat_map(|chunk| {
+        let bad = (!chunk.invalid().is_empty()).then_some('\u{fffd}');
+        chunk.valid().chars().map(|ch| match ch {
+            '\t' => ' ',
+            _ if acts(ch) => '\u{fffd}',
+            _ => ch,
+        }).chain(bad)
+    })
+}
+
+/// Whether a character shows nothing but changes what is around it:
+/// controls, line and paragraph ends, and the marks that turn text's
+/// direction around, with which a name can look like another.
+pub const fn acts(ch: char) -> bool {
+    matches!(ch, '\0'..='\x1f' | '\x7f'..='\u{9f}' | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+}
+
+/// Whether a character may belong to the one before it, whatever that is.
+pub fn may_join(ch: char) -> bool {
+    ch >= '\u{300}' && run(&tables::GRAPHEME, ch) != 0
+}
+
 /// Whether a character is a mark, which belongs to the one before it.
 pub fn is_mark(ch: char) -> bool {
     ch >= '\u{300}' && run(&tables::MARK, ch) != 0
@@ -255,6 +374,30 @@ mod tests {
         assert_eq!(next_cluster("a", 5), 1);
         assert_eq!(previous_cluster("a", 5), 0);
         assert_eq!(previous_cluster("", 0), 0);
+    }
+
+    #[test]
+    fn letters_marks_and_wide_characters_take_their_cells() {
+        for ch in ['a', 'ş', 'İ', 'Ж', 'Ω', '€', '½', ' ', '~', 'ש', 'ب', 'क', '\u{ff61}', '\u{303f}', '\u{1f650}', '\u{2e7f}'] {
+            assert_eq!(width(ch), 1, "{ch}");
+        }
+        for ch in ['\u{301}', '\u{327}', '\u{20d7}', '\u{fe20}', '\u{3099}', '\u{5b8}', '\u{64b}', '\u{94d}', '\u{e49}', '\u{200d}', '\u{202e}', '\u{fe0f}', '\u{1161}'] {
+            assert_eq!(width(ch), 0, "{ch:?}");
+        }
+        for ch in ['漢', 'あ', '한', '。', 'Ａ', '😀', '\u{3000}', '\u{20000}', '\u{1112}'] {
+            assert_eq!(width(ch), 2, "{ch}");
+        }
+        for (text, cells) in [("क", 1), ("कि", 2), ("क्षि", 2), ("कु", 1), ("👩\u{200d}👩\u{200d}👧", 2), ("🇹🇷", 2), ("ᄒ\u{1161}\u{11ab}", 2),
+            ("نّ", 1), ("e\u{301}\u{323}", 1), ("\u{200f}", 0)]
+        {
+            assert_eq!((cluster_width(text.chars()), text_width(text)), (cells, cells), "{text}");
+        }
+        assert_eq!(text_width("a漢b नमस्ते שָׁלוֹם"), 4 + 1 + 4 + 1 + 4);
+        assert_eq!(text_width(""), 0);
+        assert_eq!((fit("a漢b", 2), fit("a漢b", 3), fit("ab", 9), fit("कि", 1)), ((1, 1), (4, 3), (2, 2), (0, 0)));
+        let line: String = shown("a\tb\u{202e}c\x1b\u{85}é漢\u{200d}".as_bytes()).collect();
+        assert_eq!(line, "a b\u{fffd}c\u{fffd}\u{fffd}é漢\u{200d}");
+        assert_eq!(shown(b"\xffx\xe6\xbc").collect::<String>(), "\u{fffd}x\u{fffd}");
     }
 
     /// The Unicode Consortium's own cases, where the build gives them.

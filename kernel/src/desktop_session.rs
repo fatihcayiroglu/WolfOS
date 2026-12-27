@@ -52,6 +52,8 @@ pub struct Boot {
     pub power: Option<acpi_walk::PowerPlan>,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
+    /// The fonts file the start-up medium brings (ADR-0449).
+    pub fonts: Option<&'static [u8]>,
     /// The files that make a disk start WolfOS, and the slot of such a disk
     /// that this kernel came from.
     pub medium: (Option<system_disk::Files<'static>>, Option<system_disk::Slot>),
@@ -877,9 +879,10 @@ static mut IMAGE_MEMORY: desk::ImageMemory = desk::ImageMemory::new(desk::IMAGE_
 static mut PROGRAM_WINDOWS: app_windows::AppWindows = app_windows::AppWindows::new();
 
 /// The windows with grids, built and opened in place: WolfTerminal's
-/// (ADR-0333), WolfSettings' and WolfEditor's (ADR-0336).
+/// (ADR-0333), WolfSettings', WolfFiles' and WolfEditor's (ADR-0336).
 static mut TERMINAL_WINDOW: MaybeUninit<desk::Term> = MaybeUninit::uninit();
 static mut SETTINGS_WINDOW: MaybeUninit<desk::SettingsWindow> = MaybeUninit::uninit();
+static mut FILES_WINDOW: MaybeUninit<desk::FilesWindow> = MaybeUninit::uninit();
 static mut EDITOR_WINDOW: MaybeUninit<desk::EditorWindow> = MaybeUninit::uninit();
 static mut WOLF_EDITOR: Editor = Editor::new();
 
@@ -1331,6 +1334,7 @@ pub fn run(
         // SAFETY: boot CPU only, once; nothing else refers to these.
         terminal_window: desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ),
         wolf_files,
+        files_window: desk::FilesWindow::closed(unsafe { &mut *(&raw mut FILES_WINDOW) }, Layout::Us),
         editor_window: desk::EditorWindow::closed(unsafe { &mut *(&raw mut EDITOR_WINDOW) }, Layout::TurkishQ),
         wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
         programs: buffers.programs.each_mut().map(|p| &mut p[..]),
@@ -1358,7 +1362,7 @@ pub fn run(
     let mut on_disk = desk.files_on_disk();
     desk.set_programs(&user_app::PROGRAMS, &mut kernel);
     desk.set_screens(&mut screens);
-    let mut shown = Shown::new(&adapters);
+    let mut shown = Shown::new(&adapters, boot.fonts);
     // The mouse is set up while every PS/2 IRQ is still masked.
     x86_64::instructions::interrupts::disable();
     let found = mouse(&boot);

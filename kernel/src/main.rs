@@ -2464,6 +2464,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             power,
             hhdm: hhdm.offset,
             medium: start_medium::find(),
+            fonts: start_medium::fonts(),
         };
         #[cfg(not(desktop_device))]
         let adapters = boot.adapters();
