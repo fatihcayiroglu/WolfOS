@@ -806,7 +806,9 @@ impl<'a> Files<'a> {
     /// Enter on a prompt: create, rename or search, in one transaction
     /// where WolfFS is changed.
     fn answer(&mut self, prompt: Prompt) -> Event {
-        let name = prompt.as_str();
+        // A name has one spelling, however it was typed.
+        let mut spelled = [0; 3 * NAME_BYTES];
+        let name = unicode_text::nfc(prompt.as_str(), &mut spelled).unwrap_or("");
         if prompt.ask == Ask::Search {
             self.search = (!name.is_empty()).then_some(prompt);
             self.selected = 0;
@@ -1012,7 +1014,7 @@ impl<'a> Files<'a> {
         let mut rows = Rows::new();
         let Some(volume) = &self.volume else { return rows };
         let wanted = self.search.as_ref().map(Prompt::as_str);
-        let matches = |name: &str| wanted.is_none_or(|w| contains_ignoring_case(name, w));
+        let matches = |name: &str| wanted.is_none_or(|w| unicode_text::contains(name, w));
         if self.archive_dir == ArchiveDir::Primary {
             for (slot, entry) in volume.children_at(self.dir) {
                 if matches(entry.name()) {
@@ -1403,12 +1405,6 @@ fn join(folder: &str, name: &str) -> Option<Held> {
         n += part.len();
     }
     Some(Held::of(core::str::from_utf8(&out[..n]).ok()?))
-}
-
-/// Whether `name` contains `wanted`, ASCII letters matched in any case.
-fn contains_ignoring_case(name: &str, wanted: &str) -> bool {
-    let (name, wanted) = (name.as_bytes(), wanted.as_bytes());
-    wanted.is_empty() || name.windows(wanted.len()).any(|w| w.eq_ignore_ascii_case(wanted))
 }
 
 /// The rows of a listing: numbers, not entries, so a full volume's fit on

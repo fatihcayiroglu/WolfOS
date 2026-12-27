@@ -112,7 +112,13 @@ def main():
          prop(ucd / "Scripts.txt", SCRIPTS, SCRIPTS.index("Unknown")))
     combining = bytearray(0x110000)
     decomposed, general = {}, {}
+    first = None
     for row in rows(ucd / "UnicodeData.txt"):
+        # A large block has a row for its first character and its last.
+        if row[1].endswith(", First>"):
+            first = int(row[0], 16)
+        elif row[1].endswith(", Last>"):
+            general.update((c, row[2]) for c in range(first, int(row[0], 16)))
         combining[int(row[0], 16)] = int(row[3])
         general[int(row[0], 16)] = row[2]
         if row[5] and not row[5].startswith("<"):
@@ -152,6 +158,19 @@ def main():
     for i in range(0, len(parts), 6):
         out.append("    " + ", ".join(f"({a:#x}, {b:#x}, {c:#x})" for a, b, c in parts[i:i + 6]) + ",")
     out.append("];\n")
+    # The few beyond U+FFFF apart, so the others stay small.
+    high = sorted((d[0], d[1], c) for c, d in decomposed.items()
+                  if len(d) == 2 and c not in excluded and max(c, *d) >= 0x10000
+                  and not combining[c] and not combining[d[0]])
+    parts = sorted((c, d[0], d[1] if len(d) == 2 else 0) for c, d in decomposed.items() if max(c, *d) >= 0x10000)
+    for name, doc, table in [("COMPOSE_HIGH", "`COMPOSE` for characters beyond U+FFFF.", high),
+                             ("DECOMPOSE_HIGH", "`DECOMPOSE` for characters beyond U+FFFF.", parts)]:
+        out.append(f"/// {doc}\npub static {name}: [(u32, u32, u32); {len(table)}] = [")
+        for i in range(0, len(table), 6):
+            out.append("    " + ", ".join(f"({a:#x}, {b:#x}, {c:#x})" for a, b, c in table[i:i + 6]) + ",")
+        out.append("];\n")
+    emit(out, "ASSIGNED", "Characters that are assigned, and not for private use.",
+         bytearray(general.get(c, "Cn") not in ("Cn", "Co", "Cs") for c in range(0x110000)))
     marks = bytearray(general.get(c, "") in ("Mn", "Me", "Mc") for c in range(0x110000))
     emit(out, "MARK", "Whether a character is a mark.", marks)
     args.out.write_text("\n".join(out), encoding="utf-8")

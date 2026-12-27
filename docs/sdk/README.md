@@ -57,7 +57,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 1 | WOLFOS_ID | none | the ABI id |
 | 2 | U32_ADD | a, b | a + b, -EINVAL on overflow |
 | 3 | EXIT_ZERO | none | does not return |
-| 4 | PUTC | byte | 0; a printable ASCII byte or newline goes to WolfTerminal, any other byte -EINVAL |
+| 4 | PUTC | byte | 0; a byte of UTF-8 text or newline goes to WolfTerminal, any other control -EINVAL |
 | 6 | OPEN | path, length | descriptor; read-only, anywhere on the volume |
 | 7 | READ | fd, buffer, count | bytes read, at most 4096; 0 at the end |
 | 8 | CLOSE | fd | 0; a file being written is saved now |

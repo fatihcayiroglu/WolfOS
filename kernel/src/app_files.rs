@@ -131,7 +131,7 @@ pub trait Store {
     /// Remove the file or empty folder at `path`, in one transaction.
     fn remove(&mut self, path: &str) -> Result<(), Fail>;
     /// Give `from` the path `to`, in one transaction; a file there is
-    /// replaced by a file.
+    /// replaced by a file. `BadPlace` for a folder into itself.
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail>;
     /// The size of what is at `path`, and whether it is a folder.
     fn info(&mut self, path: &str) -> Result<(u64, bool), Fail>;
@@ -894,6 +894,9 @@ mod tests {
             if self.folders.iter().any(|f| f == to) {
                 return Err(Fail::Exists);
             }
+            if to.strip_prefix(from).is_some_and(|below| below.starts_with('/')) {
+                return Err(Fail::BadPlace);
+            }
             let data = self.files.remove(from).ok_or(Fail::NotFound)?;
             self.files.insert(to.into(), data);
             Ok(())
@@ -1238,6 +1241,7 @@ mod tests {
         assert_eq!(done(&mut files), Some((Did::Renamed, "data/note/b".into())));
         assert_eq!(store.files["data/note/b"], b"");
         assert_eq!(rename(&mut files, &mut store, "b", "old"), EEXIST);
+        assert_eq!(rename(&mut files, &mut store, "old", "old/in/itself"), EINVAL);
         assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "old"), 0);
         assert_eq!(name(&mut files, &mut store, SYS_REMOVE, "b"), 0);
         assert_eq!(done(&mut files), Some((Did::Removed, "data/note/b".into())));

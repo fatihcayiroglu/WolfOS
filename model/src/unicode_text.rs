@@ -250,10 +250,17 @@ pub fn decompose(ch: char) -> Option<(char, Option<char>)> {
             t => (char::from_u32(c - t)?, char::from_u32(0x11a7 + t)),
         });
     }
-    let c = u16::try_from(c).ok()?;
-    let at = tables::DECOMPOSE.binary_search_by_key(&c, |&(c, _, _)| c).ok()?;
-    let (_, a, b) = tables::DECOMPOSE[at];
-    Some((char::from_u32(a.into())?, char::from_u32(b.into()).filter(|&b| b != '\0')))
+    let low = u16::try_from(c).ok().and_then(|c| {
+        let at = tables::DECOMPOSE.binary_search_by_key(&c, |&(c, _, _)| c).ok()?;
+        let (_, a, b) = tables::DECOMPOSE[at];
+        Some((u32::from(a), u32::from(b)))
+    });
+    let (a, b) = low.or_else(|| {
+        let at = tables::DECOMPOSE_HIGH.binary_search_by_key(&c, |&(c, _, _)| c).ok()?;
+        let (_, a, b) = tables::DECOMPOSE_HIGH[at];
+        Some((a, b))
+    })?;
+    Some((char::from_u32(a)?, char::from_u32(b).filter(|&b| b != '\0')))
 }
 
 /// The one character `first` and `second` are canonically the same as.
@@ -265,9 +272,136 @@ pub fn compose(first: char, second: char) -> Option<char> {
     if let (lv @ 0..11172, t @ 1..28) = (a.wrapping_sub(SYLLABLES), b.wrapping_sub(0x11a7)) && lv % 28 == 0 {
         return char::from_u32(a + t);
     }
-    let (a, b) = (u16::try_from(a).ok()?, u16::try_from(b).ok()?);
+    let (Ok(a), Ok(b)) = (u16::try_from(a), u16::try_from(b)) else {
+        let at = tables::COMPOSE_HIGH.binary_search_by_key(&(a, b), |&(a, b, _)| (a, b)).ok()?;
+        return char::from_u32(tables::COMPOSE_HIGH[at].2);
+    };
     let at = tables::COMPOSE.binary_search_by_key(&(a, b), |&(a, b, _)| (a, b)).ok()?;
     char::from_u32(tables::COMPOSE[at].2.into())
+}
+
+/// The most characters between two that nothing before can join, taken
+/// apart, in text [`nfc`] takes: Unicode's stream-safe text has 30 marks.
+const SEGMENT: usize = 64;
+
+/// `text` in Normalization Form C (UAX 15), in which text that means the
+/// same is the same bytes. None if `out` has no room for it, or if more
+/// marks are on one character than any writing has.
+pub fn nfc<'o>(text: &str, out: &'o mut [u8]) -> Option<&'o str> {
+    let mut len = 0;
+    let mut put = |chars: &[char]| {
+        for &ch in chars {
+            len += ch.encode_utf8(out.get_mut(len..len + ch.len_utf8())?).len();
+        }
+        Some(())
+    };
+    // One starter, which may still join the next, and the marks after it.
+    let mut segment = ['\0'; SEGMENT];
+    let mut held = 0;
+    for ch in text.chars() {
+        // Taken apart from the end: at most four steps.
+        let mut parts = ['\0'; 8];
+        let mut from = parts.len() - 1;
+        parts[from] = ch;
+        while let Some((first, second)) = decompose(parts[from]) {
+            match second {
+                Some(second) => {
+                    parts[from] = second;
+                    from = from.checked_sub(1)?;
+                    parts[from] = first;
+                }
+                None => parts[from] = first,
+            }
+        }
+        for &part in &parts[from..] {
+            if combining_class(part) == 0 && held > 0 {
+                let whole = join(&mut segment[..held]);
+                held = whole;
+                // A starter can join the one before with nothing between.
+                if whole == 1 && let Some(both) = compose(segment[0], part) {
+                    segment[0] = both;
+                    continue;
+                }
+                put(&segment[..whole])?;
+                held = 0;
+            }
+            *segment.get_mut(held)? = part;
+            held += 1;
+        }
+    }
+    let whole = join(&mut segment[..held]);
+    put(&segment[..whole])?;
+    core::str::from_utf8(&out[..len]).ok()
+}
+
+/// Put the marks after a starter in order and join those it can take: how
+/// many characters are left.
+fn join(segment: &mut [char]) -> usize {
+    let starts = segment.first().is_some_and(|&ch| combining_class(ch) == 0);
+    // Marks of one class stay in their order.
+    let marks = usize::from(starts);
+    for end in marks + 1..segment.len() {
+        for at in (marks + 1..=end).rev() {
+            if combining_class(segment[at - 1]) <= combining_class(segment[at]) {
+                break;
+            }
+            segment.swap(at - 1, at);
+        }
+    }
+    if !starts {
+        return segment.len();
+    }
+    let (mut kept, mut last) = (1, 0);
+    for at in 1..segment.len() {
+        let class = combining_class(segment[at]);
+        if class > last && let Some(both) = compose(segment[0], segment[at]) {
+            segment[0] = both;
+            continue;
+        }
+        last = class;
+        segment[kept] = segment[at];
+        kept += 1;
+    }
+    kept
+}
+
+/// Whether a file's or folder's name can be this text, whatever its length:
+/// it is in Normalization Form C, all of it is assigned, nothing in it
+/// [acts](acts), and it begins with a character of its own.
+pub fn may_name(name: &str) -> bool {
+    if name.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return !name.is_empty() && !name.contains('/');
+    }
+    let mut room = [0; 4 * SEGMENT];
+    !name.contains('/')
+        && !name.chars().next().is_none_or(|ch| is_mark(ch) || matches!(ch, '\u{200c}' | '\u{200d}'))
+        && name.chars().all(|ch| ch != '\u{fffd}' && !acts(ch) && run(&tables::ASSIGNED, ch) != 0)
+        && nfc(name, &mut room) == Some(name)
+}
+
+/// Whether `text` contains `wanted`, whatever the case of their letters:
+/// the way people look for names, so Turkish ı and İ are found as i.
+pub fn contains(text: &str, wanted: &str) -> bool {
+    fn folded(text: &str) -> impl Iterator<Item = char> + Clone {
+        text.chars().flat_map(char::to_lowercase).filter(|&ch| ch != '\u{307}').map(|ch| match ch {
+            'ı' => 'i',
+            'ς' => 'σ',
+            ch => ch,
+        })
+    }
+    let mut rest = folded(text);
+    loop {
+        let (mut here, mut all) = (rest.clone(), true);
+        for ch in folded(wanted) {
+            if here.next() != Some(ch) {
+                all = false;
+                break;
+            }
+        }
+        if all || rest.next().is_none() {
+            return all;
+        }
+    }
 }
 
 /// The character that looks like `ch` from the other side.
@@ -416,6 +550,54 @@ mod tests {
             cases += 1;
         }
         assert_eq!(cases, 1187);
+    }
+
+    #[test]
+    fn every_case_of_the_normalization_test_passes() {
+        let (mut cases, mut alone) = (0, vec![]);
+        let mut out = [0; 256];
+        let mut same = |text: &str, want: &str| {
+            let got = nfc(text, &mut out);
+            assert_eq!(got, Some(want), "{text:?} {got:x?}");
+        };
+        for line in crate::bidi::tests::unzipped(include_bytes!("../tests/NormalizationTest.txt.gz")).lines() {
+            let line = line.split('#').next().unwrap();
+            let columns: Vec<String> = line.split(';').map(|column| {
+                column.split_whitespace().filter_map(|c| char::from_u32(u32::from_str_radix(c, 16).ok()?)).collect()
+            }).collect();
+            let [source, c, d, kc, kd, ..] = &columns[..] else { continue };
+            for text in [source, c, d] { same(text, c); }
+            for text in [kc, kd] { same(text, kc); }
+            alone.extend(source.chars().next().filter(|_| source.chars().count() == 1));
+            cases += 1;
+        }
+        assert_eq!(cases, 19_074);
+        // Any other character is what it was.
+        alone.sort();
+        for ch in ('\0'..=char::MAX).filter(|ch| alone.binary_search(ch).is_err()) {
+            same(ch.encode_utf8(&mut [0; 4]), ch.encode_utf8(&mut [0; 4]));
+        }
+    }
+
+    #[test]
+    fn names_are_one_spelling_and_hide_nothing() {
+        for name in ["notes.txt", "ölçüm raporu", "日本語", "Ελληνικά", "مرحبا.txt", "हिन्दी", "한글", "می\u{200c}خواهم", "a b", "naïve"] {
+            assert!(may_name(name), "{name}");
+        }
+        for name in ["", "a/b", "a\0", "a\n", "e\u{301}", "\u{301}a", "a\u{202e}txt", "\u{200b}\u{feff}", "\u{378}", "\u{e000}", "\u{fffd}", "\u{212b}", "a\u{85}", "x/é"] {
+            assert!(!may_name(name), "{name:?}");
+        }
+        // More marks than a character can carry are refused, not cut.
+        let tall = format!("a{}", "\u{316}".repeat(80));
+        assert!(!may_name(&tall) && nfc(&tall, &mut [0; 512]).is_none() && nfc("abc", &mut [0; 2]).is_none());
+    }
+
+    #[test]
+    fn names_are_found_in_any_case() {
+        for (name, wanted) in [("Notes.TXT", "notes.txt"), ("İstanbul", "istanbul"), ("ISPARTA", "ısparta"), ("Σίσυφος", "ΣΊΣΥΦΟΣ"), ("Привет", "ПРИ"), ("日本語", "本"), ("x", ""), ("", "")] {
+            assert!(contains(name, wanted), "{name} {wanted}");
+        }
+        assert!(!contains("notes", "notez") && !contains("", "a") && !contains("ab", "abc"));
     }
 
     #[test]

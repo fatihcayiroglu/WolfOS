@@ -1453,7 +1453,7 @@ test:
 	rustc --edition=2024 --crate-type lib --crate-name wolfos_model model/src/lib.rs -o $(OUT)/libwolfos_model.rlib
 	rustc --edition=2024 --test kernel/src/boot_slots.rs -o $(OUT)/boot_slots_tests
 	$(OUT)/boot_slots_tests
-	rustc --edition=2024 -O -C debug-assertions=on --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
+	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
 	$(OUT)/wolffs_tests
 	rustc --edition=2024 --test kernel/src/net.rs -o $(OUT)/net_tests
 	$(OUT)/net_tests
@@ -1521,7 +1521,7 @@ test:
 	$(OUT)/terminal_tests
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_render.rs -o $(OUT)/terminal_render_tests
 	$(OUT)/terminal_render_tests --skip terminal::
-	rustc --edition=2024 --test kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
 	$(OUT)/terminal_keys_tests --skip terminal::
 	rustc --edition=2024 --test kernel/src/qxl_rom_contract.rs -o $(OUT)/qxl_rom_contract_tests
 	$(OUT)/qxl_rom_contract_tests
@@ -1813,7 +1813,7 @@ test:
 	$(OUT)/user_args_tests
 	rustc --edition=2024 --test kernel/src/run_queue.rs -o $(OUT)/run_queue_tests
 	$(OUT)/run_queue_tests
-	rustc --edition=2024 --test kernel/src/wolfgfx.rs -o $(OUT)/wolfgfx_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolfgfx.rs -o $(OUT)/wolfgfx_tests
 	$(OUT)/wolfgfx_tests --skip terminal_render::
 	rustc --edition=2024 --test kernel/src/app_windows.rs -o $(OUT)/app_windows_tests
 	$(OUT)/app_windows_tests

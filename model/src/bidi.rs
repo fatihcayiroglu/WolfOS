@@ -540,13 +540,13 @@ pub fn reorder(levels: &[u8], order: &mut [u16]) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::unicode_text::mirrored;
     use std::io::{Read, Write};
 
     /// The text in a gzip file.
-    fn unzipped(file: &'static [u8]) -> String {
+    pub fn unzipped(file: &'static [u8]) -> String {
         let mut gzip = std::process::Command::new("gzip").arg("-dc")
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut to = gzip.stdin.take().unwrap();

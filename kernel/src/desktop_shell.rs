@@ -946,11 +946,13 @@ impl Shell {
     /// Output a process wrote, newlines as the terminal wants them.
     pub fn output(&self, bytes: &[u8], dropped: bool) -> Reply {
         let mut reply = Reply::new();
+        // UTF-8 goes as it is, as one write may end within a character: the
+        // terminal reads it and marks what is none.
         for byte in bytes {
             match byte {
                 b'\n' => reply.put(b"\r\n"),
-                0x20..=0x7e => reply.put(&[*byte]),
-                _ => reply.put(b"?"),
+                0x20..=0x7e | 0x80.. => reply.put(&[*byte]),
+                _ => reply.put("\u{fffd}".as_bytes()),
             }
         }
         if dropped {
@@ -2133,8 +2135,12 @@ impl Shell {
         if !self.overflow {
             let mut copy = [0u8; LINE];
             let line = trim(&self.line[..self.len]);
-            let n = line.len();
-            copy[..n].copy_from_slice(line);
+            // One spelling for a name, however it was typed.
+            let spelled = core::str::from_utf8(line).ok().and_then(|line| unicode_text::nfc(line, &mut copy)).map(str::len);
+            let n = spelled.unwrap_or(line.len());
+            if spelled.is_none() {
+                copy[..n].copy_from_slice(line);
+            }
             if self.file_command(&copy[..n], reply, volume)
                 || self.process_command(&copy[..n], reply, procs, volume)
             {
@@ -3542,7 +3548,9 @@ mod tests {
     #[test]
     fn output_translates_newlines_and_marks_odd_or_dropped_bytes() {
         let shell = Shell::new();
-        assert_eq!(text(&shell.output(b"a\x07\xffb\n", false)), "a??b\r\n");
+        assert_eq!(text(&shell.output(b"a\x07\x1bb\n", false)), "a\u{fffd}\u{fffd}b\r\n");
+        // A character may come in two writes.
+        assert_eq!((shell.output(&"é".as_bytes()[..1], false).as_bytes(), shell.output(&"é".as_bytes()[1..], false).as_bytes()), (&[0xc3][..], &[0xa9][..]));
         assert_eq!(text(&shell.output(b"", true)), "(output was dropped)\r\n");
     }
 

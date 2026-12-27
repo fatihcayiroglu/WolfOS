@@ -212,7 +212,7 @@ pub struct Terminal;
 impl core::fmt::Write for Terminal {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for b in s.bytes() {
-            call(sys::PUTC, if b == b'\n' || (0x20..0x7f).contains(&b) { b } else { b'?' } as u64, 0, 0);
+            call(sys::PUTC, if matches!(b, b'\n' | 0x20..0x7f | 0x80..) { b } else { b'?' } as u64, 0, 0);
         }
         Ok(())
     }
