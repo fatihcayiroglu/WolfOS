@@ -35,6 +35,12 @@ else ifeq ($(FLAVOR),wolfaudio-hda-playback)
 FEATURES := --features wolfaudio-hda-playback-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-iommu)
 FEATURES := --features wolfaudio-hda-iommu-smoke
+else ifeq ($(FLAVOR),e1000e-desktop)
+FEATURES := --features e1000e-desktop-smoke
+else ifeq ($(FLAVOR),nvme-desktop)
+FEATURES := --features nvme-desktop-smoke
+else ifeq ($(FLAVOR),ahci-desktop)
+FEATURES := --features ahci-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-desktop)
 FEATURES := --features wolfaudio-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-amdvi)
@@ -451,12 +457,14 @@ desktop-session-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_vfs_smoke.py
 	python3 scripts/qemu_desktop_vfs_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_packages_smoke.py $(OUT)/wolfos-normal.iso
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_clock_smoke.py
+	python3 scripts/qemu_desktop_clock_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_wolfaudio_desktop_smoke.py $(OUT)/wolfos-normal.iso
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_viewport_smoke.py
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 800x600
-	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 1920x1080
-	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 3840x2160
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 1920x1080 --scales 100,200
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 3840x2160 --scales 200,400
 
 # The same session with no network adapter in the machine (ADR-0391).
 .PHONY: desktop-offline-smoke
@@ -997,6 +1005,22 @@ usb-audio-smoke:
 	$(MAKE) iso FLAVOR=usb-audio
 	python3 scripts/usb_audio_smoke.py $(OUT)/wolfos-usb-audio.iso
 
+.PHONY: desktop-disk-iommu-smoke
+desktop-disk-iommu-smoke:
+	$(MAKE) iso FLAVOR=nvme-desktop
+	$(MAKE) iso FLAVOR=ahci-desktop
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_desktop_disk_iommu_smoke.py
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-nvme-desktop --max-kib 32
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-ahci-desktop --max-kib 32
+	python3 scripts/desktop_disk_iommu_smoke.py nvme $(OUT)/wolfos-nvme-desktop.iso
+	python3 scripts/desktop_disk_iommu_smoke.py ahci $(OUT)/wolfos-ahci-desktop.iso
+
+.PHONY: e1000e-desktop-smoke
+e1000e-desktop-smoke:
+	$(MAKE) iso FLAVOR=e1000e-desktop
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_e1000e_desktop_smoke.py
+	python3 scripts/e1000e_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
+
 .PHONY: e1000e-smoke
 e1000e-smoke:
 	$(MAKE) iso FLAVOR=e1000e-iommu
@@ -1412,6 +1436,8 @@ test:
 	$(OUT)/dhcp_tests
 	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests
 	$(OUT)/dns_tests
+	rustc --edition=2024 --test kernel/src/net_stack.rs -o $(OUT)/net_stack_tests
+	$(OUT)/net_stack_tests
 	rustc --edition=2024 --test kernel/src/dns_udp.rs -o $(OUT)/dns_udp_tests
 	$(OUT)/dns_udp_tests
 	rustc --edition=2024 --test kernel/src/entropy.rs -o $(OUT)/entropy_tests
@@ -1498,7 +1524,7 @@ test:
 	$(OUT)/wolf_files_tests --skip wolffs::
 	rustc --edition=2024 --test kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
 	$(OUT)/wolf_editor_tests --skip unicode_width::
-	rustc --edition=2024 --test kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
 	$(OUT)/desktop_shell_tests --skip unicode_width::
 	rustc --edition=2024 --test kernel/src/smp_balance.rs -o $(OUT)/smp_balance_tests
 	$(OUT)/smp_balance_tests
@@ -1774,6 +1800,8 @@ test:
 	$(OUT)/shared_memory_tests --skip user_heap::
 	rustc --edition=2024 --test kernel/src/wolfir.rs -o $(OUT)/wolfir_tests
 	$(OUT)/wolfir_tests
+	rustc --edition=2024 --test user/sdk/rust/date.rs -o $(OUT)/sdk_date_tests
+	$(OUT)/sdk_date_tests
 	rustc --edition=2024 --test user/sdk/rust/wolfshader.rs -o $(OUT)/wolfshader_tests
 	$(OUT)/wolfshader_tests
 	rustc --edition=2024 --test tests/wolfshader_wolfir_contract.rs -o $(OUT)/wolfshader_wolfir_contract_tests

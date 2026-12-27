@@ -11,7 +11,8 @@
 //! keeps every byte it sends until the peer acknowledges it, sends as many
 //! segments as the peer's window and its own MSS allow, and on a timeout
 //! sends again from the oldest unacknowledged byte, doubling the timeout
-//! each time, until it gives up. Data is taken in order only: a segment
+//! each time, until it gives up; a peer whose window stays closed is asked
+//! about it for as long as it answers. Data is taken in order only: a segment
 //! that does not start at the next expected byte is answered with an ACK
 //! for that byte and dropped. A reset is accepted only at the next expected
 //! sequence number (RFC 5961 section 3); a SYN on an open connection is
@@ -227,6 +228,7 @@ pub struct Timing {
 
 /// One connection this host opens, sending from an `S`-byte buffer and
 /// receiving into an `R`-byte one.
+#[cfg_attr(test, derive(Debug))]
 pub struct Connection<const S: usize, const R: usize> {
     state: State,
     ended: Option<Ended>,
@@ -241,6 +243,10 @@ pub struct Connection<const S: usize, const R: usize> {
     high: u32,
     /// The peer's window, from its latest acceptable ACK.
     window: u32,
+    /// The byte past the window was sent, to ask whether it is open again.
+    probing: bool,
+    /// Where the window last told to the peer ends.
+    announced: u32,
     mss: u16,
     rcv_nxt: u32,
     /// Bytes from `una` on (not counting SYN), sent or not.
@@ -277,6 +283,8 @@ impl<const S: usize, const R: usize> Connection<S, R> {
             nxt: iss,
             high: iss,
             window: 0,
+            probing: false,
+            announced: 0,
             mss: DEFAULT_MSS,
             rcv_nxt: 0,
             send: [0; S],
@@ -296,6 +304,24 @@ impl<const S: usize, const R: usize> Connection<S, R> {
         }
     }
 
+    /// `open` in place: a connection is too large to copy on a kernel stack.
+    #[cfg(any(test, net_stack))]
+    pub fn reopen(&mut self, local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16), iss: u32) {
+        // Every field is named, so that a new one cannot be forgotten here.
+        let Self {
+            state, ended, local: own, remote: peer, iss: first, una, nxt, high, window, probing, announced, mss, rcv_nxt, send: _, send_len,
+            close_requested, recv: _, recv_len, ack_pending, timing, rto_ms, retransmit_at, retries, time_wait_until,
+            retransmitted, accepted, dropped,
+        } = self;
+        (*state, *ended, *own, *peer) = (State::SynSent, None, local, remote);
+        (*first, *una, *nxt, *high) = (iss, iss, iss, iss);
+        (*window, *mss, *rcv_nxt, *send_len, *recv_len) = (0, DEFAULT_MSS, 0, 0, 0);
+        (*close_requested, *ack_pending, *probing, *announced) = (false, false, false, 0);
+        *rto_ms = timing.rto_ms;
+        (*retransmit_at, *retries, *time_wait_until) = (None, 0, 0);
+        (*retransmitted, *accepted, *dropped) = (0, 0, 0);
+    }
+
     pub fn state(&self) -> State {
         self.state
     }
@@ -305,6 +331,7 @@ impl<const S: usize, const R: usize> Connection<S, R> {
     }
 
     /// The MSS both sides can take.
+    #[cfg(any(test, net_session))]
     pub fn mss(&self) -> u16 {
         self.mss
     }
@@ -326,16 +353,44 @@ impl<const S: usize, const R: usize> Connection<S, R> {
         n
     }
 
+    /// Give the connection up at once, with everything queued (RFC 9293
+    /// section 3.10.5): the reset to send, if the other side knows of it.
+    #[cfg(any(test, net_stack))]
+    pub fn abort(&mut self) -> Option<Header> {
+        let known = self.synchronized() && self.state != State::TimeWait;
+        self.state = State::Closed;
+        self.retransmit_at = None;
+        // The next number the other side can expect; if segments were lost
+        // it asks again, and is told by the port it asks.
+        known.then_some(Header {
+            source_port: self.local.1, destination_port: self.remote.1, seq: self.high, ack: 0, flags: RST, window: 0, mss: None,
+        })
+    }
+
     /// Take up to `out.len()` received bytes; how many.
+    #[cfg(any(test, net_session))]
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.recv_len);
-        out[..n].copy_from_slice(&self.recv[..n]);
-        self.recv.copy_within(n..self.recv_len, 0);
-        let was_closed = self.recv_len == R;
-        self.recv_len -= n;
-        // A window that opens from 0 is announced at once.
-        self.ack_pending |= was_closed && n > 0;
+        out[..n].copy_from_slice(&self.received()[..n]);
+        self.consume(n);
         n
+    }
+
+    /// The received bytes not taken yet, oldest first.
+    pub fn received(&self) -> &[u8] {
+        &self.recv[..self.recv_len]
+    }
+
+    /// Give up the first `n` of `received`.
+    pub fn consume(&mut self, n: usize) {
+        self.recv.copy_within(n..self.recv_len, 0);
+        self.recv_len -= n;
+        // Told once it has grown by a segment or half the buffer (RFC 9293
+        // section 3.8.6.2.2): a peer that waits for room for a whole segment
+        // would otherwise never hear of it.
+        let end = self.rcv_nxt.wrapping_add(self.advertised().into());
+        let grown = end.wrapping_sub(self.announced) as usize;
+        self.ack_pending |= n > 0 && self.synchronized() && grown >= usize::from(self.mss).min(R / 2);
     }
 
     /// Send FIN once every written byte has been sent.
@@ -382,7 +437,8 @@ impl<const S: usize, const R: usize> Connection<S, R> {
         if self.state == State::Closed {
             return Ok(None);
         }
-        if self.retransmit_at.is_some_and(|at| now_ms >= at) {
+        let expired = self.retransmit_at.is_some_and(|at| now_ms >= at);
+        if expired {
             if self.retries == self.timing.retries {
                 self.end(Ended::TimedOut);
                 return Ok(None);
@@ -408,6 +464,7 @@ impl<const S: usize, const R: usize> Connection<S, R> {
             return Ok(Some(length));
         }
         let ack = self.rcv_nxt;
+        let announced = ack.wrapping_add(window.into());
         // Data, as far as the peer's window and the MSS allow.
         let start = self.data_start();
         let sent = self.nxt.wrapping_sub(start) as usize;
@@ -415,7 +472,17 @@ impl<const S: usize, const R: usize> Connection<S, R> {
         let room = self.window.saturating_sub(in_flight) as usize;
         let data_end = start.wrapping_add(self.send_len as u32);
         let unsent = if before(self.nxt, data_end) { self.send_len - sent } else { 0 };
-        let n = unsent.min(room).min(usize::from(self.mss));
+        let mut n = unsent.min(room).min(usize::from(self.mss));
+        if n == 0 && unsent > 0 && in_flight == 0 {
+            // A closed window. The word that it opened may be lost, so one
+            // byte past it asks from time to time (RFC 9293 section 3.8.6.1).
+            if expired {
+                self.probing = true;
+                n = 1;
+            } else {
+                self.arm(now_ms);
+            }
+        }
         if n > 0 {
             let flags = ACK | if n == unsent { PSH } else { 0 };
             let length = write_segment(out, &header(flags, self.nxt, ack, None), &self.send[sent..sent + n], self.local.0, self.remote.0)?;
@@ -424,6 +491,7 @@ impl<const S: usize, const R: usize> Connection<S, R> {
                 self.high = self.nxt;
             }
             self.ack_pending = false;
+            self.announced = announced;
             self.arm(now_ms);
             return Ok(Some(length));
         }
@@ -442,11 +510,13 @@ impl<const S: usize, const R: usize> Connection<S, R> {
                 other => other,
             };
             self.ack_pending = false;
+            self.announced = announced;
             self.arm(now_ms);
             return Ok(Some(length));
         }
         if self.ack_pending {
             self.ack_pending = false;
+            self.announced = announced;
             let length = write_segment(out, &header(ACK, self.nxt, ack, None), &[], self.local.0, self.remote.0)?;
             return Ok(Some(length));
         }
@@ -548,6 +618,16 @@ impl<const S: usize, const R: usize> Connection<S, R> {
             self.retransmit_at = if self.una == self.high { None } else { Some(now_ms + self.rto_ms) };
         }
         self.window = u32::from(segment.window);
+        if self.window == 0 {
+            // A peer that answers is alive, however long it stays full.
+            self.retries = 0;
+        } else if self.probing || self.nxt == self.una {
+            // Open again: what the probe carried goes with the rest.
+            if core::mem::replace(&mut self.probing, false) {
+                self.nxt = self.una;
+            }
+            self.retransmit_at = None;
+        }
         let fin_acked = self.fin_sent() && self.una == self.high;
         match self.state {
             State::FinWait1 if fin_acked => self.state = State::FinWait2,
@@ -658,6 +738,25 @@ mod tests {
         let (h, ..) = next(&mut c, 1, &mut out).unwrap();
         assert_eq!((h.flags, h.seq, h.ack), (ACK, 1001, 5001));
         c
+    }
+
+    #[test]
+    fn reopening_leaves_nothing_of_the_old_connection() {
+        let mut used = conn();
+        let mut out = [0u8; 2048];
+        next(&mut used, 0, &mut out);
+        let syn = Segment { source_port: 7000, destination_port: 49152, seq: 9, ack: 1001, flags: SYN | ACK, window: 500, mss: Some(900), payload: &[] };
+        used.input(REMOTE, &syn, 0).unwrap();
+        used.write(b"left over");
+        next(&mut used, 0, &mut out);
+        used.close();
+        next(&mut used, 5000, &mut out);
+        let other = ((LOCAL, 50000), (Ipv4Addr([1, 2, 3, 4]), 80));
+        used.reopen(other.0, other.1, 77);
+        let fresh = Conn::open(other.0, other.1, 77, T);
+        used.send.fill(0);
+        used.recv.fill(0);
+        assert_eq!(format!("{used:?}"), format!("{fresh:?}"));
     }
 
     #[test]
@@ -832,6 +931,63 @@ mod tests {
         assert_eq!(c.read(&mut got), 2048);
         let (h, ..) = next(&mut c, 3, &mut out).unwrap();
         assert_eq!(h.window, 2048);
+    }
+
+    #[test]
+    fn a_window_that_grew_by_a_segment_is_announced() {
+        let mut c = established();
+        let mut out = [0u8; 2048];
+        from_peer(&mut c, 2, 5001, 1001, ACK, 8192, None, &[1; 1500]);
+        assert_eq!(next(&mut c, 2, &mut out).unwrap().0.window, 548);
+        let step = c.mss();
+        assert!(step < 1024, "smaller than half the buffer");
+        let mut got = [0u8; 1024];
+        c.read(&mut got[..usize::from(step) - 1]);
+        assert!(next(&mut c, 3, &mut out).is_none(), "not for every byte");
+        c.read(&mut got[..1]);
+        let (h, n, _) = next(&mut c, 3, &mut out).unwrap();
+        assert_eq!((h.flags, h.window, n), (ACK, 548 + step, 0));
+        assert!(next(&mut c, 3, &mut out).is_none());
+    }
+
+    #[test]
+    fn a_closed_window_is_probed_for_as_long_as_the_peer_answers() {
+        let mut c = established();
+        let mut out = [0u8; 2048];
+        from_peer(&mut c, 2, 5001, 1001, ACK, 0, None, &[]);
+        c.write(&[7; 100]);
+        assert!(next(&mut c, 2, &mut out).is_none());
+        let mut now = 2;
+        for _ in 0..20 {
+            // Full, but alive: it never gives up.
+            now += 400;
+            let (h, n, _) = next(&mut c, now, &mut out).unwrap();
+            assert_eq!((h.seq, n), (1001, 1));
+            assert!(next(&mut c, now, &mut out).is_none());
+            from_peer(&mut c, now, 5001, 1001, ACK, 0, None, &[]);
+        }
+        from_peer(&mut c, now, 5001, 1001, ACK, 8192, None, &[]);
+        let (h, n, _) = next(&mut c, now, &mut out).unwrap();
+        assert_eq!((h.seq, n), (1001, 100), "from the byte that was refused");
+        assert!(next(&mut c, now + 99, &mut out).is_none(), "the timer starts again");
+        from_peer(&mut c, now + 99, 5001, 1101, ACK, 0, None, &[]);
+        // A silent one is given up like any other.
+        c.write(b"x");
+        for _ in 0..20 { now += 400; next(&mut c, now, &mut out); }
+        assert_eq!(c.ended(), Some(Ended::TimedOut));
+    }
+
+    #[test]
+    fn a_probe_the_peer_takes_is_not_sent_twice() {
+        let mut c = established();
+        let mut out = [0u8; 2048];
+        from_peer(&mut c, 2, 5001, 1001, ACK, 0, None, &[]);
+        c.write(&[7; 10]);
+        next(&mut c, 2, &mut out);
+        next(&mut c, 102, &mut out).unwrap();
+        from_peer(&mut c, 103, 5001, 1002, ACK, 100, None, &[]);
+        let (h, n, _) = next(&mut c, 103, &mut out).unwrap();
+        assert_eq!((h.seq, n), (1002, 9));
     }
 
     #[test]

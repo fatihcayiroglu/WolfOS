@@ -410,7 +410,7 @@ pub struct Target<'a> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
-    pub rows: u64,
+    pub rows: u128,
     pub cells: u32,
 }
 

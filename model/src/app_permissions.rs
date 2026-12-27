@@ -5,8 +5,9 @@
 //! process and makes grant/revoke decisions; user syscalls cannot invoke
 //! grant/revoke. Hardware enforcement is integrated first for file READ.
 //! The desktop WolfAudio service also checks microphone grants at open
-//! and read. Network/camera remain reserved policy domains. The ledger
-//! itself is not a driver, prompt, or production sandbox.
+//! and read, and the network service at every call. Camera remains a
+//! reserved policy domain. The ledger itself is not a driver, prompt, or
+//! production sandbox.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {

@@ -52,6 +52,8 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         if (a == 2) return b == 17 && !c ? (audio_queued ? audio_queued-- : 0) : -EBADF;
         if (a == 3) return b == 17 && !c ? 9 : -EBADF;
         return (a || b || c) ? -EINVAL : AUDIO_MUTED | 35;
+    case SYS_TIME:
+        return (a > 1 || b || c) ? -EINVAL : 4107542400 - (i64)a;
     case SYS_SLEEP:
         sleeps++;
         return a == 1 ? 0 : -EINVAL;
@@ -213,6 +215,14 @@ int main(void) {
     assert(wolf_audio_record(20, got, 8) == -EIO);
     sleeps = 0;
     assert(wolf_audio_drain(17) == 0 && sleeps == 3 && wolf_audio_drain(21) == -EBADF);
+    /* Dates (ADR-0433): the calls and the calendar. */
+    struct wolf_date d;
+    assert(wolf_time() == 4107542400 && wolf_local_time() == 4107542399);
+    assert(!wolf_date_at(wolf_time(), &d) && d.year == 2100 && d.month == 3 && d.day == 1 && d.weekday == 0);
+    assert(!wolf_date_at(wolf_local_time(), &d) && d.month == 2 && d.day == 28 && d.hour == 23 && d.minute == 59 && d.second == 59 && d.weekday == 6);
+    assert(!wolf_date_at(951782400, &d) && d.year == 2000 && d.month == 2 && d.day == 29 && d.weekday == 1);
+    assert(!wolf_date_at(0, &d) && d.year == 1970 && d.month == 1 && d.day == 1 && d.weekday == 3);
+    assert(wolf_date_at(-ENODEV, &d) == -EINVAL && wolf_date_at(253402300800, &d) == -EINVAL);
     const char *ok = "c_sdk: all tests passed\n";
     write(1, ok, strlen(ok));
     return 0;

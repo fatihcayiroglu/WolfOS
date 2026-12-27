@@ -53,7 +53,8 @@ use crate::entropy;
 use crate::hpet_clock;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::net::{self, Mac};
-use crate::net_session::{self as session, Nic, Session, TX_BUFFERS, WAIT_SPINS};
+use crate::net_session::{self as session, Session};
+use crate::nic::{self, Nic, TX_BUFFERS, WAIT_SPINS};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 use crate::virtio_pci::{self, Capabilities, Region, common, feature, status};
@@ -768,7 +769,7 @@ pub fn verify(
         },
         None => return fail("msix_not_on"),
     };
-    let mac = session::hex(evidence.mac);
+    let mac = nic::hex(evidence.mac);
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_NET_DEVICE mac={} features_offered={:#018x} features_accepted={:#018x} num_queues={} rx_max={} tx_max={} queue_size={}\n",
         core::str::from_utf8(&mac).unwrap_or("?"),

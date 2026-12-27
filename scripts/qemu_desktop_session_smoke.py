@@ -368,10 +368,10 @@ RUNS = (
 )
 # reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube|gallery) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube|gallery|today) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=(\d+) pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube|gallery) pid=(\d+) frames=(\d+)")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube|gallery|today) pid=(\d+) frames=(\d+)")
 # The assembly programs (user/hello.ld) lease seven frames; C and Rust
 # programs as many as their ELF needs (ADR-0355), all returned at exit.
 ASSEMBLY = {"hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping"}

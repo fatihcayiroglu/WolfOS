@@ -1,6 +1,6 @@
 import unittest
 
-from qemu_desktop_viewport_smoke import BAR, BG, validate_capture
+from qemu_desktop_viewport_smoke import BAR, BG, SCALE, check_scale, validate_capture
 
 
 def fixture():
@@ -35,6 +35,17 @@ class DesktopViewportTests(unittest.TestCase):
             validate_capture((shot[0],shot[1], BG*(shot[0]*shot[1])),physical,logical,terminal)
         with self.assertRaisesRegex(ValueError, "requested mode"):
             validate_capture(shot,(640,480),logical,terminal)
+
+    def test_a_scale_line_must_fill_the_screen_with_the_canvas_asked_for(self):
+        good = b"WOLFOS_DESKTOP_SCALE percent=200 logical=1920x1080 physical=0,0:3840x2160 terminal=659,290\r\n"
+        row, = SCALE.findall(good)
+        self.assertEqual(check_scale(row, 200, (3840, 2160)), ((1920, 1080), (659, 290)))
+        for percent, screen in ((100, (3840, 2160)), (200, (1920, 1080))):
+            with self.assertRaisesRegex(ValueError, "wrong canvas"):
+                check_scale(row, percent, screen)
+        row, = SCALE.findall(good.replace(b"0,0:3840", b"1,0:3838"))
+        with self.assertRaisesRegex(ValueError, "does not fill"):
+            check_scale(row, 200, (3840, 2160))
 
 
 if __name__ == "__main__":

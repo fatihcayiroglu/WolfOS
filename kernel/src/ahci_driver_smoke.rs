@@ -43,7 +43,7 @@ use crate::pci::{PciAddress, config_read_u32};
 use crate::pci::{self, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 use crate::{pmm, serial};
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
 use wolfos_model::disk_pattern;
 
 /// ABAR's first page; distinct from every other proof slot.
@@ -59,19 +59,20 @@ pub(crate) const ABAR: usize = 0x24;
 /// Spins per wait. QEMU completes commands in its main loop, so the polling
 /// CPU only waits for another host thread.
 const WAIT_SPINS: u64 = 100_000_000;
+#[cfg(not(ahci_desktop))]
 const MARK: u8 = 0xee;
 /// A table per slot, 256 bytes apart in one frame: at most 16 slots.
 const TABLE_STRIDE: usize = 256;
 const MAX_SLOTS: u32 = (PAGE_BYTES / TABLE_STRIDE) as u32;
 const SECTOR: usize = layout::SECTOR_BYTES as usize;
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
 const SECTORS_PER_PAGE: u16 = (PAGE_BYTES / SECTOR) as u16;
 const BATCH: u32 = 4;
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated, feature = "ahci-fault-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop)), feature = "ahci-fault-smoke"))]
 const TAG_FIRST: &[u8; 16] = b"WOLFOS-AHCI-HEAD";
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
 const TAG_LAST: &[u8; 16] = b"WOLFOS-AHCI-TAIL";
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
 const TAG_WRITE: &[u8; 16] = b"WOLFOS-AHCI-WROT";
 
 /// Frame roles.
@@ -160,7 +161,7 @@ impl Frames {
 pub(crate) struct Port<'a> {
     port: usize,
     /// Command slots with a table: the driver proof uses every one.
-    #[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+    #[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
     slots: u32,
     frames: &'a Frames,
     commands: u32,
@@ -387,7 +388,7 @@ fn run<T>(frames: &Frames, body: impl FnOnce(&mut Port, &Identity) -> Result<T, 
     }
     let mut p = Port {
         port,
-        #[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+        #[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
         slots,
         frames,
         commands: 0,
@@ -549,13 +550,13 @@ impl Port<'_> {
     }
 }
 
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
 fn check_page(page: &[u8; PAGE_BYTES], tag: &[u8; 16], lba: u64, scratch: &mut [u8; PAGE_BYTES]) -> bool {
     disk_pattern::fill(tag, lba, scratch);
     page == scratch
 }
 
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
 struct Exercised {
     tail_lba: u64,
     write_lba: u64,
@@ -564,7 +565,7 @@ struct Exercised {
     slots_used: u32,
 }
 
-#[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
+#[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
 fn exercise(p: &mut Port, identity: &Identity) -> Result<Exercised, &'static str> {
     let frames = p.frames;
     let per_page = u64::from(SECTORS_PER_PAGE);
@@ -670,10 +671,18 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
 #[cfg(ahci_translated)]
 pub(crate) mod translated {
     use super::{
-        DATA_A, DATA_B, DATA_C, Exercised, FRAMES, Found, Frames, IDENTIFY, LIST, MARK, PAGE_BYTES,
-        Port, SECTORS_PER_PAGE, TABLES, TAG_FIRST, check_page, exercise, layout, read32, run, write32,
+        DATA_A, DATA_B, DATA_C, FRAMES, Found, Frames, IDENTIFY, LIST, PAGE_BYTES, Port, TABLES, layout,
+        read32, run, write32,
     };
+    #[cfg(not(ahci_desktop))]
+    use super::{Exercised, MARK, TAG_FIRST, check_page, exercise};
+    #[cfg(not(ahci_desktop))]
     use crate::serial;
+    #[cfg(ahci_desktop)]
+    pub(crate) use desktop::{Evidence, check_read, report, run_translated};
+
+    /// Sectors a probe's page takes.
+    const SECTORS_PER_PAGE: u16 = (PAGE_BYTES / super::SECTOR) as u16;
 
     pub(crate) use super::AHCI_CLASS as CLASS;
 
@@ -696,6 +705,7 @@ pub(crate) mod translated {
     pub(crate) const READ_TARGET: usize = DATA_A;
     pub(crate) const REVOKED: usize = DATA_B;
 
+    #[cfg(not(ahci_desktop))]
     pub(crate) struct Evidence {
         found: Found,
         done: Exercised,
@@ -717,16 +727,22 @@ pub(crate) mod translated {
             match self.port.issue(1) {
                 Ok(()) => Ok(0),
                 Err(refusal) => {
-                    self.port.stop()?;
-                    write32(self.port.register(layout::PX_CMD), read32(self.port.register(layout::PX_CMD)) | layout::CMD_FRE);
-                    self.port.start()?;
+                    recover(self.port)?;
                     Ok((refusal.tfd as u16).max(1))
                 }
             }
         }
     }
 
+    /// Start the port again after an error (AHCI 6.2.2.1).
+    fn recover(port: &Port) -> Result<(), &'static str> {
+        port.stop()?;
+        write32(port.register(layout::PX_CMD), read32(port.register(layout::PX_CMD)) | layout::CMD_FRE);
+        port.start()
+    }
+
     /// What a good read of the first page leaves in `role`.
+    #[cfg(not(ahci_desktop))]
     pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static str> {
         let mut expected = [0u8; PAGE_BYTES];
         if check_page(frames.page(role), TAG_FIRST, 0, &mut expected) { Ok(()) } else { Err("read_mismatch") }
@@ -735,6 +751,7 @@ pub(crate) mod translated {
     /// The whole driver proof on `frames`, then `probes` on the started
     /// port. An HBA reset stops whatever firmware left running, so
     /// `controller_was_enabled` reports the HBA's AHCI mode before it.
+    #[cfg(not(ahci_desktop))]
     pub(crate) fn run_translated(
         frames: &Frames,
         controller_was_enabled: &mut bool,
@@ -751,6 +768,7 @@ pub(crate) mod translated {
         Ok(Evidence { found, done, commands })
     }
 
+    #[cfg(not(ahci_desktop))]
     pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_only, write_only, read_write): (usize, usize, usize)) {
         let (status, error) = layout::task_file(evidence.done.refused.tfd);
         serial::write_fmt(format_args!(
@@ -776,6 +794,101 @@ pub(crate) mod translated {
             write_only,
             read_write,
         ));
+    }
+
+    /// WolfDesktop with its files on the disk, in the driver proof's place
+    /// (ADR-0434).
+    #[cfg(ahci_desktop)]
+    mod desktop {
+        use super::super::{Refusal, SECTOR};
+        use super::{DATA_A, DATA_C, FRAMES, Found, Frames, Io, Port, layout, read32, recover, run};
+        use crate::desktop_disk::{self, BLOCK, Drive, Failure};
+        use crate::serial;
+
+        const _: () = assert!(SECTOR == BLOCK);
+
+        pub(crate) struct Evidence {
+            found: Found,
+            commands: u32,
+        }
+
+        struct Sata<'p, 'f> {
+            port: &'p mut Port<'f>,
+            sectors: u64,
+        }
+
+        impl Sata<'_, '_> {
+            /// An error the disk reported is over once the port runs
+            /// again. After one that took too long the port is stopped, and
+            /// stays so.
+            fn settle(&mut self, outcome: Result<(), Refusal>) -> Result<(), Failure> {
+                let Err(refusal) = outcome else { return Ok(()) };
+                let (status, error) = layout::task_file(refusal.tfd);
+                serial::write_fmt(format_args!(
+                    "WOLFOS_AHCI_COMMAND_REFUSED is={:#010x} status={status:#04x} error={error:#04x}\n", refusal.is
+                ));
+                if refusal.is & layout::IS_TFES == 0 || status & layout::STS_ERR == 0 {
+                    return Err(Failure::Broken("command_not_completed"));
+                }
+                recover(self.port).map_err(Failure::Broken)?;
+                Err(Failure::Refused)
+            }
+        }
+
+        impl Drive for Sata<'_, '_> {
+            fn blocks(&self) -> u64 {
+                self.sectors
+            }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
+                let outcome = self.port.one(0, layout::ATA_READ_DMA_EXT, lba, 1, Some((DATA_A, 0)));
+                self.settle(outcome)?;
+                block.copy_from_slice(&self.port.frames.page(DATA_A)[..BLOCK]);
+                Ok(())
+            }
+            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), Failure> {
+                self.port.frames.page(DATA_C)[..BLOCK].copy_from_slice(block);
+                let outcome = self.port.one(0, layout::ATA_WRITE_DMA_EXT, lba, 1, Some((DATA_C, 0)));
+                self.settle(outcome)
+            }
+            fn flush(&mut self) -> Result<(), Failure> {
+                let outcome = self.port.one(0, layout::ATA_FLUSH_CACHE_EXT, 0, 0, None);
+                self.settle(outcome)
+            }
+        }
+
+        /// The first page as the disk gave it before the probes, in DATA_C.
+        pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static str> {
+            if frames.page(role) == frames.page(DATA_C) { Ok(()) } else { Err("read_mismatch") }
+        }
+
+        pub(crate) fn run_translated(
+            frames: &Frames,
+            controller_was_enabled: &mut bool,
+            probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
+        ) -> Result<Evidence, &'static str> {
+            *controller_was_enabled = read32(layout::REG_GHC) & layout::GHC_AE != 0;
+            let (found, (), commands) = run(frames, |port, identity| {
+                desktop_disk::run("ahci", &mut Sata { port, sectors: identity.sectors })?;
+                let mut io = Io { port };
+                if io.read(frames.dma[DATA_C])? != 0 {
+                    return Err("reference_read_failed");
+                }
+                probes(&mut io, frames)
+            })?;
+            Ok(Evidence { found, commands })
+        }
+
+        pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_only, write_only, read_write): (usize, usize, usize)) {
+            serial::write_fmt(format_args!(
+                "WOLFOS_AHCI_IOMMU_DESKTOP_OK version={:#010x} serial=\"{}\" s64a={} implemented={:#x} atapi_ports={} blocks={} disk_port={} io_commands={} stopped=1 ahci_mode_was_on={} mapped={} read_only={read_only} write_only={write_only} read_write={read_write} faults_during_io=0\n",
+                evidence.found.version,
+                super::super::text(&evidence.found.identity.serial),
+                u8::from(evidence.found.caps.wide),
+                evidence.found.implemented,
+                evidence.found.atapi_ports,
+                evidence.found.identity.sectors, evidence.found.port, evidence.commands, u8::from(controller_was_enabled), FRAMES,
+            ));
+        }
     }
 }
 

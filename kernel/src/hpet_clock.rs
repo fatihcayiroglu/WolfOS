@@ -21,31 +21,31 @@
 pub const HPET_MMIO_BASE: u64 = 0xFED0_0000;
 /// One unused canonical virtual page reserved for this mapping, next to the
 /// xAPIC slot. Chosen so an existing mapping is detected instead of clobbered.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub const HPET_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0000_3000;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub const REG_CAPABILITIES_ID: usize = 0x00;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub const REG_GENERAL_CONFIG: usize = 0x10;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub const REG_MAIN_COUNTER: usize = 0xF0;
 /// General Configuration bit 0. The main counter stays halted until this is
 /// set, so a device that never sees it enabled would only ever read zero.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub const CONF_ENABLE_CNF: u64 = 1 << 0;
 /// The ID register's vendor field must be a real PCI-SIG vendor id: 0x8086 is
 /// what QEMU's HPET device reports. A wrong value means "not a device we have
 /// validated", not "close enough".
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, feature = "hpet-ap-timer-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack, feature = "hpet-ap-timer-smoke"))]
 pub const EXPECTED_VENDOR_ID: u16 = 0x8086;
 /// The HPET specification caps the counter clock period at 100 ns, i.e. 10^8 fs.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, feature = "hpet-ap-timer-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack, feature = "hpet-ap-timer-smoke"))]
 pub const MAX_PERIOD_FS: u32 = 100_000_000;
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub const FEMTOSECONDS_PER_MS: u128 = 1_000_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, feature = "hpet-ap-timer-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack, feature = "hpet-ap-timer-smoke"))]
 pub enum ClockError {
     BadVendor,
     BadRevision,
@@ -54,7 +54,7 @@ pub enum ClockError {
     NoTimers,
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, feature = "hpet-ap-timer-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack, feature = "hpet-ap-timer-smoke"))]
 impl ClockError {
     pub fn label(self) -> &'static str {
         match self {
@@ -69,7 +69,7 @@ impl ClockError {
 
 /// Decoded, validated facts from the general capabilities and ID register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, feature = "hpet-ap-timer-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack, feature = "hpet-ap-timer-smoke"))]
 pub struct Capabilities {
     pub vendor_id: u16,
     pub revision: u8,
@@ -79,7 +79,7 @@ pub struct Capabilities {
 }
 
 /// Bits of the general capabilities and ID register (HPET specification 2.3.1).
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, feature = "hpet-ap-timer-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack, feature = "hpet-ap-timer-smoke"))]
 pub fn decode_capabilities(raw: u64) -> Result<Capabilities, ClockError> {
     // Layout: 0:7 revision, 8:12 number of timers minus one, 13 64-bit
     // counter, 16:31 vendor id, 32:63 counter clock period in femtoseconds.
@@ -101,7 +101,7 @@ pub fn decode_capabilities(raw: u64) -> Result<Capabilities, ClockError> {
 }
 
 /// Converts counter ticks to milliseconds using only the device-reported period.
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub fn ticks_to_ms(ticks: u64, period_fs: u32) -> u64 {
     let femtoseconds = (ticks as u128) * (period_fs as u128);
     (femtoseconds / FEMTOSECONDS_PER_MS).min(u64::MAX as u128) as u64
@@ -119,7 +119,7 @@ pub fn deadline_reached(start: u64, now: u64, period_fs: u32, window_ms: u64) ->
     elapsed_ms(start, now, period_fs) >= window_ms
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 mod mmio {
     use super::*;
     use limine::memmap::Entry;
@@ -304,11 +304,11 @@ mod mmio {
     }
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub use mmio::{counter, init, period_fs};
 
 /// Milliseconds since the counter started, from the validated device clock.
-#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session))]
+#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 #[cfg(any(
     test,
     all(

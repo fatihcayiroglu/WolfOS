@@ -515,7 +515,7 @@ impl Super {
 
 /// What `Volume::verify` read: every committed file, and how many failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(any(test, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
 pub struct Verified {
     pub files: u32,
     pub bytes: u64,
@@ -1149,7 +1149,7 @@ impl Volume {
     /// would not read, and the check goes on to the next file: one damaged
     /// file must not hide the state of the rest. Nothing is written or
     /// repaired. Only a volume that cannot be checked at all is an `Err`.
-    #[cfg(any(test, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
     pub fn verify(
         &self,
         dev: &mut impl Disk,
@@ -1182,7 +1182,7 @@ impl Volume {
     }
 
     /// The CRC-32 of a file's `size` bytes, read a block at a time.
-    #[cfg(any(test, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
     fn file_crc(&self, dev: &mut impl Disk, scratch: &mut [u8], index: usize) -> Result<u32, Error> {
         let mut crc = !0u32;
         let mut left = self.entries.get(index).size;

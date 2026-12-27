@@ -580,6 +580,16 @@ impl<'a> Files<'a> {
         volume.write(&mut self.disk, &mut self.scratch, to, &self.copy[..len])
     }
 
+    /// Read every file against its checksum (ADR-0207), giving `bad` the
+    /// path of each that fails, and why. Nothing is written.
+    pub fn check(&mut self, bad: &mut dyn FnMut(&str, Error)) -> Result<wolffs::Verified, Error> {
+        let volume = self.volume.as_ref().ok_or(Error::NotFormatted)?;
+        volume.verify(&mut self.disk, &mut self.scratch, |entry, why| {
+            let mut path = [0u8; PATH_BYTES];
+            bad(volume.path(entry, &mut path).unwrap_or(entry.name()), why);
+        })
+    }
+
     /// The entry at `path`; the root has none.
     pub fn entry(&self, path: &str) -> Option<Entry> {
         self.volume.as_ref()?.find(path)
@@ -1871,5 +1881,30 @@ mod tests {
         let other = platter(256);
         other.write(BLANK_BLOCKS, &block).unwrap();
         assert!(started().format_disk(other).is_ok());
+    }
+
+    #[test]
+    fn check_names_the_damaged_file_and_reads_the_others() {
+        let bytes = Box::leak(vec![0u8; RAM_BYTES].into_boxed_slice());
+        let base = bytes.as_mut_ptr();
+        let mut files = Files::start(bytes);
+        files.make_folder("mine").unwrap();
+        files.write_file("mine/kept.txt", b"kept as written").unwrap();
+        files.write_file("mine/lost.txt", b"a bit will flip here").unwrap();
+        let generation = files.summary();
+        let check = |files: &mut Files<'_>| {
+            let mut bad = Vec::new();
+            let read = files.check(&mut |path, why| bad.push((path.to_owned(), why))).unwrap();
+            (read, bad)
+        };
+        let (whole, bad) = check(&mut files);
+        assert!(whole.files > 2 && whole.bad == 0 && bad.is_empty());
+        let block = files.entry("mine/lost.txt").unwrap().first as usize;
+        // SAFETY: inside the leaked volume, with no reference to it in use.
+        unsafe { *base.add(block * BLOCK + 3) ^= 1 };
+        let (read, bad) = check(&mut files);
+        assert_eq!((read.files, read.bytes, read.bad), (whole.files, whole.bytes, 1));
+        assert_eq!(bad, [("mine/lost.txt".to_owned(), Error::Corrupt)]);
+        assert_eq!(files.summary(), generation, "nothing is written");
     }
 }

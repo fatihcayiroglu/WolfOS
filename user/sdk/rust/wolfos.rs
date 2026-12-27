@@ -14,6 +14,9 @@
 
 use core::arch::asm;
 
+mod date;
+pub use date::Date;
+
 pub mod sys {
     pub const PUTC: u64 = 4;
     pub const OPEN: u64 = 6;
@@ -55,6 +58,12 @@ pub mod sys {
     pub const AUDIO_WRITE: u64 = 65;
     pub const AUDIO_READ: u64 = 66;
     pub const AUDIO_CLOSE: u64 = 67;
+    pub const NET_STATUS: u64 = 68;
+    pub const NET_CONNECT: u64 = 69;
+    pub const NET_SEND: u64 = 70;
+    pub const NET_RECEIVE: u64 = 71;
+    pub const NET_CLOSE: u64 = 72;
+    pub const TIME: u64 = 73;
 }
 
 /// A system call: the result, or a negative errno.
@@ -81,6 +90,13 @@ pub fn exit(status: i32) -> ! {
 }
 pub fn pid() -> u64 { call(sys::GETPID, 0, 0, 0) as u64 }
 pub fn ticks() -> u64 { call(sys::TICKS, 0, 0, 0) as u64 }
+
+/// Seconds since 1970 in UTC (ADR-0433); an errno without a clock. To
+/// measure how long something took, use `ticks`.
+pub fn time() -> Result<u64, u64> { check(call(sys::TIME, 0, 0, 0)) }
+/// The same as clocks where the user is show it.
+pub fn local_time() -> Result<u64, u64> { check(call(sys::TIME, 1, 0, 0)) }
+
 pub fn sleep(ticks: u64) { call(sys::SLEEP, ticks.clamp(1, 1000), 0, 0); }
 
 /// The CPUs this program may run on, bit per CPU, bit 0 the boot processor
@@ -168,6 +184,106 @@ macro_rules! print {
 macro_rules! println {
     () => {{ $crate::print!("\n"); }};
     ($($t:tt)*) => {{ $crate::print!($($t)*); $crate::print!("\n"); }};
+}
+
+/// Byte streams to a host's TCP port (ADR-0431), once the user typed
+/// `net allow PID`. Errors are errnos as positive numbers.
+pub mod net {
+    use super::{call, check, sys};
+    pub const DEVICE: u64 = 1;
+    pub const LINK: u64 = 2;
+    pub const ONLINE: u64 = 4;
+    pub const ALLOWED: u64 = 8;
+    const EAGAIN: u64 = 11;
+    const EACCES: u64 = 13;
+
+    /// `DEVICE`, `LINK`, `ONLINE` and `ALLOWED`.
+    pub fn status() -> u64 { check(call(sys::NET_STATUS, 0, 0, 0)).unwrap_or(0) }
+
+    /// Ask the user, by name, for the network and wait up to `ticks`.
+    pub fn ask(program: &str, ticks: u64) -> Result<(), u64> {
+        let start = super::ticks();
+        if status() & ALLOWED == 0 {
+            println!("{}: type net allow {}", program, super::pid());
+        }
+        while status() & ALLOWED == 0 {
+            if super::ticks() - start > ticks { return Err(EACCES); }
+            super::sleep(10);
+        }
+        Ok(())
+    }
+
+    /// A short reason for an errno of these calls.
+    pub fn error(why: u64) -> &'static str {
+        match why {
+            2 => "no such host",
+            EACCES => "not allowed",
+            16 => "too many connections",
+            19 => "no network device",
+            100 => "offline",
+            101 => "host unreachable",
+            104 => "connection refused or reset",
+            110 => "no answer in time",
+            _ => "failed",
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum State {
+        Connecting,
+        Open,
+        /// The other side has sent everything.
+        Finished,
+    }
+
+    /// One connection; dropping it closes it, and what was sent still goes.
+    pub struct Stream(u64);
+    impl Stream {
+        /// Start to connect to `host`, a name or an IPv4 address.
+        pub fn connect(host: &str, port: u16) -> Result<Self, u64> {
+            check(call(sys::NET_CONNECT, host.as_ptr() as u64, host.len() as u64, port.into())).map(Self)
+        }
+        /// Connect, sleeping until the other side answered.
+        pub fn open(host: &str, port: u16) -> Result<Self, u64> {
+            let stream = Self::connect(host, port)?;
+            while stream.state()? == State::Connecting { super::sleep(1); }
+            Ok(stream)
+        }
+        /// The connection's state, or why it failed.
+        pub fn state(&self) -> Result<State, u64> {
+            Ok(match check(call(sys::NET_STATUS, 1, self.0, 0))? {
+                0 => State::Connecting,
+                1 => State::Open,
+                _ => State::Finished,
+            })
+        }
+        /// Bytes the other side has not acknowledged.
+        pub fn unsent(&self) -> Result<usize, u64> { check(call(sys::NET_STATUS, 2, self.0, 0)).map(|n| n as usize) }
+        /// Send all of `data`, sleeping while there is no room.
+        pub fn write(&mut self, mut data: &[u8]) -> Result<(), u64> {
+            while !data.is_empty() {
+                match check(call(sys::NET_SEND, self.0, data.as_ptr() as u64, data.len().min(1024) as u64)) {
+                    Ok(n) => data = &data[n as usize..],
+                    Err(EAGAIN) => { super::sleep(1); }
+                    Err(why) => return Err(why),
+                }
+            }
+            Ok(())
+        }
+        /// What has come, sleeping until something has; 0 at the end.
+        pub fn read(&mut self, data: &mut [u8]) -> Result<usize, u64> {
+            loop {
+                match check(call(sys::NET_RECEIVE, self.0, data.as_mut_ptr() as u64, data.len().min(1024) as u64)) {
+                    Ok(n) => return Ok(n as usize),
+                    Err(EAGAIN) => { super::sleep(1); }
+                    Err(why) => return Err(why),
+                }
+            }
+        }
+    }
+    impl Drop for Stream {
+        fn drop(&mut self) { call(sys::NET_CLOSE, self.0, 0, 0); }
+    }
 }
 
 /// A file opened for reading anywhere on the volume.

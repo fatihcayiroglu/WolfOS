@@ -6,7 +6,9 @@
 //! registers and one receive and one transmit ring on I/O virtual addresses,
 //! and `net_session` runs over it: DHCP, ARP, ping, UDP, TCP, DNS, and the
 //! cable pulled and put back. The probes then receive a frame at addresses
-//! the domain denies. Completions are polled; no interrupt is enabled.
+//! the domain denies. Completions are polled; no interrupt is enabled. The
+//! desktop flavor runs WolfDesktop over the driver in the session's place
+//! (ADR-0431).
 
 use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
@@ -14,7 +16,9 @@ use wolfos_model::e1000e::{self, BUFFER_BYTES, PAGES, Registers as _, RingAt};
 
 use crate::hpet_clock;
 use crate::net::{self, Mac};
-use crate::net_session::{self as session, Nic, Session, TX_BUFFERS, WAIT_SPINS};
+#[cfg(net_session)]
+use crate::net_session::{self as session, Session};
+use crate::nic::{self, Nic, TX_BUFFERS, WAIT_SPINS};
 use crate::pci::{PciAddress, config_read_u32};
 use crate::qemu_pci_write::config_write_u16;
 use crate::{pmm, serial};
@@ -225,6 +229,7 @@ impl<'a> Port<'a> {
 }
 
 impl Nic for Port<'_> {
+    #[cfg(net_session)]
     const TAG: &'static str = TAG;
 
     fn send(&mut self, build: impl FnOnce(&mut [u8]) -> Result<usize, net::Error>) -> Result<(), &'static str> {
@@ -300,7 +305,7 @@ impl Io<'_, '_> {
         self.port.post(Some(target))?;
         self.sequence += 1;
         let (mac, sequence) = (self.mac, self.sequence);
-        self.port.send(|out| session::write_ping(out, mac, session::GATEWAY_MAC, sequence))?;
+        self.port.send(|out| nic::write_ping(out, mac, nic::GATEWAY_MAC, sequence))?;
         let ring = self.port.frames.ring(RX_RING);
         let mut frame = Ok(None);
         until(PROBE_WAIT_MS, || {
@@ -320,8 +325,8 @@ impl Io<'_, '_> {
 pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static str> {
     fence(Ordering::Acquire);
     let mac = Mac(e1000e::address(&Regs).map_err(e1000e::Error::reason)?);
-    let (frame, rest) = frames.page(role).split_at(session::PING_FRAME);
-    let answered = session::echo_reply(frame, mac).is_some_and(|sequence| sequence >= FIRST_PROBE);
+    let (frame, rest) = frames.page(role).split_at(nic::PING_FRAME);
+    let answered = nic::echo_reply(frame, mac).is_some_and(|sequence| sequence >= FIRST_PROBE);
     if answered && rest.iter().all(|&byte| byte == rest[0]) { Ok(()) } else { Err("read_mismatch") }
 }
 
@@ -331,6 +336,7 @@ const FIRST_PROBE: u16 = 100;
 pub(crate) struct Evidence {
     mac: Mac,
     link: e1000e::Link,
+    #[cfg(net_session)]
     session: session::Evidence,
 }
 
@@ -366,7 +372,11 @@ pub(crate) fn run(
     }
     let link = e1000e::link(&Regs);
     let mac = Mac(mac);
+    #[cfg(net_stack)]
+    crate::net_device::desktop(&mut port, mac, &mut random)?;
+    #[cfg(net_session)]
     let mut live = Session::new(port, mac, session::Evidence::draw(&mut random)?);
+    #[cfg(net_session)]
     if let Err(why) = session::exchange(&mut live) {
         let said = &live.evidence;
         serial::write_fmt(format_args!(
@@ -375,7 +385,9 @@ pub(crate) fn run(
         ));
         return Err(why);
     }
-    let mut io = Io { port: &mut live.nic, mac, sequence: FIRST_PROBE };
+    #[cfg(net_session)]
+    let mut port = live.nic;
+    let mut io = Io { port: &mut port, mac, sequence: FIRST_PROBE };
     for role in [READ_TARGET, REVOKED] {
         if io.read(frames.dma[role])? != 0 {
             return Err("read_before_probes_failed");
@@ -383,7 +395,12 @@ pub(crate) fn run(
         check_read(frames, role)?;
     }
     probes(&mut io, frames)?;
-    Ok(Evidence { mac, link, session: live.evidence })
+    Ok(Evidence {
+        mac,
+        link,
+        #[cfg(net_session)]
+        session: live.evidence,
+    })
 }
 
 /// Stop the rings and the controller's bus mastering, whatever `run` reached.
@@ -401,10 +418,11 @@ pub(crate) fn report(
 ) {
     serial::write_fmt(format_args!(
         "WOLFOS_E1000E_DEVICE mac={} speed={} full_duplex={} rx_descriptors={RX_DESCRIPTORS} tx_descriptors={TX_DESCRIPTORS}\n",
-        core::str::from_utf8(&session::hex(evidence.mac.0)).unwrap_or("?"),
+        core::str::from_utf8(&nic::hex(evidence.mac.0)).unwrap_or("?"),
         evidence.link.speed,
         u8::from(evidence.link.full_duplex),
     ));
+    #[cfg(net_session)]
     if let Err(reason) = session::report::<Port>(&evidence.session, "") {
         serial::write_fmt(format_args!("WOLFOS_E1000E_ERROR reason={reason}\n"));
     }

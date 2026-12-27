@@ -21,6 +21,8 @@ mod shell_command;
 #[cfg(not(test))]
 use crate::shell_command;
 use shell_command::Command;
+use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
+use wolfos_model::display_viewport::{self, Viewport};
 
 #[cfg(test)]
 #[path = "unicode_width.rs"]
@@ -36,11 +38,11 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"scale auto", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"sound", b"devices",
+    b"sound", b"devices", b"net", b"net allow", b"net deny",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -59,6 +61,12 @@ pub struct Facts {
     pub total_frames: usize,
     pub metadata_frames: usize,
     pub allocated_frames: usize,
+    /// The interface scale in use, in percent; 0 follows the screen.
+    pub scale: u16,
+    /// Seconds since 1970 in UTC, if the machine has a clock.
+    pub unix: Option<u64>,
+    /// The user's time zone, in minutes east of UTC.
+    pub zone: i16,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
 }
@@ -89,9 +97,78 @@ pub enum Action {
     Edit,
     /// Switch the terminal's keyboard layout.
     Layout(KeyLayout),
+    /// Show the interface at this scale, in percent; 0 follows the screen.
+    Scale(u16),
+    /// Show times this many minutes east of UTC.
+    Zone(i16),
     /// A foreground process runs; the prompt waits for
     /// [`Shell::ended`] to report it.
     Wait,
+}
+
+/// `scale`: what fits this screen, and the one in use; `scale auto` or
+/// `scale 150` asks the desktop for it (ADR-0432).
+fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("scale");
+    let fits = |percent| Viewport::scaled(facts.width, facts.height, percent);
+    let percent = match wanted.strip_suffix(b"%").unwrap_or(wanted) {
+        b"auto" => Some(display_viewport::AUTO),
+        text => core::str::from_utf8(text).ok().and_then(|t| t.parse().ok()).filter(|&p| p != display_viewport::AUTO),
+    };
+    if let Some(view) = percent.and_then(fits) {
+        let (width, height) = view.logical_size();
+        reply.action = Action::Scale(percent.unwrap_or(display_viewport::AUTO));
+        reply.put(b"interface: ");
+        reply.number(width.into());
+        reply.put(b"x");
+        reply.number(height.into());
+        return reply.put(b"\r\n");
+    }
+    reply.put(b"scale auto");
+    for percent in display_viewport::SCALES {
+        if percent != display_viewport::AUTO && fits(percent).is_some() {
+            reply.put(b" | ");
+            reply.number(percent.into());
+        }
+    }
+    reply.put(b"\r\nnow ");
+    if facts.scale == display_viewport::AUTO {
+        reply.put(b"auto\r\n");
+    } else {
+        reply.number(facts.scale.into());
+        reply.put(b"%\r\n");
+    }
+}
+
+/// `date`: the day and time here; `date zone +03:00` says where here is
+/// (ADR-0433).
+fn date_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("date");
+    let zone = match wanted.strip_prefix(b"zone") {
+        Some(zone) => {
+            let zone = parse_zone(trim(zone));
+            if let Some(zone) = zone {
+                reply.action = Action::Zone(zone);
+            }
+            zone
+        }
+        None => wanted.is_empty().then_some(facts.zone),
+    };
+    let Some(zone) = zone else {
+        return reply.put(b"date, or date zone +HH:MM east or -HH:MM west of UTC\r\n");
+    };
+    let here = facts.unix.map(|unix| local(unix, zone));
+    let Some((here, civil)) = here.and_then(|here| Some((here, Civil::at(here)?))) else {
+        return reply.put(b"this machine has no clock that keeps time\r\n");
+    };
+    let mut text = [0u8; 19];
+    civil.text(&mut text);
+    reply.put(WEEKDAYS[weekday(here)].as_bytes());
+    reply.put(b" ");
+    reply.put(&text);
+    reply.put(b" ");
+    reply.put(&zone_text(zone));
+    reply.put(b"\r\n");
 }
 
 /// How a Ring 3 process ended (ADR-0340, ADR-0341).
@@ -243,6 +320,14 @@ pub trait Processes {
     fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         0
     }
+    /// Every program's connection, and the network; None without a device.
+    fn network(&mut self, _each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
+        None
+    }
+    /// Let a program use the network, or no longer.
+    fn allow_network(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
+        Err("network consent unavailable")
+    }
     /// Every open audio stream; whether there is an audio device.
     fn sounds(&mut self, _each: &mut dyn FnMut(&SoundInfo)) -> bool {
         false
@@ -255,6 +340,32 @@ pub trait Processes {
     fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
         Err("no package manager on this desktop")
     }
+}
+
+/// The network, for `net` (ADR-0431).
+#[derive(Clone, Copy)]
+pub struct NetInfo {
+    pub link: bool,
+    pub address: Option<[u8; 4]>,
+    pub gateway: Option<[u8; 4]>,
+    pub dns: Option<[u8; 4]>,
+}
+
+#[derive(Clone, Copy)]
+pub enum NetState {
+    Connecting,
+    Open,
+    Finished,
+    Failed,
+}
+
+/// One program's connection.
+#[derive(Clone, Copy)]
+pub struct NetConnection {
+    pub pid: u64,
+    pub state: NetState,
+    /// Bytes the other side has not acknowledged.
+    pub unsent: usize,
 }
 
 /// One program's open audio stream, for `sound` (ADR-0425).
@@ -410,6 +521,11 @@ pub trait Volume {
     fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
         Err(b"no_disk")
     }
+    /// Read every file against its checksum, giving `bad` the path of each
+    /// that fails and why: how many files, their bytes, and how many failed.
+    fn check(&mut self, _bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
+        Err(b"no_volume")
+    }
 }
 
 /// Where the shell's files live, for `disk`.
@@ -535,6 +651,46 @@ impl Reply {
         }
         self.put(b"0x");
         self.put(&digits);
+    }
+
+    /// `net`: the address and every program's connections.
+    fn network(&mut self, procs: &mut dyn Processes) {
+        let mut any = false;
+        let network = procs.network(&mut |c| {
+            if !any {
+                self.put(b"  PID CONNECTION  UNSENT\r\n");
+            }
+            any = true;
+            self.put(b"  ");
+            self.padded(c.pid, 3);
+            self.put(match c.state {
+                NetState::Connecting => b" connecting",
+                NetState::Open => b" open      ",
+                NetState::Finished => b" finished  ",
+                NetState::Failed => b" failed    ",
+            });
+            self.padded(c.unsent as u64, 8);
+            self.put(b"\r\n");
+        });
+        let Some(network) = network else {
+            return self.put(b"no network device; everything else works without one\r\n");
+        };
+        if !network.link {
+            return self.put(b"the cable is unplugged\r\n");
+        }
+        if network.address.is_none() {
+            return self.put(b"waiting for an address\r\n");
+        }
+        for (name, ip) in [(&b"address "[..], network.address), (b", gateway ", network.gateway), (b", dns ", network.dns)] {
+            if let Some(ip) = ip {
+                self.put(name);
+                for (n, byte) in ip.into_iter().enumerate() {
+                    if n > 0 { self.put(b"."); }
+                    self.number(byte.into());
+                }
+            }
+        }
+        self.put(b"\r\n");
     }
 
     /// `00:02.0 8086:10d3 Ethernet                  82574L, held`
@@ -795,6 +951,40 @@ impl Shell {
                 }
                 return true;
             }
+            b"disk check" => {
+                reply.ran = Some("disk_check");
+                // As many names as leave room for the sum below them.
+                let mut named = 0;
+                let result = volume.check(&mut |path, why| {
+                    named += 1;
+                    if named <= 8 {
+                        reply.put(b"damaged: ");
+                        reply.put(path.as_bytes());
+                        reply.put(b" (");
+                        reply.put(why);
+                        reply.put(b")\r\n");
+                    }
+                });
+                match result {
+                    Ok((files, bytes, bad)) => {
+                        if bad != 0 {
+                            reply.ran = Some("disk_check_damaged");
+                        }
+                        reply.number(files.into());
+                        reply.put(b" files read, ");
+                        reply.number(bytes);
+                        reply.put(b" bytes, ");
+                        reply.number(bad.into());
+                        reply.put(b" damaged\r\n");
+                    }
+                    Err(why) => {
+                        reply.put(b"disk check: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
             b"disk format" => {
                 reply.ran = Some("disk_format");
                 match volume.format_spare() {
@@ -972,6 +1162,28 @@ impl Shell {
                         Err(why) => { reply.put(b"sound: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
                     },
                     _ => reply.put(b"sound | sound PID 0-100 | sound PID mute | unmute\r\n"),
+                }
+                return true;
+            }
+            [b'n', b'e', b't', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                reply.ran = Some("net");
+                let mut parts = words(trim(rest));
+                let (verb, pid, extra) = (parts.next(), parts.next(), parts.next());
+                let pid = pid.and_then(|p| core::str::from_utf8(p).ok()?.parse::<u64>().ok()).filter(|&p| p != 0);
+                match (verb, pid, extra) {
+                    (None, ..) => reply.network(procs),
+                    (Some(verb @ (b"allow" | b"deny")), Some(pid), None) => {
+                        let allow = verb == b"allow";
+                        match procs.allow_network(pid, allow) {
+                            Ok(()) => {
+                                reply.put(if allow { b"network allowed for PID " } else { b"network denied to PID " });
+                                reply.number(pid);
+                                reply.put(b" (until exit or a change)\r\n");
+                            }
+                            Err(why) => { reply.put(b"net: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
+                        }
+                    }
+                    _ => reply.put(b"net | net allow PID | net deny PID (verified built-in only)\r\n"),
                 }
                 return true;
             }
@@ -1783,6 +1995,16 @@ impl Shell {
             {
                 return;
             }
+            if let [b's', b'c', b'a', b'l', b'e', rest @ ..] = &copy[..n]
+                && (rest.is_empty() || rest[0] == b' ')
+            {
+                return scale_command(trim(rest), facts, reply);
+            }
+            if let [b'd', b'a', b't', b'e', rest @ ..] = &copy[..n]
+                && (rest.is_empty() || rest[0] == b' ')
+            {
+                return date_command(trim(rest), facts, reply);
+            }
         }
         let line = trim(&self.line[..self.len]);
         match line {
@@ -1823,7 +2045,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format, disk check\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -1996,6 +2218,9 @@ mod tests {
             total_frames: 131_072,
             metadata_frames: 4,
             allocated_frames: 1_020,
+            scale: 0,
+            unix: Some(1_798_398_309),
+            zone: 180,
             power_plan: true,
         }
     }
@@ -2620,6 +2845,98 @@ mod tests {
     }
 
     #[test]
+    fn date_shows_the_time_here_and_takes_a_zone() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"date\r");
+        assert_eq!((reply.ran, reply.action), (Some("date"), Action::None));
+        assert!(text(&reply).contains("Sun 2026-12-27 22:05:09 +03:00\r\n"), "{}", text(&reply));
+        let reply = typed(&mut shell, b"date zone +10:00\r");
+        assert_eq!(reply.action, Action::Zone(600));
+        assert!(text(&reply).contains("Mon 2026-12-28 05:05:09 +10:00\r\n"), "{}", text(&reply));
+        for bad in [&b"date zone\r"[..], b"date zone 3\r", b"date zone +15:00\r", b"date 2026\r"] {
+            let reply = typed(&mut shell, bad);
+            assert_eq!(reply.action, Action::None);
+            assert!(text(&reply).contains("date, or date zone +HH:MM"));
+        }
+        let reply = shell.input_with(b"date\r", || Facts { unix: None, ..facts() }, &mut NoVolume, &mut Fake::new());
+        assert!(text(&reply).contains("no clock"), "{}", text(&reply));
+        assert_eq!(typed(&mut shell, b"dates\r").ran, Some("unknown"));
+    }
+
+    #[test]
+    fn scale_offers_what_fits_and_asks_for_it() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"scale\r");
+        assert_eq!((reply.ran, reply.action), (Some("scale"), Action::None));
+        assert!(text(&reply).contains("scale auto | 100 | 125 | 150\r\nnow auto\r\n"), "{}", text(&reply));
+        for (line, percent, size) in [(&b"scale 150\r"[..], 150, "853x533"), (b" scale 100% \r", 100, "1280x800"), (b"scale auto\r", 0, "800x600")] {
+            let reply = typed(&mut shell, line);
+            assert_eq!(reply.action, Action::Scale(percent));
+            assert!(text(&reply).contains(&format!("interface: {size}\r\n")));
+        }
+        for bad in [&b"scale 0\r"[..], b"scale 200\r", b"scale 110\r", b"scale 99999\r", b"scale 100 1\r", b"scale big\r"] {
+            let reply = typed(&mut shell, bad);
+            assert_eq!(reply.action, Action::None);
+            assert!(text(&reply).contains("now auto"));
+        }
+        assert_eq!(typed(&mut shell, b"scales\r").ran, Some("unknown"));
+    }
+
+    #[test]
+    fn net_shows_the_network_and_gives_and_takes_consent() {
+        #[derive(Default)]
+        struct Wired { network: Option<NetInfo>, connections: Vec<NetConnection>, consent: Vec<(u64, bool)> }
+        impl Processes for Wired {
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+            fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> { Err("no") }
+            fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+            fn network(&mut self, each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
+                self.connections.iter().for_each(|c| each(c));
+                self.network
+            }
+            fn allow_network(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+                if pid != 3 { return Err("no such live process"); }
+                self.consent.push((pid, allow));
+                Ok(())
+            }
+        }
+        let (mut shell, mut mem, mut procs) = (Shell::new(), Mem::seeded(), Wired::default());
+        let mut run = |line: &str, procs: &mut Wired| {
+            let reply = shell.input_with(format!("{line}\r").as_bytes(), facts, &mut mem, procs);
+            String::from_utf8(reply.as_bytes().to_vec()).unwrap()
+        };
+        assert!(run("net", &mut procs).contains("no network device; everything else works without one\r\n"));
+        let mut network = NetInfo { link: false, address: None, gateway: None, dns: None };
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("the cable is unplugged\r\n"));
+        network.link = true;
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("waiting for an address\r\n"));
+        (network.address, network.gateway, network.dns) = (Some([10, 0, 2, 15]), Some([10, 0, 2, 2]), None);
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("\naddress 10.0.2.15, gateway 10.0.2.2\r\n"));
+        procs.connections = [(3, NetState::Connecting, 0), (12, NetState::Open, 1024), (12, NetState::Finished, 0), (13, NetState::Failed, 7)]
+            .map(|(pid, state, unsent)| NetConnection { pid, state, unsent }).to_vec();
+        let list = run("net", &mut procs);
+        for row in ["  PID CONNECTION  UNSENT\r\n", "    3 connecting       0\r\n", "   12 open          1024\r\n",
+                    "   12 finished         0\r\n", "   13 failed           7\r\n"] {
+            assert!(list.contains(row), "{row:?} in {list:?}");
+        }
+        assert!(run("net allow 3", &mut procs).contains("network allowed for PID 3 (until exit or a change)\r\n"));
+        assert!(run("net deny 3", &mut procs).contains("network denied to PID 3 (until exit or a change)\r\n"));
+        assert!(run("net allow 4", &mut procs).contains("net: no such live process\r\n"));
+        for bad in ["net allow", "net allow 0", "net allow x", "net deny 3 4", "net 3", "net up"] {
+            assert!(run(bad, &mut procs).contains("net | net allow PID"), "{bad}");
+        }
+        assert_eq!(procs.consent, [(3, true), (3, false)]);
+        assert!(run("nets", &mut procs).contains("nets"));
+        assert!(run("help", &mut procs).contains("net, net allow|deny PID\r\n"));
+    }
+
+    #[test]
     fn sound_lists_streams_and_changes_one_program_only() {
         #[derive(Default)]
         struct Loud { devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)> }
@@ -3050,6 +3367,11 @@ mod tests {
             let data = self.0.iter().find(|(p, _)| p == from).ok_or(&b"not_found"[..])?.1.clone();
             self.write(to, &data)
         }
+        fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
+            let failed: Vec<_> = self.0.iter().filter(|(p, _)| p.starts_with("bad")).collect();
+            failed.iter().for_each(|(p, _)| bad(p, b"corrupt"));
+            Ok((self.0.len() as u32, self.0.iter().map(|(_, d)| d.len() as u64).sum(), failed.len() as u32))
+        }
         fn storage(&mut self) -> Storage {
             self.1.unwrap_or_default()
         }
@@ -3060,6 +3382,27 @@ mod tests {
             self.0.clear();
             Ok(sectors / 2)
         }
+    }
+
+    #[test]
+    fn disk_check_names_what_is_damaged_and_counts_the_rest() {
+        let mut shell = Shell::new();
+        let mut check = |disk: &mut dyn Volume| {
+            let reply = shell.input_with(b"disk check\r", facts, disk, &mut Fake::new());
+            (reply.ran.unwrap(), text(&reply).to_owned())
+        };
+        let mut disk = Disk(vec![("a".into(), vec![1; 5]), ("bad/one".into(), vec![2; 7])], None);
+        let (ran, shown) = check(&mut disk);
+        assert_eq!(ran, "disk_check_damaged");
+        assert!(shown.contains("damaged: bad/one (corrupt)\r\n2 files read, 12 bytes, 1 damaged\r\n"));
+        disk.0.pop();
+        assert_eq!(check(&mut disk).0, "disk_check");
+        // However many, the sum is there.
+        disk.0 = (0..128).map(|i| (format!("bad/{i:0>60}"), vec![0])).collect();
+        let shown = check(&mut disk).1;
+        assert_eq!(shown.matches("damaged: ").count(), 8);
+        assert!(shown.contains("128 files read, 128 bytes, 128 damaged\r\n"), "{shown}");
+        assert!(check(&mut NoVolume).1.contains("disk check: no_volume"));
     }
 
     #[test]

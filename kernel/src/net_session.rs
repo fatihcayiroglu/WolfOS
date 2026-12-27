@@ -15,61 +15,20 @@ use crate::dns_udp::{Exchange, Progress, TimedError, TimedExchange};
 use crate::entropy;
 use crate::hpet_clock;
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
+use crate::nic::{GATEWAY_IP, GATEWAY_MAC, GUEST_IP, Nic, TX_BUFFERS, WAIT_SPINS, echo_reply, hex, write_ping};
 use crate::serial;
 use crate::tcp::{self, Connection};
 
-/// One network device, as the session uses it.
-pub trait Nic {
-    /// Names the proof in its serial lines.
-    const TAG: &'static str;
-    /// Send the frame `build` writes, waiting for a buffer if all are with
-    /// the device.
-    fn send(&mut self, build: impl FnOnce(&mut [u8]) -> Result<usize, net::Error>) -> Result<(), &'static str>;
-    /// Copy the oldest received frame, if any, and give its buffer back.
-    fn receive(&mut self, frame: &mut [u8; net::ETH_MAX_FRAME]) -> Result<Option<usize>, &'static str>;
-    /// Take back finished transmit buffers.
-    fn reclaim(&mut self) -> Result<(), &'static str>;
-    /// Transmit buffers with the device.
-    fn in_flight(&self) -> usize;
-    /// Messages the device sent so far; none for a polled one.
-    fn messages(&self) -> u64 {
-        0
-    }
-    /// Nothing was there to do since `seen` messages: wait for something to
-    /// change. False once `budget` is spent.
-    fn idle(&mut self, _seen: u64, budget: &mut u64) -> bool {
-        core::hint::spin_loop();
-        *budget = budget.saturating_sub(1);
-        *budget != 0
-    }
-    #[cfg(net_link)]
-    fn link_up(&self) -> Option<bool>;
-}
-
-/// Transmit buffers every `Nic` here has at least.
-pub const TX_BUFFERS: usize = 4;
-
-/// QEMU user networking: the guest, its gateway and the gateway's
-/// Ethernet address (`refs/libslirp-v4.7.0/slirp.c`, `special_ethaddr`
-/// followed by the IPv4 address).
-const GUEST_IP: Ipv4Addr = Ipv4Addr([10, 0, 2, 15]);
-const GATEWAY_IP: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
-pub const GATEWAY_MAC: Mac = Mac([0x52, 0x55, 10, 0, 2, 2]);
 /// UDP to the gateway goes to the host's loopback
 /// (`refs/libslirp-v4.7.0/socket.c`, `sotranslate_out4`).
 const ECHO_PORT: u16 = 47011;
 const LOCAL_PORT: u16 = 40000;
-const PING_ID: u16 = 0x574f;
 pub const PINGS: u16 = 4;
 /// The link proof's pings: three while the link is down, one after.
 #[cfg(net_link)]
 pub const LINK_PINGS: u16 = 4;
 #[cfg(not(net_link))]
 pub const LINK_PINGS: u16 = 0;
-const PING_DATA: &[u8] = b"WOLFOS-VIRTIO-NET-PING-0123456789";
-/// The length of a ping's frame, and of its answer's.
-#[cfg(e1000e)]
-pub const PING_FRAME: usize = net::ETH_HEADER + net::IPV4_HEADER + 8 + PING_DATA.len();
 const ROUND_TRIPS: usize = 20;
 const BATCH: usize = TX_BUFFERS;
 const DATAGRAMS: usize = ROUND_TRIPS + BATCH;
@@ -95,10 +54,6 @@ const TCP_BYTES: usize = 3000;
 /// segment costs little.
 const TCP_TIMING: tcp::Timing = tcp::Timing { rto_ms: 200, max_rto_ms: 1600, retries: 4, time_wait_ms: 1000 };
 type Tcp = Connection<4096, 4096>;
-
-/// Polls per wait. QEMU answers from its main loop, so the polling CPU
-/// only waits for another host thread.
-pub const WAIT_SPINS: u64 = 400_000_000 / 64;
 
 #[derive(Default)]
 pub struct Evidence {
@@ -522,15 +477,6 @@ impl<N: Nic> Session<N> {
     }
 }
 
-/// The echo request `echo_reply` knows the answer to.
-pub fn write_ping(out: &mut [u8], mac: Mac, gateway: Mac, sequence: u16) -> Result<usize, net::Error> {
-    let icmp = net::ETH_HEADER + net::IPV4_HEADER;
-    let echo = net::Echo { reply: false, identifier: PING_ID, sequence, data: PING_DATA };
-    let length = echo.write(&mut out[icmp..])?;
-    let length = net::write_ipv4(&mut out[net::ETH_HEADER..], GUEST_IP, GATEWAY_IP, net::PROTO_ICMP, sequence, length)?;
-    net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
-}
-
 /// What the TCP proof sends: `WOLFOS-TCP-` and then bytes counting up.
 fn tcp_payload(out: &mut [u8; TCP_BYTES]) {
     const TAG: &[u8] = b"WOLFOS-TCP-";
@@ -557,21 +503,6 @@ fn reply_number(data: &[u8]) -> Option<usize> {
     };
     let number = usize::from(tens - b'0') * 10 + usize::from(ones - b'0');
     (number < DATAGRAMS).then_some(number)
-}
-
-/// The sequence number of an echo reply to this proof's ping, if `frame`
-/// is one with the data sent.
-pub fn echo_reply(frame: &[u8], mac: Mac) -> Option<u16> {
-    let ethernet = Ethernet::parse(frame).ok()?;
-    if ethernet.destination != mac || ethernet.ethertype != net::ETHERTYPE_IPV4 {
-        return None;
-    }
-    let ip = Ipv4::parse(ethernet.payload).ok()?;
-    if ip.protocol != net::PROTO_ICMP || ip.source != GATEWAY_IP || ip.destination != GUEST_IP {
-        return None;
-    }
-    let echo = net::Echo::parse(ip.payload).ok()?;
-    (echo.reply && echo.identifier == PING_ID && echo.data == PING_DATA).then_some(echo.sequence)
 }
 
 /// The whole session, over a device that can already receive.
@@ -762,16 +693,6 @@ impl core::fmt::Display for Dotted {
             None => f.write_str("none"),
         }
     }
-}
-
-pub fn hex(bytes: [u8; 6]) -> [u8; 17] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [b':'; 17];
-    for (index, byte) in bytes.iter().enumerate() {
-        out[3 * index] = DIGITS[usize::from(byte >> 4)];
-        out[3 * index + 1] = DIGITS[usize::from(byte & 0xf)];
-    }
-    out
 }
 
 /// The lines of a finished session, for the validator. `tail` ends the last.

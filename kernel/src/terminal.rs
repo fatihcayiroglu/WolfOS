@@ -178,7 +178,7 @@ pub struct Terminal<const COLS: usize, const ROWS: usize> {
     utf8_value: u32,
     utf8_len: u8,
     /// One bit per row that changed since `take_dirty`.
-    dirty: u64,
+    dirty: u128,
 }
 
 /// The ISO-8859-9 (Latin-5) byte for a printable code point: ASCII, and
@@ -205,7 +205,7 @@ impl<const COLS: usize, const ROWS: usize> Default for Terminal<COLS, ROWS> {
 }
 
 impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
-    const VALID: () = assert!(COLS >= 2 && COLS <= 1024 && ROWS >= 2 && ROWS <= 64);
+    const VALID: () = assert!(COLS >= 2 && COLS <= 1024 && ROWS >= 2 && ROWS <= 128);
 
     pub const fn new() -> Self {
         let () = Self::VALID;
@@ -236,11 +236,11 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         }
     }
 
-    const fn all_rows(rows: usize) -> u64 {
-        if rows == 64 {
-            u64::MAX
+    const fn all_rows(rows: usize) -> u128 {
+        if rows == 128 {
+            u128::MAX
         } else {
-            (1u64 << rows) - 1
+            (1u128 << rows) - 1
         }
     }
 
@@ -350,7 +350,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     }
 
     /// Rows changed since the last call, one bit per row.
-    pub fn take_dirty(&mut self) -> u64 {
+    pub fn take_dirty(&mut self) -> u128 {
         core::mem::take(&mut self.dirty)
     }
 

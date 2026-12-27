@@ -190,7 +190,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
                 return None;
             }
             let first = frame.rows.trailing_zeros();
-            let last = 63 - frame.rows.leading_zeros();
+            let last = u128::BITS - 1 - frame.rows.leading_zeros();
             Some(gfx_raster::Rect {
                 x: 0,
                 y: first * CELL_H as u32,
@@ -649,6 +649,8 @@ pub mod desk {
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
     use super::{Keymap, encode};
+    use wolfos_model::civil_time::{local, Civil};
+    use wolfos_model::display_viewport::{self, Viewport};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
     /// The logical canvas is bounded independently of the physical mode.
@@ -722,7 +724,7 @@ pub mod desk {
     const MONITOR_PROCS: usize = 4;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
     pub const SETTINGS_COLS: usize = 40;
-    pub const SETTINGS_ROWS: usize = 11;
+    pub const SETTINGS_ROWS: usize = 12;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub const SETTINGS_PIXELS: usize = SettingsWindow::PIXELS;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }>;
@@ -913,6 +915,14 @@ pub mod desk {
         gui_tap: bool,
         /// Pointer motion is multiplied by this (WolfSettings).
         speed: u8,
+        /// The physical screen's size, once known, and the interface scale
+        /// in use, in percent.
+        display: Option<(u64, u64)>,
+        scale: u16,
+        /// The user's time zone, minutes east of UTC, and the minute the
+        /// status bar shows, counted from 1970 (ADR-0433).
+        zone: i16,
+        minute: Option<u64>,
         /// Which applications are running, in `APPS` order.
         running: [bool; APPS.len()],
         /// What the taskbar shows now, to redraw it only on a change.
@@ -1237,6 +1247,10 @@ pub mod desk {
             }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
         }
+        fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
+            let read = self.0.check(&mut |path, why| bad(path, wolf_files::error_name(why))).map_err(wolf_files::error_name)?;
+            Ok((read.files, read.bytes, read.bad))
+        }
         fn storage(&mut self) -> super::desktop_shell::Storage {
             super::desktop_shell::Storage {
                 persistent: self.0.on_disk(),
@@ -1433,6 +1447,10 @@ pub mod desk {
                 launched_from: None,
                 gui_tap: false,
                 speed: 1,
+                display: None,
+                scale: display_viewport::AUTO,
+                zone: 0,
+                minute: None,
                 running: [true, true, false, false, false, false, false],
                 shown: None,
                 pending: (None, Action::None),
@@ -1627,6 +1645,116 @@ pub mod desk {
             } else {
                 State::Open
             }
+        }
+
+        /// Say what screen the desktop is shown on, before `start`: its
+        /// interface scales can then be chosen.
+        pub fn set_display(&mut self, width: u64, height: u64) {
+            self.display = Some((width, height));
+        }
+
+        /// How the desktop is shown on that screen now.
+        pub fn view(&self) -> Option<Viewport> {
+            self.display.and_then(|(w, h)| Viewport::scaled(w, h, self.scale))
+        }
+
+        /// The user's time zone, in minutes east of UTC.
+        pub const fn zone(&self) -> i16 {
+            self.zone
+        }
+
+        /// It is `unix` now, if the machine knows: the status bar follows
+        /// each minute.
+        pub fn tell_time(&mut self, unix: Option<u64>) -> Result<(), DeskError> {
+            self.facts.unix = unix;
+            if self.minute != self.this_minute() {
+                self.show_status()?;
+            }
+            Ok(())
+        }
+
+        fn this_minute(&self) -> Option<u64> {
+            self.facts.unix.map(|unix| local(unix, self.zone) / 60)
+        }
+
+        /// The interface scale in percent, or `AUTO`.
+        pub const fn scale(&self) -> u16 {
+            self.scale
+        }
+
+        /// Show the interface at `percent`; false, with nothing changed,
+        /// when this screen has no room for it.
+        fn set_scale(&mut self, percent: u16) -> Result<bool, DeskError> {
+            let Some(view) = self.display.and_then(|(w, h)| Viewport::scaled(w, h, percent)) else {
+                return Ok(false);
+            };
+            self.scale = percent;
+            let (width, height) = view.logical_size();
+            self.resize_screen(width, height)?;
+            Ok(true)
+        }
+
+        /// Lay the desktop out on a canvas of another size: windows keep
+        /// their size and place where they fit, maximised ones fill the new
+        /// work area, and nothing is left where it can't be reached.
+        fn resize_screen(&mut self, width: u32, height: u32) -> Result<(), DeskError> {
+            if (width, height) == (self.width, self.height) {
+                return Ok(());
+            }
+            let old = (self.width as i32, self.height as i32);
+            self.desktop.set_size(width, height)?;
+            (self.width, self.height) = (width, height);
+            self.drag = None;
+            let mut drawn = None;
+            self.desktop.resize(TASKBAR_ID, width, taskbar::HEIGHT, |pixels, pitch| {
+                drawn = taskbar::draw(pixels, width, pitch, &[]).and_then(|()| taskbar::draw_start(pixels, width, pitch, false));
+            })?;
+            drawn.ok_or(Error::InvalidImage)?;
+            // Drawn with its buttons in `taskbar`.
+            self.shown = None;
+            let bar = (height - taskbar::HEIGHT) as i32;
+            self.desktop.move_to(TASKBAR_ID, 0, bar)?;
+            self.desktop.move_to(STATUS_ID, ((width - Status::WIDTH) / 2) as i32, STATUS_Y)?;
+            let menu = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
+            self.desktop.move_to(LAUNCHER_ID, menu, bar - LauncherWindow::HEIGHT as i32)?;
+            for app in APPS {
+                let filled = if let Some(slot) = program(app) {
+                    let filled = self.program_restore[slot].is_some();
+                    if let Some((w, h)) = self.windows.size(slot) {
+                        // `program_resize` keeps it within the work area.
+                        let (w, h) = if filled { (width, height) } else { (w, h) };
+                        self.program_resize(slot, w, h)?;
+                    }
+                    filled
+                } else if app == TERMINAL_ID || app == EDITOR_ID {
+                    let filled = self.restore[sized(app)].is_some();
+                    let (cols, rows) = if filled {
+                        self.fit()
+                    } else if app == EDITOR_ID {
+                        self.editor_window.grid()
+                    } else {
+                        self.term.grid()
+                    };
+                    self.resize_app(app, cols, rows)?;
+                    filled
+                } else {
+                    false
+                };
+                let (x, y, w, h) = self.desktop.bounds(app + FRAME)?;
+                let top = BELOW_STATUS as i32;
+                let (x, y) = if filled {
+                    (0, top)
+                } else {
+                    (x.clamp(0, (width as i32 - w as i32).max(0)), y.clamp(top, (bar - h as i32).max(top)))
+                };
+                self.place(app, x, y)?;
+            }
+            // The pointer stays over the same part of the screen.
+            let (x, y) = self.router.pointer();
+            let (x, y) = (x * width as i32 / old.0, y * height as i32 / old.1);
+            self.router.handle(&mut self.desktop, Event::PointerTo { x, y })?;
+            self.desktop.damage_all();
+            Ok(())
         }
 
         /// The pointer speed WolfSettings chose.
@@ -1850,6 +1978,12 @@ pub mod desk {
                             self.audio.set_muted(muted);
                             self.store_settings()?;
                         }
+                        Change::Scale(step) => {
+                            if let Some((w, h)) = self.display {
+                                self.set_scale(Viewport::next_scale(w, h, self.scale, step))?;
+                                self.store_settings()?;
+                            }
+                        }
                     }
                 }
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
@@ -1857,7 +1991,7 @@ pub mod desk {
                 }
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
-                        let mut seen = None;
+                        let (mut seen, scale, zone) = (None, self.scale, self.zone);
                         let before = self.files.summary();
                         let mut none = NoProcesses;
                         let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
@@ -1887,7 +2021,7 @@ pub mod desk {
                         let reply: Reply = self.shell.input_with(
                             typed,
                             || {
-                                let read = facts();
+                                let read = Facts { scale, zone, ..facts() };
                                 seen = Some(read);
                                 read
                             },
@@ -1907,6 +2041,16 @@ pub mod desk {
                         }
                         if let Action::Layout(layout) = action {
                             self.set_layout(layout)?;
+                            self.store_settings()?;
+                        }
+                        if let Action::Scale(percent) = action
+                            && self.set_scale(percent)?
+                        {
+                            self.store_settings()?;
+                        }
+                        if let Action::Zone(zone) = action {
+                            self.zone = zone;
+                            self.show_status()?;
                             self.store_settings()?;
                         }
                         // A file command changed the volume: WolfFiles shows it.
@@ -2828,6 +2972,13 @@ pub mod desk {
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
+            self.minute = self.this_minute();
+            if let Some(now) = self.minute.and_then(|minute| Civil::at(minute * 60)) {
+                let mut text = [0u8; 16];
+                now.text(&mut text);
+                line.put(b"  ");
+                line.put(&text[11..]);
+            }
             match &self.notice {
                 Some((notice, _)) => {
                     line.put(b"\r\n\x1b[2K \x1b[7m Notice \x1b[m ");
@@ -3089,6 +3240,7 @@ pub mod desk {
         /// using, at once. Returns what to repaint.
         pub fn sample(&mut self, facts: Facts, irqs: (usize, usize), screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
             self.facts = facts;
+            self.tell_time(facts.unix)?;
             self.irqs = irqs;
             self.show_monitor()?;
             self.compose(screen)
@@ -3107,7 +3259,7 @@ pub mod desk {
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
-            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, &mut text);
+            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale, self.zone, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
             self.stored = Some(written);
             self.settings_saves += u64::from(written);
@@ -3134,6 +3286,11 @@ pub mod desk {
             }
             if let Some(volume) = stored.volume { self.audio.set_volume(volume); }
             if let Some(muted) = stored.muted { self.audio.set_muted(muted); }
+            if let Some(zone) = stored.zone { self.zone = zone; }
+            if let Some(scale) = stored.scale {
+                // Kept from another screen, it may not fit this one.
+                self.set_scale(scale)?;
+            }
             self.show_settings()
         }
 
@@ -3191,7 +3348,7 @@ pub mod desk {
 
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let mut text = Line::<512>::new();
-            self.settings.text(layout_name(self.layout), self.speed, self.audio, &mut |bytes| text.put(bytes));
+            self.settings.text(layout_name(self.layout), self.speed, self.audio, self.scale, &mut |bytes| text.put(bytes));
             text.put(b"\r\n");
             text.put(wolf_settings::stored_note(self.stored));
             self.settings_window.write(&mut self.desktop, text.as_bytes())?;
@@ -3354,6 +3511,9 @@ pub mod desk {
                 total_frames: 131_072,
                 metadata_frames: 4,
                 allocated_frames: 1_024,
+                scale: 0,
+                unix: None,
+                zone: 0,
                 power_plan: true,
             }
         }
@@ -3460,6 +3620,8 @@ pub mod desk {
         fn usage(c: u8) -> u16 {
             match c {
                 b'a'..=b'z' => 0x04 + u16::from(c - b'a'),
+                b'1'..=b'9' => 0x1e + u16::from(c - b'1'),
+                b'0' => 0x27,
                 b' ' => 0x2c,
                 b'\r' => 0x28,
                 _ => panic!("no usage for {c}"),
@@ -4246,20 +4408,155 @@ pub mod desk {
             assert_eq!(row(&desk, 1), "wolf:~$ ;");
         }
 
+        /// Every shown frame lies in the work area, the bar at the bottom and
+        /// the status bar centred, and what was painted piece by piece is
+        /// what a repaint in full gives.
+        fn laid_out(desk: &mut Desk<'_>, screen: &mut [u32], width: u32, height: u32) {
+            assert_eq!((desk.width, desk.height), (width, height));
+            let bar = (height - taskbar::HEIGHT) as i32;
+            assert_eq!(desk.window(TASKBAR_ID), Some((0, bar, width, taskbar::HEIGHT)));
+            assert_eq!(desk.window(STATUS_ID).unwrap().0, ((width - Status::WIDTH) / 2) as i32);
+            let (x, y, w, h) = desk.window(LAUNCHER_ID).unwrap();
+            assert!(x >= 0 && x as u32 + w <= width && y + h as i32 == bar);
+            for app in APPS {
+                let (x, y, w, h) = desk.window(app + FRAME).unwrap();
+                assert!(x >= 0 && x as u32 + w <= width && y >= BELOW_STATUS as i32 && y + h as i32 <= bar, "{app}: {x},{y} {w}x{h}");
+                let (cx, cy, _, _) = desk.window(app).unwrap();
+                assert_eq!((cx - x, cy - y), OFFSET, "{app}");
+            }
+            let (px, py) = desk.pointer_at();
+            assert!((0..width as i32).contains(&px) && (0..height as i32).contains(&py));
+            let shown = (width * height) as usize;
+            let before = screen[..shown].to_vec();
+            desk.desktop.damage_all();
+            desk.compose(screen).unwrap();
+            assert!(before == screen[..shown], "stale pixels");
+        }
+
+        #[test]
+        fn the_status_bar_shows_the_time_here_and_the_zone_is_kept() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let bar = |desk: &Desk<'_>| (0..COLS).map(|x| desk.status().cell(0, x).ch()).collect::<String>();
+            assert!(!bar(&desk).contains(':'), "no clock, no time");
+            desk.tell_time(Some(1_798_398_309)).unwrap();
+            assert!(bar(&desk).contains("  19:05 "), "{}", bar(&desk));
+            // Nothing is drawn again until the minute is over.
+            desk.compose(&mut b.screen).unwrap();
+            desk.tell_time(Some(1_798_398_310)).unwrap();
+            assert_eq!(desk.compose(&mut b.screen).unwrap(), None);
+            desk.tell_time(Some(1_798_398_360)).unwrap();
+            assert!(bar(&desk).contains("  19:06 "));
+            let mut out = None;
+            for &c in b"layout us\rdate zone +03:00\r" {
+                let (shift, key) = match c {
+                    b'+' => (true, 0x2e),
+                    b':' => (true, 0x33),
+                    c => (false, usage(c)),
+                };
+                desk.key(SHIFT, shift, facts, &mut b.screen).unwrap();
+                out = Some(desk.key(key, true, facts, &mut b.screen).unwrap());
+                desk.key(key, false, facts, &mut b.screen).unwrap();
+            }
+            let out = out.unwrap();
+            assert_eq!((out.action, desk.zone()), (Action::Zone(180), 180));
+            desk.tell_time(Some(1_798_398_360)).unwrap();
+            assert!(bar(&desk).contains("  22:06 "), "{}", bar(&desk));
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\nzone=+03:00\n");
+        }
+
+        #[test]
+        fn the_interface_scale_changes_the_canvas_and_keeps_every_window_in_reach() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.set_display(1920, 1080);
+            desk.start(facts(), &mut b.screen).unwrap();
+            let facts = || Facts { width: 1920, height: 1080, ..facts() };
+            let run = |desk: &mut Desk<'_>, line: &[u8], screen: &mut [u32]| {
+                let mut out = None;
+                for &c in line {
+                    out = Some(desk.key(usage(c), true, facts, screen).unwrap());
+                    desk.key(usage(c), false, facts, screen).unwrap();
+                }
+                out.unwrap()
+            };
+            assert_eq!(desk.view().unwrap().logical_size(), (1280, 720));
+            let grid = desk.grid();
+            let out = run(&mut desk, b"scale 100\r", &mut b.screen);
+            assert_eq!((out.ran, out.action), (Some("scale"), Action::Scale(100)));
+            assert_eq!(out.repaint, Some(Rect { x: 0, y: 0, width: 1920, height: 1080 }));
+            assert_eq!((desk.view().unwrap().logical_size(), desk.grid()), ((1920, 1080), grid));
+            assert_eq!(desk.pointer_at(), (960, 540), "the pointer is still at the centre");
+            laid_out(&mut desk, &mut b.screen, 1920, 1080);
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=tr-q\nspeed=1\nvolume=100\nmuted=0\nscale=100\n");
+            // Maximised, the terminal fills whatever canvas there is.
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            // So does a program's window, up to its own limit.
+            let window = desk.program_create(6, 100, 80, b"One").unwrap();
+            desk.toggle_maximize(PROGRAM_IDS[0]).unwrap();
+            assert_eq!(desk.windows.size(0), Some((app_windows::MAX_W, app_windows::MAX_H)));
+            desk.focus_app(TERMINAL_ID).unwrap();
+            assert_eq!(desk.grid(), (MAX_COLS, MAX_ROWS));
+            desk.compose(&mut b.screen).unwrap();
+            run(&mut desk, b"scale 200\r", &mut b.screen);
+            assert_eq!(desk.grid(), desk.fit());
+            assert!(desk.grid().1 < grid.1 + 10);
+            laid_out(&mut desk, &mut b.screen, 960, 540);
+            run(&mut desk, b"scale 150\r", &mut b.screen);
+            assert_eq!(desk.grid(), desk.fit());
+            laid_out(&mut desk, &mut b.screen, 1280, 720);
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            assert_eq!(desk.grid(), grid);
+            desk.program_destroy(6, window).unwrap();
+            // Too large a scale changes nothing.
+            let out = run(&mut desk, b"scale 400\r", &mut b.screen);
+            assert_eq!((out.action, desk.scale()), (Action::None, 150));
+            laid_out(&mut desk, &mut b.screen, 1280, 720);
+        }
+
+        #[test]
+        fn wolfsettings_steps_through_the_scales_and_a_kept_one_must_fit() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.set_display(1920, 1080);
+            desk.start(facts(), &mut b.screen).unwrap();
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            for _ in 0..4 { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            for want in [100, 125, 150, 175, 200, 0, 100] {
+                press(&mut desk, 0x4f, &mut b.screen);
+                assert_eq!(desk.scale(), want);
+            }
+            assert!(set_row(&desk, 6).contains("Interface scale  100%"));
+            assert_eq!(desk.focused(), Some(SETTINGS_ID));
+            laid_out(&mut desk, &mut b.screen, 1920, 1080);
+
+            // The next start uses it, unless the screen has changed.
+            for (screen, open, scale, canvas) in [((3840, 2160), (1280, 720), 200, (1920, 1080)), ((800, 600), (800, 600), 0, (800, 600))] {
+                let mut b = bufs();
+                b.wolf_files.write_file(wolf_settings::FILE, b"scale=200\n").unwrap();
+                let mut desk = open!(open.0, open.1, b).unwrap();
+                desk.set_display(screen.0, screen.1);
+                let area = desk.start(facts(), &mut b.screen).unwrap().unwrap();
+                assert_eq!((desk.scale(), area.width, area.height), (scale, canvas.0, canvas.1));
+                laid_out(&mut desk, &mut b.screen, canvas.0, canvas.1);
+            }
+        }
+
         #[test]
         fn wolfsettings_keeps_its_values_in_wolffs() {
             let mut b = bufs();
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
-            assert!(set_row(&desk, 10).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 10));
+            assert!(set_row(&desk, 11).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 11));
             assert!(!desk.files.exists(wolf_settings::FILE));
             // Each change is written at once, in one transaction.
             let before = desk.files_summary().unwrap();
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\n");
             assert_eq!(desk.files_summary().unwrap().1, before.1 + 1);
-            assert!(set_row(&desk, 10).contains("Saved to WolfFS: settings.conf"));
+            assert!(set_row(&desk, 11).contains("Saved to WolfFS: settings.conf"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=2\nvolume=100\nmuted=0\n");
@@ -4300,7 +4597,7 @@ pub mod desk {
             taskbar_button(&mut desk, 2, &mut b.screen);
             assert!(set_row(&desk, 4).contains("Output volume    40%"));
             assert!(set_row(&desk, 5).contains("Output mute      On"));
-            assert!(set_row(&desk, 7).contains("no admitted device"));
+            assert!(set_row(&desk, 8).contains("no admitted device"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
@@ -4417,8 +4714,8 @@ pub mod desk {
 
         #[test]
         fn maximise_fills_the_work_area_and_puts_the_terminal_back() {
-            assert_eq!((MAX_COLS, MAX_ROWS), (213, 64));
-            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40)), (1280, 720, (213, 64))] {
+            assert_eq!((MAX_COLS, MAX_ROWS), (319, 100));
+            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40)), (1280, 720, (213, 64)), (1920, 1080, (319, 100))] {
                 let mut b = bufs();
                 let mut desk = open!(w, h, b).unwrap();
                 desk.start(facts(), &mut b.screen).unwrap();

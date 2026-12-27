@@ -30,11 +30,14 @@ enum {
     SYS_PORT_RECEIVE = 53, SYS_PORT_CLOSE = 54,
     SYS_AFFINITY_GET = 60, SYS_AFFINITY_SET = 61, SYS_CPU = 62,
     SYS_AUDIO_STATUS = 63, SYS_AUDIO_OPEN = 64, SYS_AUDIO_WRITE = 65, SYS_AUDIO_READ = 66, SYS_AUDIO_CLOSE = 67,
+    SYS_NET_STATUS = 68, SYS_NET_CONNECT = 69, SYS_NET_SEND = 70, SYS_NET_RECEIVE = 71, SYS_NET_CLOSE = 72,
+    SYS_TIME = 73,
 };
 
 enum {
     ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12, EACCES = 13,
     EFAULT = 14, EBUSY = 16, EEXIST = 17, ENODEV = 19, EISDIR = 21, EINVAL = 22, EMFILE = 24,
+    ENETDOWN = 100, ENETUNREACH = 101, ECONNRESET = 104, ETIMEDOUT = 110,
     EFBIG = 27, ENOSPC = 28, ENOSYS = 38,
 };
 
@@ -89,6 +92,31 @@ static inline i64 wolf_audio_xruns(i64 handle) { return wolf_call(SYS_AUDIO_STAT
 i64 wolf_audio_play(i64 handle, const void *pcm, size_t bytes);
 i64 wolf_audio_record(i64 handle, void *pcm, size_t bytes);
 i64 wolf_audio_drain(i64 handle);
+
+/* Network (ADR-0431): byte streams to a host's TCP port, by name or IPv4
+ * address, once the user typed `net allow PID`. At most two at a time, 1024
+ * bytes a call. These never wait: -EAGAIN means no data or no room now. */
+enum { NET_DEVICE = 1, NET_LINK = 2, NET_ONLINE = 4, NET_ALLOWED = 8 };
+enum { NET_CONNECTING = 0, NET_OPEN = 1, NET_FINISHED = 2 };
+static inline i64 wolf_net_status(void) { return wolf_call(SYS_NET_STATUS, 0, 0, 0); }
+static inline i64 wolf_net_connect(const char *host, size_t len, u32 port) { return wolf_call(SYS_NET_CONNECT, (u64)host, len, port); }
+/* NET_CONNECTING, NET_OPEN, NET_FINISHED (the other side sent everything),
+ * or why it failed; and the bytes not yet acknowledged. */
+static inline i64 wolf_net_state(i64 net) { return wolf_call(SYS_NET_STATUS, 1, (u64)net, 0); }
+static inline i64 wolf_net_unsent(i64 net) { return wolf_call(SYS_NET_STATUS, 2, (u64)net, 0); }
+static inline i64 wolf_net_send(i64 net, const void *buf, size_t n) { return wolf_call(SYS_NET_SEND, (u64)net, (u64)buf, n); }
+static inline i64 wolf_net_receive(i64 net, void *buf, size_t n) { return wolf_call(SYS_NET_RECEIVE, (u64)net, (u64)buf, n); }
+static inline i64 wolf_net_close(i64 net) { return wolf_call(SYS_NET_CLOSE, (u64)net, 0, 0); }
+/* These sleep while they have to wait. Ask the user, by name, for the
+ * network and wait up to `ticks` for it: 0, or -EACCES. Open: a connected
+ * handle, or a negative errno. Send all of it: 0, or a negative errno.
+ * Read: 1 to 1024 bytes, 0 at the end, or a negative errno. */
+i64 wolf_net_ask(const char *program, u64 ticks);
+i64 wolf_net_open(const char *host, u32 port);
+i64 wolf_net_write(i64 net, const void *buf, size_t n);
+i64 wolf_net_read(i64 net, void *buf, size_t n);
+/* A short reason for a negative errno of these calls. */
+const char *wolf_net_error(i64 error);
 
 /* Files: read anywhere, write only in data/PROGRAM/. */
 static inline i64 wolf_open(const char *path, size_t len) { return wolf_call(SYS_OPEN, (u64)path, len, 0); }
@@ -177,6 +205,20 @@ int wolf_printf(const char *format, ...);
 #define WOLF_HZ 100
 static inline u64 wolf_millis(void) { return wolf_ticks() * (1000 / WOLF_HZ); }
 static inline i64 wolf_sleep_ms(u64 ms) { return wolf_sleep(ms / (1000 / WOLF_HZ) ? ms / (1000 / WOLF_HZ) : 1); }
+
+/* The day and time (ADR-0433): seconds since 1970 in UTC, or as clocks
+ * where the user is show them; -ENODEV without a clock. The user may set
+ * the zone at any time, so measure how long something took with wolf_ticks. */
+static inline i64 wolf_time(void) { return wolf_call(SYS_TIME, 0, 0, 0); }
+static inline i64 wolf_local_time(void) { return wolf_call(SYS_TIME, 1, 0, 0); }
+struct wolf_date {
+    int year, month, day;      /* 2026, 1 to 12, 1 to 31 */
+    int hour, minute, second;
+    int weekday;               /* 0 Monday to 6 Sunday */
+};
+/* What such seconds are on a calendar; 0, or -EINVAL if negative or past
+ * the year 9999. */
+int wolf_date_at(i64 seconds, struct wolf_date *out);
 
 /* A folder's entries: calls `each` with every name and whether it is a
  * folder; the count, or a negative errno. */

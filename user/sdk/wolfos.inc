@@ -33,6 +33,9 @@
 .equ SYS_AFFINITY_SET, 61  # (0 or own pid, mask) -> 0; another pid: -EACCES
 .equ SYS_CPU, 62           # () -> the CPU it runs on now
 
+# The time of day (ADR-0433).
+.equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970
+
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
 // bit 11 = caller has volatile microphone consent.
@@ -53,6 +56,26 @@
 .equ AUDIO_OUTPUT, 512
 .equ AUDIO_INPUT, 1024
 .equ AUDIO_MIC_ALLOWED, 2048
+
+// Network (ADR-0431): byte streams to a host's TCP port, once the user
+// typed `net allow PID`. Nothing waits: -EAGAIN when there is no data or room.
+.equ SYS_NET_STATUS, 68    # (what, handle) -> bits, state or bytes
+.equ SYS_NET_CONNECT, 69   # (host, length 1..253, port 1..65535) -> handle
+.equ SYS_NET_SEND, 70      # (handle, buffer, bytes 1..1024) -> bytes taken
+.equ SYS_NET_RECEIVE, 71   # same -> bytes, or 0 at the end of the stream
+.equ SYS_NET_CLOSE, 72     # (handle) -> 0; what was taken is still sent
+# SYS_NET_STATUS selectors, in RDI: the NET_ bits below; a connection's
+# state; its bytes the other side has not acknowledged.
+.equ NET_OF_NETWORK, 0
+.equ NET_OF_CONNECTION, 1
+.equ NET_OF_UNSENT, 2
+.equ NET_DEVICE, 1
+.equ NET_LINK, 2
+.equ NET_ONLINE, 4
+.equ NET_ALLOWED, 8
+.equ NET_CONNECTING, 0
+.equ NET_OPEN, 1
+.equ NET_FINISHED, 2
 
 // Windows (ADR-0349), answered by the desktop.
 .equ SYS_WIN_CREATE, 30    # (width << 16 | height, title, length) -> handle
@@ -153,6 +176,10 @@
 .equ EBUSY, -16
 .equ EEXIST, -17
 .equ ENODEV, -19
+.equ ENETDOWN, -100
+.equ ENETUNREACH, -101
+.equ ECONNRESET, -104
+.equ ETIMEDOUT, -110
 .equ EISDIR, -21
 .equ EINVAL, -22
 .equ EMFILE, -24

@@ -13,6 +13,7 @@
 
 // Ring-3 processes: ownership, the multi-resident table, the ready queue
 // and the event wait gate built on them.
+pub mod civil_time;
 pub mod process_lifecycle;
 pub mod process_table;
 pub mod ring3_event_wait_gate;
@@ -66,3 +67,4 @@ pub mod usb_audio;
 pub mod bluetooth;
 pub mod e1000e;
 pub mod hardware;
+pub mod net_service;
