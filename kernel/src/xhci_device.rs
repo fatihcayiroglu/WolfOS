@@ -17,13 +17,13 @@ pub const TRB_ISOCH: u32 = 5;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_EVALUATE_CONTEXT: u32 = 13;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 const TRB_NOOP_TRANSFER: u32 = 8;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 const TRB_RESET_ENDPOINT: u32 = 14;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 const TRB_STOP_ENDPOINT: u32 = 15;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 const TRB_SET_DEQUEUE: u32 = 16;
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_SHIFT: u32 = 10;
@@ -884,6 +884,17 @@ pub fn configure_bulk_input(
     Ok((context, dci_in, dci_out))
 }
 
+/// The input context that adds what `a` and `b` add: endpoints of one
+/// device, none in both.
+#[cfg(any(test, bluetooth))]
+pub fn both_inputs(a: &[u32; CONFIGURE_DWORDS], b: &[u32; CONFIGURE_DWORDS]) -> [u32; CONFIGURE_DWORDS] {
+    let slot = CONTEXT_BYTES / 4;
+    let entries = (a[slot] >> 27).max(b[slot] >> 27);
+    let mut both: [u32; CONFIGURE_DWORDS] = core::array::from_fn(|at| a[at] | b[at]);
+    both[slot] = a[slot] & 0x07ff_ffff | entries << 27;
+    both
+}
+
 /// GET_DESCRIPTOR of an interface's HID report descriptor: standard, to
 /// the interface (HID 1.11, 7.1.1).
 pub fn get_report_descriptor(interface: u8, length: u16) -> SetupPacket {
@@ -1113,7 +1124,7 @@ pub fn isoch_trb(endpoint: &Isoch, buffer: u64, length: u16, event: bool, cycle:
 }
 
 /// Reset Endpoint: a halted endpoint is Stopped again (xHCI 4.6.8).
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 pub fn reset_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
     let mut trb = stop_endpoint(slot, dci, cycle)?;
     trb[3] = (trb[3] & !(0x3f << TRB_TYPE_SHIFT)) | (TRB_RESET_ENDPOINT << TRB_TYPE_SHIFT);
@@ -1122,7 +1133,7 @@ pub fn reset_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], Device
 
 /// Set TR Dequeue Pointer: a stopped endpoint goes on at `at`, where the
 /// producer's cycle state is `dcs` (xHCI 4.6.10).
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 pub fn set_dequeue(slot: u8, dci: u8, at: u64, dcs: bool, cycle: bool) -> Result<[u32; 4], DeviceError> {
     if at % 16 != 0 {
         return Err(DeviceError::MisalignedAddress);
@@ -1134,13 +1145,13 @@ pub fn set_dequeue(slot: u8, dci: u8, at: u64, dcs: bool, cycle: bool) -> Result
 }
 
 /// A transfer that does nothing, to fill a ring up to its Link TRB.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 pub fn noop_transfer(cycle: bool) -> [u32; 4] {
     words(0, 0, control(TRB_NOOP_TRANSFER, cycle))
 }
 
 /// Stop Endpoint: its ring is the driver's again once this completes.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 pub fn stop_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
     if slot == 0 || dci == 0 || dci > MAX_DCI {
         return Err(DeviceError::SlotOutOfRange);
@@ -1725,6 +1736,26 @@ mod tests {
             normal_trb(0x4000, 0, true),
             Err(DeviceError::TransferTooLong)
         );
+    }
+
+    #[test]
+    fn a_device_with_bulk_and_interrupt_endpoints_gets_both() {
+        let pair = (Bulk { address: 0x82, max_packet: 64, burst: 0 }, Bulk { address: 2, max_packet: 64, burst: 0 });
+        let (bulk, dci_in, dci_out) = configure_bulk_input(3, SPEED_FULL, pair, 0x1000, 0x2000, true).unwrap();
+        let mut events = bulk;
+        events[1..].fill(0);
+        let (slot, ep) = (CONTEXT_BYTES / 4, 4 * CONTEXT_BYTES / 4);
+        events[1] = 1 | 1 << 3;
+        (events[slot], events[slot + 1]) = (SPEED_FULL << 20 | 3 << 27, 3 << 16);
+        events[ep + 2] = 0x3001;
+        for both in [both_inputs(&bulk, &events), both_inputs(&events, &bulk)] {
+            assert_eq!(both[1], 1 | 1 << 3 | 1 << dci_in | 1 << dci_out);
+            assert_eq!((both[slot], both[slot + 1]), (SPEED_FULL << 20 | 5 << 27, 3 << 16));
+            assert_eq!(both[ep + 2], 0x3001);
+            let from = |dci: u8| (usize::from(dci) + 1) * CONTEXT_BYTES / 4;
+            assert_eq!(both[from(dci_in)..from(dci_in) + 8], bulk[from(dci_in)..from(dci_in) + 8]);
+            assert_eq!(both[from(dci_out)..from(dci_out) + 8], bulk[from(dci_out)..from(dci_out) + 8]);
+        }
     }
 
     #[test]

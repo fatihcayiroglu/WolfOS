@@ -172,6 +172,52 @@ def check_pace(packets):
         raise ValueError(f"{sum(window)} frames in 200 ms, the device asked for {FRAMES_PER_MS * 200}")
 
 
+def drive(cmd, control: Path, stages, device=None, seconds=150) -> str:
+    """Run QEMU, whose monitor is at `control`, to a clean exit and return
+    its serial output. A line that a pattern of `stages` matches calls that
+    pattern's function. `device` is a software device it is connected to."""
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    deadline = time.monotonic() + seconds
+    output, line = bytearray(), bytearray()
+    try:
+        while not control.exists() and time.monotonic() < deadline and qemu.poll() is None:
+            time.sleep(0.05)
+        qmp = Qmp(control)
+        while True:
+            if not select.select([qemu.stdout], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                raise TimeoutError(f"no exit within {seconds} s")
+            byte = qemu.stdout.read(1)
+            if not byte:
+                break
+            output += byte
+            if byte != b"\n":
+                line += byte
+                continue
+            text = line.decode(errors="replace").rstrip("\r")
+            line.clear()
+            if text.startswith(("WOLFOS_XHCI_TEST_FAILED", "WOLFOS_QEMU_IOMMU_FAIL")):
+                raise ValueError(f"the kernel's proof failed; device: {device and device.failure!r}\n" + output.decode(errors="replace"))
+            for pattern, act in stages.items():
+                if pattern.fullmatch(text):
+                    act(qmp)
+        code = qemu.wait(timeout=30)
+    except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"QEMU run: {error}; device: {device and device.failure}\n{output.decode(errors='replace')}") from error
+    finally:
+        if qemu.poll() is None:
+            qemu.kill()
+            qemu.wait()
+    text = output.decode(errors="replace")
+    print(text, flush=True)
+    if device:
+        device.join(timeout=10)
+        if device.failure:
+            raise ValueError(f"the device refused the guest: {device.failure!r}")
+    if code != 33:
+        raise ValueError(f"QEMU exit {code}, expected 33: {qemu.stderr.read().decode(errors='replace')}")
+    return text
+
+
 def run(iso: Path, version: int, machine=("-smp", "2"), check=None) -> str:
     """One device's whole run on `machine`; `check` finds what else is wrong
     with the serial output."""
@@ -198,55 +244,18 @@ def run(iso: Path, version: int, machine=("-smp", "2"), check=None) -> str:
             headset.start()
             cmd += ["-chardev", f"socket,id=usb,path={root / 'usb.sock'}",
                     "-device", "usb-redir,chardev=usb,bus=xhci.0,port=1,id=headset"]
-        qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        deadline = time.monotonic() + 150
-        output, line = bytearray(), bytearray()
-        try:
-            while not control.exists() and time.monotonic() < deadline and qemu.poll() is None:
-                time.sleep(0.05)
-            qmp = Qmp(control)
-            while True:
-                if not select.select([qemu.stdout], [], [], max(0.0, deadline - time.monotonic()))[0]:
-                    raise TimeoutError("no exit within 150 s")
-                byte = qemu.stdout.read(1)
-                if not byte:
-                    break
-                output += byte
-                if byte != b"\n":
-                    line += byte
-                    continue
-                text = line.decode(errors="replace").rstrip("\r")
-                line.clear()
-                if text.startswith(("WOLFOS_XHCI_TEST_FAILED", "WOLFOS_QEMU_IOMMU_FAIL")):
-                    raise ValueError(f"the kernel's proof failed; device: {headset and headset.failure!r}\n" + output.decode(errors="replace"))
-                if DETACH.fullmatch(text):
-                    if headset:
-                        headset.unplug()
-                    else:
-                        qmp.run("device_del", id="snd0")
-                        qmp.await_event("DEVICE_DELETED")
-                        # QEMU writes the file anew for the next device.
-                        first_wav = wav.read_bytes()
-                elif ATTACH.fullmatch(text):
-                    if headset:
-                        headset.plug()
-                    else:
-                        qmp.run("device_add", **plug)
-            code = qemu.wait(timeout=30)
-        except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
-            raise ValueError(f"QEMU run: {error}; device: {headset and headset.failure}\n{output.decode(errors='replace')}") from error
-        finally:
-            if qemu.poll() is None:
-                qemu.kill()
-                qemu.wait()
-        text = output.decode(errors="replace")
-        print(text, flush=True)
-        if headset:
-            headset.join(timeout=10)
-            if headset.failure:
-                raise ValueError(f"the device refused the guest: {headset.failure!r}")
-        if code != 33:
-            raise ValueError(f"QEMU exit {code}, expected 33: {qemu.stderr.read().decode(errors='replace')}")
+        def detach(qmp):
+            nonlocal first_wav
+            if headset:
+                return headset.unplug()
+            qmp.run("device_del", id="snd0")
+            qmp.await_event("DEVICE_DELETED")
+            # QEMU writes the file anew for the next device.
+            first_wav = wav.read_bytes()
+
+        first_wav = None
+        attach = (lambda qmp: headset.plug()) if headset else (lambda qmp: qmp.run("device_add", **plug))
+        text = drive(cmd, control, {DETACH: detach, ATTACH: attach}, headset)
         problem = check_output(text, version) or (check and check(text))
         if problem:
             raise ValueError(problem)

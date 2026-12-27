@@ -1,9 +1,10 @@
-import socket
 import struct
 import unittest
 
 import usb_audio_smoke as smoke
 import usbredir_audio_device as device
+import usbredir_device as usb
+from test_usbredir_device import Guest
 
 
 def heard(second_at=10_000, second=None):
@@ -88,47 +89,11 @@ class Sound(unittest.TestCase):
                 smoke.check_pace(wrong)
 
 
-class Headset(unittest.TestCase):
+class Headset(Guest):
     """The software device, with a socket in QEMU's place."""
 
     def setUp(self):
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-        self.addCleanup(theirs.close)
-
-        class Listener:
-            def accept(self):
-                return theirs, None
-
-        self.guest = ours
-        ours.settimeout(5)
-        self.device = device.Headset(Listener())
-        self.device.start()
-        self.assertEqual(self.receive(12)[0], device.HELLO)
-        caps = sum(1 << c for c in (1, 3, 4, 5, 6))
-        self.guest.sendall(struct.pack("<III", device.HELLO, 68, 0) + b"test".ljust(64, b"\0") + struct.pack("<I", caps))
-        self.assertEqual([self.receive()[0] for _ in range(3)], [device.INTERFACE_INFO, device.EP_INFO, device.DEVICE_CONNECT])
-
-    def exactly(self, count):
-        data = b""
-        while len(data) < count:
-            part = self.guest.recv(count - len(data))
-            self.assertTrue(part)
-            data += part
-        return data
-
-    def receive(self, header=16):
-        kind, length, ident = struct.unpack("<III" if header == 12 else "<IIQ", self.exactly(header))
-        return kind, ident, self.exactly(length)
-
-    def send(self, kind, body, ident=7):
-        self.guest.sendall(struct.pack("<IIQ", kind, len(body), ident) + body)
-
-    def control(self, kind, request, value, index, length, data=b""):
-        self.send(device.CONTROL, struct.pack("<BBBBHHH", kind & 0x80, request, kind, 0, value, index, length) + data)
-        got, ident, body = self.receive()
-        self.assertEqual((got, ident), (device.CONTROL, 7))
-        return body[3], body[10:]
+        self.plug_in(device.Headset)
 
     def test_descriptors_and_requests(self):
         status, config = self.control(0x80, 6, 0x200, 0, 1024)
@@ -140,13 +105,13 @@ class Headset(unittest.TestCase):
         self.assertEqual(at, len(config))
         self.assertEqual(self.control(0x21, 1, 0x100, 0x900, 4, struct.pack("<I", 48000)), (0, b""))
         self.assertEqual(self.control(0xA1, 1, 0x100, 0x900, 4), (0, struct.pack("<I", 48000)))
-        self.assertEqual(self.control(0xA1, 2, 0x201, 0x500, 8)[0], device.STALL)
+        self.assertEqual(self.control(0xA1, 2, 0x201, 0x500, 8)[0], usb.STALL)
 
     def test_playing_paces_the_microphone(self):
         self.device.rate = 48000
         for interface in (1, 2):
             self.send(device.SET_ALT, bytes([interface, 1]))
-            self.assertEqual([self.receive()[0] for _ in range(2)], [device.EP_INFO, device.ALT_STATUS])
+            self.assertEqual([self.receive()[0] for _ in range(2)], [usb.EP_INFO, device.ALT_STATUS])
         self.send(device.START_ISO, bytes([device.IN, 1, 1]))
         self.assertEqual(self.receive()[0], device.ISO_STATUS)
         for _ in range(520):
@@ -164,12 +129,12 @@ class Headset(unittest.TestCase):
 
     def test_the_next_plug_waits_for_the_last_goodbye(self):
         self.device.unplug()
-        self.assertEqual(self.receive()[0], device.DEVICE_DISCONNECT)
+        self.assertEqual(self.receive()[0], usb.DEVICE_DISCONNECT)
         self.send(device.ISO, struct.pack("<BBH", device.OUT, 0, 48) + bytes(48))  # sent before QEMU knew
         self.assertFalse(self.device.gone.is_set())
-        self.send(device.DISCONNECT_ACK, b"")
+        self.send(usb.DISCONNECT_ACK, b"")
         self.device.plug()
-        self.assertEqual([self.receive()[0] for _ in range(3)], [device.INTERFACE_INFO, device.EP_INFO, device.DEVICE_CONNECT])
+        self.assertEqual([self.receive()[0] for _ in range(3)], [usb.INTERFACE_INFO, usb.EP_INFO, usb.DEVICE_CONNECT])
         self.assertIsNone(self.device.failure)
         self.assertEqual(len(self.device.played), 2)
 

@@ -13,36 +13,15 @@ import re
 import sys
 
 import amdvi_driver_proof as amdvi
+import vtd_driver_proof as vtd
 from usb_audio_smoke import run, side_by_side
 
 FRAMES, REVOKED = 42, 41
-IOVA, PAGE = amdvi.IOVA_BASE, amdvi.PAGE
 DRIVER = re.compile(
     r"(?m)^WOLFOS_USB_AUDIO_IOMMU_DRIVER_OK controller_was_enabled=[01] mapped=(\d+) read_only=(\d+) "
     r"write_only=(\d+) read_write=(\d+) faults_during_io=0\r?$"
 )
-BDF = r"(00:[0-9a-f]{2}\.[0-7])"
-BEGIN = re.compile(
-    rf"(?m)^WOLFOS_USB_AUDIO_IOMMU_BEGIN bdf={BDF} unit=0x[0-9a-f]+ version=0x[0-9a-f]+ cap=0x[0-9a-f]+ "
-    r"ecap=0x[0-9a-f]+ mgaw=([0-9]+) scope=(?:device|include_all) domain=1 iova_base=(0x[0-9a-f]+) "
-    r"other_bus_masters_stopped=[0-9]+ fault_records=([0-9]+)\r?$"
-)
-OK = re.compile(
-    rf"(?m)^WOLFOS_USB_AUDIO_IOMMU_OK bdf={BDF} sid=(0x[0-9a-f]{{4}}) canary=(0x[0-9a-f]+) bypass_fault=1 "
-    r"bypass_reason=5 bypass_status=0x[0-9a-f]+ bypass_overflow=[01] canary_intact=1 read_after_fault=1 "
-    r"revoked_iova=(0x[0-9a-f]+) revoke_fault=1 revoke_status=0x[0-9a-f]+ revoke_overflow=[01] "
-    rf"revoked_frame_intact=1 faults_after_shutdown=0 mappings_revoked={FRAMES} te=0 bus_master_left=0 "
-    r"frames_returned=1 tables_returned=1 unmapped=1\r?$"
-)
-ISOLATION = re.compile(
-    rf"(?m)^WOLFOS_USB_AUDIO_IOMMU_ISOLATION bdf={BDF} before=000000 live=110111 live_permits=0 "
-    r"live_missing=interrupt_remapping_enabled gate=111111 gate_permits=1 gate_missing=none "
-    rf"remapping_through_io=1 iotlb_queued={FRAMES} iotlb_register={FRAMES} iec_queued=1 remapping_off=1 "
-    r"iqa_latched=[01] after=[01]00000 after_permits=0\r?$"
-)
 SOUND = re.compile(r"(?m)^WOLFOS_USB_AUDIO_OK ")
-FORBIDDEN = ("WOLFOS_USB_AUDIO_IOMMU_ERROR", "WOLFOS_USB_AUDIO_IOMMU_FAULT_MISMATCH",
-             "WOLFOS_USB_AUDIO_IOMMU_FRAMES_KEPT")
 MACHINES = {
     "vtd": ("-smp", "2", "-device", "intel-iommu,aw-bits=48,intremap=on,caching-mode=on"),
     # The EDU revocation proof runs on the AMD-Vi unit first (ADR-0399).
@@ -55,36 +34,23 @@ def check_driver(line):
     return None if tuple(map(int, line.groups())) == want else f"mapped frames {line.groups()}, want {want}"
 
 
+DRIVER_PROOF = amdvi.Driver("USB_AUDIO", "xhci", FRAMES, REVOKED, DRIVER, check_driver)
+
+
 def check_vtd(output):
-    for marker in FORBIDDEN:
-        if marker in output:
-            return f"forbidden marker {marker}"
-    found = []
-    for name, pattern in (("BEGIN", BEGIN), ("sound", SOUND), ("DRIVER_OK", DRIVER), ("OK", OK), ("ISOLATION", ISOLATION)):
-        match, problem = amdvi.one(pattern, output, name)
-        if problem:
-            return problem
-        found.append(match)
-    begin, _, driver, ok, isolation = found
-    if [m.start() for m in found] != sorted(m.start() for m in found):
-        return "VT-d evidence out of order"
-    if not begin[1] == ok[1] == isolation[1]:
-        return "different PCI functions"
-    device, function = begin[1][3:].split(".")
-    if int(ok[2], 16) != int(device, 16) * 8 + int(function):
-        return "wrong fault requester"
-    if int(begin[2]) < 48 or int(begin[3], 16) != IOVA or int(begin[4]) < 1:
-        return "wrong translation geometry"
-    canary = int(ok[3], 16)
-    if not 0 < canary < amdvi.RAM_BYTES or canary % PAGE:
-        return "invalid canary"
-    if int(ok[4], 16) != IOVA + REVOKED * PAGE:
-        return "wrong revoked address"
-    return check_driver(driver)
+    problem = vtd.check_evidence(DRIVER_PROOF, output)
+    if problem:
+        return problem
+    # The whole audio proof ran on the translated addresses.
+    sound, problem = amdvi.one(SOUND, output, "sound")
+    if problem:
+        return problem
+    begin = output.index("WOLFOS_USB_AUDIO_IOMMU_BEGIN")
+    return None if begin < sound.start() < DRIVER.search(output).start() else "VT-d evidence out of order"
 
 
 def check_amdvi(output):
-    return amdvi.check_evidence(amdvi.Driver("USB_AUDIO", "xhci", FRAMES, REVOKED, DRIVER, check_driver), output)
+    return amdvi.check_evidence(DRIVER_PROOF, output)
 
 
 CHECKS = {"vtd": check_vtd, "amdvi": check_amdvi}

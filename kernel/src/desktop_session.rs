@@ -13,7 +13,7 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, CoreState, CoreTicks, Facts, SmpReport, SoundChange, SoundInfo, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, SoundChange, SoundInfo, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -364,6 +364,18 @@ impl Processes for KernelProcs<'_, '_> {
             })?;
         serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC pid={pid} allowed={}\n", u8::from(allow)));
         Ok(())
+    }
+    fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
+        let hardware = crate::pci::inventory();
+        for found in hardware.functions() {
+            each(&DeviceInfo {
+                at: (found.bus, found.device, found.function),
+                ids: (found.vendor_id, found.device_id),
+                kind: found.kind(),
+                support: found.support().label(),
+            });
+        }
+        hardware.total()
     }
     fn sounds(&mut self, each: &mut dyn FnMut(&SoundInfo)) -> bool {
         use audio_service::Direction;

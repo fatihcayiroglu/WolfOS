@@ -1,15 +1,20 @@
-//! The xHCI driver and its USB audio behind a remapping unit (ADR-0427):
-//! what the shared translation proofs need from them, behind Intel VT-d
-//! (`vtd_driver_proof`) or AMD-Vi (`amdvi_driver_proof`). The whole proof of
-//! ADR-0426 runs on I/O virtual addresses: rings, contexts, isochronous
-//! packets, a microphone, the unplugging and the plug. The probes then read
-//! the audio device's configuration to addresses the domain denies.
+//! The xHCI driver and its USB audio (ADR-0427) or Bluetooth (ADR-0430)
+//! behind a remapping unit: what the shared translation proofs need from
+//! them, behind Intel VT-d (`vtd_driver_proof`) or AMD-Vi
+//! (`amdvi_driver_proof`). The whole proof of either runs on I/O virtual
+//! addresses, the unplugging and the plug included. The probes then read the
+//! device's configuration to addresses the domain denies.
 use super::*;
 pub(crate) use super::{
     COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, Evidence, FRAMES, Frames, PCI_COMMAND,
 };
 
-pub(crate) const TAG: &str = "USB_AUDIO";
+#[cfg(feature = "usb-audio-smoke")]
+use super::audio as class;
+#[cfg(bluetooth)]
+use super::bluetooth as class;
+
+pub(crate) const TAG: &str = if cfg!(bluetooth) { "BLUETOOTH" } else { "USB_AUDIO" };
 pub(crate) const NAME: &str = "xhci";
 pub(crate) const CLASS: u32 = XHCI_CLASS;
 /// The unit's register pages, after the xHCI proof's own five slots.
@@ -33,12 +38,11 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
         access[device_role(index, BUFFER)] = (true, true); // both directions of endpoint 0
         index += 1;
     }
-    let mut role = audio::CAPTURE_PACKETS.0;
-    while role < audio::CAPTURE_PACKETS.1 {
-        access[role] = WRITE;
+    let mut role = 0;
+    while role < FRAMES {
+        if class::written(role) { access[role] = WRITE; }
         role += 1;
     }
-    access[audio::FEEDBACK_PACKETS] = WRITE;
     access[READ_TARGET] = WRITE;
     access[REVOKED] = WRITE;
     access
@@ -46,7 +50,7 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
 
 /// BAR0's register, runtime and doorbell pages, by (slot, physical address),
 /// where QEMU's qemu-xhci has them; `run` checks that it does.
-pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usize), &'static str> {
+pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 4], usize), &'static str> {
     let dword = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
     let low = dword(0x10);
     if low & 0x7 != 0b100 {
@@ -63,7 +67,7 @@ pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usi
     if [table.page, pba.page].iter().any(|at| (bar0..bar0 + 3 * page).contains(at)) {
         return Err("msix_shares_a_register_page");
     }
-    Ok(([(REGISTER_SLOT, bar0), (RUNTIME_SLOT, bar0 + page), (DOORBELL_SLOT, bar0 + 2 * page)], 3))
+    Ok(([(REGISTER_SLOT, bar0), (RUNTIME_SLOT, bar0 + page), (DOORBELL_SLOT, bar0 + 2 * page), (0, 0)], 3))
 }
 
 fn registers() -> Result<(Regs, Capabilities), &'static str> {
@@ -80,14 +84,14 @@ fn registers() -> Result<(Regs, Capabilities), &'static str> {
     Ok((Regs { cap_length: caps.cap_length, runtime: caps.runtime, doorbell: caps.doorbell }, caps))
 }
 
-/// The audio device's configuration, as enumeration left it in its buffer.
+/// The device's configuration, as enumeration left it in its buffer.
 fn configuration(frames: &Frames) -> Result<&'static [u8], &'static str> {
     let page: &'static [u8; PAGE_BYTES] = frames.page(device_role(0, BUFFER));
     let total = device::config_total_length(page).map_err(|error| error.reason())?;
     page.get(..usize::from(total)).ok_or("configuration_too_long")
 }
 
-/// The live controller and the audio device's endpoint 0, for the probes.
+/// The live controller and the device's endpoint 0, for the probes.
 pub(crate) struct Io<'a, 'b> {
     controller: &'a mut Controller<'b>,
     slot: u8,
@@ -162,7 +166,7 @@ pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static st
     if read == whole && rest.iter().all(|&byte| byte == rest[0]) { Ok(()) } else { Err("read_mismatch") }
 }
 
-/// The whole USB audio proof, then `probes` on the device plugged in last.
+/// The whole proof, then `probes` on the device plugged in last.
 pub(crate) fn run(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -193,7 +197,7 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
 pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_only, write_only, read_write): (usize, usize, usize)) {
     super::report(evidence);
     serial::write_fmt(format_args!(
-        "WOLFOS_USB_AUDIO_IOMMU_DRIVER_OK controller_was_enabled={} mapped={FRAMES} read_only={read_only} write_only={write_only} read_write={read_write} faults_during_io=0\n",
+        "WOLFOS_{TAG}_IOMMU_DRIVER_OK controller_was_enabled={} mapped={FRAMES} read_only={read_only} write_only={write_only} read_write={read_write} faults_during_io=0\n",
         u8::from(controller_was_enabled),
     ));
 }

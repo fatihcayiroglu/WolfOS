@@ -80,7 +80,9 @@ use crate::iommu_backend::{
 use crate::ahci_iommu_smoke as driver;
 #[cfg(feature = "nvme-amdvi-smoke")]
 use crate::nvme_iommu_smoke as driver;
-#[cfg(feature = "usb-audio-amdvi-smoke")]
+#[cfg(feature = "e1000e-amdvi-smoke")]
+use crate::e1000e_smoke as driver;
+#[cfg(any(feature = "usb-audio-amdvi-smoke", feature = "bluetooth-amdvi-smoke"))]
 use crate::xhci_smoke::translated as driver;
 #[cfg(feature = "wolfaudio-hda-amdvi-smoke")]
 use crate::wolfaudio_hda_smoke::translated as driver;
@@ -726,7 +728,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         return fail("invalid_cr3_or_hhdm");
     };
     // The device's register pages, then the unit's three.
-    let mut all = [(0u64, 0u64); 3 + UNIT_PAGES];
+    let mut all = [(0u64, 0u64); 4 + UNIT_PAGES];
     all[..count].copy_from_slice(&registers[..count]);
     for page in 0..UNIT_PAGES {
         all[count + page] = (

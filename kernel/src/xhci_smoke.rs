@@ -152,9 +152,9 @@ const WINDOW: usize = 0x1_0000;
 const COMMAND_ENTRIES: u16 = 8;
 /// Isochronous capture raises an event for every packet, 8000 a second at
 /// high speed: the audio flavor's ring holds 25 ms of both directions.
-const EVENT_ENTRIES: u16 = if cfg!(feature = "usb-audio-smoke") { 256 } else { 16 };
+const EVENT_ENTRIES: u16 = if cfg!(any(feature = "usb-audio-smoke", bluetooth)) { 256 } else { 16 };
 /// Enough to take both rings through their wrap.
-const NOOPS: usize = if cfg!(feature = "usb-audio-smoke") { 260 } else { 20 };
+const NOOPS: usize = if cfg!(any(feature = "usb-audio-smoke", bluetooth)) { 260 } else { 20 };
 const MAX_SLOTS_WANTED: u8 = 8;
 /// A slot the proof never enables.
 const NOT_ENABLED_SLOT: u8 = 2;
@@ -189,11 +189,12 @@ const UNIT_READY_TRIES: u32 = 3;
 const TAG_FIRST: &[u8; 16] = b"WOLFOS-USB-HEAD.";
 const TAG_LAST: &[u8; 16] = b"WOLFOS-USB-TAIL.";
 const TAG_WRITE: &[u8; 16] = b"WOLFOS-USB-WROT.";
-pub(crate) const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES + AUDIO_FRAMES + PROBE_FRAMES;
+pub(crate) const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES + CLASS_FRAMES + PROBE_FRAMES;
 /// Where the translated proof reads to, and what it revokes.
 const PROBE_FRAMES: usize = if cfg!(xhci_translated) { 2 } else { 0 };
-/// The rings and packets of the one audio device, after the others' frames.
-const AUDIO_FRAMES: usize = if cfg!(feature = "usb-audio-smoke") { 12 } else { 0 };
+/// The rings and packets of the one audio device or Bluetooth controller,
+/// after the others' frames.
+const CLASS_FRAMES: usize = if cfg!(feature = "usb-audio-smoke") { 12 } else if cfg!(bluetooth) { 4 } else { 0 };
 /// Entries in endpoint 0's transfer ring: its whole page, so a hub's
 /// requests (a descriptor, power and status for every port, the resets)
 /// fit after the descriptor reads without a Link TRB.
@@ -324,9 +325,9 @@ impl Regs {
     }
 
     /// The running count of microframes (xHCI 5.5.1), 14 bits.
-    #[cfg(feature = "usb-audio-smoke")]
+    #[cfg(any(feature = "usb-audio-smoke", bluetooth))]
     fn mfindex(self) -> u16 {
-        // SAFETY: the runtime page is mapped, and the audio proof checked
+        // SAFETY: the runtime page is mapped, and its two callers checked
         // that its first register lies in the same page.
         unsafe { (Self::at(RUNTIME_SLOT, self.runtime) as *const u32).read_volatile() as u16 & 0x3fff }
     }
@@ -1451,6 +1452,8 @@ fn run(
     hotplug(&mut controller, &map, &devices, max_slots)?;
     #[cfg(feature = "usb-audio-smoke")]
     audio::prove(&mut controller, &ports, &devices, max_slots)?;
+    #[cfg(bluetooth)]
+    bluetooth::prove(&mut controller, &ports, &devices, max_slots)?;
     #[cfg(xhci_translated)]
     probes(&mut controller, ports[0].as_ref().ok_or("no_connected_port")?, max_slots)?;
     // Nothing further may be pending.
@@ -1494,7 +1497,7 @@ fn run(
 
 /// Wait for the next Port Status Change event, which must be for `port`,
 /// and clear the port's change bits.
-#[cfg(any(feature = "xhci-hotplug-smoke", feature = "usb-audio-smoke"))]
+#[cfg(any(feature = "xhci-hotplug-smoke", feature = "usb-audio-smoke", bluetooth))]
 fn port_change(controller: &mut Controller<'_>, port: u8) -> Result<layout::PortStatus, &'static str> {
     // The host acts when it reads the stage line: allow it seconds.
     match layout::parse_event(&controller.next_trb_within(WAIT_SPINS * 64)?) {
@@ -1815,6 +1818,10 @@ fn enumerate(
 #[cfg(feature = "usb-audio-smoke")]
 #[path = "usb_audio_smoke.rs"]
 mod audio;
+/// A Bluetooth controller and the Low Energy host over it (ADR-0430).
+#[cfg(bluetooth)]
+#[path = "bluetooth_smoke.rs"]
+mod bluetooth;
 
 /// A bulk endpoint's transfer ring: its frame and its place.
 struct Pipe {

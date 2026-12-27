@@ -400,6 +400,10 @@ jobs:
         run: make usb-audio-smoke
       - name: The same USB audio with every xHCI access translated, behind VT-d and AMD-Vi
         run: make usb-audio-iommu-smoke
+      - name: USB Bluetooth controller and the Low Energy host behind VT-d and AMD-Vi; scan, reads, refused keyboard and peers, unplug and replug, denied DMA
+        run: make bluetooth-smoke
+      - name: Intel 82574L Ethernet driver behind VT-d and AMD-Vi; whole network session, cable pulled and back, denied DMA; host checks the packets
+        run: make e1000e-smoke
       - name: Native AHCI driver core resets QEMU's ICH9 AHCI, reads, writes, flushes, has a read past the end refused, recovers the port and stops it; host checks the disk image
         run: make ahci-driver-smoke
       - name: WolfFS formats, changes and remounts a SATA disk through the native AHCI driver across three boots; host checks every file on the image

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """A USB Audio Class 2 headset, in software, that QEMU plugs into a guest.
 
-QEMU's own usb-audio is a full-speed UAC1 speaker. This device speaks the
-usbredir protocol (version 0.7, as QEMU's `usb-redir` does) over a socket
-and is a high-speed UAC2 headset: an asynchronous sink with a feedback
+QEMU's own usb-audio is a full-speed UAC1 speaker. This device
+(`usbredir_device`) is a high-speed UAC2 headset: an asynchronous sink with a feedback
 endpoint, one 24-bit microphone, a clock behind a selector, and feature
 units, one of which it refuses to describe.
 
@@ -11,19 +10,13 @@ It has no clock of its own. The guest's playback packets, one every
 microframe, pace the microphone and the feedback, so a slow host delays
 both ways alike and loses nothing.
 """
-import socket
 import struct
-import threading
 
-HELLO, DEVICE_CONNECT, DEVICE_DISCONNECT, RESET, INTERFACE_INFO, EP_INFO = range(6)
-SET_CONFIGURATION, GET_CONFIGURATION, CONFIGURATION_STATUS = 6, 7, 8
+from usbredir_device import Device, SUCCESS, descriptor
+
 SET_ALT, GET_ALT, ALT_STATUS = 9, 10, 11
 START_ISO, STOP_ISO, ISO_STATUS = 12, 13, 14
-DISCONNECT_ACK = 24
-CONTROL, ISO = 100, 102
-CAP_CONNECT_VERSION, CAP_DISCONNECT_ACK, CAP_EP_SIZE, CAP_IDS64, CAP_BULK32 = 1, 3, 4, 5, 6
-SUCCESS, STALL = 0, 4
-SPEED_HIGH = 2
+ISO = 102
 
 VENDOR, PRODUCT = 0x1209, 0x5732
 OUT, FEEDBACK, IN = 0x01, 0x81, 0x82
@@ -38,10 +31,6 @@ def mic(i):
     """The microphone's sample `i`, 16 bits; never 0."""
     value = i * 37 % 65535 + 1
     return value - 65536 if value > 32767 else value
-
-
-def descriptor(kind, *body):
-    return bytes([len(body) + 2, kind, *body])
 
 
 def interface(number, alternate, endpoints, subclass):
@@ -78,25 +67,29 @@ def configuration():
 DEVICE = struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x200, 0xEF, 2, 1, 64, VENDOR, PRODUCT, 0x100, 0, 0, 0, 1)
 
 
-class Headset(threading.Thread):
-    """Serves one QEMU chardev connection until it closes."""
+class Headset(Device):
+    NAME = b"WolfOS UAC2 headset"
+    CLASS = (0xEF, 2, 1)
+    IDENTITY = (VENDOR, PRODUCT, 0x100)
+    INTERFACES = ((0, 1, 1, 0x20), (1, 1, 2, 0x20), (2, 1, 2, 0x20))
 
-    def __init__(self, listener: socket.socket):
-        super().__init__(daemon=True)
-        self.listener = listener
-        self.lock = threading.Lock()
-        self.stream = None
-        self.connected = False
-        # What QEMU sent to the device that left comes before its answer to
-        # the disconnection, and must not reach the next one.
-        self.gone = threading.Event()
-        self.gone.set()
-        self.failure = None
+    def __init__(self, listener):
         # What the guest did, for the host's checks.
         self.played = []  # one bytearray of S32 stereo per plugging in
         self.packets = []  # and its packets' frame counts
-        self.requests = []
-        self.reset()
+        super().__init__(listener)
+
+    def plugged(self):
+        self.played.append(bytearray())
+        self.packets.append([])
+
+    def endpoint_map(self):
+        endpoints = {}
+        if self.alternates[1]:
+            endpoints |= {OUT: (1, 1, 1, 56), FEEDBACK: (1, 8, 1, 4)}
+        if self.alternates[2]:
+            endpoints |= {IN: (1, 1, 2, 24)}
+        return endpoints
 
     def reset(self):
         self.alternates = {0: 0, 1: 0, 2: 0}
@@ -105,64 +98,7 @@ class Headset(threading.Thread):
         self.spoken = 0
         self.owed = 0
 
-    def send(self, kind, body=b"", ident=0):
-        self.stream.sendall(struct.pack("<IIQ" if self.ids64 else "<III", kind, len(body), ident) + body)
-
-    def read(self, count):
-        data = b""
-        while len(data) < count:
-            part = self.stream.recv(count - len(data))
-            if not part:
-                raise EOFError
-            data += part
-        return data
-
-    def plug(self):
-        if not self.gone.wait(10):
-            raise TimeoutError("QEMU never confirmed the unplugging")
-        with self.lock:
-            self.reset()
-            self.played.append(bytearray())
-            self.packets.append([])
-            classes = [bytes([v] * 3 + [0] * 29) for v in (1,)]
-            self.send(INTERFACE_INFO, struct.pack("<I", 3) + bytes([0, 1, 2] + [0] * 29) + classes[0]
-                      + bytes([1, 2, 2] + [0] * 29) + bytes([0x20] * 3 + [0] * 29))
-            self.endpoints()
-            self.send(DEVICE_CONNECT, struct.pack("<BBBBHHH", SPEED_HIGH, 0xEF, 2, 1, VENDOR, PRODUCT, 0x100))
-            self.connected = True
-
-    def endpoints(self):
-        kind, interval, owner, size = [255] * 32, [0] * 32, [0] * 32, [0] * 32
-        def put(address, *values):
-            at = (address & 0x80) >> 3 | address & 0xF
-            kind[at], interval[at], owner[at], size[at] = values
-        put(0x00, 0, 0, 0, 64)
-        put(0x80, 0, 0, 0, 64)
-        if self.alternates[1]:
-            put(OUT, 1, 1, 1, 56)
-            put(FEEDBACK, 1, 8, 1, 4)
-        if self.alternates[2]:
-            put(IN, 1, 1, 2, 24)
-        self.send(EP_INFO, bytes(kind + interval + owner) + struct.pack("<32H", *size))
-
-    def unplug(self):
-        with self.lock:
-            self.connected = False
-            self.gone.clear()
-            self.send(DEVICE_DISCONNECT)
-
-    def control(self, ident, body):
-        _, request, kind, _, value, index, length = struct.unpack("<BBBBHHH", body[:10])
-        data = body[10:]
-        self.requests.append((kind, request, value, index, bytes(data)))
-        answer = self.answer(kind, request, value, index, length, data)
-        status = STALL if answer is None else SUCCESS
-        sent = (answer or b"")[:length] if kind & 0x80 else b""
-        size = len(sent) if kind & 0x80 else (length if answer is not None else 0)
-        self.send(CONTROL, struct.pack("<BBBBHHH", 0x80 if kind & 0x80 else 0, request, kind, status, value, index, size) + sent, ident)
-
     def answer(self, kind, request, value, index, length, data):
-        """The data of an IN request, b"" for an OUT one, None to stall."""
         entity = index >> 8
         if (kind, request) == (0x80, 6):
             return {1: DEVICE, 2: configuration()}.get(value >> 8)
@@ -211,14 +147,8 @@ class Headset(threading.Thread):
                 self.send(ISO, struct.pack("<BBH", FEEDBACK, SUCCESS, 4) + FEEDBACK_VALUE)
 
     def message(self, kind, ident, body):
-        if kind == CONTROL:
-            self.control(ident, body)
-        elif kind == ISO:
+        if kind == ISO:
             self.iso(body)
-        elif kind == SET_CONFIGURATION:
-            self.send(CONFIGURATION_STATUS, bytes([SUCCESS, body[0]]), ident)
-        elif kind == GET_CONFIGURATION:
-            self.send(CONFIGURATION_STATUS, bytes([SUCCESS, 1]), ident)
         elif kind == SET_ALT:
             self.alternates[body[0]] = body[1]
             self.streaming -= {OUT, FEEDBACK} if body[0] == 1 else {IN}
@@ -231,34 +161,5 @@ class Headset(threading.Thread):
         elif kind == STOP_ISO:
             self.streaming.discard(body[0])
             self.send(ISO_STATUS, bytes([SUCCESS, body[0]]), ident)
-        elif kind != RESET:
-            raise ValueError(f"unexpected usbredir message {kind}")
-
-    def run(self):
-        try:
-            self.stream, _ = self.listener.accept()
-            self.stream.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
-            self.ids64 = False
-            ours = sum(1 << cap for cap in (CAP_CONNECT_VERSION, CAP_DISCONNECT_ACK, CAP_EP_SIZE, CAP_IDS64, CAP_BULK32))
-            self.send(HELLO, b"WolfOS UAC2 headset".ljust(64, b"\0") + struct.pack("<I", ours))
-            kind, length, _ = struct.unpack("<III", self.read(12))
-            hello = self.read(length)
-            theirs = struct.unpack_from("<I", hello, 64)[0]
-            if kind != HELLO or not all(theirs >> cap & 1 for cap in (CAP_CONNECT_VERSION, CAP_EP_SIZE, CAP_IDS64)):
-                raise ValueError("QEMU speaks another usbredir")
-            self.ids64 = True
-            self.plug()
-            while True:
-                kind, length, ident = struct.unpack("<IIQ", self.read(16))
-                body = self.read(length)
-                if kind == DISCONNECT_ACK:
-                    self.gone.set()
-                    continue
-                with self.lock:
-                    if self.connected:
-                        self.message(kind, ident, body)
-        except (EOFError, ConnectionError, BrokenPipeError):
-            pass
-        except Exception as error:  # shown by the script that owns us
-            self.failure = error
-            self.stream.close()
+        else:
+            super().message(kind, ident, body)

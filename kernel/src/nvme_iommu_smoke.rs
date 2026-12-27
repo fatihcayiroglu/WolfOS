@@ -42,7 +42,7 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
 };
 
 /// BAR0's register and doorbell pages, by (slot, physical address).
-pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usize), &'static str> {
+pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 4], usize), &'static str> {
     let dword = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
     let bar_low = dword(0x10);
     if bar_low & 0x7 != 0b100 {
@@ -52,7 +52,7 @@ pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usi
     if bar0 == 0 || bar0 % layout::PAGE_BYTES as u64 != 0 {
         return Err("bar0_not_assigned");
     }
-    Ok(([(REGISTER_SLOT, bar0), (DOORBELL_SLOT, bar0 + layout::PAGE_BYTES as u64), (0, 0)], 2))
+    Ok(([(REGISTER_SLOT, bar0), (DOORBELL_SLOT, bar0 + layout::PAGE_BYTES as u64), (0, 0), (0, 0)], 2))
 }
 
 /// The live I/O queue, for the probes.

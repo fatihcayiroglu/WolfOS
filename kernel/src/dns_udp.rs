@@ -57,7 +57,7 @@ impl Exchange {
 
     /// QEMU fixture only: use an unprivileged loopback-forwarded test port.
     /// Normal DNS exchanges always use port 53.
-    #[cfg(all(not(test), feature = "virtio-net-smoke"))]
+    #[cfg(all(not(test), net_session))]
     pub(crate) fn for_smoke(local: Ipv4Addr, server: Ipv4Addr, port: u16, server_port: u16,
                             id: u16, hostname: &str) -> Result<Self, Error> {
         if server_port < 1024 {

@@ -410,12 +410,14 @@ impl Generator {
         Ok(())
     }
 
+    #[cfg(any(test, net_session))]
     pub fn u16(&mut self) -> Result<u16, Error> {
         let mut b = [0u8; 2];
         self.fill(&mut b)?;
         Ok(u16::from_le_bytes(b))
     }
 
+    #[cfg(any(test, net_session))]
     pub fn u32(&mut self) -> Result<u32, Error> {
         let mut b = [0u8; 4];
         self.fill(&mut b)?;
@@ -424,6 +426,7 @@ impl Generator {
 
     /// A value in `low..=high`, without the bias of a plain remainder. An
     /// empty range (`low > high`) is refused.
+    #[cfg(any(test, net_session))]
     pub fn u16_in(&mut self, low: u16, high: u16) -> Result<u16, Error> {
         if low > high {
             return Err(Error::Refused);

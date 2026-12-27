@@ -25,7 +25,7 @@ pub(crate) const IOMMU_SLOT: u64 = ABAR_SLOT + PAGE;
 
 /// ABAR's first page, by (slot, physical address): a 32-bit memory BAR,
 /// assigned and page aligned.
-pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usize), &'static str> {
+pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 4], usize), &'static str> {
     let bar = u32::from_le_bytes([config[ABAR], config[ABAR + 1], config[ABAR + 2], config[ABAR + 3]]);
     let abar = u64::from(bar & !0xf);
     if bar & 0x7 != 0 {
@@ -34,5 +34,5 @@ pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 3], usi
     if abar == 0 || abar % PAGE != 0 {
         return Err("abar_not_assigned");
     }
-    Ok(([(ABAR_SLOT, abar), (0, 0), (0, 0)], 1))
+    Ok(([(ABAR_SLOT, abar), (0, 0), (0, 0), (0, 0)], 1))
 }
