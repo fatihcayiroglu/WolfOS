@@ -664,7 +664,11 @@ mod nvme_update_smoke;
         feature = "nvme-iommu-smoke",
         feature = "vtd-ir-smoke",
         feature = "qemu-iommu-smoke",
-        feature = "qemu-amdvi-smoke"
+        feature = "nvme-amdvi-smoke",
+        feature = "ahci-iommu-smoke",
+        feature = "ahci-amdvi-smoke",
+        all(feature = "usb-audio-iommu-smoke", feature = "qemu-amdvi-smoke"),
+        all(feature = "qemu-amdvi-smoke", not(feature = "usb-audio-amdvi-smoke"))
     )
 ))]
 compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings live at untranslated physical addresses");
@@ -2322,7 +2326,17 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
         fb.address().cast::<u8>(),
     ));
-    #[cfg(feature = "xhci-smoke")]
+    #[cfg(feature = "usb-audio-iommu-smoke")]
+    if !vtd_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_XHCI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "usb-audio-amdvi-smoke")]
+    if !amdvi_driver_proof::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_XHCI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(all(feature = "xhci-smoke", not(xhci_translated)))]
     if !xhci_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
         serial::write_line("WOLFOS_XHCI_TEST_FAILED");
         halt_forever();

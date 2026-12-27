@@ -230,6 +230,13 @@ vtd-ir-smoke = ["smoke-exit"]
 xhci-smoke = ["smoke-exit"]
 # The xHCI proof with its USB stick unplugged and plugged in again (ADR-0393).
 xhci-hotplug-smoke = ["xhci-smoke"]
+# QEMU-only: USB Audio Class 1 and 2 devices behind the WolfAudio mixer,
+# unplugged and plugged in again while they play (ADR-0426).
+usb-audio-smoke = ["xhci-smoke"]
+# QEMU-only: the same proof with every controller access translated, behind
+# VT-d or AMD-Vi (ADR-0427).
+usb-audio-iommu-smoke = ["usb-audio-smoke"]
+usb-audio-amdvi-smoke = ["usb-audio-smoke", "qemu-amdvi-smoke"]
 ahci-driver-smoke = ["smoke-exit"]
 ahci-wolffs-smoke = ["smoke-exit"]
 # QEMU-only: the desktop terminal typed on the USB keyboard, served for good

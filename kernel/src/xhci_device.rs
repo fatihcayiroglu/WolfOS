@@ -12,15 +12,28 @@ pub const TRB_SETUP_STAGE: u32 = 2;
 pub const TRB_DATA_STAGE: u32 = 3;
 pub const TRB_STATUS_STAGE: u32 = 4;
 pub const TRB_NORMAL: u32 = 1;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub const TRB_ISOCH: u32 = 5;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_EVALUATE_CONTEXT: u32 = 13;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+const TRB_NOOP_TRANSFER: u32 = 8;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+const TRB_RESET_ENDPOINT: u32 = 14;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+const TRB_STOP_ENDPOINT: u32 = 15;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+const TRB_SET_DEQUEUE: u32 = 16;
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_SHIFT: u32 = 10;
 pub const TRB_ISP: u32 = 1 << 2;
 pub const TRB_IOC: u32 = 1 << 5;
 pub const TRB_IDT: u32 = 1 << 6;
 pub const TRB_BSR: u32 = 1 << 9;
+/// Start an isochronous transfer as soon as possible, not in a named frame.
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub const TRB_SIA: u32 = 1 << 31;
 pub const TRB_DIR_IN: u32 = 1 << 16;
 pub const TRB_EVENT_DATA: u32 = 1 << 2;
 const TRT_SHIFT: u32 = 16;
@@ -30,6 +43,8 @@ const TRT_IN: u32 = 3;
 
 pub const CC_SUCCESS: u8 = 1;
 pub const CC_SHORT_PACKET: u8 = 13;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub const CC_STALL: u8 = 6;
 
 pub const CONTEXT_BYTES: usize = 32;
 /// Input control context, slot context, endpoint 0 context: 24 dwords.
@@ -45,6 +60,10 @@ const EP_TYPE_CONTROL: u32 = 4;
 const EP_TYPE_INTERRUPT_OUT: u32 = 3;
 const EP_TYPE_INTERRUPT_IN: u32 = 7;
 const EP_TYPE_BULK_OUT: u32 = 2;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+const EP_TYPE_ISOCH_OUT: u32 = 1;
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+const EP_TYPE_ISOCH_IN: u32 = 5;
 const EP_TYPE_BULK_IN: u32 = 6;
 /// Average TRB Length for a bulk endpoint (xHCI 4.14.1.1 suggests 3 KiB).
 const BULK_AVERAGE_TRB: u32 = 3072;
@@ -71,6 +90,9 @@ pub const REQUEST_SET_CONFIGURATION: u8 = 9;
 /// HID class requests (HID 1.11, 7.2).
 pub const HID_SET_IDLE: u8 = 0x0a;
 pub const HID_SET_PROTOCOL: u8 = 0x0b;
+/// Its control interface has no endpoint, and its streaming interfaces have
+/// one only in alternate settings.
+pub const AUDIO_CLASS: u8 = 1;
 pub const HID_CLASS: u8 = 3;
 pub const HID_SUBCLASS_BOOT: u8 = 1;
 pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
@@ -652,7 +674,7 @@ pub struct ConfigSummary {
 
 /// Walk a whole configuration: every descriptor must fit, the interface
 /// count must match bNumInterfaces, and the first interface needs an
-/// endpoint.
+/// endpoint unless it is an audio device's.
 pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
     let total = config_total_length(bytes)?;
     if usize::from(total) != bytes.len() {
@@ -678,6 +700,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
         endpoint_interval: 0,
     };
     let mut interfaces = 0u8;
+    let mut alternate = false;
     let mut at = usize::from(CONFIG_HEADER_BYTES);
     while at < bytes.len() {
         if bytes.len() - at < 2 {
@@ -693,6 +716,14 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
                 if length < 9 {
                     return Err(DeviceError::DescriptorTooShort);
                 }
+                // An interface's alternate settings follow setting 0 and are
+                // not further interfaces (USB 2.0 9.6.5).
+                if descriptor[3] != 0 && interfaces != 0 {
+                    alternate = true;
+                    at += length;
+                    continue;
+                }
+                alternate = false;
                 interfaces = interfaces.saturating_add(1);
                 if interfaces == 1 {
                     summary.interface_number = descriptor[2];
@@ -708,7 +739,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
                 if interfaces == 0 {
                     return Err(DeviceError::NoInterface);
                 }
-                if interfaces == 1 {
+                if interfaces == 1 && !alternate {
                     summary.endpoints += 1;
                     if summary.endpoints == 1 {
                         summary.endpoint_address = descriptor[2];
@@ -744,7 +775,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
     if interfaces != summary.interfaces {
         return Err(DeviceError::InterfaceCountMismatch);
     }
-    if summary.endpoints == 0 {
+    if summary.endpoints == 0 && summary.interface_class != AUDIO_CLASS {
         return Err(DeviceError::NoEndpoint);
     }
     Ok(summary)
@@ -992,6 +1023,131 @@ pub fn configure_endpoint(input: u64, slot: u8, cycle: bool) -> Result<[u32; 4],
     ))
 }
 
+/// An isochronous endpoint: its address, wMaxPacketSize, additional
+/// transactions in a microframe, and bInterval.
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Isoch {
+    pub address: u8,
+    pub max_packet: u16,
+    pub burst: u8,
+    pub interval: u8,
+}
+
+/// Input context for Configure Endpoint that drops the endpoints of `drop`
+/// (a mask of context indexes) and adds isochronous ones, each with its
+/// transfer ring, consumer cycle state 1. `last` is the highest context
+/// index in use afterwards. Isochronous transfers are not retried (CErr 0,
+/// xHCI 6.2.3); their interval is a power of two at either speed.
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub fn configure_isoch_input(
+    port: u8,
+    speed: u32,
+    route: u32,
+    drop: u32,
+    add: &[(Isoch, u64)],
+    last: u8,
+) -> Result<[u32; CONFIGURE_DWORDS], DeviceError> {
+    if port == 0 || last == 0 || last > MAX_DCI {
+        return Err(DeviceError::PortOutOfRange);
+    }
+    if drop & 0b11 != 0 {
+        return Err(DeviceError::EndpointZero);
+    }
+    let base = match speed {
+        SPEED_FULL => 3,
+        SPEED_HIGH => 0,
+        _ => return Err(DeviceError::UnknownSpeed),
+    };
+    let mut context = [0u32; CONFIGURE_DWORDS];
+    context[0] = drop;
+    context[1] = 1;
+    let slot = CONTEXT_BYTES / 4;
+    context[slot] = (speed << 20) | (u32::from(last) << 27);
+    context[slot + 1] = u32::from(port) << 16;
+    route_context(&mut context, route)?;
+    for (endpoint, ring) in add {
+        if ring % 16 != 0 {
+            return Err(DeviceError::MisalignedAddress);
+        }
+        if !(1..=16).contains(&endpoint.interval) {
+            return Err(DeviceError::IntervalOutOfRange);
+        }
+        let payload = u32::from(endpoint.max_packet) * (u32::from(endpoint.burst) + 1);
+        if payload == 0 || endpoint.max_packet > 1024 || endpoint.burst > 2 {
+            return Err(DeviceError::TransferTooLong);
+        }
+        let dci = endpoint_dci(endpoint.address)?;
+        if dci > last {
+            return Err(DeviceError::PortOutOfRange);
+        }
+        let kind = if endpoint.address & 0x80 != 0 { EP_TYPE_ISOCH_IN } else { EP_TYPE_ISOCH_OUT };
+        context[1] |= 1 << dci;
+        let at = (usize::from(dci) + 1) * CONTEXT_BYTES / 4;
+        context[at] = (base + u32::from(endpoint.interval) - 1) << 16;
+        context[at + 1] = (kind << 3) | (u32::from(endpoint.burst) << 8) | (u32::from(endpoint.max_packet) << 16);
+        context[at + 2] = *ring as u32 | 1;
+        context[at + 3] = (ring >> 32) as u32;
+        context[at + 4] = payload | (payload << 16);
+    }
+    Ok(context)
+}
+
+/// One isochronous transfer, a service interval's, of `length` bytes at
+/// `buffer`, as soon as the endpoint can (SIA). TLBPC is the packets of its
+/// last burst less one (xHCI 4.11.2.3); an empty transfer is one packet.
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub fn isoch_trb(endpoint: &Isoch, buffer: u64, length: u16, event: bool, cycle: bool) -> Result<[u32; 4], DeviceError> {
+    let most = u32::from(endpoint.max_packet) * (u32::from(endpoint.burst) + 1);
+    // A buffer may not cross 64 KiB; ours stay within a page.
+    if u32::from(length) > most || buffer & 0xfff > 0x1000 - u64::from(length) {
+        return Err(DeviceError::TransferTooLong);
+    }
+    let packets = u32::from(length.div_ceil(endpoint.max_packet)).max(1);
+    let ioc = if event { TRB_IOC } else { 0 };
+    Ok(words(
+        buffer,
+        u32::from(length),
+        control(TRB_ISOCH, cycle) | TRB_SIA | ((packets - 1) << 16) | TRB_ISP | ioc,
+    ))
+}
+
+/// Reset Endpoint: a halted endpoint is Stopped again (xHCI 4.6.8).
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub fn reset_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
+    let mut trb = stop_endpoint(slot, dci, cycle)?;
+    trb[3] = (trb[3] & !(0x3f << TRB_TYPE_SHIFT)) | (TRB_RESET_ENDPOINT << TRB_TYPE_SHIFT);
+    Ok(trb)
+}
+
+/// Set TR Dequeue Pointer: a stopped endpoint goes on at `at`, where the
+/// producer's cycle state is `dcs` (xHCI 4.6.10).
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub fn set_dequeue(slot: u8, dci: u8, at: u64, dcs: bool, cycle: bool) -> Result<[u32; 4], DeviceError> {
+    if at % 16 != 0 {
+        return Err(DeviceError::MisalignedAddress);
+    }
+    let mut trb = stop_endpoint(slot, dci, cycle)?;
+    (trb[0], trb[1]) = (at as u32 | u32::from(dcs), (at >> 32) as u32);
+    trb[3] = (trb[3] & !(0x3f << TRB_TYPE_SHIFT)) | (TRB_SET_DEQUEUE << TRB_TYPE_SHIFT);
+    Ok(trb)
+}
+
+/// A transfer that does nothing, to fill a ring up to its Link TRB.
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub fn noop_transfer(cycle: bool) -> [u32; 4] {
+    words(0, 0, control(TRB_NOOP_TRANSFER, cycle))
+}
+
+/// Stop Endpoint: its ring is the driver's again once this completes.
+#[cfg(any(test, feature = "usb-audio-smoke"))]
+pub fn stop_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
+    if slot == 0 || dci == 0 || dci > MAX_DCI {
+        return Err(DeviceError::SlotOutOfRange);
+    }
+    Ok(words(0, 0, control(TRB_STOP_ENDPOINT, cycle) | (u32::from(dci) << 16) | (u32::from(slot) << 24)))
+}
+
 /// Normal TRB reading up to `length` bytes into `buffer`; a short packet
 /// and completion both raise an event (ISP, IOC), so each TRB yields one.
 pub fn normal_trb(buffer: u64, length: u16, cycle: bool) -> Result<[u32; 4], DeviceError> {
@@ -1075,6 +1231,53 @@ pub fn endpoint_type_name(attributes: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_settings_are_not_interfaces() {
+        let interface = |n: u8, alt: u8, endpoints: u8, class: u8| [9, 4, n, alt, endpoints, class, 1, 0, 0];
+        let mut config = vec![9, 2, 0, 0, 2, 1, 0, 0xc0, 50];
+        config.extend(interface(0, 0, 0, AUDIO_CLASS));
+        config.extend(interface(1, 0, 0, AUDIO_CLASS));
+        config.extend(interface(1, 1, 1, AUDIO_CLASS));
+        config.extend([7, 5, 1, 0x0d, 192, 0, 1]);
+        config[2] = config.len() as u8;
+        let summary = parse_configuration(&config).unwrap();
+        assert_eq!((summary.interfaces, summary.interface_class, summary.endpoints), (2, AUDIO_CLASS, 0));
+        config[9 + 5] = 0xff; // no audio device: its first interface must have one
+        assert_eq!(parse_configuration(&config), Err(DeviceError::NoEndpoint));
+    }
+
+    #[test]
+    fn isochronous_contexts_and_transfers() {
+        let out = Isoch { address: 0x01, max_packet: 192, burst: 0, interval: 1 };
+        let context = configure_isoch_input(5, SPEED_FULL, 0, 0, &[(out, 0x1_0000_2000)], 2).unwrap();
+        assert_eq!(context[..2], [0, 0b101]);
+        assert_eq!(context[8..10], [SPEED_FULL << 20 | 2 << 27, 5 << 16]);
+        // Every frame is 2^3 microframes; no retries; isochronous OUT.
+        assert_eq!(context[24..29], [3 << 16, 1 << 3 | 192 << 16, 0x2001, 1, 192 | 192 << 16]);
+        let input = Isoch { address: 0x82, max_packet: 1024, burst: 2, interval: 4 };
+        let context = configure_isoch_input(5, SPEED_HIGH, 0x21, 1 << 2, &[(input, 0x3000)], 5).unwrap();
+        assert_eq!((context[0], context[1], context[8] & 0xf_ffff), (1 << 2, 1 | 1 << 5, 0x21));
+        assert_eq!(context[48..50], [3 << 16, 5 << 3 | 2 << 8 | 1024 << 16]);
+        assert_eq!(configure_isoch_input(5, SPEED_HIGH, 0, 1, &[], 1), Err(DeviceError::EndpointZero));
+        assert_eq!(configure_isoch_input(5, SPEED_SUPER, 0, 0, &[(out, 0)], 2), Err(DeviceError::UnknownSpeed));
+        assert_eq!(configure_isoch_input(5, SPEED_FULL, 0, 0, &[(out, 8)], 2), Err(DeviceError::MisalignedAddress));
+        assert_eq!(configure_isoch_input(5, SPEED_FULL, 0, 0, &[(Isoch { interval: 0, ..out }, 0)], 2), Err(DeviceError::IntervalOutOfRange));
+        assert_eq!(configure_isoch_input(5, SPEED_FULL, 0, 0, &[(input, 0)], 2), Err(DeviceError::PortOutOfRange));
+
+        let base = 1 << 31 | TRB_ISOCH << 10 | 1 << 2;
+        assert_eq!(isoch_trb(&out, 0x5000, 192, true, true), Ok([0x5000, 0, 192, base | 1 << 5 | 1]));
+        assert_eq!(isoch_trb(&out, 0x5000, 0, false, false), Ok([0x5000, 0, 0, base]));
+        assert_eq!(isoch_trb(&input, 0x5000, 2049, false, false), Ok([0x5000, 0, 2049, base | 2 << 16]));
+        assert_eq!(isoch_trb(&out, 0x5000, 193, true, true), Err(DeviceError::TransferTooLong));
+        assert_eq!(isoch_trb(&out, 0x5f80, 192, true, true), Err(DeviceError::TransferTooLong));
+        assert_eq!(stop_endpoint(3, 4, true), Ok([0, 0, 0, 3 << 24 | 4 << 16 | 15 << 10 | 1]));
+        assert_eq!(stop_endpoint(3, 0, true), Err(DeviceError::SlotOutOfRange));
+        assert_eq!(reset_endpoint(3, 1, false), Ok([0, 0, 0, 3 << 24 | 1 << 16 | 14 << 10]));
+        assert_eq!(set_dequeue(3, 1, 0x2_0000_0040, true, true), Ok([0x41, 2, 0, 3 << 24 | 1 << 16 | 16 << 10 | 1]));
+        assert_eq!(set_dequeue(3, 1, 8, true, true), Err(DeviceError::MisalignedAddress));
+        assert_eq!(noop_transfer(true), [0, 0, 0, 8 << 10 | 1]);
+    }
 
     #[test]
     fn hub_requests_and_descriptor() {

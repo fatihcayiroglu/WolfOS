@@ -6,18 +6,26 @@
 //! it mapped because its demo never returns. Only one proof uses the slot at a
 //! time; each flavor compiles exactly one of them.
 
+#[cfg(not(xhci_translated))]
 use limine::memmap::Entry;
+#[cfg(not(xhci_translated))]
 use x86_64::structures::paging::OffsetPageTable;
 
+#[cfg(not(xhci_translated))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
-use crate::{lapic_mmio, lapic_probe};
+use crate::lapic_mmio;
+#[cfg(not(xhci_translated))]
+use crate::lapic_probe;
 
 pub const SLOT: u64 = lapic_mmio::XAPIC_TEST_VIRTUAL_ADDRESS;
+#[cfg(not(xhci_translated))]
 pub const ID_OFFSET: usize = 0x20;
 pub const TPR_OFFSET: usize = 0x80;
 pub const ISR_BASE: usize = 0x100;
 pub const IRR_BASE: usize = 0x200;
 
+// The translated xHCI proof polls and never maps the page (ADR-0427).
+#[cfg(not(xhci_translated))]
 /// Map the BSP's xAPIC page UC at `SLOT`; returns its physical base.
 pub fn map(
     mapper: &mut OffsetPageTable<'_>,
@@ -42,7 +50,7 @@ pub fn map(
     feature = "ioapic-irq-smoke",
     feature = "virtio-net-msix-smoke",
     feature = "vtd-ir-smoke",
-    feature = "xhci-smoke",
+    all(feature = "xhci-smoke", not(xhci_translated)),
 ))]
 pub fn unmap(mapper: &mut OffsetPageTable<'_>, base: u64) -> bool {
     unmap_device_page(mapper, SLOT, base)
