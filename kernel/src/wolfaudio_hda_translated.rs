@@ -344,6 +344,8 @@ pub(crate) fn run(
     probes(&mut io, frames)?;
     runtime::prove(frames, output_stream, signal)?;
     stream::prove(frames, output_stream, signal)?;
+    #[cfg(feature = "wolfaudio-desktop-smoke")]
+    stream::desktop(frames, output_stream)?;
     Ok(Evidence { positions, output_positions, signal })
 }
 

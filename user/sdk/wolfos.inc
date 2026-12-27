@@ -42,6 +42,13 @@
 .equ SYS_AUDIO_READ, 66    # same, returns bytes read or negative errno
 .equ SYS_AUDIO_CLOSE, 67   # (handle) -> 0
 .equ AUDIO_PCM16_STEREO_48K, 1
+# SYS_AUDIO_STATUS selectors, in RDI: the device and master volume; the
+# program's own volume; a stream's queued bytes or dry/lost count, with
+# the handle in RSI.
+.equ AUDIO_OF_DEVICE, 0
+.equ AUDIO_OF_APP, 1
+.equ AUDIO_OF_QUEUED, 2
+.equ AUDIO_OF_XRUNS, 3
 .equ AUDIO_MUTED, 256
 .equ AUDIO_OUTPUT, 512
 .equ AUDIO_INPUT, 1024

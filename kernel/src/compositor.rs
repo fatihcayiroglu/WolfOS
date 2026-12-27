@@ -2,8 +2,9 @@
 //!
 //! Stacks up to `N` windows, bottom to top, over a background colour and
 //! repaints only what changed. Each window is a premultiplied 0xAARRGGBB
-//! image drawn 1:1 through the WolfGFX reference rasterizer: opaque
-//! windows replace what is under them, the others are blended with
+//! image copied 1:1, pixel for pixel what the WolfGFX reference
+//! rasterizer draws for the same quad (the host tests compare the two):
+//! opaque windows replace what is under them, the others are blended with
 //! source-over. A window that is opaque and covers the whole repaint area
 //! hides everything under it, so those windows are skipped.
 //!
@@ -21,9 +22,7 @@ pub mod gfx_raster;
 #[cfg(not(test))]
 use crate::gfx_raster;
 
-use gfx_raster::{
-    Blend, Cull, DepthTest, MAX_PIXELS, Rect, State, Surface, Texture, UV_BITS, Vertex, Wrap,
-};
+use gfx_raster::{Blend, Image, MAX_PIXELS, Rect, Surface};
 
 /// Window positions stay within this many pixels of the screen origin, so
 /// every corner is a valid rasterizer vertex.
@@ -672,9 +671,9 @@ impl<'a, const N: usize> Compositor<'a, N> {
                 repaint.windows_skipped += 1;
                 continue;
             }
-            let stats = draw_window(target, window, visible.rect()).map_err(Error::Draw)?;
+            let written = draw_window(target, window, visible.rect()).map_err(Error::Draw)?;
             repaint.windows_drawn += 1;
-            repaint.pixels_written += stats.written;
+            repaint.pixels_written += written;
         }
         self.damage = Area {
             x0: 0,
@@ -694,57 +693,17 @@ fn check_position(x: i32, y: i32) -> Result<(), Error> {
     }
 }
 
-/// Draw one window 1:1, as two textured triangles clipped to `scissor`.
-fn draw_window(
-    target: &mut Surface<'_>,
-    window: &Window<'_>,
-    scissor: Rect,
-) -> Result<gfx_raster::Stats, gfx_raster::Error> {
-    let (x0, y0) = (window.x, window.y);
-    let (x1, y1) = (x0 + window.width as i32, y0 + window.height as i32);
-    let white = 0xffff_ffff;
-    let vertices = [
-        Vertex::at(x0, y0, 0, white),
-        Vertex::at(x1, y0, 0, white),
-        Vertex::at(x1, y1, 0, white),
-        Vertex::at(x0, y1, 0, white),
-    ];
-    let (u, v) = (
-        (window.width as i32) << UV_BITS,
-        (window.height as i32) << UV_BITS,
-    );
-    let uv = [[0, 0], [u, 0], [u, v], [0, v]];
-    let texture = Texture {
+/// Draw the part of one window inside `scissor`; returns the pixels written.
+fn draw_window(target: &mut Surface<'_>, window: &Window<'_>, scissor: Rect) -> Result<u64, gfx_raster::Error> {
+    let blend = if window.opaque { Blend::Replace } else { Blend::SourceOver };
+    let image = Image {
+        x: window.x,
+        y: window.y,
         width: window.width,
         height: window.height,
         texels: window.pixels.get(),
-        wrap: Wrap::Clamp,
     };
-    let state = State {
-        scissor,
-        cull: Cull::None,
-        depth: DepthTest::Off,
-        blend: if window.opaque {
-            Blend::Replace
-        } else {
-            Blend::SourceOver
-        },
-    };
-    let mut surface = Surface {
-        width: target.width,
-        height: target.height,
-        pitch: target.pitch,
-        color: &mut *target.color,
-        depth: None,
-    };
-    gfx_raster::draw_textured(
-        &mut surface,
-        &state,
-        &vertices,
-        &uv,
-        &texture,
-        &[[0, 1, 2], [0, 2, 3]],
-    )
+    gfx_raster::blit(target, scissor, blend, &image)
 }
 
 /// A fixed desktop used as cross-platform evidence: the host tests and the

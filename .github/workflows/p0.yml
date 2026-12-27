@@ -70,6 +70,8 @@ jobs:
         run: make wolfaudio-hda-smoke
       - name: WolfAudio HDA input and mixed output under VT-d and AMD-Vi, exact PCM, denied DMA and revocation
         run: make wolfaudio-hda-iommu-smoke
+      - name: Ring 3 programs play, mix and record on the desktop behind VT-d, exact host PCM, consent withdrawal and halt in mid-tone
+        run: make wolfaudio-desktop-smoke
       - name: QEMU ACPI reset through the FADT reset register, second boot, then S5 (q35, QMP guest-reset then guest-shutdown)
         run: make acpi-reset-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA

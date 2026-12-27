@@ -266,7 +266,7 @@ fn c_apps(path: &std::path::Path) {
     let runtime = path.join("wolfos-sdk-runtime.o");
     compile("user/sdk/c/crt0.S", &crt0);
     compile("user/sdk/c/wolfos.c", &runtime);
-    for name in ["cinfo", "ls", "plot", "board", "audiocheck"] {
+    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record"] {
         let source = format!("user/apps/{name}.c");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));
@@ -304,14 +304,17 @@ fn main() {
     let audio_vtd = env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE").is_some();
     let audio_amd = env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some();
     let audio_discover = env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_SMOKE").is_some();
-    if audio_vtd || audio_amd || audio_discover {
-        assert!(!(audio_vtd && audio_amd) && !(audio_discover && (audio_vtd || audio_amd)),
+    // The desktop with that device: the same VT-d proof around it.
+    let audio_desktop = env::var_os("CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE").is_some();
+    if audio_vtd || audio_amd || audio_discover || audio_desktop {
+        assert!([audio_vtd, audio_amd, audio_discover, audio_desktop].into_iter().filter(|&on| on).count() == 1,
             "select exactly one WolfAudio proof");
         for (name, _) in env::vars_os() {
             let name = name.to_string_lossy();
             if !name.starts_with("CARGO_FEATURE_") { continue; }
             let allowed = matches!(name.as_ref(), "CARGO_FEATURE_DEFAULT" | "CARGO_FEATURE_SMOKE_EXIT")
                 || (audio_discover && matches!(name.as_ref(), "CARGO_FEATURE_WOLFAUDIO_HDA_SMOKE" | "CARGO_FEATURE_WOLFAUDIO_HDA_PLAYBACK_SMOKE"))
+                || (audio_desktop && name == "CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE")
                 || (audio_vtd && name == "CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE")
                 || (audio_amd && matches!(name.as_ref(), "CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE" | "CARGO_FEATURE_QEMU_AMDVI_SMOKE"));
             assert!(allowed, "WolfAudio proof must be exclusive; conflicting {name}");
@@ -325,6 +328,7 @@ fn main() {
     let flavor = env::vars_os().any(|(name, _)| {
         let name = name.to_string_lossy();
         name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT" && name != "CARGO_FEATURE_DESKTOP_AP_STALL"
+            && name != "CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE"
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");
@@ -341,7 +345,7 @@ fn main() {
     }
     // The VT-d translation proof (ADR-0395): one driver behind the unit.
     println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE").is_some() {
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || audio_vtd || audio_desktop {
         println!("cargo::rustc-cfg=vtd_driver_proof");
     }
     // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
@@ -351,9 +355,7 @@ fn main() {
         println!("cargo::rustc-cfg=amdvi_driver_proof");
     }
     println!("cargo::rustc-check-cfg=cfg(wolfaudio_translated)");
-    if env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_IOMMU_SMOKE").is_some()
-        || env::var_os("CARGO_FEATURE_WOLFAUDIO_HDA_AMDVI_SMOKE").is_some()
-    {
+    if audio_vtd || audio_amd || audio_desktop {
         println!("cargo::rustc-cfg=wolfaudio_translated");
     }
     // The AHCI driver core on translated addresses, behind VT-d

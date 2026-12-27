@@ -7,7 +7,7 @@
   margin; capture reads only behind it. An absence longer than one lap
   cannot be told from the position alone, so the clock decides and the
   lane is restarted, never guessed.
-- `audio_mixer` gives each stream its own 8 KiB queue. Output is summed at
+- `audio_mixer` gives each stream its own bounded queue. Output is summed at
   32 bits and saturated once. Capture is copied to every reader; a reader
   that falls behind loses half its own queue at once and is told, and the
   others lose nothing.

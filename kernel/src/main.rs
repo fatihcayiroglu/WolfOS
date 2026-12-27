@@ -2385,7 +2385,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
                 None
             }
         };
-        desktop_session::run(desktop_session::Boot {
+        let boot = desktop_session::Boot {
             framebuffer: fb.address().cast::<u8>(),
             width: fb.width,
             height: fb.height,
@@ -2395,7 +2395,19 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             pci: pci_summary,
             power,
             hhdm: hhdm.offset,
-        });
+        };
+        #[cfg(not(feature = "wolfaudio-desktop-smoke"))]
+        desktop_session::run(boot, &mut wolfos_model::audio_service::NoDevice);
+        // QEMU-only (ADR-0425): the same desktop, run by the audio driver
+        // while the sealed VT-d proof keeps translation live around it.
+        #[cfg(feature = "wolfaudio-desktop-smoke")]
+        {
+            desktop_session::prepare(boot);
+            if !vtd_driver_proof::verify(hhdm.offset, entries) {
+                serial::write_line("WOLFOS_AUDIO_IOMMU_TEST_FAILED");
+            }
+        }
+        halt_forever();
     }
 
     #[cfg(feature = "serial-shell")]

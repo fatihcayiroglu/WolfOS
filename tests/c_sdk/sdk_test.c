@@ -19,6 +19,10 @@ static int pages_used, maps, unmaps;
 static char out[256];
 static int out_len;
 static u64 affinity = 0xffff;
+static u8 audio_bytes[4096];
+static size_t audio_len, audio_at;
+static i64 audio_queued = 3;
+static int audio_calls, sleeps;
 
 i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     switch (number) {
@@ -44,12 +48,36 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         return (i64)n;
     }
     case SYS_AUDIO_STATUS:
+        if (a == 1) return (b || c) ? -EINVAL : AUDIO_MUTED | 60;
+        if (a == 2) return b == 17 && !c ? (audio_queued ? audio_queued-- : 0) : -EBADF;
+        if (a == 3) return b == 17 && !c ? 9 : -EBADF;
         return (a || b || c) ? -EINVAL : AUDIO_MUTED | 35;
+    case SYS_SLEEP:
+        sleeps++;
+        return a == 1 ? 0 : -EINVAL;
     case SYS_AUDIO_OPEN:
         return (b != AUDIO_PCM16_STEREO_48K || c || a > 1) ? -EINVAL : a ? -EACCES : -ENODEV;
     case SYS_AUDIO_WRITE:
+        /* Stream 19 is full every other time and takes half at most. */
+        if (a == 19) {
+            if (c == 0 || c > 1024 || c % 4) return -EINVAL;
+            if (audio_calls++ % 2 == 0) return -EAGAIN;
+            if (c > 512) c = 512;
+            memcpy(audio_bytes + audio_len, (const void *)b, c);
+            audio_len += c;
+            return (i64)c;
+        }
         return a == 17 && b && c == 4 ? 4 : -EINVAL;
     case SYS_AUDIO_READ:
+        if (a == 19) {
+            if (c == 0 || c > 1024 || c % 4) return -EINVAL;
+            if (audio_calls++ % 2 == 0) return -EAGAIN;
+            if (c > 700) c = 700;
+            memcpy((void *)b, audio_bytes + audio_at, c);
+            audio_at += c;
+            return (i64)c;
+        }
+        if (a == 20) return 0;
         if (a != 18 || !b || c != 4) return -EINVAL;
         memcpy((void *)b, "PCM!", 4);
         return 4;
@@ -173,6 +201,18 @@ int main(void) {
     assert(wolf_audio_write(17, pcm, 4) == 4);
     assert(wolf_audio_read(18, pcm, 4) == 4 && !memcmp(pcm, "PCM!", 4));
     assert(wolf_audio_close(17) == 0 && wolf_audio_close(18) == -EBADF);
+    assert(wolf_audio_volume() == (AUDIO_MUTED | 60) && wolf_audio_xruns(17) == 9);
+    /* Whole transfers: short counts go on, a full queue sleeps a tick. */
+    static u8 sent[2600], got[2600];
+    for (size_t i = 0; i < sizeof sent; i++) sent[i] = (u8)(i * 7);
+    assert(wolf_audio_play(19, sent, sizeof sent) == 0 && audio_len == sizeof sent);
+    assert(!memcmp(audio_bytes, sent, sizeof sent) && sleeps == 6);
+    audio_calls = sleeps = 0;
+    assert(wolf_audio_record(19, got, sizeof got) == 0 && !memcmp(got, sent, sizeof got) && sleeps == 4);
+    assert(wolf_audio_play(19, sent, 0) == 0 && wolf_audio_play(21, sent, 8) == -EINVAL);
+    assert(wolf_audio_record(20, got, 8) == -EIO);
+    sleeps = 0;
+    assert(wolf_audio_drain(17) == 0 && sleeps == 3 && wolf_audio_drain(21) == -EBADF);
     const char *ok = "c_sdk: all tests passed\n";
     write(1, ok, strlen(ok));
     return 0;

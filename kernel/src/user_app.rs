@@ -58,7 +58,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 20] = [
+pub static PROGRAMS: [(&str, &str); 22] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -79,10 +79,12 @@ pub static PROGRAMS: [(&str, &str); 20] = [
     ("simd", "checks its SSE and AVX registers stay its own"),
     ("gallery", "an image kept in WolfGPU, drawn three times (Rust)"),
     ("audiocheck", "reports WolfAudio status and exercises the consent boundary"),
+    ("play", "plays a sound: play tone [HZ [MS]] | FILE.wav (C)"),
+    ("record", "records from the microphone: record [MS] (C)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 20] = [
+static IMAGES: [&[u8]; 22] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -103,6 +105,8 @@ static IMAGES: [&[u8]; 20] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-simd.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-gallery.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-audiocheck.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-play.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at

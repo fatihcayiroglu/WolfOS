@@ -19,14 +19,19 @@
 //!   draw leaves both buffers unchanged.
 
 /// Fractional bits of a vertex coordinate (1/16 pixel).
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 pub const SUBPIXEL_BITS: u32 = 4;
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 const ONE: i64 = 1 << SUBPIXEL_BITS;
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 const HALF: i64 = ONE / 2;
 /// Largest surface edge and largest vertex distance from the origin, in
 /// pixels. Keeps every edge product inside i64 with room to spare.
 pub const MAX_PIXELS: u32 = 1 << 14;
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 const MAX_COORD: i32 = (MAX_PIXELS as i32) << SUBPIXEL_BITS;
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vertex {
     /// Fixed point, `SUBPIXEL_BITS` fractional bits.
@@ -38,16 +43,10 @@ pub struct Vertex {
     pub color: u32,
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 impl Vertex {
     /// Vertex at a whole-pixel corner position (not a pixel centre).
-    #[cfg(any(
-        test,
-        feature = "ps2-desktop-terminal-smoke",
-        feature = "qemu-stdvga-compositor-smoke",
-        feature = "qemu-stdvga-desktop-terminal-smoke",
-        feature = "usb-desktop-terminal-smoke",
-        wolfos_desktop,
-    ))]
+    #[cfg(test)]
     pub const fn at(x: i32, y: i32, z: u16, color: u32) -> Self {
         Self {
             x: x << SUBPIXEL_BITS,
@@ -66,6 +65,7 @@ pub struct Rect {
     pub height: u32,
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cull {
     None,
@@ -79,10 +79,11 @@ pub enum Cull {
     CounterClockwise,
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepthTest {
-    /// The compositor's flat quads; the rasterizer smoke always tests depth.
-    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+    /// Flat quads; the rasterizer smoke always tests depth.
+    #[cfg(test)]
     Off,
     #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     Less { write: bool },
@@ -90,6 +91,7 @@ pub enum DepthTest {
     LessEqual { write: bool },
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     pub scissor: Rect,
@@ -110,15 +112,8 @@ pub enum Blend {
 }
 
 /// Wrap mode for texture coordinates outside the texture.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
 pub enum Wrap {
     Clamp,
     // No drawing path tiles a texture yet; the rasterizer tests do.
@@ -127,45 +122,17 @@ pub enum Wrap {
 }
 
 /// Fractional bits of a texture coordinate (1/256 texel).
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 pub const UV_BITS: u32 = 8;
 /// Largest texture coordinate magnitude, in texels.
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 pub const MAX_TEXELS: u32 = 1 << 16;
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 const MAX_UV: i32 = (MAX_TEXELS as i32) << UV_BITS;
 
 /// 0xAARRGGBB texels, rows packed, nearest-texel sampling.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
 pub struct Texture<'a> {
     pub width: u32,
     pub height: u32,
@@ -173,23 +140,8 @@ pub struct Texture<'a> {
     pub wrap: Wrap,
 }
 
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 impl Texture<'_> {
-    #[cfg(any(
-        test,
-        feature = "ps2-desktop-terminal-smoke",
-        feature = "qemu-stdvga-compositor-smoke",
-        feature = "qemu-stdvga-desktop-terminal-smoke",
-        feature = "usb-desktop-terminal-smoke",
-        wolfos_desktop,
-    ))]
     fn valid(&self) -> bool {
         self.width > 0
             && self.height > 0
@@ -199,14 +151,6 @@ impl Texture<'_> {
     }
 
     /// The texel whose square holds `(u, v)`, in 1/256 texel units.
-    #[cfg(any(
-        test,
-        feature = "ps2-desktop-terminal-smoke",
-        feature = "qemu-stdvga-compositor-smoke",
-        feature = "qemu-stdvga-desktop-terminal-smoke",
-        feature = "usb-desktop-terminal-smoke",
-        wolfos_desktop,
-    ))]
     fn sample(&self, u: i64, v: i64) -> u32 {
         let pick = |t: i64, size: u32| {
             let texel = t.div_euclid(1 << UV_BITS);
@@ -236,14 +180,7 @@ pub fn div255(t: u32) -> u32 {
 }
 
 /// Multiply two colours channel by channel, as if each were in 0..=1.
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 pub fn modulate(a: u32, b: u32) -> u32 {
     let mut out = 0;
     for shift in [0, 8, 16, 24] {
@@ -280,13 +217,16 @@ pub enum Error {
     #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     MissingDepth,
     ScissorOutside,
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     CoordinateRange,
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     IndexRange,
-    /// Texture errors come only from the textured draws the compositor uses.
+    /// An image shorter than its size, from the compositor's `blit` or a
+    /// textured draw.
     #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
     InvalidTexture,
     /// Fewer texture coordinates than vertices, or one out of range.
-    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+    #[cfg(test)]
     UvRange,
     /// Fewer perspective weights than vertices, or a zero one. Only the
     /// host tests draw with perspective so far.
@@ -295,6 +235,7 @@ pub enum Error {
 }
 
 /// Pixels whose centre a draw covered, and pixels it wrote.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub covered: u64,
@@ -311,7 +252,8 @@ pub struct Surface<'a> {
 }
 
 impl Surface<'_> {
-    fn check(&self, state: &State) -> Result<(), Error> {
+    /// The buffers hold the surface.
+    fn check_buffers(&self) -> Result<(), Error> {
         if self.width == 0
             || self.height == 0
             || self.width > MAX_PIXELS
@@ -327,15 +269,13 @@ impl Surface<'_> {
         if self.color.len() < needed {
             return Err(Error::ShortColor);
         }
-        match (&self.depth, state.depth) {
-            (Some(depth), _) if depth.len() < needed => return Err(Error::ShortDepth),
-            #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
-            (None, DepthTest::Less { .. } | DepthTest::LessEqual { .. }) => {
-                return Err(Error::MissingDepth);
-            }
-            _ => {}
+        if self.depth.as_ref().is_some_and(|depth| depth.len() < needed) {
+            return Err(Error::ShortDepth);
         }
-        let scissor = state.scissor;
+        Ok(())
+    }
+
+    fn check_scissor(&self, scissor: Rect) -> Result<(), Error> {
         let inside = scissor
             .x
             .checked_add(scissor.width)
@@ -349,9 +289,75 @@ impl Surface<'_> {
         }
         Ok(())
     }
+
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+    fn check(&self, state: &State) -> Result<(), Error> {
+        self.check_buffers()?;
+        if self.depth.is_none() && matches!(state.depth, DepthTest::Less { .. } | DepthTest::LessEqual { .. }) {
+            return Err(Error::MissingDepth);
+        }
+        self.check_scissor(state.scissor)
+    }
+}
+
+/// A packed image placed 1:1 on a surface by `blit`.
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+#[derive(Clone, Copy, Debug)]
+pub struct Image<'a> {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub texels: &'a [u32],
+}
+
+/// Copy or blend the part of `image` inside `scissor`, row by row, and
+/// return the pixels written. It gives exactly the pixels `draw_textured`
+/// gives for the image's quad with white vertices, without interpolating
+/// a coordinate per pixel, and checks everything before the first write.
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+pub fn blit(surface: &mut Surface<'_>, scissor: Rect, blend: Blend, image: &Image<'_>) -> Result<u64, Error> {
+    surface.check_buffers()?;
+    surface.check_scissor(scissor)?;
+    let (width, height) = (image.width as usize, image.height as usize);
+    let sized = (1..=MAX_PIXELS).contains(&image.width) && (1..=MAX_PIXELS).contains(&image.height);
+    if !sized || image.texels.len() < width * height {
+        return Err(Error::InvalidTexture);
+    }
+    // The shared part, in surface coordinates.
+    let (left, top) = (i64::from(image.x), i64::from(image.y));
+    let x0 = left.max(i64::from(scissor.x));
+    let y0 = top.max(i64::from(scissor.y));
+    let x1 = (left + i64::from(image.width)).min(i64::from(scissor.x + scissor.width));
+    let y1 = (top + i64::from(image.height)).min(i64::from(scissor.y + scissor.height));
+    if x0 >= x1 || y0 >= y1 {
+        return Ok(0);
+    }
+    let columns = (x1 - x0) as usize;
+    for y in y0..y1 {
+        let from = (y - top) as usize * width + (x0 - left) as usize;
+        let to = y as usize * surface.pitch as usize + x0 as usize;
+        let source = &image.texels[from..from + columns];
+        let target = &mut surface.color[to..to + columns];
+        match blend {
+            Blend::Replace => target.copy_from_slice(source),
+            Blend::SourceOver => {
+                for (pixel, &texel) in target.iter_mut().zip(source) {
+                    // Opaque and clear texels need no arithmetic.
+                    match texel {
+                        0 => {}
+                        0xff00_0000.. => *pixel = texel,
+                        _ => *pixel = over(texel, *pixel),
+                    }
+                }
+            }
+        }
+    }
+    Ok(columns as u64 * (y1 - y0) as u64)
 }
 
 /// One covered pixel, before any depth test.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fragment {
     pub x: u32,
@@ -360,27 +366,32 @@ pub struct Fragment {
     pub color: u32,
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 fn in_range(v: &Vertex) -> bool {
     (-MAX_COORD..=MAX_COORD).contains(&v.x) && (-MAX_COORD..=MAX_COORD).contains(&v.y)
 }
 
 /// Twice the signed area of `a b p`, in 1/256 pixel² units. Positive when
 /// the three run clockwise on screen.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 fn edge(a: &Vertex, b: &Vertex, px: i64, py: i64) -> i64 {
     (b.x as i64 - a.x as i64) * (py - a.y as i64) - (b.y as i64 - a.y as i64) * (px - a.x as i64)
 }
 
 /// With the triangle ordered clockwise on screen, a top edge runs right
 /// along a row and a left edge runs upwards.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 fn top_left(a: &Vertex, b: &Vertex) -> bool {
     (a.y == b.y && b.x > a.x) || b.y < a.y
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 fn lerp(weights: [i64; 3], area: i64, values: [i64; 3]) -> i64 {
     let sum = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
     (sum + area / 2) / area
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 fn channel(color: u32, shift: u32) -> i64 {
     ((color >> shift) & 0xff) as i64
 }
@@ -390,6 +401,7 @@ fn channel(color: u32, shift: u32) -> i64 {
 ///
 /// `f` also gets the three barycentric weights, in the order the vertices
 /// were given, and their sum.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 fn visit(
     triangle: &[Vertex; 3],
     scissor: Rect,
@@ -466,14 +478,7 @@ fn visit(
 
 /// Every pixel of one triangle, with interpolated depth and colour, before
 /// any depth test. For callers that do their own blending, and for tests.
-#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 pub fn fragments(
     width: u32,
     height: u32,
@@ -526,14 +531,7 @@ pub fn draw(
 /// multiplied by the vertex colour, so white vertices show the texture
 /// as is. Interpolation is affine (no perspective). As with `draw`,
 /// everything is checked before the first write.
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-compositor-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 pub fn draw_textured(
     surface: &mut Surface<'_>,
     state: &State,
@@ -578,14 +576,7 @@ pub fn draw_textured(
 /// same texel on every CPU. With equal `w` it is exactly `draw_textured`.
 /// The texel is multiplied by the vertex colour as there; colour and
 /// depth stay screen-space linear, as in `draw`.
-#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
-#[cfg(any(
-    test,
-    feature = "ps2-desktop-terminal-smoke",
-    feature = "qemu-stdvga-desktop-terminal-smoke",
-    feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
-))]
+#[cfg(test)]
 pub fn draw_textured_perspective(
     surface: &mut Surface<'_>,
     state: &State,
@@ -630,6 +621,7 @@ pub fn draw_textured_perspective(
     )
 }
 
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 fn raster(
     surface: &mut Surface<'_>,
     state: &State,
@@ -658,7 +650,7 @@ fn raster(
                 stats.covered += 1;
                 let at = fragment.y as usize * pitch + fragment.x as usize;
                 let (pass, write) = match (state.depth, surface.depth.as_deref()) {
-                    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+                    #[cfg(test)]
                     (DepthTest::Off, _) => (true, false),
                     #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
                     (DepthTest::Less { write }, Some(depth)) => (fragment.z < depth[at], write),
@@ -1548,6 +1540,70 @@ mod tests {
                 assert_eq!(color[y * W as usize + x], want, "{x},{y}");
             }
         }
+    }
+
+    /// Every placement on and off each edge, clipped and not, blended and
+    /// not: `blit` is the textured quad, pixel for pixel.
+    #[test]
+    fn a_blit_is_exactly_the_textured_quad() {
+        const PITCH: usize = 23;
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut before = [0u32; PITCH * 17];
+        before.fill_with(&mut next);
+        for round in 0..3000 {
+            let (width, height) = (1 + next() % 24, 1 + next() % 24);
+            let (x, y) = ((next() % 48) as i32 - 24, (next() % 42) as i32 - 24);
+            let texels: Vec<u32> = (0..width * height)
+                .map(|_| match next() % 4 {
+                    0 => 0,
+                    1 => next() | 0xff00_0000,
+                    _ => next(),
+                })
+                .collect();
+            let (sx, sy) = (next() % 21, next() % 18);
+            let scissor = Rect { x: sx, y: sy, width: next() % (21 - sx), height: next() % (18 - sy) };
+            let blend = if round % 2 == 0 { Blend::Replace } else { Blend::SourceOver };
+            let (mut quad, mut copied) = (before, before);
+            let surface = |color| Surface { width: 20, height: 17, pitch: PITCH as u32, color, depth: None };
+            let (x1, y1) = (x + width as i32, y + height as i32);
+            let vertices = [(x, y), (x1, y), (x1, y1), (x, y1)].map(|(x, y)| Vertex::at(x, y, 0, u32::MAX));
+            let (u, v) = ((width as i32) << UV_BITS, (height as i32) << UV_BITS);
+            let texture = Texture { width, height, texels: &texels, wrap: Wrap::Clamp };
+            let state = State { scissor, cull: Cull::None, depth: DepthTest::Off, blend };
+            let drawn = draw_textured(
+                &mut surface(&mut quad), &state, &vertices, &[[0, 0], [u, 0], [u, v], [0, v]], &texture,
+                &[[0, 1, 2], [0, 2, 3]],
+            );
+            let image = Image { x, y, width, height, texels: &texels };
+            let written = blit(&mut surface(&mut copied), scissor, blend, &image);
+            assert_eq!(written, drawn.map(|stats| stats.written), "round {round}");
+            assert!(copied == quad, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_blit_writes_nothing() {
+        let texels = [0xffff_ffffu32; 16];
+        let mut color = [7u32; 64];
+        let full = Rect { x: 0, y: 0, width: 8, height: 8 };
+        let image = Image { x: 0, y: 0, width: 4, height: 4, texels: &texels };
+        let mut try_blit = |height, scissor, image: &Image<'_>| {
+            blit(&mut Surface { width: 8, height, pitch: 8, color: &mut color, depth: None }, scissor, Blend::Replace, image)
+        };
+        assert_eq!(try_blit(0, full, &image), Err(Error::InvalidSurface));
+        assert_eq!(try_blit(9, full, &image), Err(Error::ShortColor));
+        assert_eq!(try_blit(8, Rect { x: 1, ..full }, &image), Err(Error::ScissorOutside));
+        assert_eq!(try_blit(8, Rect { x: u32::MAX, ..full }, &image), Err(Error::ScissorOutside));
+        assert_eq!(try_blit(8, full, &Image { height: 5, ..image }), Err(Error::InvalidTexture));
+        assert_eq!(try_blit(8, full, &Image { width: 0, ..image }), Err(Error::InvalidTexture));
+        assert_eq!(try_blit(8, full, &Image { x: i32::MAX, y: i32::MIN, ..image }), Ok(0));
+        assert_eq!(color, [7u32; 64]);
     }
 
     #[test]

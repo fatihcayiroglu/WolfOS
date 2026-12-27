@@ -40,6 +40,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
+    b"sound",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -222,10 +223,38 @@ pub trait Processes {
     fn microphone(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
         Err("microphone consent unavailable")
     }
+    /// Every open audio stream; whether there is an audio device.
+    fn sounds(&mut self, _each: &mut dyn FnMut(&SoundInfo)) -> bool {
+        false
+    }
+    /// Change one live program's own volume, under the master volume.
+    fn set_sound(&mut self, _pid: u64, _change: SoundChange) -> Result<(), &'static str> {
+        Err("no processes on this desktop")
+    }
     /// Run a package command on `volume`; what it did goes to `out`.
     fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
         Err("no package manager on this desktop")
     }
+}
+
+/// One program's open audio stream, for `sound` (ADR-0425).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SoundInfo {
+    pub pid: u64,
+    pub recording: bool,
+    /// Bytes waiting in its queue; 192 are a millisecond.
+    pub queued: usize,
+    /// Times it ran dry, or lost what it did not read in time.
+    pub xruns: u32,
+    pub volume: u8,
+    pub muted: bool,
+}
+
+/// What `sound PID ...` changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoundChange {
+    Volume(u8),
+    Mute(bool),
 }
 
 /// How a processor stands with the desktop (ADR-0366).
@@ -822,6 +851,52 @@ impl Shell {
                     }
                 } else {
                     reply.put(b"mic allow PID | mic deny PID (verified built-in only)\r\n");
+                }
+                return true;
+            }
+            [b's', b'o', b'u', b'n', b'd', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                reply.ran = Some("sound");
+                let mut parts = words(trim(rest));
+                let (pid, change, extra) = (parts.next(), parts.next(), parts.next());
+                let number = |part: Option<&[u8]>| part.and_then(|p| core::str::from_utf8(p).ok()?.parse::<u64>().ok());
+                let wanted = match change {
+                    Some(b"mute") => Some(SoundChange::Mute(true)),
+                    Some(b"unmute") => Some(SoundChange::Mute(false)),
+                    other => number(other).filter(|&v| v <= 100).map(|v| SoundChange::Volume(v as u8)),
+                };
+                match (pid, number(pid).filter(|&p| p != 0), wanted, extra) {
+                    (None, ..) => {
+                        let mut any = false;
+                        let device = procs.sounds(&mut |s| {
+                            if !any {
+                                reply.put(b"  PID STREAM  VOLUME  QUEUED ms  LOST\r\n");
+                            }
+                            any = true;
+                            reply.put(b"  ");
+                            reply.padded(s.pid, 3);
+                            reply.put(if s.recording { b" record  " } else { b" play    " });
+                            if s.muted { reply.put(b" muted") } else { reply.padded(s.volume.into(), 6) }
+                            reply.padded(s.queued as u64 / 192, 11);
+                            reply.padded(s.xruns.into(), 6);
+                            reply.put(b"\r\n");
+                        });
+                        if !any {
+                            reply.put(if device { b"no program plays or records\r\n" } else { b"no audio device\r\n" });
+                        }
+                    }
+                    (_, Some(pid), Some(wanted), None) => match procs.set_sound(pid, wanted) {
+                        Ok(()) => {
+                            reply.put(b"sound of PID ");
+                            reply.number(pid);
+                            match wanted {
+                                SoundChange::Volume(v) => { reply.put(b": volume "); reply.number(v.into()); }
+                                SoundChange::Mute(on) => reply.put(if on { b": muted" } else { b": unmuted" }),
+                            }
+                            reply.put(b"\r\n");
+                        }
+                        Err(why) => { reply.put(b"sound: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
+                    },
+                    _ => reply.put(b"sound | sound PID 0-100 | sound PID mute | unmute\r\n"),
                 }
                 return true;
             }
@@ -1673,7 +1748,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  microphone: mic allow PID | mic deny PID\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2467,6 +2542,64 @@ mod tests {
         // The help lists them; commands that only share a prefix are not.
         assert!(run_on(&mut shell, &mut mem, "help").0.contains("files: pwd ls cd cat"));
         assert_eq!(run_on(&mut shell, &mut mem, "lsx").1, Some("unknown"));
+    }
+
+    #[test]
+    fn sound_lists_streams_and_changes_one_program_only() {
+        #[derive(Default)]
+        struct Loud { streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)> }
+        impl Processes for Loud {
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+            fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> { Err("no") }
+            fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+            fn microphone(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+                self.mic.push((pid, allow));
+                Ok(())
+            }
+            fn sounds(&mut self, each: &mut dyn FnMut(&SoundInfo)) -> bool {
+                self.streams.iter().for_each(|s| each(s));
+                self.device
+            }
+            fn set_sound(&mut self, pid: u64, change: SoundChange) -> Result<(), &'static str> {
+                if pid != 3 { return Err("no such live process"); }
+                self.set.push((pid, change));
+                Ok(())
+            }
+        }
+        let (mut shell, mut mem, mut procs) = (Shell::new(), Mem::seeded(), Loud::default());
+        let mut run = |line: &str, procs: &mut Loud| {
+            let reply = shell.input_with(format!("{line}\r").as_bytes(), facts, &mut mem, procs);
+            String::from_utf8(reply.as_bytes().to_vec()).unwrap()
+        };
+        assert!(run("sound", &mut procs).contains("no audio device\r\n"));
+        procs.device = true;
+        assert!(run("sound", &mut procs).contains("no program plays or records\r\n"));
+        procs.streams = vec![
+            SoundInfo { pid: 3, recording: false, queued: 1920, xruns: 2, volume: 50, muted: false },
+            SoundInfo { pid: 12, recording: true, queued: 0, xruns: 0, volume: 100, muted: true },
+        ];
+        let list = run("sound", &mut procs);
+        assert!(list.contains("  PID STREAM  VOLUME  QUEUED ms  LOST\r\n"), "{list}");
+        assert!(list.contains("    3 play        50         10     2\r\n"), "{list}");
+        assert!(list.contains("   12 record   muted          0     0\r\n"), "{list}");
+        assert!(run("sound 3 40", &mut procs).contains("sound of PID 3: volume 40\r\n"));
+        assert!(run("sound 3 mute", &mut procs).contains("sound of PID 3: muted\r\n"));
+        assert!(run("sound 3 unmute", &mut procs).contains("sound of PID 3: unmuted\r\n"));
+        assert!(run("sound 4 40", &mut procs).contains("sound: no such live process\r\n"));
+        for bad in ["sound 3", "sound 3 101", "sound 0 5", "sound x 5", "sound 3 5 6", "sound 3 loud"] {
+            assert!(run(bad, &mut procs).contains("sound | sound PID 0-100"), "{bad}");
+        }
+        assert_eq!(procs.set, [(3, SoundChange::Volume(40)), (3, SoundChange::Mute(true)), (3, SoundChange::Mute(false))]);
+        run("mic allow 3", &mut procs);
+        run("mic deny 3", &mut procs);
+        assert_eq!(procs.mic, [(3, true), (3, false)]);
+        // The help still fits one reply, its last line included.
+        assert!(run("help", &mut procs).contains("sound [PID 0-100|mute|unmute]\r\n"));
+        assert!(run("help", &mut procs).contains("Ctrl-L clears\r\n"));
+        assert!(run("sounds", &mut procs).contains("sounds"));
     }
 
     #[test]

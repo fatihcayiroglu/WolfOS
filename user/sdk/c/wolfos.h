@@ -77,6 +77,18 @@ static inline i64 wolf_audio_open(int capture) { return wolf_call(SYS_AUDIO_OPEN
 static inline i64 wolf_audio_write(i64 handle, const void *buf, size_t bytes) { return wolf_call(SYS_AUDIO_WRITE, (u64)handle, (u64)buf, bytes); }
 static inline i64 wolf_audio_read(i64 handle, void *buf, size_t bytes) { return wolf_call(SYS_AUDIO_READ, (u64)handle, (u64)buf, bytes); }
 static inline i64 wolf_audio_close(i64 handle) { return wolf_call(SYS_AUDIO_CLOSE, (u64)handle, 0, 0); }
+/* The program's own volume and AUDIO_MUTED, set by the user under the
+ * master volume; the bytes waiting in a stream's queue (192 are a
+ * millisecond); and how often it ran dry, or lost unread input. */
+static inline i64 wolf_audio_volume(void) { return wolf_call(SYS_AUDIO_STATUS, 1, 0, 0); }
+static inline i64 wolf_audio_queued(i64 handle) { return wolf_call(SYS_AUDIO_STATUS, 2, (u64)handle, 0); }
+static inline i64 wolf_audio_xruns(i64 handle) { return wolf_call(SYS_AUDIO_STATUS, 3, (u64)handle, 0); }
+/* Play or record `bytes` whole frames, sleeping while the queue is full
+ * or empty: 0, or a negative errno. Drain waits until the queue has gone
+ * to the device; closing sooner drops what is still in it. */
+i64 wolf_audio_play(i64 handle, const void *pcm, size_t bytes);
+i64 wolf_audio_record(i64 handle, void *pcm, size_t bytes);
+i64 wolf_audio_drain(i64 handle);
 
 /* Files: read anywhere, write only in data/PROGRAM/. */
 static inline i64 wolf_open(const char *path, size_t len) { return wolf_call(SYS_OPEN, (u64)path, len, 0); }

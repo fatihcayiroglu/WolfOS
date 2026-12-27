@@ -109,6 +109,44 @@ pub mod audio {
         check(call(sys::AUDIO_READ, handle, pcm.as_mut_ptr() as u64, pcm.len() as u64)).map(|n| n as usize)
     }
     pub fn close(handle: u64) -> Result<(), u64> { check(call(sys::AUDIO_CLOSE, handle, 0, 0)).map(|_| ()) }
+    /// The program's own volume and `MUTED`, set by the user.
+    pub fn volume() -> Result<u64, u64> { check(call(sys::AUDIO_STATUS, 1, 0, 0)) }
+    /// Bytes waiting in a stream's queue; 192 are a millisecond.
+    pub fn queued(handle: u64) -> Result<u64, u64> { check(call(sys::AUDIO_STATUS, 2, handle, 0)) }
+    /// Times a stream ran dry, or lost unread input.
+    pub fn xruns(handle: u64) -> Result<u64, u64> { check(call(sys::AUDIO_STATUS, 3, handle, 0)) }
+
+    const EAGAIN: u64 = 11;
+    /// Play all of `pcm`, sleeping while the queue is full.
+    pub fn play(handle: u64, mut pcm: &[u8]) -> Result<(), u64> {
+        while !pcm.is_empty() {
+            match write(handle, &pcm[..pcm.len().min(1024)]) {
+                Ok(n) => pcm = &pcm[n..],
+                Err(EAGAIN) => super::sleep(1),
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(())
+    }
+    /// Fill `pcm` with recorded frames, sleeping while there are none.
+    pub fn record(handle: u64, pcm: &mut [u8]) -> Result<(), u64> {
+        let mut at = 0;
+        while at < pcm.len() {
+            let end = pcm.len().min(at + 1024);
+            match read(handle, &mut pcm[at..end]) {
+                Ok(n) => at += n,
+                Err(EAGAIN) => super::sleep(1),
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(())
+    }
+    /// Wait until everything written has gone to the device; closing
+    /// sooner drops what is still queued.
+    pub fn drain(handle: u64) -> Result<(), u64> {
+        while queued(handle)? > 0 { super::sleep(1); }
+        Ok(())
+    }
 }
 
 /// WolfTerminal output, through `core::fmt`.

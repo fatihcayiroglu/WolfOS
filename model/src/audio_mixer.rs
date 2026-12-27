@@ -7,9 +7,22 @@
 //! sits behind the same `Backend` boundary and sees a single stream.
 use crate::audio_service::{Backend, Direction, Error, STREAMS, StreamStats};
 
-/// About 42 ms: what a program can have waiting in one stream.
-pub const FIFO_BYTES: usize = 8192;
+/// About 170 ms of input for one stream: more than any device ring holds,
+/// so one late pump, or one late slice of its program, loses nothing.
+pub const FIFO_BYTES: usize = 32 * 1024;
+/// About 42 ms: the output one stream may have waiting. More would only
+/// make the program's sound later.
+pub const OUTPUT_BYTES: usize = 8192;
 const BLOCK: usize = 512;
+/// About 21 ms: what a sound gathers before it joins others.
+const LEAD: usize = 4096;
+/// About 32 ms: with no more than this in the device, a program that has
+/// nothing ready is no longer waited for.
+const LOW: usize = 6144;
+/// About 85 ms of silence after the last sound. A device has taken a
+/// sample from memory before its codec has played it, and stopping it
+/// drops the difference: QEMU's codec holds up to 43 ms.
+const TAIL: usize = 16 * 1024;
 /// More than any device ring holds, so a pump always ends.
 const MAX_BLOCKS: usize = 256;
 
@@ -48,16 +61,27 @@ struct Slot {
     fifo: Fifo,
     /// Output: it has played something, and has not run dry since.
     playing: bool,
+    /// Output: part of the block now being mixed.
+    mixed: bool,
+    /// Output: what others played since this one had data to play.
+    held: usize,
     xruns: u32,
 }
 
 impl Slot {
-    const EMPTY: Self = Self { direction: None, fifo: Fifo::EMPTY, playing: false, xruns: 0 };
+    const EMPTY: Self = Self { direction: None, fifo: Fifo::EMPTY, playing: false, mixed: false, held: 0, xruns: 0 };
 
     fn reset(&mut self, direction: Option<Direction>) {
         self.direction = direction;
         self.fifo.data.fill(0);
-        (self.fifo.head, self.fifo.len, self.playing, self.xruns) = (0, 0, false, 0);
+        (self.fifo.head, self.fifo.len, self.xruns) = (0, 0, 0);
+        (self.playing, self.mixed, self.held) = (false, false, 0);
+    }
+
+    /// Its sound stopped before it closed.
+    fn gap(&mut self) {
+        (self.playing, self.held) = (false, 0);
+        self.xrun();
     }
 
     fn xrun(&mut self) { self.xruns = self.xruns.saturating_add(1); }
@@ -70,11 +94,13 @@ pub struct Queues {
     /// By direction: the device's own stream is open.
     open: [bool; 2],
     device_xruns: [u32; 2],
+    /// Silence written since the last playing stream closed.
+    tail: usize,
 }
 
 impl Queues {
     pub const fn new() -> Self {
-        Self { slots: [const { Slot::EMPTY }; STREAMS], generation: 0, open: [false; 2], device_xruns: [0; 2] }
+        Self { slots: [const { Slot::EMPTY }; STREAMS], generation: 0, open: [false; 2], device_xruns: [0; 2], tail: 0 }
     }
 }
 
@@ -95,6 +121,7 @@ impl<D: Backend + ?Sized> Mixer<'_, D> {
             // The old device tore its streams down itself.
             for slot in &mut self.queues.slots { slot.reset(None); }
             self.queues.open = [false; 2];
+            self.queues.tail = 0;
             self.queues.generation = now;
         }
     }
@@ -112,6 +139,19 @@ impl<D: Backend + ?Sized> Mixer<'_, D> {
         self.pump_input();
     }
 
+    /// Close the device now, without letting playback drain, and drop
+    /// everything queued: the machine or the device is about to stop.
+    pub fn stop(&mut self) {
+        self.sync();
+        for direction in [Direction::Output, Direction::Input] {
+            if core::mem::replace(&mut self.queues.open[direction as usize], false) {
+                self.device.close(0, direction);
+            }
+        }
+        for slot in &mut self.queues.slots { slot.reset(None); }
+        self.queues.tail = 0;
+    }
+
     fn device_lost(&mut self, direction: Direction) -> bool {
         let now = self.device.stats(0, direction).xruns;
         core::mem::replace(&mut self.queues.device_xruns[direction as usize], now) != now
@@ -120,45 +160,71 @@ impl<D: Backend + ?Sized> Mixer<'_, D> {
     fn pump_output(&mut self) {
         if !self.queues.open[Direction::Output as usize] { return; }
         if self.device_lost(Direction::Output) {
-            // The device emptied although these streams had data for it.
-            for s in self.streams(Direction::Output).filter(|s| s.playing) { s.xrun(); }
+            // The device ran out: a gap in every sound still going on.
+            for s in self.streams(Direction::Output).filter(|s| s.playing) { s.gap(); }
         }
         for _ in 0..MAX_BLOCKS {
             let want = self.device.demand().min(BLOCK) & !3;
-            if want == 0 { break; }
-            let mut sum = [0i32; BLOCK / 2];
-            let mut longest = 0;
+            let urgent = self.device.stats(0, Direction::Output).queued <= LOW;
+            let active = self.streams(Direction::Output).any(|s| s.playing && (!urgent || s.fifo.len != 0));
+            let (mut shortest, mut longest) = (usize::MAX, 0);
             for s in self.streams(Direction::Output) {
+                // Joining others, a sound first gathers a little lead.
+                let gathered = !active || s.fifo.len >= LEAD || s.held >= LEAD;
+                s.mixed = s.playing || (s.fifo.len != 0 && gathered);
+                if s.mixed {
+                    shortest = shortest.min(s.fifo.len);
+                    longest = longest.max(s.fifo.len);
+                }
+            }
+            // While the device has enough, wait for the slowest program.
+            let take = want.min(if urgent { longest } else { shortest.min(longest) });
+            if take == 0 { break; }
+            let mut sum = [0i32; BLOCK / 2];
+            for s in self.streams(Direction::Output).filter(|s| s.mixed) {
                 let mut pcm = [0u8; BLOCK];
-                let n = s.fifo.peek(&mut pcm[..want]);
+                let n = s.fifo.peek(&mut pcm[..take]);
                 for (sum, v) in sum.iter_mut().zip(pcm[..n].chunks_exact(2)) {
                     *sum += i32::from(i16::from_le_bytes([v[0], v[1]]));
                 }
-                longest = longest.max(n);
             }
-            if longest != 0 {
-                let mut pcm = [0u8; BLOCK];
-                for (out, v) in pcm.chunks_exact_mut(2).zip(sum) {
-                    let v = v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    out.copy_from_slice(&v.to_le_bytes());
-                }
-                // Nothing leaves a queue until the device has all of it.
-                if self.device.write(0, &pcm[..longest]).is_err() { break; }
+            let mut pcm = [0u8; BLOCK];
+            for (out, v) in pcm.chunks_exact_mut(2).zip(sum) {
+                let v = v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                out.copy_from_slice(&v.to_le_bytes());
             }
+            // Nothing leaves a queue until the device has all of it.
+            if self.device.write(0, &pcm[..take]).is_err() { break; }
             for s in self.streams(Direction::Output) {
-                let short = s.fifo.len < want;
-                s.playing |= s.fifo.len != 0;
-                s.fifo.drop_oldest(longest);
-                if short && core::mem::replace(&mut s.playing, false) { s.xrun(); }
+                if !s.mixed {
+                    if s.fifo.len != 0 { s.held += take; }
+                    continue;
+                }
+                s.playing = true;
+                let short = s.fifo.len < take;
+                s.fifo.drop_oldest(take);
+                if short { s.gap(); }
             }
-            if longest < want { break; }
         }
-        // The last stream is gone: let what the device holds be heard.
-        if self.streams(Direction::Output).next().is_none()
-            && self.device.stats(0, Direction::Output).queued == 0
-        {
+        self.finish_output();
+    }
+
+    /// Once the last stream is gone, let what it wrote be heard, all the
+    /// way through the codec, and then close the device.
+    fn finish_output(&mut self) {
+        if self.streams(Direction::Output).next().is_some() {
+            self.queues.tail = 0;
+            return;
+        }
+        while self.queues.tail < TAIL {
+            let n = self.device.demand().min(BLOCK).min(TAIL - self.queues.tail) & !3;
+            if n == 0 || self.device.write(0, &[0; BLOCK][..n]).is_err() { return; }
+            self.queues.tail += n;
+        }
+        if self.device.stats(0, Direction::Output).queued == 0 {
             self.device.close(0, Direction::Output);
             self.queues.open[Direction::Output as usize] = false;
+            self.queues.tail = 0;
         }
     }
 
@@ -220,7 +286,8 @@ impl<D: Backend + ?Sized> Backend for Mixer<'_, D> {
     fn write(&mut self, stream: usize, pcm: &[u8]) -> Result<(), Error> {
         self.sync();
         let slot = self.queues.slots.get_mut(stream).filter(|s| s.direction == Some(Direction::Output));
-        if slot.ok_or(Error::NoDevice)?.fifo.push(pcm) { Ok(()) } else { Err(Error::Again) }
+        let fifo = &mut slot.ok_or(Error::NoDevice)?.fifo;
+        if fifo.len + pcm.len() <= OUTPUT_BYTES && fifo.push(pcm) { Ok(()) } else { Err(Error::Again) }
     }
 
     fn peek(&mut self, stream: usize, pcm: &mut [u8]) -> Result<usize, Error> {
@@ -345,9 +412,9 @@ mod tests {
         let (mut q, mut d) = (Queues::new(), device());
         let mut m = mixer!(q, d);
         m.open(0, Output).unwrap();
-        for _ in 0..FIFO_BYTES / 1024 { m.write(0, &pcm(1, 256)).unwrap(); }
+        for _ in 0..OUTPUT_BYTES / 1024 { m.write(0, &pcm(1, 256)).unwrap(); }
         assert_eq!(m.write(0, &pcm(1, 1)), Err(Error::Again));
-        m.device.wants = FIFO_BYTES;
+        m.device.wants = OUTPUT_BYTES;
         m.pump();
         m.device.heard.clear();
         let mut next = 0i16;
@@ -372,7 +439,7 @@ mod tests {
         m.open(1, Input).unwrap(); // must not hear what came before it
         assert_eq!((m.stats(0, Input).queued, m.stats(1, Input).queued), (400, 0));
         let mut out = [0u8; 1024];
-        for i in 0..40 {
+        for i in 0..160 {
             m.device.mic = pcm(i, 128);
             m.pump();
             while let Ok(n) = m.peek(0, &mut out) { m.consume(0, n); }
@@ -386,7 +453,7 @@ mod tests {
             values.extend(out[..n].chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])));
             m.consume(1, n);
         }
-        assert_eq!(values.last(), Some(&39));
+        assert_eq!(values.last(), Some(&159));
         assert!(values.windows(2).all(|v| v[1] - v[0] == 0 || v[1] - v[0] == 1));
         assert_eq!(m.write(1, &out), Err(Error::NoDevice));
     }
@@ -414,10 +481,93 @@ mod tests {
         m.close(2, Output);
         m.pump();
         assert!(m.device.open[0]); // still playing the end of it
+        // Memory is read, but the codec may still hold the end: silence
+        // follows it before the device stops.
+        m.device.queued = 0;
+        m.device.wants = TAIL - 4;
+        m.pump();
+        assert!(m.device.open[0]);
+        // Another sound during the silence plays on the same device, and
+        // its own end gets the whole silence again.
+        m.open(3, Output).unwrap();
+        m.write(3, &pcm(6, 1)).unwrap();
+        m.device.wants = 4;
+        m.pump();
+        m.close(3, Output);
+        m.device.wants = TAIL + 100;
+        m.device.queued = 4;
+        m.pump();
+        assert!(m.device.open[0]);
+        assert_eq!(m.device.wants, 100);
         m.device.queued = 0;
         m.pump();
         assert!(!m.device.open[0]);
+        let mut heard = vec![4; 16];
+        heard.extend(vec![0; (TAIL - 4) / 2]);
+        heard.extend([6, 6]);
+        heard.extend(vec![0; TAIL / 2]);
+        assert!(m.device.heard == heard);
         m.open(2, Output).unwrap();
+        assert!(m.device.open[0]);
+    }
+
+    #[test]
+    fn programs_that_write_a_little_at_a_time_never_leave_a_gap() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        m.open(0, Output).unwrap();
+        m.write(0, &pcm(1, 64)).unwrap();
+        m.device.wants = 16384;
+        m.pump();
+        // Alone it plays at once; the device's own lead covers the rest.
+        assert_eq!((m.device.heard.len(), m.stats(0, Output)), (128, StreamStats::default()));
+        // Another joins: it gathers a lead first, then is waited for.
+        m.device.queued = 10000;
+        m.open(1, Output).unwrap();
+        m.write(1, &pcm(100, 64)).unwrap();
+        m.write(0, &pcm(1, 64)).unwrap();
+        m.pump();
+        assert_eq!((m.device.heard.len(), m.stats(1, Output).queued), (256, 256));
+        for _ in 0..15 { m.write(1, &pcm(100, 64)).unwrap(); }
+        for _ in 0..64 {
+            m.write(1, &pcm(100, 16)).unwrap();
+            m.pump();
+            m.write(0, &pcm(1, 16)).unwrap();
+            m.pump();
+        }
+        assert!(m.device.heard[..256].iter().all(|&v| v == 1));
+        assert!(m.device.heard[256..].iter().all(|&v| v == 101));
+        assert_eq!((m.device.heard.len(), m.stats(0, Output)), (256 + 64 * 32, StreamStats::default()));
+        // It stops writing. Once the device runs low the other goes on
+        // alone, and the gap belongs to the one that stopped.
+        m.pump();
+        assert_eq!(m.stats(1, Output).queued, 4096);
+        m.device.queued = LOW;
+        m.pump();
+        assert_eq!([0, 1].map(|s| m.stats(s, Output).xruns), [1, 0]);
+        assert_eq!(m.device.heard.last(), Some(&100));
+    }
+
+    #[test]
+    fn a_short_sound_joins_after_a_while_and_stopping_drops_everything() {
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut m = mixer!(q, d);
+        for s in [0, 1] { m.open(s, Output).unwrap(); }
+        m.write(0, &pcm(1, 2048)).unwrap();
+        m.device.wants = 512;
+        m.pump();
+        m.write(1, &pcm(100, 32)).unwrap();
+        m.device.wants = 5000;
+        m.pump();
+        let joined = m.device.heard.iter().position(|&v| v == 101).unwrap();
+        assert_eq!(joined, 256 + LEAD / 2);
+        assert_eq!(m.device.heard.iter().filter(|&&v| v == 101).count(), 64);
+        m.open(2, Input).unwrap();
+        m.stop();
+        assert_eq!(m.device.open, [false; 2]);
+        assert!(m.queues.slots.iter().all(|s| s.direction.is_none() && s.fifo.data.iter().all(|&b| b == 0)));
+        m.stop();
+        m.open(0, Output).unwrap();
         assert!(m.device.open[0]);
     }
 

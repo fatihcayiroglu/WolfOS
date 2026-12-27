@@ -208,6 +208,13 @@ impl<const SLOTS: usize> Service<SLOTS> {
         let _ = self.permissions.retire(pid);
     }
 
+    /// End every stream, as before the machine stops. Handles are dead
+    /// afterwards; consent and volumes stay.
+    pub fn end_all(&mut self, backend: &mut (impl Backend + ?Sized)) {
+        self.sync(backend);
+        self.end(backend, |_| true);
+    }
+
     fn sync(&mut self, backend: &(impl Backend + ?Sized)) {
         if self.generation != backend.generation() {
             // The backend has already torn down the old device; never
@@ -355,11 +362,12 @@ mod tests {
         played: usize,
         consumed: usize,
         refuse: bool,
+        ran_out: u32,
     }
     impl Device {
         fn new() -> Self {
             Self { epoch: 1, present: true, active: [false; 2], output: [0; MAX_BYTES],
-                input: [0; MAX_BYTES], available_bytes: 0, played: 0, consumed: 0, refuse: false }
+                input: [0; MAX_BYTES], available_bytes: 0, played: 0, consumed: 0, refuse: false, ran_out: 0 }
         }
         fn detach_and_replace(&mut self) { *self = Self { epoch: self.epoch + 1, ..Self::new() }; }
     }
@@ -392,6 +400,7 @@ mod tests {
             pcm[..n].copy_from_slice(&self.input[..n]);
             Ok(n)
         }
+        fn stats(&self, _: usize, _: Direction) -> StreamStats { StreamStats { queued: 0, xruns: self.ran_out } }
         fn consume(&mut self, _: usize, bytes: usize) {
             self.consumed += bytes;
             self.available_bytes -= bytes;
@@ -555,6 +564,10 @@ mod tests {
         assert_eq!(call(&mut s, 1, SYS_AUDIO_STATUS, [4,0,0], &mut b, &mut m), error(Error::Invalid));
         b.pump();
         assert_eq!(b.device.output[..4], [0, 5, 0, 10]); // 1024+256, 2048+512
+        // An empty queue is not a gap; a device that ran out is, for both.
+        assert_eq!(call(&mut s, 1, SYS_AUDIO_STATUS, [STATUS_XRUNS,one,0], &mut b, &mut m), 0);
+        b.device.ran_out = 1;
+        b.pump();
         assert_eq!(call(&mut s, 1, SYS_AUDIO_STATUS, [STATUS_XRUNS,one,0], &mut b, &mut m), 1);
         let mut seen = vec![];
         s.each_stream(&b, |pid, d, stats| seen.push((pid, d, stats.xruns)));
@@ -569,6 +582,10 @@ mod tests {
         assert_eq!(s.volume(2), Controls::new());
         assert_eq!(s.set_volume(2, quiet), Err(PermissionError::NotRegistered));
         assert!(b.device.active[0]); // program 3 still plays
+        s.end_all(&mut b);
+        b.stop();
+        assert!(!b.device.active[0]);
+        s.each_stream(&b, |_, _, _| panic!("a stream is left"));
     }
 
     #[test]

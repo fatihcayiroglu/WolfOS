@@ -35,6 +35,8 @@ else ifeq ($(FLAVOR),wolfaudio-hda-playback)
 FEATURES := --features wolfaudio-hda-playback-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-iommu)
 FEATURES := --features wolfaudio-hda-iommu-smoke
+else ifeq ($(FLAVOR),wolfaudio-desktop)
+FEATURES := --features wolfaudio-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-amdvi)
 FEATURES := --features wolfaudio-hda-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-amdvi)
@@ -533,6 +535,12 @@ wolfaudio-hda-iommu-smoke:
 	$(MAKE) iso FLAVOR=wolfaudio-hda-amdvi
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfaudio_iommu_smoke.py
 	PYTHONPATH=scripts python3 scripts/wolfaudio_iommu_smoke.py $(OUT)/wolfos-wolfaudio-hda-iommu.iso $(OUT)/wolfos-wolfaudio-hda-amdvi.iso
+
+.PHONY: wolfaudio-desktop-smoke
+wolfaudio-desktop-smoke:
+	$(MAKE) iso FLAVOR=wolfaudio-desktop
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_wolfaudio_play_smoke.py
+	python3 scripts/qemu_wolfaudio_play_smoke.py $(OUT)/wolfos-wolfaudio-desktop.iso
 
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke acpi-s3-smoke
 acpi-poweroff-smoke:
@@ -1594,6 +1602,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_fetch_limine.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_wolfaudio_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_wolfaudio_iommu_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_wolfaudio_play_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests

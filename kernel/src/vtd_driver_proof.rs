@@ -85,7 +85,7 @@ use crate::iommu_backend::{
 use crate::ahci_iommu_smoke as driver;
 #[cfg(feature = "nvme-iommu-smoke")]
 use crate::nvme_iommu_smoke as driver;
-#[cfg(feature = "wolfaudio-hda-iommu-smoke")]
+#[cfg(any(feature = "wolfaudio-hda-iommu-smoke", feature = "wolfaudio-desktop-smoke"))]
 use crate::wolfaudio_hda_smoke::translated as driver;
 pub(crate) use driver::{CLASS, NAME, TAG};
 use driver::{

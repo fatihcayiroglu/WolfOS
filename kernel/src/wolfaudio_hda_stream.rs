@@ -137,6 +137,10 @@ impl<'a> Duplex<'a> {
                     };
                     let lane = &mut self.lanes[direction as usize];
                     lane.restarts = lane.restarts.saturating_add(lost + 1);
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_AUDIO_LANE_RESTART direction={} away_ms={}\n",
+                        if direction == Direction::Output { "play" } else { "record" }, elapsed / 192,
+                    ));
                     self.start(direction)?;
                 }
                 Err(RingError::Position) => return Err("audio_stream_position"),
@@ -367,7 +371,11 @@ pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), 
 
     // The programs end: no stream, no sample and no descriptor is left.
     for p in 1..=PROGRAMS { service.retire(p as u64, &mut Mixer { queues: &mut *queues, device: &mut device }); }
-    pump!();
+    // Capture stops at once; playback only after the silence that carries
+    // the last sample through the codec.
+    if device.running(Direction::Input) { return Err("audio_stream_capture_after_close"); }
+    let start = read32(WALCLK);
+    while device.running(Direction::Output) && read32(WALCLK).wrapping_sub(start) < 24_000_000 / 2 { pump!(); }
     if device.running(Direction::Output) || device.running(Direction::Input)
         || read16(STREAM) & RUN != 0 || read16(output) & RUN != 0
         || INPUT.into_iter().chain(OUTPUT).chain([BDL, OUTPUT_BDL]).any(|r| frames.page_bytes(r).any(|b| b != 0))
@@ -376,5 +384,17 @@ pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), 
         "WOLFOS_AUDIO_STREAM_OK source={} programs={PROGRAMS} volumes=100,100,50 played={PLAYED} resumed={RESUMED} laps={laps} underruns=0 recorded={} slow_reader_drops={dropped} revoked_one=1 recorded_after_revoke=1 dry=1 stall_restarts=2 purged=1\n",
         if signal { "pattern" } else { "silence" }, listener.frames,
     ));
+    Ok(())
+}
+
+/// The desktop itself, with this device behind its mixer, until `halt`.
+#[cfg(feature = "wolfaudio-desktop-smoke")]
+pub(super) fn desktop(frames: &Frames, output: usize) -> Result<(), &'static str> {
+    let mut device = Duplex::new(frames, output);
+    crate::desktop_session::run_prepared(&mut device)?;
+    if let Some(why) = device.fault { return Err(why); }
+    if device.running(Direction::Output) || device.running(Direction::Input) { return Err("audio_desktop_left_running"); }
+    let restarts = [Direction::Output, Direction::Input].map(|d| device.lanes[d as usize].restarts);
+    serial::write_fmt(format_args!("WOLFOS_AUDIO_DESKTOP_OK play_restarts={} record_restarts={}\n", restarts[0], restarts[1]));
     Ok(())
 }

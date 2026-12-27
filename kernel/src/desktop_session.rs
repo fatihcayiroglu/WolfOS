@@ -13,18 +13,22 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, CoreState, CoreTicks, Facts, SmpReport, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, Facts, SmpReport, SoundChange, SoundInfo, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use wolfos_model::{audio_service, wolfgpu, wolfgpu_memory};
+use wolfos_model::audio_mixer::{Mixer, Queues};
+use wolfos_model::audio_service::{self, Backend};
+use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{Area as ViewArea, Viewport};
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
 };
+use crate::user_copy::MAX_COPY;
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -95,7 +99,9 @@ fn find_disk() -> Option<&'static mut AtaDisk> {
 static HHDM: AtomicU64 = AtomicU64::new(0);
 
 /// The kernel's process table (`user_app`), as the shell and desk use it.
-struct KernelProcs;
+struct KernelProcs<'s, 'd> {
+    sound: &'s RefCell<Sound<'d>>,
+}
 
 fn info(info: &user_app::Info) -> ProcInfo {
     let state = match info.state {
@@ -128,12 +134,40 @@ fn info(info: &user_app::Info) -> ProcInfo {
 static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
 /// Message ports between programs (ADR-0351).
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
-// BSP only, like APP_FILES and PORTS. Normal boot has no admitted DMA
-// audio backend, so never claim a successful audio device open.
+/// Who may use audio, and the queues between programs and the device: too
+/// large for the stack. `run` alone borrows them, once.
 static mut AUDIO: audio_service::Service<32> = audio_service::Service::new();
+static mut AUDIO_QUEUES: Queues = Queues::new();
+
+/// WolfAudio for one run of the desktop: every program reaches the device
+/// only through the mixer (ADR-0425). Normal boot has no admitted DMA audio
+/// backend and passes `NoDevice`, which refuses every open.
+struct Sound<'d> {
+    service: &'d mut audio_service::Service<32>,
+    queues: &'d mut Queues,
+    device: &'d mut dyn Backend,
+}
+
+impl<'d> Sound<'d> {
+    fn parts(&mut self) -> (&mut audio_service::Service<32>, Mixer<'_, dyn Backend + 'd>) {
+        (self.service, Mixer { queues: self.queues, device: self.device })
+    }
+    fn stop(&mut self) {
+        let (service, mut mixer) = self.parts();
+        service.end_all(&mut mixer);
+        mixer.stop();
+    }
+}
 impl audio_service::UserMemory for dyn app_files::UserMemory + '_ {
-    fn read(&mut self, at: u64, dst: &mut [u8]) -> bool { app_files::UserMemory::read(self, at, dst) }
-    fn write(&mut self, at: u64, src: &[u8]) -> bool { app_files::UserMemory::write(self, at, src) }
+    // One checked copy moves at most `MAX_COPY` bytes; PCM comes in larger
+    // pieces. A fault part way refuses the call: nothing is played, and
+    // recorded frames stay queued.
+    fn read(&mut self, at: u64, dst: &mut [u8]) -> bool {
+        (at..).step_by(MAX_COPY).zip(dst.chunks_mut(MAX_COPY)).all(|(at, part)| app_files::UserMemory::read(self, at, part))
+    }
+    fn write(&mut self, at: u64, src: &[u8]) -> bool {
+        (at..).step_by(MAX_COPY).zip(src.chunks(MAX_COPY)).all(|(at, part)| app_files::UserMemory::write(self, at, part))
+    }
 }
 
 /// WolfFiles' volume, as program file calls read it.
@@ -233,13 +267,13 @@ static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
 /// The largest ELF file `run` loads.
 const ELF_FILE_BYTES: usize = 32 * 1024;
 
-impl KernelProcs {
+impl KernelProcs<'_, '_> {
     fn start(&mut self, name: &str, image: &[u8], args: &[u8], approved: Option<&'static [u8]>) -> Result<u64, &'static str> {
         match user_app::spawn(name, image, HHDM.load(Ordering::Acquire), args) {
             Ok(pid) => {
-                // SAFETY: BSP only and before any syscall can be served
-                // for this freshly admitted, monotonically minted PID.
-                if unsafe { (*(&raw mut AUDIO)).enroll(pid, image, approved) }.is_err() {
+                // Before any syscall can be served for this freshly
+                // admitted, monotonically minted PID.
+                if self.sound.borrow_mut().service.enroll(pid, image, approved).is_err() {
                     let _ = user_app::kill(pid);
                     return Err("audio permission ledger could not enroll the process");
                 }
@@ -255,7 +289,7 @@ impl KernelProcs {
     }
 }
 
-impl Processes for KernelProcs {
+impl Processes for KernelProcs<'_, '_> {
     fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
         let image = user_app::image(name).ok_or("no such program")?;
         self.start(name, image, args, Some(image))
@@ -320,13 +354,39 @@ impl Processes for KernelProcs {
             serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC_REFUSED pid={pid} reason=not_live\n"));
             return Err("no such live process");
         }
-        // SAFETY: only the trusted BSP desktop command can grant consent.
-        unsafe { (*(&raw mut AUDIO)).microphone(pid, allow, &mut audio_service::NoDevice) }
+        // Only this trusted desktop command can grant consent.
+        let mut sound = self.sound.borrow_mut();
+        let (service, mut mixer) = sound.parts();
+        service.microphone(pid, allow, &mut mixer)
             .map_err(|_| {
                 serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC_REFUSED pid={pid} reason=unverified\n"));
                 "only a verified built-in process can receive consent"
             })?;
         serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC pid={pid} allowed={}\n", u8::from(allow)));
+        Ok(())
+    }
+    fn sounds(&mut self, each: &mut dyn FnMut(&SoundInfo)) -> bool {
+        use audio_service::Direction;
+        let mut sound = self.sound.borrow_mut();
+        let (service, mixer) = sound.parts();
+        service.each_stream(&mixer, |pid, direction, stats| {
+            let own = service.volume(pid);
+            each(&SoundInfo {
+                pid, recording: direction == Direction::Input, queued: stats.queued, xruns: stats.xruns,
+                volume: own.volume(), muted: own.muted(),
+            });
+        });
+        mixer.available(Direction::Output) || mixer.available(Direction::Input)
+    }
+    fn set_sound(&mut self, pid: u64, change: SoundChange) -> Result<(), &'static str> {
+        let mut sound = self.sound.borrow_mut();
+        let mut own = sound.service.volume(pid);
+        match change {
+            SoundChange::Volume(volume) => own.set_volume(volume),
+            SoundChange::Mute(muted) => own.set_muted(muted),
+        }
+        sound.service.set_volume(pid, own).map_err(|_| "no such live process")?;
+        serial::write_fmt(format_args!("WOLFOS_AUDIO_VOLUME pid={pid} volume={} muted={}\n", own.volume(), u8::from(own.muted())));
         Ok(())
     }
 
@@ -447,8 +507,9 @@ fn log_smp() {
 /// Show what processes wrote and how ended ones ended, and log the ends.
 /// True if anything changed on the desk.
 #[inline(never)]
-fn pump(desk: &mut Desk<'_>) -> bool {
+fn pump(desk: &mut Desk<'_>, sound: &RefCell<Sound<'_>>) -> bool {
     let mut changed = false;
+    sound.borrow_mut().parts().1.pump();
     // Calls programs made for the desktop (ADR-0343), answered before
     // their next slice. A window call waiting for an event (ADR-0349)
     // stays unanswered until one comes or its timeout passes.
@@ -479,12 +540,12 @@ fn pump(desk: &mut Desk<'_>) -> bool {
             continue;
         }
         if audio_service::is_audio_call(request.number) {
-            // SAFETY: the BSP serves audio calls; the user memory adapter
-            // walks the suspended requester's actual page tables.
-            let service = unsafe { &mut *(&raw mut AUDIO) };
+            // The user memory adapter walks the suspended requester's
+            // actual page tables.
+            let mut sound = sound.borrow_mut();
+            let (service, mut mixer) = sound.parts();
             let value = user_app::user_memory(request.pid, |memory| {
-                service.call(request.pid, request.number, request.args, desk.audio_controls(),
-                    &mut audio_service::NoDevice, memory)
+                service.call(request.pid, request.number, request.args, desk.audio_controls(), &mut mixer, memory)
             });
             let _ = user_app::answer(request.pid, value);
             continue;
@@ -534,7 +595,10 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 // open is closed before its exit is reported.
                 let closed = unsafe { (*(&raw mut APP_FILES)).close_all(p.pid) };
                 // Consent and stream ownership end before reporting exit.
-                unsafe { (*(&raw mut AUDIO)).retire(p.pid, &mut audio_service::NoDevice) };
+                let mut sound = sound.borrow_mut();
+                let (service, mut mixer) = sound.parts();
+                service.retire(p.pid, &mut mixer);
+                drop(sound);
                 if closed > 0 {
                     serial::write_fmt(format_args!("WOLFOS_APP_FILES_CLOSED pid={} files={closed}\n", p.pid));
                 }
@@ -833,9 +897,11 @@ enum Input {
 }
 
 /// The next byte from either port, sleeping until an IRQ brings one: the
-/// queues are checked with interrupts off, then `sti; hlt` together.
-fn next(keyboard: &mut bool, pointer: &mut bool) -> Input {
+/// queues are checked with interrupts off, then `sti; hlt` together. Audio
+/// goes on meanwhile: the clock wakes this loop 100 times a second.
+fn next(keyboard: &mut bool, pointer: &mut bool, sound: &RefCell<Sound<'_>>) -> Input {
     loop {
+        sound.borrow_mut().parts().1.pump();
         x86_64::instructions::interrupts::disable();
         if *keyboard {
             match ps2_irq::take() {
@@ -889,16 +955,18 @@ fn evidence(packets: &ps2_mouse::Packets) {
     ));
 }
 
-fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
+/// Do what a command asked of the machine; true when the desktop is to end.
+fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, sound: &RefCell<Sound<'_>>) -> bool {
     if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
         evidence(packets);
+        // No engine may run on into a stopped or restarting machine.
+        sound.borrow_mut().stop();
     }
     match action {
         // The desk handles these itself.
         Action::None | Action::Layout(_) | Action::Edit | Action::Wait => {}
         Action::Halt => {
-            serial::write_line("WOLFOS_DESKTOP_HALT");
-            crate::halt_forever();
+            return true;
         }
         Action::Poweroff => {
             let reason = match boot.power.as_ref() {
@@ -921,6 +989,41 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_REBOOT_FAIL reason={reason}\n"));
         }
     }
+    false
+}
+
+/// How long `halt` waits for the last programs to end: well past the stall
+/// check that gives up on an AP (ADR-0367).
+const HALT_TICKS: u64 = 1000;
+
+/// End every program and report it, so nothing runs, and no frame stays
+/// leased, in a halted machine. A program stranded on a lost AP keeps its
+/// frames, as always. Interrupts are off on return.
+fn halt(desk: &mut Desk<'_>, sound: &RefCell<Sound<'_>>) {
+    let start = user_app::ticks();
+    loop {
+        let mut live = [0u64; user_app::MAX];
+        let mut count = 0;
+        user_app::each(|info| {
+            // An ended one stays until its frames are back.
+            live[count] = info.pid;
+            count += 1;
+        });
+        if count == 0 || user_app::ticks() - start > HALT_TICKS {
+            break;
+        }
+        for &pid in &live[..count] {
+            // Already ended: `run_aps` is taking its frames back.
+            let _ = user_app::kill(pid);
+        }
+        user_app::run_aps();
+        x86_64::instructions::interrupts::enable();
+        pump(desk, sound);
+    }
+    // A call answered above may have opened the device again.
+    sound.borrow_mut().stop();
+    x86_64::instructions::interrupts::disable();
+    serial::write_line("WOLFOS_DESKTOP_HALT");
 }
 
 /// An application's place in its lifecycle, as the serial log names it.
@@ -940,8 +1043,30 @@ fn layout_name(layout: KeyLayout) -> &'static str {
     }
 }
 
-/// Show the desktop and run it; never returns.
-pub fn run(boot: Boot) -> ! {
+/// The boot facts, kept while the audio driver's proof sets itself up.
+#[cfg(feature = "wolfaudio-desktop-smoke")]
+static mut PREPARED: Option<Boot> = None;
+
+#[cfg(feature = "wolfaudio-desktop-smoke")]
+pub fn prepare(boot: Boot) {
+    // SAFETY: boot CPU only, before `run_prepared`.
+    unsafe { (&raw mut PREPARED).write(Some(boot)) };
+}
+
+#[cfg(feature = "wolfaudio-desktop-smoke")]
+pub fn run_prepared(device: &mut dyn Backend) -> Result<(), &'static str> {
+    // SAFETY: boot CPU only; `prepare` has returned.
+    let boot = unsafe { (*(&raw mut PREPARED)).take() }.ok_or("desktop_not_prepared")?;
+    run(boot, device);
+    Ok(())
+}
+
+/// Show the desktop and run it with `device` behind WolfAudio, until the
+/// `halt` command; interrupts are off again on return. Called once.
+pub fn run(boot: Boot, device: &mut dyn Backend) {
+    // SAFETY: boot CPU only, called once; nothing else names these.
+    let (service, queues) = unsafe { (&mut *(&raw mut AUDIO), &mut *(&raw mut AUDIO_QUEUES)) };
+    let sound = RefCell::new(Sound { service, queues, device });
     let Some(view) = Viewport::for_screen(boot.width, boot.height) else {
         unavailable("unsupported_screen")
     };
@@ -1010,7 +1135,7 @@ pub fn run(boot: Boot) -> ! {
         program_images: &mut buffers.program_images,
         image_memory: &mut buffers.image_memory,
     };
-    let mut kernel = KernelProcs;
+    let mut kernel = KernelProcs { sound: &sound };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
         Err(error) => {
@@ -1098,7 +1223,7 @@ pub fn run(boot: Boot) -> ! {
     // Ticks when WolfMonitor last showed the processes.
     let mut refreshed = 0u64;
     loop {
-        match next(&mut keyboard, &mut pointer) {
+        match next(&mut keyboard, &mut pointer, &sound) {
             Input::Idle => {
                 // One time slice; the desk shows what came of it, and
                 // WolfMonitor's process rows a few times a second.
@@ -1107,7 +1232,7 @@ pub fn run(boot: Boot) -> ! {
                 user_app::run_aps();
                 x86_64::instructions::interrupts::enable();
                 let now = user_app::ticks();
-                if pump(&mut desk) || now >= refreshed + 25 {
+                if pump(&mut desk, &sound) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.after_processes(now, screen) {
                         Ok(repaint) => shown.show_rect(screen, repaint),
@@ -1127,7 +1252,9 @@ pub fn run(boot: Boot) -> ! {
                                     log_smp();
                                 }
                             }
-                            act(action, &boot, &packets);
+                            if act(action, &boot, &packets, &sound) {
+                                return halt(&mut desk, &sound);
+                            }
                         }
                         Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=key reason={error}\n")),
                     }
@@ -1145,14 +1272,16 @@ pub fn run(boot: Boot) -> ! {
                         if let Some(name) = ran {
                             serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
                         }
-                        act(action, &boot, &packets);
+                        if act(action, &boot, &packets, &sound) {
+                            return halt(&mut desk, &sound);
+                        }
                     }
                     Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n")),
                 }
             }
         }
         // A command may have ended a process (kill, Ctrl-C): report it.
-        pump(&mut desk);
+        pump(&mut desk, &sound);
         if desk.files_on_disk() != on_disk {
             on_disk = desk.files_on_disk();
             serial::write_line("WOLFOS_DESKTOP_STORAGE storage=disk formatted=1");
