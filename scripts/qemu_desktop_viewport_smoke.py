@@ -24,6 +24,7 @@ BAR_EDGE = bytes((0x3a, 0x3f, 0x4a))
 FRAME = bytes((0x5b, 0x8f, 0xd6))
 GREY = bytes((0xaa, 0xaa, 0xaa))
 BAR_HEIGHT = 20
+STATUS_HEIGHT = 32
 # WolfTerminal's grid, and what its frame adds on each side.
 GRID = (600, 400)
 LEFT, TOP, RIGHT, BOTTOM = 1, 16, 1, 5
@@ -37,6 +38,11 @@ PERCENT = {(640, 480): 100, (800, 600): 100, (1024, 768): 100, (1280, 720): 100,
 def canvas_of(screen, percent):
     """The canvas that fills `screen`: up to the unit its last pixel shows."""
     return tuple((pixels - 1) * 100 // percent + 1 for pixels in screen)
+
+
+def right_of_text(width, at):
+    """The first pixel right of the status bar's text, 100 cells wide."""
+    return at(min(6 + GRID[0], width))
 
 
 def validate_capture(shot, physical, percent, terminal):
@@ -65,10 +71,19 @@ def validate_capture(shot, physical, percent, terminal):
     tx, ty = terminal
     if not (LEFT <= tx <= lw - GRID[0] - RIGHT and TOP <= ty <= lh - GRID[1] - BOTTOM):
         raise ValueError("terminal is outside the logical desktop")
-    # Nothing is left of the terminal and the status bar above it but the
-    # desktop, in every row down to the taskbar.
-    clear = at(min(tx - LEFT, (lw - GRID[0]) // 2))
-    for y in range(bar):
+    # The status bar fills the top edge from one side to the other, with a
+    # line below it and room left of its text.
+    top = at(STATUS_HEIGHT)
+    line = min(at(STATUS_HEIGHT - 1), top - 1)
+    for y in range(line):
+        if span(y, 0, at(6)) != BAR * at(6) or span(y, right_of_text(lw, at), width).strip(BAR):
+            raise ValueError(f"the status bar does not reach both screen edges in row {y}")
+    if span(line, 0, width) != BAR_EDGE * width or span(top, 0, 1) != BG:
+        raise ValueError("the status bar does not end on its pixel")
+    # Nothing is left of the terminal but the desktop, in every row between
+    # the bars.
+    clear = at(tx - LEFT)
+    for y in range(top, bar):
         if span(y, 0, clear) != BG * clear:
             raise ValueError(f"desktop background is incorrect in row {y}")
     # The frame of the focused terminal, on all sides.

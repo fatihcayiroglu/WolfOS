@@ -17,7 +17,7 @@ class DesktopScreensTests(unittest.TestCase):
         self.assertIsNone(FIRST.search(one[:-2]), "a line cut short is not one")
         adapter = "WOLFOS_DESKTOP_ADAPTER screen=2 size=1280x720 offered=0xff dma=0\n"
         self.assertEqual(ADAPTER.findall(adapter + adapter.replace("dma=0", "dma=1")), [("2", "1280x720", "ff")])
-        self.assertEqual(len(set(SIZES)), 9)
+        self.assertEqual(len(set(SIZES)), 12)
 
     def test_a_capture_must_have_the_size_the_desktop_says(self):
         row = self.row("WOLFOS_DESKTOP_SCREEN screen=1 size=6x4 logical=6x4 left=0 percent=100\n")

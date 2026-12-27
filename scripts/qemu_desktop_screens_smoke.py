@@ -17,8 +17,8 @@ import time
 from qemu_desktop_viewport_smoke import BG, READY, SCALE, canvas_of, check_scale, validate_capture
 from qemu_wolfdisplay_dual_head_smoke import Qmp, connected_loopback, ppm
 
-SIZES = ("640x480", "800x600", "1024x768", "1280x720", "1280x800",
-         "1920x1080", "2560x1440", "3840x2160", "7680x4320")
+SIZES = ("640x480", "800x600", "1024x768", "1280x720", "1280x800", "1600x900",
+         "1920x1080", "2560x1440", "3440x1440", "3840x2160", "5120x2880", "7680x4320")
 LINE = r"WOLFOS_DESKTOP_SCREEN screen=(%s) size=(\d+x\d+|off)(?: logical=(\d+)x(\d+) left=(\d+) percent=(\d+))?\r?\n"
 # A change of the first also moves the second's part of the desktop.
 FIRST, SECOND = (re.compile(LINE % n) for n in "12")
@@ -136,7 +136,7 @@ def standard(iso, work):
         guest.wait(READY, seconds=180)
         guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
         found = {row[0]: row for row in ADAPTER.findall(guest.text)}
-        if set(found) != {"1", "2"} or found["1"][2] != "1ff" or found["2"][2] != "ff" or found["2"][1] != "1280x720":
+        if set(found) != {"1", "2"} or found["1"][2] != "1fdf" or found["2"][2] != "fdf" or found["2"][1] != "1280x720":
             raise ValueError(f"wrong adapters: {found}")
         first = found["1"][1]
         if not blank(guest.capture("two")):

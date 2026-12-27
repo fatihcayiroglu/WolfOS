@@ -24,7 +24,7 @@ const TEXT_Y: u32 = BUTTON_Y + (BUTTON_H - 9) / 2;
 /// Characters a button's label can show.
 const LABEL: usize = ((BUTTON_W - 2 * TEXT_DX) / 6) as usize;
 
-const BAR: u32 = 0xff10_141c;
+pub const BAR: u32 = 0xff10_141c;
 const TOP_EDGE: u32 = 0xff3a_3f4a;
 
 /// Where an application stands, as its button shows it.
@@ -129,6 +129,12 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State
     painter.fill(x, BUTTON_Y as i32, START_W, BUTTON_H, c.button);
     text(painter, x + (START_W as i32 - 4 * 6) / 2, TEXT_Y as i32, b"Wolf", 4, c.text);
     Some(())
+}
+
+/// Draw the status bar's ground, `width` x `height`: the taskbar's mirrored.
+pub fn paint_status(painter: &mut Painter<'_, '_>, width: u32, height: u32) {
+    painter.fill(0, 0, width, height, BAR);
+    painter.fill(0, height as i32 - 1, width, 1, TOP_EDGE);
 }
 
 #[cfg(test)]

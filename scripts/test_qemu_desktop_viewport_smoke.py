@@ -4,7 +4,7 @@ from qemu_desktop_viewport_smoke import (
     BAR, BAR_EDGE, BG, FRAME, GREY, PERCENT, SCALE, canvas_of, check_scale, validate_capture)
 
 
-def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 30), change=None):
+def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 50), change=None):
     """A desktop as the guest should show it, `change` = (x, y, colour) apart."""
     width, height = screen
     lw, lh = canvas_of(screen, percent)
@@ -18,6 +18,11 @@ def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 30), chan
     fill(0, lh - 20, lw, lh, BAR)
     for row in rows[at(lh - 20):max(at(lh - 19), at(lh - 20) + 1)]:
         row[:] = BAR_EDGE * width
+    fill(0, 0, lw, 32, BAR)
+    for row in rows[min(at(31), at(32) - 1):at(32)]:
+        row[:] = BAR_EDGE * width
+    # Text on the status bar.
+    fill(10, 8, 20, 14, GREY)
     tx, ty = terminal
     fill(tx - 1, ty - 16, tx + 601, ty + 405, FRAME)
     fill(tx, ty, tx + 600, ty + 400, bytes(3))
@@ -34,19 +39,21 @@ def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 30), chan
 class DesktopViewportTests(unittest.TestCase):
     def test_the_desktop_at_any_scale(self):
         validate_capture(*fixture())
-        validate_capture(*fixture(100, (640, 480), smooth=False, terminal=(20, 40)))
-        validate_capture(*fixture(75, (640, 480), terminal=(33, 40)))
+        validate_capture(*fixture(100, (640, 480), smooth=False, terminal=(20, 50)))
+        validate_capture(*fixture(75, (640, 480), terminal=(33, 50)))
         validate_capture(*fixture(400, (2560, 1920)))
 
     def test_every_part_is_checked(self):
-        # At 150%: the terminal from pixel 30, 45; its frame from 29, 21 to
-        # 932, 653; the taskbar from 690.
+        # At 150%: the terminal from pixel 30, 75; its frame from 29, 51 to
+        # 932, 683; the taskbar from 690; the status bar to 48.
         for change, message in (
             ((0, 300, BAR), "background is incorrect in row 300"),
             ((28, 689, BAR), "background is incorrect in row 689"),
             ((959, 690, BG), "taskbar does not reach"), ((500, 719, BG), "taskbar does not reach"),
-            ((400, 21, BG), "top edge"), ((29, 400, BG), "sides"), ((931, 300, BG), "sides"),
-            ((932, 300, FRAME), "too wide"), ((925, 644, GREY), "not drawn"),
+            ((400, 51, BG), "top edge"), ((29, 400, BG), "sides"), ((931, 300, BG), "sides"),
+            ((932, 300, FRAME), "too wide"), ((925, 674, GREY), "not drawn"),
+            ((2, 20, BG), "status bar does not reach"), ((959, 20, BG), "status bar does not reach"),
+            ((950, 47, BAR), "status bar does not end"), ((0, 48, BAR), "status bar does not end"),
         ):
             with self.subTest(change), self.assertRaisesRegex(ValueError, message):
                 validate_capture(*fixture(change=change))
@@ -64,7 +71,7 @@ class DesktopViewportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requested mode"):
             validate_capture(shot, (640, 480), percent, terminal)
         with self.assertRaisesRegex(ValueError, "outside"):
-            validate_capture(shot, screen, percent, (60, 30))
+            validate_capture(shot, screen, percent, (60, 50))
 
     def test_a_scale_line_must_fill_the_screen_with_the_canvas_asked_for(self):
         good = b"WOLFOS_DESKTOP_SCALE percent=200 logical=1920x1080 shown=200 terminal=659,290\r\n"

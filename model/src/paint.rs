@@ -281,8 +281,10 @@ pub struct Painter<'a, 'g> {
     pixels: &'a mut [u32],
     map: Map,
     tile: Span,
-    /// The window's corner on the canvas, and what may be drawn of it.
+    /// The window's corner on the canvas, its pixels, and what may be drawn
+    /// of them.
     origin: (i32, i32),
+    window: Span,
     clip: Span,
     glyphs: &'a mut Glyphs<'g>,
 }
@@ -295,7 +297,7 @@ impl<'a, 'g> Painter<'a, 'g> {
         let tile = Span {
             x0: area.x as i32, y0: area.y as i32, x1: end(area.x, area.width)?, y1: end(area.y, area.height)?,
         };
-        (pixels.len() >= count && !tile.empty()).then_some(Self { pixels, map, tile, origin: (0, 0), clip: tile, glyphs })
+        (pixels.len() >= count && !tile.empty()).then_some(Self { pixels, map, tile, origin: (0, 0), window: tile, clip: tile, glyphs })
     }
 
     fn span(&self, x: i32, y: i32, width: u32, height: u32) -> Span {
@@ -317,7 +319,8 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// corner is (0, 0) for everything below, and nothing leaves it.
     pub fn enter(&mut self, x: i32, y: i32, width: u32, height: u32) {
         self.origin = (x, y);
-        self.clip = self.span(x, y, width, height).within(self.tile);
+        self.window = self.span(x, y, width, height);
+        self.clip = self.window.within(self.tile);
     }
 
     /// Fill the whole tile.
@@ -352,7 +355,15 @@ impl<'a, 'g> Painter<'a, 'g> {
     pub fn fill(&mut self, x: i32, y: i32, width: u32, height: u32, colour: u32) {
         let mut part = self.span(self.origin.0 + x, self.origin.1 + y, width, height);
         if width != 0 && height != 0 {
-            (part.x1, part.y1) = (part.x1.max(part.x0 + 1), part.y1.max(part.y0 + 1));
+            // Its own first pixel, or at the window's far edge the last one.
+            if part.x0 == part.x1 {
+                part.x0 -= i32::from(part.x0 == self.window.x1);
+                part.x1 = part.x0 + 1;
+            }
+            if part.y0 == part.y1 {
+                part.y0 -= i32::from(part.y0 == self.window.y1);
+                part.y1 = part.y0 + 1;
+            }
         }
         let part = part.within(self.clip);
         if part.empty() {
@@ -610,7 +621,7 @@ mod tests {
     #[test]
     fn a_line_is_seen_at_every_scale() {
         let mut glyphs = glyphs();
-        for percent in [75, 100, 125, 400] {
+        for percent in [75, 100, 200, 400] {
             let map = map(2560, 1920, percent);
             let area = Area { x: 0, y: 0, width: 640, height: 200 };
             for at in 0..9 {
@@ -618,10 +629,18 @@ mod tests {
                 let mut p = Painter::new(&mut pixels, map, area, &mut glyphs).unwrap();
                 p.enter(0, 0, 100, 50);
                 p.fill(0, at, 100, 1, 7);
-                p.fill(0, 20, 100, 0, 9);
+                // One at the window's far edge, wherever that falls.
+                p.enter(0, 12, 100, 21 + at as u32);
+                p.fill(0, 20 + at, 100, 1, 8);
+                p.fill(99, 0, 1, 20, 8);
+                p.enter(0, 0, 100, 50);
+                p.fill(0, 10, 100, 0, 9);
                 let rows = pixels.iter().step_by(640).filter(|&&p| p == 7).count();
                 assert!(rows >= 1 && rows <= (usize::from(percent) / 100 + 1), "{percent}% {at}: {rows}");
                 assert!(!pixels.contains(&9), "nothing has no pixel");
+                assert!(pixels.iter().step_by(640).any(|&p| p == 8), "{percent}% {at}: no bottom line");
+                let row = map.y(12) as usize * 640;
+                assert_eq!(pixels[row..row + 640].iter().filter(|&&p| p == 8).count(), (usize::from(percent) / 100).max(1), "{percent}% {at}");
             }
         }
     }

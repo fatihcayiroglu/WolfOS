@@ -534,7 +534,7 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "above the taskbar"):
             check_screen(above, r, bar)
         with self.assertRaisesRegex(ValueError, "exactly once"):
-            taskbar_colour("const BAR: u32 = 0xff00_0000;\nconst BAR: u32 = 0xff00_0001;\n")
+            taskbar_colour("pub const BAR: u32 = 0xff00_0000;\npub const BAR: u32 = 0xff00_0001;\n")
 
     def test_ppm_parsing(self):
         width, height, pixels = ppm(b"P6 2 1 255\n" + bytes(6))

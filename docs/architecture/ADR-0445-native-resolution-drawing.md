@@ -15,8 +15,9 @@ screen whose size had no whole scale kept a border.
   pixel of its first unit and ends where the next one begins, so neighbours
   neither overlap nor leave a gap at any scale. The pointer uses the inverse.
 - Nothing but a program's own surface has a buffer. The compositor keeps the
-  windows and up to eight changed areas; each changed area is drawn from top
-  window down in tiles of at most 1024x64 pixels and copied to the screen once.
+  windows and up to eight changed areas; each is drawn in tiles of at most
+  1024x64 pixels, from the topmost window that fills the tile upwards, and
+  copied to the screen once.
 - Text and signs are patterns of points. At 100% each point is a pixel; at
   other scales the pattern's strokes are drawn as shapes with smooth
   diagonals and whole, even straights, and kept in a bounded cache.

@@ -126,7 +126,7 @@ INPUT = re.compile(
 BACKGROUND = (0x1B, 0x24, 0x33)
 ARROW_OUTLINE = (0x00, 0x00, 0x00)
 ARROW_FILL = (0xFF, 0xFF, 0xFF)
-# The status bar is 2 rows of 10-pixel cells, 4 pixels from the top.
+# The status bar is 2 rows of 10-pixel cells, 6 pixels from the top.
 STATUS_Y = 14
 DRAG = (-40, -16)
 # WolfMonitor is dragged by its title bar (ADR-0329).
@@ -693,7 +693,7 @@ def taskbar_point(r: "Ready", index: int) -> tuple[int, int]:
 
 def taskbar_colour(source: str) -> tuple[int, int, int]:
     """The taskbar's own colour, read from the Rust source."""
-    found = re.findall(r"^const BAR: u32 = 0x([0-9a-f_]+);", source, re.MULTILINE)
+    found = re.findall(r"^pub const BAR: u32 = 0x([0-9a-f_]+);", source, re.MULTILINE)
     if len(found) != 1:
         raise ValueError("taskbar colour not published exactly once")
     value = int(found[0].replace("_", ""), 16)

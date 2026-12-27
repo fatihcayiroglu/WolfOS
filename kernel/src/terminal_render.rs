@@ -188,9 +188,16 @@ const fn seven(rows: [u8; 7]) -> [u8; GLYPH_ROWS] {
     [rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6], 0, 0]
 }
 
+/// What shows for a character no font has: an empty box, which no character
+/// a person types looks like.
+pub const MISSING: [u8; GLYPH_ROWS] = seven([31, 17, 17, 17, 17, 17, 31]);
+/// U+FFFD, which stands for text that is not text: a crossed box.
+pub const BROKEN: [u8; GLYPH_ROWS] = seven([31, 17, 27, 21, 27, 17, 31]);
+
 /// A compact, original WolfOS bitmap extension. Identical letter shapes
 /// reuse the existing ASCII design rather than changing the scalar stored
-/// by the terminal. Unsupported scripts use the existing question mark.
+/// by the terminal. A character without a design here shows as
+/// [`MISSING`], one that could not be decoded as [`BROKEN`].
 pub fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
     if let Some(byte) = terminal::latin5(ch as u32) {
         let rows = glyph(byte);
@@ -388,7 +395,8 @@ pub fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
         '↓' => [4,4,4,21,14,4,0],
         '✓' => [0,0,1,2,20,8,0],
         '…' => [0,0,0,0,0,0,21],
-        _ => return *glyph(b'?'),
+        '\u{fffd}' => return BROKEN,
+        _ => return MISSING,
     })
 }
 
@@ -489,12 +497,19 @@ fn check(cols: usize, rows: usize, target: &Target<'_>) -> Result<(), Error> {
 }
 
 /// Foreground and background for a cell.
+#[cfg(any(test, not(wolfos_desktop)))]
 pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
+    colours_on(cell, cursor, PALETTE[0])
+}
+
+/// The same where the first background colour shows as `ground`.
+fn colours_on(cell: Cell, cursor: bool, ground: u32) -> (u32, u32) {
     let mut fg = cell.fg();
     if cell.attrs() & BOLD != 0 && fg < 8 {
         fg += 8;
     }
-    let (mut fg, mut bg) = (PALETTE[usize::from(fg)], PALETTE[usize::from(cell.bg())]);
+    let bg = if cell.bg() == 0 { ground } else { PALETTE[usize::from(cell.bg())] };
+    let (mut fg, mut bg) = (PALETTE[usize::from(fg)], bg);
     if (cell.attrs() & INVERSE != 0) != cursor {
         core::mem::swap(&mut fg, &mut bg);
     }
@@ -503,11 +518,12 @@ pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
 
 /// Draw the cells of `term` that the painter's tile shows, each
 /// `CELL_W` x `CELL_H` units (ADR-0445). At 100% this is what
-/// [`Renderer::frame`] draws.
+/// [`Renderer::frame`] draws, on `ground` where that is black.
 #[cfg(any(test, wolfos_desktop))]
 pub fn paint<const COLS: usize, const ROWS: usize>(
     term: &Terminal<COLS, ROWS>,
     cursor: Option<(usize, usize)>,
+    ground: u32,
     painter: &mut wolfos_model::paint::Painter<'_, '_>,
 ) {
     let (width, height) = (CELL_W as u32, CELL_H as u32);
@@ -515,7 +531,7 @@ pub fn paint<const COLS: usize, const ROWS: usize>(
     let (all_cols, all_rows) = term.size();
     let cols = cols.start..cols.end.min(all_cols);
     for row in rows.start..rows.end.min(all_rows) {
-        let look = |col: usize| colours(term.cell(row, col), cursor == Some((row, col)));
+        let look = |col: usize| colours_on(term.cell(row, col), cursor == Some((row, col)), ground);
         let y = (row * CELL_H) as i32;
         // Backgrounds first, in runs of one colour.
         let mut from = cols.start;
@@ -664,7 +680,7 @@ mod tests {
                 let mut tile = vec![0; (w * h) as usize];
                 let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
                 painter.enter(0, 0, width, height);
-                paint(&term, renderer.cursor(), &mut painter);
+                paint(&term, renderer.cursor(), PALETTE[0], &mut painter);
                 for (row, line) in tile.chunks(w as usize).enumerate() {
                     let at = (y as usize + row) * width as usize + x as usize;
                     assert_eq!(line, &drawn[at..at + w as usize], "{x},{y} row {row}");
@@ -711,11 +727,15 @@ mod tests {
     }
 
     fn expected(ch: u8) -> [u8; CELL_H] {
-        let mut out = [0u8; CELL_H];
-        for (o, g) in out.iter_mut().zip(glyph(ch)) {
-            *o = g << 1;
+        expected_rows(glyph(ch))
+    }
+
+    fn expected_rows(glyph: &[u8; GLYPH_ROWS]) -> [u8; CELL_H] {
+        let mut rows = [0; CELL_H];
+        for (out, row) in rows.iter_mut().zip(glyph) {
+            *out = row << 1;
         }
-        out
+        rows
     }
 
     #[test]
@@ -792,14 +812,19 @@ mod tests {
                    абвгдеёжзийклмнопрстуфхцчшщъыьэюяЄєІіЇїҐґЎў€₺←→↑↓✓\
                    ΆΈΉΊΌΎΏάέήίόύώΪΫϊϋΐΰÀÁÄÃÅÈÉËÌÍÏÑÒÓÕÙÚÝŸàáäãåèëìíïñòóõùúýÿÆæŒœØøÐðÞþß".chars() {
             let rows = unicode_glyph(ch);
-            assert_ne!(rows, *glyph(b'?'), "{ch} has no bitmap");
+            assert!(![*glyph(b'?'), MISSING, BROKEN].contains(&rows), "{ch} has no bitmap");
             assert!(rows.iter().all(|&row| row < 32), "{ch} spills out of its cell");
             assert!(rows.iter().any(|&row| row != 0));
         }
         assert_ne!(unicode_glyph('Ω'), unicode_glyph('Ж'));
         assert_ne!(unicode_glyph('я'), unicode_glyph('π'));
-        for ch in ['漢', '😀', '\u{fffd}'] {
-            assert_eq!(unicode_glyph(ch), *glyph(b'?'));
+        for ch in ['漢', '😀'] {
+            assert_eq!(unicode_glyph(ch), MISSING);
+        }
+        assert_eq!(unicode_glyph('\u{fffd}'), BROKEN);
+        // Nothing a person types looks like either of them.
+        for ch in (' '..='~').chain("αωАяéİş".chars()) {
+            assert!(![MISSING, BROKEN].contains(&unicode_glyph(ch)), "{ch}");
         }
     }
 
@@ -829,9 +854,9 @@ mod tests {
         assert_eq!(term.cell(0, 5).ch(), '漢');
         assert_eq!(term.cell(0, 7).ch(), ' ');
         assert_eq!(term.cell(1, 0).ch(), '😀');
-        assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected_rows(&MISSING));
         assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), [0; CELL_H]);
-        assert_eq!(read_cell(&pixels, 1, 0, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 1, 0, PALETTE[7]), expected_rows(&MISSING));
         assert_eq!(read_cell(&pixels, 1, 1, PALETTE[7]), [0; CELL_H]);
     }
 
@@ -1085,7 +1110,7 @@ mod tests {
 
     #[test]
     fn what_a_german_keyboard_types_has_its_own_glyph() {
-        let unknown = *glyph(b'?');
+        let unknown = MISSING;
         for c in "äöüÄÖÜß§°´²³µ€áéíóúýàèìòùâêîôûÁÉÍÓÚÝÀÈÌÒÙÂÊÎÔÛ^`~{}[]|\\@".chars() {
             assert_ne!(unicode_glyph(c), unknown, "{c} has no glyph");
         }

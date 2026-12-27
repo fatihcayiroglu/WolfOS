@@ -184,7 +184,13 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
     /// Draw what the painter's tile shows of the window it is at.
     #[cfg(any(test, wolfos_desktop))]
     pub fn paint(&self, painter: &mut Painter<'_, '_>) {
-        terminal_render::paint(&self.term, self.renderer.cursor(), painter);
+        self.paint_on(terminal_render::PALETTE[0], painter);
+    }
+
+    /// The same with `ground` for its black background.
+    #[cfg(any(test, wolfos_desktop))]
+    fn paint_on(&self, ground: u32, painter: &mut Painter<'_, '_>) {
+        terminal_render::paint(&self.term, self.renderer.cursor(), ground, painter);
     }
 
     #[cfg(test)]
@@ -819,8 +825,10 @@ pub mod desk {
     /// WolfMonitor's pages.
     const MONITOR_PAGES: u8 = 3;
     /// Status bar and frames sit this far below the top and apart.
-    const STATUS_Y: i32 = 4;
-    const BELOW_STATUS: u32 = 4 + 2 * 10 + 8;
+    /// The status bar fills the first screen's top edge, as tall as its two
+    /// rows and a margin above and below; the work area begins under it.
+    const BELOW_STATUS: u32 = 2 * CELL_H as u32 + 2 * STATUS_MARGIN;
+    const STATUS_MARGIN: u32 = 6;
     const MARGIN: u32 = 8;
 
     #[derive(Debug)]
@@ -1388,9 +1396,9 @@ pub mod desk {
                 return Err(Error::InvalidImage.into());
             }
             let mut desktop = Compositor::<WINDOWS>::new(width, height, BACKGROUND)?;
-            let sx = ((width - Status::WIDTH) / 2) as i32;
             let mut status = Status::small(Layout::Us);
-            status.open_painted(&mut desktop, STATUS_ID, sx, STATUS_Y, (COLS, 2))?;
+            status.open_painted(&mut desktop, STATUS_ID, 0, 0, (COLS, 2))?;
+            desktop.resize_painted(STATUS_ID, width, BELOW_STATUS)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
             // The programs' windows wait hidden at their smallest size
             // until a program asks for one (ADR-0349), below every other
@@ -1924,7 +1932,7 @@ pub mod desk {
             self.shown = None;
             let bar = (height - taskbar::HEIGHT) as i32;
             self.desktop.move_to(TASKBAR_ID, 0, bar)?;
-            self.desktop.move_to(STATUS_ID, ((width - Status::WIDTH) / 2) as i32, STATUS_Y)?;
+            self.desktop.resize_painted(STATUS_ID, width, BELOW_STATUS)?;
             let menu = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
             self.desktop.move_to(LAUNCHER_ID, menu, bar - LauncherWindow::HEIGHT as i32)?;
             for (app, on) in APPS.into_iter().zip(homes) {
@@ -2080,7 +2088,13 @@ pub mod desk {
 
         fn paint_window(&self, id: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
             match id {
-                STATUS_ID => self.status.paint(painter),
+                STATUS_ID => {
+                    taskbar::paint_status(painter, width, height);
+                    // Its corner is the desktop's.
+                    let margin = STATUS_MARGIN as i32;
+                    painter.enter(margin, margin, Status::WIDTH, Status::HEIGHT);
+                    self.status.paint_on(taskbar::BAR, painter);
+                }
                 TERMINAL_ID => self.term.paint(painter),
                 MONITOR_ID => self.monitor.paint(painter),
                 SETTINGS_ID => self.settings_window.paint(painter),
@@ -3279,7 +3293,7 @@ pub mod desk {
             let facts = self.facts;
             let facts = &facts;
             let mut line = Line::<256>::new();
-            line.put(b"\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
+            line.put(b"\x1b[?25l\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
             line.put(match self.layout {
                 KeyLayout::TurkishQ => b"tr-q",
                 KeyLayout::Us => b"us",
@@ -3325,7 +3339,10 @@ pub mod desk {
                 None => line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher"),
             }
             self.status.write(&mut self.desktop, line.as_bytes())?;
-            Ok(())
+            // Its text is not at the window's corner, where `write` takes it
+            // to be.
+            let (_, _, width, height) = self.desktop.bounds(STATUS_ID)?;
+            Ok(self.desktop.changed(STATUS_ID, Rect { x: 0, y: 0, width, height })?)
         }
 
         /// WolfMonitor: the machine at a glance, refreshed after commands;
@@ -4775,7 +4792,7 @@ pub mod desk {
             assert_eq!((desk.width, desk.height), (width, height));
             let bar = (height - taskbar::HEIGHT) as i32;
             assert_eq!(desk.window(TASKBAR_ID), Some((0, bar, width, taskbar::HEIGHT)));
-            assert_eq!(desk.window(STATUS_ID).unwrap().0, ((width - Status::WIDTH) / 2) as i32);
+            assert_eq!(desk.window(STATUS_ID), Some((0, 0, width, BELOW_STATUS)));
             let (x, y, w, h) = desk.window(LAUNCHER_ID).unwrap();
             assert!(x >= 0 && x as u32 + w <= width && y + h as i32 == bar);
             for app in APPS {
@@ -4919,7 +4936,7 @@ pub mod desk {
         #[test]
         fn a_new_screen_size_is_kept_by_enter_and_goes_back_without_it() {
             let mut b = bufs();
-            let mut screens = two((1024, 768), None, [0x7f, 0]);
+            let mut screens = two((1024, 768), None, [screen_modes::fitting(16 << 20), 0]);
             let mut desk = open!(800, 600, b).unwrap();
             desk.set_screens(&mut screens);
             desk.start(facts(), &mut b.screen).unwrap();
@@ -4964,7 +4981,7 @@ pub mod desk {
             desk.after_processes(9000, &mut b.screen).unwrap();
             assert_eq!(desk.canvas(), (1536, 864));
 
-            for (offered, size) in [(0x7f, (1536, 864)), (0x0f, (819, 614))] {
+            for (offered, size) in [(screen_modes::fitting(16 << 20), (1536, 864)), (0x0f, (819, 614))] {
                 let mut b = bufs();
                 b.wolf_files.write_file(wolf_settings::FILE, &file).unwrap();
                 let mut screens = two((1024, 768), None, [offered, 0]);
@@ -4999,7 +5016,7 @@ pub mod desk {
         #[test]
         fn a_second_screen_shows_more_desktop() {
             let mut b = bufs();
-            let mut screens = two((1280, 720), Some((800, 600)), [0x7f; 2]);
+            let mut screens = two((1280, 720), Some((800, 600)), [screen_modes::fitting(16 << 20); 2]);
             let mut desk = open!(1280, 720, b).unwrap();
             desk.set_screens(&mut screens);
             let all = desk.start(facts(), &mut b.screen).unwrap().unwrap();
@@ -5055,7 +5072,7 @@ pub mod desk {
         #[test]
         fn wolfsettings_steps_the_screens() {
             let mut b = bufs();
-            let mut screens = two((1280, 720), None, [0x7f; 2]);
+            let mut screens = two((1280, 720), None, [screen_modes::fitting(16 << 20); 2]);
             let mut desk = open!(1280, 720, b).unwrap();
             desk.set_screens(&mut screens);
             desk.start(facts(), &mut b.screen).unwrap();
