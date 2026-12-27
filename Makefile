@@ -35,6 +35,8 @@ else ifeq ($(FLAVOR),wolfaudio-hda-playback)
 FEATURES := --features wolfaudio-hda-playback-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-iommu)
 FEATURES := --features wolfaudio-hda-iommu-smoke
+else ifeq ($(FLAVOR),e1000e-desktop)
+FEATURES := --features e1000e-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-desktop)
 FEATURES := --features wolfaudio-desktop-smoke
 else ifeq ($(FLAVOR),wolfaudio-hda-amdvi)
@@ -997,6 +999,12 @@ usb-audio-smoke:
 	$(MAKE) iso FLAVOR=usb-audio
 	python3 scripts/usb_audio_smoke.py $(OUT)/wolfos-usb-audio.iso
 
+.PHONY: e1000e-desktop-smoke
+e1000e-desktop-smoke:
+	$(MAKE) iso FLAVOR=e1000e-desktop
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_e1000e_desktop_smoke.py
+	python3 scripts/e1000e_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
+
 .PHONY: e1000e-smoke
 e1000e-smoke:
 	$(MAKE) iso FLAVOR=e1000e-iommu
@@ -1412,6 +1420,8 @@ test:
 	$(OUT)/dhcp_tests
 	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests
 	$(OUT)/dns_tests
+	rustc --edition=2024 --test kernel/src/net_stack.rs -o $(OUT)/net_stack_tests
+	$(OUT)/net_stack_tests
 	rustc --edition=2024 --test kernel/src/dns_udp.rs -o $(OUT)/dns_udp_tests
 	$(OUT)/dns_udp_tests
 	rustc --edition=2024 --test kernel/src/entropy.rs -o $(OUT)/entropy_tests

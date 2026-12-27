@@ -85,7 +85,7 @@ use crate::iommu_backend::{
 use crate::ahci_iommu_smoke as driver;
 #[cfg(feature = "nvme-iommu-smoke")]
 use crate::nvme_iommu_smoke as driver;
-#[cfg(feature = "e1000e-iommu-smoke")]
+#[cfg(any(feature = "e1000e-iommu-smoke", feature = "e1000e-desktop-smoke"))]
 use crate::e1000e_smoke as driver;
 #[cfg(any(feature = "usb-audio-iommu-smoke", feature = "bluetooth-iommu-smoke"))]
 use crate::xhci_smoke::translated as driver;

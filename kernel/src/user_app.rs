@@ -58,7 +58,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 22] = [
+pub static PROGRAMS: [(&str, &str); 24] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -81,10 +81,12 @@ pub static PROGRAMS: [(&str, &str); 22] = [
     ("audiocheck", "reports WolfAudio status and exercises the consent boundary"),
     ("play", "plays a sound: play tone [HZ [MS]] | FILE.wav (C)"),
     ("record", "records from the microphone: record [MS] (C)"),
+    ("fetch", "gets a page by HTTP: fetch HOST[:PORT][/PATH] (C)"),
+    ("ask", "sends a line and prints the answer: ask HOST PORT WORDS (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 22] = [
+static IMAGES: [&[u8]; 24] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -107,6 +109,8 @@ static IMAGES: [&[u8]; 22] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-audiocheck.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-play.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -2251,7 +2255,8 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
-        | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE => {
+        | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
+        | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE => {
             let request = Request {
                 pid: proc.info.pid,
                 name: proc.info.name,

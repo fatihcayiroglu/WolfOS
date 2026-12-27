@@ -431,6 +431,7 @@ impl Client {
     }
 
     /// When the lease held was granted or last extended.
+    #[cfg(any(test, net_session))]
     pub fn bound_at(&self) -> u64 {
         self.bound_at
     }

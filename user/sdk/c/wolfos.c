@@ -447,3 +447,59 @@ i64 wolf_audio_drain(i64 handle) {
     while ((queued = wolf_audio_queued(handle)) > 0) wolf_sleep(1);
     return queued;
 }
+
+/* Network (ADR-0431). */
+i64 wolf_net_ask(const char *program, u64 ticks) {
+    u64 start = wolf_ticks();
+    if (wolf_net_status() & NET_ALLOWED) return 0;
+    printf("%s: type net allow %d\n", program, (int)wolf_getpid());
+    while (!(wolf_net_status() & NET_ALLOWED)) {
+        if (wolf_ticks() - start > ticks) return -EACCES;
+        wolf_sleep(10);
+    }
+    return 0;
+}
+i64 wolf_net_open(const char *host, u32 port) {
+    i64 net = wolf_net_connect(host, strlen(host), port);
+    if (net < 0) return net;
+    i64 state;
+    while ((state = wolf_net_state(net)) == NET_CONNECTING) wolf_sleep(1);
+    if (state < 0) {
+        wolf_net_close(net);
+        return state;
+    }
+    return net;
+}
+i64 wolf_net_write(i64 net, const void *buf, size_t n) {
+    const char *at = buf;
+    while (n) {
+        i64 sent = wolf_net_send(net, at, n < 1024 ? n : 1024);
+        if (sent == -EAGAIN) {
+            wolf_sleep(1);
+        } else if (sent <= 0) {
+            return sent ? sent : -EIO;
+        } else {
+            at += sent;
+            n -= (size_t)sent;
+        }
+    }
+    return 0;
+}
+i64 wolf_net_read(i64 net, void *buf, size_t n) {
+    i64 got;
+    while ((got = wolf_net_receive(net, buf, n < 1024 ? n : 1024)) == -EAGAIN) wolf_sleep(1);
+    return got;
+}
+const char *wolf_net_error(i64 error) {
+    switch (error) {
+    case -ENOENT: return "no such host";
+    case -EACCES: return "not allowed";
+    case -EBUSY: return "too many connections";
+    case -ENODEV: return "no network device";
+    case -ENETDOWN: return "offline";
+    case -ENETUNREACH: return "host unreachable";
+    case -ECONNRESET: return "connection refused or reset";
+    case -ETIMEDOUT: return "no answer in time";
+    default: return "failed";
+    }
+}

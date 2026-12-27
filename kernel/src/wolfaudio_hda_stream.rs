@@ -391,7 +391,7 @@ pub(super) fn prove(frames: &Frames, output: usize, signal: bool) -> Result<(), 
 #[cfg(feature = "wolfaudio-desktop-smoke")]
 pub(super) fn desktop(frames: &Frames, output: usize) -> Result<(), &'static str> {
     let mut device = Duplex::new(frames, output);
-    crate::desktop_session::run_prepared(&mut device)?;
+    crate::desktop_session::run_prepared(&mut device, &mut wolfos_model::net_service::NoDevice)?;
     if let Some(why) = device.fault { return Err(why); }
     if device.running(Direction::Output) || device.running(Direction::Input) { return Err("audio_desktop_left_running"); }
     let restarts = [Direction::Output, Direction::Input].map(|d| device.lanes[d as usize].restarts);

@@ -66,3 +66,4 @@ pub mod usb_audio;
 pub mod bluetooth;
 pub mod e1000e;
 pub mod hardware;
+pub mod net_service;

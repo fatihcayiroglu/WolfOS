@@ -40,7 +40,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"sound", b"devices",
+    b"sound", b"devices", b"net", b"net allow", b"net deny",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -243,6 +243,14 @@ pub trait Processes {
     fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         0
     }
+    /// Every program's connection, and the network; None without a device.
+    fn network(&mut self, _each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
+        None
+    }
+    /// Let a program use the network, or no longer.
+    fn allow_network(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
+        Err("network consent unavailable")
+    }
     /// Every open audio stream; whether there is an audio device.
     fn sounds(&mut self, _each: &mut dyn FnMut(&SoundInfo)) -> bool {
         false
@@ -255,6 +263,32 @@ pub trait Processes {
     fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
         Err("no package manager on this desktop")
     }
+}
+
+/// The network, for `net` (ADR-0431).
+#[derive(Clone, Copy)]
+pub struct NetInfo {
+    pub link: bool,
+    pub address: Option<[u8; 4]>,
+    pub gateway: Option<[u8; 4]>,
+    pub dns: Option<[u8; 4]>,
+}
+
+#[derive(Clone, Copy)]
+pub enum NetState {
+    Connecting,
+    Open,
+    Finished,
+    Failed,
+}
+
+/// One program's connection.
+#[derive(Clone, Copy)]
+pub struct NetConnection {
+    pub pid: u64,
+    pub state: NetState,
+    /// Bytes the other side has not acknowledged.
+    pub unsent: usize,
 }
 
 /// One program's open audio stream, for `sound` (ADR-0425).
@@ -535,6 +569,46 @@ impl Reply {
         }
         self.put(b"0x");
         self.put(&digits);
+    }
+
+    /// `net`: the address and every program's connections.
+    fn network(&mut self, procs: &mut dyn Processes) {
+        let mut any = false;
+        let network = procs.network(&mut |c| {
+            if !any {
+                self.put(b"  PID CONNECTION  UNSENT\r\n");
+            }
+            any = true;
+            self.put(b"  ");
+            self.padded(c.pid, 3);
+            self.put(match c.state {
+                NetState::Connecting => b" connecting",
+                NetState::Open => b" open      ",
+                NetState::Finished => b" finished  ",
+                NetState::Failed => b" failed    ",
+            });
+            self.padded(c.unsent as u64, 8);
+            self.put(b"\r\n");
+        });
+        let Some(network) = network else {
+            return self.put(b"no network device; everything else works without one\r\n");
+        };
+        if !network.link {
+            return self.put(b"the cable is unplugged\r\n");
+        }
+        if network.address.is_none() {
+            return self.put(b"waiting for an address\r\n");
+        }
+        for (name, ip) in [(&b"address "[..], network.address), (b", gateway ", network.gateway), (b", dns ", network.dns)] {
+            if let Some(ip) = ip {
+                self.put(name);
+                for (n, byte) in ip.into_iter().enumerate() {
+                    if n > 0 { self.put(b"."); }
+                    self.number(byte.into());
+                }
+            }
+        }
+        self.put(b"\r\n");
     }
 
     /// `00:02.0 8086:10d3 Ethernet                  82574L, held`
@@ -972,6 +1046,28 @@ impl Shell {
                         Err(why) => { reply.put(b"sound: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
                     },
                     _ => reply.put(b"sound | sound PID 0-100 | sound PID mute | unmute\r\n"),
+                }
+                return true;
+            }
+            [b'n', b'e', b't', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                reply.ran = Some("net");
+                let mut parts = words(trim(rest));
+                let (verb, pid, extra) = (parts.next(), parts.next(), parts.next());
+                let pid = pid.and_then(|p| core::str::from_utf8(p).ok()?.parse::<u64>().ok()).filter(|&p| p != 0);
+                match (verb, pid, extra) {
+                    (None, ..) => reply.network(procs),
+                    (Some(verb @ (b"allow" | b"deny")), Some(pid), None) => {
+                        let allow = verb == b"allow";
+                        match procs.allow_network(pid, allow) {
+                            Ok(()) => {
+                                reply.put(if allow { b"network allowed for PID " } else { b"network denied to PID " });
+                                reply.number(pid);
+                                reply.put(b" (until exit or a change)\r\n");
+                            }
+                            Err(why) => { reply.put(b"net: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
+                        }
+                    }
+                    _ => reply.put(b"net | net allow PID | net deny PID (verified built-in only)\r\n"),
                 }
                 return true;
             }
@@ -1823,7 +1919,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2617,6 +2713,60 @@ mod tests {
         // The help lists them; commands that only share a prefix are not.
         assert!(run_on(&mut shell, &mut mem, "help").0.contains("files: pwd ls cd cat"));
         assert_eq!(run_on(&mut shell, &mut mem, "lsx").1, Some("unknown"));
+    }
+
+    #[test]
+    fn net_shows_the_network_and_gives_and_takes_consent() {
+        #[derive(Default)]
+        struct Wired { network: Option<NetInfo>, connections: Vec<NetConnection>, consent: Vec<(u64, bool)> }
+        impl Processes for Wired {
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+            fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> { Err("no") }
+            fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+            fn network(&mut self, each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
+                self.connections.iter().for_each(|c| each(c));
+                self.network
+            }
+            fn allow_network(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+                if pid != 3 { return Err("no such live process"); }
+                self.consent.push((pid, allow));
+                Ok(())
+            }
+        }
+        let (mut shell, mut mem, mut procs) = (Shell::new(), Mem::seeded(), Wired::default());
+        let mut run = |line: &str, procs: &mut Wired| {
+            let reply = shell.input_with(format!("{line}\r").as_bytes(), facts, &mut mem, procs);
+            String::from_utf8(reply.as_bytes().to_vec()).unwrap()
+        };
+        assert!(run("net", &mut procs).contains("no network device; everything else works without one\r\n"));
+        let mut network = NetInfo { link: false, address: None, gateway: None, dns: None };
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("the cable is unplugged\r\n"));
+        network.link = true;
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("waiting for an address\r\n"));
+        (network.address, network.gateway, network.dns) = (Some([10, 0, 2, 15]), Some([10, 0, 2, 2]), None);
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("\naddress 10.0.2.15, gateway 10.0.2.2\r\n"));
+        procs.connections = [(3, NetState::Connecting, 0), (12, NetState::Open, 1024), (12, NetState::Finished, 0), (13, NetState::Failed, 7)]
+            .map(|(pid, state, unsent)| NetConnection { pid, state, unsent }).to_vec();
+        let list = run("net", &mut procs);
+        for row in ["  PID CONNECTION  UNSENT\r\n", "    3 connecting       0\r\n", "   12 open          1024\r\n",
+                    "   12 finished         0\r\n", "   13 failed           7\r\n"] {
+            assert!(list.contains(row), "{row:?} in {list:?}");
+        }
+        assert!(run("net allow 3", &mut procs).contains("network allowed for PID 3 (until exit or a change)\r\n"));
+        assert!(run("net deny 3", &mut procs).contains("network denied to PID 3 (until exit or a change)\r\n"));
+        assert!(run("net allow 4", &mut procs).contains("net: no such live process\r\n"));
+        for bad in ["net allow", "net allow 0", "net allow x", "net deny 3 4", "net 3", "net up"] {
+            assert!(run(bad, &mut procs).contains("net | net allow PID"), "{bad}");
+        }
+        assert_eq!(procs.consent, [(3, true), (3, false)]);
+        assert!(run("nets", &mut procs).contains("nets"));
+        assert!(run("help", &mut procs).contains("net, net allow|deny PID\r\n"));
     }
 
     #[test]

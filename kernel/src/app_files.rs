@@ -39,7 +39,7 @@ pub const SYS_LIST: u64 = 27;
 /// The buffer LIST fills.
 pub const LIST_BYTES: usize = 256;
 /// The largest file a program writes.
-pub const MAX_WRITE_FILE: usize = 4096;
+pub const MAX_WRITE_FILE: usize = 32 * 1024;
 /// The existing desktop file-read buffer limit, now per open reader.
 pub const MAX_READ_FILE: usize = 32 * 1024;
 /// The folder every program writes in, one folder per program name.

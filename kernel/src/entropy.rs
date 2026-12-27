@@ -417,7 +417,7 @@ impl Generator {
         Ok(u16::from_le_bytes(b))
     }
 
-    #[cfg(any(test, net_session))]
+    #[cfg(any(test, net_session, net_stack))]
     pub fn u32(&mut self) -> Result<u32, Error> {
         let mut b = [0u8; 4];
         self.fill(&mut b)?;

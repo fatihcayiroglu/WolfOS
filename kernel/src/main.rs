@@ -424,17 +424,23 @@ mod wolfaudio_mixer;
     )
 ))]
 compile_error!("virtio-net-smoke must be built without the other PCI and IOMMU proofs: it owns the network function's COMMAND register and bus mastering, and hands the device untranslated physical addresses");
-#[cfg(net_session)]
+#[cfg(any(net_session, net_stack))]
 mod net;
-#[cfg(net_session)]
+#[cfg(any(net_session, net_stack))]
 mod dhcp;
-#[cfg(net_session)]
+#[cfg(any(net_session, net_stack))]
 mod tcp;
-#[cfg(net_session)]
+#[cfg(any(net_session, net_stack))]
 mod dns;
-#[cfg(any(net_session, bluetooth))]
+#[cfg(any(net_session, net_stack))]
+mod nic;
+#[cfg(net_stack)]
+mod net_stack;
+#[cfg(net_stack)]
+mod net_device;
+#[cfg(any(net_session, net_stack, bluetooth))]
 mod entropy;
-#[cfg(any(net_session, bluetooth))]
+#[cfg(any(net_session, net_stack, bluetooth))]
 mod entropy_seed;
 #[cfg(net_session)]
 mod dns_wire;
@@ -2444,15 +2450,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             power,
             hhdm: hhdm.offset,
         };
-        #[cfg(not(feature = "wolfaudio-desktop-smoke"))]
-        desktop_session::run(boot, &mut wolfos_model::audio_service::NoDevice);
-        // QEMU-only (ADR-0425): the same desktop, run by the audio driver
-        // while the sealed VT-d proof keeps translation live around it.
-        #[cfg(feature = "wolfaudio-desktop-smoke")]
+        #[cfg(not(any(feature = "wolfaudio-desktop-smoke", feature = "e1000e-desktop-smoke")))]
+        desktop_session::run(boot, &mut wolfos_model::audio_service::NoDevice, &mut wolfos_model::net_service::NoDevice);
+        // QEMU-only (ADR-0425, ADR-0431): the same desktop, run by one
+        // device's driver while the sealed VT-d proof keeps translation live
+        // around it.
+        #[cfg(any(feature = "wolfaudio-desktop-smoke", feature = "e1000e-desktop-smoke"))]
         {
             desktop_session::prepare(boot);
             if !vtd_driver_proof::verify(hhdm.offset, entries) {
-                serial::write_line("WOLFOS_AUDIO_IOMMU_TEST_FAILED");
+                serial::write_fmt(format_args!("WOLFOS_{}_IOMMU_TEST_FAILED\n", vtd_driver_proof::TAG));
             }
         }
         halt_forever();

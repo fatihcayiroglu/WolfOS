@@ -67,7 +67,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 22 | TICKS | none | 100 Hz clock ticks |
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
 | 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
-| 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 4 KiB a file |
+| 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 32 KiB a file |
 | 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
 | 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
 | 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
@@ -87,11 +87,40 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 65 | AUDIO_WRITE | handle, buffer, bytes | whole PCM frames accepted, 4–1024 bytes |
 | 66 | AUDIO_READ | handle, buffer, bytes | whole PCM frames read, 4–1024 bytes |
 | 67 | AUDIO_CLOSE | handle, 0, 0 | 0; only the caller's handle |
-
+| 68 | NET_STATUS | what, handle | 0: bits device 1, link 2, address 4, own consent 8; 1: connecting 0, open 1, finished 2, or why it failed; 2: bytes not yet acknowledged |
+| 69 | NET_CONNECT | host, length 1 to 253, port | a handle at once, while the name is looked up and the other side asked; at most two per program |
+| 70 | NET_SEND | handle, buffer, bytes 1 to 1024 | bytes taken, or -EAGAIN |
+| 71 | NET_RECEIVE | handle, buffer, bytes 1 to 1024 | bytes read, 0 at the end, or -EAGAIN |
+| 72 | NET_CLOSE | handle, 0, 0 | 0; what was sent still goes |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
 | 33 | WIN_DESTROY | handle | 0 |
+
+## Network
+
+A program opens a byte stream to a host's TCP port, by name or IPv4 address
+(ADR-0431). It never sees a packet, an address of the machine or another
+program's connection. Until the user types `net allow PID` in WolfTerminal
+every call but `NET_STATUS` answers `-EACCES`; `net deny PID` ends the
+program's connections at once. Consent is for one run of a verified built-in
+program, is never saved, and no system call grants it.
+
+The calls never wait. `-ENODEV` (19) means no admitted device, `-ENETDOWN`
+(100) no network now, `-ENOENT` (2) no such host, `-ENETUNREACH` (101) no way there,
+`-ECONNRESET` (104) refused or ended by the other side, `-ETIMEDOUT` (110) no
+answer in time, `-EBUSY` (16) all connections in use. A pulled cable does not
+end a connection by itself: it goes on if the cable and the same address come
+back in time.
+
+`wolf_net_ask`, `wolf_net_open`, `wolf_net_write` and `wolf_net_read` (Rust:
+`net::ask` and `net::Stream`) sleep while they have to wait. `run fetch
+HOST[:PORT][/PATH] &` saves a page to `data/fetch/last`; `run ask HOST PORT
+WORDS &` sends a line and prints the answer.
+
+There is no TLS: what is sent can be read and changed on the way. Send no
+secret. Normal boot admits no network device; the Ethernet driver runs only
+in its proof flavor.
 
 ## WolfAudio
 

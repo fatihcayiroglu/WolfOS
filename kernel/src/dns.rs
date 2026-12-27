@@ -37,7 +37,7 @@ pub const MAX_NAME: usize = 255;
 /// Longest label (`NS_MAXLABEL`).
 pub const MAX_LABEL: usize = 63;
 /// The server port (`NS_DEFAULTPORT`).
-#[cfg(test)]
+#[cfg(any(test, net_stack))]
 pub const PORT: u16 = 53;
 pub const TYPE_A: u16 = 1;
 pub const TYPE_CNAME: u16 = 5;

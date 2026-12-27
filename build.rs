@@ -86,7 +86,7 @@ fn rust_apps(path: &std::path::Path) {
         "user/sdk/rust/wolfos.rs"]);
     checked(&rustc, &args);
     let extern_sdk = format!("wolfos={}", sdk.display());
-    for name in ["rinfo", "peek", "cube", "gallery"] {
+    for name in ["rinfo", "peek", "cube", "gallery", "ask"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");
         let elf = path.join(format!("wolfos-app-{name}.elf"));
@@ -266,7 +266,7 @@ fn c_apps(path: &std::path::Path) {
     let runtime = path.join("wolfos-sdk-runtime.o");
     compile("user/sdk/c/crt0.S", &crt0);
     compile("user/sdk/c/wolfos.c", &runtime);
-    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record"] {
+    for name in ["cinfo", "ls", "plot", "board", "audiocheck", "play", "record", "fetch"] {
         let source = format!("user/apps/{name}.c");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));
@@ -328,7 +328,7 @@ fn main() {
     let flavor = env::vars_os().any(|(name, _)| {
         let name = name.to_string_lossy();
         name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT" && name != "CARGO_FEATURE_DESKTOP_AP_STALL"
-            && name != "CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE"
+            && name != "CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE" && name != "CARGO_FEATURE_E1000E_DESKTOP_SMOKE"
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");
@@ -362,19 +362,25 @@ fn main() {
     // network session every NIC's proof runs; and its cable test.
     let nic_vtd = env::var_os("CARGO_FEATURE_E1000E_IOMMU_SMOKE").is_some();
     let nic_amd = env::var_os("CARGO_FEATURE_E1000E_AMDVI_SMOKE").is_some();
-    println!("cargo::rustc-check-cfg=cfg(e1000e, net_session, net_link)");
-    if nic_vtd || nic_amd {
+    println!("cargo::rustc-check-cfg=cfg(e1000e, net_session, net_link, net_stack)");
+    // The desktop over that driver (ADR-0431), and nothing else beside it.
+    let nic_desktop = env::var_os("CARGO_FEATURE_E1000E_DESKTOP_SMOKE").is_some();
+    if nic_desktop {
+        assert!(!flavor, "e1000e-desktop-smoke must be built alone");
+        println!("cargo::rustc-cfg=net_stack");
+    }
+    if nic_vtd || nic_amd || nic_desktop {
         println!("cargo::rustc-cfg=e1000e");
     }
     if nic_vtd || nic_amd || env::var_os("CARGO_FEATURE_VIRTIO_NET_SMOKE").is_some() {
         println!("cargo::rustc-cfg=net_session");
     }
-    if nic_vtd || nic_amd || env::var_os("CARGO_FEATURE_VIRTIO_NET_LINK_SMOKE").is_some() {
+    if nic_vtd || nic_amd || nic_desktop || env::var_os("CARGO_FEATURE_VIRTIO_NET_LINK_SMOKE").is_some() {
         println!("cargo::rustc-cfg=net_link");
     }
     // The VT-d translation proof (ADR-0395): one driver behind the unit.
     println!("cargo::rustc-check-cfg=cfg(vtd_driver_proof)");
-    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || nic_vtd || audio_vtd || audio_desktop {
+    if env::var_os("CARGO_FEATURE_NVME_IOMMU_SMOKE").is_some() || env::var_os("CARGO_FEATURE_AHCI_IOMMU_SMOKE").is_some() || usb_vtd || nic_vtd || nic_desktop || audio_vtd || audio_desktop {
         println!("cargo::rustc-cfg=vtd_driver_proof");
     }
     // The AMD-Vi translation proof (ADR-0399): one driver behind the unit,
