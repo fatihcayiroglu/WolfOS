@@ -22,7 +22,7 @@ INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_d
 SHUTDOWN = [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}]
 
 
-FILES_LINE = "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=240"
+FILES_LINE = "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=4092"
 README = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
 TODAY = seeded_size(WOLF_FILES_SOURCE.read_text(), "notes/today.txt")
 
@@ -714,7 +714,7 @@ class TaskbarEvidenceTests(unittest.TestCase):
     def test_the_wolffs_volume_line_is_required_before_ready(self):
         self.assertIn("poweroff", validate(log(), SHUTDOWN, 0))
         for bad in (None, FILES_LINE.replace("files=4", "files=3"), FILES_LINE.replace("generation=8", "generation=1"),
-                    FILES_LINE.replace("storage=ram", "storage=disk"), FILES_LINE.replace("free_kib=240", "free_kib=0"),
+                    FILES_LINE.replace("storage=ram", "storage=disk"), FILES_LINE.replace("free_kib=4092", "free_kib=0"), FILES_LINE.replace("free_kib=4092", "free_kib=240"),
                     "WOLFOS_DESKTOP_FILES volume=none reason=geometry"):
             with self.assertRaises(ValueError, msg=bad):
                 validate(log(files_line=bad), SHUTDOWN, 0)

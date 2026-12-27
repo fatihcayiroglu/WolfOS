@@ -12,7 +12,7 @@ READY = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 m
 def first():
     return [
         FOUND, "WOLFOS_DISK_NOT_MOUNTED reason=Fs(NotFormatted)",
-        "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=240",
+        "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=4092",
         "WOLFOS_DESKTOP_COMMAND name=layout_us", "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=disk_format", "WOLFOS_DESKTOP_STORAGE storage=disk formatted=1",
         "WOLFOS_DESKTOP_FILES_CHANGED files=0 generation_advanced=0",

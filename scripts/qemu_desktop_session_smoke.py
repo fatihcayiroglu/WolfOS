@@ -662,7 +662,7 @@ def check_files_line(rows: list[str], ready_at: int) -> tuple[int, int, int]:
     if not match or at > ready_at:
         raise ValueError(f"bad or late WolfFS volume line: {row}")
     generation, files, free = (int(v) for v in match.groups())
-    if generation < 2 or files != 4 or not 0 < free < 256:
+    if generation < 2 or files != 4 or not 4000 < free < 4096:
         raise ValueError(f"unexpected WolfFS volume: {row}")
     return generation, files, free
 
