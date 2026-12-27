@@ -41,6 +41,7 @@ pub mod display_multi_connector;
 pub mod display_viewport;
 pub mod paint;
 pub mod bidi;
+pub mod fit;
 pub mod font;
 pub mod ot_layout;
 pub mod shape;

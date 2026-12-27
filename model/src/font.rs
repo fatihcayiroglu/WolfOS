@@ -6,6 +6,8 @@
 //! missing glyph, or none, but never more than that. Numbers are whole; the
 //! kernel has no floating point.
 
+use crate::fit::Fit;
+
 /// Big-endian numbers at a place in a table.
 #[derive(Clone, Copy, Debug)]
 pub struct Data<'a>(pub &'a [u8]);
@@ -53,7 +55,7 @@ pub struct Font<'a> {
     glyf: Data<'a>,
     hmtx: Data<'a>,
     metrics: u16,
-    glyphs: u16,
+    pub(crate) glyphs: u16,
     /// Units to an em.
     pub units: u16,
     pub gdef: Data<'a>,
@@ -412,7 +414,7 @@ impl Points<'_> {
 }
 
 /// 256ths of a pixel.
-const FINE: i32 = 256;
+pub(crate) const FINE: i32 = 256;
 
 /// Where and how large a glyph is drawn: pixels are `of` over `per` units
 /// across and down, and the mask's top left pixel is `left`, `top` from the
@@ -425,22 +427,16 @@ pub struct Scale {
     pub per: u32,
     /// 256ths of a pixel to the right.
     pub shift: u8,
+    /// How strokes are fitted to pixels: `fit::ACROSS`, `fit::DOWN` and
+    /// `fit::JOINS`.
+    pub fit: u8,
 }
 
 impl Scale {
-    fn fine(self, (x, y): (i32, i32)) -> (i32, i32) {
+    pub(crate) fn fine(self, (x, y): (i32, i32)) -> (i32, i32) {
         let by = |v: i32, n: u32| (i64::from(v) * i64::from(n) * i64::from(FINE)).div_euclid(i64::from(self.per.max(1)))
             .clamp(-(1 << 24), 1 << 24) as i32;
         (by(x, self.across) + i32::from(self.shift), -by(y, self.down))
-    }
-
-    /// The pixels a glyph with these bounds touches: left, top, width and
-    /// height, from its origin.
-    pub fn pixels(self, bounds: [i16; 4]) -> (i32, i32, u32, u32) {
-        let (x0, y1) = self.fine((bounds[0].into(), bounds[1].into()));
-        let (x1, y0) = self.fine((bounds[2].into(), bounds[3].into()));
-        let (left, top) = (x0.div_euclid(FINE), y0.div_euclid(FINE));
-        ((left), (top), ((x1 + FINE - 1).div_euclid(FINE) - left).max(1) as u32, ((y1 + FINE - 1).div_euclid(FINE) - top).max(1) as u32)
     }
 }
 
@@ -452,7 +448,7 @@ pub struct Filler<'a> {
     height: usize,
     left: i32,
     top: i32,
-    scale: Scale,
+    fit: Fit,
     at: (i32, i32),
     start: (i32, i32),
 }
@@ -465,14 +461,14 @@ pub const fn cells(width: u32, height: u32) -> usize {
 impl<'a> Filler<'a> {
     /// None unless `cells` holds the mask at `left`, `top` of `width` x
     /// `height` pixels.
-    pub fn new(cells: &'a mut [i32], (left, top, width, height): (i32, i32, u32, u32), scale: Scale) -> Option<Self> {
+    pub fn new(cells: &'a mut [i32], (left, top, width, height): (i32, i32, u32, u32), fit: Fit) -> Option<Self> {
         let cells = cells.get_mut(..self::cells(width, height))?;
         cells.fill(0);
-        Some(Self { cells, width: width as usize, height: height as usize, left, top, scale, at: (0, 0), start: (0, 0) })
+        Some(Self { cells, width: width as usize, height: height as usize, left, top, fit, at: (0, 0), start: (0, 0) })
     }
 
     fn place(&self, point: (i32, i32)) -> (i32, i32) {
-        let (x, y) = self.scale.fine(point);
+        let (x, y) = self.fit.fine(point);
         (x - self.left * FINE, y - self.top * FINE)
     }
 
@@ -580,10 +576,10 @@ pub mod tests {
     }
 
     fn mask(font: &Font<'_>, glyph: u16, size: u32) -> (u32, Vec<u8>) {
-        let scale = Scale { across: size, down: size, per: font.units.into(), shift: 0 };
-        let area = scale.pixels(font.bounds(glyph).unwrap());
+        let scale = Scale { across: size, down: size, per: font.units.into(), shift: 0, fit: 0 };
+        let area = Fit::none(scale).pixels(font.bounds(glyph).unwrap());
         let mut room = vec![0; cells(area.2, area.3)];
-        let mut filler = Filler::new(&mut room, area, scale).unwrap();
+        let mut filler = Filler::new(&mut room, area, Fit::none(scale)).unwrap();
         font.draw(glyph, &mut filler).unwrap();
         let mut mask = vec![0; (area.2 * area.3) as usize];
         filler.finish(&mut mask);
@@ -607,11 +603,11 @@ pub mod tests {
 
     #[test]
     fn a_box_covers_its_pixels_exactly() {
-        let scale = Scale { across: 1, down: 1, per: 4, shift: 0 };
+        let scale = Scale { across: 1, down: 1, per: 4, shift: 0, fit: 0 };
         let mut room = vec![0; cells(4, 3)];
         // Two and a half pixels wide from the first's middle, two tall; then
         // a hole of one pixel, the other way around.
-        let mut filler = Filler::new(&mut room, (0, -2, 4, 3), scale).unwrap();
+        let mut filler = Filler::new(&mut room, (0, -2, 4, 3), Fit::none(scale)).unwrap();
         for (contour, way) in [([(2, 0), (12, 0), (12, 8), (2, 8)], 1), ([(4, 4), (4, 8), (8, 8), (8, 4)], 1)] {
             let _: i32 = way;
             filler.begin(contour[0]);
@@ -674,11 +670,11 @@ pub mod tests {
                 font.glyph(char::from_u32(random(0x3000) as u32).unwrap());
                 font.advance(glyph);
                 if let Some(bounds) = font.bounds(glyph) {
-                    let scale = Scale { across: 9, down: 9, per: font.units.into(), shift: 0 };
-                    let area = scale.pixels(bounds);
+                    let scale = Scale { across: 9, down: 9, per: font.units.into(), shift: 0, fit: 0 };
+                    let area = Fit::none(scale).pixels(bounds);
                     let area = (area.0, area.1, area.2.min(64), area.3.min(64));
                     let mut room = vec![0; cells(area.2, area.3)];
-                    let mut filler = Filler::new(&mut room, area, scale).unwrap();
+                    let mut filler = Filler::new(&mut room, area, Fit::none(scale)).unwrap();
                     let _ = font.draw(glyph, &mut filler);
                 }
             }

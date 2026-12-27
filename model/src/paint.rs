@@ -10,6 +10,7 @@
 //! drawn point by point; at any other size the points become the joints of
 //! strokes, whose edges are smoothed ([`Glyphs`]). Whole numbers only.
 
+use crate::fit::Fit;
 use crate::font::{Filler, Font, Scale};
 use crate::typeset::Typesetter;
 use crate::display_viewport::{Area, Viewport};
@@ -460,29 +461,21 @@ impl<'a, 'g> Painter<'a, 'g> {
     }
 
     /// Draw a glyph's outline, its origin at `x` (in 256ths of a pixel) and
-    /// `y`, only in the rows from `rows.0` to before `rows.1`.
+    /// `y`, only in the rows from `rows.0` to before `rows.1`. `area` is
+    /// what [`Fit::pixels`] says of it.
     pub(crate) fn outline_glyph(
-        &mut self, font: (u8, &Font<'_>), glyph: u16, scale: Scale, (x, y): (i32, i32), rows: (i32, i32),
+        &mut self, font: (u8, &Font<'_>), glyph: u16, scale: Scale, area: (i32, i32, u32, u32), (x, y): (i32, i32), rows: (i32, i32),
         cells: &mut [i32], colour: u32,
     ) {
-        let Some(bounds) = font.1.bounds(glyph) else { return };
-        // On a quarter of a pixel, so that joined letters meet.
-        let x = x + 32;
-        let scale = Scale { shift: (x.rem_euclid(256) / 64 * 64) as u8, ..scale };
-        let area = scale.pixels(bounds);
         let (left, top) = (x.div_euclid(256) + area.0, y + area.1);
         let part = Span { x0: left, y0: top.max(rows.0), x1: left + area.2 as i32, y1: (top + area.3 as i32).min(rows.1) }.within(self.clip);
-        if part.empty() || area.2 as usize * area.3 as usize > SAMPLES.min(self.glyphs.pool.len()) || area.2.max(area.3) > 1 << 12 {
+        if part.empty() || area.2.max(area.3) > 1 << 12 || area.2 as usize * area.3 as usize > SAMPLES.min(self.glyphs.pool.len()) {
             return;
         }
-        let key = Key {
-            points: u128::from(glyph) << 80 | u128::from(scale.across) << 48 | u128::from(scale.down) << 16 | u128::from(scale.shift),
-            shape: (0xff, font.0, 0),
-            size: (area.2 as u16, area.3 as u16),
-        };
+        let key = Key { points: glyph_key(glyph, scale), shape: (0xff, font.0, 0), size: (area.2 as u16, area.3 as u16) };
         let made = self.glyphs.kept(key, |_, mask| {
             mask.fill(0);
-            if let Some(mut filler) = Filler::new(cells, area, scale) {
+            if let Some(mut filler) = Filler::new(cells, area, Fit::new(font.1, glyph, scale)) {
                 // A damaged outline shows as far as it goes.
                 let _ = font.1.draw(glyph, &mut filler);
                 filler.finish(mask);
@@ -529,6 +522,11 @@ impl<'a, 'g> Painter<'a, 'g> {
             }
         }
     }
+}
+
+/// What tells a glyph of a font at a scale from others.
+pub(crate) fn glyph_key(glyph: u16, scale: Scale) -> u128 {
+    u128::from(glyph) << 80 | u128::from(scale.across) << 48 | u128::from(scale.down) << 16 | u128::from(scale.fit) << 8 | u128::from(scale.shift)
 }
 
 /// Draw the `part` of a mask at (`left`, `top`), `width` pixels wide, that a

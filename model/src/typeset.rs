@@ -8,9 +8,10 @@
 //! own keep it; the caller draws those.
 
 use crate::bidi::{self, Base, REMOVED, Unit};
+use crate::fit::{self, Fit};
 use crate::font::{Font, Scale, cells};
 use crate::ot_layout::{MOST, Run};
-use crate::paint::{Painter, SAMPLES};
+use crate::paint::{Painter, SAMPLES, glyph_key};
 use crate::shape::shape;
 use crate::unicode_text::{Script, bidi_class, mirrored, script};
 
@@ -51,6 +52,12 @@ const NOTHING: Piece = Piece {
     first: 0, count: 0, cells: 0, plain: false, font: NO_FONT, script: Script::Common, fg: 0, bg: 0, underlined: false, x: 0, width: 0,
 };
 
+/// Glyphs whose size in pixels is remembered.
+const KNOWN: usize = 1024;
+
+/// The pixels a glyph touches: left, top, width and height.
+type Touched = (i32, i32, u32, u32);
+
 /// The fonts and the room to set a line with them.
 pub struct Typesetter {
     fonts: [Option<Font<'static>>; FONTS],
@@ -60,6 +67,8 @@ pub struct Typesetter {
     /// The word's glyphs' clusters: the piece each character is of.
     of: [u16; WORD],
     cells: [i32; SAMPLES + 1024],
+    /// Sizes of glyphs, by a font and [`glyph_key`].
+    known: [(u8, u128, Touched); KNOWN],
     text: [char; CHARS],
     chars: usize,
     pieces: [Piece; PIECES],
@@ -98,6 +107,7 @@ impl Typesetter {
             word: ['\0'; WORD],
             of: [0; WORD],
             cells: [0; SAMPLES + 1024],
+            known: [(NO_FONT, 0, (0, 0, 0, 0)); KNOWN],
             text: ['\0'; CHARS],
             chars: 0,
             pieces: [NOTHING; PIECES],
@@ -115,6 +125,7 @@ impl Typesetter {
     pub fn load(&mut self, file: &'static [u8]) -> usize {
         self.fonts = [None; FONTS];
         self.by_script = [NO_FONT; 26];
+        self.known.fill((NO_FONT, 0, (0, 0, 0, 0)));
         let mut count = 0;
         for font in (0..crate::font::count(file)).filter_map(|n| Font::new(file, n)).take(FONTS) {
             self.fonts[count] = Some(font);
@@ -375,24 +386,69 @@ impl Typesetter {
         if !painter.shows(rows.0, rows.1) {
             return;
         }
-        let scale = Scale {
+        let joins = joined(piece.script);
+        let mut scale = Scale {
             across: (i64::from(em) * i64::from(unit) * i64::from(across) / i64::from(natural)) as u32,
             down: down * unit as u32,
             per: u32::from(font.units) * 2560,
             shift: 0,
+            fit: if joins { fit::DOWN | fit::ACROSS | fit::JOINS } else { fit::DOWN | fit::ACROSS },
         };
+        let up = |dy: i16, scale: Scale| (i64::from(dy) * i64::from(scale.down) + i64::from(scale.per) / 2).div_euclid(i64::from(scale.per)) as i32;
+        let mut line = row + (baseline * unit + 1280) / 2560;
+        // Whole pixels may take a little more room than there is: the word
+        // moves by some, or gets a little lower.
+        for _ in 0..4 {
+            let (mut top, mut bottom) = (i32::MAX, i32::MIN);
+            for n in 0..self.run.len() {
+                let glyph = self.run[n];
+                if font.bounds(glyph.glyph).is_some() {
+                    let area = self.touched(piece.font, &font, glyph.glyph, scale);
+                    (top, bottom) = (top.min(area.1 - up(glyph.dy, scale)), bottom.max(area.1 + area.3 as i32 - up(glyph.dy, scale)));
+                }
+            }
+            if top > bottom {
+                return;
+            }
+            line = line.min(rows.1 - bottom).max(rows.0 - top);
+            if bottom - top <= rows.1 - rows.0 {
+                break;
+            }
+            scale.down = (u64::from(scale.down) * (rows.1 - rows.0).max(1) as u64 / (bottom - top) as u64) as u32;
+        }
         let fine = |v: i32| (i64::from(v) * i64::from(scale.across) * 256 / i64::from(scale.per)) as i32;
         let origin = origin + (room * unit - fine(natural)) / 2;
-        let line = row + (baseline * unit + 1280) / 2560;
         let mut pen = 0;
-        for glyph in self.run.iter() {
-            let up = (i64::from(glyph.dy) * i64::from(scale.down) + i64::from(scale.per) / 2).div_euclid(i64::from(scale.per)) as i32;
+        for n in 0..self.run.len() {
+            let glyph = self.run[n];
+            let at = origin + fine(pen + i32::from(glyph.dx));
+            pen += i32::from(glyph.advance);
+            if font.bounds(glyph.glyph).is_none() {
+                continue;
+            }
+            // On a quarter of a pixel, so that joined letters meet, or on
+            // a whole one, as their strokes are.
+            let step = if joins { 64 } else { 256 };
+            let at = (at + step / 2).div_euclid(step) * step;
+            let scale = Scale { shift: at.rem_euclid(256) as u8, ..scale };
+            let area = self.touched(piece.font, &font, glyph.glyph, scale);
             let colour = self.pieces[usize::from(self.of[usize::from(glyph.cluster).min(chars - 1)])].fg;
             painter.outline_glyph(
-                (piece.font, &font), glyph.glyph, scale, (origin + fine(pen + i32::from(glyph.dx)), line - up), rows, &mut self.cells, colour,
+                (piece.font, &font), glyph.glyph, scale, area, (at, line - up(glyph.dy, scale)), rows, &mut self.cells, colour,
             );
-            pen += i32::from(glyph.advance);
         }
+    }
+
+    /// The pixels a glyph that has an outline touches.
+    fn touched(&mut self, n: u8, font: &Font<'_>, glyph: u16, scale: Scale) -> Touched {
+        let key = glyph_key(glyph, scale);
+        let mixed = (key ^ key >> 64) as u64 ^ u64::from(n) << 56;
+        let slot = &mut self.known[(mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize % KNOWN];
+        if (slot.0, slot.1) != (n, key) {
+            let area = font.bounds(glyph).map_or((0, 0, 1, 1), |bounds| Fit::new(font, glyph, scale).pixels(bounds));
+            *slot = (n, key, area);
+        }
+        slot.2
     }
 
     /// Make a word's clusters share its cells without gaps: those that came
@@ -522,7 +578,7 @@ mod tests {
     #[test]
     fn lines_look_the_same_in_tiles_of_any_size() {
         let mut setter = setter();
-        for percent in [75, 100, 125, 175, 200, 400] {
+        for percent in [75, 100, 125, 150, 175, 200, 250, 300, 400] {
             let whole = lines(&mut setter, &SAMPLE, percent, 60, (4096, 4096));
             picture(&format!("type{percent}"), &whole);
             let lit = whole.1.iter().filter(|&&p| p != GROUND).count();
@@ -610,12 +666,14 @@ mod tests {
             let mut glyphs = Glyphs::new(vec![None; SLOTS].leak(), vec![0; SAMPLES].leak(), vec![0; POOL].leak());
             let mut painter = Painter::new(&mut pixels, map, Area { x: 0, y: 0, width: 200, height: 20 }, &mut glyphs).unwrap();
             painter.enter(0, 0, 100, 10);
+            painter.clear(GROUND);
             setter.draw(&mut painter, 0, 0, |_, _, _, _| {});
             let (x, width) = setter.place(n).unwrap();
             assert!(width >= 2 && x >= 0, "{text} {x} {width}");
-            for (at, &pixel) in pixels[..200].iter().enumerate() {
+            for at in 0..200 {
                 let inside = (2 * x..2 * (x + width)).contains(&(at as i32));
-                assert_eq!(pixel == 0xff00_ff00, inside, "{text} {at}");
+                let has = |ground: u32| pixels.iter().skip(at).step_by(200).any(|&pixel| pixel == ground);
+                assert_eq!((has(0xff00_ff00), has(GROUND)), (inside, !inside), "{text} {at}");
             }
             assert!((0..count).map(|k| setter.place(k).unwrap().1).sum::<i32>() <= 5 * 12);
         }
