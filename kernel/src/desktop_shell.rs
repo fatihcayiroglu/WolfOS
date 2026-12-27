@@ -22,6 +22,7 @@ mod shell_command;
 use crate::shell_command;
 use shell_command::Command;
 use wolfos_model::screen_modes;
+use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::system_disk::Slot;
@@ -36,7 +37,7 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
@@ -59,8 +60,8 @@ pub struct Facts {
     pub total_frames: usize,
     pub metadata_frames: usize,
     pub allocated_frames: usize,
-    /// The interface scale in use, in percent; 0 follows the screen.
-    pub scale: u16,
+    /// How the screens stand, and their interface scales (ADR-0455).
+    pub setup: Setup,
     /// What each screen shows and could show (ADR-0436).
     pub screens: [screen_modes::Info; screen_modes::SCREENS],
     /// Seconds since 1970 in UTC, if the machine has a clock.
@@ -99,6 +100,8 @@ pub enum Action {
     Layout(KeyLayout),
     /// Show the interface at this scale, in percent; 0 follows the screen.
     Scale(u16),
+    /// Have the screens stand like this.
+    Setup(Setup),
     /// Try this size on a screen; none switches the second one off.
     Resolution(usize, Option<(u32, u32)>),
     /// Show times this many minutes east of UTC.
@@ -110,19 +113,42 @@ pub enum Action {
     Wait,
 }
 
+/// The screen a command names with its number first, and the rest; without a
+/// number, none.
+fn screen_named(wanted: &[u8]) -> (Option<usize>, &[u8]) {
+    match wanted {
+        [digit @ b'1'..=b'2', rest @ ..] if rest.first().is_none_or(|&b| b == b' ') => (Some(usize::from(digit - b'1')), trim(rest)),
+        all => (None, all),
+    }
+}
+
 /// `scale`: what fits this screen, and the one in use; `scale auto` or
-/// `scale 150` asks the desktop for it (ADR-0432).
+/// `scale 150` asks the desktop for it (ADR-0432), on both screens, and
+/// `scale 2 150` on one.
 fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.ran = Some("scale");
-    let density = (|| display_viewport::density(facts.screens[0].size?, facts.screens[0].millimetres?))();
-    let fits = |percent| Viewport::chosen(facts.width, facts.height, percent, density);
+    let (named, wanted) = screen_named(wanted);
+    let screen = named.unwrap_or(0);
+    let info = facts.screens[screen];
+    let density = (|| display_viewport::density(info.size?, info.millimetres?))();
+    let size = if screen == 0 { Some((facts.width, facts.height)) } else { info.size.map(|(w, h)| (w.into(), h.into())) };
+    let Some(size) = size else { return reply.put(b"no second screen\r\n") };
+    let (width, height) = facts.setup.turns[screen].facing(size);
+    let fits = |percent| Viewport::chosen(width, height, percent, density);
     let percent = match wanted.strip_suffix(b"%").unwrap_or(wanted) {
         b"auto" => Some(display_viewport::AUTO),
         text => core::str::from_utf8(text).ok().and_then(|t| t.parse().ok()).filter(|&p| p != display_viewport::AUTO),
     };
-    if let Some(view) = percent.and_then(fits) {
+    if let Some((percent, view)) = percent.and_then(|percent| Some((percent, fits(percent)?))) {
         let (width, height) = view.logical_size();
-        reply.action = Action::Scale(percent.unwrap_or(display_viewport::AUTO));
+        reply.action = match named {
+            None => Action::Scale(percent),
+            Some(screen) => {
+                let mut setup = facts.setup;
+                setup.scales[screen] = percent;
+                Action::Setup(setup)
+            }
+        };
         reply.put(b"interface: ");
         reply.number(width.into());
         reply.put(b"x");
@@ -137,12 +163,68 @@ fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         }
     }
     reply.put(b"\r\nnow ");
-    if facts.scale == display_viewport::AUTO {
+    if facts.setup.scales[screen] == display_viewport::AUTO {
         reply.put(b"auto\r\n");
     } else {
-        reply.number(facts.scale.into());
+        reply.number(facts.setup.scales[screen].into());
         reply.put(b"%\r\n");
     }
+}
+
+/// `screens`: what the screens are and how they stand (ADR-0455);
+/// `screens turn 2 90`, `screens second left`, `screens primary 2` and
+/// `screens text 150` change it.
+fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("screens");
+    let (word, rest) = wanted.iter().position(|&b| b == b' ').map_or((wanted, &b""[..]), |at| (&wanted[..at], trim(&wanted[at..])));
+    let mut setup = facts.setup;
+    let changed = match word {
+        b"turn" => {
+            let (screen, turn) = screen_named(rest);
+            Turn::find(turn).map(|turn| setup.turns[screen.unwrap_or(0)] = turn)
+        }
+        b"second" => Place::find(rest).map(|place| setup.place = place),
+        b"primary" => match screen_named(rest) {
+            (Some(screen), b"") => Some(setup.primary = screen as u8),
+            _ => None,
+        },
+        b"text" => LETTERS.into_iter()
+            .find(|size| core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).is_ok_and(|text| text.parse() == Ok(*size)))
+            .map(|size| setup.letters = size),
+        _ => None,
+    };
+    if changed.is_some() {
+        reply.action = Action::Setup(setup);
+        return;
+    }
+    for (n, info) in facts.screens.into_iter().enumerate() {
+        reply.put(b"screen ");
+        reply.number(n as u64 + 1);
+        reply.put(b"  ");
+        let mut text = [0u8; 11];
+        let Some(size) = info.size else {
+            reply.put(if info.offered != 0 { b"off\r\n" } else { b"none\r\n" });
+            continue;
+        };
+        reply.put(screen_modes::text(size, &mut text));
+        if let Some((across, down)) = info.millimetres {
+            reply.put(b"  ");
+            reply.number(across.into());
+            reply.put(b"x");
+            reply.number(down.into());
+            reply.put(b" mm");
+        }
+        reply.put(b"  turn ");
+        reply.put(facts.setup.turns[n].name().as_bytes());
+        reply.put(b"\r\n");
+    }
+    reply.put(b"second screen: ");
+    reply.put(facts.setup.place.name().as_bytes());
+    reply.put(b", primary: ");
+    reply.number(u64::from(facts.setup.primary) + 1);
+    reply.put(b", text ");
+    reply.number(facts.setup.letters.into());
+    reply.put(b"%\r\nscreens turn [1|2] 0|90|180|270\r\nscreens second right|left|above|below|mirror\r\nscreens primary 1|2, screens text 100|150|200\r\n");
 }
 
 /// `resolution`: what each screen shows and can show; `resolution 1280x720`
@@ -2139,6 +2221,11 @@ impl Shell {
             {
                 return date_command(trim(rest), facts, reply);
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"screens")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return screens_command(trim(rest), facts, reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"resolution")
                 && (rest.is_empty() || rest[0] == b' ')
             {
@@ -2201,7 +2288,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  screenshot (or the Print Screen key)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, date, date zone +HH:MM\r\n  screenshot (or the Print Screen key)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2374,7 +2461,7 @@ mod tests {
             total_frames: 131_072,
             metadata_frames: 4,
             allocated_frames: 1_020,
-            scale: 0,
+            setup: Setup::PLAIN,
             screens: Default::default(),
             unix: Some(1_798_398_309),
             zone: 180,
@@ -3065,6 +3152,39 @@ mod tests {
         let reply = shell.input_with(b"date\r", || Facts { unix: None, ..facts() }, &mut NoVolume, &mut Fake::new());
         assert!(text(&reply).contains("no clock"), "{}", text(&reply));
         assert_eq!(typed(&mut shell, b"dates\r").ran, Some("unknown"));
+    }
+
+    #[test]
+    fn screens_say_how_they_stand_and_ask_for_a_change() {
+        let on = screen_modes::Info { size: Some((1280, 800)), offered: 0b111, millimetres: Some((300, 190)) };
+        let both = Facts { screens: [on, screen_modes::Info { millimetres: None, ..on }], ..facts() };
+        let ask = |line: &[u8]| {
+            let mut reply = Reply::new();
+            screens_command(line, both, &mut reply);
+            (reply.action, text(&reply).to_string())
+        };
+        let (action, shown) = ask(b"");
+        assert_eq!(action, Action::None);
+        assert!(shown.starts_with("screen 1  1280x800  300x190 mm  turn 0\r\nscreen 2  1280x800  turn 0\r\nsecond screen: right, primary: 1, text 100%\r\n"), "{shown}");
+        for (line, want) in [
+            (&b"turn 90"[..], Setup { turns: [Turn::Quarter, Turn::None], ..Setup::PLAIN }),
+            (b"turn 2 270", Setup { turns: [Turn::None, Turn::ThreeQuarters], ..Setup::PLAIN }),
+            (b"second mirror", Setup { place: Place::Mirror, ..Setup::PLAIN }),
+            (b"primary 2", Setup { primary: 1, ..Setup::PLAIN }),
+            (b"text 150%", Setup { letters: 150, ..Setup::PLAIN }),
+        ] {
+            assert_eq!(ask(line), (Action::Setup(want), String::new()));
+        }
+        for bad in [&b"turn 45"[..], b"turn 3 90", b"second behind", b"primary 0", b"primary 1 2", b"text 110", b"text", b"off"] {
+            assert_eq!(ask(bad).0, Action::None);
+        }
+        // One screen's own scale.
+        let mut reply = Reply::new();
+        scale_command(b"2 150", both, &mut reply);
+        assert_eq!(reply.action, Action::Setup(Setup { scales: [0, 150], ..Setup::PLAIN }));
+        let mut reply = Reply::new();
+        scale_command(b"2 150", facts(), &mut reply);
+        assert_eq!((reply.action, text(&reply)), (Action::None, "no second screen\r\n"));
     }
 
     #[test]

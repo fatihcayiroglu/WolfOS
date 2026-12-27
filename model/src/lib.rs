@@ -53,7 +53,9 @@ pub mod typeset;
 pub mod unicode_tables;
 pub mod words;
 pub mod unicode_text;
+pub mod display_scale;
 pub mod screen_modes;
+pub mod screen_setup;
 
 // VirtIO-GPU wire and completion contracts, and the desktop presentation
 // model with its damage, surface and scene parts.

@@ -1,0 +1,297 @@
+//! How the desktop's screens stand together (ADR-0455): each one's interface
+//! scale and turn, where the second is, which has the bars, and whether both
+//! show the same. The user's choices, what they make of the screens there
+//! are, and how they are written in `settings.conf`.
+
+use crate::display_layout::{Arrangement, Layout};
+use crate::display_viewport::{AUTO, SCALES};
+use crate::screen_modes::SCREENS;
+
+/// How far a screen stands turned, clockwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turn {
+    #[default]
+    None,
+    Quarter,
+    Half,
+    ThreeQuarters,
+}
+
+pub const TURNS: [(Turn, &str); 4] = [(Turn::None, "0"), (Turn::Quarter, "90"), (Turn::Half, "180"), (Turn::ThreeQuarters, "270")];
+
+/// Where a turned picture's pixels go in a screen's memory: the first, and
+/// how far the next one across and the next one down are from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Steps {
+    pub start: usize,
+    pub across: isize,
+    pub down: isize,
+}
+
+impl Turn {
+    /// A size as it stands turned.
+    pub fn facing<T>(self, (width, height): (T, T)) -> (T, T) {
+        match self {
+            Self::None | Self::Half => (width, height),
+            Self::Quarter | Self::ThreeQuarters => (height, width),
+        }
+    }
+
+    /// For a screen of `width` x `height` pixels, `stride` from row to row,
+    /// and a picture whose corner is at `inset` of the turned screen.
+    pub fn steps(self, (width, height): (u32, u32), stride: usize, inset: (u32, u32)) -> Steps {
+        let (last, below) = (width as usize - 1, (height as usize - 1) * stride);
+        let row = stride as isize;
+        let (start, across, down) = match self {
+            Self::None => (0, 1, row),
+            Self::Quarter => (last, row, -1),
+            Self::Half => (below + last, -1, -row),
+            Self::ThreeQuarters => (below, -row, 1),
+        };
+        let start = start as isize + inset.0 as isize * across + inset.1 as isize * down;
+        Steps { start: start as usize, across, down }
+    }
+
+    pub fn name(self) -> &'static str {
+        TURNS[self as usize].1
+    }
+
+    pub fn find(name: &[u8]) -> Option<Self> {
+        TURNS.iter().find(|(_, own)| own.as_bytes() == name).map(|&(turn, _)| turn)
+    }
+
+    pub fn step(self, step: i8) -> Self {
+        TURNS[(self as isize + isize::from(step)).rem_euclid(4) as usize].0
+    }
+}
+
+/// Where the second screen is, seen from the first, or that it shows the
+/// same desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    #[default]
+    Right,
+    Left,
+    Above,
+    Below,
+    Mirror,
+}
+
+pub const PLACES: [(Place, &str); 5] =
+    [(Place::Right, "right"), (Place::Left, "left"), (Place::Above, "above"), (Place::Below, "below"), (Place::Mirror, "mirror")];
+
+impl Place {
+    pub fn name(self) -> &'static str {
+        PLACES[self as usize].1
+    }
+
+    pub fn find(name: &[u8]) -> Option<Self> {
+        PLACES.iter().find(|(_, own)| own.as_bytes() == name).map(|&(place, _)| place)
+    }
+
+    pub fn step(self, step: i8) -> Self {
+        PLACES[(self as isize + isize::from(step)).rem_euclid(PLACES.len() as isize) as usize].0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setup {
+    /// Percent, or `AUTO`.
+    pub scales: [u16; SCREENS],
+    pub turns: [Turn; SCREENS],
+    pub place: Place,
+    /// The screen with the bars, where there is one.
+    pub primary: u8,
+    /// How large text windows write, in percent: one of `LETTERS`.
+    pub letters: u16,
+}
+
+/// The sizes text windows offer: those whose cells are whole units.
+pub const LETTERS: [u16; 3] = [100, 150, 200];
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self::PLAIN
+    }
+}
+
+impl Setup {
+    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: 100 };
+
+    /// The primary among the screens that are on, and where each one that
+    /// shows desktop of its own is, given how large a canvas each shows.
+    /// Mirrored, only the primary does.
+    pub fn arrange(&self, canvases: [Option<(u32, u32)>; SCREENS]) -> Option<(u8, Layout)> {
+        let primary = Some(usize::from(self.primary)).filter(|&n| canvases.get(n).is_some_and(Option::is_some))
+            .or_else(|| canvases.iter().position(Option::is_some))?;
+        let mut layout = Layout::new(Arrangement::Extended);
+        let mut attach = |n: usize| {
+            let (w, h) = canvases[n]?;
+            layout.attach(n as u8, w, h).ok()
+        };
+        if self.place == Place::Mirror {
+            attach(primary)?;
+            return Some((primary as u8, layout));
+        }
+        // The one above or to the left begins the canvas.
+        let flipped = matches!(self.place, Place::Left | Place::Above);
+        for n in if flipped { [1, 0] } else { [0, 1] } {
+            attach(n);
+        }
+        if let ([Some(first), Some(second)], Place::Above | Place::Below) = (canvases, self.place) {
+            let (moved, over) = if flipped { (0, second) } else { (1, first) };
+            layout.place(moved, 0, over.1 as i32).ok()?;
+        }
+        layout.set_primary(primary as u8).ok()?;
+        Some((primary as u8, layout))
+    }
+
+    /// The lines of `settings.conf` for what differs from the plain setup.
+    /// The first scale stands for both unless the second has its own.
+    pub fn store(&self, out: &mut impl FnMut(&[u8])) {
+        let number = |value: u16| [100, 10, 1].map(|place| b'0' + (value / place % 10) as u8);
+        if self.scales != [AUTO; SCREENS] {
+            out(b"scale=");
+            out(&number(self.scales[0]));
+            out(b"\n");
+        }
+        if self.scales[1] != self.scales[0] {
+            out(b"scale2=");
+            out(&number(self.scales[1]));
+            out(b"\n");
+        }
+        for (turn, name) in self.turns.into_iter().zip([&b"turn="[..], b"turn2="]) {
+            if turn != Turn::None {
+                out(name);
+                out(turn.name().as_bytes());
+                out(b"\n");
+            }
+        }
+        if self.place != Place::Right {
+            out(b"second=");
+            out(self.place.name().as_bytes());
+            out(b"\n");
+        }
+        if self.primary != 0 {
+            out(b"primary=");
+            out(&[b'1' + self.primary, b'\n']);
+        }
+        if self.letters != LETTERS[0] {
+            out(b"text=");
+            out(&number(self.letters));
+            out(b"\n");
+        }
+    }
+
+    /// Take a line of `settings.conf`. False if it is none of these or not a
+    /// value the desktop offers; nothing changes then.
+    pub fn load(&mut self, name: &[u8], value: &[u8]) -> bool {
+        let number = || {
+            let digits = (1..=3).contains(&value.len()) && value.iter().all(u8::is_ascii_digit);
+            digits.then(|| value.iter().fold(0, |n, b| n * 10 + u16::from(b - b'0')))
+        };
+        let scale = || number().filter(|v| SCALES.contains(v));
+        let done = match name {
+            b"scale" => scale().map(|scale| self.scales = [scale; SCREENS]),
+            b"scale2" => scale().map(|scale| self.scales[1] = scale),
+            b"text" => number().filter(|v| LETTERS.contains(v)).map(|v| self.letters = v),
+            b"turn" => Turn::find(value).map(|turn| self.turns[0] = turn),
+            b"turn2" => Turn::find(value).map(|turn| self.turns[1] = turn),
+            b"second" => Place::find(value).map(|place| self.place = place),
+            b"primary" => match value {
+                [digit @ b'1'..=b'2'] => Some(self.primary = digit - b'1'),
+                _ => None,
+            },
+            _ => None,
+        };
+        done.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pixel_of_a_turned_picture_has_its_place() {
+        // 3x2 pixels in rows of 4; the picture says which goes where.
+        for (turn, want) in [
+            (Turn::None, [[0, 1, 2], [3, 4, 5]]),
+            // Standing on its right side, the picture's top is at the left.
+            (Turn::Quarter, [[4, 2, 0], [5, 3, 1]]),
+            (Turn::Half, [[5, 4, 3], [2, 1, 0]]),
+            (Turn::ThreeQuarters, [[1, 3, 5], [0, 2, 4]]),
+        ] {
+            let (width, height) = turn.facing((3, 2));
+            let mut memory = [9; 8];
+            let steps = turn.steps((3, 2), 4, (0, 0));
+            for y in 0..height as isize {
+                for x in 0..width as isize {
+                    memory[(steps.start as isize + x * steps.across + y * steps.down) as usize] = y * width as isize + x;
+                }
+            }
+            assert_eq!([[memory[0], memory[1], memory[2]], [memory[4], memory[5], memory[6]]], want, "{turn:?}");
+            assert_eq!((memory[3], memory[7]), (9, 9), "between rows");
+            // A smaller picture starts further in.
+            let one = turn.steps((3, 2), 4, (width - 1, height - 1));
+            assert_eq!(memory[one.start], 5);
+        }
+    }
+
+    #[test]
+    fn the_second_screen_stands_on_every_side() {
+        let areas = |place, primary| {
+            let (main, layout) = Setup { place, primary, ..Setup::PLAIN }.arrange([Some((1280, 720)), Some((800, 600))]).unwrap();
+            let area = |n| layout.area(n).map(|a| (a.x, a.y));
+            let bounds = layout.bounds().unwrap();
+            assert_eq!((bounds.x, bounds.y), (0, 0));
+            (main, area(0), area(1), (bounds.w, bounds.h))
+        };
+        assert_eq!(areas(Place::Right, 0), (0, Some((0, 0)), Some((1280, 0)), (2080, 720)));
+        assert_eq!(areas(Place::Left, 1), (1, Some((800, 0)), Some((0, 0)), (2080, 720)));
+        assert_eq!(areas(Place::Above, 0), (0, Some((0, 600)), Some((0, 0)), (1280, 1320)));
+        assert_eq!(areas(Place::Below, 0), (0, Some((0, 0)), Some((0, 720)), (1280, 1320)));
+        assert_eq!(areas(Place::Mirror, 0), (0, Some((0, 0)), None, (1280, 720)));
+        assert_eq!(areas(Place::Mirror, 1), (1, None, Some((0, 0)), (800, 600)));
+        // One alone has everything, whatever was chosen for two.
+        for (place, _) in PLACES {
+            let (main, layout) = Setup { place, primary: 1, ..Setup::PLAIN }.arrange([Some((640, 480)), None]).unwrap();
+            assert_eq!((main, layout.area(0).map(|a| (a.x, a.y)), layout.count()), (0, Some((0, 0)), 1), "{place:?}");
+        }
+        assert!(Setup::PLAIN.arrange([None, None]).is_none());
+    }
+
+    #[test]
+    fn choices_are_kept_and_nonsense_is_not() {
+        let text = |setup: Setup| {
+            let mut text = Vec::new();
+            setup.store(&mut |part: &[u8]| text.extend_from_slice(part));
+            String::from_utf8(text).unwrap()
+        };
+        let read = |text: &str| {
+            let mut setup = Setup::PLAIN;
+            for line in text.lines() {
+                let (name, value) = line.split_once('=').unwrap();
+                assert!(setup.load(name.as_bytes(), value.as_bytes()), "{line}");
+            }
+            setup
+        };
+        assert_eq!(text(Setup::PLAIN), "");
+        for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
+            for (turn, _) in TURNS {
+                for (place, _) in PLACES {
+                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150 };
+                    assert_eq!(read(&text(setup)), setup);
+                }
+            }
+        }
+        assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
+        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200 };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\n");
+        let mut setup = all;
+        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("colour", "1")] {
+            assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");
+        }
+        assert_eq!(setup, all);
+    }
+}

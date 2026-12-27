@@ -1520,7 +1520,7 @@ test:
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests
 	$(OUT)/prefixed_lines_tests
-	rustc --edition=2024 --test kernel/src/display_scale.rs -o $(OUT)/display_scale_tests
+	rustc --edition=2024 --test model/src/display_scale.rs -o $(OUT)/display_scale_tests
 	$(OUT)/display_scale_tests
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal.rs -o $(OUT)/terminal_tests
 	$(OUT)/terminal_tests

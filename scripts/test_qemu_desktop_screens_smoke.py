@@ -1,6 +1,6 @@
 import unittest
 
-from qemu_desktop_screens_smoke import ADAPTER, FIRST, SECOND, SIZES, blank, whole
+from qemu_desktop_screens_smoke import ADAPTER, FIRST, SECOND, SIZES, blank, part, upright, whole
 from qemu_desktop_viewport_smoke import BG
 
 
@@ -11,12 +11,15 @@ class DesktopScreensTests(unittest.TestCase):
     def test_lines_are_told_apart_by_screen(self):
         one = "WOLFOS_DESKTOP_SCREEN screen=1 size=1280x800 logical=1280x800 left=0 percent=100\r\n"
         two = "WOLFOS_DESKTOP_SCREEN screen=2 size=off\r\n"
-        self.assertEqual(self.row(one), ("1", "1280x800", "1280", "800", "0", "100"))
+        self.assertEqual(self.row(one), ("1", "1280x800", "1280", "800", "0", "100", ""))
+        turned = one.replace("percent=100", "percent=100 top=-20 turn=90 inset=3x0")
+        self.assertEqual(self.row(turned)[5:], ("100", " top=-20 turn=90 inset=3x0"))
+        self.assertIsNone(FIRST.search(one.replace("percent=100", "percent=100 odd=1")))
         self.assertIsNone(FIRST.search(two))
         self.assertEqual(self.row(one + two, SECOND)[:3], ("2", "off", None))
         self.assertIsNone(FIRST.search(one[:-2]), "a line cut short is not one")
-        adapter = "WOLFOS_DESKTOP_ADAPTER screen=2 size=1280x720 offered=0xff dma=0\n"
-        self.assertEqual(ADAPTER.findall(adapter + adapter.replace("dma=0", "dma=1")), [("2", "1280x720", "ff")])
+        adapter = "WOLFOS_DESKTOP_ADAPTER screen=2 size=1280x720 offered=0xff mm=325x203 dma=0\n"
+        self.assertEqual(ADAPTER.findall(adapter + adapter.replace("dma=0", "dma=1")), [("2", "1280x720", "ff", "325", "203")])
         self.assertEqual(len(set(SIZES)), 12)
 
     def test_a_capture_must_have_the_size_the_desktop_says(self):
@@ -25,6 +28,16 @@ class DesktopScreensTests(unittest.TestCase):
         self.assertIs(whole(shot, row), shot)
         with self.assertRaisesRegex(ValueError, "captured 4x6"):
             whole((4, 6, BG * 24), row)
+
+    def test_a_turned_capture_is_read_upright(self):
+        # A screen turned clockwise shows the top of the picture at its right.
+        a, b, c, d, e, f = (bytes([n] * 3) for n in range(6))
+        picture = (3, 2, a + b + c + d + e + f)
+        self.assertEqual(upright(picture, 0), picture)
+        self.assertEqual(upright((2, 3, d + a + e + b + f + c), 90), picture)
+        self.assertEqual(upright((3, 2, f + e + d + c + b + a), 180), picture)
+        self.assertEqual(upright((2, 3, c + f + b + e + a + d), 270), picture)
+        self.assertEqual(part(picture, 1, 0, 2, 2), [b + c, e + f])
 
     def test_blank_means_every_pixel(self):
         self.assertTrue(blank((3, 2, BG * 6)))

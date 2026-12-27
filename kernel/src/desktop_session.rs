@@ -47,6 +47,8 @@ pub struct Boot {
     pub width: u64,
     pub height: u64,
     pub pitch: u64,
+    /// How large its screen says it is.
+    pub millimetres: Option<(u32, u32)>,
     pub shifts: (u8, u8, u8),
     pub cpus: usize,
     pub pci: crate::pci::PciSummary,
@@ -69,7 +71,7 @@ impl Boot {
             width: self.width as u32,
             height: self.height as u32,
         };
-        Adapters::find(frame, self.hhdm, self.entries)
+        Adapters::find(frame, self.millimetres, self.hhdm, self.entries)
     }
 }
 
@@ -989,7 +991,7 @@ fn facts(boot: &Boot) -> Facts {
         metadata_frames: stats.metadata_frames,
         allocated_frames: stats.allocated_frames,
         // The desktop knows these.
-        scale: 0,
+        setup: wolfos_model::screen_setup::Setup::PLAIN,
         screens: Default::default(),
         unix: user_app::wall(),
         // And this.
@@ -1153,7 +1155,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Zone(_) | Action::Edit | Action::Wait | Action::Screenshot => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Edit | Action::Wait | Action::Screenshot => {}
         Action::Halt => {
             return true;
         }

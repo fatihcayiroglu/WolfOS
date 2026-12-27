@@ -876,8 +876,6 @@ mod pci;
 mod display_driver_policy;
 mod driver_security;
 mod driver_boot_admission;
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-mod display_scale;
 // WolfTerminal core and its renderer: the desktop's terminal window, and
 // the terminal flavors. Those flavors use only part of it, so the old
 // module-wide allowance stays for them alone (ADR-0328).
@@ -2458,6 +2456,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             width: fb.width,
             height: fb.height,
             pitch: fb.pitch,
+            millimetres: desktop_screens::boot_millimetres(fb),
             shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
             cpus: mp.cpus().len(),
             pci: pci_summary,

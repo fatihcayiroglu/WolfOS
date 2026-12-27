@@ -10,6 +10,7 @@ use core::cell::RefCell;
 use wolfos_model::display_viewport::{Area as PixelArea, Viewport};
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
 use wolfos_model::screen_modes::SCREENS;
+use wolfos_model::screen_setup::Turn;
 use wolfos_model::screenshot;
 use wolfos_model::typeset::Typesetter;
 
@@ -17,7 +18,7 @@ use crate::compositor::Changes;
 use crate::desktop_cursor::{self as cursor, Arrow};
 use crate::desktop_screens::{Adapters, Frame};
 use crate::serial;
-use crate::terminal_window::desk::{self, Desk};
+use crate::terminal_window::desk::{self, Desk, ScreenView};
 
 /// A tile's pixels, and its width where the screen is wider: cache-sized
 /// strips, so that a long change is painted a few rows of text at a time.
@@ -47,10 +48,7 @@ static mut MEMORY: Memory = Memory {
 #[derive(Clone, Copy)]
 struct Output {
     frame: Frame,
-    /// How large it shows its canvas.
-    view: Viewport,
-    /// Where its canvas starts from the left.
-    left: u32,
+    on: ScreenView,
 }
 
 /// The screens the desktop is shown on.
@@ -105,7 +103,7 @@ impl<'a> Shown<'a> {
     fn repaint(&mut self, desk: &Desk<'_>, (x, y, width, height): cursor::Area) {
         for (output, arrow) in self.outputs.iter().zip(self.arrows.iter()) {
             let Some(output) = output else { continue };
-            let map = Map::new(output.view, output.left as i32, 0);
+            let map = Map::new(output.on.view, output.on.left, output.on.top);
             let Some(area) = map.area(x as i32, y as i32, width, height) else { continue };
             let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
             tiles(area, |tile| {
@@ -115,7 +113,7 @@ impl<'a> Shown<'a> {
                 if let Some(tip) = tip {
                     arrow.draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
                 }
-                output.frame.copy(pixels, tile);
+                output.frame.copy(pixels, tile, output.on);
             });
         }
     }
@@ -124,14 +122,14 @@ impl<'a> Shown<'a> {
     /// anything laid out for it is shown.
     fn follow(&mut self, desk: &Desk<'_>) {
         let adapters = self.adapters.borrow();
-        let views = [desk.view().map(|view| (view, 0)), desk.second_view()];
+        let views: [_; SCREENS] = core::array::from_fn(|n| desk.screen_view(n));
         let mut any = false;
         for (n, (view, output)) in views.into_iter().zip(self.outputs.iter_mut()).enumerate() {
-            let now = view.zip(adapters.frame(n)).map(|((view, left), frame)| Output { frame, view, left });
+            let now = view.zip(adapters.frame(n)).map(|(on, frame)| Output { frame, on });
             let same = match (&now, &*output) {
                 (None, None) => true,
                 (Some(a), Some(b)) => {
-                    a.view == b.view && a.left == b.left && a.frame.pixels == b.frame.pixels
+                    a.on == b.on && a.frame.pixels == b.frame.pixels
                         && (a.frame.width, a.frame.height) == (b.frame.width, b.frame.height)
                 }
                 _ => false,
@@ -141,15 +139,18 @@ impl<'a> Shown<'a> {
             }
             any = true;
             *output = now;
-            let Some(Output { frame, view, left }) = now else {
+            let Some(Output { frame, on: ScreenView { view, left, top, turn, inset } }) = now else {
                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_SCREEN screen={} size=off\n", n + 1));
                 continue;
             };
+            if inset != (0, 0) {
+                frame.clear();
+            }
             self.arrows[n].shape(view.percent());
             let (width, height) = view.logical_size();
             serial::write_fmt(format_args!(
-                "WOLFOS_DESKTOP_SCREEN screen={} size={}x{} logical={width}x{height} left={left} percent={}\n",
-                n + 1, frame.width, frame.height, view.percent(),
+                "WOLFOS_DESKTOP_SCREEN screen={} size={}x{} logical={width}x{height} left={left} percent={}{}\n",
+                n + 1, frame.width, frame.height, view.percent(), Stands(top, turn, inset),
             ));
             if n == 0 {
                 let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
@@ -213,6 +214,24 @@ impl<'a> Shown<'a> {
     }
 }
 
+/// What is out of the ordinary in how a screen stands, for the log.
+struct Stands(i32, Turn, (u32, u32));
+
+impl core::fmt::Display for Stands {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 != 0 {
+            write!(f, " top={}", self.0)?;
+        }
+        if self.1 != Turn::None {
+            write!(f, " turn={}", self.1.name())?;
+        }
+        if self.2 != (0, 0) {
+            write!(f, " inset={}x{}", self.2.0, self.2.1)?;
+        }
+        Ok(())
+    }
+}
+
 /// The tiles `area` is painted in.
 fn tiles(area: PixelArea, mut each: impl FnMut(PixelArea)) {
     let height = (TILE / TILE_WIDTH as usize) as u32;
@@ -226,9 +245,37 @@ fn tiles(area: PixelArea, mut each: impl FnMut(PixelArea)) {
 }
 
 impl Frame {
-    /// Put a tile's pixels on the screen.
-    fn copy(&self, pixels: &[u32], tile: PixelArea) {
-        if tile.x + tile.width > self.width || tile.y + tile.height > self.height {
+    /// Blacken what a smaller picture leaves around it.
+    fn clear(&self) {
+        for row in 0..self.height as usize {
+            for column in 0..self.width as usize {
+                // SAFETY: within the frame, whose address and extent were
+                // checked when it was mapped.
+                unsafe { self.pixels.add(row * self.stride + column).write_volatile(0) };
+            }
+        }
+    }
+
+    /// Put a tile's pixels on the screen, which may stand turned.
+    fn copy(&self, pixels: &[u32], tile: PixelArea, on: ScreenView) {
+        let (width, height) = on.turn.facing((self.width, self.height));
+        let (right, bottom) = (on.inset.0 + tile.x + tile.width, on.inset.1 + tile.y + tile.height);
+        if right > width || bottom > height {
+            return;
+        }
+        if on.turn != Turn::None || on.inset != (0, 0) {
+            let steps = on.turn.steps((self.width, self.height), self.stride, on.inset);
+            let mut line = steps.start as isize + tile.x as isize * steps.across + tile.y as isize * steps.down;
+            for row in pixels.chunks_exact(tile.width as usize) {
+                let mut at = line;
+                for &pixel in row {
+                    // SAFETY: the tile lies within the turned screen, checked
+                    // above, and `steps` keeps such places within the frame.
+                    unsafe { self.pixels.offset(at).write_volatile(pixel) };
+                    at += steps.across;
+                }
+                line += steps.down;
+            }
             return;
         }
         for (row, line) in pixels.chunks_exact(tile.width as usize).enumerate() {

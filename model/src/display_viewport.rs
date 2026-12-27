@@ -18,6 +18,10 @@ pub const MAX_PHYSICAL_HEIGHT: u32 = 4320;
 pub const AUTO: u16 = 0;
 pub const SCALES: [u16; 10] = [AUTO, 75, 100, 125, 150, 175, 200, 250, 300, 400];
 
+/// A mirrored canvas is shown at any scale between these.
+const LEAST_PERCENT: u32 = 8;
+const MOST_PERCENT: u32 = 400;
+
 /// Pixels per inch shown at 100%.
 const PLAIN_DENSITY: u32 = 96;
 /// Densities a screen says it has are believed in this range only.
@@ -51,7 +55,8 @@ pub fn density(pixels: (u32, u32), millimetres: (u32, u32)) -> Option<u32> {
     let one = |pixels: u32, length: u32| (pixels.checked_mul(254)?).checked_div(length.checked_mul(10)?);
     let (across, down) = (one(pixels.0, millimetres.0)?, one(pixels.1, millimetres.1)?);
     // A mode of another shape than the screen's is stretched or has bars.
-    let near = across.abs_diff(down) * 3 <= across.max(down);
+    // One further off than 4:3 on a 16:9 screen is not this screen's.
+    let near = across.abs_diff(down) * 4 <= across.max(down) + 4;
     (near && DENSITIES.contains(&across) && DENSITIES.contains(&down)).then_some((across + down) / 2)
 }
 
@@ -72,7 +77,9 @@ pub fn automatic(width: u32, height: u32, density: Option<u32>) -> u16 {
         }
         None => offered().rfind(|&percent| leaves(percent, PLAIN_CANVAS)),
     };
-    best.unwrap_or(100)
+    // A small screen on its side is too narrow at 100%.
+    let stands = width < MIN_WIDTH && leaves(100, (MIN_HEIGHT, MIN_WIDTH));
+    best.unwrap_or(if stands { 75 } else { 100 })
 }
 
 impl Viewport {
@@ -96,6 +103,19 @@ impl Viewport {
             percent => percent,
         };
         Self::scaled(width, height, percent)
+    }
+
+    /// All of a canvas laid out for another screen, as large as this one has
+    /// room for, and how far in it begins to stand in the middle.
+    pub fn mirrored((width, height): (u32, u32), canvas: (u32, u32)) -> Option<(Self, (u32, u32))> {
+        let percent = |pixels: u32, units: u32| (u64::from(pixels) * 100).checked_div(units.into());
+        let percent = percent(width, canvas.0)?.min(percent(height, canvas.1)?).min(MOST_PERCENT.into()) as u32;
+        if percent < LEAST_PERCENT || width > MAX_PHYSICAL_WIDTH || height > MAX_PHYSICAL_WIDTH {
+            return None;
+        }
+        let shown = |units: u32, pixels: u32| (units * percent).div_ceil(100).min(pixels);
+        let view = Self { width: shown(canvas.0, width), height: shown(canvas.1, height), percent };
+        Some((view, ((width - view.width) / 2, (height - view.height) / 2)))
     }
 
     /// The canvas.
@@ -170,6 +190,27 @@ mod tests {
     ];
 
     #[test]
+    fn a_screen_on_its_side_has_a_scale_and_a_mirror_shows_the_whole_canvas() {
+        for (w, h) in SIZES {
+            // The smallest is a unit too narrow on its side at any scale.
+            let turned = Viewport::chosen(h.into(), w.into(), AUTO, None);
+            assert_eq!(turned.map(|view| (view.physical().width, view.physical().height)), (h > 480).then_some((h, w)));
+            // Mirrored on every other size, all of the canvas is there, in
+            // the middle, and touches two sides or is as large as it gets.
+            for (cw, ch) in SIZES {
+                let (view, (x, y)) = Viewport::mirrored((w, h), (cw, ch)).unwrap();
+                let shown = view.physical();
+                assert!(shown.width <= w && shown.height <= h);
+                assert!(shown.width.abs_diff(cw * view.percent as u32 / 100) <= 1 && shown.height.abs_diff(ch * view.percent as u32 / 100) <= 1);
+                assert!((w - shown.width) / 2 == x && (h - shown.height) / 2 == y);
+                assert!(view.percent == 400 || x <= cw.div_ceil(200) || y <= ch.div_ceil(200), "{w}x{h} {cw}x{ch}");
+            }
+        }
+        assert!(Viewport::mirrored((640, 480), (20_000, 480)).is_none());
+        assert!(Viewport::mirrored((640, 480), (0, 480)).is_none());
+    }
+
+    #[test]
     fn every_size_and_scale_offered_fills_the_screen() {
         for (w, h) in SIZES {
             assert!(Viewport::scaled(w.into(), h.into(), 100).is_some());
@@ -227,6 +268,8 @@ mod tests {
         for mm in [(0, 0), (1600, 900), (16, 9), (531, 0), (531, 100), (u32::MAX, u32::MAX)] {
             assert_eq!(density((1920, 1080), mm), None, "{mm:?}");
         }
+        assert_eq!(density((3440, 1440), (325, 203)), None, "21:9 on a 16:10 screen");
+        assert!(density((3440, 1440), (797, 334)).is_some() && density((1024, 768), (531, 299)).is_some());
         for (w, h) in SIZES {
             for known in [None, Some(48), Some(96), Some(640)] {
                 let v = Viewport::chosen(w.into(), h.into(), AUTO, known).unwrap();

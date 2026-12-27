@@ -41,7 +41,7 @@ use wolfos_model::virtio_gpu_scanout_contract as scanout;
 struct EdidProof{
     size:u32,modes:usize,width:u32,height:u32,refresh_millihz:u32,
     monitor: wolfos_model::display_edid_base::MonitorIdentity,
-    base_edid: [u8; crate::display_scale::EDID_BYTES],
+    base_edid: [u8; wolfos_model::display_scale::EDID_BYTES],
     // Every advertised connector geometry, retained only so the display mode
     // catalog can prove each one is refused without host-verified GPU proof;
     // kept only where that catalog stage runs.
@@ -180,9 +180,9 @@ fn query_edid_on(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64,
         geometry_len+=1;
     }
     let size=u32::from_le_bytes([data[24],data[25],data[26],data[27]]);
-    let mut base_edid = [0u8; crate::display_scale::EDID_BYTES];
+    let mut base_edid = [0u8; wolfos_model::display_scale::EDID_BYTES];
     base_edid.copy_from_slice(
-        &data[edid::EDID_OFFSET..edid::EDID_OFFSET + crate::display_scale::EDID_BYTES],
+        &data[edid::EDID_OFFSET..edid::EDID_OFFSET + wolfos_model::display_scale::EDID_BYTES],
     );
     Ok(EdidProof{
         base_edid,
@@ -252,7 +252,7 @@ fn dual_heads(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64,selected:u16,
 /// Report a recommendation, not a mode set or an applied desktop scale.
 #[cfg(feature = "qemu-virtio-gpu-edid-live-smoke")]
 fn report_display_scale(width: u32, height: u32, enabled: bool, base_edid: &[u8]) -> bool {
-    use crate::display_scale::{self, Overrides, Panel, SizeSource};
+    use wolfos_model::display_scale::{self, Overrides, Panel, SizeSource};
 
     let Ok(size) = display_scale::physical_size(base_edid) else {
         return false;
