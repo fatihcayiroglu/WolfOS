@@ -58,7 +58,7 @@ def blank(shot):
 
 
 class Guest:
-    def __init__(self, iso, devices, work):
+    def __init__(self, iso, devices, work, more=()):
         host, guest = connected_loopback()
         self.work = work
         command = ["qemu-system-x86_64", "-M", "q35", "-m", "768M", "-smp", "2", "-display", "none",
@@ -67,6 +67,7 @@ class Guest:
                    "-vga", "none"]
         for device in devices:
             command += ["-device", device]
+        command += more
         self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=(guest.fileno(),))
         guest.close()
         self.qmp = Qmp(host)
@@ -101,8 +102,8 @@ class Guest:
         with self.lock:
             return len(self.text)
 
-    def press(self, key):
-        self.qmp.run("send-key", keys=[{"type": "qcode", "data": key}])
+    def press(self, *held):
+        self.qmp.run("send-key", keys=[{"type": "qcode", "data": key} for key in held])
         time.sleep(0.12)
 
     def type(self, line):

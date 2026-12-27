@@ -13,7 +13,10 @@
 
 // Ring-3 processes: ownership, the multi-resident table, the ready queue
 // and the event wait gate built on them.
+pub mod bmp;
+pub mod calculator;
 pub mod civil_time;
+pub mod screenshot;
 pub mod process_lifecycle;
 pub mod process_table;
 pub mod ring3_event_wait_gate;

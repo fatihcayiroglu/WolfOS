@@ -69,10 +69,11 @@ separate:
     test rax, rax
     jnz fail4
 
-    // Outside its own folder: refused.
+    // Outside its own folder: refused. Without the `/` it would name a
+    // folder in its own (ADR-0442).
     mov eax, SYS_CREATE
     lea rdi, [rip + elsewhere]
-    mov esi, 10
+    mov esi, 11
     xor edx, edx
     int 0x80
     cmp rax, EACCES
@@ -146,7 +147,7 @@ quit:
 name:
     .ascii "note.txt"
 elsewhere:
-    .ascii "docs/x.txt"
+    .ascii "/docs/x.txt"
 saved:
     .ascii "data/note/note.txt"
 space:

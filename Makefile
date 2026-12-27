@@ -477,6 +477,9 @@ desktop-session-smoke:
 	# A 4 MiB file and more than 128 entries on a disk (ADR-0440).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_storage_smoke.py
 	python3 scripts/qemu_desktop_storage_smoke.py $(OUT)/wolfos-normal.iso
+	# Pictures of the desktop, large windows and the calculator (ADR-0444).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_pictures_smoke.py
+	python3 scripts/qemu_desktop_pictures_smoke.py $(OUT)/wolfos-normal.iso
 	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_limine_bios_stages.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py

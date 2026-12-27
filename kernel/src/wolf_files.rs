@@ -232,6 +232,15 @@ pub enum Event {
     Committed,
     /// Open this file in WolfEditor (`edit_path` holds its path).
     Edit,
+    /// Show this file (`shown_path`) with this built-in program.
+    Show(&'static str),
+}
+
+/// The built-in program that shows files with this name (ADR-0444).
+fn shows(name: &str) -> Option<&'static str> {
+    let ending = name.get(name.len().checked_sub(4)?..)?;
+    [(".bmp", "view"), (".wav", "play")].into_iter()
+        .find_map(|(known, program)| ending.eq_ignore_ascii_case(known).then_some(program))
 }
 
 const UP: u16 = 0x52;
@@ -674,6 +683,13 @@ impl<'a> Files<'a> {
         self.confirm = None;
         self.viewing = None;
         self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+    }
+
+    /// The file to show, after `Event::Show`.
+    pub fn shown_path<'o>(&self, out: &'o mut [u8; PATH_BYTES]) -> Option<&'o str> {
+        let path = self.selected_path()?;
+        out[..path.len].copy_from_slice(&path.bytes[..path.len]);
+        core::str::from_utf8(&out[..path.len]).ok()
     }
 
     /// The file WolfEditor should open, after `Event::Edit`.
@@ -1193,6 +1209,9 @@ impl<'a> Files<'a> {
     /// file larger than the viewer is refused (`BufferTooSmall`), never cut.
     fn open(&mut self, entry: BrowserEntry) -> Event {
         let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
+        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, shows(entry.name())) {
+            return Event::Show(program);
+        }
         let result = match entry {
             BrowserEntry::Archive { .. } => {
                 self.archive.filter(|_| self.archive_mounted()).ok_or(Error::NotFound)
@@ -1678,6 +1697,12 @@ mod tests {
         assert_eq!(count, 4);
         assert!(free > 400 && free < RAM_BLOCKS as u64, "{free}");
         assert_eq!(names(&files), ["docs/", "notes/", "hello.txt"]);
+    }
+
+    #[test]
+    fn files_with_a_program_of_their_own_are_shown_by_it() {
+        assert_eq!([shows("a.bmp"), shows("A.BMP"), shows(".wav"), shows("bmp"), shows("a.bmp.txt"), shows("ağ.x"), shows("")],
+            [Some("view"), Some("view"), Some("play"), None, None, None, None]);
     }
 
     #[test]

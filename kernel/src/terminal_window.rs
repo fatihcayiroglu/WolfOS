@@ -774,6 +774,7 @@ pub mod desk {
     const ENTER: u16 = 0x28;
     const TAB: u16 = 0x2b;
     const F4: u16 = 0x3d;
+    const PRINT_SCREEN: u16 = 0x46;
     const UP: u16 = 0x52;
     const DOWN: u16 = 0x51;
     /// Ctrl+V as the keymap encodes it.
@@ -1673,18 +1674,29 @@ pub mod desk {
             let reply = self.shell.ended(info);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             self.ended += 1;
-            // A background process's end is also a notice in the status
-            // bar for a few seconds: its first line, "[pid] name ...".
+            // A background process's end is also a notice: its first
+            // line, "[pid] name ...".
             if background {
                 let text = reply.as_bytes();
-                let text = text.strip_prefix(b"\r\n").unwrap_or(text);
-                let first = text.split(|&b| b == b'\r').next().unwrap_or(b"");
-                let mut line = Line::new();
-                line.put(first);
-                self.notice = Some((line, self.now + NOTICE_TICKS));
-                self.show_status()?;
+                self.notify(text.strip_prefix(b"\r\n").unwrap_or(text))?;
             }
             Ok(())
+        }
+
+        /// Show WolfFiles' selected file with `program` (ADR-0444).
+        #[inline(never)]
+        fn show_file(&mut self, program: &'static str) -> Result<(), DeskError> {
+            let mut path = [0u8; wolf_files::PATH_BYTES];
+            let Some(path) = self.files.shown_path(&mut path) else { return Ok(()) };
+            let mut none = NoProcesses;
+            let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
+                Some(procs) => procs,
+                None => &mut none,
+            };
+            let reply = self.shell.show_file(program, path, procs);
+            self.term.write(&mut self.desktop, reply.as_bytes())?;
+            let text = reply.as_bytes();
+            self.notify(text.strip_prefix(b"\r\n").unwrap_or(text))
         }
 
         /// After processes ran: WolfMonitor again, and what to repaint.
@@ -1856,9 +1868,11 @@ pub mod desk {
             self.show_settings()
         }
 
-        fn notify(&mut self, text: &[u8]) -> Result<(), DeskError> {
+        /// Show the first line of `text` in the status bar for a few
+        /// seconds.
+        pub fn notify(&mut self, text: &[u8]) -> Result<(), DeskError> {
             let mut line = Line::new();
-            line.put(text);
+            line.put(text.split(|&b| b == b'\r').next().unwrap_or(b""));
             self.notice = Some((line, self.now + NOTICE_TICKS));
             self.show_status()
         }
@@ -2144,6 +2158,15 @@ pub mod desk {
             if u32::from(usage) == MOVE_KEY {
                 self.gui = down;
             }
+            // Print Screen saves the desktop's picture, whatever has the
+            // focus; the session does it (ADR-0444).
+            if usage == PRINT_SCREEN {
+                let mut outcome = quiet(self, screen)?;
+                if down {
+                    (outcome.ran, outcome.action) = (Some("screenshot"), Action::Screenshot);
+                }
+                return Ok(outcome);
+            }
             // Window shortcuts: Alt+F4 closes the focused application (as
             // its close button does), Left GUI+Up maximises WolfTerminal,
             // Left GUI+Down restores it or minimises the focused application.
@@ -2209,6 +2232,7 @@ pub mod desk {
                         wolf_files::Event::Changed | wolf_files::Event::Failed(_) | wolf_files::Event::Committed => {
                             self.show_files()?
                         }
+                        wolf_files::Event::Show(program) => self.show_file(program)?,
                         wolf_files::Event::Edit => {
                             self.show_files()?;
                             self.edit_file(false)?;
@@ -5184,6 +5208,55 @@ pub mod desk {
             let mut boot = open!(800, 600, next).unwrap();
             boot.start(facts(), &mut next.screen).unwrap();
             assert_eq!(boot.audio_controls(), desk.audio_controls());
+        }
+
+        #[test]
+        fn print_screen_asks_for_a_picture_whatever_has_the_focus() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let asked = |outcome: Outcome| (outcome.ran, outcome.action);
+            let mut key = |desk: &mut Desk<'_>, down| asked(desk.key(PRINT_SCREEN, down, facts, &mut b.screen).unwrap());
+            assert_eq!(key(&mut desk, true), (Some("screenshot"), Action::Screenshot));
+            assert_eq!(key(&mut desk, false), (None, Action::None));
+            // A program's window doesn't hear the key.
+            let window = desk.program_create(6, 100, 80, b"One").unwrap();
+            desk.program_event(6, window).unwrap();
+            assert_eq!(key(&mut desk, true), (Some("screenshot"), Action::Screenshot));
+            assert_eq!(desk.program_event(6, window), Ok(None));
+        }
+
+        #[test]
+        fn wolffiles_shows_a_picture_with_the_program_for_it() {
+            let mut b = bufs();
+            b.wolf_files.write_file("a.bmp", b"BM").unwrap();
+            let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            struct Viewer(std::rc::Rc<std::cell::RefCell<Vec<(String, Vec<u8>)>>>);
+            impl Processes for Viewer {
+                fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
+                    self.0.borrow_mut().push((name.into(), args.to_vec()));
+                    if self.0.borrow().len() == 1 { Ok(5) } else { Err("no process slot is free") }
+                }
+                fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn super::super::desktop_shell::Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+                fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+                fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+                fn set_priority(&mut self, _: u64, _: super::super::desktop_shell::Priority) -> Result<(), &'static str> { Err("no") }
+                fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            }
+            let mut procs = Viewer(started.clone());
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.show(FILES_ID).unwrap();
+            // The folders come first; its name starts before every other file's.
+            while desk.files.shown_path(&mut [0; wolf_files::PATH_BYTES]) != Some("a.bmp") {
+                press(&mut desk, 0x51, &mut b.screen);
+            }
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!(*started.borrow(), [("view".into(), b"/a.bmp\0".to_vec())]);
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] view started")));
+            press(&mut desk, ENTER, &mut b.screen);
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"view: no process slot is free")));
         }
 
         #[test]

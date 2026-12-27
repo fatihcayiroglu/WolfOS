@@ -44,7 +44,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"sound", b"devices", b"net", b"net allow", b"net deny",
+    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -107,6 +107,8 @@ pub enum Action {
     Resolution(usize, Option<(u32, u32)>),
     /// Show times this many minutes east of UTC.
     Zone(i16),
+    /// Save the desktop's picture on WolfFiles' volume.
+    Screenshot,
     /// A foreground process runs; the prompt waits for
     /// [`Shell::ended`] to report it.
     Wait,
@@ -963,6 +965,39 @@ impl Shell {
         }
         if dropped {
             reply.put(b"(output was dropped)\r\n");
+        }
+        reply
+    }
+
+    /// Start built-in program `name` in the background to show the file at
+    /// `path` on the volume (ADR-0444), and say so.
+    pub fn show_file(&self, name: &'static str, path: &str, procs: &mut dyn Processes) -> Reply {
+        let mut reply = Reply::new();
+        reply.put(b"\r\n");
+        // One argument: the path from the root, and a NUL.
+        let mut args = [0u8; PATH + 2];
+        args[0] = b'/';
+        let started = match args.get_mut(1..1 + path.len()) {
+            Some(room) if path.len() <= PATH => {
+                room.copy_from_slice(path.as_bytes());
+                procs.spawn(name, &args[..path.len() + 2])
+            }
+            _ => Err("path too long"),
+        };
+        match started {
+            Ok(pid) => {
+                reply.put(b"[");
+                reply.number(pid);
+                reply.put(b"] ");
+                reply.put(name.as_bytes());
+                reply.put(b" started\r\n");
+            }
+            Err(why) => {
+                reply.put(name.as_bytes());
+                reply.put(b": ");
+                reply.put(why.as_bytes());
+                reply.put(b"\r\n");
+            }
         }
         reply
     }
@@ -2144,6 +2179,11 @@ impl Shell {
             {
                 return;
             }
+            if copy[..n] == *b"screenshot" {
+                reply.ran = Some("screenshot");
+                reply.action = Action::Screenshot;
+                return;
+            }
             if let [b's', b'c', b'a', b'l', b'e', rest @ ..] = &copy[..n]
                 && (rest.is_empty() || rest[0] == b' ')
             {
@@ -2199,7 +2239,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  screenshot (or the Print Screen key)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3061,6 +3101,15 @@ mod tests {
             assert!(text(&reply).contains("now auto"));
         }
         assert_eq!(typed(&mut shell, b"scales\r").ran, Some("unknown"));
+    }
+
+    #[test]
+    fn screenshot_asks_the_kernel_and_takes_no_words() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"screenshot\r");
+        assert_eq!((reply.ran, reply.action), (Some("screenshot"), Action::Screenshot));
+        assert_eq!(typed(&mut shell, b"screenshot now\r").ran, Some("unknown"));
+        assert_eq!(typed(&mut shell, b"screenshots\r").action, Action::None);
     }
 
     #[test]

@@ -60,7 +60,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 27] = [
+pub static PROGRAMS: [(&str, &str); 29] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -88,10 +88,12 @@ pub static PROGRAMS: [(&str, &str); 27] = [
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
     ("disktest", "writes files, reads them back and checks them (C)"),
+    ("calc", "a calculator: calc, or calc SUM to print the answer (Rust)"),
+    ("view", "shows a picture: view FILE.bmp (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 27] = [
+static IMAGES: [&[u8]; 29] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -119,6 +121,8 @@ static IMAGES: [&[u8]; 27] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
