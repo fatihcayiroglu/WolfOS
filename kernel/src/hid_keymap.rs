@@ -29,6 +29,8 @@ pub mod terminal_keys;
 use crate::terminal_keys;
 
 use terminal_keys::{Key, Mods};
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::key_layouts::{self, KeyLayout, SHEETS, Sheet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -39,6 +41,21 @@ pub enum Layout {
     TurkishQ,
     #[cfg(any(test, wolfos_desktop))]
     German,
+    /// One of `wolfos_model::key_layouts::SHEETS`, by its place.
+    #[cfg(any(test, wolfos_desktop))]
+    Sheet(u8),
+}
+
+#[cfg(any(test, wolfos_desktop))]
+impl From<KeyLayout> for Layout {
+    fn from(layout: KeyLayout) -> Self {
+        match layout {
+            KeyLayout::TurkishQ => Self::TurkishQ,
+            KeyLayout::Us => Self::Us,
+            KeyLayout::German => Self::German,
+            KeyLayout::Sheet(sheet) => Self::Sheet(sheet),
+        }
+    }
 }
 
 pub const CAPS_LOCK: u16 = 0x39;
@@ -298,6 +315,9 @@ pub enum Accent {
     Acute,
     #[cfg(any(test, wolfos_desktop))]
     Grave,
+    /// A sheet's dead key, by the combining mark it adds.
+    #[cfg(any(test, wolfos_desktop))]
+    Mark(char),
 }
 
 impl Accent {
@@ -309,6 +329,8 @@ impl Accent {
             Self::Acute => '´',
             #[cfg(any(test, wolfos_desktop))]
             Self::Grave => '`',
+            #[cfg(any(test, wolfos_desktop))]
+            Self::Mark(mark) => key_layouts::sign(mark),
         }
     }
 
@@ -320,6 +342,8 @@ impl Accent {
             Self::Acute => acute(c),
             #[cfg(any(test, wolfos_desktop))]
             Self::Grave => grave(c),
+            #[cfg(any(test, wolfos_desktop))]
+            Self::Mark(mark) => key_layouts::accented(c, mark),
         }
     }
 }
@@ -433,6 +457,8 @@ impl Keymap {
             Layout::German => true,
             #[cfg(any(test, wolfos_desktop))]
             Layout::Us => false,
+            #[cfg(any(test, wolfos_desktop))]
+            Layout::Sheet(_) => true,
         };
         has_altgr && self.holds(RIGHT_ALT)
     }
@@ -453,6 +479,16 @@ impl Keymap {
             Layout::TurkishQ => turkish_q(usage),
             #[cfg(any(test, wolfos_desktop))]
             Layout::German => german(usage),
+            #[cfg(any(test, wolfos_desktop))]
+            Layout::Sheet(_) => None,
+        }
+    }
+
+    #[cfg(any(test, wolfos_desktop))]
+    fn sheet(&self) -> Option<&'static Sheet> {
+        match self.layout {
+            Layout::Sheet(sheet) => SHEETS.get(usize::from(sheet)),
+            _ => None,
         }
     }
 
@@ -508,6 +544,11 @@ impl Keymap {
     /// The accent a key starts as a dead key on this layout, with these
     /// modifiers: never with Ctrl or AltGr.
     fn dead_key_at(&self, usage: u16, mods: Mods) -> Option<Accent> {
+        #[cfg(any(test, wolfos_desktop))]
+        if let Some(sheet) = self.sheet() {
+            let ch = sheet.types(usage, mods.shift, self.altgr(), self.caps_lock)?;
+            return key_layouts::dead(ch).filter(|_| !mods.ctrl).map(Accent::Mark);
+        }
         if mods.ctrl || self.altgr() {
             return None;
         }
@@ -552,6 +593,10 @@ impl Keymap {
         if let Some(key) = special(usage).or_else(|| keypad(usage, self.num_lock)) {
             return Some((key, mods));
         }
+        #[cfg(any(test, wolfos_desktop))]
+        if let Some(sheet) = self.sheet() {
+            return self.sheet_key(sheet, usage, mods);
+        }
         if !((FIRST..=LAST).contains(&usage) || usage == ISO) {
             return None;
         }
@@ -570,6 +615,24 @@ impl Keymap {
         }
         let shifted = mods.shift != (entry.letter && self.caps_lock);
         Some((Key::Char(caps(entry, shifted)), mods))
+    }
+
+    #[cfg(any(test, wolfos_desktop))]
+    fn sheet_key(&mut self, sheet: &Sheet, usage: u16, mods: Mods) -> Option<(Key, Mods)> {
+        if usage == SPACE {
+            return Some((Key::Char(' '), mods));
+        }
+        if mods.ctrl && !self.altgr() && (FIRST..=0x1d).contains(&usage) {
+            return Some((Key::Char(us_letter(usage)), mods));
+        }
+        let altgr = self.altgr();
+        let ch = sheet.types(usage, mods.shift, altgr, self.caps_lock)?;
+        let mods = if altgr { Mods { shift: false, alt: false, ..mods } } else { mods };
+        if let Some((first, second)) = key_layouts::pair(ch) {
+            self.pending = Some((Key::Char(second), mods));
+            return Some((Key::Char(first), mods));
+        }
+        Some((Key::Char(ch), mods))
     }
 }
 
@@ -1074,5 +1137,35 @@ mod tests {
         map.set_layout(Layout::TurkishQ);
         assert_eq!(press(&mut map, 0x2e, false), "-");
         assert!(!map.dead_key());
+    }
+
+    fn sheet_keys(code: &str) -> Keymap {
+        Keymap::new(KeyLayout::find(code.as_bytes()).unwrap().into())
+    }
+
+    #[test]
+    fn sheets_type_through_the_same_keymap() {
+        let mut map = sheet_keys("ru");
+        let text: String = [0x0a, 0x0b, 0x05, 0x07, 0x17, 0x11].map(|usage| press(&mut map, usage, false)).concat();
+        assert_eq!(text, "привет");
+        assert_eq!(press(&mut map, 0x0a, true), "П");
+        // Shortcuts keep their places.
+        map.key(LEFT_CTRL, true);
+        assert_eq!(map.key(0x06, true).unwrap().0, Key::Char('c'));
+        map.key(LEFT_CTRL, false);
+        // French: a dead circumflex, then one that finds no letter.
+        let mut map = sheet_keys("fr");
+        assert_eq!(press(&mut map, 0x2f, false) + &press(&mut map, 0x08, false), "ê");
+        assert_eq!(press(&mut map, 0x2f, false) + &press(&mut map, 0x2c, false), "^");
+        assert_eq!(press(&mut map, 0x2f, true) + &press(&mut map, 0x07, false), "¨d");
+        // Its third characters are behind AltGr, which is not Alt.
+        map.key(RIGHT_ALT, true);
+        assert_eq!(map.key(0x08, true), Some((Key::Char('€'), Mods::default())));
+        map.key(RIGHT_ALT, false);
+        // Arabic has a key for two letters.
+        assert_eq!(press(&mut sheet_keys("ar"), 0x05, false), "لا");
+        // Greek: the accent key and a vowel.
+        let mut map = sheet_keys("gr");
+        assert_eq!(press(&mut map, 0x33, false) + &press(&mut map, 0x04, false), "ά");
     }
 }

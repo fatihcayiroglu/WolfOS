@@ -702,6 +702,9 @@ pub mod desk {
     use super::wolfgfx;
     use super::{Keymap, encode};
     use wolfos_model::civil_time::{local, Civil};
+    use wolfos_model::input_method::{self, InputMethod, Lists, Stroke, Taken};
+    use wolfos_model::words::{Reader, Words};
+    use super::terminal_keys::Key;
     use wolfos_model::display_layout::{self, Arrangement};
     use wolfos_model::display_viewport::{self, Viewport};
     use wolfos_model::system_disk::{self, Slot};
@@ -723,6 +726,8 @@ pub mod desk {
     pub const LAUNCHER_ID: u32 = 6;
     pub const FILES_ID: u32 = 7;
     pub const EDITOR_ID: u32 = 8;
+    /// The words an input method offers, beside the cursor (ADR-0452).
+    pub const INPUT_ID: u32 = 40;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// Windows that Ring 3 programs own (ADR-0349), one per
@@ -735,8 +740,8 @@ pub mod desk {
         PROGRAM_IDS[0], PROGRAM_IDS[1], PROGRAM_IDS[2], PROGRAM_IDS[3],
     ];
     /// Every window the desk keeps: each application's and its frame, the
-    /// status bar, the taskbar and the launcher.
-    const WINDOWS: usize = 2 * APPS.len() + 3;
+    /// status bar, the taskbar, the launcher and the input method.
+    const WINDOWS: usize = 2 * APPS.len() + 4;
     /// A program window's largest content, and its frame's.
     pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
@@ -785,9 +790,15 @@ pub mod desk {
     const MONITOR_PROCS: usize = 4;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS, FEW>;
     pub const SETTINGS_COLS: usize = 40;
-    pub const SETTINGS_ROWS: usize = 14;
+    pub const SETTINGS_ROWS: usize = 15;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }, FEW>;
+    /// What is being written, and a page of what it could be.
+    pub const INPUT_COLS: usize = 44;
+    pub const INPUT_ROWS: usize = 1 + input_method::PAGE;
+    /// Around its rows, inside its edge.
+    const INPUT_MARGIN: i32 = 4;
+    type InputWindow = TerminalWindow<INPUT_COLS, INPUT_ROWS, FEW>;
     const SETTINGS_FRAME: (u32, u32) = window_frame::outer(SettingsWindow::WIDTH, SettingsWindow::HEIGHT);
     pub const FILES_COLS: usize = 50;
     pub const FILES_ROWS: usize = 16;
@@ -809,6 +820,7 @@ pub mod desk {
     const RIGHT_ALT: u16 = 0xe6;
     const ENTER: u16 = 0x28;
     const TAB: u16 = 0x2b;
+    const SPACE: u16 = 0x2c;
     const F4: u16 = 0x3d;
     const PRINT_SCREEN: u16 = 0x46;
     const UP: u16 = 0x52;
@@ -923,6 +935,34 @@ pub mod desk {
         pub image_memory: &'a mut ImageMemory,
         /// The programs' windows' records, with their waiting input.
         pub program_windows: &'a mut AppWindows,
+        pub input: &'a mut Input,
+        pub reader: &'a mut Reader,
+        /// The word lists the input methods choose from; may be none.
+        pub words: Words<'static>,
+    }
+
+    /// The input method and its window. The words themselves and where their
+    /// sentences are worked out come apart, as they are large.
+    pub struct Input {
+        method: InputMethod,
+        /// It follows every key, whichever window hears it.
+        keys: Keymap,
+        words: Words<'static>,
+        window: InputWindow,
+        /// The window the text being written is for.
+        target: Option<u32>,
+    }
+
+    impl Input {
+        pub const fn new() -> Self {
+            Self {
+                method: InputMethod::new(),
+                keys: Keymap::new(Layout::TurkishQ),
+                words: Words::NONE,
+                window: InputWindow::small(Layout::Us),
+                target: None,
+            }
+        }
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -1009,6 +1049,10 @@ pub mod desk {
         width: u32,
         height: u32,
         layout: KeyLayout,
+        /// The layout Left GUI+Space changes to.
+        other: KeyLayout,
+        input: &'a mut Input,
+        reader: &'a mut Reader,
         alt: bool,
         /// Left GUI is held.
         gui: bool,
@@ -1172,25 +1216,6 @@ pub mod desk {
         APPS.iter().position(|&a| a == app).expect("an application")
     }
 
-    /// The keyboard layouts WolfSettings offers, in its order, which is
-    /// also `wolf_settings::LAYOUTS`'s.
-    const LAYOUTS: [KeyLayout; 3] = [KeyLayout::TurkishQ, KeyLayout::Us, KeyLayout::German];
-
-    const fn layout_place(layout: KeyLayout) -> usize {
-        match layout {
-            KeyLayout::TurkishQ => 0,
-            KeyLayout::Us => 1,
-            KeyLayout::German => 2,
-        }
-    }
-
-    const fn layout_name(layout: KeyLayout) -> &'static [u8] {
-        match layout {
-            KeyLayout::TurkishQ => b"Turkish Q",
-            KeyLayout::Us => b"US",
-            KeyLayout::German => b"German",
-        }
-    }
 
     /// WolfFS as WolfShell's file commands use it.
     fn installed(state: system_disk::State) -> Installed {
@@ -1396,6 +1421,9 @@ pub mod desk {
                 program_images,
                 image_memory,
                 program_windows,
+                input,
+                reader,
+                words,
             } = buffers;
             if program_images.len() < IMAGE_POOL {
                 return Err(Error::InvalidImage.into());
@@ -1404,6 +1432,9 @@ pub mod desk {
             let mut status = Status::small(Layout::Us);
             status.open_painted(&mut desktop, STATUS_ID, 0, 0, (COLS, 2))?;
             desktop.resize_painted(STATUS_ID, width, BELOW_STATUS)?;
+            // Raised whenever it is shown.
+            input.window.open_painted(&mut desktop, INPUT_ID, 0, 0, (INPUT_COLS, INPUT_ROWS))?;
+            desktop.set_hidden(INPUT_ID, true)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
             // The programs' windows wait hidden at their smallest size
             // until a program asks for one (ADR-0349), below every other
@@ -1464,6 +1495,7 @@ pub mod desk {
             terminal_window.open_painted(&mut desktop, TERMINAL_ID, tx + OFFSET.0, ty + OFFSET.1, (COLS, ROWS))?;
             let term = terminal_window;
             desktop.add_painted(TASKBAR_ID, 0, by, width, taskbar::HEIGHT)?;
+            input.words = words;
             desktop.focus(TERMINAL_ID)?;
             desktop.raise(TASKBAR_ID)?;
             Ok(Self {
@@ -1508,6 +1540,9 @@ pub mod desk {
                 width,
                 height,
                 layout: KeyLayout::TurkishQ,
+                other: KeyLayout::Us,
+                input,
+                reader,
                 alt: false,
                 gui: false,
                 swallow_tab: false,
@@ -2105,6 +2140,14 @@ pub mod desk {
                 FILES_ID => self.files_window.paint(painter),
                 EDITOR_ID => self.editor_window.paint(painter),
                 LAUNCHER_ID => self.launcher_window.paint(painter),
+                INPUT_ID => {
+                    painter.fill(0, 0, width, height, super::terminal_render::PALETTE[0]);
+                    window_frame::edge(painter, width, height, true);
+                    if let Ok((x, y, ..)) = self.desktop.bounds(id) {
+                        painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
+                        self.input.window.paint(painter);
+                    }
+                }
                 TASKBAR_ID => {
                     let (states, open) = self.shown.unwrap_or(([State::Closed; APPS.len()], false));
                     let (apps, count) = self.bar_apps();
@@ -2221,6 +2264,13 @@ pub mod desk {
                     }
                 }
             }
+            if usage == SPACE && self.gui && down {
+                self.swap_layouts()?;
+                return quiet(self, screen);
+            }
+            if self.input_key(usage, down)? {
+                return quiet(self, screen);
+            }
             let delivery = self.router.handle(
                 &mut self.desktop,
                 Event::Key { code: u32::from(usage), down },
@@ -2280,9 +2330,11 @@ pub mod desk {
                         Change::None => {}
                         Change::Selection => self.show_settings()?,
                         Change::Layout(step) => {
-                            let n = LAYOUTS.len() as isize;
-                            let next = (layout_place(self.layout) as isize + isize::from(step)).rem_euclid(n);
-                            self.set_layout(LAYOUTS[next as usize])?;
+                            self.set_layout(step_layout(self.layout, step))?;
+                            self.store_settings()?;
+                        }
+                        Change::Other(step) => {
+                            self.other = step_layout(self.other, step);
                             self.store_settings()?;
                         }
                         Change::Speed(speed) => {
@@ -2315,6 +2367,21 @@ pub mod desk {
                 }
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
+                        (ran, action) = self.terminal_input(bytes.as_bytes(), facts)?;
+                    }
+                }
+            }
+            if tapped {
+                self.toggle_launcher()?;
+            }
+            self.after()?;
+            Ok(Outcome { repaint: self.compose(screen)?, ran, action })
+        }
+
+        /// Give WolfTerminal's shell what was typed: the command it ran, and
+        /// what the kernel must do now.
+        #[inline(never)]
+        fn terminal_input(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
                         let mut seen = None;
                         let own = self.complete(Facts::default());
                         let before = self.files.summary();
@@ -2327,7 +2394,7 @@ pub mod desk {
                         // its first line without control bytes, so a paste
                         // never runs a command or moves the cursor.
                         let mut pasted = [0u8; PASTE_BYTES];
-                        let typed = match bytes.as_bytes() {
+                        let typed = match bytes {
                             [CTRL_V] => {
                                 let clip = self.editor.clipboard();
                                 let line = clip.split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(b"");
@@ -2358,8 +2425,7 @@ pub mod desk {
                             procs,
                         );
                         self.term.write(&mut self.desktop, reply.as_bytes())?;
-                        ran = reply.ran;
-                        action = reply.action;
+                        let (ran, action) = (reply.ran, reply.action);
                         if ran.is_some() {
                             self.commands += 1;
                         }
@@ -2369,6 +2435,9 @@ pub mod desk {
                             self.show_monitor()?;
                         }
                         if let Action::Layout(layout) = action {
+                            if layout != self.layout {
+                                self.other = self.layout;
+                            }
                             self.set_layout(layout)?;
                             self.store_settings()?;
                         }
@@ -2393,25 +2462,183 @@ pub mod desk {
                         if action == Action::Edit {
                             self.edit_file(true)?;
                         }
+                        Ok((ran, action))
+        }
 
+        /// Whether WolfFiles, an editor or a program takes text now: the
+        /// window an input method writes in.
+        fn writes_to(&self) -> Option<u32> {
+            self.focused().filter(|&id| match id {
+                TERMINAL_ID | EDITOR_ID => true,
+                FILES_ID => self.files.asking(),
+                _ => program(id).is_some(),
+            })
+        }
+
+        /// Left GUI+Space: the other layout, and back again.
+        fn swap_layouts(&mut self) -> Result<(), DeskError> {
+            let layout = core::mem::replace(&mut self.other, self.layout);
+            self.set_layout(layout)?;
+            self.store_settings()
+        }
+
+        /// A key for the input method of the layout, if it has one. Whether
+        /// it was used there, and the window is not to hear it.
+        fn input_key(&mut self, usage: u16, down: bool) -> Result<bool, DeskError> {
+            let Some((key, mods)) = self.input.keys.key(usage, down) else { return Ok(false) };
+            if self.layout.method().is_none() || self.writes_to().is_none() {
+                return Ok(false);
+            }
+            let stroke = match key {
+                _ if mods.ctrl || mods.alt => Stroke::Other,
+                Key::Char(' ') => Stroke::Space,
+                Key::Char(ch) => Stroke::Char(ch),
+                Key::Enter => Stroke::Enter,
+                Key::Escape => Stroke::Escape,
+                Key::Backspace => Stroke::Backspace,
+                Key::Up => Stroke::Up,
+                Key::Down => Stroke::Down,
+                Key::PageUp => Stroke::PageUp,
+                Key::PageDown => Stroke::PageDown,
+                _ => Stroke::Other,
+            };
+            Ok(self.input_stroke(stroke)? == Taken::Yes)
+        }
+
+        #[inline(never)]
+        fn input_stroke(&mut self, stroke: Stroke) -> Result<Taken, DeskError> {
+            let target = self.writes_to();
+            let mut text = input_method::Text::EMPTY;
+            let mut lists = Lists { words: self.input.words, reader: self.reader };
+            let taken = self.input.method.key(&mut lists, stroke, &mut text);
+            self.input.target = target.filter(|_| self.input.method.writing());
+            if let Some(target) = target {
+                self.type_text(target, &text)?;
+            }
+            self.show_input()?;
+            Ok(taken)
+        }
+
+        /// Finish what is being written, for the window it was written in.
+        #[inline(never)]
+        fn end_input(&mut self) -> Result<(), DeskError> {
+            let Some(target) = self.input.target.take() else { return Ok(()) };
+            let mut text = input_method::Text::EMPTY;
+            let mut lists = Lists { words: self.input.words, reader: self.reader };
+            self.input.method.finish(&mut lists, &mut text);
+            self.type_text(target, &text)?;
+            self.show_input()
+        }
+
+        /// Text for a window, as if its characters were typed.
+        fn type_text(&mut self, target: u32, text: &input_method::Text) -> Result<(), DeskError> {
+            // A few characters at a time, as a shell's answer has room for.
+            for part in text.chars().chunks(12) {
+                let mut bytes = [0u8; 48];
+                let mut n = 0;
+                for ch in part {
+                    n += ch.encode_utf8(&mut bytes[n..]).len();
+                }
+                let bytes = &bytes[..n];
+                match target {
+                    TERMINAL_ID => {
+                        self.terminal_input(bytes, Facts::default)?;
+                    }
+                    EDITOR_ID => {
+                        self.editor.input(bytes);
+                        self.show_editor()?;
+                    }
+                    FILES_ID if self.files.asking() => {
+                        self.files.key(0, true, bytes);
+                        self.show_files()?;
+                    }
+                    _ => {
+                        if let Some(slot) = program(target) {
+                            for ch in part {
+                                self.windows.push(slot, app_windows::Event::key(0, true, ch.encode_utf8(&mut [0; 4]).as_bytes()));
+                            }
+                        }
                     }
                 }
             }
-            if tapped {
-                self.toggle_launcher()?;
+            Ok(())
+        }
+
+        /// The input method's window: the text being written and the page of
+        /// choices the selected one is on, below the cursor of the window it
+        /// is for.
+        fn show_input(&mut self) -> Result<(), DeskError> {
+            let Some(target) = self.input.target else {
+                return Ok(self.desktop.set_hidden(INPUT_ID, true)?);
+            };
+            let Input { method, words, window, .. } = &mut *self.input;
+            let (count, selected) = method.choices();
+            let first = selected - selected % input_method::PAGE;
+            let rows = count.saturating_sub(first).min(input_method::PAGE);
+            let mut line = Line::<{ 5 * INPUT_COLS }>::new();
+            let put = |line: &mut Line<{ 5 * INPUT_COLS }>, text: input_method::Text| {
+                let mut room = INPUT_COLS - 14;
+                for &ch in text.chars() {
+                    let cells = wolfos_model::unicode_text::width(ch);
+                    if cells > room {
+                        line.put("…".as_bytes());
+                        break;
+                    }
+                    room -= cells;
+                    line.put(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            };
+            window.resize(&mut self.desktop, INPUT_COLS, 1 + rows)?;
+            line.put(b"\x1b[?25l\x1b[H\x1b[2J \x1b[4m");
+            put(&mut line, method.shown());
+            line.put(b"\x1b[m");
+            if count > 0 {
+                line.put(b"  \x1b[90m");
+                line.number(selected as u64 + 1);
+                line.put(b"/");
+                line.number(count as u64);
+                line.put(b"\x1b[m");
             }
-            self.after()?;
-            Ok(Outcome { repaint: self.compose(screen)?, ran, action })
+            window.write(&mut self.desktop, line.as_bytes())?;
+            for row in 0..rows {
+                let mut line = Line::<{ 5 * INPUT_COLS }>::new();
+                line.put(if first + row == selected { b"\r\n\x1b[7m " } else { b"\r\n " });
+                line.number(row as u64 + 1);
+                line.put(b" ");
+                put(&mut line, method.choice(words, first + row));
+                line.put(b" \x1b[m");
+                window.write(&mut self.desktop, line.as_bytes())?;
+            }
+            let (x, y, _, height) = self.desktop.bounds(target)?;
+            let (row, col) = match target {
+                TERMINAL_ID => self.term.term.cursor(),
+                EDITOR_ID => self.editor_window.term.cursor(),
+                FILES_ID => self.files_window.term.cursor(),
+                // A program's cursor is its own: its window's last row.
+                _ => ((height as usize / CELL_H).saturating_sub(1), 0),
+            };
+            let (left, top) = (x + (col * CELL_W) as i32, y + (row * CELL_H) as i32);
+            let (w0, h0) = (InputWindow::WIDTH as i32 + 2 * INPUT_MARGIN, ((1 + rows) * CELL_H) as i32 + 2 * INPUT_MARGIN);
+            self.desktop.resize_painted(INPUT_ID, w0 as u32, h0 as u32)?;
+            self.desktop.changed(INPUT_ID, Rect { x: 0, y: 0, width: w0 as u32, height: h0 as u32 })?;
+            let on = self.home(app_of(target).unwrap_or(TERMINAL_ID))?;
+            let (wx, wy, ww, wh) = self.work(on);
+            // Below the line, or above it where there is no room below.
+            let below = top + CELL_H as i32 + 2;
+            let at = if below + h0 > wy + wh as i32 { top - h0 - 2 } else { below };
+            self.desktop.move_to(INPUT_ID, left.clamp(wx, (wx + ww as i32 - w0).max(wx)), at.max(wy))?;
+            self.desktop.set_hidden(INPUT_ID, false)?;
+            self.desktop.raise(INPUT_ID)?;
+            Ok(())
         }
 
         /// Use `layout` in every window, the status bar and WolfSettings.
         fn set_layout(&mut self, layout: KeyLayout) -> Result<(), DeskError> {
+            self.end_input()?;
             self.layout = layout;
-            let keys = match layout {
-                KeyLayout::Us => Layout::Us,
-                KeyLayout::TurkishQ => Layout::TurkishQ,
-                KeyLayout::German => Layout::German,
-            };
+            self.input.method.set_method(layout.method());
+            let keys = Layout::from(layout);
+            self.input.keys.set_layout(keys);
             self.term.keymap().set_layout(keys);
             self.monitor.keymap().set_layout(keys);
             self.settings_window.keymap().set_layout(keys);
@@ -2849,6 +3076,10 @@ pub mod desk {
         /// After any input: frames follow their windows and show the
         /// focus, and the taskbar shows every application's state.
         fn after(&mut self) -> Result<(), DeskError> {
+            // Text belongs to the window it was written in.
+            if self.input.target.is_some() && self.input.target != self.writes_to() {
+                self.end_input()?;
+            }
             if self.launcher_open() && self.focused() != Some(LAUNCHER_ID) {
                 self.close_launcher(false)?;
             }
@@ -2991,6 +3222,13 @@ pub mod desk {
                 return Ok(false);
             };
             let (wx, wy, ww, wh) = self.desktop.bounds(id)?;
+            if id == INPUT_ID {
+                let row = ((py - wy - INPUT_MARGIN).max(0) / CELL_H as i32) as usize;
+                if let Some(digit) = row.checked_sub(1).and_then(|at| char::from_digit(at as u32 + 1, 10)) {
+                    self.input_stroke(Stroke::Char(digit))?;
+                }
+                return Ok(true);
+            }
             if id == LAUNCHER_ID {
                 let row = ((py - wy) / CELL_H as i32) as usize;
                 if let Choice::Chosen(entry) = self.menu.click(row) {
@@ -3298,11 +3536,7 @@ pub mod desk {
             let facts = &facts;
             let mut line = Line::<256>::new();
             line.put(b"\x1b[?25l\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
-            line.put(match self.layout {
-                KeyLayout::TurkishQ => b"tr-q",
-                KeyLayout::Us => b"us",
-                KeyLayout::German => b"de",
-            });
+            line.put(self.layout.code().as_bytes());
             line.put(b"  cpus ");
             line.number(facts.cpus as u64);
             line.put(b"  free ");
@@ -3618,7 +3852,7 @@ pub mod desk {
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
-            let n = wolf_settings::store(layout_place(self.layout), self.speed, self.audio, self.scale(), self.zone, self.chosen, &mut text);
+            let n = wolf_settings::store((self.layout, self.other), self.speed, self.audio, self.scale(), self.zone, self.chosen, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
             self.stored = Some(written);
             self.settings_saves += u64::from(written);
@@ -3634,11 +3868,9 @@ pub mod desk {
                 return Ok(());
             };
             let stored = wolf_settings::load(&text[..n]);
-            if let Some(place) = stored.layout {
-                let layout = LAYOUTS[place];
-                if layout != self.layout {
-                    self.set_layout(layout)?;
-                }
+            self.other = stored.other.unwrap_or(self.other);
+            if let Some(layout) = stored.layout.filter(|&layout| layout != self.layout) {
+                self.set_layout(layout)?;
             }
             if let Some(speed) = stored.speed {
                 self.speed = speed;
@@ -3716,7 +3948,7 @@ pub mod desk {
 
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let mut text = Line::<512>::new();
-            self.settings.text(layout_name(self.layout), self.speed, self.audio, self.scale(), self.infos(), &mut |bytes| text.put(bytes));
+            self.settings.text((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.speed, self.audio, self.scale(), self.infos(), &mut |bytes| text.put(bytes));
             text.put(b"\r\n");
             text.put(wolf_settings::stored_note(self.stored));
             self.settings_window.write(&mut self.desktop, text.as_bytes())?;
@@ -3732,6 +3964,12 @@ pub mod desk {
             outputs.attach(n, w, h).map_err(|_| DeskError::Screen)?;
         }
         Ok(outputs)
+    }
+
+    /// The layout a step on from `layout` in WolfSettings' order.
+    fn step_layout(layout: KeyLayout, step: i8) -> KeyLayout {
+        let next = (layout.place() as isize + isize::from(step)).rem_euclid(KeyLayout::COUNT as isize);
+        KeyLayout::at(next as usize)
     }
 
     fn free_mib(facts: &Facts) -> u64 {
@@ -3940,6 +4178,8 @@ pub mod desk {
             program_images: Vec<u32>,
             image_memory: ImageMemory,
             program_windows: AppWindows,
+            input: Box<Input>,
+            reader: Box<Reader>,
         }
 
         fn bufs() -> Bufs {
@@ -3957,6 +4197,8 @@ pub mod desk {
                 // Stale on purpose: opening the desktop must reset it.
                 image_memory: ImageMemory::new(IMAGE_ALIGN, IMAGE_ALIGN),
                 program_windows: AppWindows::new(),
+                input: Box::new(Input::new()),
+                reader: Box::new(Reader::new()),
             }
         }
 
@@ -3980,6 +4222,9 @@ pub mod desk {
                         program_images: &mut $b.program_images,
                         image_memory: &mut $b.image_memory,
                         program_windows: &mut $b.program_windows,
+                        input: &mut $b.input,
+                        reader: &mut $b.reader,
+                        words: Words::NONE,
                     },
                 )
             };
@@ -4270,6 +4515,8 @@ pub mod desk {
                 // The hidden launcher sits below the focused terminal.
                 [
                     STATUS_ID,
+                    // Hidden until an input method has something to show.
+                    INPUT_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
                     PROGRAM_IDS[0],
@@ -4414,6 +4661,8 @@ pub mod desk {
                 order,
                 [
                     STATUS_ID,
+                    // Hidden until an input method has something to show.
+                    INPUT_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
                     PROGRAM_IDS[0],
@@ -4848,7 +5097,7 @@ pub mod desk {
             assert_eq!((out.action, desk.zone()), (Action::Zone(180), 180));
             desk.tell_time(Some(1_798_398_360)).unwrap();
             assert!(bar(&desk).contains("  22:06 "), "{}", bar(&desk));
-            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\nzone=+03:00\n");
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\nzone=+03:00\nother=tr-q\n");
         }
 
         #[test]
@@ -5097,7 +5346,7 @@ pub mod desk {
             press(&mut desk, 0x50, &mut b.screen);
             assert_eq!(desk.trying(), Some((1, (2560, 1440))));
             press(&mut desk, 0x28, &mut b.screen);
-            assert!(set_row(&desk, 13).contains("Saved to WolfFS"));
+            assert!(set_row(&desk, 14).contains("Saved to WolfFS"));
             assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("screen=1280x800\nscreen2=2560x1440\n"));
         }
 
@@ -5135,14 +5384,14 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
-            assert!(set_row(&desk, 13).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 13));
+            assert!(set_row(&desk, 14).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 14));
             assert!(!desk.files.exists(wolf_settings::FILE));
             // Each change is written at once, in one transaction.
             let before = desk.files_summary().unwrap();
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\nvolume=100\nmuted=0\n");
             assert_eq!(desk.files_summary().unwrap().1, before.1 + 1);
-            assert!(set_row(&desk, 13).contains("Saved to WolfFS: settings.conf"));
+            assert!(set_row(&desk, 14).contains("Saved to WolfFS: settings.conf"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
             assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=2\nvolume=100\nmuted=0\n");
@@ -5183,7 +5432,7 @@ pub mod desk {
             taskbar_button(&mut desk, 2, &mut b.screen);
             assert!(set_row(&desk, 4).contains("Output volume    40%"));
             assert!(set_row(&desk, 5).contains("Output mute      On"));
-            assert!(set_row(&desk, 10).contains("no admitted device"));
+            assert!(set_row(&desk, 11).contains("no admitted device"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
@@ -5267,24 +5516,148 @@ pub mod desk {
             assert_eq!((desk.layout(), desk.speed()), (KeyLayout::TurkishQ, 1));
         }
 
-        #[test]
-        fn wolfsettings_cycles_through_three_layouts_and_german_types_qwertz() {
-            for (place, layout) in LAYOUTS.iter().enumerate() {
-                assert_eq!(layout_place(*layout), place);
-                assert!(!wolf_settings::LAYOUTS[place].is_empty());
+        /// The words file the ISO brings behind the fonts.
+        static WORDS: &[u8] = include_bytes!("../../boot/wolf-words.bin");
+
+        fn press_all(desk: &mut Desk<'_>, usages: &[u16], screen: &mut dyn Output) {
+            for &usage in usages {
+                press(desk, usage, screen);
             }
+        }
+
+        fn letters(text: &str) -> Vec<u16> {
+            text.bytes().map(usage).collect()
+        }
+
+        fn choose_layout(desk: &mut Desk<'_>, code: &str) {
+            desk.set_layout(KeyLayout::find(code.as_bytes()).unwrap()).unwrap();
+        }
+
+        /// A row's characters, whatever their script.
+        fn written<const C: usize, const R: usize, const N: usize>(term: &super::super::terminal::Terminal<C, R, N>, row: usize) -> String {
+            let text: String = (0..C).map(|col| term.cell(row, col).ch()).filter(|&ch| ch != super::super::terminal::WIDE_TAIL).collect();
+            text.trim_end().into()
+        }
+
+        fn input_row(desk: &Desk<'_>, row: usize) -> String {
+            written(desk.input.window.terminal(), row)
+        }
+
+        #[test]
+        fn chinese_japanese_and_korean_are_written_in_the_terminal() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.input.words = Words::find(WORDS).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // Pinyin: the letters stay in the method's window, by the cursor.
+            choose_layout(&mut desk, "zh");
+            press_all(&mut desk, &letters("nihao"), &mut b.screen);
+            assert_eq!(written(desk.terminal(), 1), "wolf:~$");
+            let shown = |desk: &Desk<'_>| desk.desktop.shown().find(|&(id, ..)| id == INPUT_ID);
+            let (_, x, y, w, h) = shown(&desk).unwrap();
+            assert!(x >= 0 && y > BELOW_STATUS as i32 && x + w as i32 <= 1280 && y + h as i32 <= 720);
+            assert!(input_row(&desk, 0).contains("nihao"), "{}", input_row(&desk, 0));
+            assert!(input_row(&desk, 1).contains("你好"), "{}", input_row(&desk, 1));
+            // Space takes the first choice; then the window goes away.
+            press(&mut desk, SPACE, &mut b.screen);
+            assert_eq!(written(desk.terminal(), 1), "wolf:~$ 你好");
+            assert_eq!(shown(&desk), None);
+            // The second choice, with the pointer; the terminal keeps the focus.
+            press_all(&mut desk, &letters("ma"), &mut b.screen);
+            let (_, x, y, ..) = shown(&desk).unwrap();
+            let second = input_row(&desk, 2);
+            click(&mut desk, x + 20, y + INPUT_MARGIN + 2 * CELL_H as i32 + 4, &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            let chosen: String = second.chars().filter(|ch| !ch.is_ascii()).collect();
+            assert_eq!(written(desk.terminal(), 1), format!("wolf:~$ 你好{chosen}"));
+            // Hangul stands in the method's window until its syllable is done.
+            choose_layout(&mut desk, "ko");
+            press_all(&mut desk, &letters("gksrmf"), &mut b.screen);
+            press(&mut desk, SPACE, &mut b.screen);
+            assert_eq!(written(desk.terminal(), 1), format!("wolf:~$ 你好{chosen}한글"));
+            choose_layout(&mut desk, "ja");
+            press_all(&mut desk, &letters("nihongo"), &mut b.screen);
+            assert!(input_row(&desk, 0).contains("にほんご"), "{}", input_row(&desk, 0));
+            press(&mut desk, SPACE, &mut b.screen);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert!(written(desk.terminal(), 1).ends_with("日本語"), "{}", written(desk.terminal(), 1));
+            // Without a layout that has a method, nothing is held back.
+            choose_layout(&mut desk, "ru");
+            press_all(&mut desk, &letters("ghbdtn"), &mut b.screen);
+            assert!(written(desk.terminal(), 1).ends_with("привет"), "{}", written(desk.terminal(), 1));
+            assert_eq!(shown(&desk), None);
+        }
+
+        #[test]
+        fn text_being_written_stays_with_its_window() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.input.words = Words::find(WORDS).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            choose_layout(&mut desk, "ko");
+            // WolfFiles' list takes no text: its keys are its own.
+            desk.show(FILES_ID).unwrap();
+            press(&mut desk, usage(b'g'), &mut b.screen);
+            assert!(!desk.input.method.writing());
+            desk.show(TERMINAL_ID).unwrap();
+            press_all(&mut desk, &letters("gk"), &mut b.screen);
+            assert!(desk.input.method.writing());
+            // Another window comes to the front: the syllable goes where it was written.
+            desk.show(EDITOR_ID).unwrap();
+            desk.after().unwrap();
+            assert!(!desk.input.method.writing());
+            assert_eq!(written(desk.terminal(), 1), "wolf:~$ 하");
+            press_all(&mut desk, &letters("sk"), &mut b.screen);
+            press(&mut desk, SPACE, &mut b.screen);
+            assert!((0..EDITOR_ROWS).any(|row| written(desk.editor_window.terminal(), row).contains('나')));
+            assert_eq!(written(desk.terminal(), 1), "wolf:~$ 하");
+        }
+
+        #[test]
+        fn left_gui_and_space_change_between_two_layouts() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let swap = |desk: &mut Desk<'_>, screen: &mut Vec<u32>| {
+                desk.key(MOVE_KEY as u16, true, facts, screen).unwrap();
+                press(desk, SPACE, screen);
+                desk.key(MOVE_KEY as u16, false, facts, screen).unwrap();
+            };
+            swap(&mut desk, &mut b.screen);
+            assert_eq!((desk.layout(), desk.other), (KeyLayout::Us, KeyLayout::TurkishQ));
+            assert!(!desk.launcher_open());
+            // The shell's `layout` leaves the way back.
+            type_line(&mut desk, b"layout gr\r", &mut b.screen);
+            assert_eq!((desk.layout().code(), desk.other), ("gr", KeyLayout::Us));
+            swap(&mut desk, &mut b.screen);
+            assert_eq!((desk.layout(), desk.other.code()), (KeyLayout::Us, "gr"));
+            // Both are there after a restart.
+            let kept = read(&mut desk, wolf_settings::FILE);
+            let mut b = bufs();
+            b.wolf_files.write_file(wolf_settings::FILE, &kept).unwrap();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!((desk.layout(), desk.other.code()), (KeyLayout::Us, "gr"));
+        }
+
+        #[test]
+        fn wolfsettings_steps_through_the_layouts_and_german_types_qwertz() {
             let mut b = bufs();
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             taskbar_button(&mut desk, 2, &mut b.screen);
-            // Right: Turkish Q, US, German, and round again; Left goes back.
+            // Right: Turkish Q, US, German and all the others, and round
+            // again; Left goes back.
             let mut seen = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..KeyLayout::COUNT {
                 press(&mut desk, 0x4f, &mut b.screen);
                 seen.push(desk.layout());
             }
-            assert_eq!(seen, [KeyLayout::Us, KeyLayout::German, KeyLayout::TurkishQ]);
-            press(&mut desk, 0x50, &mut b.screen);
+            assert_eq!(seen[..2], [KeyLayout::Us, KeyLayout::German]);
+            assert_eq!(seen.last(), Some(&KeyLayout::TurkishQ));
+            for _ in 0..KeyLayout::COUNT - 2 {
+                press(&mut desk, 0x50, &mut b.screen);
+            }
             assert_eq!(desk.layout(), KeyLayout::German);
             assert!(set_row(&desk, 2).contains("Keyboard layout  German"));
             assert_eq!(read(&mut desk, "settings.conf"), b"layout=de\nspeed=1\nvolume=100\nmuted=0\n");
@@ -5308,7 +5681,7 @@ pub mod desk {
             press(&mut desk, 0x1d, &mut b.screen);
             type_line(&mut desk, b"out tr\r", &mut b.screen);
             assert_eq!(desk.layout(), KeyLayout::TurkishQ);
-            assert_eq!(read(&mut desk, "settings.conf"), b"layout=tr-q\nspeed=1\nvolume=100\nmuted=0\n");
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=tr-q\nspeed=1\nvolume=100\nmuted=0\nother=de\n");
         }
 
         const MAXIMIZE: i32 = CLOSE + 14;

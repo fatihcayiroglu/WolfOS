@@ -65,6 +65,8 @@ WolfOS is an independent Rust OS, not a Linux distribution. Build and own our na
 - Pictures and a calculator (ADR-0444): the desktop saved as a BMP file, a picture viewer, a calculator, and WolfFiles showing pictures and playing sounds with their programs. QEMU evidence.
 - Drawing at the screen's own resolution (ADR-0445): sharp text and exact edges at 75% to 400% and from 640x480 to 8K, without a canvas or window buffers. QEMU evidence.
 - Bars from edge to edge, 1600x900, 3440x1440 and 5K at run time, and a missing-glyph sign instead of `?` (ADR-0446). QEMU evidence.
+- Fonts for 20 scripts beside the kernel, grapheme clusters, bidirectional and shaped text in every desktop window, letters fitted to pixels (ADR-0447 to ADR-0450). Unicode's test files and HarfBuzz comparisons on the host; QEMU evidence.
+- 54 keyboard layouts, and input methods for Chinese, Japanese and Korean (ADR-0451, ADR-0452). QEMU evidence.
 - QEMU 10.0.13 TCG can set the resume flag in the saved frame for an external x86 interrupt. That emulator change accounts for the observed `RFLAGS=0x10202` rejection on unchanged `main`. The same six Ring3 fixtures passed on CI QEMU 8.2.2 with the original flag checks. [QEMU source change](https://github.com/qemu/qemu/commit/69cb498c56263a5ae484fd4fef920d3d3eea04c8)
 - Compare against Windows, Linux and macOS using reproducible boot, latency, energy, security, crash recovery, workload and compatibility benchmarks. Do not promise universal compatibility, zero bugs or superiority without evidence.
 - This proposal adds no executable code, changes no CI gates, and does not supersede existing acceptance criteria.

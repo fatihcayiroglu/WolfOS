@@ -951,11 +951,11 @@ mod tests {
     use super::*;
     use crate::font::tests::FONTS;
 
-    const SCRIPTS: [(&str, Script); 14] = [
+    const SCRIPTS: [(&str, Script); 15] = [
         ("Latin", Script::Latin), ("Hebrew", Script::Hebrew), ("Arabic", Script::Arabic), ("Devanagari", Script::Devanagari),
         ("Bengali", Script::Bengali), ("Gurmukhi", Script::Gurmukhi), ("Gujarati", Script::Gujarati), ("Tamil", Script::Tamil),
         ("Telugu", Script::Telugu), ("Kannada", Script::Kannada), ("Malayalam", Script::Malayalam), ("Thai", Script::Thai),
-        ("Lao", Script::Lao), ("Hangul", Script::Hangul),
+        ("Lao", Script::Lao), ("Hangul", Script::Hangul), ("Oriya", Script::Oriya),
     ];
 
     /// What HarfBuzz makes of the same text with the same fonts.
@@ -996,8 +996,8 @@ mod tests {
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut random = |n: u32| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % u64::from(n)) as u32 };
         for round in 0..20_000 {
-            let (_, script) = SCRIPTS[random(14) as usize];
-            let font = Font::new(FONTS, (round % 19) as usize).unwrap();
+            let (_, script) = SCRIPTS[random(15) as usize];
+            let font = Font::new(FONTS, (round % 22) as usize).unwrap();
             let text: Vec<char> = (0..random(30)).filter_map(|_| match random(8) {
                 0 => char::from_u32(0x200b + random(5)),
                 1 => char::from_u32(random(0x3000)),

@@ -43,10 +43,14 @@ pub mod paint;
 pub mod bidi;
 pub mod fit;
 pub mod font;
+pub mod key_layouts;
+mod key_sheets;
+pub mod input_method;
 pub mod ot_layout;
 pub mod shape;
 pub mod typeset;
 pub mod unicode_tables;
+pub mod words;
 pub mod unicode_text;
 pub mod screen_modes;
 

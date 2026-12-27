@@ -12,7 +12,7 @@ import uharfbuzz as hb
 
 # Script: the character its font is found by, real words, and what made-up
 # words are of: starts (letters) and what may follow, by weight.
-VIRAMAS = {"Devanagari": 0x94d, "Bengali": 0x9cd, "Gurmukhi": 0xa4d, "Gujarati": 0xacd, "Tamil": 0xbcd,
+VIRAMAS = {"Devanagari": 0x94d, "Bengali": 0x9cd, "Gurmukhi": 0xa4d, "Gujarati": 0xacd, "Tamil": 0xbcd, "Oriya": 0xb4d,
            "Telugu": 0xc4d, "Kannada": 0xccd, "Malayalam": 0xd4d}
 WORDS = {
     "Latin": "WolfOS fi\u0301 office e\u0323\u0301 a\u0308 AVATAR Türkçe İstanbul ğüşöçı naïve q\u0303 o\u0302\u0301",
@@ -24,6 +24,7 @@ WORDS = {
     "Bengali": "বাংলা নমস্কার কৃষ্ণ ক্ষমা জ্ঞান র্কে প্রার্থনা রাষ্ট্র বিদ্যুৎ কো কৌ স্ত্রী ড় ঢ় য় ব্যাঙ্ক সর্ব র্যা র‍্যা চাঁদ দুঃখ ১২৩ উজ্জ্বল",
     "Gurmukhi": "ਪੰਜਾਬੀ ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ ਪ੍ਰੇਮ ਗੁਰੂ ਖ਼ਾਲਸਾ ਸ੍ਵੈ ਪੱਕਾ ਸਿੰਘ ਦ੍ਵਾਰ ਪੜ੍ਹ ਉਹਨਾਂ ਜ਼ਿੰਦਗੀ ੧੨੩",
     "Gujarati": "ગુજરાતી નમસ્તે ક્ષમા જ્ઞાન શ્રી કર્મ પ્રાર્થના રાષ્ટ્ર વિદ્યાર્થી દ્ધ કૃષ્ણ ઑફિસ હ્મ ત્ત્વ ર્કિ ૧૨૩",
+    "Oriya": "ଓଡ଼ିଆ ନମସ୍କାର ବିଶ୍ୱ କ୍ଷମା ଜ୍ଞାନ ଶ୍ରୀ କର୍ମ ପ୍ରାର୍ଥନା ରାଷ୍ଟ୍ର ବିଦ୍ୟାର୍ଥୀ କୃଷ୍ଣ ସ୍ତ୍ରୀ କୋ କୌ କୈ ଙ୍କ ଞ୍ଚ ଣ୍ଡ ୧୨୩",
     "Tamil": "தமிழ் வணக்கம் உலகம் ஸ்ரீ க்ஷ கொ கோ கௌ பூ ணை நீர் யாழ்ப்பாணம் ஃபேஸ்புக் ௧௨௩",
     "Telugu": "తెలుగు నమస్కారం ప్రపంచం క్ష జ్ఞానం శ్రీ కృష్ణ రాష్ట్రం స్త్రీ కై విద్యార్థి ర్‍క ట్ట ప్రార్థన ౧౨౩",
     "Kannada": "ಕನ್ನಡ ನಮಸ್ಕಾರ ಪ್ರಪಂಚ ಕ್ಷ ಜ್ಞಾನ ಶ್ರೀ ಕೃಷ್ಣ ರಾಷ್ಟ್ರ ಸ್ತ್ರೀ ಕೋ ಕರ್ಮ ವಿದ್ಯಾರ್ಥಿ ಕೊಡು ಅರ್ಥ ೧೨೩",
@@ -32,7 +33,7 @@ WORDS = {
     "Lao": "ສະບາຍດີ ຊາວໂລກ ນ້ຳ ພາສາລາວ ຂ້ອຍ ຢູ່ ທີ່ ກຳ ໑໒໓",
     "Hangul": "안녕하세요 세계 한국어 \u1112\u1161\u11ab\u1100\u116e\u11a8 \u1100\u1161 값",
 }
-RANGES = {"Devanagari": 0x900, "Bengali": 0x980, "Gurmukhi": 0xa00, "Gujarati": 0xa80, "Tamil": 0xb80,
+RANGES = {"Devanagari": 0x900, "Bengali": 0x980, "Gurmukhi": 0xa00, "Gujarati": 0xa80, "Tamil": 0xb80, "Oriya": 0xb00,
           "Telugu": 0xc00, "Kannada": 0xc80, "Malayalam": 0xd00}
 
 
@@ -112,7 +113,7 @@ def main():
             buffer.add_str(text)
             buffer.direction = "rtl" if script in ("Hebrew", "Arabic") else "ltr"
             buffer.script = {"Hebrew": "Hebr", "Arabic": "Arab", "Devanagari": "Deva", "Bengali": "Beng", "Gurmukhi": "Guru",
-                             "Gujarati": "Gujr", "Tamil": "Taml", "Telugu": "Telu", "Kannada": "Knda", "Malayalam": "Mlym",
+                             "Gujarati": "Gujr", "Tamil": "Taml", "Oriya": "Orya", "Telugu": "Telu", "Kannada": "Knda", "Malayalam": "Mlym",
                              "Thai": "Thai", "Lao": "Laoo", "Hangul": "Hang", "Latin": "Latn"}[script]
             hb.shape(font, buffer)
             glyphs = " ".join(f"{i.codepoint},{p.x_advance},{p.x_offset},{p.y_offset}" for i, p in zip(buffer.glyph_infos, buffer.glyph_positions)

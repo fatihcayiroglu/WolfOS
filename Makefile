@@ -404,7 +404,7 @@ iso: limine/limine kernel
 	mkdir -p $(OUT)/iso-root-$(FLAVOR)/boot/limine $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT
 	cp $(OUT)/wolfos-kernel-$(FLAVOR) $(OUT)/iso-root-$(FLAVOR)/boot/wolfos-kernel
 	cp boot/limine.conf $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine.conf
-	if grep -q wolf-fonts.ttc $(OUT)/wolfos-kernel-$(FLAVOR); then cp boot/wolf-fonts.ttc $(OUT)/iso-root-$(FLAVOR)/boot/; fi
+	if grep -q wolf-fonts.ttc $(OUT)/wolfos-kernel-$(FLAVOR); then cat boot/wolf-fonts.ttc boot/NOTICES.txt boot/wolf-words.bin > $(OUT)/iso-root-$(FLAVOR)/boot/wolf-fonts.ttc && cp boot/NOTICES.txt $(OUT)/iso-root-$(FLAVOR)/; fi
 	cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin $(OUT)/iso-root-$(FLAVOR)/boot/limine/
 	cp limine/BOOTX64.EFI $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT/
 	python3 scripts/limine_bios_stages.py limine/limine-bios-hdd.h $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine-bios-hdd.bin
@@ -1533,9 +1533,9 @@ test:
 	$(OUT)/compositor_tests --skip gfx_raster::
 	rustc --edition=2024 --test kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
 	$(OUT)/desktop_input_tests --skip compositor::
-	rustc --edition=2024 --test kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
 	$(OUT)/hid_keymap_tests --skip terminal_keys::
-	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
 	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
 	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render:: --skip desktop_shell:: --skip taskbar:: --skip wolf_settings:: --skip launcher:: --skip wolf_files:: --skip wolf_editor:: --skip app_windows:: --skip wolfgfx::

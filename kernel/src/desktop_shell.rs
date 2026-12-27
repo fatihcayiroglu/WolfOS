@@ -4,7 +4,7 @@
 //! Enter as `\r`, Backspace as DEL, escape sequences for the other keys);
 //! it edits one line, echoes what the terminal must show, and on Enter runs
 //! the line. Commands are the same exact names the COM1 console accepts
-//! (`shell_command`), plus `layout tr`, `layout us`, `layout de` and the `font` diagnostic.
+//! (`shell_command`), plus `layout CODE`, `layouts` and the `font` diagnostic.
 //! Anything it cannot do itself (halting, power, a layout change, opening a
 //! file in WolfEditor) comes back as an [`Action`] for the kernel; the
 //! machine's figures come from a [`Facts`] snapshot the kernel reads at that
@@ -35,7 +35,7 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"scale auto", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
@@ -530,13 +530,7 @@ impl Processes for NoProcesses {
 /// The programs `run` can start: name and a few words about it.
 pub type Programs = &'static [(&'static str, &'static str)];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KeyLayout {
-    Us,
-    TurkishQ,
-    /// German QWERTZ.
-    German,
-}
+pub use wolfos_model::key_layouts::KeyLayout;
 
 /// The longest path the shell builds, in bytes.
 pub const PATH: usize = 128;
@@ -2185,22 +2179,35 @@ impl Shell {
                 ).as_bytes());
                 return;
             }
-            b"layout tr" if !self.overflow => {
-                reply.ran = Some("layout_tr");
-                reply.action = Action::Layout(KeyLayout::TurkishQ);
-                reply.put(b"keyboard layout: Turkish Q\r\n");
-                return;
+            _ if !self.overflow && line.starts_with(b"layout ") => {
+                // `tr` is short for the layout most Turkish keyboards have.
+                let code = match &line[7..] {
+                    b"tr" => b"tr-q",
+                    code => code,
+                };
+                if let Some(layout) = KeyLayout::find(code) {
+                    reply.ran = Some(match layout {
+                        KeyLayout::TurkishQ => "layout_tr",
+                        KeyLayout::Us => "layout_us",
+                        KeyLayout::German => "layout_de",
+                        KeyLayout::Sheet(_) => "layout_other",
+                    });
+                    reply.action = Action::Layout(layout);
+                    reply.put(b"keyboard layout: ");
+                    reply.put(layout.name().as_bytes());
+                    reply.put(b"\r\n");
+                    return;
+                }
             }
-            b"layout us" if !self.overflow => {
-                reply.ran = Some("layout_us");
-                reply.action = Action::Layout(KeyLayout::Us);
-                reply.put(b"keyboard layout: US\r\n");
-                return;
-            }
-            b"layout de" if !self.overflow => {
-                reply.ran = Some("layout_de");
-                reply.action = Action::Layout(KeyLayout::German);
-                reply.put(b"keyboard layout: German\r\n");
+            b"layouts" if !self.overflow => {
+                reply.ran = Some("layouts");
+                reply.put(b"layout CODE chooses one; Left GUI+Space goes back to the last:\r\n");
+                for place in 0..KeyLayout::COUNT {
+                    let code = KeyLayout::at(place).code().as_bytes();
+                    reply.put(code);
+                    reply.put(if place % 13 == 12 { b"\r\n" } else { b" " });
+                }
+                reply.put(b"\r\n");
                 return;
             }
             _ => {}
@@ -2210,7 +2217,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  screenshot (or the Print Screen key)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  screenshot (or the Print Screen key)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2543,7 +2550,13 @@ mod tests {
         let reply = typed(&mut shell, b"layout de\r");
         assert_eq!((reply.ran, reply.action), (Some("layout_de"), Action::Layout(KeyLayout::German)));
         assert!(reply.as_bytes().windows(25).any(|w| w == b"keyboard layout: German\r\n"));
-        for line in [b"layout\r".as_slice(), b"layout fr\r", b"Layout us\r"] {
+        let reply = typed(&mut shell, b"layout gr\r");
+        assert_eq!((reply.ran, reply.action), (Some("layout_other"), Action::Layout(KeyLayout::find(b"gr").unwrap())));
+        // The list has every one, and fits in an answer.
+        let reply = typed(&mut shell, b"layouts\r");
+        let list = text(&reply);
+        assert!((0..KeyLayout::COUNT).all(|place| list.split_whitespace().any(|code| code == KeyLayout::at(place).code())), "{list}");
+        for line in [b"layout\r".as_slice(), b"layout xx\r", b"layout \r", b"Layout us\r"] {
             let mut shell = Shell::new();
             let reply = typed(&mut shell, line);
             assert_eq!((reply.ran, reply.action), (Some("unknown"), Action::None));

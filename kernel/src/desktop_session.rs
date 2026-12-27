@@ -15,12 +15,13 @@
 use crate::desktop_output::Shown;
 use crate::hid_keymap::Layout;
 use crate::desktop_screens::{Adapters, Frame, Shared};
-use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetInfo, NetState, SoundChange, SoundInfo, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetInfo, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
+use wolfos_model::words::{Reader, Words};
 use wolfos_model::audio_mixer::{Mixer, Queues};
 use wolfos_model::audio_service::{self, Backend};
 use wolfos_model::net_service;
@@ -877,6 +878,9 @@ struct Buffers {
 static mut IMAGE_MEMORY: desk::ImageMemory = desk::ImageMemory::new(desk::IMAGE_POOL as u32, desk::IMAGE_ALIGN);
 /// The programs' windows' records.
 static mut PROGRAM_WINDOWS: app_windows::AppWindows = app_windows::AppWindows::new();
+/// The input method, its window, and where its sentences are worked out.
+static mut INPUT_METHOD: desk::Input = desk::Input::new();
+static mut INPUT_READER: Reader = Reader::new();
 
 /// The windows with grids, built and opened in place: WolfTerminal's
 /// (ADR-0333), WolfSettings', WolfFiles' and WolfEditor's (ADR-0336).
@@ -1219,15 +1223,6 @@ fn lifecycle(state: State) -> &'static str {
         State::Open | State::Focused => "open",
     }
 }
-
-fn layout_name(layout: KeyLayout) -> &'static str {
-    match layout {
-        KeyLayout::TurkishQ => "tr-q",
-        KeyLayout::Us => "us",
-        KeyLayout::German => "de",
-    }
-}
-
 /// The boot facts, kept while a device's proof sets itself up.
 #[cfg(desktop_device)]
 static mut PREPARED: Option<(Boot, Adapters)> = None;
@@ -1328,6 +1323,9 @@ pub fn run(
             core::str::from_utf8(wolf_files::error_name(wolf_files.error().unwrap_or(crate::wolffs::Error::NotFormatted))).unwrap_or("error")
         )),
     }
+    // The word lists the input methods choose from stand behind the fonts.
+    let words = boot.fonts.and_then(Words::find).unwrap_or(Words::NONE);
+    serial::write_fmt(format_args!("WOLFOS_DESKTOP_WORDS found={}\n", u8::from(!words.is_empty())));
     let windows = desk::Buffers {
         // SAFETY: BSP only, once; the desk exclusively owns its cells.
         settings_window: desk::SettingsWindow::closed(unsafe { &mut *(&raw mut SETTINGS_WINDOW) }, Layout::Us),
@@ -1344,6 +1342,11 @@ pub fn run(
         image_memory: unsafe { &mut *(&raw mut IMAGE_MEMORY) },
         // SAFETY: as for the windows above.
         program_windows: unsafe { &mut *(&raw mut PROGRAM_WINDOWS) },
+        // SAFETY: as for the windows above.
+        input: unsafe { &mut *(&raw mut INPUT_METHOD) },
+        // SAFETY: as for the windows above.
+        reader: unsafe { &mut *(&raw mut INPUT_READER) },
+        words,
     };
     let mut kernel = KernelProcs { services: &services };
     let adapters = RefCell::new(adapters);
@@ -1402,7 +1405,7 @@ pub fn run(
         view.physical().x,
         view.physical().y,
         if shown.arrow { "ps2-irq12" } else { "none" },
-        layout_name(desk.layout()),
+        desk.layout().code(),
         if desk.focused() == Some(desk::TERMINAL_ID) { "terminal" } else { "none" },
     ));
 
@@ -1579,7 +1582,7 @@ pub fn run(
         }
         if desk.layout() != layout {
             layout = desk.layout();
-            serial::write_fmt(format_args!("WOLFOS_DESKTOP_LAYOUT name={}\n", layout_name(layout)));
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_LAYOUT name={}\n", layout.code()));
         }
         if desk.speed() != speed {
             speed = desk.speed();
@@ -1596,7 +1599,7 @@ pub fn run(
             serial::write_fmt(format_args!(
                 "WOLFOS_DESKTOP_SETTINGS_SAVED file={} layout={} speed={speed}\n",
                 crate::wolf_settings::FILE,
-                layout_name(layout)
+                layout.code()
             ));
         }
         // A maximise, a restore or a grip drag, once the button is up:

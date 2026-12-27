@@ -513,7 +513,7 @@ mod tests {
 
     fn setter() -> Box<Typesetter> {
         let mut setter = Box::new(Typesetter::new());
-        assert_eq!(setter.load(FILE), 19);
+        assert_eq!(setter.load(FILE), 22);
         setter
     }
 

@@ -846,6 +846,11 @@ impl<'a> Files<'a> {
         Event::Committed
     }
 
+    /// Whether a prompt is open and takes text.
+    pub fn asking(&self) -> bool {
+        self.prompt.is_some()
+    }
+
     /// Typed bytes while a prompt is open: printable ASCII but '/' adds,
     /// Backspace takes back, Enter answers, Escape cancels.
     fn prompt_input(&mut self, mut prompt: Prompt, usage: u16, typed: &[u8]) -> Event {

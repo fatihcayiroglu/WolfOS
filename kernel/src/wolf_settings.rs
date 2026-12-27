@@ -6,6 +6,7 @@
 //! values into the file's text and back.
 
 use wolfos_model::audio_service::Controls;
+use wolfos_model::key_layouts::KeyLayout;
 use wolfos_model::civil_time::{parse_zone, zone_text};
 use wolfos_model::display_viewport::SCALES;
 use wolfos_model::screen_modes::{self, Info, SCREENS};
@@ -33,9 +34,11 @@ pub enum Row {
     Screen,
     /// The second screen: its size, or off.
     Second,
+    /// The layout Left GUI+Space changes to and back.
+    Other,
 }
 
-const ROWS: [Row; 7] = [Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second];
+const ROWS: [Row; 8] = [Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other];
 
 /// What a key asks the desktop to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +49,8 @@ pub enum Change {
     Selection,
     /// Switch to the next keyboard layout (+1) or the one before (-1).
     Layout(i8),
+    /// The same for the other layout.
+    Other(i8),
     /// Use this pointer speed.
     Speed(u8),
     Volume(u8),
@@ -62,16 +67,12 @@ pub const FILE: &str = "settings.conf";
 /// The most bytes that file holds when written here.
 pub const FILE_BYTES: usize = 128;
 
-/// The keyboard layouts' names in the file, in the order the desktop
-/// offers them: Turkish Q, US, German.
-pub const LAYOUTS: [&str; 3] = ["tr-q", "us", "de"];
-
 /// Settings read back from `FILE`: each one only if its line was there
 /// and its value one the desktop offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stored {
-    /// The layout's place in `LAYOUTS`.
-    pub layout: Option<usize>,
+    pub layout: Option<KeyLayout>,
+    pub other: Option<KeyLayout>,
     pub speed: Option<u8>,
     pub volume: Option<u8>,
     pub muted: Option<bool>,
@@ -86,10 +87,9 @@ pub struct Stored {
 /// screen switched off.
 pub type Screens = [Option<Option<(u32, u32)>>; SCREENS];
 
-/// The file's text for these values, a line each; a scale, a time zone and
-/// screen sizes only if one was chosen.
-/// `layout` is a place in `LAYOUTS`.
-pub fn store(layout: usize, speed: u8, audio: Controls, scale: u16, zone: i16, screens: Screens, out: &mut [u8; FILE_BYTES]) -> usize {
+/// The file's text for these values, a line each; a scale, a time zone,
+/// screen sizes and another layout than US only if one was chosen.
+pub fn store((layout, other): (KeyLayout, KeyLayout), speed: u8, audio: Controls, scale: u16, zone: i16, screens: Screens, out: &mut [u8; FILE_BYTES]) -> usize {
     let mut n = 0;
     let volume = digits(audio.volume().into());
     let percent = digits(scale);
@@ -98,7 +98,8 @@ pub fn store(layout: usize, speed: u8, audio: Controls, scale: u16, zone: i16, s
     let place: [&[u8]; 3] = if zone == 0 { [b""; 3] } else { [b"zone=", &east, b"\n"] };
     for part in [
         &b"layout="[..],
-        LAYOUTS[layout % LAYOUTS.len()].as_bytes(),
+        layout.code().as_bytes(),
+
         b"\nspeed=",
         &[b'0' + speed % 10],
         b"\nvolume=",
@@ -112,6 +113,9 @@ pub fn store(layout: usize, speed: u8, audio: Controls, scale: u16, zone: i16, s
         place[0],
         place[1],
         place[2],
+        &b"other="[..if other == KeyLayout::Us { 0 } else { 6 }],
+        if other == KeyLayout::Us { b"" } else { other.code().as_bytes() },
+        if other == KeyLayout::Us { b"" } else { b"\n" },
     ] {
         out[n..n + part.len()].copy_from_slice(part);
         n += part.len();
@@ -147,9 +151,8 @@ pub fn load(text: &[u8]) -> Stored {
         let Some(at) = line.iter().position(|&b| b == b'=') else { continue };
         let (name, value) = (line[..at].trim_ascii(), line[at + 1..].trim_ascii());
         match (name, value) {
-            (b"layout", _) if LAYOUTS.iter().any(|l| l.as_bytes() == value) => {
-                stored.layout = LAYOUTS.iter().position(|l| l.as_bytes() == value);
-            }
+            (b"layout", _) => stored.layout = KeyLayout::find(value).or(stored.layout),
+            (b"other", _) => stored.other = KeyLayout::find(value).or(stored.other),
             (b"speed", [digit]) if SPEEDS.contains(&digit.wrapping_sub(b'0')) => {
                 stored.speed = Some(digit - b'0');
             }
@@ -211,6 +214,7 @@ impl Settings {
         };
         match self.selected() {
             Row::Layout => Change::Layout(step as i8),
+            Row::Other => Change::Other(step as i8),
             Row::Speed => {
                 let at = SPEEDS.iter().position(|&s| s == speed).unwrap_or(0) as isize;
                 let next = (at + step).rem_euclid(SPEEDS.len() as isize) as usize;
@@ -225,7 +229,7 @@ impl Settings {
     }
 
     /// The window's text for the current values, as terminal output.
-    pub fn text(&self, layout: &[u8], speed: u8, audio: Controls, scale: u16, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
+    pub fn text(&self, (layout, other): (&[u8], &[u8]), speed: u8, audio: Controls, scale: u16, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
         out(b"\x1b[H\x1b[2J \x1b[1mWolfSettings\x1b[m\r\n\r\n");
         for (index, row) in ROWS.iter().enumerate() {
             out(if index == self.row { b" \x1b[7m> " } else { b"   " });
@@ -233,6 +237,10 @@ impl Settings {
                 Row::Layout => {
                     out(b"Keyboard layout  ");
                     out(layout);
+                }
+                Row::Other => {
+                    out(b"GUI+Space layout ");
+                    out(other);
                 }
                 Row::Speed => {
                     out(b"Pointer speed    ");
@@ -284,9 +292,13 @@ impl Settings {
 mod tests {
     use super::*;
 
+    pub fn layouts(place: usize) -> (KeyLayout, KeyLayout) {
+        (KeyLayout::at(place), KeyLayout::Us)
+    }
+
     fn text(s: &Settings, layout: &[u8], speed: u8) -> String {
         let mut bytes = Vec::new();
-        s.text(layout, speed, Controls::new(), 0, [Info::default(); SCREENS], &mut |b: &[u8]| bytes.extend_from_slice(b));
+        s.text((layout, b"Greek"), speed, Controls::new(), 0, [Info::default(); SCREENS], &mut |b: &[u8]| bytes.extend_from_slice(b));
         String::from_utf8(bytes).unwrap()
     }
 
@@ -304,8 +316,11 @@ mod tests {
         assert_eq!(s.selected(), Row::Mute);
         s.key(DOWN, true, 1, Controls::new());
         assert_eq!(s.selected(), Row::Scale);
-        for _ in 0..3 { s.key(DOWN, true, 1, Controls::new()); }
+        for _ in 0..2 { s.key(DOWN, true, 1, Controls::new()); }
         assert_eq!(s.selected(), Row::Second);
+        for _ in 0..2 { s.key(DOWN, true, 1, Controls::new()); }
+        assert_eq!((s.selected(), s.key(RIGHT, true, 1, Controls::new())), (Row::Other, Change::Other(1)));
+        s.key(UP, true, 1, Controls::new());
         // Releases and other keys do nothing.
         assert_eq!(s.key(UP, false, 1, Controls::new()), Change::None);
         assert_eq!(s.key(0x04, true, 1, Controls::new()), Change::None);
@@ -347,18 +362,22 @@ mod tests {
     #[test]
     fn values_go_to_the_file_and_come_back() {
         let mut out = [0u8; FILE_BYTES];
-        for layout in 0..LAYOUTS.len() {
+        for layout in 0..KeyLayout::COUNT {
             for speed in SPEEDS {
-                let n = store(layout, speed, Controls::new(), 0, 0, [None; 2], &mut out);
-                assert_eq!(load(&out[..n]), Stored { layout: Some(layout), speed: Some(speed), volume: Some(100), muted: Some(false), scale: None, zone: None, screens: [None; 2] });
+                let n = store(layouts(layout), speed, Controls::new(), 0, 0, [None; 2], &mut out);
+                assert_eq!(load(&out[..n]), Stored { layout: Some(KeyLayout::at(layout)), other: None, speed: Some(speed), volume: Some(100), muted: Some(false), scale: None, zone: None, screens: [None; 2] });
             }
         }
-        let n = store(1, 2, Controls::new(), 0, 0, [None; 2], &mut out);
+        let n = store(layouts(1), 2, Controls::new(), 0, 0, [None; 2], &mut out);
         assert_eq!(&out[..n], b"layout=us\nspeed=2\nvolume=100\nmuted=0\n");
-        let n = store(2, 3, Controls::new(), 0, 0, [None; 2], &mut out);
+        let n = store(layouts(2), 3, Controls::new(), 0, 0, [None; 2], &mut out);
         assert_eq!(&out[..n], b"layout=de\nspeed=3\nvolume=100\nmuted=0\n");
+        // The other layout, if it is not the US one it always was.
+        let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"ja").unwrap()), 1, Controls::new(), 0, 0, [None; 2], &mut out);
+        assert!(out[..n].ends_with(b"\nother=ja\n"));
+        assert_eq!(load(&out[..n]).other.map(KeyLayout::name), Some("Japanese"));
         // Written by hand: spaces, CRLF and other lines are fine.
-        assert_eq!(load(b"# mine\r\n layout = tr-q \r\nspeed=3\r\n"), Stored { layout: Some(0), speed: Some(3), ..Stored::default() });
+        assert_eq!(load(b"# mine\r\n layout = tr-q \r\nspeed=3\r\n"), Stored { layout: Some(KeyLayout::at(0)), other: None, speed: Some(3), ..Stored::default() });
     }
 
     #[test]
@@ -369,13 +388,13 @@ mod tests {
         assert_eq!(s.key(LEFT, true, 1, Controls::new()), Change::Scale(-1));
         let shown = |scale| {
             let mut bytes = Vec::new();
-            s.text(b"US", 1, Controls::new(), scale, [Info::default(); SCREENS], &mut |b: &[u8]| bytes.extend_from_slice(b));
+            s.text((b"US", b"US"), 1, Controls::new(), scale, [Info::default(); SCREENS], &mut |b: &[u8]| bytes.extend_from_slice(b));
             String::from_utf8(bytes).unwrap()
         };
         assert!(shown(0).contains("> Interface scale  Auto \x1b[m"));
         assert!(shown(150).contains("> Interface scale  150% \x1b[m"));
         let mut out = [0u8; FILE_BYTES];
-        let n = store(0, 3, Controls::new(), 400, 0, [None; 2], &mut out);
+        let n = store(layouts(0), 3, Controls::new(), 400, 0, [None; 2], &mut out);
         assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\n");
         assert_eq!(load(&out[..n]).scale, Some(400));
         for bad in [&b"scale=110"[..], b"scale=1000", b"scale=", b"scale=-1", b"scale=auto"] {
@@ -397,14 +416,15 @@ mod tests {
 #[cfg(test)]
 mod audio_tests {
     use super::*;
+    use super::tests::layouts;
     #[test]
     fn persistent_audio_options_are_bounded_and_legacy_files_still_load() {
         let mut audio = Controls::new();
         audio.set_volume(35);
         audio.set_muted(true);
         let mut bytes = [0; FILE_BYTES];
-        let n = store(1, 2, audio, 0, 0, [None; 2], &mut bytes);
-        assert_eq!(load(&bytes[..n]), Stored { layout: Some(1), speed: Some(2), volume: Some(35), muted: Some(true), scale: None, zone: None, screens: [None; 2] });
+        let n = store(layouts(1), 2, audio, 0, 0, [None; 2], &mut bytes);
+        assert_eq!(load(&bytes[..n]), Stored { layout: Some(KeyLayout::at(1)), other: None, speed: Some(2), volume: Some(35), muted: Some(true), scale: None, zone: None, screens: [None; 2] });
         assert_eq!(load(b"volume=101\nvolume=-1\nmuted=2\nmic=allow\n"), Stored::default());
         assert_eq!(load(b"volume=0\nvolume=999\nmuted=1\n"), Stored { volume: Some(0), muted: Some(true), ..Stored::default() });
         let mut state = Settings::new();
@@ -420,8 +440,8 @@ mod audio_tests {
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
         let mut out = [0u8; FILE_BYTES];
-        let n = store(0, 3, Controls::new(), 400, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nzone=-09:30\nscreen=7680x4320\nscreen2=7680x4320\n");
+        let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), 400, -570, [Some(Some((7680, 4320))); 2], &mut out);
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!(load(&out[..n]).zone, Some(-570));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
@@ -429,7 +449,7 @@ mod audio_tests {
     #[test]
     fn screen_sizes_are_shown_stepped_and_kept() {
         let mut out = [0u8; FILE_BYTES];
-        let n = store(1, 1, Controls::new(), 0, 0, [None, Some(None)], &mut out);
+        let n = store(layouts(1), 1, Controls::new(), 0, 0, [None, Some(None)], &mut out);
         assert_eq!(&out[..n], b"layout=us\nspeed=1\nvolume=100\nmuted=0\nscreen2=off\n");
         assert_eq!(load(&out[..n]).screens, [None, Some(None)]);
         assert_eq!(load(b"screen=1920x1080\nscreen2=640x480").screens, [Some(Some((1920, 1080))), Some(Some((640, 480)))]);
@@ -439,7 +459,7 @@ mod audio_tests {
         assert_eq!(s.key(RIGHT, true, 1, Controls::new()), Change::Screen(0, 1));
         let shown = |s: &Settings, screens| {
             let mut bytes = Vec::new();
-            s.text(b"US", 1, Controls::new(), 0, screens, &mut |b: &[u8]| bytes.extend_from_slice(b));
+            s.text((b"US", b"US"), 1, Controls::new(), 0, screens, &mut |b: &[u8]| bytes.extend_from_slice(b));
             String::from_utf8(bytes).unwrap()
         };
         let on = Info { size: Some((1920, 1080)), offered: 0x7f, millimetres: None };
