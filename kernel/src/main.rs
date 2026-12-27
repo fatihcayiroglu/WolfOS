@@ -316,6 +316,9 @@ mod app_files;
 // windows desktop programs open with them (ADR-0349).
 #[cfg(wolfos_desktop)]
 mod wolfgfx;
+// A line of text on the desktop, outside of terminals.
+#[cfg(wolfos_desktop)]
+mod text_line;
 // The fragment programs WolfGFX's triangles run (ADR-0359).
 #[cfg(wolfos_desktop)]
 mod wolfir;

@@ -23,6 +23,8 @@ pub mod gfx_raster;
 use crate::gfx_raster;
 
 use gfx_raster::Rect;
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::paint::detailed;
 #[cfg(not(wolfos_desktop))]
 use gfx_raster::{Blend, Image, Surface};
 
@@ -107,6 +109,9 @@ struct Window<'a> {
     width: u32,
     height: u32,
     pixels: Pixels<'a>,
+    /// The image's pixels to a hundred units of the window (ADR-0457).
+    #[cfg(any(test, wolfos_desktop))]
+    detail: u16,
     opaque: bool,
     /// A hidden window keeps its place in the stack and its image but is
     /// neither drawn nor hit.
@@ -408,6 +413,8 @@ impl<'a, const N: usize> Compositor<'a, N> {
             width,
             height,
             pixels,
+            #[cfg(any(test, wolfos_desktop))]
+            detail: 100,
             opaque,
             hidden: false,
         };
@@ -477,7 +484,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     /// draws all of it. The buffer the window was added with must hold the
     /// new size; an opaque window that `draw` left translucent anywhere is
     /// blended from then on. The old and new areas are both repainted.
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(test)]
     pub fn resize(
         &mut self,
         id: u32,
@@ -485,25 +492,41 @@ impl<'a, const N: usize> Compositor<'a, N> {
         height: u32,
         draw: impl FnOnce(&mut [u32], u32),
     ) -> Result<(), Error> {
+        self.resize_detailed(id, (width, height), self.detail(id)?, draw)
+    }
+
+    /// Like [`resize`](Self::resize), the image from now on with `detail`
+    /// pixels to a hundred units.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn resize_detailed(
+        &mut self,
+        id: u32,
+        (width, height): (u32, u32),
+        detail: u16,
+        draw: impl FnOnce(&mut [u32], u32),
+    ) -> Result<(), Error> {
         let index = self.find(id)?;
         let window = self.window_mut(index);
-        let size = width as usize * height as usize;
+        let row = detailed(width, detail);
+        let size = row as usize * detailed(height, detail) as usize;
         let Some(pixels) = window.pixels.editable() else {
             return Err(Error::NotEditable);
         };
         if width == 0
             || height == 0
+            || detail == 0
             || width > MAX_SPAN / 2
             || height > MAX_SPAN / 2
             || pixels.len() < size
         {
             return Err(Error::InvalidImage);
         }
-        draw(&mut pixels[..size], width);
+        draw(&mut pixels[..size], row);
         let translucent = pixels[..size].iter().any(|p| p >> 24 != 0xff);
         let old = Area::of(window);
         window.width = width;
         window.height = height;
+        window.detail = detail;
         if translucent {
             window.opaque = false;
         }
@@ -511,6 +534,42 @@ impl<'a, const N: usize> Compositor<'a, N> {
         self.damage(old);
         self.damage(new);
         Ok(())
+    }
+
+    /// Give a window's image `detail` pixels to a hundred units. What it
+    /// shows stays, coarser or in larger squares, until it is drawn again.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_detail(&mut self, id: u32, detail: u16) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let window = self.window_mut(index);
+        let sizes = |detail| (detailed(window.width, detail) as usize, detailed(window.height, detail) as usize);
+        let ((from_w, from_h), (to_w, to_h)) = (sizes(window.detail), sizes(detail));
+        let Some(pixels) = window.pixels.editable() else {
+            return Err(Error::NotEditable);
+        };
+        if to_w == 0 || to_h == 0 || pixels.len() < to_w * to_h {
+            return Err(Error::InvalidImage);
+        }
+        // In place: going up from the end and down from the start, a pixel is
+        // read before anything is written over it.
+        let mut copy = |at: usize| {
+            let (x, y) = (at % to_w * from_w / to_w, at / to_w * from_h / to_h);
+            pixels[at] = pixels[y * from_w + x];
+        };
+        if to_w * to_h > from_w * from_h {
+            (0..to_w * to_h).rev().for_each(&mut copy);
+        } else {
+            (0..to_w * to_h).for_each(&mut copy);
+        }
+        window.detail = detail;
+        let area = Area::of(window);
+        self.damage(area);
+        Ok(())
+    }
+
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn detail(&self, id: u32) -> Result<u16, Error> {
+        Ok(self.window(self.find(id)?).detail)
     }
 
     /// Give a painted window a new size, keeping its top-left corner.
@@ -645,11 +704,16 @@ impl<'a, const N: usize> Compositor<'a, N> {
         let index = self.find(id)?;
         let window = self.window_mut(index);
         let (width, height) = (window.width, window.height);
+        #[cfg(any(test, wolfos_desktop))]
+        let pixel = |unit: u32| detailed(unit, window.detail);
+        #[cfg(not(any(test, wolfos_desktop)))]
+        let pixel = |unit: u32| unit;
+        let line = pixel(width) as usize;
         let Some(pixels) = window.pixels.editable() else {
             return Err(Error::NotEditable);
         };
-        let size = width as usize * height as usize;
-        let Some(part) = draw(&mut pixels[..size], width) else {
+        let size = line * pixel(height) as usize;
+        let Some(part) = draw(&mut pixels[..size], line as u32) else {
             return Ok(None);
         };
         // Keep only what lies inside the window.
@@ -667,10 +731,9 @@ impl<'a, const N: usize> Compositor<'a, N> {
             height: y1 - y0,
         };
         if window.opaque {
-            let rows = y0 as usize..y1 as usize;
-            let translucent = rows.into_iter().any(|y| {
-                let row = y * width as usize;
-                pixels[row + x0 as usize..row + x1 as usize]
+            let translucent = (pixel(y0) as usize..pixel(y1) as usize).any(|y| {
+                let row = y * line;
+                pixels[row + pixel(x0) as usize..row + pixel(x1) as usize]
                     .iter()
                     .any(|p| p >> 24 != 0xff)
             });
@@ -735,8 +798,15 @@ impl<'a, const N: usize> Compositor<'a, N> {
                 if matches!(window.pixels, Pixels::Painted) {
                     return inside.then_some(window.id);
                 }
-                let pixel =
-                    inside.then(|| window.pixels.get()[(dy * window.width as i64 + dx) as usize]);
+                #[cfg(any(test, wolfos_desktop))]
+                let (dx, dy, width) = {
+                    let first = |unit: i64| i64::from(detailed(unit as u32, window.detail));
+                    let (last_x, last_y) = (first(window.width.into()) - 1, first(window.height.into()) - 1);
+                    if inside { (first(dx).min(last_x), first(dy).min(last_y), last_x + 1) } else { (0, 0, 0) }
+                };
+                #[cfg(not(any(test, wolfos_desktop)))]
+                let width = window.width as i64;
+                let pixel = inside.then(|| window.pixels.get()[(dy * width + dx) as usize]);
                 pixel.filter(|p| p >> 24 != 0).map(|_| window.id)
             })
     }
@@ -1620,6 +1690,53 @@ mod tests {
         // Partly transparent still counts as a hit.
         assert_ne!(high[5 * 20 + 5] >> 24, 0xff);
         assert_eq!(c.hit(15, 15), Some(2));
+    }
+
+    #[test]
+    fn a_finer_image_covers_the_same_window() {
+        // A window of 10 x 6 units over another, both of colours only.
+        let mut under = vec![0xff00_00ff; 40 * 40];
+        let mut over = vec![0; 40 * 24];
+        let mut wm = Compositor::<4>::new(60, 40, 0xff00_0000).unwrap();
+        wm.add_editable(1, 0, 0, 40, 40, &mut under, true).unwrap();
+        over.fill(0xff11_1111);
+        wm.add_editable(2, 5, 5, 10, 6, &mut over, true).unwrap();
+        let paint = |pixels: &mut [u32], _| (0..).zip(pixels).for_each(|(n, px)| *px = 0xff00_0000 | n);
+        wm.resize(2, 10, 6, paint).unwrap();
+        for detail in [100, 125, 150, 400, 250, 100, 75, 100] {
+            let before: Vec<u32> = wm.pixels(2).unwrap().to_vec();
+            let (w0, h0) = (detailed(10, wm.detail(2).unwrap()), detailed(6, wm.detail(2).unwrap()));
+            wm.set_detail(2, detail).unwrap();
+            let (w, h) = (detailed(10, detail), detailed(6, detail));
+            for y in 0..h {
+                for x in 0..w {
+                    let from = (y * h0 / h) * w0 + x * w0 / w;
+                    assert_eq!(wm.pixels(2).unwrap()[(y * w + x) as usize], before[from as usize], "{detail} {x},{y}");
+                }
+            }
+            assert_eq!(wm.hit(5, 5), Some(2));
+            assert_eq!(wm.hit(14, 10), Some(2));
+            assert_eq!(wm.hit(15, 10), Some(1));
+            // A change is told in units, of an image in its own pixels.
+            let changed = wm.edit(2, |pixels, row| {
+                assert_eq!((row, pixels.len() as u32), (w, w * h));
+                Some(Rect { x: 8, y: 0, width: 9, height: 2 })
+            });
+            assert_eq!(changed, Ok(Some(Rect { x: 8, y: 0, width: 2, height: 2 })));
+        }
+        // No room for more, and no size at all, change nothing.
+        assert_eq!(wm.set_detail(2, 401), Err(Error::InvalidImage));
+        assert_eq!(wm.set_detail(2, 0), Err(Error::InvalidImage));
+        assert_eq!(wm.detail(2), Ok(100));
+        // A clear pixel lets the pointer through, a whole unit of it.
+        wm.set_detail(2, 200).unwrap();
+        wm.edit(2, |pixels, row| {
+            for at in [0, 1, row as usize, row as usize + 1] {
+                pixels[at] = 0;
+            }
+            Some(Rect { x: 0, y: 0, width: 1, height: 1 })
+        }).unwrap();
+        assert_eq!((wm.hit(5, 5), wm.hit(6, 5)), (Some(1), Some(2)));
     }
 
     #[test]

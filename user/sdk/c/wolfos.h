@@ -293,6 +293,9 @@ void gfx_view(struct gfx_list *l, int cx, int cy, int focal);
 void gfx_raster(struct gfx_list *l, int flags);
 /* ADR-0382: the w x h part at (sx, sy) of an image, drawn at (x, y). */
 void gfx_image(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int x, int y);
+/* ADR-0457: the same drawn over dw x dh units, larger or smaller; copied
+ * pixel by pixel where it has as many pixels as the window has there. */
+void gfx_stretch(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int x, int y, int dw, int dh);
 
 /* An event record (WIN_EVENT) and its kinds. */
 struct wolf_event {
@@ -303,6 +306,10 @@ struct wolf_event {
     char text[4];
     u8 dropped, waiting;
 };
-enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6 };
+enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6, EV_SCALE = 7 };
+/* EV_SCALE (ADR-0457): the window has x pixels to a hundred units now, 100
+ * until told. What was drawn stays; drawn again, it has the new detail. */
+/* The first pixel of unit `at` in such a window. */
+static inline u32 wolf_pixel(u32 at, u32 percent) { return (u32)(((u64)at * percent + 99) / 100); }
 
 #endif

@@ -734,7 +734,8 @@ pub mod desk {
     use super::desktop_input::{Delivery, Event, RouteError, Router};
     use super::desktop_shell::{Action, CORES, CoreState, CoreTicks, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
     use super::gfx_raster::Rect;
-    use wolfos_model::paint::{Covers, Map, Painter};
+    use core::cell::RefCell;
+    use wolfos_model::paint::{Covers, Glyphs, Map, Painter, detailed};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
@@ -792,9 +793,13 @@ pub mod desk {
     /// A program window's largest content, and its frame's.
     pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
-    /// whatever size the window shows.
-    const SURFACE: wolfgpu::Kind =
-        wolfgpu::Kind::Surface { width: app_windows::MAX_W as u16, height: app_windows::MAX_H as u16 };
+    /// whatever size and detail the window shows.
+    const fn surface(pixels: usize) -> wolfgpu::Kind {
+        // As rows of the longest there can be: 192 to 3072 of them.
+        wolfgpu::Kind::Surface { width: wolfgpu::MAX_SIDE, height: (pixels / wolfgpu::MAX_SIDE as usize) as u16 }
+    }
+    /// The most pixels a program window uses: the largest at 400 percent.
+    pub const MOST_PIXELS: usize = 16 * PROGRAM_PIXELS;
     /// Images programs keep in WolfGPU (ADR-0382): this many at once among
     /// all programs, each at most `IMAGE_SIDE` on a side.
     pub const IMAGES: usize = 32;
@@ -813,7 +818,9 @@ pub mod desk {
     pub type ImageMemory = wolfgpu_memory::Memory<IMAGE_BLOCKS>;
     /// What one process may hold in WolfGPU: a surface for each window
     /// slot and the whole image pool.
-    const GPU_QUOTA: u64 = SURFACE.bytes() * app_windows::SLOTS as u64 + 4 * IMAGE_POOL as u64;
+    const fn gpu_quota(surface: wolfgpu::Kind) -> u64 {
+        surface.bytes() * app_windows::SLOTS as u64 + 4 * IMAGE_POOL as u64
+    }
     /// What a program window shows before it draws.
     const PROGRAM_BACKGROUND: u32 = 0xff20_2028;
 
@@ -986,10 +993,11 @@ pub mod desk {
         pub files_window: &'a mut FilesWindow,
         pub editor_window: &'a mut EditorWindow,
         pub wolf_editor: &'a mut Editor,
-        /// The programs' windows, `PROGRAM_PIXELS` each (ADR-0349).
+        /// The programs' windows (ADR-0349), all as long: `PROGRAM_PIXELS`
+        /// at least, and more for more detail on a finer screen (ADR-0457).
         pub programs: [&'a mut [u32]; app_windows::SLOTS],
         /// The depth buffer a program's list draws with (ADR-0359),
-        /// `PROGRAM_PIXELS` long; it holds only one list's depths at a time.
+        /// as long as a window's pixels; it holds only one list's depths at a time.
         pub program_depth: &'a mut [u16],
         /// The programs' images (ADR-0382, ADR-0389): `IMAGE_POOL` pixels.
         pub program_images: &'a mut [u32],
@@ -1173,6 +1181,8 @@ pub mod desk {
         images: [Option<Image>; IMAGES],
         image_pixels: &'a mut [u32],
         image_memory: &'a mut ImageMemory,
+        /// What text in programs' lists is set with, as the screens' is.
+        glyphs: Option<&'a RefCell<Glyphs<'static>>>,
     }
 
     /// One program image: its WolfGPU texture, owner and size.
@@ -1494,6 +1504,7 @@ pub mod desk {
                 reader,
                 words,
             } = buffers;
+            let room = program_depth.len();
             if program_images.len() < IMAGE_POOL {
                 return Err(Error::InvalidImage.into());
             }
@@ -1512,7 +1523,7 @@ pub mod desk {
                 let app = PROGRAM_IDS[slot];
                 let (w, h) = (app_windows::MIN_W, app_windows::MIN_H);
                 let (fw, fh) = window_frame::outer_resizable(w, h);
-                if pixels.len() < PROGRAM_PIXELS {
+                if pixels.len() < PROGRAM_PIXELS || pixels.len() != room {
                     return Err(Error::InvalidImage.into());
                 }
                 pixels[..(w * h) as usize].fill(PROGRAM_BACKGROUND);
@@ -1638,7 +1649,7 @@ pub mod desk {
                 program_keys: Keymap::new(Layout::TurkishQ),
                 program_restore: [None; app_windows::SLOTS],
                 program_depth,
-                gpu: wolfgpu::Gpu::new(GPU_QUOTA),
+                gpu: wolfgpu::Gpu::new(gpu_quota(surface(room))),
                 surfaces: [None; app_windows::SLOTS],
                 images: [None; IMAGES],
                 image_pixels: program_images,
@@ -1646,6 +1657,7 @@ pub mod desk {
                     *image_memory = ImageMemory::new(IMAGE_POOL as u32, IMAGE_ALIGN);
                     image_memory
                 },
+                glyphs: None,
             })
         }
 
@@ -2320,8 +2332,8 @@ pub mod desk {
                     let _ = taskbar::paint(painter, width, &buttons[..count], open);
                 }
                 _ if program(id).is_some() => {
-                    if let Ok(pixels) = self.desktop.pixels(id) {
-                        painter.image(width, height, pixels);
+                    if let (Ok(pixels), Ok(detail)) = (self.desktop.pixels(id), self.desktop.detail(id)) {
+                        painter.image(width, height, detail, pixels);
                     }
                 }
                 _ => {
@@ -3535,9 +3547,28 @@ pub mod desk {
             self.windows.push(slot, app_windows::Event::key(usage, down, &text[..n]));
         }
 
-        /// Give a program window `width` x `height` pixels, kept within its
+        /// What sets the text of programs' windows; without it only plain
+        /// letters show, at their own size.
+        pub fn set_glyphs(&mut self, glyphs: &'a RefCell<Glyphs<'static>>) {
+            self.glyphs = Some(glyphs);
+        }
+
+        /// How many pixels to a hundred units a program window of this size
+        /// has: as many as the finest screen, or less where its buffer has
+        /// no room for that (ADR-0457).
+        fn detail(&self, width: u32, height: u32) -> u16 {
+            let finest = (0..SCREENS).filter_map(|n| self.screen_view(n)).map(|on| on.view.percent()).max().unwrap_or(100);
+            let fits = |percent: u16| {
+                let (w, h) = (detailed(width, percent), detailed(height, percent));
+                w.max(h) <= wolfgpu::MAX_SIDE.into() && w as usize * h as usize <= self.program_depth.len()
+            };
+            [finest, 300, 200, 100].into_iter().find(|&percent| percent <= finest && fits(percent)).unwrap_or(100)
+        }
+
+        /// Give a program window `width` x `height` units, kept within its
         /// limits and the work area of screen `on`; it is cleared, its frame redrawn, and
-        /// the program told the size it now has.
+        /// the program told the size it now has. It has the pixels the
+        /// screens show it with, and is told of that too.
         fn program_resize(&mut self, slot: usize, on: u8, width: u32, height: u32) -> Result<(), DeskError> {
             let app = PROGRAM_IDS[slot];
             let (_, _, work_w, work_h) = self.work(on);
@@ -3547,12 +3578,20 @@ pub mod desk {
                 return Ok(());
             };
             let (_, _, cw, ch) = self.desktop.bounds(app)?;
+            let detail = self.detail(w, h);
+            let finer = detail != self.desktop.detail(app)?;
+            if finer {
+                self.windows.push(slot, app_windows::Event::scale(detail));
+            }
             if (cw, ch) == (w, h) {
+                if finer {
+                    self.desktop.set_detail(app, detail)?;
+                }
                 return Ok(());
             }
             let (fw, fh) = window_frame::outer_resizable(w, h);
             self.desktop.resize_painted(app + FRAME, fw, fh)?;
-            self.desktop.resize(app, w, h, |pixels, _| pixels.fill(PROGRAM_BACKGROUND))?;
+            self.desktop.resize_detailed(app, (w, h), detail, |pixels, _| pixels.fill(PROGRAM_BACKGROUND))?;
             self.windows.push(slot, app_windows::Event::resize(w, h));
             Ok(())
         }
@@ -3562,7 +3601,7 @@ pub mod desk {
         pub fn program_create(&mut self, pid: u64, width: u32, height: u32, title: &[u8]) -> Result<u64, ProgramError> {
             let owner = wolfgpu::Pid::try_from(pid).map_err(|_| ProgramError::Desk)?;
             let (slot, handle) = self.windows.create(pid, width, height, title).map_err(ProgramError::Window)?;
-            match self.gpu.create(owner, SURFACE) {
+            match self.gpu.create(owner, surface(self.program_depth.len())) {
                 Ok(surface) => self.surfaces[slot] = Some(surface),
                 Err(error) => {
                     self.windows.destroy(slot);
@@ -3577,7 +3616,7 @@ pub mod desk {
             let made = self
                 .desktop
                 .resize_painted(app + FRAME, fw, fh)
-                .and_then(|()| self.desktop.resize(app, width, height, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
+                .and_then(|()| self.desktop.resize_detailed(app, (width, height), 100, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
             if made.is_err() {
                 self.release_surface(slot, pid);
                 self.windows.destroy(slot);
@@ -3607,17 +3646,31 @@ pub mod desk {
             // anything.
             wolfgfx::check(list).map_err(ProgramError::List)?;
             let mut outcome = Err(ProgramError::Desk);
+            let app = PROGRAM_IDS[slot];
+            let (_, _, width, height) = self.desktop.bounds(app).map_err(|_| ProgramError::Desk)?;
+            let percent = self.desktop.detail(app).map_err(|_| ProgramError::Desk)?;
+            // The painter has them only while it paints.
+            let mut kept = self.glyphs.and_then(|glyphs| glyphs.try_borrow_mut().ok());
+            let mut none = Glyphs::new(&mut [], &mut [], &mut []);
             let (gpu, desktop, depth) = (&mut self.gpu, &mut self.desktop, &mut *self.program_depth);
             let own = OwnImages { pid, images: &self.images, pixels: &*self.image_pixels };
             let (edited, _fence) = gpu
                 .run_now(owner, &[surface], || {
-                    desktop.edit(PROGRAM_IDS[slot], |pixels, width| {
-                        let height = (pixels.len() as u32).checked_div(width)?;
-                        let mut surface = wolfgfx::Surface { pixels, width, height };
-                        let drawn = wolfgfx::run_with(list, &mut surface, Some(&mut *depth), &own);
+                    desktop.edit(app, |pixels, _| {
+                        let mut surface = wolfgfx::Surface { pixels, width, height, percent };
+                        let glyphs = match kept.as_deref_mut() {
+                            Some(glyphs) => glyphs,
+                            None => &mut none,
+                        };
+                        let drawn = wolfgfx::run_with(list, &mut surface, Some(&mut *depth), &own, glyphs);
                         let damage = drawn.as_ref().ok().and_then(|d| d.damage);
                         outcome = drawn.map_err(ProgramError::List);
-                        damage.map(|d| Rect { x: d.x, y: d.y, width: d.w, height: d.h })
+                        // A screen with other pixels may show a changed one
+                        // in part next to where it is.
+                        damage.map(|d| {
+                            let (x, y) = (d.x.saturating_sub(1), d.y.saturating_sub(1));
+                            Rect { x, y, width: d.x + d.w + 1 - x, height: d.y + d.h + 1 - y }
+                        })
                     })
                 })
                 .map_err(ProgramError::Gpu)?;
@@ -4389,7 +4442,7 @@ pub mod desk {
         /// The canvas at 100%, its rows one after another.
         impl Output for Vec<u32> {
             fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
-                use wolfos_model::{display_viewport::{Area, Viewport}, paint::{self, Glyphs, Map}};
+                use wolfos_model::{display_viewport::{Area, Viewport}, paint};
                 let (width, _) = desk.canvas();
                 let (mut slots, mut samples, mut pool) = (vec![None; paint::SLOTS], vec![0; paint::SAMPLES], vec![0; paint::POOL]);
                 let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
@@ -5025,6 +5078,71 @@ pub mod desk {
         }
 
         #[test]
+        fn a_program_window_has_the_pixels_of_the_finest_screen() {
+            use app_windows::Event as E;
+            let mut b = bufs();
+            // Room for the largest window at 200 percent.
+            for pixels in &mut b.programs {
+                pixels.resize(4 * PROGRAM_PIXELS, 0);
+            }
+            b.program_depth.resize(4 * PROGRAM_PIXELS, 0);
+            let mut screens = two((1920, 1080), None, [screen_modes::fitting(64 << 20); 2]);
+            let mut desk = open!(1920, 1080, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(desk.set_scale(150).unwrap());
+            let (pid, app) = (6, PROGRAM_IDS[0]);
+            let handle = desk.program_create(pid, 200, 120, b"Demo").unwrap();
+            assert_eq!(events(&mut desk, pid, handle), [E::scale(150), E::focus(true)]);
+            assert_eq!((desk.desktop.detail(app), desk.desktop.pixels(app).unwrap().len()), (Ok(150), 4 * PROGRAM_PIXELS));
+            // A list in units gives the surface's pixels, and the screen has
+            // the same ones.
+            let mut list = wolfgfx::List::<64>::new();
+            list.clear(0xff00_0080).rect(1, 1, 1, 1, 0xffff_ff00).rect(199, 119, 1, 1, 0xffff_0000);
+            desk.program_draw(pid, handle, list.as_bytes()).unwrap();
+            let pixels = desk.desktop.pixels(app).unwrap();
+            let lit: Vec<usize> = (0..300 * 180).filter(|&at| pixels[at] == 0xffff_ff00).collect();
+            assert_eq!(lit, [2 * 300 + 2]);
+            assert_eq!(pixels[180 * 300 - 1], 0xffff_0000);
+            let view = desk.screen_view(0).unwrap();
+            let (x, y, w, h) = desk.window(app).unwrap();
+            let map = Map::new(view.view, view.left, view.top);
+            let area = map.area(x, y, w, h).unwrap();
+            let mut shown = vec![0; (area.width * area.height) as usize];
+            let mut none = Glyphs::new(&mut [], &mut [], &mut []);
+            desk.paint(&mut Painter::new(&mut shown, map, area, &mut none).unwrap());
+            assert_eq!(shown[(2 * area.width + 2) as usize], 0xffff_ff00);
+            // Another scale is told; what was drawn stays where it was.
+            assert!(desk.set_scale(200).unwrap());
+            assert_eq!(events(&mut desk, pid, handle), [E::scale(200)]);
+            let pixels = desk.desktop.pixels(app).unwrap();
+            assert_eq!((pixels[3 * 400 + 3], pixels[240 * 400 - 1]), (0xffff_ff00, 0xffff_0000));
+            assert!(desk.set_scale(100).unwrap());
+            assert_eq!(events(&mut desk, pid, handle), [E::scale(100)]);
+            // A size the buffer has no such detail for gets less.
+            assert_eq!([(1024, 768), (512, 384), (100, 80)].map(|(w, h)| desk.detail(w, h)), [100; 3]);
+            assert!(desk.set_scale(200).unwrap());
+            assert_eq!([(1024, 768), (512, 384)].map(|(w, h)| desk.detail(w, h)), [200; 2]);
+            desk.program_destroy(pid, handle).unwrap();
+        }
+
+        #[test]
+        fn a_window_without_room_for_more_pixels_keeps_whole_units() {
+            let mut b = bufs();
+            let mut screens = two((3840, 2160), None, [screen_modes::fitting(64 << 20); 2]);
+            let mut desk = open!(1920, 1080, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(desk.set_scale(400).unwrap());
+            for ((w, h), detail) in [((256, 192), 400), ((300, 200), 300), ((400, 300), 200), ((900, 500), 100)] {
+                assert_eq!(desk.detail(w, h), detail);
+                let handle = desk.program_create(6, w, h, b"Demo").unwrap();
+                assert_eq!(desk.desktop.detail(PROGRAM_IDS[0]), Ok(detail), "{w}x{h}");
+                desk.program_destroy(6, handle).unwrap();
+            }
+        }
+
+        #[test]
         fn a_process_that_ends_takes_its_windows_with_it() {
             let mut b = bufs();
             let mut desk = open!(800, 600, b).unwrap();
@@ -5056,7 +5174,7 @@ pub mod desk {
             let one = desk.program_create(6, 100, 80, b"One").unwrap();
             let two = desk.program_create(7, 100, 80, b"Two").unwrap();
             assert_eq!(desk.gpu.in_use(), 2);
-            assert_eq!(desk.gpu.held(6), SURFACE.bytes());
+            assert_eq!(desk.gpu.held(6), surface(PROGRAM_PIXELS).bytes());
             // Each draw is a fenced submission, finished before it returns.
             let mut list = wolfgfx::List::<64>::new();
             list.clear(0xff00_0080);
@@ -5087,7 +5205,7 @@ pub mod desk {
             let image = desk.image_create(6, 2, 2).unwrap();
             desk.image_write(6, image, 0, &[0xff11_1111, 0xff22_2222]).unwrap();
             desk.image_write(6, image, 1, &[0xff33_3333, 0x0000_0000]).unwrap();
-            assert_eq!(desk.gpu.held(6), SURFACE.bytes() + 16);
+            assert_eq!(desk.gpu.held(6), surface(PROGRAM_PIXELS).bytes() + 16);
             let mut list = wolfgfx::List::<64>::new();
             list.clear(0xff00_0080).image(image as u32, (0, 0, 2, 2), (10, 10));
             desk.program_draw(6, window, list.as_bytes()).unwrap();

@@ -10,18 +10,23 @@
 //!
 //! Input reaches a program as 16-byte event records:
 //!
-//! | byte | KEY (1) | POINTER (2) / BUTTON (3) | CLOSE (4) | RESIZE (5) | FOCUS (6) |
-//! |---|---|---|---|---|---|
-//! | 0 | kind | kind | kind | kind | kind |
-//! | 1 | down | button down | | | focused |
-//! | 2-3 | HID usage | button | | | |
-//! | 4-5 | | x i16 | | width | |
-//! | 6-7 | | y i16 | | height | |
-//! | 8 | | buttons held | | | |
-//! | 9 | text length | | | | |
-//! | 10-13 | UTF-8 text | | | | |
-//! | 14 | events dropped so far, at most 255 (every kind) | | | | |
-//! | 15 | events still waiting after this one, at most 255 (every kind) | | | | |
+//! | byte | KEY (1) | POINTER (2) / BUTTON (3) | CLOSE (4) | RESIZE (5) | FOCUS (6) | SCALE (7) |
+//! |---|---|---|---|---|---|---|
+//! | 0 | kind | kind | kind | kind | kind | kind |
+//! | 1 | down | button down | | | focused | |
+//! | 2-3 | HID usage | button | | | | |
+//! | 4-5 | | x i16 | | width | | percent |
+//! | 6-7 | | y i16 | | height | | |
+//! | 8 | | buttons held | | | | |
+//! | 9 | text length | | | | | |
+//! | 10-13 | UTF-8 text | | | | | |
+//! | 14 | events dropped so far, at most 255 (every kind) | | | | | |
+//! | 15 | events still waiting after this one, at most 255 (every kind) | | | | | |
+//!
+//! SCALE (ADR-0457) says how many pixels a hundred units of the window have
+//! now. What was drawn stays, as large as it was; a program that draws
+//! itself again shows with the detail of the new scale. A new window has
+//! 100, and hears of another first thing.
 
 /// Windows that programs may have at once.
 pub const SLOTS: usize = 4;
@@ -46,6 +51,7 @@ pub const BUTTON: u8 = 3;
 pub const CLOSE: u8 = 4;
 pub const RESIZE: u8 = 5;
 pub const FOCUS: u8 = 6;
+pub const SCALE: u8 = 7;
 
 /// One input event as a program reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +102,13 @@ impl Event {
         bytes[0] = RESIZE;
         bytes[4..6].copy_from_slice(&(width as u16).to_le_bytes());
         bytes[6..8].copy_from_slice(&(height as u16).to_le_bytes());
+        Self { bytes }
+    }
+
+    pub fn scale(percent: u16) -> Self {
+        let mut bytes = [0u8; EVENT_BYTES];
+        bytes[0] = SCALE;
+        bytes[4..6].copy_from_slice(&percent.to_le_bytes());
         Self { bytes }
     }
 

@@ -868,10 +868,6 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
 struct Buffers {
     /// WolfFiles' RAM disk, holding a WolfFS volume (ADR-0335).
     ram_disk: [u8; wolf_files::RAM_BYTES],
-    /// Program windows (ADR-0349).
-    programs: [[u32; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
-    /// The depth buffer programs' lists draw with (ADR-0359).
-    program_depth: [u16; desk::PROGRAM_PIXELS],
     program_images: [u32; desk::IMAGE_POOL],
 }
 
@@ -941,10 +937,47 @@ fn start_files(ram: &'static mut [u8]) -> &'static mut Files<'static> {
     files
 }
 
+/// The programs' windows (ADR-0349) and the depth buffer their lists draw with
+/// (ADR-0359).
+struct ProgramMemory {
+    windows: [&'static mut [u32]; app_windows::SLOTS],
+    depth: &'static mut [u16],
+}
+
+/// Memory for the programs' windows, kept while the desktop runs: a 64th of
+/// what is free for each, from what the largest window needs at 100 percent
+/// to what it needs at 400 (ADR-0457). None if there is not even the least.
+fn program_memory(hhdm: u64) -> Option<ProgramMemory> {
+    const PAGE: usize = 4096;
+    let free = crate::pmm::statistics().free_frames() / 64 * PAGE / 4;
+    let mut pixels = (free / desk::PROGRAM_PIXELS).clamp(1, desk::MOST_PIXELS / desk::PROGRAM_PIXELS) * desk::PROGRAM_PIXELS;
+    loop {
+        // Four bytes a pixel for each window, two for the depths.
+        let bytes = pixels * (4 * app_windows::SLOTS + 2);
+        if let Some(at) = crate::pmm::allocate_run(bytes.div_ceil(PAGE)) {
+            let at = hhdm.checked_add(at)? as *mut u32;
+            // SAFETY: these frames are this call's alone and never freed; the
+            // HHDM maps all of RAM, and what is written first is zeros.
+            let all = unsafe {
+                core::ptr::write_bytes(at.cast::<u8>(), 0, bytes);
+                core::slice::from_raw_parts_mut(at, bytes / 4)
+            };
+            let (windows, depth) = all.split_at_mut(pixels * app_windows::SLOTS);
+            let mut windows = windows.chunks_exact_mut(pixels);
+            let windows = core::array::from_fn(|_| windows.next().unwrap_or_default());
+            // SAFETY: two depths in each word, all of them zero.
+            let depth = unsafe { core::slice::from_raw_parts_mut(depth.as_mut_ptr().cast(), pixels) };
+            return Some(ProgramMemory { windows, depth });
+        }
+        if pixels == desk::PROGRAM_PIXELS {
+            return None;
+        }
+        pixels = (pixels / 2).max(desk::PROGRAM_PIXELS);
+    }
+}
+
 static mut BUFFERS: Buffers = Buffers {
     ram_disk: [0; wolf_files::RAM_BYTES],
-    programs: [[0; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
-    program_depth: [0; desk::PROGRAM_PIXELS],
     program_images: [0; desk::IMAGE_POOL],
 };
 
@@ -1327,6 +1360,8 @@ pub fn run(
     // The word lists the input methods choose from stand behind the fonts.
     let words = boot.fonts.and_then(Words::find).unwrap_or(Words::NONE);
     serial::write_fmt(format_args!("WOLFOS_DESKTOP_WORDS found={}\n", u8::from(!words.is_empty())));
+    let Some(memory) = program_memory(boot.hhdm) else { unavailable("memory") };
+    serial::write_fmt(format_args!("WOLFOS_DESKTOP_PROGRAM_MEMORY windows={} pixels={}\n", app_windows::SLOTS, memory.depth.len()));
     let windows = desk::Buffers {
         // SAFETY: BSP only, once; the desk exclusively owns its cells.
         settings_window: desk::SettingsWindow::closed(unsafe { &mut *(&raw mut SETTINGS_WINDOW) }, Layout::Us),
@@ -1336,8 +1371,8 @@ pub fn run(
         files_window: desk::FilesWindow::closed(unsafe { &mut *(&raw mut FILES_WINDOW) }, Layout::Us),
         editor_window: desk::EditorWindow::closed(unsafe { &mut *(&raw mut EDITOR_WINDOW) }, Layout::TurkishQ),
         wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
-        programs: buffers.programs.each_mut().map(|p| &mut p[..]),
-        program_depth: &mut buffers.program_depth,
+        programs: memory.windows,
+        program_depth: memory.depth,
         program_images: &mut buffers.program_images,
         // SAFETY: as for the windows above.
         image_memory: unsafe { &mut *(&raw mut IMAGE_MEMORY) },
@@ -1367,6 +1402,7 @@ pub fn run(
     desk.set_programs(&user_app::PROGRAMS, &mut kernel);
     desk.set_screens(&mut screens);
     let mut shown = Shown::new(&adapters, boot.fonts);
+    desk.set_glyphs(shown.glyphs());
     // The mouse is set up while every PS/2 IRQ is still masked.
     x86_64::instructions::interrupts::disable();
     let found = mouse(&boot);

@@ -1534,9 +1534,9 @@ test:
 	$(OUT)/gpu_sw_queue_contract_tests
 	rustc --edition=2024 --test kernel/src/gfx_raster.rs -o $(OUT)/gfx_raster_tests
 	$(OUT)/gfx_raster_tests
-	rustc --edition=2024 --test kernel/src/compositor.rs -o $(OUT)/compositor_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/compositor.rs -o $(OUT)/compositor_tests
 	$(OUT)/compositor_tests --skip gfx_raster::
-	rustc --edition=2024 --test kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
 	$(OUT)/desktop_input_tests --skip compositor::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
 	$(OUT)/hid_keymap_tests --skip terminal_keys::

@@ -292,6 +292,8 @@ pub struct Painter<'a, 'g> {
     zoom: u16,
     window: Span,
     clip: Span,
+    /// How much of what is drawn shows, in 255ths.
+    strength: u8,
     glyphs: &'a mut Glyphs<'g>,
 }
 
@@ -303,7 +305,7 @@ impl<'a, 'g> Painter<'a, 'g> {
         let tile = Span {
             x0: area.x as i32, y0: area.y as i32, x1: end(area.x, area.width)?, y1: end(area.y, area.height)?,
         };
-        (pixels.len() >= count && !tile.empty()).then_some(Self { pixels, map, tile, origin: (0, 0), zoom: 100, window: tile, clip: tile, glyphs })
+        (pixels.len() >= count && !tile.empty()).then_some(Self { pixels, map, tile, origin: (0, 0), zoom: 100, window: tile, clip: tile, strength: 255, glyphs })
     }
 
     fn span(&self, x: i32, y: i32, width: u32, height: u32) -> Span {
@@ -360,9 +362,19 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// Draw in the window at (`x`, `y`) of the canvas from here on: its
     /// corner is (0, 0) for everything below, and nothing leaves it.
     pub fn enter(&mut self, x: i32, y: i32, width: u32, height: u32) {
-        (self.origin, self.zoom) = ((x, y), 100);
+        (self.origin, self.zoom, self.strength) = ((x, y), 100, 255);
         self.window = self.span(x, y, width, height);
         self.clip = self.window.within(self.tile);
+    }
+
+    /// Move (0, 0) to a place of the canvas, within the window entered.
+    pub fn start_at(&mut self, x: i32, y: i32) {
+        self.origin = (x, y);
+    }
+
+    /// Let what is under text and shapes drawn next show through them.
+    pub fn strength(&mut self, strength: u8) {
+        self.strength = strength;
     }
 
     /// Make the units of the window entered `percent` as large, so what is
@@ -414,8 +426,13 @@ impl<'a, 'g> Painter<'a, 'g> {
         if part.empty() {
             return;
         }
+        let strength = u32::from(self.strength);
         for row in part.y0..part.y1 {
-            self.row_mut(row, part.x0, part.x1).fill(colour);
+            let pixels = self.row_mut(row, part.x0, part.x1);
+            match strength {
+                255 => pixels.fill(colour),
+                _ => pixels.iter_mut().for_each(|pixel| *pixel = mix(colour, *pixel, strength)),
+            }
         }
     }
 
@@ -459,14 +476,14 @@ impl<'a, 'g> Painter<'a, 'g> {
                 for (n, pixel) in self.pixels[at..at + count].iter_mut().enumerate() {
                     let col = (part.x0 - left) as u32 + n as u32;
                     if col < u32::from(pattern.cols) && bits & 1 << (u32::from(pattern.cols) - 1 - col) != 0 {
-                        *pixel = colour;
+                        *pixel = mix(colour, *pixel, self.strength.into());
                     }
                 }
             }
             return;
         }
         let Some(mask) = self.glyphs.mask(pattern, w, h) else { return };
-        cover(self.pixels, tile_width, self.tile, (left, top, w), part, mask, colour);
+        cover(self.pixels, tile_width, self.tile, (left, top, w), part, mask, (colour, self.strength));
     }
 
     /// The typesetter, to draw with here, if there is one. It goes back with
@@ -514,20 +531,34 @@ impl<'a, 'g> Painter<'a, 'g> {
         });
         let Some(mask) = made else { return };
         let tile_width = (self.tile.x1 - self.tile.x0) as usize;
-        cover(self.pixels, tile_width, self.tile, (left, top, area.2), part, mask, colour);
+        cover(self.pixels, tile_width, self.tile, (left, top, area.2), part, mask, (colour, self.strength));
     }
 
-    /// Show an image of `width` x `height` pixels in as many units, from the
-    /// window's corner. A pixel of the screen that shows parts of several of
-    /// the image's gets their average, by how much it shows of each.
-    pub fn image(&mut self, width: u32, height: u32, texels: &[u32]) {
-        if texels.len() < width as usize * height as usize || self.clip.empty() {
+    /// Show an image in `width` x `height` units from the window's corner. It
+    /// has `detail` pixels to a hundred units ([`detailed`]); where the
+    /// screen has as many, they are copied. A pixel of the screen that shows
+    /// parts of several of the image's gets their average, by how much it
+    /// shows of each.
+    pub fn image(&mut self, width: u32, height: u32, detail: u16, texels: &[u32]) {
+        let whole = self.span(self.origin.0, self.origin.1, width, height);
+        let (width, height) = (detailed(width, detail), detailed(height, detail));
+        if texels.len() < width as usize * height as usize || self.clip.empty() || width == 0 || height == 0 {
             return;
         }
-        let whole = self.span(self.origin.0, self.origin.1, width, height);
         let part = whole.within(self.clip);
         let percent = i32::from(self.map.view.percent());
-        if percent % 100 == 0 {
+        if percent == i32::from(detail) {
+            // The window may begin within a pixel and be one more or less.
+            for row in part.y0..part.y1 {
+                let line = ((row - whole.y0) as u32).min(height - 1) as usize * width as usize;
+                let texels = &texels[line..line + width as usize];
+                for (at, pixel) in self.row_mut(row, part.x0, part.x1).iter_mut().enumerate() {
+                    *pixel = texels[((part.x0 - whole.x0) as usize + at).min(width as usize - 1)];
+                }
+            }
+            return;
+        }
+        if detail == 100 && percent % 100 == 0 {
             // Whole squares: nothing to average.
             let n = percent / 100;
             for row in part.y0..part.y1 {
@@ -555,6 +586,12 @@ impl<'a, 'g> Painter<'a, 'g> {
     }
 }
 
+/// The pixels of an image that has `detail` of them to a hundred units, for
+/// so many units.
+pub const fn detailed(units: u32, detail: u16) -> u32 {
+    (units as u64 * detail as u64).div_ceil(100) as u32
+}
+
 /// What tells a glyph of a font at a scale from others.
 pub(crate) fn glyph_key(glyph: u16, scale: Scale) -> u128 {
     u128::from(glyph) << 80 | u128::from(scale.across) << 48 | u128::from(scale.down) << 16 | u128::from(scale.fit) << 8 | u128::from(scale.shift)
@@ -562,16 +599,16 @@ pub(crate) fn glyph_key(glyph: u16, scale: Scale) -> u128 {
 
 /// Draw the `part` of a mask at (`left`, `top`), `width` pixels wide, that a
 /// tile shows.
-fn cover(pixels: &mut [u32], tile_width: usize, tile: Span, (left, top, width): (i32, i32, u32), part: Span, mask: &[u8], colour: u32) {
+fn cover(pixels: &mut [u32], tile_width: usize, tile: Span, (left, top, width): (i32, i32, u32), part: Span, mask: &[u8], (colour, strength): (u32, u8)) {
     let count = (part.x1 - part.x0) as usize;
     for row in part.y0..part.y1 {
         let from = (row - top) as usize * width as usize + (part.x0 - left) as usize;
         let at = (row - tile.y0) as usize * tile_width + (part.x0 - tile.x0) as usize;
         for (pixel, &cover) in pixels[at..at + count].iter_mut().zip(&mask[from..from + count]) {
-            match cover {
-                0 => {}
-                255 => *pixel = colour,
-                _ => *pixel = mix(colour, *pixel, u32::from(cover)),
+            match (cover, strength) {
+                (0, _) => {}
+                (255, 255) => *pixel = colour,
+                _ => *pixel = mix(colour, *pixel, u32::from(cover) * u32::from(strength) / 255),
             }
         }
     }
@@ -649,7 +686,7 @@ mod tests {
                     p.pattern(n * 6, 20, 6, 10, pattern(&CROSS), 0xffff_ffff);
                 }
                 p.enter(200, 100, 50, 30);
-                p.image(50, 30, &picture);
+                p.image(50, 30, 100, &picture);
                 for row in 0..tile.height {
                     let from = (row * tile.width) as usize;
                     let to = ((y + row) * area.width + x) as usize;
@@ -818,7 +855,7 @@ mod tests {
         let mut pixels = vec![0u32; 144];
         let mut p = Painter::new(&mut pixels, map, Area { x: 0, y: 0, width: 12, height: 12 }, &mut glyphs).unwrap();
         p.enter(0, 0, 8, 8);
-        p.image(8, 8, &texels);
+        p.image(8, 8, 100, &texels);
         let mean = pixels.iter().map(|p| p & 0xff).sum::<u32>() / 144;
         assert!((124..=131).contains(&mean), "{mean}");
         // The corner lies in one texel; the pixel beside it in two.

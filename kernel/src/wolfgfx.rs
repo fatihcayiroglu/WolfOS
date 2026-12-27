@@ -25,6 +25,12 @@
 //! | 13 | TRIANGLE3D | 3 vertices: x i16, y i16, z i16, colour u32, u u8, v u8 |
 //! | 14 | RASTER | flags u8: bit 0 clip, bit 1 perspective, bit 2 blend |
 //! | 15 | IMAGE | id u32, sx u16, sy u16, w u16, h u16, x i16, y i16 |
+//! | 16 | STRETCH | as IMAGE, then dw u16, dh u16 |
+//!
+//! Places and sizes are units; a surface has `percent` pixels to a hundred
+//! of them, as the finest screen does (ADR-0457), so what a list draws has
+//! the detail of its size there. Unit `n` begins at pixel n * percent / 100,
+//! rounded up. At 100 a unit is a pixel.
 //!
 //! 3D (ADR-0359): triangles are filled with colour, depth and texture
 //! coordinates interpolated across them. With DEPTH on, a pixel is drawn
@@ -52,10 +58,12 @@
 //! drawing program's own WolfGPU images at (`x`, `y`), source-over with
 //! each pixel's alpha. The caller says which images the program has
 //! ([`Images`]); a list that names any other image, or a part outside
-//! one, draws nothing.
+//! one, draws nothing. STRETCH draws it over `dw` x `dh` units instead: a
+//! part with as many pixels as those take is copied pixel by pixel.
 //!
-//! Every pixel a command writes is inside the clip and the surface; text
-//! uses WolfOS's own glyphs (`terminal_render`). Nothing here touches a
+//! Every pixel a command writes is inside the clip and the surface, and a
+//! list writes at most `PIXEL_BUDGET`; text is set as everywhere on the
+//! desktop, in every script there is a font for. Nothing here touches a
 //! GPU: a hardware WolfGPU backend must give the same pixels.
 
 #[cfg(test)]
@@ -64,10 +72,17 @@ mod terminal_render;
 #[cfg(not(test))]
 use crate::terminal_render;
 #[cfg(test)]
+#[path = "text_line.rs"]
+mod text_line;
+#[cfg(not(test))]
+use crate::text_line;
+#[cfg(test)]
 #[path = "wolfir.rs"]
 mod wolfir;
 #[cfg(not(test))]
 use crate::wolfir;
+use wolfos_model::display_viewport::{Area, Viewport};
+use wolfos_model::paint::{Glyphs, Map, Painter, detailed};
 
 pub const CLEAR: u8 = 1;
 pub const RECT: u8 = 2;
@@ -84,6 +99,7 @@ pub const VIEW: u8 = 12;
 pub const TRIANGLE3D: u8 = 13;
 pub const RASTER: u8 = 14;
 pub const IMAGE: u8 = 15;
+pub const STRETCH: u8 = 16;
 
 /// RASTER flags.
 pub const RASTER_CLIP: u8 = 1;
@@ -94,6 +110,10 @@ pub const MAX_TEXTURE: usize = 16;
 /// Pixels a list's triangles may cover, each weighted by the shader's
 /// length plus one, before further triangles are skipped.
 pub const FRAGMENT_BUDGET: u64 = 16_000_000;
+
+/// Pixels a list may write besides its triangles': the most a full list
+/// writes at 100 percent. Whatever would go past it is not drawn.
+pub const PIXEL_BUDGET: u64 = MAX_COMMANDS as u64 * 1024 * 768;
 
 /// The longest command list one call takes.
 pub const MAX_LIST: usize = 4096;
@@ -147,11 +167,20 @@ impl Rect {
     }
 }
 
-/// A window's pixels: `width` x `height`, row by row.
+/// A window's pixels, row by row: `width` x `height` units with `percent`
+/// pixels to a hundred of them.
 pub struct Surface<'a> {
     pub pixels: &'a mut [u32],
     pub width: u32,
     pub height: u32,
+    pub percent: u16,
+}
+
+impl Surface<'_> {
+    /// Its size in pixels.
+    fn size(&self) -> (u32, u32) {
+        (detailed(self.width, self.percent), detailed(self.height, self.percent))
+    }
 }
 
 /// What a list did: how many commands ran and the area they changed.
@@ -159,7 +188,7 @@ pub struct Surface<'a> {
 pub struct Drawn {
     pub commands: usize,
     pub damage: Option<Rect>,
-    /// Triangles not drawn: over the budget, or nearer than z = 1.
+    /// What was not drawn: over a budget, or a triangle nearer than z = 1.
     pub skipped: usize,
 }
 
@@ -213,6 +242,13 @@ fn length(list: &[u8], at: usize) -> Result<usize, Error> {
         IMAGE => {
             let n = need(17)?;
             if u16_at(list, at + 9) == 0 || u16_at(list, at + 11) == 0 {
+                return Err(Error::Operand { at });
+            }
+            Ok(n)
+        }
+        STRETCH => {
+            let n = need(21)?;
+            if [9, 11, 17, 19].iter().any(|&side| u16_at(list, at + side) == 0) {
                 return Err(Error::Operand { at });
             }
             Ok(n)
@@ -273,9 +309,16 @@ pub fn blend(color: u32, dst: u32) -> u32 {
 
 struct Canvas<'s, 'a> {
     surface: &'s mut Surface<'a>,
+    /// Pixels in a row of the surface.
+    row: usize,
     /// x0, y0, x1, y1, exclusive at the end; always inside the surface.
     clip: (i32, i32, i32, i32),
+    /// The same in pixels, as is `damage`.
+    pixels: (i32, i32, i32, i32),
     damage: Option<Rect>,
+    /// Pixels the list may still write.
+    left: u64,
+    skipped: usize,
 }
 
 /// One vertex on the surface: position, depth, colour and texture
@@ -323,6 +366,8 @@ struct Scene<'l, 'd> {
     skipped: usize,
     /// RASTER flags.
     raster: u8,
+    /// The surface's pixels to a hundred units.
+    percent: u16,
 }
 
 impl Scene<'_, '_> {
@@ -345,10 +390,11 @@ impl Scene<'_, '_> {
             return None;
         }
         let (cx, cy, focal) = self.view;
-        let sx = cx + focal * vx / vz;
-        let sy = cy - focal * vy / vz;
+        let percent = i64::from(self.percent);
+        let sx = (cx * percent + focal * percent * vx / vz).div_euclid(100);
+        let sy = (cy * percent - focal * percent * vy / vz).div_euclid(100);
         let depth = (vz >> 12).clamp(0, 0xfffe);
-        let fits = |v: i64| (-0x4000..=0x4000).contains(&v);
+        let fits = |v: i64| (-0x4000 * percent / 100..=0x4000 * percent / 100).contains(&v);
         (fits(sx) && fits(sy)).then_some((sx as i32, sy as i32, depth as i32))
     }
 
@@ -411,7 +457,7 @@ impl Canvas<'_, '_> {
         if area == 0 {
             return;
         }
-        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (cx0, cy0, cx1, cy1) = self.pixels;
         let x0 = v.iter().map(|p| p.x).min().unwrap_or(0).max(cx0);
         let y0 = v.iter().map(|p| p.y).min().unwrap_or(0).max(cy0);
         let x1 = (v.iter().map(|p| p.x).max().unwrap_or(0) + 1).min(cx1);
@@ -430,7 +476,7 @@ impl Canvas<'_, '_> {
             let (width, height) = sizes[slot];
             wolfir::Texture { width, height, texels: &texels[slot][..width * height] }
         });
-        let width = self.surface.width as usize;
+        let width = self.row;
         let mut touched = false;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -496,26 +542,66 @@ impl Canvas<'_, '_> {
 }
 
 impl Canvas<'_, '_> {
-    fn whole(&self) -> (i32, i32, i32, i32) {
-        (0, 0, self.surface.width as i32, self.surface.height as i32)
+    /// The first pixel of unit `at`.
+    fn pixel(&self, at: i32) -> i32 {
+        -(-i64::from(at) * i64::from(self.surface.percent)).div_euclid(100) as i32
+    }
+
+    /// The pixels of `size` units from `at`; one at least, so that none is
+    /// lost where units are smaller than pixels.
+    fn span(&self, at: i32, size: i32) -> (i32, i32) {
+        let from = self.pixel(at);
+        (from, if size == 0 { from } else { self.pixel(at + size).max(from + 1) })
+    }
+
+    /// Draw only in these units from here on.
+    fn set_clip(&mut self, (x0, y0, x1, y1): (i32, i32, i32, i32)) {
+        self.clip = (x0, y0, x1, y1);
+        self.pixels = (self.pixel(x0), self.pixel(y0), self.pixel(x1), self.pixel(y1));
     }
 
     /// Fill the part of the rectangle inside the clip.
     fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        let (cx0, cy0, cx1, cy1) = self.clip;
-        let (x0, y0) = (x.max(cx0), y.max(cy0));
-        let (x1, y1) = ((x + w).min(cx1), (y + h).min(cy1));
-        if x0 >= x1 || y0 >= y1 {
+        let ((x0, x1), (y0, y1)) = (self.span(x, w), self.span(y, h));
+        self.fill_pixels(x0, y0, x1, y1, color);
+    }
+
+    fn fill_pixels(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+        self.each_row((x0, y0, x1, y1), |_, _, pixels| match color >> 24 {
+            255 => pixels.fill(color),
+            _ => pixels.iter_mut().for_each(|px| *px = blend(color, *px)),
+        });
+    }
+
+    /// Give `each` the pixels of a part of the surface that are inside the
+    /// clip, row by row: how far from the part's corner they begin, and them.
+    fn each_row(&mut self, part: (i32, i32, i32, i32), mut each: impl FnMut(i32, i32, &mut [u32])) {
+        let (cx0, cy0, cx1, cy1) = self.pixels;
+        let (x0, y0) = (part.0.max(cx0), part.1.max(cy0));
+        let (x1, y1) = (part.2.min(cx1), part.3.min(cy1));
+        if x0 >= x1 || y0 >= y1 || !self.pay(x0, y0, x1, y1) {
             return;
         }
-        let width = self.surface.width as usize;
         for row in y0..y1 {
-            let line = row as usize * width;
-            for px in &mut self.surface.pixels[line + x0 as usize..line + x1 as usize] {
-                *px = blend(color, *px);
-            }
+            let line = row as usize * self.row;
+            each(x0 - part.0, row - part.1, &mut self.surface.pixels[line + x0 as usize..line + x1 as usize]);
         }
         self.touch(x0, y0, x1, y1);
+    }
+
+    /// Whether the list may write so many pixels more.
+    fn pay(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        let cost = (x1 - x0) as u64 * (y1 - y0) as u64;
+        match self.left.checked_sub(cost) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => {
+                self.skipped += 1;
+                false
+            }
+        }
     }
 
     fn touch(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -523,16 +609,27 @@ impl Canvas<'_, '_> {
         self.damage = Some(self.damage.map_or(rect, |d| d.union(rect)));
     }
 
-    fn plot(&mut self, x: i32, y: i32, color: u32) {
-        self.fill(x, y, 1, 1, color);
-    }
-
+    /// A line as wide as a unit from the first unit through the last. Every
+    /// step goes on by a pixel along it, so none is drawn twice.
     fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+        let thick = (i32::from(self.surface.percent) / 100).max(1);
+        let along = (x1 - x0).abs() >= (y1 - y0).abs();
+        let (pen_w, pen_h) = if along { (1, thick) } else { (thick, 1) };
+        // Along the line it reaches to the far side of both its units.
+        let ends = |a: i32, b: i32, along: bool| {
+            let (from, to) = (self.pixel(a), self.pixel(b));
+            match (along, a <= b) {
+                (false, _) => (from, to),
+                (true, true) => (from, to + thick - 1),
+                (true, false) => (from + thick - 1, to),
+            }
+        };
+        let ((x0, x1), (y0, y1)) = (ends(x0, x1, along), ends(y0, y1, !along));
         let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
         let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
         let (mut x, mut y, mut err) = (x0, y0, dx + dy);
         loop {
-            self.plot(x, y, color);
+            self.fill_pixels(x, y, x + pen_w, y + pen_h, color);
             if x == x1 && y == y1 {
                 break;
             }
@@ -548,36 +645,101 @@ impl Canvas<'_, '_> {
         }
     }
 
-    fn text(&mut self, x: i32, y: i32, color: u32, scale: i32, text: &str) {
-        let cell_w = terminal_render::CELL_W as i32;
-        let mut pen = x;
-        for ch in text.chars() {
-            if ch == '\n' {
-                continue;
-            }
-            let rows = terminal_render::unicode_glyph(ch);
-            for (gy, bits) in rows.iter().enumerate() {
-                for gx in 0..terminal_render::GLYPH_COLS as i32 {
-                    if bits & (0x10 >> gx) != 0 {
-                        self.fill(pen + gx * scale, y + gy as i32 * scale, scale, scale, color);
-                    }
-                }
-            }
-            pen += cell_w * scale;
-            if pen > self.clip.2 {
-                break;
-            }
+    /// A line of text, set as it is everywhere on the desktop: designs of
+    /// WolfOS's own, fonts for every other script, from right to left where
+    /// it is read so.
+    fn text(&mut self, x: i32, y: i32, color: u32, scale: i32, text: &str, glyphs: &mut Glyphs<'_>) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (width, height) = self.surface.size();
+        let mut line = [0u8; 255];
+        let mut len = 0;
+        for (to, byte) in line.iter_mut().zip(text.bytes().filter(|&byte| byte != b'\n')) {
+            *to = byte;
+            len += 1;
         }
+        let units = (self.surface.width, self.surface.height);
+        let Some(view) = Viewport::whole(units, self.surface.percent, 1 << 14) else { return };
+        let area = Area { x: 0, y: 0, width, height };
+        let Some(mut painter) = Painter::new(self.surface.pixels, Map::new(view, 0, 0), area, glyphs) else { return };
+        painter.enter(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32);
+        painter.start_at(x, y);
+        painter.zoom(100 * scale as u16);
+        painter.strength((color >> 24) as u8);
+        let cells = text_line::text(&mut painter, 0, 0, &line[..len], usize::MAX, (color | 0xff00_0000, 0));
+        // An italic or a mark may reach past its cell.
+        let (cell_w, cell_h) = (terminal_render::CELL_W as i32 * scale, terminal_render::CELL_H as i32 * scale);
+        let ((x0, _), (y0, y1)) = (self.span(x - cell_w, 1), self.span(y, cell_h));
+        let x1 = self.pixel(x + (cells as i32 + 1) * cell_w);
+        let (cx0, cy0, cx1, cy1) = self.pixels;
+        let (x0, y0, x1, y1) = (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1));
+        if cells != 0 && x0 < x1 && y0 < y1 {
+            self.touch(x0, y0, x1, y1);
+        }
+    }
+
+    /// Draw the part of an image, `row` texels to a row, from (`x`, `y`) of
+    /// `w` x `h` over `to`, in units, blended. A pixel that shows parts of
+    /// several gets their average.
+    fn stretch(&mut self, texel: impl Fn(usize) -> u32, row: usize, (sx, sy, w, h): (u32, u32, u32, u32), to: (i32, i32, i32, i32)) {
+        let ((x0, x1), (y0, y1)) = (self.span(to.0, to.2), self.span(to.1, to.3));
+        // Texels to a pixel, in 65536ths.
+        let step = |texels: u32, pixels: i32| (u64::from(texels) << 16) / pixels as u64;
+        let (across, down) = (step(w, x1 - x0), step(h, y1 - y0));
+        // The texels a pixel shows, and how much of the first and the last.
+        let shows = |at: usize, step: u64, count: u32| {
+            let from = at as u64 * step;
+            let to = (from + step).min(u64::from(count) << 16).max(from + 1);
+            (from, to)
+        };
+        self.each_row((x0, y0, x1, y1), |left, top, pixels| {
+            let (y0, y1) = shows(top as usize, down, h);
+            let line = |y: u64| (sy as usize + y as usize) * row + sx as usize;
+            let single = y0 >> 16 == (y1 - 1) >> 16;
+            for (n, px) in pixels.iter_mut().enumerate() {
+                let (x0, x1) = shows(left as usize + n, across, w);
+                let color = if single && x0 >> 16 == (x1 - 1) >> 16 {
+                    texel(line(y0 >> 16) + (x0 >> 16) as usize)
+                } else {
+                    average(|x, y| texel(line(y) + x as usize), (x0, x1), (y0, y1))
+                };
+                *px = blend(color, *px);
+            }
+        });
     }
 }
 
-/// Every IMAGE in `list` names an image in `images` and a part inside it;
+/// The average of straight-alpha texels over a part given in 65536ths: each
+/// counts by how much of it there is and by its alpha.
+fn average(texel: impl Fn(u64, u64) -> u32, (x0, x1): (u64, u64), (y0, y1): (u64, u64)) -> u32 {
+    let share = |n: u64, from: u64, to: u64| (to.min((n + 1) << 16) - from.max(n << 16)) >> 4;
+    let (mut sums, mut alphas, mut all) = ([0u64; 3], 0u64, 0u64);
+    for y in y0 >> 16..=(y1 - 1) >> 16 {
+        let down = share(y, y0, y1);
+        for x in x0 >> 16..=(x1 - 1) >> 16 {
+            let color = texel(x, y);
+            let weight = down * share(x, x0, x1);
+            let seen = weight * u64::from(color >> 24);
+            all += weight;
+            alphas += seen;
+            for (sum, shift) in sums.iter_mut().zip([16, 8, 0]) {
+                *sum += seen * u64::from(color >> shift & 0xff);
+            }
+        }
+    }
+    if alphas == 0 {
+        return 0;
+    }
+    let [r, g, b] = sums.map(|sum| ((sum + alphas / 2) / alphas) as u32);
+    ((alphas + all / 2) / all) as u32 * 0x100_0000 | r << 16 | g << 8 | b
+}
+
+/// Every IMAGE and STRETCH in `list` names an image in `images` and a part inside it;
 /// otherwise where the first one that does not is.
 fn check_images(list: &[u8], images: &dyn Images) -> Result<(), Error> {
     let mut at = 0;
     while at < list.len() {
         let n = length(list, at)?;
-        if list[at] == IMAGE {
+        if matches!(list[at], IMAGE | STRETCH) {
             let b = &list[at..at + n];
             let (sx, sy, w, h) = (u16_at(b, 5), u16_at(b, 7), u16_at(b, 9), u16_at(b, 11));
             match images.image(u32_at(b, 1)) {
@@ -594,16 +756,19 @@ fn check_images(list: &[u8], images: &dyn Images) -> Result<(), Error> {
 /// Run a checked list on `surface`, with `depth`: a buffer at least as
 /// large as the surface whose contents last only for this list, or none
 /// (DEPTH then has no effect), and `images`: the ones its IMAGE commands
-/// may draw from. Nothing changes if the list fails the check.
+/// may draw from; text is set with `glyphs`. Nothing changes if the list
+/// fails the check.
 pub fn run_with(
     list: &[u8],
     surface: &mut Surface<'_>,
     depth: Option<&mut [u16]>,
     images: &dyn Images,
+    glyphs: &mut Glyphs<'_>,
 ) -> Result<Drawn, Error> {
     let commands = check(list)?;
     check_images(list, images)?;
-    let pixels = (surface.width * surface.height) as usize;
+    let size = surface.size();
+    let pixels = size.0 as usize * size.1 as usize;
     if surface.pixels.len() < pixels {
         return Err(Error::TooLong);
     }
@@ -615,11 +780,17 @@ pub fn run_with(
         shader: &[],
         matrix: [1 << 16, 0, 0, 0, 0, 1 << 16, 0, 0, 0, 0, 1 << 16, 0],
         view: (0, 0, 1),
-        budget: FRAGMENT_BUDGET,
+        // As many triangles as at 100 percent, up to twice the size each way.
+        budget: FRAGMENT_BUDGET * u64::from(surface.percent).pow(2).clamp(100 * 100, 200 * 200) / (100 * 100),
         skipped: 0,
         raster: 0,
+        percent: surface.percent,
     };
-    let mut canvas = Canvas { clip: (0, 0, surface.width as i32, surface.height as i32), surface, damage: None };
+    let (whole, percent) = ((0, 0, surface.width as i32, surface.height as i32), surface.percent);
+    let mut canvas = Canvas {
+        surface, row: size.0 as usize, clip: whole, pixels: (0, 0, size.0 as i32, size.1 as i32),
+        damage: None, left: PIXEL_BUDGET, skipped: 0,
+    };
     let mut at = 0;
     while at < list.len() {
         let n = length(list, at)?;
@@ -633,25 +804,20 @@ pub fn run_with(
             LINE => canvas.line(i16_at(b, 1), i16_at(b, 3), i16_at(b, 5), i16_at(b, 7), u32_at(b, 9)),
             TEXT => {
                 let text = core::str::from_utf8(&b[11..]).unwrap_or("");
-                canvas.text(i16_at(b, 1), i16_at(b, 3), u32_at(b, 5), i32::from(b[9]), text);
+                canvas.text(i16_at(b, 1), i16_at(b, 3), u32_at(b, 5), i32::from(b[9]), text, glyphs);
             }
             BITMAP => {
-                let (x, y, w) = (i16_at(b, 1), i16_at(b, 3), usize::from(b[5]));
-                for (i, px) in b[7..].chunks_exact(4).enumerate() {
-                    let color = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                    canvas.plot(x + (i % w) as i32, y + (i / w) as i32, color);
+                let (x, y, w, h) = (i16_at(b, 1), i16_at(b, 3), u32::from(b[5]), u32::from(b[6]));
+                if w != 0 && h != 0 {
+                    canvas.stretch(|at| u32_at(b, 7 + 4 * at), w as usize, (0, 0, w, h), (x, y, w as i32, h as i32));
                 }
             }
-            IMAGE => {
+            IMAGE | STRETCH => {
                 let (sx, sy, w, h) = (u16_at(b, 5), u16_at(b, 7), u16_at(b, 9), u16_at(b, 11));
                 let (x, y) = (i16_at(b, 13), i16_at(b, 15));
+                let (dw, dh) = if b[0] == IMAGE { (w, h) } else { (u16_at(b, 17), u16_at(b, 19)) };
                 if let Some((iw, _, pixels)) = images.image(u32_at(b, 1)) {
-                    for row in 0..h {
-                        let from = ((sy + row) * iw + sx) as usize;
-                        for (col, &color) in pixels[from..from + w as usize].iter().enumerate() {
-                            canvas.plot(x + col as i32, y + row as i32, color);
-                        }
-                    }
+                    canvas.stretch(|at| pixels[at], iw as usize, (sx, sy, w, h), (x, y, dw as i32, dh as i32));
                 }
             }
             DEPTH => {
@@ -663,7 +829,7 @@ pub fn run_with(
             TRIANGLE => {
                 let v = core::array::from_fn(|i| {
                     let (x, y, z, color, u, tv) = Scene::vertex(b, 1 + 12 * i, false);
-                    Vertex { x, y, z, color, u, v: tv, q: 1 }
+                    Vertex { x: canvas.pixel(x), y: canvas.pixel(y), z, color, u, v: tv, q: 1 }
                 });
                 canvas.triangle(&mut scene, v);
             }
@@ -708,18 +874,23 @@ pub fn run_with(
             _ => {
                 // CLIP: within the surface; an empty one means all of it.
                 let (x, y, w, h) = (i16_at(b, 1), i16_at(b, 3), u16_at(b, 5) as i32, u16_at(b, 7) as i32);
-                let whole = canvas.whole();
-                canvas.clip = if w == 0 || h == 0 {
+                canvas.set_clip(if w == 0 || h == 0 {
                     whole
                 } else {
                     let (x0, y0) = (x.clamp(0, whole.2), y.clamp(0, whole.3));
                     (x0, y0, (x + w).clamp(x0, whole.2), (y + h).clamp(y0, whole.3))
-                };
+                });
             }
         }
         at += n;
     }
-    Ok(Drawn { commands, damage: canvas.damage, skipped: scene.skipped })
+    // The units that show any of the pixels.
+    let (first, last) = (|at: u32| at * 100 / u32::from(percent), |at: u32| (at * 100 - 1) / u32::from(percent) + 1);
+    let damage = canvas.damage.map(|d| {
+        let (x, y) = (first(d.x), first(d.y));
+        Rect { x, y, w: last(d.x + d.w).min(whole.2 as u32) - x, h: last(d.y + d.h).min(whole.3 as u32) - y }
+    });
+    Ok(Drawn { commands, damage, skipped: scene.skipped + canvas.skipped })
 }
 
 /// Builds command lists, for the tests; programs build theirs with the
@@ -818,6 +989,13 @@ impl<const N: usize> List<N> {
     }
 
     /// Draw `part` (sx, sy, w, h) of image `id` with its corner at `at`.
+    pub fn stretch(&mut self, id: u32, part: (u16, u16, u16, u16), at: (i16, i16), over: (u16, u16)) -> &mut Self {
+        let from = self.len;
+        self.image(id, part, at).put(&over.0.to_le_bytes()).put(&over.1.to_le_bytes());
+        self.bytes[from] = STRETCH;
+        self
+    }
+
     pub fn image(&mut self, id: u32, part: (u16, u16, u16, u16), at: (i16, i16)) -> &mut Self {
         self.put(&[IMAGE]).put(&id.to_le_bytes());
         for value in [part.0, part.1, part.2, part.3] {
@@ -846,14 +1024,20 @@ mod tests {
 
     /// The lists here name no images unless they say so.
     fn run(list: &[u8], surface: &mut Surface<'_>, depth: Option<&mut [u16]>) -> Result<Drawn, Error> {
-        run_with(list, surface, depth, &NoImages)
+        run_with(list, surface, depth, &NoImages, &mut glyphs())
+    }
+
+    /// Where shapes are smoothed, for as long as a test runs.
+    fn glyphs() -> Glyphs<'static> {
+        use wolfos_model::paint::{SAMPLES, SLOTS};
+        Glyphs::new(vec![None; SLOTS].leak(), vec![0; SAMPLES].leak(), vec![0; 1 << 16].leak())
     }
 
     const W: u32 = 40;
     const H: u32 = 30;
 
     fn surface(pixels: &mut Vec<u32>) -> Surface<'_> {
-        Surface { pixels, width: W, height: H }
+        Surface { pixels, width: W, height: H, percent: 100 }
     }
 
     fn at(pixels: &[u32], x: u32, y: u32) -> u32 {
@@ -894,7 +1078,7 @@ mod tests {
         let mut pixels = vec![0xff00_0000; (W * H) as usize];
         let mut list = List::<256>::new();
         list.image(7, (1, 0, 3, 3), (10, 5)).image(7, (0, 1, 4, 2), (W as i16 - 2, -1)).image(7, (0, 0, 4, 1), (0, 0));
-        let drawn = run_with(list.as_bytes(), &mut surface(&mut pixels), None, &gallery()).unwrap();
+        let drawn = run_with(list.as_bytes(), &mut surface(&mut pixels), None, &gallery(), &mut glyphs()).unwrap();
         assert_eq!(drawn.commands, 3);
         // Rows 0 and 1 come over as they are; row 2 blends at half alpha.
         assert_eq!([at(&pixels, 10, 5), at(&pixels, 12, 5), at(&pixels, 10, 6)], [0xff00_0001, 0xff00_0003, 0xff00_0005]);
@@ -913,7 +1097,7 @@ mod tests {
         for (id, sx, sy, w, h) in [(8, 0, 0, 1, 1), (7, 1, 0, 4, 1), (7, 0, 3, 1, 1), (7, 3, 2, 1, 2)] {
             let mut list = List::<256>::new();
             list.clear(0xff12_3456).image(id, (sx, sy, w, h), (0, 0));
-            assert_eq!(run_with(list.as_bytes(), &mut surface(&mut pixels), None, &images), Err(Error::Operand { at: 5 }));
+            assert_eq!(run_with(list.as_bytes(), &mut surface(&mut pixels), None, &images, &mut glyphs()), Err(Error::Operand { at: 5 }));
             assert!(pixels.iter().all(|&p| p == 0xff00_0000), "{id} {sx} {sy} {w} {h}");
         }
         // Without images every IMAGE names nothing; an empty part never checks.
@@ -948,16 +1132,35 @@ mod tests {
     fn text_uses_wolfos_glyphs_and_scales() {
         let mut pixels = vec![0xff00_0000; (W * H) as usize];
         let mut list = List::<256>::new();
-        list.text(1, 1, 0xffff_ffff, 2, "I");
+        list.text(1, 1, 0xffff_ffff, 1, "I\nk").text(20, 1, 0x80ff_ffff, 1, "I");
         run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
-        let glyph = terminal_render::unicode_glyph('I');
-        for (gy, bits) in glyph.iter().enumerate() {
-            for gx in 0..5u32 {
-                let lit = bits & (0x10 >> gx) != 0;
-                let px = at(&pixels, 1 + gx * 2 + 1, 1 + gy as u32 * 2 + 1);
-                assert_eq!(px == 0xffff_ffff, lit, "{gx},{gy}");
+        for (left, ch, white) in [(1, 'I', 0xffff_ffff), (7, 'k', 0xffff_ffff), (20, 'I', 0xff80_8080)] {
+            for (gy, bits) in terminal_render::unicode_glyph(ch).iter().enumerate() {
+                for gx in 0..6 {
+                    let lit = gx < 5 && bits & (0x10 >> gx) != 0;
+                    let px = at(&pixels, left + gx, 1 + gy as u32);
+                    assert_eq!(px, if lit { white } else { 0xff00_0000 }, "{ch} {gx},{gy}");
+                }
             }
         }
+        // Twice as large it is the same shape with smooth edges, whether the
+        // list asks for it or the surface has twice the pixels.
+        let mut large = List::<256>::new();
+        large.text(2, 2, 0xffff_ffff, 2, "kş");
+        let mut twice = vec![0xff00_0000; (W * H) as usize];
+        run(large.as_bytes(), &mut surface(&mut twice), None).unwrap();
+        for x in 0..5 {
+            for y in 0..9 {
+                let lit = terminal_render::unicode_glyph('k')[y as usize] & (0x10 >> x) != 0;
+                let ink: u32 = (0..4).map(|n| at(&twice, 2 + 2 * x + n % 2, 2 + 2 * y + n / 2) & 0xff).sum();
+                assert!(if lit { ink > 500 } else { ink < 520 }, "{x},{y} {ink}");
+            }
+        }
+        let mut small = List::<256>::new();
+        small.text(1, 1, 0xffff_ffff, 1, "kş");
+        let mut fine = vec![0xff00_0000; (W * H) as usize];
+        run(small.as_bytes(), &mut Surface { pixels: &mut fine, width: W / 2, height: H / 2, percent: 200 }, None).unwrap();
+        assert!(fine == twice);
         // Turkish letters draw too.
         let mut list = List::<256>::new();
         list.clear(0).text(0, 0, 0xffff_ffff, 1, "ğş");
@@ -975,6 +1178,133 @@ mod tests {
         assert_eq!(at(&pixels, 38, 29), 0xff00_00ff);
         assert_eq!(at(&pixels, 39, 29), 0xffff_ffff);
         assert_eq!(drawn.damage, Some(Rect { x: 38, y: 28, w: 2, h: 2 }));
+    }
+
+    /// A surface of `W` x `H` units at `percent`, with a red ground.
+    fn detailed_run(list: &[u8], percent: u16) -> (Vec<u32>, u32, Drawn) {
+        let (w, h) = (detailed(W, percent), detailed(H, percent));
+        let mut pixels = vec![0xff40_0000; (w * h) as usize];
+        let drawn = run_with(
+            list, &mut Surface { pixels: &mut pixels, width: W, height: H, percent }, None, &gallery(), &mut glyphs(),
+        ).unwrap();
+        assert!(pixels.iter().all(|p| p >> 24 == 0xff));
+        (pixels, w, drawn)
+    }
+
+    #[test]
+    fn at_a_whole_scale_every_unit_is_a_square_of_its_colour() {
+        let mut list = List::<256>::new();
+        list.rect(3, 4, 5, 2, 0xff_12_34_56).rect(6, 3, 9, 9, 0x40_ff_ff_00).bitmap(1, 20, 2, 2, &[1, 2, 3, 0xff00_0004])
+            .image(7, (1, 0, 3, 3), (30, 25)).clip(20, 20, 6, 6).rect(-5, -5, 60, 60, 0xff77_7777);
+        let (plain, _, drawn) = detailed_run(list.as_bytes(), 100);
+        for n in [2, 3, 4] {
+            let (pixels, w, fine) = detailed_run(list.as_bytes(), n * 100);
+            for (at, &px) in pixels.iter().enumerate() {
+                let (x, y) = (at as u32 % w / u32::from(n), at as u32 / w / u32::from(n));
+                assert_eq!(px, plain[(y * W + x) as usize], "{n} {x},{y}");
+            }
+            assert_eq!(fine, drawn);
+        }
+    }
+
+    #[test]
+    fn shapes_meet_and_nothing_is_lost_at_any_scale() {
+        for percent in [75, 100, 125, 150, 175, 200, 250, 300, 400] {
+            // Two halves of the surface, half clear: no pixel is drawn twice
+            // nor left out where they meet.
+            let mut list = List::<256>::new();
+            list.rect(0, 0, 13, H as u16, 0x80ff_ffff).rect(13, 0, W as u16 - 13, H as u16, 0x80ff_ffff);
+            let (pixels, _, drawn) = detailed_run(list.as_bytes(), percent);
+            assert!(pixels.iter().all(|&p| p == blend(0x80ff_ffff, 0xff40_0000)), "{percent}");
+            assert_eq!(drawn.damage, Some(Rect { x: 0, y: 0, w: W, h: H }));
+            // A line one unit wide shows wherever it is, whole, and its
+            // half-clear pixels are drawn once.
+            for at in 0..H as i16 {
+                let mut list = List::<256>::new();
+                list.line(0, at, W as i16 - 1, at, 0x80ff_ffff);
+                let (pixels, w, _) = detailed_run(list.as_bytes(), percent);
+                let lit = pixels.iter().filter(|&&p| p != 0xff40_0000).count() as u32;
+                assert!(lit >= w && lit.is_multiple_of(w), "{percent} {at} {lit}");
+                assert!(pixels.iter().all(|&p| p == 0xff40_0000 || p == blend(0x80ff_ffff, 0xff40_0000)));
+            }
+            // Sloped lines reach from their first unit through their last.
+            for (x0, y0, x1, y1) in [(2, 3, 30, 11), (30, 11, 2, 3), (5, 25, 9, 2), (9, 2, 5, 25), (4, 4, 4, 4)] {
+                let mut list = List::<256>::new();
+                list.line(x0, y0, x1, y1, 0x80ff_ffff);
+                let (pixels, w, drawn) = detailed_run(list.as_bytes(), percent);
+                assert!(pixels.iter().all(|&p| p == 0xff40_0000 || p == blend(0x80ff_ffff, 0xff40_0000)));
+                let unit = |v: i16| detailed(v as u32, percent);
+                for (x, y) in [(x0, y0), (x1, y1)] {
+                    let mut unit = (unit(y)..unit(y + 1).max(unit(y) + 1)).flat_map(|y| (unit(x)..unit(x + 1).max(unit(x) + 1)).map(move |x| (x, y)));
+                    assert!(unit.any(|(x, y)| pixels[(y * w + x) as usize] != 0xff40_0000), "{percent} {x},{y}");
+                }
+                let d = drawn.damage.unwrap();
+                let around = (x0.min(x1) as u32, y0.min(y1) as u32, x0.abs_diff(x1) as u32 + 1, y0.abs_diff(y1) as u32 + 1);
+                assert!(d.x.abs_diff(around.0) <= 1 && d.y.abs_diff(around.1) <= 1, "{percent} {d:?} {around:?}");
+                assert!(d.w.abs_diff(around.2) <= 2 && d.h.abs_diff(around.3) <= 2, "{percent} {d:?} {around:?}");
+            }
+        }
+    }
+
+    /// An image with a pixel for each of the surface's in a part of it.
+    struct Fine(u32, u32, Vec<u32>);
+
+    impl Images for Fine {
+        fn image(&self, _: u32) -> Option<(u32, u32, &[u32])> {
+            Some((self.0, self.1, &self.2))
+        }
+    }
+
+    #[test]
+    fn a_stretched_image_is_copied_where_it_has_the_surfaces_pixels() {
+        for percent in [75, 100, 125, 150, 175, 200, 250, 300, 400] {
+            let first = |unit: u32| detailed(unit, percent);
+            let (w, h) = (first(7 + 20) - first(7), first(5 + 9) - first(5));
+            let image = Fine(w, h, (0..w * h).map(|n| 0xff00_0000 | n * 7919).collect());
+            let mut list = List::<256>::new();
+            list.stretch(1, (0, 0, w as u16, h as u16), (7, 5), (20, 9));
+            let size = (first(W), first(H));
+            let mut pixels = vec![0xff00_0000; (size.0 * size.1) as usize];
+            let mut surface = Surface { pixels: &mut pixels, width: W, height: H, percent };
+            run_with(list.as_bytes(), &mut surface, None, &image, &mut glyphs()).unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    let shown = pixels[((first(5) + y) * size.0 + first(7) + x) as usize];
+                    assert_eq!(shown, image.2[(y * w + x) as usize], "{percent} {x},{y}");
+                }
+            }
+        }
+        // Made smaller, a pixel shows the mean of what it stands for; what
+        // is clear counts for how clear it is, not for its colour.
+        let image = Fine(4, 2, vec![0xffff_0000, 0xff00_00ff, 0xff00_ff00, 0x00ff_ffff, 0xffff_0000, 0xff00_00ff, 0xff00_ff00, 0x00ff_ffff]);
+        let mut list = List::<256>::new();
+        list.stretch(1, (0, 0, 4, 2), (0, 0), (2, 1));
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        run_with(list.as_bytes(), &mut surface(&mut pixels), None, &image, &mut glyphs()).unwrap();
+        assert_eq!(pixels[..3], [0xff80_0080, blend(0x8000_ff00, 0xff00_0000), 0xff00_0000]);
+        // A part outside the image, and no room to draw it in, don't check.
+        for (part, over) in [((1, 0, 4, 2), (2, 1)), ((0, 0, 4, 2), (0, 1))] {
+            let mut list = List::<256>::new();
+            list.stretch(1, part, (0, 0), over);
+            assert!(run_with(list.as_bytes(), &mut surface(&mut pixels), None, &image, &mut glyphs()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_list_writes_no_more_pixels_than_its_budget() {
+        // 256 times the whole of the largest window, four times its size.
+        let mut list = vec![];
+        for n in 0..MAX_COMMANDS as u32 {
+            list.push(CLEAR);
+            list.extend((0xff00_0000 | n).to_le_bytes());
+        }
+        let (w, h) = (1024, 768);
+        for (percent, whole) in [(100, 256), (200, 64), (400, 16)] {
+            let mut pixels = vec![0; (detailed(w, percent) * detailed(h, percent)) as usize];
+            let drawn = run(&list, &mut Surface { pixels: &mut pixels, width: w, height: h, percent }, None).unwrap();
+            assert_eq!(drawn.skipped, 256 - whole, "{percent}");
+            assert!(pixels.iter().all(|&p| p == 0xff00_0000 | (whole as u32 - 1)));
+        }
     }
 
     #[test]
@@ -1139,7 +1469,7 @@ mod tests {
         }
         let big = 400u32;
         let mut pixels = vec![0xff00_0000; (big * big) as usize];
-        let drawn = run(list.as_bytes(), &mut Surface { pixels: &mut pixels, width: big, height: big }, None).unwrap();
+        let drawn = run(list.as_bytes(), &mut Surface { pixels: &mut pixels, width: big, height: big, percent: 100 }, None).unwrap();
         assert_eq!(drawn.commands, 41);
         assert!(drawn.skipped > 0 && drawn.skipped < 40, "{}", drawn.skipped);
     }
@@ -1200,7 +1530,7 @@ mod tests {
         list.raster(flags).shader(&program).matrix([ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0]).view(32, 8, 16);
         list.triangle(true, [(-50, -2, 2, 0, 0, 0), (50, -2, 2, 0, 0, 0), (0, -2, 8, 0, 255, 0)]);
         let mut pixels = vec![0xff00_0000; (S * S) as usize];
-        run(list.as_bytes(), &mut Surface { pixels: &mut pixels, width: S, height: S }, None).unwrap();
+        run(list.as_bytes(), &mut Surface { pixels: &mut pixels, width: S, height: S, percent: 100 }, None).unwrap();
         pixels[(15 * S + 32) as usize] & 0xff
     }
 

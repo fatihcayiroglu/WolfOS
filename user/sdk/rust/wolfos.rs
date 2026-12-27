@@ -532,6 +532,16 @@ pub const EV_BUTTON: u8 = 3;
 pub const EV_CLOSE: u8 = 4;
 pub const EV_RESIZE: u8 = 5;
 pub const EV_FOCUS: u8 = 6;
+/// The window has `x` pixels to a hundred units now (ADR-0457): 100 until
+/// told. What was drawn stays; drawn again, it has the new detail.
+pub const EV_SCALE: u8 = 7;
+
+/// The first pixel of unit `at` in a window with `percent` pixels to a
+/// hundred units: what [`Gfx::stretch`] draws over units `a` to `b` is copied
+/// pixel by pixel if it is `pixel(b) - pixel(a)` wide.
+pub const fn pixel(at: u32, percent: u16) -> u32 {
+    (at as u64 * percent as u64).div_ceil(100) as u32
+}
 
 impl Window {
     pub fn new(width: u32, height: u32, title: &str) -> Result<Self, u64> {
@@ -691,6 +701,15 @@ impl Gfx {
                 self.put(&v.to_le_bytes());
             }
             self.put(&at.0.to_le_bytes()).put(&at.1.to_le_bytes());
+        }
+        self
+    }
+    /// ADR-0457: the same drawn over `over` units, larger or smaller.
+    pub fn stretch(&mut self, image: &Image, part: (u16, u16, u16, u16), at: (i16, i16), over: (u16, u16)) -> &mut Self {
+        if self.room(21) {
+            let from = self.len;
+            self.image(image, part, at).put(&over.0.to_le_bytes()).put(&over.1.to_le_bytes());
+            self.bytes[from] = 16;
         }
         self
     }

@@ -16,7 +16,7 @@ extern crate wolfos;
 mod calculator;
 
 use calculator::TEXT;
-use wolfos::{Gfx, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_RESIZE};
+use wolfos::{Gfx, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_RESIZE, EV_SCALE};
 
 /// The keys, four to a row. C clears, < takes one key back.
 const KEYS: &[u8; 20] = b"C()/789*456-123+0.%=";
@@ -128,6 +128,7 @@ fn window() -> i32 {
         changed = true;
         match window.event(1000) {
             Ok(Some(e)) if e.kind == EV_CLOSE => return 0,
+            Ok(Some(e)) if e.kind == EV_SCALE => {}
             Ok(Some(e)) if e.kind == EV_RESIZE => size = (i32::from(e.x), i32::from(e.y)),
             Ok(Some(e)) if e.kind == EV_BUTTON && e.down && e.code == 0 => {
                 let (x, y) = (i32::from(e.x), i32::from(e.y));

@@ -237,6 +237,15 @@ int main(void) {
     l.len = sizeof l.bytes - 16;
     gfx_image(&l, 1, 0, 0, 1, 1, 0, 0);
     assert(l.len == sizeof l.bytes - 16);
+    /* Stretched over units (ADR-0457), and the pixels a window has there. */
+    gfx_reset(&l);
+    gfx_stretch(&l, 0x10002, 1, 2, 30, 40, -5, 6, 20, 300);
+    const u8 over[] = { 16, 2, 0, 1, 0, 1, 0, 2, 0, 30, 0, 40, 0, 0xfb, 0xff, 6, 0, 20, 0, 0x2c, 1 };
+    assert(l.len == sizeof over && !memcmp(l.bytes, over, sizeof over));
+    l.len = sizeof l.bytes - 20;
+    gfx_stretch(&l, 1, 0, 0, 1, 1, 0, 0, 1, 1);
+    assert(l.len == sizeof l.bytes - 20);
+    assert(wolf_pixel(7, 100) == 7 && wolf_pixel(7, 150) == 11 && wolf_pixel(4, 75) == 3 && wolf_pixel(1024, 400) == 4096);
     /* CPU affinity (ADR-0365): the calls and their arguments. */
     assert(wolf_affinity() == 0xffff && wolf_cpu() == 3);
     assert(wolf_set_affinity(0x6) == 0 && wolf_affinity() == 0x6);

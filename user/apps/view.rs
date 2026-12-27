@@ -13,7 +13,8 @@
 //!
 //! The file stays in memory and is read again for each size: only the
 //! pixels the window shows are ever made, so a picture may be far larger
-//! than what a program can hold.
+//! than what a program can hold. Sizes are in the screen's own pixels
+//! (ADR-0457).
 #![no_std]
 #![no_main]
 
@@ -34,7 +35,7 @@ mod png;
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use picture_view::{Scaler, View, Zoom};
-use wolfos::{File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_POINTER, EV_RESIZE};
+use wolfos::{pixel, File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_POINTER, EV_RESIZE, EV_SCALE};
 
 /// The bar under the picture.
 const BAR: u32 = 24;
@@ -170,17 +171,37 @@ impl<'a> Picture<'a> {
     }
 }
 
-/// The open file, and the part of it in WolfGPU, in tiles.
+/// The open file, and which part of it is shown how large, in pixels.
 struct Shown {
     bytes: Vec<u8>,
     view: View,
     zoom: Zoom,
-    tiles: Vec<(Image, u32, u32)>,
 }
 
-/// The room for a picture in a window of `size`.
-fn space(size: (u32, u32)) -> (u32, u32) {
-    (size.0.clamp(1, LARGEST.0), size.1.saturating_sub(BAR).clamp(1, LARGEST.1))
+/// The window: its size in units, and its pixels to a hundred of them.
+#[derive(Clone, Copy)]
+struct Place {
+    size: (u32, u32),
+    percent: u16,
+}
+
+impl Place {
+    /// The units there are for a picture.
+    fn room(&self) -> (u32, u32) {
+        (self.size.0.clamp(1, LARGEST.0), self.size.1.saturating_sub(BAR).clamp(1, LARGEST.1))
+    }
+
+    /// And their pixels.
+    fn pixels(&self) -> (u32, u32) {
+        let room = self.room();
+        (pixel(room.0, self.percent), pixel(room.1, self.percent))
+    }
+
+    /// The units that show any of `len` pixels from pixel `at`.
+    fn units(&self, at: u32, len: u32) -> (u32, u32) {
+        let percent = u32::from(self.percent);
+        (at * 100 / percent, ((at + len) * 100 - 1) / percent + 1)
+    }
 }
 
 fn open(path: &str, window: Option<(u32, u32)>) -> Result<Shown, &'static str> {
@@ -190,24 +211,98 @@ fn open(path: &str, window: Option<(u32, u32)>) -> Result<Shown, &'static str> {
         return Err("of too many pixels");
     }
     let window = window.unwrap_or((LARGEST.0, LARGEST.1 - BAR));
-    Ok(Shown { bytes, view: View::new(source, window, Zoom::Fit), zoom: Zoom::Fit, tiles: Vec::new() })
+    Ok(Shown { bytes, view: View::new(source, window, Zoom::Fit), zoom: Zoom::Fit })
+}
+
+/// A strip of the window, as wide as the picture in it: an image of WolfGPU's
+/// for every so many units, used again for each strip.
+struct Strip {
+    /// Units to a tile, and the first tile's.
+    step: u32,
+    left: u32,
+    images: Vec<(Image, u32, u32)>,
+    /// Pixels in a row, and the rows it holds.
+    width: u32,
+    rows: u32,
+    pixels: Vec<u32>,
+}
+
+impl Strip {
+    fn new(place: Place, (left, right): (u32, u32)) -> Result<Self, &'static str> {
+        let step = TILE * 100 / u32::from(place.percent.max(100));
+        let first = |unit: u32| pixel(unit, place.percent);
+        let width = first(right) - first(left);
+        // Lower ones where other programs hold most of WolfGPU's memory.
+        for rows in [TILE, TILE / 4, TILE / 16] {
+            let mut images = Vec::new();
+            for from in (left..right).step_by(step as usize) {
+                let to = (from + step).min(right);
+                match Image::new(first(to) - first(from), rows) {
+                    Ok(image) => images.push((image, from, to)),
+                    Err(_) => break,
+                }
+            }
+            if images.last().is_some_and(|last| last.2 == right) {
+                return Ok(Self { step, left, images, width, rows, pixels: room((width * rows) as usize)? });
+            }
+        }
+        Err("cannot be shown: too many pictures are open")
+    }
+
+    /// Show the rows made so far as the units from `top` to `bottom`.
+    fn show(&self, window: &Window, list: &mut Gfx, place: Place, (top, bottom): (u32, u32)) -> Result<(), &'static str> {
+        const REFUSED: &str = "cannot be drawn";
+        let first = |unit: u32| pixel(unit, place.percent);
+        let height = first(bottom) - first(top);
+        list.reset();
+        let mut part = Vec::new();
+        for (image, from, to) in &self.images {
+            let (at, w) = (first(*from) - first(self.left), first(*to) - first(*from));
+            part.clear();
+            for row in self.pixels.chunks_exact(self.width as usize).take(height as usize) {
+                part.extend_from_slice(&row[at as usize..(at + w) as usize]);
+            }
+            image.fill(&part).map_err(|_| REFUSED)?;
+            list.stretch(image, (0, 0, w as u16, height as u16), (*from as i16, top as i16), ((to - from) as u16, (bottom - top) as u16));
+        }
+        window.draw(list).map(|_| ()).map_err(|_| REFUSED)
+    }
 }
 
 impl Shown {
-    /// Read the picture again for the part of it that is shown now.
-    fn make(&mut self) -> Result<(), &'static str> {
-        self.tiles.clear();
-        let (width, height) = self.view.part();
-        let mut strip: Vec<u32> = room((width * TILE.min(height)) as usize)?;
-        let (mut sums, mut out) = (room(width as usize)?, room(width as usize)?);
+    /// Read the picture for the part of it that is shown, and draw that in
+    /// the middle of what the window has above the bar, strip by strip.
+    fn draw(&self, window: &Window, list: &mut Gfx, place: Place) -> Result<(), &'static str> {
+        let ((all_w, all_h), (w, h)) = (place.pixels(), self.view.part());
+        let (left, top) = ((all_w - w.min(all_w)) / 2, (all_h - h.min(all_h)) / 2);
+        // Whole units, so a pixel or so around the picture too.
+        let ((x0, x1), (y0, y1)) = (place.units(left, w), place.units(top, h));
+        let ((x1, y1), first) = ((x1.min(place.room().0), y1.min(place.room().1)), |unit: u32| pixel(unit, place.percent));
+        let mut strip = Strip::new(place, (x0, x1))?;
+        let room_units = place.room();
+        list.reset();
+        for (x, y, to_x, to_y) in [(0, 0, room_units.0, y0), (0, y1, room_units.0, room_units.1), (0, y0, x0, y1), (x1, y0, room_units.0, y1)] {
+            if x < to_x && y < to_y {
+                list.rect(x as i16, y as i16, (to_x - x) as u16, (to_y - y) as u16, BACKGROUND);
+            }
+        }
+        window.draw(list).map_err(|_| "cannot be drawn")?;
+        // As many units to a strip as it has rows for.
+        let step = (strip.rows * 100 / u32::from(place.percent.max(100))).min(strip.step).max(1);
+        let (mut sums, mut out) = (room(w as usize)?, room(w as usize)?);
         let mut scaler = Scaler::new(self.view, BACKGROUND, &mut sums, &mut out).ok_or(DAMAGED)?;
-        let (tiles, mut failed) = (&mut self.tiles, None);
+        let (mut from, mut failed) = (y0, None);
+        strip.pixels.fill(BACKGROUND);
         Picture::parse(&self.bytes)?.rows(|y, row| {
             let more = scaler.feed(y, row, |at, pixels| {
-                let from = (at % TILE * width) as usize;
-                strip[from..from + width as usize].copy_from_slice(pixels);
-                if at + 1 == height || (at + 1).is_multiple_of(TILE) {
-                    failed = failed.or(send(&strip, width, at % TILE + 1, tiles).err());
+                let row = top + at;
+                let line = ((row - first(from)) * strip.width + left - first(x0)) as usize;
+                strip.pixels[line..line + w as usize].copy_from_slice(pixels);
+                let to = (from + step).min(y1);
+                if at + 1 == h || row + 1 == first(to) {
+                    failed = failed.or(strip.show(window, list, place, (from, to)).err());
+                    strip.pixels.fill(BACKGROUND);
+                    from = to;
                 }
             });
             more && failed.is_none()
@@ -228,46 +323,23 @@ impl Shown {
     }
 }
 
-/// `height` rows of `width` pixels, as tiles of WolfGPU's.
-fn send(strip: &[u32], width: u32, height: u32, tiles: &mut Vec<(Image, u32, u32)>) -> Result<(), &'static str> {
-    for left in (0..width).step_by(TILE as usize) {
-        let w = TILE.min(width - left);
-        let mut pixels = room((w * height) as usize)?;
-        for (to, from) in pixels.chunks_exact_mut(w as usize).zip(strip.chunks_exact(width as usize)) {
-            to.copy_from_slice(&from[left as usize..(left + w) as usize]);
-        }
-        let image = Image::new(w, height).map_err(|_| "too many pictures are open")?;
-        image.fill(&pixels).map_err(|_| "cannot be drawn")?;
-        tiles.push((image, w, height));
-    }
-    Ok(())
-}
-
 /// Button `n`'s left end and width.
 fn button(n: usize) -> (i32, i32) {
     let width = |n: usize| BUTTONS[n].0.len() as i32 * CELL.0 + 14;
     (4 + (0..n).map(|n| width(n) + 4).sum::<i32>(), width(n))
 }
 
-fn draw(window: &Window, list: &mut Gfx, shown: &Result<Shown, &'static str>, size: (u32, u32), place: &str) -> bool {
-    list.reset().clear(BACKGROUND);
-    let room = space(size);
-    let mut about = String::from(place);
+/// The bar, and what is wrong with the picture if anything is.
+fn draw_bar(window: &Window, list: &mut Gfx, shown: &Result<Shown, &'static str>, size: (u32, u32), which: &str) -> bool {
+    list.reset();
+    let mut about = String::from(which);
     match shown {
         Err(why) => {
-            list.text(8, 8, TEXT, 1, why);
+            list.clear(BACKGROUND).text(8, 8, TEXT, 1, why);
         }
         Ok(shown) => {
-            // In the middle of what the window has above the bar.
-            let part = shown.view.part();
-            let (left, top) = ((room.0 - part.0.min(room.0)) / 2, (room.1 - part.1.min(room.1)) / 2);
-            let across = part.0.div_ceil(TILE);
-            for (n, (image, w, h)) in (0..).zip(&shown.tiles) {
-                let (x, y) = (left + n % across * TILE, top + n / across * TILE);
-                list.image(image, (0, 0, *w as u16, *h as u16), (x as i16, y as i16));
-            }
             let (w, h) = shown.view.source;
-            about = format!("{w}x{h}  {}%  {place}", shown.view.percent());
+            about = format!("{w}x{h}  {}%  {which}", shown.view.percent());
         }
     }
     let top = size.1.saturating_sub(BAR) as i32;
@@ -311,20 +383,21 @@ fn main(args: wolfos::Args) -> i32 {
     };
     // The window is as large as the picture is shown, with a bar under it.
     let mut shown = open(path, None);
-    let mut size = match &shown {
+    let size = match &shown {
         Ok(shown) => (shown.view.shown.0.max(SMALLEST.0), (shown.view.shown.1 + BAR).max(SMALLEST.1)),
         Err(why) => {
             println!("view: {path}: {why}");
             return 2;
         }
     };
+    let mut place = Place { size, percent: 100 };
     if let Ok(picture) = &mut shown {
-        if let Err(why) = picture.make() {
+        // All of it is read before a window opens for it.
+        if let Err(why) = Picture::parse(&picture.bytes).and_then(|picture| picture.rows(|_, _| true)) {
             println!("view: {path}: {why}");
             return 2;
         }
-        println!("view: {path} {}x{} {}%", picture.view.source.0, picture.view.source.1, picture.view.percent());
-        picture.view = View::new(picture.view.source, space(size), Zoom::Fit);
+        picture.view = View::new(picture.view.source, place.pixels(), Zoom::Fit);
     }
     // The title can't follow the picture.
     let Ok(window) = Window::new(size.0, size.1, "Pictures") else {
@@ -337,7 +410,7 @@ fn main(args: wolfos::Args) -> i32 {
     // Where the pointer took hold of the picture.
     let mut hold: Option<(i32, i32)> = None;
     // Whether the picture must be read again, and what it is told of.
-    let (mut stale, mut tell) = (false, false);
+    let (mut stale, mut tell) = (true, true);
     let mut dirty = true;
     loop {
         // Everything that already happened comes first: a picture is read
@@ -346,10 +419,13 @@ fn main(args: wolfos::Args) -> i32 {
             Err(_) => return 5,
             Ok(Some(event)) => event,
             Ok(None) => {
-                if stale {
-                    let made = shown.as_mut().map(Shown::make);
-                    if let Ok(Err(why)) = made {
-                        shown = Err(why);
+                if stale && let Ok(picture) = &shown && let Err(why) = picture.draw(&window, list, place) {
+                    shown = Err(why);
+                }
+                if stale || dirty {
+                    let which = format!("{}/{}", at + 1, names.len().max(1));
+                    if !draw_bar(&window, list, &shown, place.size, &which) {
+                        return 4;
                     }
                 }
                 if tell {
@@ -357,12 +433,6 @@ fn main(args: wolfos::Args) -> i32 {
                     match &shown {
                         Ok(s) => println!("view: {name} {}x{} {}%", s.view.source.0, s.view.source.1, s.view.percent()),
                         Err(why) => println!("view: {name}: {why}"),
-                    }
-                }
-                if stale || dirty {
-                    let place = format!("{}/{}", at + 1, names.len().max(1));
-                    if !draw(&window, list, &shown, size, &place) {
-                        return 4;
                     }
                 }
                 (stale, dirty, tell) = (false, false, false);
@@ -374,12 +444,17 @@ fn main(args: wolfos::Args) -> i32 {
         let mut ask = None;
         match event.kind {
             EV_CLOSE => return 0,
-            EV_RESIZE => {
-                size = (event.x as u32, event.y as u32);
-                if let Ok(shown) = &mut shown {
-                    stale |= shown.zoom(shown.zoom, space(size));
+            EV_RESIZE | EV_SCALE => {
+                if event.kind == EV_RESIZE {
+                    place.size = (event.x as u32, event.y as u32);
+                } else {
+                    place.percent = event.x as u16;
                 }
-                dirty = true;
+                // A resized window is empty.
+                (stale, dirty) = (true, true);
+                if let Ok(shown) = &mut shown {
+                    tell |= shown.zoom(shown.zoom, place.pixels());
+                }
             }
             EV_KEY if event.down => match event.code {
                 0x29 => return 0,
@@ -404,7 +479,7 @@ fn main(args: wolfos::Args) -> i32 {
             EV_BUTTON if event.code == 0 => {
                 let (x, y) = (i32::from(event.x), i32::from(event.y));
                 hold = None;
-                if event.down && y >= size.1.saturating_sub(BAR) as i32 {
+                if event.down && y >= place.size.1.saturating_sub(BAR) as i32 {
                     ask = (0..BUTTONS.len()).find(|&n| (button(n).0..button(n).0 + button(n).1).contains(&x)).map(|n| BUTTONS[n].1);
                 } else if event.down {
                     hold = Some((x, y));
@@ -420,17 +495,18 @@ fn main(args: wolfos::Args) -> i32 {
             _ => {}
         }
         if pan != (0, 0) && let Ok(shown) = &mut shown {
-            stale |= shown.pan(pan.0, pan.1);
+            let pixels = |units: i32| units * i32::from(place.percent) / 100;
+            stale |= shown.pan(pixels(pan.0), pixels(pan.1));
         }
         match ask {
             Some(Do::Before | Do::Next) if names.len() > 1 => {
                 at = (at + if ask == Some(Do::Next) { 1 } else { names.len() - 1 }) % names.len();
-                // The old picture's memory and place in WolfGPU are free
+                // The old picture's memory is free
                 // first.
                 if let Ok(old) = &mut shown {
-                    (old.bytes, old.tiles) = (Vec::new(), Vec::new());
+                    old.bytes = Vec::new();
                 }
-                shown = open(&names[at], Some(space(size)));
+                shown = open(&names[at], Some(place.pixels()));
                 (stale, tell) = (true, true);
             }
             None | Some(Do::Before | Do::Next) => {}
@@ -441,7 +517,7 @@ fn main(args: wolfos::Args) -> i32 {
                         Do::Larger | Do::Smaller => shown.view.step(size_wanted == Do::Larger),
                         _ => Zoom::Fit,
                     };
-                    let changed = shown.zoom(zoom, space(size));
+                    let changed = shown.zoom(zoom, place.pixels());
                     (stale, tell) = (stale | changed, tell | changed);
                 }
             }

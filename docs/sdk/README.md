@@ -194,8 +194,23 @@ build lists in a data section.
 | 5 | BITMAP | x i16, y i16, w u8, h u8, w*h colours u32 |
 | 6 | CLIP | x i16, y i16, w u16, h u16; 0 wide or high is the whole window |
 
-Colours are 0xAARRGGBB; alpha below 0xff blends over what is there.
+Places and sizes are units. A window has as many pixels to a hundred of
+them as the finest screen shows (ADR-0457), so what a list draws is as sharp
+as the desktop itself; text can be of any script the desktop has a font for,
+a wide character taking two cells. Colours are 0xAARRGGBB; alpha below 0xff blends over what is there.
 Everything drawn stays inside the clip and the window.
+
+Images of the program's own in WolfGPU (ADR-0382):
+
+| Op | Command | Operands |
+|---|---|---|
+| 15 | IMAGE | id u32, sx u16, sy u16, w u16, h u16, x i16, y i16 |
+| 16 | STRETCH | as IMAGE, then dw u16, dh u16: over so many units |
+
+For a picture with every pixel of the screen, keep the percent the SCALE
+event brings (100 until then), make the image `pixel(x + dw) - pixel(x)` wide
+and STRETCH it over `dw` units: it is copied as it is. `pixel` is
+`wolf_pixel` in C.
 
 3D (ADR-0359):
 
@@ -225,7 +240,8 @@ out r3 r3 r3     # red, green, blue; the last line
 `WIN_EVENT` returns the oldest input: keys with the text they type on the
 desktop's layout, pointer moves and buttons in window coordinates, the
 close button (the program decides whether to close), a new size after a
-maximise or a grip drag (the window is cleared: draw again), and focus.
+maximise or a grip drag (the window is cleared: draw again), focus, and a new scale (what was
+drawn stays; drawn again it is sharper).
 The record's offsets are `EV_*` in `wolfos.inc`; its last two bytes count
 the events dropped so far and the events still waiting. A program that
 ends with a window open has it closed for it.

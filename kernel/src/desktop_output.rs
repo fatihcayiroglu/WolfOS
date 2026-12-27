@@ -6,6 +6,7 @@
 //! Boot CPU only.
 
 use core::cell::RefCell;
+use core::mem::MaybeUninit;
 
 use wolfos_model::display_viewport::Area as PixelArea;
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
@@ -70,7 +71,7 @@ pub struct Shown<'a> {
     /// Whether the arrow is drawn: only with a working mouse.
     pub arrow: bool,
     tile: &'static mut [u32],
-    glyphs: Glyphs<'static>,
+    glyphs: &'static RefCell<Glyphs<'static>>,
     arrows: &'static mut [Arrow; SCREENS],
 }
 
@@ -85,6 +86,10 @@ impl desk::Output for Shown<'_> {
     }
 }
 
+/// The smoothed glyphs and the fonts, for the screens and for the programs'
+/// windows: whoever draws borrows them for that long.
+static mut GLYPHS: MaybeUninit<RefCell<Glyphs<'static>>> = MaybeUninit::uninit();
+
 impl<'a> Shown<'a> {
     /// Nothing is shown until the desk says what to. Called once. `fonts`
     /// are for the characters without a design of WolfOS's own.
@@ -95,6 +100,8 @@ impl<'a> Shown<'a> {
         let count = fonts.map_or(0, |file| memory.type_setter.load(file));
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_FONTS count={count} bytes={}\n", fonts.map_or(0, <[u8]>::len)));
         glyphs.type_setter = Some(&mut memory.type_setter);
+        // SAFETY: as above, for GLYPHS.
+        let glyphs = unsafe { (*(&raw mut GLYPHS)).write(RefCell::new(glyphs)) };
         Self {
             adapters,
             outputs: [None; SCREENS],
@@ -107,6 +114,11 @@ impl<'a> Shown<'a> {
         }
     }
 
+    /// What programs' text is set with too.
+    pub fn glyphs(&self) -> &'static RefCell<Glyphs<'static>> {
+        self.glyphs
+    }
+
     /// Paint one area of the canvas wherever it is shown.
     fn repaint(&mut self, desk: &Desk<'_>, (x, y, width, height): cursor::Area) {
         for (output, arrow) in self.outputs.iter().zip(self.arrows.iter()) {
@@ -116,7 +128,8 @@ impl<'a> Shown<'a> {
             let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
             tiles(area, |tile| {
                 let pixels = &mut self.tile[..(tile.width * tile.height) as usize];
-                let Some(mut painter) = Painter::new(pixels, map, tile, &mut self.glyphs) else { return };
+                let glyphs = &mut *self.glyphs.borrow_mut();
+                let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) else { return };
                 desk.paint(&mut painter);
                 if let Some(tip) = tip {
                     arrow.draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
@@ -228,7 +241,7 @@ impl<'a> Shown<'a> {
         for y in (0..area.height).step_by(rows as usize) {
             let strip = PixelArea { y: area.y + y, height: rows.min(area.height - y), ..area };
             let pixels = self.tile.get_mut(..(area.width * strip.height) as usize)?;
-            desk.paint(&mut Painter::new(pixels, map, strip, &mut self.glyphs)?);
+            desk.paint(&mut Painter::new(pixels, map, strip, &mut self.glyphs.borrow_mut())?);
             for (row, line) in (y..).zip(pixels.chunks_exact(area.width as usize)) {
                 each(row, line).then_some(())?;
             }

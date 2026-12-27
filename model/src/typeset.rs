@@ -169,7 +169,8 @@ impl Typesetter {
         (self.chars, self.count, self.seen) = (0, 0, 0);
     }
 
-    /// Put a cluster at the line's end, `cells` wide. False if the line is
+    /// Put a cluster at the line's end, `cells` wide, on the colour `bg` or,
+    /// if that is clear, on what is there. False if the line is
     /// full, which leaves it as it was.
     pub fn push(&mut self, cluster: &[char], cells: u8, plain: bool, (fg, bg, underlined): (u32, u32, bool)) -> bool {
         let Some(&first) = cluster.first() else { return true };
@@ -261,7 +262,9 @@ impl Typesetter {
             let n = usize::from(self.order[from]);
             let piece = self.pieces[n];
             if piece.plain || piece.font == NO_FONT {
-                painter.fill(x + i32::from(piece.x), y, piece.width as u32, CELL.1 as u32, piece.bg);
+                if piece.bg >> 24 != 0 {
+                    painter.fill(x + i32::from(piece.x), y, piece.width as u32, CELL.1 as u32, piece.bg);
+                }
                 let ch = self.text[usize::from(piece.first)];
                 let ch = if self.levels[n] & 1 == 1 { mirrored(ch).unwrap_or(ch) } else { ch };
                 if ch != ' ' {
@@ -342,7 +345,9 @@ impl Typesetter {
         }
         for n in first..=last {
             let piece = self.pieces[n];
-            painter.fill(x + i32::from(piece.x), y, piece.width as u32, CELL.1 as u32, piece.bg);
+            if piece.bg >> 24 != 0 {
+                painter.fill(x + i32::from(piece.x), y, piece.width as u32, CELL.1 as u32, piece.bg);
+            }
         }
 
         let (unit, (origin, row)) = painter.fine(x + left, y);

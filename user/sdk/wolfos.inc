@@ -141,6 +141,7 @@
 .equ EV_CLOSE, 4           # the close button: the program decides
 .equ EV_RESIZE, 5
 .equ EV_FOCUS, 6
+.equ EV_SCALE, 7            # EV_X: pixels to a hundred units (ADR-0457)
 
 // WolfGFX command lists (ADR-0348): one macro per command, for lists in
 // a data section. Colours are 0xAARRGGBB; alpha below 0xff blends.
@@ -172,6 +173,13 @@
 .macro gfx_clip x, y, w, h
     .byte 6
     .short \x, \y, \w, \h
+.endm
+// gfx_stretch IMAGE, SX, SY, W, H, X, Y, DW, DH: part of an image over DW x DH
+// units (ADR-0457).
+.macro gfx_stretch image, sx, sy, w, h, x, y, dw, dh
+    .byte 16
+    .long \image
+    .short \sx, \sy, \w, \h, \x, \y, \dw, \dh
 .endm
 
 // Errors, as RAX holds them.

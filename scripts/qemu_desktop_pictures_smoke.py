@@ -228,6 +228,17 @@ def run(iso, work):
                 raise ValueError(f"wrong picture: {shot[0]} of a screen of {screen[:2]}")
             # Its notice goes before the next.
             time.sleep(4)
+        # And a picture in a window has them too.
+        start = guest.mark()
+        command(guest, "run view pictures/photo.jpg &")
+        guest.wait(WINDOW.format("Pictures"), start)
+        deadline = time.monotonic() + 30
+        while len(places(guest.capture("one"), photo, top=0)) != 1:
+            if time.monotonic() > deadline:
+                raise ValueError("a picture at 150% should have the screen's own pixels")
+        start = guest.mark()
+        guest.press("q")
+        ended(guest, "view", 0, start)
         start = guest.mark()
         command(guest, "scale 100")
         guest.wait(FIRST, start)
