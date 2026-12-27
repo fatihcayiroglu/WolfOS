@@ -40,6 +40,12 @@ pub mod display_mode_transaction;
 pub mod display_multi_connector;
 pub mod display_viewport;
 pub mod paint;
+pub mod bidi;
+pub mod font;
+pub mod ot_layout;
+pub mod shape;
+pub mod unicode_tables;
+pub mod unicode_text;
 pub mod screen_modes;
 
 // VirtIO-GPU wire and completion contracts, and the desktop presentation
