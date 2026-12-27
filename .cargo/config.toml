@@ -8,3 +8,10 @@ rustflags = [
   "-C", "link-arg=-z",
   "-C", "link-arg=max-page-size=0x1000",
 ]
+
+# The kernel is a soft-float target and never runs vector code, so its
+# Ed25519 arithmetic uses the serial backend. curve25519-dalek's build script
+# reads this name; its SIMD backend enables SSE/AVX2 on functions, which the
+# target does not support and a future rustc will reject.
+[env]
+CARGO_CFG_CURVE25519_DALEK_BACKEND = "serial"

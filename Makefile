@@ -4,8 +4,10 @@ SHELL := /bin/bash
 FLAVOR ?= normal
 OUT := out
 TARGET := x86_64-unknown-none
-LIMINE_REPO := https://codeberg.org/Limine/Limine.git
-LIMINE_BRANCH := v10.x-binary
+# Limine v10.8.5 (v10.x-binary). The commit pins the content; the second
+# address is the project's GitHub mirror.
+LIMINE_COMMIT := 7a9013f305de0bea1f6310e76e7baba30499fef0
+LIMINE_REPOS := https://codeberg.org/Limine/Limine.git https://github.com/Limine-Bootloader/Limine.git
 
 ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
@@ -363,7 +365,8 @@ endif
 all: iso
 
 limine/limine:
-	git clone --depth=1 --branch=$(LIMINE_BRANCH) $(LIMINE_REPO) limine
+	rm -rf limine
+	python3 scripts/fetch_limine.py $(LIMINE_COMMIT) limine $(LIMINE_REPOS)
 	$(MAKE) -C limine
 
 kernel:
@@ -1588,6 +1591,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_s3_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_fetch_limine.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_wolfaudio_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_wolfaudio_iommu_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
