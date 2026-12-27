@@ -24,9 +24,18 @@ pub(crate) const REVOKED: usize = 2;
 const SCRATCH: usize = 3;
 const OUTPUT_A: usize = 4;
 const OUTPUT_B: usize = 5;
-pub(crate) const FRAMES: usize = 6;
-pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] =
-    [(true, false), (false, true), (false, true), (false, true), (true, false), (true, false)];
+const INPUT_DATA: [usize; 4] = [READ_TARGET, SCRATCH, 6, 7];
+const INPUT_GUARD: [usize; 2] = [8, 9];
+const OUTPUT_DATA: [usize; 4] = [OUTPUT_A, OUTPUT_B, 10, 11];
+const OUTPUT_GUARD: [usize; 2] = [12, 13];
+const OUTPUT_BDL: usize = 14;
+pub(crate) const FRAMES: usize = 15;
+pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = [
+    (true, false), (false, true), (false, true), (false, true),
+    (true, false), (true, false), (false, true), (false, true),
+    (false, true), (false, true), (true, false), (true, false),
+    (true, false), (true, false), (true, false),
+];
 const STREAM: usize = 0x80; // first input descriptor, not an output stream
 const WALCLK: usize = 0x30;
 const RUN: u16 = 2;
@@ -129,20 +138,26 @@ fn stop_stream(stream: usize) -> bool {
 }
 
 fn setup(stream: usize, table: u64, tag: u8) -> Result<(), &'static str> {
+    setup_window(stream, table, tag, pcm::BDL_ENTRIES)
+}
+
+fn setup_window(stream: usize, table: u64, tag: u8, entries: usize) -> Result<(), &'static str> {
+    if !(2..=256).contains(&entries) { return Err("capture_window_entries"); }
+    let bytes = (entries * pcm::PAGE_BYTES) as u32;
     if !stop_stream(stream) { return Err("capture_stop"); }
     write16(stream, SRST);
     if !wait(|| read16(stream) & SRST != 0) { return Err("capture_reset_enter"); }
     write16(stream, 0);
     if !wait(|| read16(stream) & SRST == 0) { return Err("capture_reset_leave"); }
     write8(stream + 3, 0x1c);
-    write32(stream + 8, pcm::STREAM_BYTES);
-    write16(stream + 0x0c, (pcm::BDL_ENTRIES - 1) as u16);
+    write32(stream + 8, bytes);
+    write16(stream + 0x0c, (entries - 1) as u16);
     write16(stream + 0x12, pcm::FORMAT);
     write32(stream + 0x18, table as u32);
     write32(stream + 0x1c, (table >> 32) as u32);
     write8(stream + 2, tag << 4);
-    if read32(stream + 8) != pcm::STREAM_BYTES
-        || read16(stream + 0x0c) != (pcm::BDL_ENTRIES - 1) as u16
+    if read32(stream + 8) != bytes
+        || read16(stream + 0x0c) != (entries - 1) as u16
         || read16(stream + 0x12) != pcm::FORMAT
         || read32(stream + 0x18) != table as u32
         || read32(stream + 0x1c) != (table >> 32) as u32

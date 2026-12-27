@@ -20,17 +20,17 @@ from qemu_wolfaudio_smoke import sample as mixed_sample
 
 PAGE = 4096
 IOVA = 0x40_0000_0000
-FRAMES = 6
+FRAMES = 15
 REVOKED = 2
 DRIVER = re.compile(
     r"(?m)^WOLFOS_AUDIO_IOMMU_DRIVER_OK rate=48000 bits=16 channels=2 "
     r"source=(silence|pattern) positions=([0-9]+) validated_frames=6144 output_positions=([0-9]+) mixed_streams=2 gains_q8=192,96 master_q8=224 controller_was_enabled=1 "
-    r"mapped=6 read_only=3 write_only=3 read_write=0 faults_during_io=0\r?$"
+    r"mapped=15 read_only=8 write_only=7 read_write=0 faults_during_io=0\r?$"
 )
 API = re.compile(
-    r"(?m)^WOLFOS_AUDIO_API_OK source=(silence|pattern) playback_frames=2048 "
-    r"capture_frames=2048 gain=50 exclusive=1 backpressure=1 copy_fault=1 "
-    r"revoked_running=1 purged=1 fresh_handle=1\r?$"
+    r"(?m)^WOLFOS_AUDIO_API_OK source=(silence|pattern) playback_frames=4096 "
+    r"capture_frames=4096 gain=50 duplex=1 guard_stop=1 backpressure=1 copy_fault=1 "
+    r"revoked_running=1 peer_running=1 purged=1 fresh_handle=1 muted_window=1\r?$"
 )
 BDF = r"00:([0-9a-f]{2})\.([0-7])"
 BEGIN = re.compile(
@@ -44,14 +44,14 @@ OK = re.compile(
     r"canary=(0x[0-9a-f]+) bypass_fault=1 bypass_reason=5 bypass_status=0x[0-9a-f]+ "
     r"bypass_overflow=[01] canary_intact=1 read_after_fault=1 revoked_iova=(0x[0-9a-f]+) "
     r"revoke_fault=1 revoke_status=0x[0-9a-f]+ revoke_overflow=[01] revoked_frame_intact=1 "
-    r"faults_after_shutdown=0 mappings_revoked=6 te=0 bus_master_left=0 frames_returned=1 "
+    r"faults_after_shutdown=0 mappings_revoked=15 te=0 bus_master_left=0 frames_returned=1 "
     r"tables_returned=1 unmapped=1\r?$"
 )
 ISOLATION = re.compile(
     rf"(?m)^WOLFOS_AUDIO_IOMMU_ISOLATION bdf={BDF} before=000000 "
     r"live=110111 live_permits=0 live_missing=interrupt_remapping_enabled "
     r"gate=111111 gate_permits=1 gate_missing=none remapping_through_io=1 "
-    r"iotlb_queued=6 iotlb_register=6 iec_queued=1 remapping_off=1 "
+    r"iotlb_queued=15 iotlb_register=15 iec_queued=1 remapping_off=1 "
     r"iqa_latched=[01] after=[01]00000 after_permits=0\r?$"
 )
 FORBIDDEN = ("WOLFOS_AUDIO_IOMMU_ERROR", "WOLFOS_AUDIO_IOMMU_TEST_FAILED",
@@ -131,15 +131,20 @@ def sample(i):
     return ((i - 32) * 192, ((i * 13) % 64 - 32) * 128)
 
 
+def service_sample(index):
+    page, frame = divmod(index, 1024)
+    left, right = sample(frame)
+    return ((left + 8192 * page) // 2, (right - 4096 * page) // 2)
+
+
 def validate_api_pcm(raw):
     """Keep the original >=4096 mixed-frame gate and require a distinct
-    subsequent service-generated 50%-gain burst. No unexplained nonzero
-    samples, including between or after the two segments, are accepted."""
+    subsequent four-page guarded window, exactly once and in order.
+    No unexplained nonzero samples, including after the muted window,
+    are accepted."""
     if len(raw) > 1024 * 1024 or len(raw) % 4:
         raise ValueError("invalid raw stereo PCM size")
     frames = list(struct.iter_unpack("<hh", raw))
-    def service_sample(i):
-        return tuple(v // 2 for v in sample(i))  # fixture is exactly divisible
     def segment(start, pattern, minimum):
         while start < len(frames) and frames[start] == (0, 0):
             start += 1
@@ -154,10 +159,14 @@ def validate_api_pcm(raw):
             raise ValueError("insufficient or corrupted PCM segment")
         return end, end - start
     end, mixed = segment(0, mixed_sample, 4096)
-    end, service = segment(end, service_sample, 1024)
-    if any(frame != (0, 0) for frame in frames[end:]):
-        raise ValueError("unexpected PCM after service burst")
-    return mixed, service
+    while end < len(frames) and frames[end] == (0, 0):
+        end += 1
+    expected = [service_sample(i) for i in range(4096)]
+    if frames[end:end + len(expected)] != expected:
+        raise ValueError("missing, reordered, replayed or corrupted service PCM")
+    if any(frame != (0, 0) for frame in frames[end + len(expected):]):
+        raise ValueError("unexpected PCM after guarded service window")
+    return mixed, len(expected)
 
 
 def fixture(iso, backend, source):
@@ -212,7 +221,7 @@ def fixture(iso, backend, source):
                 raise ValueError("missing or oversized translated playback capture")
             old_frames, api_frames = validate_api_pcm(sink.read_bytes())
             mixed = f", {old_frames} mixed + {api_frames} service exact output frames"
-        print(f"PASS: {backend}/{source}: 6144 original + 2048 service exact input frames{mixed}, DMA denial/revocation, reclaimed", flush=True)
+        print(f"PASS: {backend}/{source}: 6144 original + 4096 service exact input frames{mixed}, DMA denial/revocation, reclaimed", flush=True)
 
 
 def main():
