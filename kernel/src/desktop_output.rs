@@ -7,11 +7,11 @@
 
 use core::cell::RefCell;
 
-use wolfos_model::display_viewport::{Area as PixelArea, Viewport};
+use wolfos_model::display_viewport::Area as PixelArea;
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screen_setup::Turn;
-use wolfos_model::screenshot;
+use wolfos_model::{png, png_writer, screenshot};
 use wolfos_model::typeset::Typesetter;
 
 use crate::compositor::Changes;
@@ -43,6 +43,14 @@ static mut MEMORY: Memory = Memory {
     arrows: [const { Arrow::new() }; SCREENS],
     type_setter: Typesetter::new(),
 };
+
+/// What a PNG picture is packed in, for the widest one the viewer reads.
+struct Packing {
+    work: png_writer::Work,
+    above: [u8; 3 * png::MAX_SIDE as usize],
+}
+
+static mut PACKING: Packing = Packing { work: png_writer::Work::EMPTY, above: [0; 3 * png::MAX_SIDE as usize] };
 
 /// One screen: where its pixels go and which part of the canvas it shows.
 #[derive(Clone, Copy)]
@@ -194,23 +202,38 @@ impl<'a> Shown<'a> {
         }
     }
 
-    /// Write the whole canvas as `plan` says into `out`, without the
-    /// pointer; the file's length, or none if it does not fit.
+    /// Write the pixels of `area` of a screen that shows the canvas as `map`
+    /// says into `out`, without the pointer: the picture's size and the
+    /// file's length, or none if it does not fit.
     #[inline(never)]
-    pub fn picture(&mut self, desk: &Desk<'_>, plan: &screenshot::Plan, out: &mut [u8]) -> Option<usize> {
-        let (width, height) = desk.canvas();
-        let map = Map::new(Viewport::scaled(1920, 1080, 100)?, 0, 0);
-        screenshot::start(plan, out)?;
-        let rows = (TILE as u32).checked_div(width)?.max(1);
-        for y in (0..height).step_by(rows as usize) {
-            let strip = PixelArea { x: 0, y, width, height: rows.min(height - y) };
-            let pixels = self.tile.get_mut(..(width * strip.height) as usize)?;
+    pub fn picture(&mut self, desk: &Desk<'_>, (map, area): (Map, PixelArea), bmp: bool, out: &mut [u8]) -> Option<(u32, u32, usize)> {
+        let PixelArea { width, height, .. } = area;
+        if bmp {
+            let plan = screenshot::plan(width, height, out.len())?;
+            screenshot::start(&plan, out)?;
+            self.lines(desk, map, area, |y, line| screenshot::row(&plan, y, line, out).is_some())?;
+            return Some((plan.width, plan.height, plan.bytes));
+        }
+        // SAFETY: boot CPU only, and nothing else names PACKING.
+        let Packing { work, above } = unsafe { &mut *(&raw mut PACKING) };
+        let mut writer = png_writer::Writer::new(width, height, work, above, out)?;
+        self.lines(desk, map, area, |_, line| writer.row(line))?;
+        Some((width, height, writer.finish()?))
+    }
+
+    /// Paint `area` strip by strip and give each of its rows to `each`,
+    /// until that is false: then none.
+    fn lines(&mut self, desk: &Desk<'_>, map: Map, area: PixelArea, mut each: impl FnMut(u32, &[u32]) -> bool) -> Option<()> {
+        let rows = (TILE as u32).checked_div(area.width)?.max(1);
+        for y in (0..area.height).step_by(rows as usize) {
+            let strip = PixelArea { y: area.y + y, height: rows.min(area.height - y), ..area };
+            let pixels = self.tile.get_mut(..(area.width * strip.height) as usize)?;
             desk.paint(&mut Painter::new(pixels, map, strip, &mut self.glyphs)?);
-            for (row, line) in pixels.chunks_exact(width as usize).enumerate() {
-                screenshot::row(plan, y + row as u32, line, out)?;
+            for (row, line) in (y..).zip(pixels.chunks_exact(area.width as usize)) {
+                each(row, line).then_some(())?;
             }
         }
-        Some(plan.bytes)
+        Some(())
     }
 }
 

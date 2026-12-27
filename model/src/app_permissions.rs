@@ -92,7 +92,9 @@ impl<const SLOTS: usize> AppPermissions<SLOTS> {
     pub fn bind_verified_image(&mut self, pid: u64, loaded: &[u8],
         approved: &'static [u8]) -> Result<(), PermissionError>
     {
-        const MAX_APPROVED_IMAGE: usize = 32768;
+        // As large as the largest program the kernel loads (62 pages), so
+        // what is compared stays bounded.
+        const MAX_APPROVED_IMAGE: usize = 256 * 1024;
         let entry = self.entry_mut(pid)?;
         if entry.approved_image.is_some() { return Err(PermissionError::AlreadyVerified) }
         if loaded.is_empty() || loaded.len() > MAX_APPROVED_IMAGE
@@ -357,7 +359,7 @@ mod tests {
 
     #[test]
     fn admission_requires_nonempty_bounded_trusted_image() {
-        static OVERSIZED: [u8; 32769] = [0xa5; 32769];
+        static OVERSIZED: [u8; 256 * 1024 + 1] = [0xa5; 256 * 1024 + 1];
         let mut ledger = AppPermissions::<1>::new();
         ledger.enroll(1).unwrap();
         assert_eq!(ledger.bind_verified_image(1, &OVERSIZED, &OVERSIZED),

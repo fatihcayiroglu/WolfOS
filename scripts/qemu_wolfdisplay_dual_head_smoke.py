@@ -96,11 +96,12 @@ def expected_head(origin_x: int, width: int, height: int) -> bytes:
 
 def ppm(path: Path) -> tuple[int, int, bytes]:
     data = path.read_bytes()
-    parts = data.split(maxsplit=4)
-    if parts[0] != b"P6" or parts[3] != b"255":
+    # One blank ends the header: a first pixel may look like another.
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    if header is None:
         raise ValueError("not a P6 screendump")
-    width, height = int(parts[1]), int(parts[2])
-    pixels = parts[4]
+    width, height = int(header[1]), int(header[2])
+    pixels = data[header.end():]
     if len(pixels) != width * height * 3:
         raise ValueError("short screendump")
     return width, height, pixels

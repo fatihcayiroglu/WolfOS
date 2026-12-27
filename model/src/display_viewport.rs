@@ -118,6 +118,15 @@ impl Viewport {
         Some((view, ((width - view.width) / 2, (height - view.height) / 2)))
     }
 
+    /// A whole canvas at `percent`, or as large as `most` pixels a side
+    /// allow: for a picture of several screens together.
+    pub fn whole(canvas: (u32, u32), percent: u16, most: u32) -> Option<Self> {
+        let percent = (u64::from(most) * 100).checked_div(canvas.0.max(canvas.1).into())?.min(percent.into()) as u32;
+        let shown = |units: u32| (units * percent).div_ceil(100).min(most);
+        (percent >= LEAST_PERCENT && canvas.0.min(canvas.1) > 0)
+            .then(|| Self { width: shown(canvas.0), height: shown(canvas.1), percent })
+    }
+
     /// The canvas.
     pub fn logical_size(self) -> (u32, u32) {
         // Up to the unit the last pixel shows.

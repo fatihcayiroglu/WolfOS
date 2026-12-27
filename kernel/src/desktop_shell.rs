@@ -21,7 +21,8 @@ mod shell_command;
 #[cfg(not(test))]
 use crate::shell_command;
 use shell_command::Command;
-use wolfos_model::screen_modes;
+use wolfos_model::screen_modes::{self, SCREENS};
+use wolfos_model::screenshot::Shot;
 use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
@@ -106,8 +107,8 @@ pub enum Action {
     Resolution(usize, Option<(u32, u32)>),
     /// Show times this many minutes east of UTC.
     Zone(i16),
-    /// Save the desktop's picture on WolfFiles' volume.
-    Screenshot,
+    /// Save a picture of the desktop on WolfFiles' volume.
+    Screenshot(Shot),
     /// A foreground process runs; the prompt waits for
     /// [`Shell::ended`] to report it.
     Wait,
@@ -2206,9 +2207,14 @@ impl Shell {
             {
                 return;
             }
-            if copy[..n] == *b"screenshot" {
+            if let Some(rest) = copy[..n].strip_prefix(b"screenshot")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
                 reply.ran = Some("screenshot");
-                reply.action = Action::Screenshot;
+                match Shot::asked(rest, SCREENS) {
+                    Some(shot) => reply.action = Action::Screenshot(shot),
+                    None => reply.put(b"usage: screenshot [all|window|screen|1|2] [png|bmp]\r\n"),
+                }
                 return;
             }
             if let [b's', b'c', b'a', b'l', b'e', rest @ ..] = &copy[..n]
@@ -2288,7 +2294,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, date, date zone +HH:MM\r\n  screenshot (or the Print Screen key)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2448,6 +2454,7 @@ fn printable(line: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wolfos_model::screenshot::What;
 
     fn facts() -> Facts {
         Facts {
@@ -3233,11 +3240,15 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_asks_the_kernel_and_takes_no_words() {
+    fn screenshot_asks_the_kernel_for_what_its_words_say() {
         let mut shell = Shell::new();
         let reply = typed(&mut shell, b"screenshot\r");
-        assert_eq!((reply.ran, reply.action), (Some("screenshot"), Action::Screenshot));
-        assert_eq!(typed(&mut shell, b"screenshot now\r").ran, Some("unknown"));
+        assert_eq!((reply.ran, reply.action), (Some("screenshot"), Action::Screenshot(Shot::png(What::All))));
+        let reply = typed(&mut shell, b"screenshot window bmp\r");
+        assert_eq!(reply.action, Action::Screenshot(Shot { what: What::Window, bmp: true }));
+        let reply = typed(&mut shell, b"screenshot now\r");
+        assert_eq!((reply.ran, reply.action), (Some("screenshot"), Action::None));
+        assert!(text(&reply).contains("usage: screenshot"));
         assert_eq!(typed(&mut shell, b"screenshots\r").action, Action::None);
     }
 

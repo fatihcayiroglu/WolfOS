@@ -1,6 +1,62 @@
-//! The desktop's picture as a BMP file (ADR-0444), made to fit a WolfFS
-//! file: 24 bits to a pixel if that is small enough, else 16, else every
-//! second pixel of every second row.
+//! Which picture of the desktop is asked for (ADR-0456), and one as a BMP
+//! file (ADR-0444), made to fit a WolfFS file: 24 bits to a pixel if that is
+//! small enough, else 16, else every second pixel of every second row. As
+//! PNG, which `png_writer` makes, every pixel is kept.
+
+/// What is in a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    /// Every screen, as they stand.
+    All,
+    /// The window in use, as far as it is on the screen.
+    Window,
+    /// A screen by its number, or the one with the pointer.
+    Screen(Option<usize>),
+}
+
+/// A picture to be saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shot {
+    pub what: What,
+    pub bmp: bool,
+}
+
+impl Shot {
+    pub const fn png(what: What) -> Self {
+        Self { what, bmp: false }
+    }
+
+    /// What follows the word `screenshot`: `all`, `window`, `screen` or a
+    /// screen's number, then `bmp` or `png`, each if wanted. None if it is
+    /// anything else.
+    pub fn asked(words: &[u8], screens: usize) -> Option<Self> {
+        let mut shot = Self::png(What::All);
+        let mut words = words.split(|&byte| byte == b' ').filter(|word| !word.is_empty());
+        let mut word = words.next();
+        let what = match word {
+            Some(b"all") => Some(What::All),
+            Some(b"window") => Some(What::Window),
+            Some(b"screen") => Some(What::Screen(None)),
+            Some(&[digit @ b'1'..=b'9']) if usize::from(digit - b'1') < screens => Some(What::Screen(Some(usize::from(digit - b'1')))),
+            _ => None,
+        };
+        if let Some(what) = what {
+            shot.what = what;
+            word = words.next();
+        }
+        match word {
+            None | Some(b"png") => {}
+            Some(b"bmp") => shot.bmp = true,
+            Some(_) => return None,
+        }
+        words.next().is_none().then_some(shot)
+    }
+
+    /// How its file's name ends.
+    pub const fn ending(self) -> &'static str {
+        if self.bmp { "bmp" } else { "png" }
+    }
+}
 
 /// Where the pixels start.
 const HEADER: usize = 14 + 40;
@@ -100,6 +156,18 @@ mod tests {
             row(plan, y as u32, line, out)?;
         }
         Some(plan.bytes)
+    }
+
+    #[test]
+    fn words_name_a_picture() {
+        let shot = |what, bmp| Some(Shot { what, bmp });
+        for (words, want) in [
+            ("", shot(What::All, false)), ("  all ", shot(What::All, false)), ("window", shot(What::Window, false)),
+            ("screen bmp", shot(What::Screen(None), true)), ("2 png", shot(What::Screen(Some(1)), false)), ("bmp", shot(What::All, true)),
+            ("3", None), ("0", None), ("now", None), ("bmp window", None), ("all bmp x", None), ("allbmp", None),
+        ] {
+            assert_eq!(Shot::asked(words.as_bytes(), 2), want, "{words}");
+        }
     }
 
     #[test]

@@ -74,7 +74,7 @@ PAINT_WINDOW_2 = "WOLFOS_APP_WINDOW pid=10 handle=0x201 width=240 height=160 tit
 PAINT_CLOSED = "WOLFOS_APP_WINDOWS_CLOSED pid=10 windows=1"
 PAINT_KILLED = ("WOLFOS_APP_EXIT name=paint pid=10 exit=-9 cpl3=1 own_cr3=1 preemptive=1 syscalls=4 ticks=0 "
                 "frames_freed=7 pmm_no_leak=1")
-HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=1031"
+HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=4115"
 # Every C and Rust program maps itself a stack: 16 pages, a table, a record.
 STACKS = {pid: f"WOLFOS_APP_HEAP_FREED pid={pid} frames=18" for pid in (14, 15, 16, 17, 20, 21)}
 PINGD_EXIT = ("WOLFOS_APP_EXIT name=pingd pid=12 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=5 ticks=0 "
@@ -866,7 +866,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("PAINT_KILLED", "exit=-9", "exit=0"), ("PAINT_KILLED", "syscalls=4", "syscalls=0"),
             ("PAINT_WINDOW", "width=240", "width=200"), ("PAINT_WINDOW_2", "handle=0x201", "handle=0x101"),
             ("PAINT_CLOSED", "windows=1", "windows=0"), ("PAINT_FILE", "apps/paint.elf", "apps/hello.elf"),
-            ("HEAP_FREED", "frames=1031", "frames=1030"), ("HEAP_EXIT", "exit=0", "exit=5"),
+            ("HEAP_FREED", "frames=4115", "frames=4114"), ("HEAP_EXIT", "exit=0", "exit=5"),
             ("HEAP_EXIT", "syscalls=23", "syscalls=22"),
             ("PINGD_EXIT", "exit=0", "exit=2"), ("PINGD_EXIT", "syscalls=5", "syscalls=4"),
             ("PING_EXIT", "exit=0", "exit=4"), ("PING_EXIT", "syscalls=10", "syscalls=9"),

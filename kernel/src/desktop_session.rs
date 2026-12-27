@@ -28,7 +28,7 @@ use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
-use wolfos_model::screenshot;
+use wolfos_model::screenshot::Shot;
 use wolfos_model::system_disk;
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
@@ -1108,15 +1108,16 @@ impl<const N: usize> core::fmt::Write for Text<N> {
     }
 }
 
-/// Save the desktop as it is shown, without the pointer, in
-/// `pictures/` (ADR-0444), and say how that went.
+/// Save what `shot` asks for as it is shown, without the pointer, in
+/// `pictures/` (ADR-0444, ADR-0456), and say how that went.
 #[inline(never)]
-fn screenshot(desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
-    let path = (1..1000)
-        .map(|n| Text::<40>::of(format_args!("pictures/screenshot-{n}.bmp")))
-        .find(|path| desk.entry_info(path.as_str()).is_none());
+fn screenshot(shot: Shot, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
+    let path = |n: u32, ending: &str| Text::<40>::of(format_args!("pictures/screenshot-{n}.{ending}"));
+    // One number for one picture, whatever kind the others are.
+    let free = (1..1000).find(|&n| ["bmp", "png"].iter().all(|ending| desk.entry_info(path(n, ending).as_str()).is_none()));
+    let path = free.map(|n| path(n, shot.ending()));
     let saved = path.as_ref().ok_or("too many pictures").and_then(|path| {
-        save_screen(desk, shown, path.as_str()).map(|()| path)
+        save_screen(shot, desk, shown, path.as_str()).map(|()| path)
     });
     let line: Text<80> = match saved {
         Ok(path) => Text::of(format_args!("saved {}", path.as_str())),
@@ -1127,21 +1128,19 @@ fn screenshot(desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
     }
 }
 
-fn save_screen(desk: &mut Desk<'_>, shown: &mut Shown<'_>, path: &str) -> Result<(), &'static str> {
-    let (width, height) = desk.canvas();
-    let plan = screenshot::plan(width, height, ELF_FILE_BYTES).ok_or("the screen is too large")?;
+fn save_screen(shot: Shot, desk: &mut Desk<'_>, shown: &mut Shown<'_>, path: &str) -> Result<(), &'static str> {
+    let part = desk.picture_of(shot.what)?;
     // SAFETY: boot CPU only, between two events: no file call and no
     // program launch uses the buffer now.
     let file = unsafe { &mut *(&raw mut ELF_FILE) };
-    let bytes = shown.picture(desk, &plan, file).ok_or("the screen is too large")?;
+    let (width, height, bytes) = shown.picture(desk, part, shot.bmp, file).ok_or("the picture is too large")?;
     let reason = |error| core::str::from_utf8(crate::wolf_files::error_name(error)).unwrap_or("not saved");
     if !desk.is_folder("pictures") {
         desk.make_folder("pictures").map_err(reason)?;
     }
     desk.write_file(path, &file[..bytes]).map_err(reason)?;
     serial::write_fmt(format_args!(
-        "WOLFOS_DESKTOP_SCREENSHOT path={path} width={} height={} bits={} bytes={bytes}\n",
-        plan.width, plan.height, plan.bits
+        "WOLFOS_DESKTOP_SCREENSHOT path={path} width={width} height={height} bytes={bytes}\n",
     ));
     Ok(())
 }
@@ -1155,7 +1154,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Edit | Action::Wait | Action::Screenshot => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Edit | Action::Wait | Action::Screenshot(_) => {}
         Action::Halt => {
             return true;
         }
@@ -1477,8 +1476,8 @@ pub fn run(
                                     log_smp();
                                 }
                             }
-                            if action == Action::Screenshot {
-                                screenshot(&mut desk, &mut shown);
+                            if let Action::Screenshot(shot) = action {
+                                screenshot(shot, &mut desk, &mut shown);
                             }
                             if act(action, &boot, &packets, &services) {
                                 return halt(&mut desk, &services);

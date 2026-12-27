@@ -1,6 +1,8 @@
 import unittest
 
-from qemu_desktop_pictures_smoke import STATUS, places
+from pictures import read_png, write_png
+from qemu_desktop_pictures_smoke import LARGE, ROOM, STATUS, crop, large, places
+from wolffs_image import ROOT
 
 
 def picture(width, height, seed):
@@ -30,6 +32,20 @@ class PicturesSmokeTests(unittest.TestCase):
             at = ((9 + row) * width + 20) * 3
             changed = width, height, data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
             self.assertEqual(len(places(changed, shown)), found, row)
+
+    def test_a_saved_picture_must_be_whole(self):
+        shown = picture(23, 9, 3)
+        file = write_png(*shown)
+        self.assertEqual(read_png(file), shown)
+        # Every filter, as another program writes them.
+        self.assertEqual(read_png((ROOT / "model/src/testdata/colour.png").read_bytes())[:2], (43, 27))
+        for bad in (file[:-1], file + b"x", file[:60] + bytes([file[60] ^ 1]) + file[61:], b"BM" + file):
+            self.assertRaises((ValueError, KeyError), read_png, bad)
+
+    def test_the_large_picture_is_the_small_one_four_times(self):
+        big, small = large()
+        self.assertEqual((big[:2], small[:2]), (LARGE, ROOM))
+        self.assertEqual(crop(big, 4 * 700, 4 * 500, 4, 4)[2], crop(small, 700, 500, 1, 1)[2] * 16)
 
 
 if __name__ == "__main__":

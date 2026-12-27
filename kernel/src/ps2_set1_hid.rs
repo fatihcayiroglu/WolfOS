@@ -93,6 +93,8 @@ const fn plain(code: u8) -> Option<u16> {
         0x51 => 0x5b,
         0x52 => 0x62,
         0x53 => 0x63,
+        // Print Screen with Alt held has a code of its own.
+        0x54 => 0x46,
         0x56 => 0x64,
         0x57 => 0x44,
         0x58 => 0x45,
@@ -291,10 +293,11 @@ mod tests {
     #[test]
     fn every_key_presses_and_releases_with_one_usage() {
         let keys = every_key();
-        assert_eq!(keys.len(), 86 + 19);
+        assert_eq!(keys.len(), 87 + 19);
         let mut seen = std::collections::HashSet::new();
         for (make, usage) in &keys {
-            assert!(seen.insert(*usage), "usage {usage:#x} twice");
+            // Print Screen has a second code, with Alt held.
+            assert!(seen.insert(*usage) || *make == [0x54], "usage {usage:#x} twice");
             assert!((0x04..=0xe7).contains(usage));
             let mut decoder = Set1::new();
             let mut brk = make.clone();
@@ -365,6 +368,10 @@ mod tests {
             feed_all(&mut d, &[0xe0, 0x2a, 0xe0, 0x37, 0xe0, 0xb7, 0xe0, 0xaa]),
             [(0x46, true), (0x46, false)]
         );
+        assert_eq!(
+            feed_all(&mut d, &[0x38, 0x54, 0xd4, 0xb8]),
+            [(0xe2, true), (0x46, true), (0x46, false), (0xe2, false)]
+        );
         // Shift held, then an arrow with the keyboard's shift-release added.
         assert_eq!(
             feed_all(
@@ -405,7 +412,7 @@ mod tests {
             [(PAUSE, true), (PAUSE, false)]
         );
         // Controller replies and unknown codes: nothing, no state left.
-        for b in [0x00, 0xfa, 0xfe, 0xee, 0xff, 0x54, 0x59, 0x7f] {
+        for b in [0x00, 0xfa, 0xfe, 0xee, 0xff, 0x55, 0x59, 0x7f] {
             assert_eq!(feed_all(&mut d, &[b]), [], "{b:#x}");
             assert_eq!(d.state, State::Ready, "{b:#x}");
         }

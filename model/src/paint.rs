@@ -29,6 +29,10 @@ impl Map {
         Self { view, left, top }
     }
 
+    pub fn percent(&self) -> u16 {
+        self.view.percent()
+    }
+
     /// The first physical column of logical column `x`, which may lie
     /// outside the screen. A shape ends where the next one starts.
     pub fn x(&self, x: i32) -> i32 {

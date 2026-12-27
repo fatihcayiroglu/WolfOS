@@ -240,8 +240,8 @@ pub enum Event {
 
 /// The built-in program that shows files with this name (ADR-0444).
 fn shows(name: &str) -> Option<&'static str> {
-    let ending = name.get(name.len().checked_sub(4)?..)?;
-    [(".bmp", "view"), (".wav", "play")].into_iter()
+    let (_, ending) = name.rsplit_once('.')?;
+    [("bmp", "view"), ("png", "view"), ("jpg", "view"), ("jpeg", "view"), ("wav", "play")].into_iter()
         .find_map(|(known, program)| ending.eq_ignore_ascii_case(known).then_some(program))
 }
 
@@ -1779,6 +1779,7 @@ mod tests {
     fn files_with_a_program_of_their_own_are_shown_by_it() {
         assert_eq!([shows("a.bmp"), shows("A.BMP"), shows(".wav"), shows("bmp"), shows("a.bmp.txt"), shows("ağ.x"), shows("")],
             [Some("view"), Some("view"), Some("play"), None, None, None, None]);
+        assert_eq!([shows("a.png"), shows("a.b.JPG"), shows("ğ.jpeg"), shows("a.jpgs")], [Some("view"), Some("view"), Some("view"), None]);
     }
 
     #[test]

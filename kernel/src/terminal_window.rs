@@ -734,7 +734,7 @@ pub mod desk {
     use super::desktop_input::{Delivery, Event, RouteError, Router};
     use super::desktop_shell::{Action, CORES, CoreState, CoreTicks, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
     use super::gfx_raster::Rect;
-    use wolfos_model::paint::{Covers, Painter};
+    use wolfos_model::paint::{Covers, Map, Painter};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
@@ -750,7 +750,9 @@ pub mod desk {
     use wolfos_model::words::{Reader, Words};
     use super::terminal_keys::Key;
     use wolfos_model::display_layout;
-    use wolfos_model::display_viewport::{self, Viewport};
+    use wolfos_model::display_viewport::{self, Area as PixelArea, Viewport};
+    use wolfos_model::png;
+    use wolfos_model::screenshot::{Shot, What};
     use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
     use wolfos_model::screen_setup::{LETTERS, Setup, Turn};
@@ -862,6 +864,8 @@ pub mod desk {
     /// Left GUI: held while dragging moves a window by its content.
     const MOVE_KEY: u32 = 0xe3;
     const LEFT_ALT: u16 = 0xe2;
+    const LEFT_SHIFT: u16 = 0xe1;
+    const RIGHT_SHIFT: u16 = 0xe5;
     const RIGHT_ALT: u16 = 0xe6;
     const ENTER: u16 = 0x28;
     const TAB: u16 = 0x2b;
@@ -1118,6 +1122,7 @@ pub mod desk {
         input: &'a mut Input,
         reader: &'a mut Reader,
         alt: bool,
+        shift: bool,
         /// Left GUI is held.
         gui: bool,
         /// The Tab release that belongs to an Alt-Tab, kept from the window.
@@ -1610,6 +1615,7 @@ pub mod desk {
                 input,
                 reader,
                 alt: false,
+                shift: false,
                 gui: false,
                 swallow_tab: false,
                 drag: None,
@@ -1886,6 +1892,40 @@ pub mod desk {
                 }
             };
             Some(ScreenView { view, left, top, turn, inset })
+        }
+
+        /// Where a picture of `what` gets its pixels: how a screen shows the
+        /// canvas, and which part of that screen. Several screens together
+        /// are shown at the scale of the finest.
+        pub fn picture_of(&self, what: What) -> Result<(Map, PixelArea), &'static str> {
+            let views = || (0..SCREENS).filter_map(|n| self.screen_view(n));
+            let map = |on: ScreenView| Map::new(on.view, on.left, on.top);
+            let whole = |on: ScreenView| (map(on), on.view.physical());
+            let around = |(x, y): (i32, i32)| views().find(|&on| map(on).area(x, y, 1, 1).is_some());
+            match what {
+                What::Screen(Some(screen)) => self.screen_view(screen).map(whole).ok_or("no such screen"),
+                What::Screen(None) => around(self.pointer_at()).map(whole).ok_or("no screen"),
+                What::Window => {
+                    let (x, y, width, height) = self.focused().and_then(|id| self.window(id)).ok_or("no window is in use")?;
+                    // On the screen with the most of it.
+                    let part = |on: ScreenView| map(on).area(x, y, width, height).map(|area| (map(on), area));
+                    let seen = |(map, area): &(Map, PixelArea)| {
+                        let units = |pixels: u32| u64::from(pixels) * 100 / u64::from(map.percent());
+                        units(area.width) * units(area.height)
+                    };
+                    views().filter_map(part).max_by_key(seen).ok_or("the window is on no screen")
+                }
+                What::All => {
+                    // The parts of the canvas; a mirror has none.
+                    let mut parts = (0..SCREENS).filter(|&n| self.outputs.area(n as u8).is_some());
+                    if let (Some(only), None) = (parts.next(), parts.next()) {
+                        return self.screen_view(only).map(whole).ok_or("no screen");
+                    }
+                    let finest = views().map(|on| on.view.percent()).max().ok_or("no screen")?;
+                    let view = Viewport::whole(self.canvas(), finest, png::MAX_SIDE).ok_or("the picture is too large")?;
+                    Ok((Map::new(view, 0, 0), view.physical()))
+                }
+            }
         }
 
         fn sizes(&self) -> [Option<(u64, u64)>; SCREENS] {
@@ -2329,6 +2369,9 @@ pub mod desk {
             if usage == LEFT_ALT || usage == RIGHT_ALT {
                 self.alt = down;
             }
+            if usage == LEFT_SHIFT || usage == RIGHT_SHIFT {
+                self.shift = down;
+            }
             // A tap of Left GUI alone opens or closes the launcher; with a
             // key or a press in between it was a modifier.
             let tapped = u32::from(usage) == MOVE_KEY && !down && core::mem::take(&mut self.gui_tap);
@@ -2349,12 +2392,14 @@ pub mod desk {
             if u32::from(usage) == MOVE_KEY {
                 self.gui = down;
             }
-            // Print Screen saves the desktop's picture, whatever has the
-            // focus; the session does it (ADR-0444).
+            // Print Screen saves the desktop's picture, with Alt the
+            // window's and with Shift one screen's, whatever has the focus;
+            // the session does it (ADR-0444, ADR-0456).
             if usage == PRINT_SCREEN {
                 let mut outcome = quiet(self, screen)?;
                 if down {
-                    (outcome.ran, outcome.action) = (Some("screenshot"), Action::Screenshot);
+                    let what = if self.alt { What::Window } else if self.shift { What::Screen(None) } else { What::All };
+                    (outcome.ran, outcome.action) = (Some("screenshot"), Action::Screenshot(Shot::png(what)));
                 }
                 return Ok(outcome);
             }
@@ -5810,13 +5855,57 @@ pub mod desk {
             desk.start(facts(), &mut b.screen).unwrap();
             let asked = |outcome: Outcome| (outcome.ran, outcome.action);
             let mut key = |desk: &mut Desk<'_>, down| asked(desk.key(PRINT_SCREEN, down, facts, &mut b.screen).unwrap());
-            assert_eq!(key(&mut desk, true), (Some("screenshot"), Action::Screenshot));
+            let all = (Some("screenshot"), Action::Screenshot(Shot::png(What::All)));
+            assert_eq!(key(&mut desk, true), all);
             assert_eq!(key(&mut desk, false), (None, Action::None));
             // A program's window doesn't hear the key.
             let window = desk.program_create(6, 100, 80, b"One").unwrap();
             desk.program_event(6, window).unwrap();
-            assert_eq!(key(&mut desk, true), (Some("screenshot"), Action::Screenshot));
+            assert_eq!(key(&mut desk, true), all);
             assert_eq!(desk.program_event(6, window), Ok(None));
+            for (modifier, what) in [(LEFT_ALT, What::Window), (RIGHT_SHIFT, What::Screen(None))] {
+                desk.key(modifier, true, facts, &mut b.screen).unwrap();
+                let outcome = desk.key(PRINT_SCREEN, true, facts, &mut b.screen).unwrap();
+                assert_eq!(outcome.action, Action::Screenshot(Shot::png(what)));
+                desk.key(modifier, false, facts, &mut b.screen).unwrap();
+            }
+        }
+
+        #[test]
+        fn a_picture_has_the_pixels_of_what_it_shows() {
+            let mut b = bufs();
+            let mut screens = two((1920, 1080), None, [0; 2]);
+            let mut desk = open!(1920, 1080, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            let size = |(_, area): (Map, PixelArea)| (area.width, area.height);
+            for percent in [100, 150, 200] {
+                desk.set_scale(percent).unwrap();
+                for what in [What::All, What::Screen(None), What::Screen(Some(0))] {
+                    assert_eq!(desk.picture_of(what).map(size), Ok((1920, 1080)), "{percent} {what:?}");
+                }
+                let (map, area) = desk.picture_of(What::Window).unwrap();
+                let (x, y, width, height) = desk.window(desk.focused().unwrap()).unwrap();
+                assert_eq!(Some(area), map.area(x, y, width, height));
+                assert!(area.width.abs_diff(width * u32::from(percent) / 100) <= 1, "{area:?}");
+            }
+            assert_eq!(desk.picture_of(What::Screen(Some(1))).map(size), Err("no such screen"));
+
+            // Two screens, the second at twice the scale: each has its own
+            // pixels, and together they are shown at the finer one's scale.
+            let mut b = bufs();
+            let mut screens = two((1280, 720), Some((1920, 1080)), [0; 2]);
+            let mut desk = open!(1280, 720, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            say(&mut desk, b"scale 1 100\r", &mut b.screen);
+            say(&mut desk, b"scale 2 200\r", &mut b.screen);
+            assert_eq!(desk.canvas(), (1280 + 960, 720));
+            let shot = |desk: &Desk<'_>, what| desk.picture_of(what).map(size);
+            assert_eq!(shot(&desk, What::Screen(Some(0))), Ok((1280, 720)));
+            assert_eq!(shot(&desk, What::Screen(Some(1))), Ok((1920, 1080)));
+            assert_eq!(shot(&desk, What::Screen(None)), Ok((1280, 720)), "the pointer's");
+            assert_eq!(shot(&desk, What::All), Ok((2 * 2240, 2 * 720)));
         }
 
         #[test]
