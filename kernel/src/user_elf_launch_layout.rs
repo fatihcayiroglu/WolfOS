@@ -25,10 +25,32 @@ use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_EN
 /// The fixed three-page plans are for the smokes that still use them.
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub const MAX_LOAD_PAGES: usize = 3;
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 /// The bounded launch's own limit (ADR-0355, ADR-0462): LOAD pages for the
 /// desktop's programs, 2 MiB less two pages, still within two page tables of
 /// one page directory.
 pub const MAX_BOUNDED_LOAD_PAGES: usize = 510;
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const MAX_LEAVES: usize = MAX_BOUNDED_LOAD_PAGES + 1;
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(

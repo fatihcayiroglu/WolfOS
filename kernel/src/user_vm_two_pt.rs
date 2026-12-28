@@ -13,6 +13,7 @@ use crate::user_elf_launch_layout::{plan_two_pt_image, LaunchError, StaticLaunch
 use crate::user_elf_launch_layout::MAX_LOAD_PAGES;
 
 /// Every LOAD page `plan_two_pt_image` allows, and the stack.
+#[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
 const MAX_LEAVES: usize = MAX_LOAD_PAGES + 1;
 
 pub const TABLE_FRAMES: usize = TWO_PT_TABLE_FRAMES;
