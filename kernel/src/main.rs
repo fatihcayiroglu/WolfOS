@@ -2504,7 +2504,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         {
             desktop_session::prepare(boot);
             #[cfg(protected_desktop)]
-            vtd_devices::run(hhdm.offset, entries);
+            {
+                vtd_devices::run(hhdm.offset, entries);
+                desktop_session::leave();
+            }
             #[cfg(not(protected_desktop))]
             if !vtd_driver_proof::verify(hhdm.offset, entries) {
                 serial::write_fmt(format_args!("WOLFOS_{}_IOMMU_TEST_FAILED\n", vtd_driver_proof::TAG));

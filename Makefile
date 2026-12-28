@@ -516,6 +516,14 @@ wolfgpu-ati-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_wolfgpu_ati_smoke.py
 	python3 scripts/qemu_wolfgpu_ati_smoke.py $(OUT)/wolfos-normal.iso
 
+# A normal boot's own disk, network and sound behind VT-d, and machines
+# whose devices it leaves alone (ADR-0467).
+.PHONY: desktop-devices-smoke
+desktop-devices-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_devices_smoke.py
+	python3 scripts/qemu_desktop_devices_smoke.py $(OUT)/wolfos-normal.iso
+
 # The same session with no network adapter in the machine (ADR-0391).
 .PHONY: desktop-offline-smoke
 desktop-offline-smoke:

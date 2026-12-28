@@ -429,9 +429,14 @@ fn main() {
         println!("cargo::rustc-cfg=xhci_translated");
     }
     // The desktop with its files on a disk behind VT-d (ADR-0434), or with all of its devices, each in a domain of its own (ADR-0435).
-    let protected = env::var_os("CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE").is_some();
+    // A normal boot is the latter too (ADR-0467); the feature adds the writes
+    // each device is made to try and the unit has to refuse.
+    let refused = env::var_os("CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE").is_some();
     let nvme_alone = env::var_os("CARGO_FEATURE_NVME_DESKTOP_SMOKE").is_some();
     let ahci_alone = env::var_os("CARGO_FEATURE_AHCI_DESKTOP_SMOKE").is_some();
+    let nic_alone = env::var_os("CARGO_FEATURE_E1000E_DESKTOP_SMOKE").is_some();
+    let protected = !flavor && !(nvme_alone || ahci_alone || nic_alone || audio_desktop);
+    assert!(protected || !refused, "the devices together must be built alone");
     let (nvme_desktop, ahci_desktop) = (nvme_alone || protected, ahci_alone || protected);
     println!("cargo::rustc-check-cfg=cfg(nvme_desktop, ahci_desktop, desktop_device, protected_desktop)");
     if nvme_desktop {
@@ -446,7 +451,6 @@ fn main() {
     let nic_amd = env::var_os("CARGO_FEATURE_E1000E_AMDVI_SMOKE").is_some();
     println!("cargo::rustc-check-cfg=cfg(e1000e, net_session, net_link, net_stack)");
     // The desktop over that driver (ADR-0431), and nothing else beside it.
-    let nic_alone = env::var_os("CARGO_FEATURE_E1000E_DESKTOP_SMOKE").is_some();
     let nic_desktop = nic_alone || protected;
     // One device's proof runs the desktop: each owns the remapping unit.
     let devices = [nic_alone, audio_desktop, nvme_alone, ahci_alone, protected].into_iter().filter(|&on| on).count();

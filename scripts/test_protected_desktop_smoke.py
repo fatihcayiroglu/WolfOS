@@ -31,7 +31,7 @@ WOLFOS_DEVICES_OK served=0 iotlb_queued=42 iotlb_register=0 iec_queued=1 iqa_lat
 WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """
 UNPROTECTED = """\
-WOLFOS_DEVICES_ERROR reason=no_single_remapping_unit
+WOLFOS_DEVICES_NOT_USED reason=no_single_remapping_unit
 WOLFOS_DESKTOP_READY width=800 height=600 at=240,100 terminal=100,111 monitor=587,56 settings=320,185 keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal
 WOLFOS_DESKTOP_HALT
 WOLFOS_DEVICES_NONE

@@ -463,6 +463,8 @@ jobs:
         run: make desktop-offline-smoke
       - name: WolfGPU moves windows with the 2D engines of QEMU's Rage 128 Pro and RV100, without DMA, pixel for pixel what the CPU paints
         run: make wolfgpu-ati-smoke
+      - name: A normal boot uses its disk, network and sound behind VT-d and lets them go before power off and restart; on other machines no device is touched
+        run: make desktop-devices-smoke
       - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
         run: make desktop-smp-smoke
       - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot

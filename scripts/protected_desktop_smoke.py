@@ -147,7 +147,7 @@ def check_unprotected(output: str) -> str | None:
                    "WOLFOS_DESKTOP_ERROR", "WOLFOS_DESKTOP_UNAVAILABLE") + COMMON_FORBIDDEN:
         if marker in output:
             return f"forbidden marker {marker}"
-    for needed in ("WOLFOS_DEVICES_ERROR reason=no_single_remapping_unit", "WOLFOS_DEVICES_NONE",
+    for needed in ("WOLFOS_DEVICES_NOT_USED reason=no_single_remapping_unit", "WOLFOS_DEVICES_NONE",
                    "WOLFOS_DESKTOP_HALT"):
         if output.count(needed) != 1:
             return f"want one {needed}"

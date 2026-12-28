@@ -408,7 +408,9 @@ fn discover_inner(
                 if summary.remapping_units == 1
                     && let Some(unit) = dmar_declared.iter().next().filter(|unit| unit.segment == 0)
                 {
-                    crate::vtd_devices::record_unit(unit.register_base, unit.physical_address_width);
+                    crate::vtd_devices::record_unit(
+                        unit.register_base, unit.physical_address_width, table.bytes().get(10..16), summary.reserved_regions,
+                    );
                     crate::vtd_devices::record_endpoints(|function| {
                         let units = crate::acpi_tables::dmar_units(&table).ok()?;
                         crate::acpi_tables::dmar_translated_endpoint(units, 0, function.bus, function.device, function.function).ok()

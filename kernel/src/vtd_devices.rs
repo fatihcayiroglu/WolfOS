@@ -1,5 +1,8 @@
-//! QEMU-only: WolfDesktop with a disk, an Ethernet controller and a sound
-//! device at once, each behind Intel VT-d in a domain of its own (ADR-0435).
+//! WolfDesktop with a disk, an Ethernet controller and a sound device at
+//! once, each behind Intel VT-d in a domain of its own (ADR-0435). This is how
+//! a normal boot ends (ADR-0467). A machine that is not one of those the
+//! drivers were tried on, or has no such unit, keeps every device as the
+//! firmware left it.
 //!
 //! `vtd_driver_proof` runs one driver behind the unit. Here every bus master
 //! on bus 0 is stopped, the unit is claimed once and set up with nothing
@@ -10,10 +13,10 @@
 //! each needs, the driver binding gate's evidence read back from the unit,
 //! and only then bus mastering. Inside the last of them the desktop runs.
 //!
-//! On the way out each device, still running, is aimed at RAM no domain
+//! In the proof's flavor, on the way out, each device, still running, is aimed at RAM no domain
 //! maps, at an address of the device outside it, whose domain is still live,
-//! and at a buffer just revoked. The unit must refuse and record each. Then
-//! the device is stopped, its mappings revoked, its domain detached and its
+//! and at a buffer just revoked. The unit must refuse and record each. Then,
+//! in both, the device is stopped, its mappings revoked, its domain detached and its
 //! frames returned; last the unit itself is shut down.
 //!
 //! A device that is absent, that firmware does not put behind the unit, or
@@ -23,6 +26,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use limine::memmap::Entry;
 use wolfos_model::{audio_service, net_service};
 
@@ -66,10 +70,10 @@ const SLOTS: usize = 3;
 /// What firmware says of the unit and the functions behind it, recorded on
 /// the boot CPU during ACPI discovery and read there once.
 struct Firmware {
-    unit: Option<(u64, u8)>,
+    unit: Result<(u64, u8), &'static str>,
     endpoints: [Option<TranslatedEndpoint>; KINDS.len()],
 }
-static mut FIRMWARE: Firmware = Firmware { unit: None, endpoints: [None; KINDS.len()] };
+static mut FIRMWARE: Firmware = Firmware { unit: Err("no_single_remapping_unit"), endpoints: [None; KINDS.len()] };
 const KINDS: [(&str, u32); 4] = [
     (Nvme::NAME, Nvme::CLASS),
     (Ahci::NAME, Ahci::CLASS),
@@ -77,11 +81,33 @@ const KINDS: [(&str, u32); 4] = [
     (Sound::NAME, Sound::CLASS),
 ];
 
-/// ACPI discovery: the one DMAR unit of this machine.
-pub(crate) fn record_unit(base: u64, width: u8) {
+/// Whose DMAR table is that of a machine these drivers and the unit's were
+/// tried on: QEMU's, by its firmware tables' maker.
+const TRIED: [u8; 6] = *b"BOCHS ";
+/// Each device, before it is let go, has to be refused what is not its own.
+const REFUSALS: bool = cfg!(feature = "protected-desktop-smoke");
+
+/// ACPI discovery: the one DMAR unit of this machine, by the table that
+/// `maker` made. Memory reserved for a device's DMA by the firmware is not
+/// mapped by any driver here, so a machine that has some is left alone.
+pub(crate) fn record_unit(base: u64, width: u8, maker: Option<&[u8]>, reserved: usize) {
+    let unit = if maker != Some(&TRIED) {
+        Err("untried_hardware")
+    } else if reserved != 0 {
+        Err("firmware_reserves_dma_memory")
+    } else {
+        Ok((base, width))
+    };
     // SAFETY: boot CPU only, before `run`; no reference is held.
-    unsafe { (*(&raw mut FIRMWARE)).unit = Some((base, width)) };
+    unsafe { (*(&raw mut FIRMWARE)).unit = unit };
 }
+
+/// Whether a device is attached now: it has to be let go before the machine
+/// stops or starts again.
+pub(crate) fn attached() -> bool {
+    ATTACHED.load(Ordering::Relaxed) != 0
+}
+static ATTACHED: AtomicUsize = AtomicUsize::new(0);
 
 /// ACPI discovery: for each device there is a driver for, the endpoint
 /// `resolve` finds the unit translates.
@@ -406,12 +432,16 @@ impl Host<'_, '_, '_, '_> {
             ));
             let outside = self.neighbour.replace(Some(mapped.iova(D::REVOKED)));
             self.attached.set(slot + 1);
+            ATTACHED.store(slot + 1, Ordering::Relaxed);
             let (register, on) = D::COMMAND;
             config_write_u16(function, register, command | on);
             let frames = &*frames;
             let probes = |aim: Aim<'_>| {
                 if !self.live.borrow_mut().unit.clean()? {
                     return Err("fault_during_the_desktop");
+                }
+                if !REFUSALS {
+                    return Ok(());
                 }
                 let mut denied = denied.borrow_mut();
                 self.denied(aim, self.canary, device, &mut denied, "unmapped")?;
@@ -443,6 +473,7 @@ impl Host<'_, '_, '_, '_> {
             let served = serve(frames, &probes);
             self.neighbour.set(outside);
             self.attached.set(slot);
+            ATTACHED.store(slot, Ordering::Relaxed);
             served
         });
 
@@ -497,6 +528,12 @@ impl Host<'_, '_, '_, '_> {
         }
         let denied = denied.into_inner();
         self.served.set(self.served.get() + 1);
+        if !REFUSALS {
+            serial::write_fmt(format_args!(
+                "WOLFOS_DEVICE_CLOSED name={} domain={id} mappings_revoked={N} detached=1 bus_master_left=0\n", D::NAME,
+            ));
+            return (Ok(()), true);
+        }
         serial::write_fmt(format_args!(
             "WOLFOS_DEVICE_OK name={} domain={id} unmapped_denied=1 neighbour_denied={} revoked_denied=1 overflow={} read_after_fault=1 mappings_revoked={N} detached=1 bus_master_left=0\n",
             D::NAME, u8::from(denied.neighbour), u8::from(denied.overflow),
@@ -603,23 +640,30 @@ fn unmap_page(hhdm: u64, slot: u64, base: u64) -> bool {
 /// `desktop_session::prepare`.
 pub(crate) fn run(hhdm: u64, entries: &[&Entry]) {
     x86_64::instructions::interrupts::disable();
-    if let Err(why) = session(hhdm, entries) {
+    // SAFETY: boot CPU only; ACPI discovery is over and nothing writes it.
+    let firmware = unsafe { &*(&raw const FIRMWARE) };
+    let unit = firmware.unit.and_then(|unit| if pci::bridge_on_bus0() { Err("pci_bridge_present") } else { Ok(unit) });
+    let session = match unit {
+        // Nothing was touched.
+        Err(why) => {
+            serial::write_fmt(format_args!("WOLFOS_DEVICES_NOT_USED reason={why}\n"));
+            Ok(())
+        }
+        Ok(unit) => session(hhdm, entries, firmware, unit),
+    };
+    if let Err(why) = session {
         serial::write_fmt(format_args!("WOLFOS_DEVICES_ERROR reason={why}\n"));
     }
-    // Without a unit nothing was attached and the desktop has not run yet;
-    // every bus master is off.
+    // Without the unit nothing was attached and the desktop has not run yet.
     let alone = desktop_session::run_prepared(&mut audio_service::NoDevice, &mut net_service::NoDevice, None);
     if alone.is_ok() {
         serial::write_line("WOLFOS_DEVICES_NONE");
     }
 }
 
-fn session(hhdm: u64, entries: &[&Entry]) -> Outcome {
+fn session(hhdm: u64, entries: &[&Entry], firmware: &Firmware, (base, width): (u64, u8)) -> Outcome {
     // Firmware may have left any of them mastering the bus.
     let stopped = pci::qemu_quiesce_bus_masters()?;
-    // SAFETY: boot CPU only; ACPI discovery is over and nothing writes it.
-    let firmware = unsafe { &*(&raw const FIRMWARE) };
-    let (base, width) = firmware.unit.ok_or("no_single_remapping_unit")?;
     let declared = DeclaredUnit { segment: 0, register_base: base, physical_address_width: width };
     let tables = Cell::new(0);
     let before = pmm::statistics().allocated_frames;

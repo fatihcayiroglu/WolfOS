@@ -1390,20 +1390,49 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
         services.borrow_mut().stop();
     }
     match action {
+        // Devices stop, and lose their way to memory, before the machine does.
+        #[cfg(protected_desktop)]
+        Action::Poweroff | Action::Reboot if boot.power.is_some() && crate::vtd_devices::attached() => {
+            // SAFETY: boot CPU only; `leave` reads it after the desktop.
+            unsafe { LEAVING = boot.power.map(|plan| (action, plan)) };
+            return true;
+        }
         // The desk handles these itself.
         Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
         Action::Halt => {
             return true;
         }
+        Action::Poweroff | Action::Reboot => stop_machine(action, boot.power.as_ref()),
+    }
+    false
+}
+
+/// What the user wants of the machine once its devices are let go.
+#[cfg(protected_desktop)]
+static mut LEAVING: Option<(Action, acpi_walk::PowerPlan)> = None;
+
+/// Power off or restart, if the desktop ended for that.
+#[cfg(protected_desktop)]
+pub fn leave() {
+    // SAFETY: boot CPU only; the desktop that writes it has ended.
+    if let Some((action, plan)) = unsafe { (*(&raw mut LEAVING)).take() } {
+        stop_machine(action, Some(&plan));
+    }
+}
+
+/// Power off or restart. Comes back only if neither can be done.
+#[inline(never)]
+fn stop_machine(action: Action, power: Option<&acpi_walk::PowerPlan>) {
+    match action {
         Action::Poweroff => {
-            let reason = match boot.power.as_ref() {
+            let reason = match power {
                 Some(plan) => acpi_walk::enter_s5(plan),
                 None => "no_fadt",
             };
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_POWEROFF_FAIL reason={reason}\n"));
         }
-        Action::Reboot => {
-            let reason = match boot.power.as_ref() {
+        _ => {
+            let reason = match power {
                 Some(plan) => acpi_walk::reset_through(&plan.fadt, |space, address, value| {
                     serial::write_fmt(format_args!(
                         "WOLFOS_ACPI_RESET revision={} space={} address={:#x} value={:#x}\n",
@@ -1416,7 +1445,6 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_REBOOT_FAIL reason={reason}\n"));
         }
     }
-    false
 }
 
 /// How long `halt` waits for the last programs to end: well past the stall
