@@ -5,7 +5,7 @@
 - PR #694 (`18e38e2`, ADR-0468..0472) P0'da. O bitene kadar yeni depolama commit'leri yalnızca bu yedekte; PR dalına GÖNDERME.
 - **ADR-0473 bitti**: beklemeyen NVMe/AHCI/IDE sürücüleri, 4+4 paralel komut, FUA, denetleyici yeniden başlatma. Model 19/19, QEMU nvme/ahci/slow/protected/install geçti. Tam `make test` paket sonunda.
 - **ADR-0474 bitti**: dosya okumaları masaüstünü bekletmiyor (yavaş diskte 1,8 s okuma, en çok 19 ms bekletme).
-- Sıradaki: 0475 dürüst kayıt durumu + sync çağrısı + kapatma/çıkarma, 0476 açılıştan sonra otomatik bütünlük denetimi + ölçümler. Sonra PR, P0, uyarı denetimi, merge, main CI.
+- **ADR-0475 ve 0476 yazıldı** (dürüst kayıt durumu, SYNC çağrısı, `disk eject`, çökme sonrası otomatik denetim, yük sınaması). PR 694 main'e birleşti (f583448). Kalan: dört sürümün sınamaları, önce/sonra ölçümü, `make test`, yeni PR.
 
 ## Güncelleme 2026-12-28 (2)
 
