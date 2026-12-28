@@ -1,0 +1,361 @@
+//! What puts the desktop on its screens (ADR-0445).
+//!
+//! The desk says what changed; each screen that shows any of it has those
+//! pixels painted at its own resolution, a small tile at a time, the pointer
+//! over them, and then copied out. No buffer here is as large as a screen.
+//! Boot CPU only.
+
+use core::cell::RefCell;
+use core::mem::MaybeUninit;
+
+use wolfos_model::display_viewport::Area as PixelArea;
+use wolfos_model::paint::{self, Glyphs, Map, Painter};
+use wolfos_model::screen_modes::SCREENS;
+use wolfos_model::screen_setup::Turn;
+use wolfos_model::{png, png_writer, screenshot};
+use wolfos_model::typeset::Typesetter;
+
+use crate::compositor::Changes;
+use crate::desktop_cursor::{self as cursor, Arrow};
+use crate::desktop_screens::{Adapters, Frame};
+use crate::serial;
+use crate::terminal_window::desk::{self, Desk, ScreenView};
+use crate::user_app;
+
+/// A tile's pixels, and its width where the screen is wider: cache-sized
+/// strips, so that a long change is painted a few rows of text at a time.
+const TILE: usize = 1024 * 64;
+const TILE_WIDTH: u32 = 1024;
+
+/// All of it zero at boot, so it takes no room in the kernel's file.
+struct Memory {
+    tile: [u32; TILE],
+    slots: [Option<paint::Slot>; paint::SLOTS],
+    samples: [u16; paint::SAMPLES],
+    pool: [u8; paint::POOL],
+    arrows: [Arrow; SCREENS],
+    type_setter: Typesetter,
+}
+
+static mut MEMORY: Memory = Memory {
+    tile: [0; TILE],
+    slots: [None; paint::SLOTS],
+    samples: [0; paint::SAMPLES],
+    pool: [0; paint::POOL],
+    arrows: [const { Arrow::new() }; SCREENS],
+    type_setter: Typesetter::new(),
+};
+
+/// What a PNG picture is packed in, for the widest one the viewer reads.
+struct Packing {
+    work: png_writer::Work,
+    above: [u8; 3 * png::MAX_SIDE as usize],
+}
+
+static mut PACKING: Packing = Packing { work: png_writer::Work::EMPTY, above: [0; 3 * png::MAX_SIDE as usize] };
+
+/// One screen: where its pixels go and which part of the canvas it shows.
+#[derive(Clone, Copy)]
+struct Output {
+    frame: Frame,
+    on: ScreenView,
+}
+
+/// The screens the desktop is shown on.
+pub struct Shown<'a> {
+    adapters: &'a RefCell<Adapters>,
+    outputs: [Option<Output>; SCREENS],
+    /// The canvas the screens share.
+    canvas: (u32, u32),
+    /// The arrow's tip, in desktop units.
+    pointer: (u32, u32),
+    /// The arrow's size, in percent.
+    size: u16,
+    /// Whether the arrow is drawn: only with a working mouse.
+    pub arrow: bool,
+    tile: &'static mut [u32],
+    glyphs: &'static RefCell<Glyphs<'static>>,
+    arrows: &'static mut [Arrow; SCREENS],
+}
+
+impl desk::Output for Shown<'_> {
+    // Its own frame, so the session loop that calls it stays small.
+    #[inline(never)]
+    fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
+        let began = self.follow(desk).then(user_app::ticks);
+        for change in changes.iter() {
+            self.repaint(desk, (change.x, change.y, change.width, change.height));
+        }
+        // How long all of it took, where the screens changed, by a clock of
+        // 100 ticks a second.
+        if let Some(from) = began {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_DRAWN areas={} ms={}\n", changes.iter().count(), (user_app::ticks() - from) * 10));
+        }
+    }
+}
+
+/// The smoothed glyphs and the fonts, for the screens and for the programs'
+/// windows: whoever draws borrows them for that long.
+static mut GLYPHS: MaybeUninit<RefCell<Glyphs<'static>>> = MaybeUninit::uninit();
+
+impl<'a> Shown<'a> {
+    /// Nothing is shown until the desk says what to. Called once. `fonts`
+    /// are for the characters without a design of WolfOS's own.
+    pub fn new(adapters: &'a RefCell<Adapters>, fonts: Option<&'static [u8]>) -> Self {
+        // SAFETY: boot CPU only, called once; nothing else names MEMORY.
+        let memory = unsafe { &mut *(&raw mut MEMORY) };
+        let mut glyphs = Glyphs::new(&mut memory.slots, &mut memory.samples, &mut memory.pool);
+        let count = fonts.map_or(0, |file| memory.type_setter.load(file));
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_FONTS count={count} bytes={}\n", fonts.map_or(0, <[u8]>::len)));
+        glyphs.type_setter = Some(&mut memory.type_setter);
+        // SAFETY: as above, for GLYPHS.
+        let glyphs = unsafe { (*(&raw mut GLYPHS)).write(RefCell::new(glyphs)) };
+        Self {
+            adapters,
+            outputs: [None; SCREENS],
+            canvas: (0, 0),
+            pointer: (0, 0),
+            size: 100,
+            arrow: false,
+            tile: &mut memory.tile,
+            glyphs,
+            arrows: &mut memory.arrows,
+        }
+    }
+
+    /// What programs' text is set with too.
+    pub fn glyphs(&self) -> &'static RefCell<Glyphs<'static>> {
+        self.glyphs
+    }
+
+    /// Paint one area of the canvas wherever it is shown.
+    fn repaint(&mut self, desk: &Desk<'_>, (x, y, width, height): cursor::Area) {
+        for (output, arrow) in self.outputs.iter().zip(self.arrows.iter()) {
+            let Some(output) = output else { continue };
+            let map = Map::new(output.on.view, output.on.left, output.on.top);
+            let Some(area) = map.area(x as i32, y as i32, width, height) else { continue };
+            let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
+            tiles(area, |tile| {
+                let pixels = &mut self.tile[..(tile.width * tile.height) as usize];
+                let glyphs = &mut *self.glyphs.borrow_mut();
+                let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) else { return };
+                desk.paint(&mut painter);
+                if let Some(tip) = tip {
+                    arrow.draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
+                }
+                output.frame.copy(pixels, tile, output.on);
+            });
+        }
+    }
+
+    /// Follow a change of a screen or of an interface scale, before
+    /// anything laid out for it is shown. Whether there was any.
+    fn follow(&mut self, desk: &Desk<'_>) -> bool {
+        let adapters = self.adapters.borrow();
+        let views: [_; SCREENS] = core::array::from_fn(|n| desk.screen_view(n));
+        let mut any = false;
+        let size = desk.pointer_size();
+        if size != core::mem::replace(&mut self.size, size) {
+            for (output, arrow) in self.outputs.iter().zip(self.arrows.iter_mut()) {
+                if let Some(output) = output {
+                    arrow.shape(output.on.view.percent() * size / 100);
+                }
+            }
+            any = true;
+        }
+        for (n, (view, output)) in views.into_iter().zip(self.outputs.iter_mut()).enumerate() {
+            let now = view.zip(adapters.frame(n)).map(|(on, frame)| Output { frame, on });
+            let same = match (&now, &*output) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.on == b.on && a.frame.pixels == b.frame.pixels
+                        && (a.frame.width, a.frame.height) == (b.frame.width, b.frame.height)
+                }
+                _ => false,
+            };
+            if same {
+                continue;
+            }
+            any = true;
+            *output = now;
+            let Some(Output { frame, on: ScreenView { view, left, top, turn, inset } }) = now else {
+                serial::write_fmt(format_args!("WOLFOS_DESKTOP_SCREEN screen={} size=off\n", n + 1));
+                continue;
+            };
+            if inset != (0, 0) {
+                frame.clear();
+            }
+            self.arrows[n].shape(view.percent() * size / 100);
+            let (width, height) = view.logical_size();
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_SCREEN screen={} size={}x{} logical={width}x{height} left={left} percent={}{}\n",
+                n + 1, frame.width, frame.height, view.percent(), Stands(top, turn, inset),
+            ));
+            if n == 0 {
+                let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
+                serial::write_fmt(format_args!(
+                    "WOLFOS_DESKTOP_SCALE percent={} logical={width}x{height} shown={} terminal={tx},{ty}\n",
+                    desk.scale(), view.percent(),
+                ));
+            }
+        }
+        if any {
+            self.canvas = desk.canvas();
+            let (x, y) = desk.pointer_at();
+            self.pointer = (x as u32, y as u32);
+        }
+        any
+    }
+
+    fn arrow_area(&self) -> Option<cursor::Area> {
+        let (width, height) = self.canvas;
+        self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, width, height, self.size)).flatten()
+    }
+
+    /// Put the arrow where the desk has the pointer, repainting where it was
+    /// and where it is.
+    #[inline(never)]
+    pub fn move_arrow(&mut self, desk: &Desk<'_>) {
+        let (x, y) = desk.pointer_at();
+        let to = (x as u32, y as u32);
+        if !self.arrow || to == self.pointer {
+            return;
+        }
+        let before = self.arrow_area();
+        self.pointer = to;
+        let after = self.arrow_area();
+        match (before, after) {
+            (Some(a), Some(b)) if cursor::overlap(a, b) => self.repaint(desk, cursor::union(a, b)),
+            _ => {
+                for area in [before, after].into_iter().flatten() {
+                    self.repaint(desk, area);
+                }
+            }
+        }
+    }
+
+    /// Write the pixels of `area` of a screen that shows the canvas as `map`
+    /// says into `out`, without the pointer: the picture's size and the
+    /// file's length, or none if it does not fit.
+    #[inline(never)]
+    pub fn picture(&mut self, desk: &Desk<'_>, (map, area): (Map, PixelArea), bmp: bool, out: &mut [u8]) -> Option<(u32, u32, usize)> {
+        let PixelArea { width, height, .. } = area;
+        if bmp {
+            let plan = screenshot::plan(width, height, out.len())?;
+            screenshot::start(&plan, out)?;
+            self.lines(desk, map, area, |y, line| screenshot::row(&plan, y, line, out).is_some())?;
+            return Some((plan.width, plan.height, plan.bytes));
+        }
+        // SAFETY: boot CPU only, and nothing else names PACKING.
+        let Packing { work, above } = unsafe { &mut *(&raw mut PACKING) };
+        let mut writer = png_writer::Writer::new(width, height, work, above, out)?;
+        self.lines(desk, map, area, |_, line| writer.row(line))?;
+        Some((width, height, writer.finish()?))
+    }
+
+    /// Paint `area` strip by strip and give each of its rows to `each`,
+    /// until that is false: then none.
+    fn lines(&mut self, desk: &Desk<'_>, map: Map, area: PixelArea, mut each: impl FnMut(u32, &[u32]) -> bool) -> Option<()> {
+        let rows = (TILE as u32).checked_div(area.width)?.max(1);
+        for y in (0..area.height).step_by(rows as usize) {
+            let strip = PixelArea { y: area.y + y, height: rows.min(area.height - y), ..area };
+            let pixels = self.tile.get_mut(..(area.width * strip.height) as usize)?;
+            desk.paint(&mut Painter::new(pixels, map, strip, &mut self.glyphs.borrow_mut())?);
+            for (row, line) in (y..).zip(pixels.chunks_exact(area.width as usize)) {
+                each(row, line).then_some(())?;
+            }
+        }
+        Some(())
+    }
+}
+
+/// What is out of the ordinary in how a screen stands, for the log.
+struct Stands(i32, Turn, (u32, u32));
+
+impl core::fmt::Display for Stands {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 != 0 {
+            write!(f, " top={}", self.0)?;
+        }
+        if self.1 != Turn::None {
+            write!(f, " turn={}", self.1.name())?;
+        }
+        if self.2 != (0, 0) {
+            write!(f, " inset={}x{}", self.2.0, self.2.1)?;
+        }
+        Ok(())
+    }
+}
+
+/// The tiles `area` is painted in.
+fn tiles(area: PixelArea, mut each: impl FnMut(PixelArea)) {
+    let height = (TILE / TILE_WIDTH as usize) as u32;
+    for y in (area.y..area.y + area.height).step_by(height as usize) {
+        for x in (area.x..area.x + area.width).step_by(TILE_WIDTH as usize) {
+            each(PixelArea {
+                x, y, width: TILE_WIDTH.min(area.x + area.width - x), height: height.min(area.y + area.height - y),
+            });
+        }
+    }
+}
+
+impl Frame {
+    /// Blacken what a smaller picture leaves around it.
+    fn clear(&self) {
+        for row in 0..self.height as usize {
+            for column in 0..self.width as usize {
+                // SAFETY: within the frame, whose address and extent were
+                // checked when it was mapped.
+                unsafe { self.pixels.add(row * self.stride + column).write_volatile(0) };
+            }
+        }
+    }
+
+    /// Put a tile's pixels on the screen, which may stand turned.
+    fn copy(&self, pixels: &[u32], tile: PixelArea, on: ScreenView) {
+        let (width, height) = on.turn.facing((self.width, self.height));
+        let (right, bottom) = (on.inset.0 + tile.x + tile.width, on.inset.1 + tile.y + tile.height);
+        if right > width || bottom > height {
+            return;
+        }
+        if on.turn != Turn::None || on.inset != (0, 0) {
+            let steps = on.turn.steps((self.width, self.height), self.stride, on.inset);
+            let mut line = steps.start as isize + tile.x as isize * steps.across + tile.y as isize * steps.down;
+            for row in pixels.chunks_exact(tile.width as usize) {
+                let mut at = line;
+                for &pixel in row {
+                    // SAFETY: the tile lies within the turned screen, checked
+                    // above, and `steps` keeps such places within the frame.
+                    unsafe { self.pixels.offset(at).write_volatile(pixel) };
+                    at += steps.across;
+                }
+                line += steps.down;
+            }
+            return;
+        }
+        for (row, line) in pixels.chunks_exact(tile.width as usize).enumerate() {
+            // SAFETY: the frame's address and extent were checked when it was
+            // mapped, and the tile lies within it.
+            let mut to = unsafe { self.pixels.add((tile.y as usize + row) * self.stride + tile.x as usize) };
+            // Two at a time where the address allows it: each store may be a
+            // transfer to the adapter of its own.
+            let (first, rest) = line.split_at(usize::from(to as usize % 8 != 0).min(line.len()));
+            let pairs = rest.chunks_exact(2);
+            let last = pairs.remainder();
+            // SAFETY: as many pixels as `line` holds, from the same place.
+            unsafe {
+                for &pixel in first {
+                    to.write_volatile(pixel);
+                    to = to.add(1);
+                }
+                for pair in pairs {
+                    to.cast::<u64>().write_volatile(u64::from(pair[0]) | u64::from(pair[1]) << 32);
+                    to = to.add(2);
+                }
+                for &pixel in last {
+                    to.write_volatile(pixel);
+                }
+            }
+        }
+    }
+}

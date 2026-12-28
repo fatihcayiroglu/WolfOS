@@ -6,7 +6,8 @@
 //!
 //! - BIOS boot: Limine's second stage, for machines that start through a BIOS.
 //! - EFI system, 64 MiB of FAT32: Limine for UEFI, its configuration, and two
-//!   slots of 16 MiB for a kernel each.
+//!   slots, each of 16 MiB for a kernel and 14 MiB for the fonts that came
+//!   with it (ADR-0449).
 //! - WolfOS data, the rest of the disk: the person's WolfFS volume.
 //!
 //! The FAT32 volume is a function of a few numbers (`State`), so there is no
@@ -67,6 +68,9 @@ const BIOS_SYS: Place = Place { cluster: 128, most: 1024 };
 const UEFI: Place = Place { cluster: 1152, most: 2048 };
 const BIOS_STAGES: Place = Place { cluster: 3200, most: 128 };
 const SLOTS: [Place; 2] = [Place { cluster: 4096, most: 32_768 }, Place { cluster: 36_864, most: 32_768 }];
+/// The fonts beside each kernel. A slot need not have any: disks installed
+/// before there were fonts have none, and show what the kernel can draw.
+const FONTS: [Place; 2] = [Place { cluster: 69_632, most: 28_672 }, Place { cluster: 98_304, most: 28_672 }];
 /// The largest kernel a slot holds.
 pub const KERNEL_BYTES: usize = 32_768 * SECTOR;
 
@@ -117,6 +121,8 @@ pub struct Files<'a> {
     pub bios_stages: &'a [u8],
     /// `BOOTX64.EFI`.
     pub uefi: &'a [u8],
+    /// `wolf-fonts.ttc`; empty if the medium has none.
+    pub fonts: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +165,8 @@ pub struct State {
     pub previous: bool,
     /// Each file's size; 0 if there is none.
     pub sizes: [u32; 2],
+    /// The size of the fonts beside each; 0 if there are none.
+    pub fonts: [u32; 2],
     digests: [[u8; DIGEST]; 2],
     /// The copy of the configuration in use.
     config: usize,
@@ -189,6 +197,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         || !fits(files.uefi, UEFI) || !files.uefi.starts_with(b"MZ")
         || !fits(files.bios_stages, BIOS_STAGES) || files.bios_stages.len() <= SECTOR
         || files.bios_stages[510..SECTOR] != [0x55, 0xaa]
+        || files.fonts.len() > FONTS[0].most as usize * SECTOR
     {
         return Err(Error::Files);
     }
@@ -196,6 +205,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         active: Slot::A,
         previous: false,
         sizes: [files.kernel.len() as u32, 0],
+        fonts: [files.fonts.len() as u32, 0],
         digests: [digest(files.kernel), [0; DIGEST]],
         config: 0,
     };
@@ -207,6 +217,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         put(dev, ESP.first + u64::from(at), &sector)?;
     }
     write_file(dev, SLOTS[0], files.kernel)?;
+    write_file(dev, FONTS[0], files.fonts)?;
     write_file(dev, BIOS_SYS, files.bios_sys)?;
     write_file(dev, UEFI, files.uefi)?;
     write_file(dev, BIOS_STAGES, files.bios_stages)?;
@@ -218,6 +229,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         same(dev, ESP.first + u64::from(at), &sector)?;
     }
     check_file(dev, SLOTS[0], files.kernel)?;
+    check_file(dev, FONTS[0], files.fonts)?;
     check_file(dev, BIOS_SYS, files.bios_sys)?;
     check_file(dev, UEFI, files.uefi)?;
     check_file(dev, BIOS_STAGES, files.bios_stages)?;
@@ -314,11 +326,14 @@ pub fn open(dev: &mut impl BlockDevice) -> Result<System, Error> {
 /// say. Anything WolfOS did not write there is `Changed`.
 pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
     let mut sector = [0; SECTOR];
-    let mut sizes = [0; 2];
+    let (mut sizes, mut fonts) = ([0; 2], [0; 2]);
     dev.read(cluster(BOOT), &mut sector)?;
     for entry in sector.chunks_exact(32) {
         if let Some(slot) = [Slot::A, Slot::B].into_iter().find(|slot| entry[..11] == *slot_name(*slot)) {
             sizes[slot.index()] = u32_at(entry, 28);
+        }
+        if let Some(slot) = [Slot::A, Slot::B].into_iter().find(|slot| entry[..11] == *fonts_name(*slot)) {
+            fonts[slot.index()] = u32_at(entry, 28);
         }
     }
     dev.read(cluster(LIMINE), &mut sector)?;
@@ -337,7 +352,7 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
     dev.read(cluster(first + 1), high)?;
     for active in [Slot::A, Slot::B] {
         for previous in [false, true] {
-            let mut state = State { active, previous, sizes, digests: [[0; DIGEST]; 2], config };
+            let mut state = State { active, previous, sizes, fonts, digests: [[0; DIGEST]; 2], config };
             // The digests are where they would be, if this is the text.
             let shape = Config::new(&state);
             let mut whole = true;
@@ -357,13 +372,15 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
     Err(Error::Changed)
 }
 
-/// Put `kernel` in the slot that does not start, check it there, and only
-/// then make it the one that starts; the one in use until now stays as the
+/// Put `kernel` and the fonts that came with it in the slot that does not
+/// start, check them there, and only then make it the one that starts; the one in use until now stays as the
 /// previous version. Whatever fails, the disk goes on starting what it did.
-pub fn update(dev: &mut impl BlockDevice, kernel: &[u8]) -> Result<State, Error> {
+pub fn update(dev: &mut impl BlockDevice, kernel: &[u8], fonts: &[u8]) -> Result<State, Error> {
     open(dev)?;
     let mut state = state(dev)?;
-    if kernel.is_empty() || kernel.len() > KERNEL_BYTES || !kernel.starts_with(b"\x7fELF") {
+    if kernel.is_empty() || kernel.len() > KERNEL_BYTES || !kernel.starts_with(b"\x7fELF")
+        || fonts.len() > FONTS[0].most as usize * SECTOR
+    {
         return Err(Error::Files);
     }
     let new = digest(kernel);
@@ -379,21 +396,26 @@ pub fn update(dev: &mut impl BlockDevice, kernel: &[u8]) -> Result<State, Error>
         switch(dev, &mut state)?;
     }
     state.sizes[target.index()] = 0;
+    state.fonts[target.index()] = 0;
     write_directory(dev, &state)?;
-    let place = SLOTS[target.index()];
-    let size = kernel.len() as u32;
+    let files = [(SLOTS[target.index()], kernel), (FONTS[target.index()], fonts)];
     let mut sector = [0; SECTOR];
-    for fat in 0..FATS {
-        for index in 0..place.most / PER_FAT_SECTOR {
-            let from = place.cluster + index * PER_FAT_SECTOR;
-            fat_sector(from, &mut sector, |cluster| chained(cluster, place, size));
-            put(dev, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS + from / PER_FAT_SECTOR), &sector)?;
+    for (place, bytes) in files {
+        for fat in 0..FATS {
+            for index in 0..place.most / PER_FAT_SECTOR {
+                let from = place.cluster + index * PER_FAT_SECTOR;
+                fat_sector(from, &mut sector, |cluster| chained(cluster, place, bytes.len() as u32));
+                put(dev, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS + from / PER_FAT_SECTOR), &sector)?;
+            }
         }
+        write_file(dev, place, bytes)?;
     }
-    write_file(dev, place, kernel)?;
     dev.flush()?;
-    check_file(dev, place, kernel)?;
-    state.sizes[target.index()] = size;
+    for (place, bytes) in files {
+        check_file(dev, place, bytes)?;
+    }
+    state.sizes[target.index()] = kernel.len() as u32;
+    state.fonts[target.index()] = fonts.len() as u32;
     write_directory(dev, &state)?;
     state.digests[target.index()] = new;
     state.active = target;
@@ -618,6 +640,13 @@ impl Config {
             self.put(&[digit(byte >> 4), digit(byte & 15)]);
         }
         self.put(b"\n");
+        // Without a digest: fonts that got damaged keep nothing from
+        // starting, and whatever reads them trusts none of it.
+        if state.fonts[slot.index()] != 0 {
+            self.put(b"    module_path: boot():/boot/");
+            self.put(&fonts_name(slot)[..8]);
+            self.put(b".TTC\n");
+        }
     }
 
     fn put(&mut self, bytes: &[u8]) {
@@ -634,6 +663,13 @@ const fn slot_name(slot: Slot) -> &'static [u8; 11] {
     match slot {
         Slot::A => b"WOLFOS-A   ",
         Slot::B => b"WOLFOS-B   ",
+    }
+}
+
+const fn fonts_name(slot: Slot) -> &'static [u8; 11] {
+    match slot {
+        Slot::A => b"WOLFFN-ATTC",
+        Slot::B => b"WOLFFN-BTTC",
     }
 }
 
@@ -686,6 +722,8 @@ impl Volume {
             (BIOS_STAGES, self.lengths[2]),
             (SLOTS[0], self.state.sizes[0]),
             (SLOTS[1], self.state.sizes[1]),
+            (FONTS[0], self.state.fonts[0]),
+            (FONTS[1], self.state.fonts[1]),
         ];
         match cluster {
             0 => 0x0fff_fff8,
@@ -720,6 +758,10 @@ impl Volume {
                     let size = self.state.sizes[slot.index()];
                     if size != 0 {
                         list.add(slot_name(slot), FILE, SLOTS[slot.index()].cluster, size);
+                    }
+                    let size = self.state.fonts[slot.index()];
+                    if size != 0 {
+                        list.add(fonts_name(slot), FILE, FONTS[slot.index()].cluster, size);
                     }
                 }
             }
@@ -917,21 +959,31 @@ mod tests {
         bios_sys: Vec<u8>,
         bios_stages: Vec<u8>,
         uefi: Vec<u8>,
+        fonts: Vec<u8>,
     }
 
     impl Medium {
         fn new() -> Self {
             let mut bios_stages = file(b"\xeb\x3c", 22_000, 3);
             bios_stages[510..512].copy_from_slice(&[0x55, 0xaa]);
-            Self { kernel: kernel(1), bios_sys: file(b"", 250_001, 2), bios_stages, uefi: file(b"MZ", 300_000, 4) }
+            Self { kernel: kernel(1), bios_sys: file(b"", 250_001, 2), bios_stages, uefi: file(b"MZ", 300_000, 4), fonts: fonts(&kernel(1)) }
         }
         fn files(&self) -> Files<'_> {
-            Files { kernel: &self.kernel, bios_sys: &self.bios_sys, bios_stages: &self.bios_stages, uefi: &self.uefi }
+            Files { kernel: &self.kernel, bios_sys: &self.bios_sys, bios_stages: &self.bios_stages, uefi: &self.uefi, fonts: &self.fonts }
         }
     }
 
     fn kernel(version: usize) -> Vec<u8> {
         file(b"\x7fELF", 1700 + 512 * version, 11 * version)
+    }
+
+    /// The fonts that come with a kernel of these tests.
+    fn fonts(kernel: &[u8]) -> Vec<u8> {
+        file(b"ttcf", 900 + kernel.len(), kernel.len())
+    }
+
+    fn update_to(disk: &mut Disk, version: usize) -> Result<State, Error> {
+        update(disk, &kernel(version), &fonts(&kernel(version)))
     }
 
     fn installed(medium: &Medium) -> Disk {
@@ -1045,12 +1097,17 @@ mod tests {
         let slots = field("cmdline: slot=");
         let titles = config.lines().filter(|line| line.starts_with('/')).count();
         let kernels = field("kernel_path: boot():/");
+        let mut modules = field("module_path: boot():/");
+        assert!(modules.is_empty() || modules.len() == kernels.len());
         assert_eq!((slots.len(), titles), (kernels.len(), kernels.len()));
         slots.into_iter().zip(kernels).map(|(slot, path)| {
             let (path, want) = path.split_once('#').unwrap();
             let bytes = reader.file(path).unwrap_or_default();
             let hex: String = digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
             let whole = hex == want;
+            if whole && !modules.is_empty() {
+                assert!(reader.file(&modules.remove(0)).unwrap() == fonts(&bytes), "the fonts that came with it");
+            }
             (slot, bytes, whole)
         }).collect()
     }
@@ -1155,9 +1212,9 @@ mod tests {
     fn an_update_keeps_the_previous_kernel_and_a_rollback_returns_to_it() {
         let medium = Medium::new();
         let mut disk = installed(&medium);
-        assert_eq!(update(&mut disk, &medium.kernel), Err(Error::Same));
-        assert_eq!(update(&mut disk, b"not ELF"), Err(Error::Files));
-        let after = update(&mut disk, &kernel(2)).unwrap();
+        assert_eq!(update(&mut disk, &medium.kernel, b""), Err(Error::Same));
+        assert_eq!(update(&mut disk, b"not ELF", b""), Err(Error::Files));
+        let after = update_to(&mut disk, 2).unwrap();
         assert_eq!((after.active, after.previous), (Slot::B, true));
         assert_eq!(state(&mut disk), Ok(after));
         let (one, two, three) = (kernel(1), kernel(2), kernel(3));
@@ -1167,7 +1224,7 @@ mod tests {
         assert_eq!(offered(&mut disk), [("a".into(), one.clone(), true), ("b".into(), two.clone(), true)]);
         assert_eq!(rollback(&mut disk).unwrap().active, Slot::B);
         // The next one replaces the oldest.
-        update(&mut disk, &three).unwrap();
+        update_to(&mut disk, 3).unwrap();
         assert_eq!(offered(&mut disk), [("a".into(), three.clone(), true), ("b".into(), two.clone(), true)]);
         // A damaged kernel is not gone back to, and what starts is left alone.
         let place = cluster(SLOTS[1].cluster) + 1;
@@ -1187,10 +1244,10 @@ mod tests {
     fn a_cut_during_an_update_or_a_rollback_leaves_a_whole_kernel() {
         let medium = Medium::new();
         let mut before = installed(&medium);
-        update(&mut before, &kernel(2)).unwrap();
+        update_to(&mut before, 2).unwrap();
         before.writes = 0;
         type Change = fn(&mut Disk) -> Result<State, Error>;
-        let changes: [(Change, usize); 2] = [(|disk| update(disk, &kernel(3)), 3), (rollback, 1)];
+        let changes: [(Change, usize); 2] = [(|disk| update_to(disk, 3), 3), (rollback, 1)];
         for (change, new) in changes {
             let mut done = before.clone();
             change(&mut done).unwrap();
@@ -1210,7 +1267,7 @@ mod tests {
                     seen[usize::from(is_new)] = true;
                     // It is no dead end: the same update works from there.
                     if cut % 40 == seed * 10 && !is_new {
-                        update(&mut disk, &kernel(4)).unwrap();
+                        update_to(&mut disk, 4).unwrap();
                         assert_eq!(offered(&mut disk)[0].1, kernel(4));
                     }
                 }
@@ -1228,7 +1285,7 @@ mod tests {
             disk.medium.get_mut(&cluster(cluster_)).unwrap()[at] = byte;
             assert_eq!(state(&mut disk), Err(Error::Changed), "cluster {cluster_}");
             disk.writes = 0;
-            assert_eq!(update(&mut disk, &kernel(2)), Err(Error::Changed));
+            assert_eq!(update_to(&mut disk, 2), Err(Error::Changed));
             assert_eq!(rollback(&mut disk), Err(Error::Changed));
             assert_eq!(disk.writes, 0);
             // The person's files stay reachable.
@@ -1236,7 +1293,26 @@ mod tests {
         }
         let mut disk = whole.clone();
         disk.bad = Some(cluster(BOOT));
-        assert_eq!(update(&mut disk, &kernel(2)), Err(Error::Io));
+        assert_eq!(update_to(&mut disk, 2), Err(Error::Io));
+    }
+
+    /// A disk from before there were fonts, or from a medium without them.
+    #[test]
+    fn a_disk_without_fonts_starts_and_gets_them_with_an_update() {
+        let medium = Medium { fonts: Vec::new(), ..Medium::new() };
+        let mut disk = installed(&medium);
+        let config = |disk: &mut Disk| String::from_utf8(Reader::open(disk).file("boot/limine/limine.conf").unwrap()).unwrap();
+        assert!(!config(&mut disk).contains("module_path"));
+        assert_eq!(offered(&mut disk).len(), 1);
+        let state = update_to(&mut disk, 2).unwrap();
+        assert_eq!(state.fonts, [0, fonts(&kernel(2)).len() as u32]);
+        assert_eq!(config(&mut disk).matches("module_path: boot():/boot/WOLFFN-B.TTC\n").count(), 1);
+        assert_eq!(Reader::open(&mut disk).file("boot/WOLFFN-B.TTC").unwrap(), fonts(&kernel(2)));
+        // And back: the older kernel starts without any, as before.
+        assert_eq!(rollback(&mut disk).unwrap().active, Slot::A);
+        assert_eq!(update(&mut disk, &kernel(3), &vec![0; FONTS[0].most as usize * SECTOR + 1]), Err(Error::Files));
+        assert!(FONTS[1].cluster + FONTS[1].most <= FAT_SECTORS * PER_FAT_SECTOR - 2 * PER_FAT_SECTOR);
+        assert!(u64::from(at(FONTS[1].cluster + FONTS[1].most)) <= ESP.blocks());
     }
 
     #[test]

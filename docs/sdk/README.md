@@ -57,7 +57,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 1 | WOLFOS_ID | none | the ABI id |
 | 2 | U32_ADD | a, b | a + b, -EINVAL on overflow |
 | 3 | EXIT_ZERO | none | does not return |
-| 4 | PUTC | byte | 0; a printable ASCII byte or newline goes to WolfTerminal, any other byte -EINVAL |
+| 4 | PUTC | byte | 0; a byte of UTF-8 text or newline goes to WolfTerminal, any other control -EINVAL |
 | 6 | OPEN | path, length | descriptor; read-only, anywhere on the volume |
 | 7 | READ | fd, buffer, count | bytes read, at most 4096; 0 at the end |
 | 8 | CLOSE | fd | 0; a file being written is saved now |
@@ -66,7 +66,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 21 | GETPID | none | the process id |
 | 22 | TICKS | none | 100 Hz clock ticks |
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
-| 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
+| 24 | CREATE | name, length | descriptor for `data/PROGRAM/name`; a folder in the name must be there |
 | 25 | WRITE | fd, buffer, count | bytes taken, at most 4096; 4 MiB a file (ADR-0440) |
 | 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
 | 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
@@ -96,7 +96,11 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 74 | SPAWN | command, length 2 to 192 | the child's pid; the command is a built-in program or `apps/NAME.elf` and its arguments, each ended by a NUL (ADR-0439) |
 | 75 | WAIT | child or 0 for any, ticks 0 to 1000 | pid << 32 \| exit status (32 bits), told once; 0 if none ended; -ECHILD |
 | 76 | KILL | child | 0; -ECHILD |
-| 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
+| 77 | REMOVE | name, length | 0; a file, or an empty folder, in `data/PROGRAM/` (ADR-0442) |
+| 78 | RENAME | name, length \| new length << 16, new name | 0; both in `data/PROGRAM/`; a file at the new name is replaced in the same transaction |
+| 79 | MAKE_FOLDER | name, length | 0; in `data/PROGRAM/` |
+| 80 | FILE_INFO | path, length, record | 0; the record is the size (u64) and bits (u64): 1 a folder, 2 this program may change it |
+| 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 1024x768 (ADR-0443), titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
 | 33 | WIN_DESTROY | handle | 0 |
@@ -190,8 +194,23 @@ build lists in a data section.
 | 5 | BITMAP | x i16, y i16, w u8, h u8, w*h colours u32 |
 | 6 | CLIP | x i16, y i16, w u16, h u16; 0 wide or high is the whole window |
 
-Colours are 0xAARRGGBB; alpha below 0xff blends over what is there.
+Places and sizes are units. A window has as many pixels to a hundred of
+them as the finest screen shows (ADR-0457), so what a list draws is as sharp
+as the desktop itself; text can be of any script the desktop has a font for,
+a wide character taking two cells. Colours are 0xAARRGGBB; alpha below 0xff blends over what is there.
 Everything drawn stays inside the clip and the window.
+
+Images of the program's own in WolfGPU (ADR-0382):
+
+| Op | Command | Operands |
+|---|---|---|
+| 15 | IMAGE | id u32, sx u16, sy u16, w u16, h u16, x i16, y i16 |
+| 16 | STRETCH | as IMAGE, then dw u16, dh u16: over so many units |
+
+For a picture with every pixel of the screen, keep the percent the SCALE
+event brings (100 until then), make the image `pixel(x + dw) - pixel(x)` wide
+and STRETCH it over `dw` units: it is copied as it is. `pixel` is
+`wolf_pixel` in C.
 
 3D (ADR-0359):
 
@@ -221,7 +240,8 @@ out r3 r3 r3     # red, green, blue; the last line
 `WIN_EVENT` returns the oldest input: keys with the text they type on the
 desktop's layout, pointer moves and buttons in window coordinates, the
 close button (the program decides whether to close), a new size after a
-maximise or a grip drag (the window is cleared: draw again), and focus.
+maximise or a grip drag (the window is cleared: draw again), focus, and a new scale (what was
+drawn stays; drawn again it is sharper).
 The record's offsets are `EV_*` in `wolfos.inc`; its last two bytes count
 the events dropped so far and the events still waiting. A program that
 ends with a window open has it closed for it.

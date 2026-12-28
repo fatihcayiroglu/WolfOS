@@ -1,6 +1,7 @@
 //! Canonical paths shared by WolfFS-backed VFS descriptors and desktop
 //! file calls. The mount prefix is a complete component, not a substring.
-//! No normalization of dot segments, empty components or unsafe bytes.
+//! No normalization of dot segments, empty components or characters: a
+//! component is what a WolfFS name may be (`unicode_text::may_name`).
 
 pub const WOLF_NAME_BYTES: usize = 32;
 pub const WOLF_DEPTH: usize = 8;
@@ -13,7 +14,7 @@ pub fn wolf_relative(path: &str) -> Option<&str> {
         depth += 1;
         if depth > WOLF_DEPTH || component.is_empty() || component.len() > WOLF_NAME_BYTES
             || component == "." || component == ".."
-            || !component.bytes().all(|b| (b' '..=b'~').contains(&b))
+            || !crate::unicode_text::may_name(component)
         {
             return None;
         }
@@ -38,7 +39,7 @@ mod tests {
 
     #[test]
     fn desktop_and_mounted_names_resolve_identically() {
-        for path in ["notes", "docs/plan.txt", "folder with space/hello", "a/b/c/d/e/f/g/h"] {
+        for path in ["notes", "docs/plan.txt", "folder with space/hello", "a/b/c/d/e/f/g/h", "belgeler/ölçüm.txt", "文書/日本語"] {
             assert_eq!(wolf_relative(path), Some(path));
             assert_eq!(wolf_desktop_path(&std::format!("/{path}")), Some(path));
             assert_eq!(wolf_mounted_path(&std::format!("/data/{path}"), "/data/"), Some(path));
@@ -51,7 +52,7 @@ mod tests {
     #[test]
     fn ambiguous_names_and_limit_violations_are_refused_before_lookup() {
         for path in ["", ".", "..", "a/../b", "a//b", "a/", "a/b/c/d/e/f/g/h/i",
-            "a\0b", "a\nb", "é", "a/.", "/a"] {
+            "a\0b", "a\nb", "e\u{301}", "a/\u{202e}txt", "a/.", "/a", "日本語日本語日本語日本"] {
             assert_eq!(wolf_relative(path), None, "{path:?}");
             assert_eq!(wolf_mounted_path(&std::format!("/data/{path}"), "/data/"), None);
         }

@@ -4,7 +4,7 @@
 //! Enter as `\r`, Backspace as DEL, escape sequences for the other keys);
 //! it edits one line, echoes what the terminal must show, and on Enter runs
 //! the line. Commands are the same exact names the COM1 console accepts
-//! (`shell_command`), plus `layout tr`, `layout us`, `layout de` and the `font` diagnostic.
+//! (`shell_command`), plus `layout CODE`, `layouts` and the `font` diagnostic.
 //! Anything it cannot do itself (halting, power, a layout change, opening a
 //! file in WolfEditor) comes back as an [`Action`] for the kernel; the
 //! machine's figures come from a [`Facts`] snapshot the kernel reads at that
@@ -21,16 +21,15 @@ mod shell_command;
 #[cfg(not(test))]
 use crate::shell_command;
 use shell_command::Command;
-use wolfos_model::screen_modes;
+use wolfos_model::screen_modes::{self, SCREENS};
+use wolfos_model::screenshot::Shot;
+use wolfos_model::ease::POINTERS;
+use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
+use wolfos_model::line_edit::{Did, Line};
+use wolfos_model::unicode_text;
 use wolfos_model::system_disk::Slot;
 use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
 use wolfos_model::display_viewport::{self, Viewport};
-
-#[cfg(test)]
-#[path = "unicode_width.rs"]
-mod unicode_width;
-#[cfg(not(test))]
-use crate::unicode_width;
 
 /// Longest line the shell keeps, in bytes.
 pub const LINE: usize = 64;
@@ -40,11 +39,11 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"scale auto", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font", b"access", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"sound", b"devices", b"net", b"net allow", b"net deny",
+    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -63,8 +62,8 @@ pub struct Facts {
     pub total_frames: usize,
     pub metadata_frames: usize,
     pub allocated_frames: usize,
-    /// The interface scale in use, in percent; 0 follows the screen.
-    pub scale: u16,
+    /// How the screens stand, and their interface scales (ADR-0455).
+    pub setup: Setup,
     /// What each screen shows and could show (ADR-0436).
     pub screens: [screen_modes::Info; screen_modes::SCREENS],
     /// Seconds since 1970 in UTC, if the machine has a clock.
@@ -103,27 +102,55 @@ pub enum Action {
     Layout(KeyLayout),
     /// Show the interface at this scale, in percent; 0 follows the screen.
     Scale(u16),
+    /// Have the screens stand like this.
+    Setup(Setup),
     /// Try this size on a screen; none switches the second one off.
     Resolution(usize, Option<(u32, u32)>),
     /// Show times this many minutes east of UTC.
     Zone(i16),
+    /// Save a picture of the desktop on WolfFiles' volume.
+    Screenshot(Shot),
     /// A foreground process runs; the prompt waits for
     /// [`Shell::ended`] to report it.
     Wait,
 }
 
+/// The screen a command names with its number first, and the rest; without a
+/// number, none.
+fn screen_named(wanted: &[u8]) -> (Option<usize>, &[u8]) {
+    match wanted {
+        [digit @ b'1'..=b'2', rest @ ..] if rest.first().is_none_or(|&b| b == b' ') => (Some(usize::from(digit - b'1')), trim(rest)),
+        all => (None, all),
+    }
+}
+
 /// `scale`: what fits this screen, and the one in use; `scale auto` or
-/// `scale 150` asks the desktop for it (ADR-0432).
+/// `scale 150` asks the desktop for it (ADR-0432), on both screens, and
+/// `scale 2 150` on one.
 fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.ran = Some("scale");
-    let fits = |percent| Viewport::scaled(facts.width, facts.height, percent);
+    let (named, wanted) = screen_named(wanted);
+    let screen = named.unwrap_or(0);
+    let info = facts.screens[screen];
+    let density = (|| display_viewport::density(info.size?, info.millimetres?))();
+    let size = if screen == 0 { Some((facts.width, facts.height)) } else { info.size.map(|(w, h)| (w.into(), h.into())) };
+    let Some(size) = size else { return reply.put(b"no second screen\r\n") };
+    let (width, height) = facts.setup.turns[screen].facing(size);
+    let fits = |percent| Viewport::chosen(width, height, percent, density);
     let percent = match wanted.strip_suffix(b"%").unwrap_or(wanted) {
         b"auto" => Some(display_viewport::AUTO),
         text => core::str::from_utf8(text).ok().and_then(|t| t.parse().ok()).filter(|&p| p != display_viewport::AUTO),
     };
-    if let Some(view) = percent.and_then(fits) {
+    if let Some((percent, view)) = percent.and_then(|percent| Some((percent, fits(percent)?))) {
         let (width, height) = view.logical_size();
-        reply.action = Action::Scale(percent.unwrap_or(display_viewport::AUTO));
+        reply.action = match named {
+            None => Action::Scale(percent),
+            Some(screen) => {
+                let mut setup = facts.setup;
+                setup.scales[screen] = percent;
+                Action::Setup(setup)
+            }
+        };
         reply.put(b"interface: ");
         reply.number(width.into());
         reply.put(b"x");
@@ -138,11 +165,103 @@ fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         }
     }
     reply.put(b"\r\nnow ");
-    if facts.scale == display_viewport::AUTO {
+    if facts.setup.scales[screen] == display_viewport::AUTO {
         reply.put(b"auto\r\n");
     } else {
-        reply.number(facts.scale.into());
+        reply.number(facts.setup.scales[screen].into());
         reply.put(b"%\r\n");
+    }
+}
+
+/// `screens`: what the screens are and how they stand (ADR-0455);
+/// `screens turn 2 90`, `screens second left`, `screens primary 2` and
+/// `screens text 150` change it.
+fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("screens");
+    let (word, rest) = wanted.iter().position(|&b| b == b' ').map_or((wanted, &b""[..]), |at| (&wanted[..at], trim(&wanted[at..])));
+    let mut setup = facts.setup;
+    let changed = match word {
+        b"turn" => {
+            let (screen, turn) = screen_named(rest);
+            Turn::find(turn).map(|turn| setup.turns[screen.unwrap_or(0)] = turn)
+        }
+        b"second" => Place::find(rest).map(|place| setup.place = place),
+        b"primary" => match screen_named(rest) {
+            (Some(screen), b"") => Some(setup.primary = screen as u8),
+            _ => None,
+        },
+        b"text" => LETTERS.into_iter()
+            .find(|size| core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).is_ok_and(|text| text.parse() == Ok(*size)))
+            .map(|size| setup.letters = size),
+        _ => None,
+    };
+    if changed.is_some() {
+        reply.action = Action::Setup(setup);
+        return;
+    }
+    for (n, info) in facts.screens.into_iter().enumerate() {
+        reply.put(b"screen ");
+        reply.number(n as u64 + 1);
+        reply.put(b"  ");
+        let mut text = [0u8; 11];
+        let Some(size) = info.size else {
+            reply.put(if info.offered != 0 { b"off\r\n" } else { b"none\r\n" });
+            continue;
+        };
+        reply.put(screen_modes::text(size, &mut text));
+        if let Some((across, down)) = info.millimetres {
+            reply.put(b"  ");
+            reply.number(across.into());
+            reply.put(b"x");
+            reply.number(down.into());
+            reply.put(b" mm");
+        }
+        reply.put(b"  turn ");
+        reply.put(facts.setup.turns[n].name().as_bytes());
+        reply.put(b"\r\n");
+    }
+    reply.put(b"second screen: ");
+    reply.put(facts.setup.place.name().as_bytes());
+    reply.put(b", primary: ");
+    reply.number(u64::from(facts.setup.primary) + 1);
+    reply.put(b", text ");
+    reply.number(facts.setup.letters.into());
+    reply.put(b"%\r\nscreens turn [1|2] 0|90|180|270\r\nscreens second right|left|above|below|mirror\r\nscreens primary 1|2, screens text 100|150|200\r\n");
+}
+
+/// `access`: what makes the desktop easier to see and to use (ADR-0458);
+/// `access contrast on`, `access sticky off` and `access pointer 200`
+/// change it.
+fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("access");
+    let (word, rest) = wanted.iter().position(|&b| b == b' ').map_or((wanted, &b""[..]), |at| (&wanted[..at], trim(&wanted[at..])));
+    let mut ease = facts.setup.ease;
+    let switch = || match rest {
+        b"on" => Some(true),
+        b"off" => Some(false),
+        _ => None,
+    };
+    let changed = match word {
+        b"contrast" => switch().map(|on| ease.contrast = on),
+        b"sticky" => switch().map(|on| ease.sticky = on),
+        b"pointer" => POINTERS.into_iter()
+            .find(|size| core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).is_ok_and(|text| text.parse() == Ok(*size)))
+            .map(|size| ease.pointer = size),
+        _ => None,
+    };
+    if changed.is_some() {
+        reply.action = Action::Setup(Setup { ease, ..facts.setup });
+    }
+    let on = |on: bool| if on { &b"on"[..] } else { b"off" };
+    reply.put(b"high contrast ");
+    reply.put(on(ease.contrast));
+    reply.put(b", sticky keys ");
+    reply.put(on(ease.sticky));
+    reply.put(b", pointer ");
+    reply.number(ease.pointer.into());
+    reply.put(b"%\r\n");
+    if changed.is_none() {
+        reply.put(b"access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\n");
     }
 }
 
@@ -532,13 +651,7 @@ impl Processes for NoProcesses {
 /// The programs `run` can start: name and a few words about it.
 pub type Programs = &'static [(&'static str, &'static str)];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KeyLayout {
-    Us,
-    TurkishQ,
-    /// German QWERTZ.
-    German,
-}
+pub use wolfos_model::key_layouts::KeyLayout;
 
 /// The longest path the shell builds, in bytes.
 pub const PATH: usize = 128;
@@ -863,23 +976,11 @@ impl Reply {
     }
 }
 
-/// A saved line owns its storage; edits to a recalled line cannot mutate it.
-#[derive(Clone, Copy)]
-struct SavedLine {
-    bytes: [u8; LINE],
-    len: usize,
-    cursor: usize,
-}
-
-impl SavedLine {
-    const EMPTY: Self = Self { bytes: [0; LINE], len: 0, cursor: 0 };
-}
-
 /// The shell's line and state.
 pub struct Shell {
-    line: [u8; LINE],
-    len: usize,
-    cursor: usize,
+    line: Line<LINE>,
+    /// What Ctrl-C or Ctrl-X took from the line, for the clipboard.
+    copied: Option<Line<LINE>>,
     /// The line outgrew LINE; it runs as too long, never truncated.
     overflow: bool,
     /// A malformed UTF-8 input cannot be silently discarded into a command.
@@ -890,12 +991,12 @@ pub struct Shell {
     escape: Escape,
     escape_params: [u8; 5],
     escape_len: usize,
-    history: [SavedLine; HISTORY],
+    history: [Line<LINE>; HISTORY],
     history_count: usize,
     history_next: usize,
     /// Zero is the editable draft, one is newest history, and so on.
     history_pos: usize,
-    draft: SavedLine,
+    draft: Line<LINE>,
     /// The working folder file commands start from.
     cwd: Path,
     /// The file `edit` asked WolfEditor to open.
@@ -921,11 +1022,11 @@ impl Default for Shell {
 impl Shell {
     pub const fn new() -> Self {
         Self {
-            line: [0; LINE], len: 0, cursor: 0, overflow: false, invalid: false,
+            line: Line::EMPTY, copied: None, overflow: false, invalid: false,
             pending: [0; 4], pending_len: 0, pending_need: 0,
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
-            history: [SavedLine::EMPTY; HISTORY], history_count: 0,
-            history_next: 0, history_pos: 0, draft: SavedLine::EMPTY,
+            history: [Line::EMPTY; HISTORY], history_count: 0,
+            history_next: 0, history_pos: 0, draft: Line::EMPTY,
             cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None,
         }
     }
@@ -954,15 +1055,50 @@ impl Shell {
     /// Output a process wrote, newlines as the terminal wants them.
     pub fn output(&self, bytes: &[u8], dropped: bool) -> Reply {
         let mut reply = Reply::new();
+        // UTF-8 goes as it is, as one write may end within a character: the
+        // terminal reads it and marks what is none.
         for byte in bytes {
             match byte {
                 b'\n' => reply.put(b"\r\n"),
-                0x20..=0x7e => reply.put(&[*byte]),
-                _ => reply.put(b"?"),
+                0x20..=0x7e | 0x80.. => reply.put(&[*byte]),
+                _ => reply.put("\u{fffd}".as_bytes()),
             }
         }
         if dropped {
             reply.put(b"(output was dropped)\r\n");
+        }
+        reply
+    }
+
+    /// Start built-in program `name` in the background to show the file at
+    /// `path` on the volume (ADR-0444), and say so.
+    pub fn show_file(&self, name: &'static str, path: &str, procs: &mut dyn Processes) -> Reply {
+        let mut reply = Reply::new();
+        reply.put(b"\r\n");
+        // One argument: the path from the root, and a NUL.
+        let mut args = [0u8; PATH + 2];
+        args[0] = b'/';
+        let started = match args.get_mut(1..1 + path.len()) {
+            Some(room) if path.len() <= PATH => {
+                room.copy_from_slice(path.as_bytes());
+                procs.spawn(name, &args[..path.len() + 2])
+            }
+            _ => Err("path too long"),
+        };
+        match started {
+            Ok(pid) => {
+                reply.put(b"[");
+                reply.number(pid);
+                reply.put(b"] ");
+                reply.put(name.as_bytes());
+                reply.put(b" started\r\n");
+            }
+            Err(why) => {
+                reply.put(name.as_bytes());
+                reply.put(b": ");
+                reply.put(why.as_bytes());
+                reply.put(b"\r\n");
+            }
         }
         reply
     }
@@ -1562,7 +1698,7 @@ impl Shell {
     /// The line as typed so far.
     #[cfg(test)]
     pub fn line(&self) -> &[u8] {
-        &self.line[..self.len]
+        self.typed().as_bytes()
     }
 
     /// Bytes a key produced. `facts` is read only if a command runs. File
@@ -1605,8 +1741,13 @@ impl Shell {
         for &byte in bytes {
             // Cancellation also recovers from incomplete key sequences and
             // incomplete UTF-8. No partial command may run after cancellation.
+            if byte == 0x03 && self.line.selection().is_some() {
+                // What is selected is copied, not the line dropped.
+                self.copied = self.line.selected().map(Line::of);
+                continue;
+            }
             if byte == 0x03 {
-                self.move_to(self.len, &mut reply);
+                self.move_to(self.typed().len(), &mut reply);
                 reply.put(b"^C\r\n");
                 reply.put(PROMPT);
                 self.reset_line();
@@ -1662,7 +1803,7 @@ impl Shell {
             match byte {
                 0x1b => self.escape = Escape::Started,
                 b'\r' | b'\n' => {
-                    self.move_to(self.len, &mut reply);
+                    self.move_to(self.typed().len(), &mut reply);
                     reply.put(b"\r\n");
                     // Neither a truncated nor malformed line is executable.
                     if self.invalid && !self.overflow {
@@ -1686,19 +1827,27 @@ impl Shell {
                     self.redraw(&mut reply, false);
                 }
                 _ if self.overflow || self.invalid => {}
-                0x7f | 0x08 => self.backspace(&mut reply),
+                0x7f | 0x08 => self.line_key(&[byte], &mut reply),
+                0x18 => { // Ctrl-X
+                    if let Some(selected) = self.line.selected().map(Line::of) {
+                        self.copied = Some(selected);
+                        self.line_key(&[0x7f], &mut reply);
+                    }
+                }
                 0x01 => self.move_to(0, &mut reply), // Ctrl-A
-                0x05 => self.move_to(self.len, &mut reply), // Ctrl-E
+                0x05 => self.move_to(self.typed().len(), &mut reply), // Ctrl-E
                 0x10 => self.recall(true, &mut reply), // Ctrl-P
                 0x0e => self.recall(false, &mut reply), // Ctrl-N
                 0x0b => { // Ctrl-K: delete to end
-                    self.len = self.cursor;
+                    self.line.move_to(self.line.cursor(), false);
+                    self.line.move_to(self.typed().len(), true);
+                    self.line.remove();
                     self.redraw(&mut reply, true);
                 }
                 0x15 => { // Ctrl-U: delete to beginning
-                    self.line.copy_within(self.cursor..self.len, 0);
-                    self.len -= self.cursor;
-                    self.cursor = 0;
+                    self.line.move_to(self.line.cursor(), false);
+                    self.line.move_to(0, true);
+                    self.line.remove();
                     self.redraw(&mut reply, true);
                 }
                 b'\t' => self.complete(&mut reply),
@@ -1720,8 +1869,7 @@ impl Shell {
     }
 
     fn reset_line(&mut self) {
-        self.len = 0;
-        self.cursor = 0;
+        self.line = Line::EMPTY;
         self.overflow = false;
         self.invalid = false;
         self.pending_len = 0;
@@ -1729,34 +1877,20 @@ impl Shell {
         self.escape = Escape::No;
         self.escape_len = 0;
         self.history_pos = 0;
-        self.draft = SavedLine::EMPTY;
-    }
-
-    fn snapshot(&self) -> SavedLine {
-        SavedLine { bytes: self.line, len: self.len, cursor: self.cursor }
-    }
-
-    fn restore(&mut self, saved: SavedLine, reply: &mut Reply) {
-        self.line = saved.bytes;
-        self.len = saved.len;
-        self.cursor = saved.cursor;
-        self.redraw(reply, true);
+        self.draft = Line::EMPTY;
     }
 
     fn remember(&mut self) {
-        let line = trim(&self.line[..self.len]);
+        let line = trim(self.typed().as_bytes());
         // Never put shutdown commands into history. Their exact names still
         // work when explicitly typed, but cannot be accidentally recalled.
         if line.is_empty() || matches!(line, b"halt" | b"poweroff" | b"reboot") {
             return;
         }
-        let mut saved = SavedLine::EMPTY;
-        saved.len = line.len();
-        saved.cursor = saved.len;
-        saved.bytes[..saved.len].copy_from_slice(line);
+        let saved = Line::of(core::str::from_utf8(line).unwrap_or(""));
         if self.history_count != 0 {
             let last = &self.history[(self.history_next + HISTORY - 1) % HISTORY];
-            if last.bytes[..last.len] == saved.bytes[..saved.len] {
+            if last.as_str() == saved.as_str() {
                 return;
             }
         }
@@ -1771,7 +1905,7 @@ impl Shell {
                 return;
             }
             if self.history_pos == 0 {
-                self.draft = self.snapshot();
+                self.draft = self.line;
             }
             self.history_pos += 1;
         } else {
@@ -1780,12 +1914,12 @@ impl Shell {
             }
             self.history_pos -= 1;
         }
-        let saved = if self.history_pos == 0 {
+        self.line = if self.history_pos == 0 {
             self.draft
         } else {
             self.history[(self.history_next + HISTORY - self.history_pos) % HISTORY]
         };
-        self.restore(saved, reply);
+        self.redraw(reply, true);
     }
 
     fn edit_key(&mut self, final_byte: u8, reply: &mut Reply) {
@@ -1795,68 +1929,49 @@ impl Shell {
         match (&self.escape_params[..self.escape_len], final_byte) {
             (b"", b'A') => self.recall(true, reply),
             (b"", b'B') => self.recall(false, reply),
-            (b"", b'C') => self.move_to(self.next_boundary(), reply),
-            (b"", b'D') => self.move_to(self.previous_boundary(), reply),
-            (b"", b'H') | (b"1" | b"7", b'~') => self.move_to(0, reply),
-            (b"", b'F') | (b"4" | b"8", b'~') => self.move_to(self.len, reply),
-            (b"3", b'~') if self.cursor < self.len => {
-                let end = self.next_boundary();
-                self.line.copy_within(end..self.len, self.cursor);
-                self.len -= end - self.cursor;
-                self.redraw(reply, true);
-            }
-            _ => {}
-        }
-    }
-
-    /// The start of the character before the cursor, with the combining
-    /// marks after it: one step for what shows as one letter.
-    fn previous_boundary(&self) -> usize {
-        let mut cut = self.cursor;
-        loop {
-            while cut > 0 {
-                cut -= 1;
-                if self.line[cut] & 0xc0 != 0x80 {
-                    break;
-                }
-            }
-            if cut == 0 || !self.mark_at(cut) {
-                return cut;
+            (params, _) => {
+                let mut key = [0x1b, b'[', 0, 0, 0, 0, 0, 0];
+                key[2..2 + params.len()].copy_from_slice(params);
+                key[2 + params.len()] = final_byte;
+                self.line_key(&key[..3 + self.escape_len], reply);
             }
         }
     }
 
-    /// The end of the character at the cursor, its combining marks included.
-    fn next_boundary(&self) -> usize {
-        let mut end = self.cursor;
-        loop {
-            if end < self.len {
-                end += 1;
-                while end < self.len && self.line[end] & 0xc0 == 0x80 {
-                    end += 1;
-                }
+    /// Give the line a key, and show what that did.
+    fn line_key(&mut self, bytes: &[u8], reply: &mut Reply) {
+        let before = self.line;
+        let did = self.line.key("wolf:~$ ", bytes);
+        let (was, now) = (before.as_str(), self.typed());
+        let alone = before.selection().is_none() && self.line.selection().is_none();
+        let at_end = before.cursor() == was.len() && self.line.cursor() == now.len();
+        match did {
+            Did::Nothing => {}
+            Did::Full => self.overflow = true,
+            Did::Moved if alone => {
+                let (from, to) = (self.cells_to(before.cursor()), self.cells_to(self.line.cursor()));
+                Self::shift_cursor(reply, from.abs_diff(to), if to < from { b"D" } else { b"C" });
             }
-            if end >= self.len || !self.mark_at(end) {
-                return end;
-            }
+            Did::Changed if alone && at_end && now.starts_with(was) => reply.put(&now.as_bytes()[was.len()..]),
+            Did::Changed if alone && at_end && was.starts_with(now)
+                && unicode_text::text_width(was) == unicode_text::text_width(now) + 1 => reply.put(b"\x08 \x08"),
+            Did::Moved | Did::Changed => self.redraw(reply, true),
         }
     }
 
-    /// Whether a combining mark starts at byte `at` of the line.
-    fn mark_at(&self, at: usize) -> bool {
-        let end = (at + 4).min(self.len);
-        let text = match core::str::from_utf8(&self.line[at..end]) {
-            Ok(text) => text,
-            Err(error) => core::str::from_utf8(&self.line[at..at + error.valid_up_to()]).unwrap_or(""),
-        };
-        text.chars().next().is_some_and(unicode_width::is_combining)
+    /// What was copied from the line since this was asked last.
+    pub fn take_copied(&mut self) -> Option<Line<LINE>> {
+        self.copied.take()
     }
 
-    fn cells(bytes: &[u8]) -> usize {
-        // Cells as WolfTerminal counts them (ADR-0338): none for a
-        // combining mark, two for a wide character. All editing positions
-        // are code point boundaries.
-        core::str::from_utf8(bytes).map_or(0, |text| text.chars().map(unicode_width::width).sum())
+    /// The line's text. Every editing position is between characters.
+    fn typed(&self) -> &str {
+        self.line.as_str()
+    }
+
+    /// Cells before position `at`, as WolfTerminal counts them (ADR-0449).
+    fn cells_to(&self, at: usize) -> usize {
+        self.typed().get(..at).map_or(0, unicode_text::text_width)
     }
 
     fn shift_cursor(reply: &mut Reply, count: usize, direction: &[u8]) {
@@ -1868,71 +1983,52 @@ impl Shell {
     }
 
     fn move_to(&mut self, pos: usize, reply: &mut Reply) {
-        if pos < self.cursor {
-            Self::shift_cursor(reply, Self::cells(&self.line[pos..self.cursor]), b"D");
-        } else if pos > self.cursor {
-            Self::shift_cursor(reply, Self::cells(&self.line[self.cursor..pos]), b"C");
+        let (selected, from) = (self.line.selection().is_some(), self.cells_to(self.line.cursor()));
+        self.line.move_to(pos, false);
+        let to = self.cells_to(pos);
+        if selected {
+            self.redraw(reply, false);
+        } else {
+            Self::shift_cursor(reply, from.abs_diff(to), if to < from { b"D" } else { b"C" });
         }
-        self.cursor = pos;
     }
 
     fn redraw(&self, reply: &mut Reply, erase_tail: bool) {
         reply.put(b"\r");
         reply.put(PROMPT);
-        reply.put(&self.line[..self.len]);
+        let line = self.typed();
+        if let Some((from, to)) = self.line.selection() {
+            reply.put(&line.as_bytes()[..from]);
+            reply.put(b"\x1b[7m");
+            reply.put(&line.as_bytes()[from..to]);
+            reply.put(b"\x1b[m");
+            reply.put(&line.as_bytes()[to..]);
+        } else {
+            reply.put(line.as_bytes());
+        }
         if erase_tail {
             reply.put(b"\x1b[K");
         }
-        Self::shift_cursor(reply, Self::cells(&self.line[self.cursor..self.len]), b"D");
+        Self::shift_cursor(reply, self.cells_to(line.len()) - self.cells_to(self.line.cursor()), b"D");
     }
 
     fn insert(&mut self, bytes: &[u8], reply: &mut Reply) {
-        if self.overflow || self.invalid {
-            return;
-        }
-        if bytes.len() > LINE - self.len {
-            self.overflow = true;
-            return;
-        }
-        let append = self.cursor == self.len;
-        self.line.copy_within(self.cursor..self.len, self.cursor + bytes.len());
-        self.line[self.cursor..self.cursor + bytes.len()].copy_from_slice(bytes);
-        self.cursor += bytes.len();
-        self.len += bytes.len();
-        if append {
-            reply.put(bytes);
-        } else {
-            self.redraw(reply, true);
-        }
-    }
-
-    fn backspace(&mut self, reply: &mut Reply) {
-        if self.cursor == 0 {
-            return;
-        }
-        let at_end = self.cursor == self.len;
-        let cut = self.previous_boundary();
-        self.line.copy_within(self.cursor..self.len, cut);
-        self.len -= self.cursor - cut;
-        self.cursor = cut;
-        if at_end {
-            reply.put(b"\x08 \x08");
-        } else {
-            self.redraw(reply, true);
+        if !self.overflow && !self.invalid {
+            self.line_key(bytes, reply);
         }
     }
 
     fn complete(&mut self, reply: &mut Reply) {
-        if self.cursor != self.len || self.len == 0 {
+        let len = self.typed().len();
+        if self.line.cursor() != len || len == 0 {
             return;
         }
         // Only unique matches extend the line. Tab never runs a command.
-        let prefix = self.snapshot();
         let mut matches = COMPLETIONS.iter().copied()
-            .filter(|candidate| candidate.starts_with(&prefix.bytes[..prefix.len]));
+            .filter(|candidate| candidate.starts_with(self.typed().as_bytes()));
         let Some(candidate) = matches.next() else { return };
         if matches.next().is_none() {
-            self.insert(&candidate[self.len..], reply);
+            self.insert(&candidate[len..], reply);
         }
     }
 
@@ -2032,7 +2128,7 @@ impl Shell {
                         reply.put(b"\"");
                     }
                     if folder {
-                        reply.put(b"/");
+                        reply.put(b"/  folder");
                     } else {
                         reply.put(b"  ");
                         reply.number(bytes);
@@ -2136,12 +2232,26 @@ impl Shell {
     fn run(&mut self, facts: Facts, reply: &mut Reply, volume: &mut dyn Volume, procs: &mut dyn Processes) {
         if !self.overflow {
             let mut copy = [0u8; LINE];
-            let line = trim(&self.line[..self.len]);
-            let n = line.len();
-            copy[..n].copy_from_slice(line);
+            let line = trim(self.line.as_str().as_bytes());
+            // One spelling for a name, however it was typed.
+            let spelled = core::str::from_utf8(line).ok().and_then(|line| unicode_text::nfc(line, &mut copy)).map(str::len);
+            let n = spelled.unwrap_or(line.len());
+            if spelled.is_none() {
+                copy[..n].copy_from_slice(line);
+            }
             if self.file_command(&copy[..n], reply, volume)
                 || self.process_command(&copy[..n], reply, procs, volume)
             {
+                return;
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"screenshot")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                reply.ran = Some("screenshot");
+                match Shot::asked(rest, SCREENS) {
+                    Some(shot) => reply.action = Action::Screenshot(shot),
+                    None => reply.put(b"usage: screenshot [all|window|screen|1|2] [png|bmp]\r\n"),
+                }
                 return;
             }
             if let [b's', b'c', b'a', b'l', b'e', rest @ ..] = &copy[..n]
@@ -2154,13 +2264,23 @@ impl Shell {
             {
                 return date_command(trim(rest), facts, reply);
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"screens")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return screens_command(trim(rest), facts, reply);
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"access")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return access_command(trim(rest), facts, reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"resolution")
                 && (rest.is_empty() || rest[0] == b' ')
             {
                 return resolution_command(trim(rest), facts, reply);
             }
         }
-        let line = trim(&self.line[..self.len]);
+        let line = trim(self.line.as_str().as_bytes());
         match line {
             b"font" if !self.overflow => {
                 reply.ran = Some("font");
@@ -2169,27 +2289,44 @@ impl Shell {
                     "Greek: Ελληνικά\r\n",
                     "Cyrillic: Привет, Україна\r\n",
                     "Latin: İstanbul, français, Español\r\n",
-                    "Unsupported glyphs: 漢 😀\r\n",
+                    "Han, kana, Hangul: 漢字 かな カナ 한국어\r\n",
+                    "Arabic: السلام عليكم\r\n",
+                    "Hebrew: שָׁלוֹם עולם\r\n",
+                    "Devanagari: नमस्ते हिन्दी\r\n",
+                    "Thai: สวัสดี\r\n",
+                    "No glyph: \u{13000}\r\n",
                 ).as_bytes());
-                reply.put(b"Wide characters take two cells; no CJK glyphs or shaping yet.\r\n");
                 return;
             }
-            b"layout tr" if !self.overflow => {
-                reply.ran = Some("layout_tr");
-                reply.action = Action::Layout(KeyLayout::TurkishQ);
-                reply.put(b"keyboard layout: Turkish Q\r\n");
-                return;
+            _ if !self.overflow && line.starts_with(b"layout ") => {
+                // `tr` is short for the layout most Turkish keyboards have.
+                let code = match &line[7..] {
+                    b"tr" => b"tr-q",
+                    code => code,
+                };
+                if let Some(layout) = KeyLayout::find(code) {
+                    reply.ran = Some(match layout {
+                        KeyLayout::TurkishQ => "layout_tr",
+                        KeyLayout::Us => "layout_us",
+                        KeyLayout::German => "layout_de",
+                        KeyLayout::Sheet(_) => "layout_other",
+                    });
+                    reply.action = Action::Layout(layout);
+                    reply.put(b"keyboard layout: ");
+                    reply.put(layout.name().as_bytes());
+                    reply.put(b"\r\n");
+                    return;
+                }
             }
-            b"layout us" if !self.overflow => {
-                reply.ran = Some("layout_us");
-                reply.action = Action::Layout(KeyLayout::Us);
-                reply.put(b"keyboard layout: US\r\n");
-                return;
-            }
-            b"layout de" if !self.overflow => {
-                reply.ran = Some("layout_de");
-                reply.action = Action::Layout(KeyLayout::German);
-                reply.put(b"keyboard layout: German\r\n");
+            b"layouts" if !self.overflow => {
+                reply.ran = Some("layouts");
+                reply.put(b"layout CODE chooses one; Left GUI+Space goes back to the last:\r\n");
+                for place in 0..KeyLayout::COUNT {
+                    let code = KeyLayout::at(place).code().as_bytes();
+                    reply.put(code);
+                    reply.put(if place % 13 == 12 { b"\r\n" } else { b" " });
+                }
+                reply.put(b"\r\n");
                 return;
             }
             _ => {}
@@ -2199,7 +2336,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layout tr | us | de, scale auto|100-400, font\r\n  resolution [2] [WxH|off], date, date zone +HH:MM\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2359,6 +2496,7 @@ fn printable(line: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wolfos_model::screenshot::What;
 
     fn facts() -> Facts {
         Facts {
@@ -2372,7 +2510,7 @@ mod tests {
             total_frames: 131_072,
             metadata_frames: 4,
             allocated_frames: 1_020,
-            scale: 0,
+            setup: Setup::PLAIN,
             screens: Default::default(),
             unix: Some(1_798_398_309),
             zone: 180,
@@ -2458,7 +2596,8 @@ mod tests {
         assert!(text(&reply).contains("ΩЖяπ€ → ✓\r\n"));
         assert!(text(&reply).contains("Ελληνικά"));
         assert!(text(&reply).contains("Привет, Україна"));
-        assert!(text(&reply).contains("Unsupported glyphs: 漢 😀"));
+        assert!(text(&reply).contains("한국어"));
+        assert!(text(&reply).contains("No glyph: \u{13000}"));
         assert!(!reply.truncated());
     }
 
@@ -2531,7 +2670,13 @@ mod tests {
         let reply = typed(&mut shell, b"layout de\r");
         assert_eq!((reply.ran, reply.action), (Some("layout_de"), Action::Layout(KeyLayout::German)));
         assert!(reply.as_bytes().windows(25).any(|w| w == b"keyboard layout: German\r\n"));
-        for line in [b"layout\r".as_slice(), b"layout fr\r", b"Layout us\r"] {
+        let reply = typed(&mut shell, b"layout gr\r");
+        assert_eq!((reply.ran, reply.action), (Some("layout_other"), Action::Layout(KeyLayout::find(b"gr").unwrap())));
+        // The list has every one, and fits in an answer.
+        let reply = typed(&mut shell, b"layouts\r");
+        let list = text(&reply);
+        assert!((0..KeyLayout::COUNT).all(|place| list.split_whitespace().any(|code| code == KeyLayout::at(place).code())), "{list}");
+        for line in [b"layout\r".as_slice(), b"layout xx\r", b"layout \r", b"Layout us\r"] {
             let mut shell = Shell::new();
             let reply = typed(&mut shell, line);
             assert_eq!((reply.ran, reply.action), (Some("unknown"), Action::None));
@@ -2606,16 +2751,16 @@ mod tests {
         shell.input("aşİz".as_bytes(), facts);
         assert_eq!(shell.input(b"\x1b[D", facts).as_bytes(), b"\x1b[1D");
         assert_eq!(shell.input(b"\x1b[D", facts).as_bytes(), b"\x1b[1D");
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
         shell.input(b"\x1b[3~", facts);
         assert_eq!(shell.line(), "aşz".as_bytes());
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
         let reply = shell.input(b"x", facts);
         assert!(reply.as_bytes().ends_with("aşxz\x1b[K\x1b[1D".as_bytes()));
         shell.input(b"\x7f", facts);
         shell.input(b"\x7f", facts);
         assert_eq!(shell.line(), b"az");
-        assert_eq!(shell.cursor, 1);
+        assert_eq!(shell.line.cursor(), 1);
     }
 
     #[test]
@@ -2627,16 +2772,16 @@ mod tests {
         shell.input(b"c", facts);
         assert_eq!(shell.line(), b"cab");
         shell.input(b"\x05", facts);
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
         assert!(shell.input(b"\x1b[C\x1b[3~", facts).as_bytes().is_empty());
         shell.input(b"\x01\x1b[C\x0b", facts);
         assert_eq!(shell.line(), b"c");
         shell.input(b"abc", facts);
         shell.input(b"\x1b[D\x1b[D\x15", facts);
         assert_eq!(shell.line(), b"bc");
-        assert_eq!(shell.cursor, 0);
+        assert_eq!(shell.line.cursor(), 0);
         shell.input(b"\x1bOF", facts);
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
     }
 
     #[test]
@@ -2655,7 +2800,47 @@ mod tests {
         let reply = shell.input(b"\x0c", facts);
         assert!(reply.as_bytes().starts_with(b"\x1b[2J\x1b[H"));
         assert!(reply.as_bytes().ends_with(b"cpu\x1b[1D"));
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
+    }
+
+    #[test]
+    fn a_part_of_the_line_is_selected_copied_and_replaced() {
+        let mut shell = Shell::new();
+        shell.input("echo ölçüm x".as_bytes(), facts);
+        shell.input(b"\x1b[1;5D\x1b[1;5D", facts);
+        let reply = shell.input(b"\x1b[1;2C\x1b[1;2C", facts);
+        assert!(text(&reply).ends_with("echo \x1b[7möl\x1b[mçüm x\x1b[K\x1b[5D"), "{:?}", text(&reply));
+        // Ctrl-C copies what is selected and keeps the line.
+        assert_eq!(shell.input(b"\x03", facts).as_bytes(), b"");
+        assert_eq!(shell.take_copied().unwrap().as_str(), "öl");
+        assert!(shell.take_copied().is_none());
+        shell.input(b"\x18", facts);
+        assert_eq!(shell.take_copied().unwrap().as_str(), "öl");
+        assert_eq!(shell.line(), "echo çüm x".as_bytes());
+        // Text typed takes the selection's place, Enter runs the line as it is.
+        shell.input(b"\x1b[1;6C", facts);
+        shell.input(b"hi", facts);
+        assert_eq!(shell.line(), b"echo hi x");
+        shell.input(b"\x1b[1;6D", facts);
+        assert_eq!(shell.input(b"\r", facts).ran, Some("echo"));
+        // Without a selection Ctrl-C still drops the line.
+        shell.input(b"abc", facts);
+        assert!(text(&shell.input(b"\x03", facts)).contains("^C"));
+        assert_eq!(shell.line(), b"");
+    }
+
+    #[test]
+    fn arrows_follow_text_from_the_right() {
+        let mut shell = Shell::new();
+        shell.input("cat שלום".as_bytes(), facts);
+        // The end is right of the word; the arrow goes to its first letter,
+        // which stands there, and on to its last.
+        shell.input(b"\x1b[D", facts);
+        assert_eq!(shell.line.cursor(), 4);
+        shell.input(b"\x1b[D", facts);
+        assert_eq!(shell.line.cursor(), 6);
+        shell.input(b"\x1b[C\x1b[C", facts);
+        assert_eq!(shell.line.cursor(), 12);
     }
 
     #[test]
@@ -2673,7 +2858,7 @@ mod tests {
         assert!(shell.input(b"\x1b[A", facts).as_bytes().is_empty());
         shell.input(b"\x1b[B\x1b[B", facts);
         assert_eq!(shell.line(), b"pci");
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
         assert_eq!(shell.input(b"\r", facts).ran, Some("pci"));
     }
 
@@ -2794,9 +2979,9 @@ mod tests {
         shell.input(b"[", facts);
         assert_eq!(shell.input(b"D", facts).as_bytes(), b"\x1b[1D");
         shell.input(b"\x1b[11111111111111D", facts);
-        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.line.cursor(), 2);
         shell.input(b"\x1b[F", facts);
-        assert_eq!(shell.cursor, 3);
+        assert_eq!(shell.line.cursor(), 3);
     }
 
     #[test]
@@ -2920,7 +3105,7 @@ mod tests {
         // ls shows such names as they are typed.
         let listed = run_on(&mut shell, &mut mem, "ls").0;
         assert!(listed.contains("  \"my notes.txt\"  9 B\r\n"), "{listed}");
-        assert!(listed.contains("  \"old files\"/\r\n"), "{listed}");
+        assert!(listed.contains("  \"old files\"/  folder\r\n"), "{listed}");
         // Unquoted, the same name is two words; an empty pair is no word.
         assert_eq!(run_on(&mut shell, &mut mem, "cat my notes.txt").0, "cat: takes one name\r\n");
         assert_eq!(run_on(&mut shell, &mut mem, "rm \"\"").0, "rm: needs a name\r\n");
@@ -2933,13 +3118,13 @@ mod tests {
     fn file_commands_list_walk_and_read_the_volume() {
         let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
         assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/\r\n");
-        assert_eq!(run_on(&mut shell, &mut mem, "ls"), ("  docs/\r\n  hello.txt  2 B\r\n".into(), Some("ls"), Action::None));
+        assert_eq!(run_on(&mut shell, &mut mem, "ls"), ("  docs/  folder\r\n  hello.txt  2 B\r\n".into(), Some("ls"), Action::None));
         assert_eq!(run_on(&mut shell, &mut mem, "cd docs").0, "");
         assert_eq!(shell.cwd(), "docs");
         assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/docs\r\n");
         assert_eq!(run_on(&mut shell, &mut mem, "cat readme.txt").0, "line one\r\nline two\r\n");
         assert_eq!(run_on(&mut shell, &mut mem, "cat ../hello.txt").0, "hi\r\n");
-        assert_eq!(run_on(&mut shell, &mut mem, "ls /").0, "  docs/\r\n  hello.txt  2 B\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "ls /").0, "  docs/  folder\r\n  hello.txt  2 B\r\n");
         // cd .. and cd alone go up and home; cd into a file or nothing fails.
         run_on(&mut shell, &mut mem, "cd ..");
         assert_eq!(shell.cwd(), "");
@@ -3019,6 +3204,39 @@ mod tests {
     }
 
     #[test]
+    fn screens_say_how_they_stand_and_ask_for_a_change() {
+        let on = screen_modes::Info { size: Some((1280, 800)), offered: 0b111, millimetres: Some((300, 190)) };
+        let both = Facts { screens: [on, screen_modes::Info { millimetres: None, ..on }], ..facts() };
+        let ask = |line: &[u8]| {
+            let mut reply = Reply::new();
+            screens_command(line, both, &mut reply);
+            (reply.action, text(&reply).to_string())
+        };
+        let (action, shown) = ask(b"");
+        assert_eq!(action, Action::None);
+        assert!(shown.starts_with("screen 1  1280x800  300x190 mm  turn 0\r\nscreen 2  1280x800  turn 0\r\nsecond screen: right, primary: 1, text 100%\r\n"), "{shown}");
+        for (line, want) in [
+            (&b"turn 90"[..], Setup { turns: [Turn::Quarter, Turn::None], ..Setup::PLAIN }),
+            (b"turn 2 270", Setup { turns: [Turn::None, Turn::ThreeQuarters], ..Setup::PLAIN }),
+            (b"second mirror", Setup { place: Place::Mirror, ..Setup::PLAIN }),
+            (b"primary 2", Setup { primary: 1, ..Setup::PLAIN }),
+            (b"text 150%", Setup { letters: 150, ..Setup::PLAIN }),
+        ] {
+            assert_eq!(ask(line), (Action::Setup(want), String::new()));
+        }
+        for bad in [&b"turn 45"[..], b"turn 3 90", b"second behind", b"primary 0", b"primary 1 2", b"text 110", b"text", b"off"] {
+            assert_eq!(ask(bad).0, Action::None);
+        }
+        // One screen's own scale.
+        let mut reply = Reply::new();
+        scale_command(b"2 150", both, &mut reply);
+        assert_eq!(reply.action, Action::Setup(Setup { scales: [0, 150], ..Setup::PLAIN }));
+        let mut reply = Reply::new();
+        scale_command(b"2 150", facts(), &mut reply);
+        assert_eq!((reply.action, text(&reply)), (Action::None, "no second screen\r\n"));
+    }
+
+    #[test]
     fn resolution_lists_the_screens_and_asks_for_a_size() {
         let run = |line: &[u8], facts: Facts| {
             let mut reply = Reply::new();
@@ -3026,7 +3244,7 @@ mod tests {
             assert_eq!(reply.ran, Some("resolution"));
             (reply.action, text(&reply).to_string())
         };
-        let on = screen_modes::Info { size: Some((1280, 800)), offered: 0b111 };
+        let on = screen_modes::Info { size: Some((1280, 800)), offered: 0b111, millimetres: None };
         let both = Facts { screens: [on, screen_modes::Info { size: None, ..on }], ..facts() };
         let list = "screen 1: 1280x800, of 640x480 800x600 1024x768\r\nscreen 2: off, of 640x480 800x600 1024x768\r\n";
         for line in [&b""[..], b"1920x1080", b"off", b"2", b"2 off", b"1 off", b"3 640x480", b"2640x480", b"big"] {
@@ -3049,8 +3267,8 @@ mod tests {
         let mut shell = Shell::new();
         let reply = typed(&mut shell, b"scale\r");
         assert_eq!((reply.ran, reply.action), (Some("scale"), Action::None));
-        assert!(text(&reply).contains("scale auto | 100 | 125 | 150\r\nnow auto\r\n"), "{}", text(&reply));
-        for (line, percent, size) in [(&b"scale 150\r"[..], 150, "853x533"), (b" scale 100% \r", 100, "1280x800"), (b"scale auto\r", 0, "800x600")] {
+        assert!(text(&reply).contains("scale auto | 75 | 100 | 125 | 150\r\nnow auto\r\n"), "{}", text(&reply));
+        for (line, percent, size) in [(&b"scale 150\r"[..], 150, "853x533"), (b" scale 100% \r", 100, "1280x800"), (b"scale auto\r", 0, "1280x800")] {
             let reply = typed(&mut shell, line);
             assert_eq!(reply.action, Action::Scale(percent));
             assert!(text(&reply).contains(&format!("interface: {size}\r\n")));
@@ -3061,6 +3279,19 @@ mod tests {
             assert!(text(&reply).contains("now auto"));
         }
         assert_eq!(typed(&mut shell, b"scales\r").ran, Some("unknown"));
+    }
+
+    #[test]
+    fn screenshot_asks_the_kernel_for_what_its_words_say() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"screenshot\r");
+        assert_eq!((reply.ran, reply.action), (Some("screenshot"), Action::Screenshot(Shot::png(What::All))));
+        let reply = typed(&mut shell, b"screenshot window bmp\r");
+        assert_eq!(reply.action, Action::Screenshot(Shot { what: What::Window, bmp: true }));
+        let reply = typed(&mut shell, b"screenshot now\r");
+        assert_eq!((reply.ran, reply.action), (Some("screenshot"), Action::None));
+        assert!(text(&reply).contains("usage: screenshot"));
+        assert_eq!(typed(&mut shell, b"screenshots\r").action, Action::None);
     }
 
     #[test]
@@ -3508,7 +3739,9 @@ mod tests {
     #[test]
     fn output_translates_newlines_and_marks_odd_or_dropped_bytes() {
         let shell = Shell::new();
-        assert_eq!(text(&shell.output(b"a\x07\xffb\n", false)), "a??b\r\n");
+        assert_eq!(text(&shell.output(b"a\x07\x1bb\n", false)), "a\u{fffd}\u{fffd}b\r\n");
+        // A character may come in two writes.
+        assert_eq!((shell.output(&"é".as_bytes()[..1], false).as_bytes(), shell.output(&"é".as_bytes()[1..], false).as_bytes()), (&[0xc3][..], &[0xa9][..]));
         assert_eq!(text(&shell.output(b"", true)), "(output was dropped)\r\n");
     }
 

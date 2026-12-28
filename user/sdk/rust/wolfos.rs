@@ -91,6 +91,10 @@ pub mod sys {
     pub const SPAWN: u64 = 74;
     pub const WAIT: u64 = 75;
     pub const KILL: u64 = 76;
+    pub const REMOVE: u64 = 77;
+    pub const RENAME: u64 = 78;
+    pub const MAKE_FOLDER: u64 = 79;
+    pub const FILE_INFO: u64 = 80;
     pub const AUDIO_STATUS: u64 = 63;
     pub const AUDIO_OPEN: u64 = 64;
     pub const AUDIO_WRITE: u64 = 65;
@@ -208,7 +212,7 @@ pub struct Terminal;
 impl core::fmt::Write for Terminal {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for b in s.bytes() {
-            call(sys::PUTC, if b == b'\n' || (0x20..0x7f).contains(&b) { b } else { b'?' } as u64, 0, 0);
+            call(sys::PUTC, if b == b'\n' || b >= b' ' && b != 0x7f { b } else { b'?' } as u64, 0, 0);
         }
         Ok(())
     }
@@ -341,6 +345,63 @@ impl Drop for File {
     fn drop(&mut self) { call(sys::CLOSE, self.0, 0, 0); }
 }
 
+/// A new version of the file `name` in the program's own folder,
+/// `data/PROGRAM/` (ADR-0345): complete once `save` returns. Dropped before
+/// that, what was written is saved too, but nobody learns if it was not.
+pub struct NewFile(u64);
+impl NewFile {
+    pub fn create(name: &str) -> Result<Self, u64> {
+        check(call(sys::CREATE, name.as_ptr() as u64, name.len() as u64, 0)).map(NewFile)
+    }
+    /// All of `data`, up to 4 MiB a file.
+    pub fn write(&mut self, mut data: &[u8]) -> Result<(), u64> {
+        while !data.is_empty() {
+            let n = check(call(sys::WRITE, self.0, data.as_ptr() as u64, data.len() as u64))?;
+            data = &data[n as usize..];
+        }
+        Ok(())
+    }
+    /// Put it in place of the old version, in one transaction.
+    pub fn save(self) -> Result<(), u64> {
+        let fd = self.0;
+        core::mem::forget(self);
+        check(call(sys::CLOSE, fd, 0, 0)).map(|_| ())
+    }
+}
+impl Drop for NewFile {
+    fn drop(&mut self) { call(sys::CLOSE, self.0, 0, 0); }
+}
+
+/// Remove a file, or an empty folder, from the program's own folder
+/// (ADR-0442).
+pub fn remove(name: &str) -> Result<(), u64> {
+    check(call(sys::REMOVE, name.as_ptr() as u64, name.len() as u64, 0)).map(|_| ())
+}
+/// Rename in the program's own folder; a file at `to` is replaced.
+pub fn rename(from: &str, to: &str) -> Result<(), u64> {
+    if from.len() > 0xffff || to.len() > 0xffff {
+        return Err(22);
+    }
+    check(call(sys::RENAME, from.as_ptr() as u64, (from.len() | to.len() << 16) as u64, to.as_ptr() as u64)).map(|_| ())
+}
+/// Make a folder in the program's own folder.
+pub fn make_folder(name: &str) -> Result<(), u64> {
+    check(call(sys::MAKE_FOLDER, name.as_ptr() as u64, name.len() as u64, 0)).map(|_| ())
+}
+/// What is at a path, anywhere on the volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub size: u64,
+    pub folder: bool,
+    /// Whether this program may change it.
+    pub own: bool,
+}
+pub fn file_info(path: &str) -> Result<Info, u64> {
+    let mut words = [0u64; 2];
+    check(call(sys::FILE_INFO, path.as_ptr() as u64, path.len() as u64, words.as_mut_ptr() as u64))?;
+    Ok(Info { size: words[0], folder: words[1] & 1 != 0, own: words[1] & 2 != 0 })
+}
+
 /// Each entry of a folder: its name and whether it is a folder.
 pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize, u64> {
     let mut buf = [0u8; 256];
@@ -471,6 +532,16 @@ pub const EV_BUTTON: u8 = 3;
 pub const EV_CLOSE: u8 = 4;
 pub const EV_RESIZE: u8 = 5;
 pub const EV_FOCUS: u8 = 6;
+/// The window has `x` pixels to a hundred units now (ADR-0457): 100 until
+/// told. What was drawn stays; drawn again, it has the new detail.
+pub const EV_SCALE: u8 = 7;
+
+/// The first pixel of unit `at` in a window with `percent` pixels to a
+/// hundred units: what [`Gfx::stretch`] draws over units `a` to `b` is copied
+/// pixel by pixel if it is `pixel(b) - pixel(a)` wide.
+pub const fn pixel(at: u32, percent: u16) -> u32 {
+    (at as u64 * percent as u64).div_ceil(100) as u32
+}
 
 impl Window {
     pub fn new(width: u32, height: u32, title: &str) -> Result<Self, u64> {
@@ -630,6 +701,15 @@ impl Gfx {
                 self.put(&v.to_le_bytes());
             }
             self.put(&at.0.to_le_bytes()).put(&at.1.to_le_bytes());
+        }
+        self
+    }
+    /// ADR-0457: the same drawn over `over` units, larger or smaller.
+    pub fn stretch(&mut self, image: &Image, part: (u16, u16, u16, u16), at: (i16, i16), over: (u16, u16)) -> &mut Self {
+        if self.room(21) {
+            let from = self.len;
+            self.image(image, part, at).put(&over.0.to_le_bytes()).put(&over.1.to_le_bytes());
+            self.bytes[from] = 16;
         }
         self
     }

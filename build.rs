@@ -87,7 +87,10 @@ fn rust_apps(path: &std::path::Path) {
         "user/sdk/rust/wolfos.rs"]);
     checked(&rustc, &args);
     let extern_sdk = format!("wolfos={}", sdk.display());
-    for name in ["rinfo", "peek", "cube", "gallery", "ask", "family"] {
+    for shared in ["bmp", "calculator", "deflate", "jpeg", "picture_view", "png"].map(|name| format!("model/src/{name}.rs")) {
+        println!("cargo:rerun-if-changed={shared}");
+    }
+    for name in ["rinfo", "peek", "cube", "gallery", "ask", "family", "calc", "view"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");
         let elf = path.join(format!("wolfos-app-{name}.elf"));

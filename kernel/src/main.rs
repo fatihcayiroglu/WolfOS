@@ -272,6 +272,9 @@ mod ps2_mouse;
 // The normal boot's desktop and the pieces only it uses (ADR-0328).
 #[cfg(wolfos_desktop)]
 mod desktop_session;
+// What it shows, painted at each screen's own resolution (ADR-0445).
+#[cfg(wolfos_desktop)]
+mod desktop_output;
 // Its screens' sizes, and a second screen (ADR-0436).
 #[cfg(wolfos_desktop)]
 mod desktop_screens;
@@ -313,6 +316,9 @@ mod app_files;
 // windows desktop programs open with them (ADR-0349).
 #[cfg(wolfos_desktop)]
 mod wolfgfx;
+// A line of text on the desktop, outside of terminals.
+#[cfg(wolfos_desktop)]
+mod text_line;
 // The fragment programs WolfGFX's triangles run (ADR-0359).
 #[cfg(wolfos_desktop)]
 mod wolfir;
@@ -535,6 +541,13 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     nvme_translated
 ))]
 mod nvme_driver_smoke;
+// How long the NVMe and AHCI drivers wait for a disk.
+#[cfg(any(
+    feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
+    feature = "nvme-wolffs-smoke", feature = "nvme-fault-smoke", nvme_translated,
+    feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated, feature = "ahci-fault-smoke"
+))]
+mod patience;
 #[cfg(any(
     feature = "nvme-driver-smoke",
     feature = "nvme-msix-ap-smoke",
@@ -873,8 +886,6 @@ mod pci;
 mod display_driver_policy;
 mod driver_security;
 mod driver_boot_admission;
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-mod display_scale;
 // WolfTerminal core and its renderer: the desktop's terminal window, and
 // the terminal flavors. Those flavors use only part of it, so the old
 // module-wide allowance stays for them alone (ADR-0328).
@@ -2455,12 +2466,14 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             width: fb.width,
             height: fb.height,
             pitch: fb.pitch,
+            millimetres: desktop_screens::boot_millimetres(fb),
             shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
             cpus: mp.cpus().len(),
             pci: pci_summary,
             power,
             hhdm: hhdm.offset,
             medium: start_medium::find(),
+            fonts: start_medium::fonts(),
         };
         #[cfg(not(desktop_device))]
         let adapters = boot.adapters();

@@ -6,15 +6,15 @@
 //! keeps one Unicode scalar per cell, packed together with its colours and
 //! attributes into four bytes. Invalid or cut-short UTF-8 becomes U+FFFD.
 //! Each scalar occupies one cell; glyph availability is a renderer decision.
-//! A combining mark (U+0300 to U+036F and the other combining blocks) takes
-//! no cell: it joins the character before it, which becomes the precomposed
-//! letter where Unicode has one (e + U+0301 is é, g + U+0306 is ğ); with no
-//! such letter, the mark is dropped and the base stays as it was.
-//! An East Asian wide or fullwidth character takes two cells: itself, then
-//! `WIDE_TAIL`; one that would start in the last column wraps first.
-//! Writing over or erasing either half blanks the other. Widths come from
-//! `unicode_width`. Grapheme clusters beyond that and bidirectional layout
-//! are not yet supported.
+//! What a person sees as one character is one cell or two (ADR-0449): a
+//! mark, a joiner or the next part of a conjunct joins the cell before it.
+//! That becomes the precomposed letter where Unicode has one (e + U+0301 is
+//! é), and otherwise names an entry of the terminal's table of clusters.
+//! An East Asian wide or fullwidth character, and a cluster of several
+//! letters, takes two cells: itself, then `WIDE_TAIL`; one that would start
+//! in the last column wraps first. Writing over or erasing either half
+//! blanks the other. Cells are in the order text is read; the renderer puts
+//! a line in the order it is seen.
 //!
 //! Supported:
 //! - C0: BS, HT, LF, VT, FF, CR, ESC (BEL and the rest are ignored).
@@ -34,6 +34,7 @@
 mod unicode_width;
 #[cfg(not(test))]
 use crate::unicode_width;
+use wolfos_model::unicode_text;
 
 /// The second cell of a wide character. Input never holds it: U+FFFF, a
 /// noncharacter, is printed as U+FFFD.
@@ -50,9 +51,16 @@ pub const INVERSE: u8 = 4;
 pub const DEFAULT_FG: u8 = 7;
 pub const DEFAULT_BG: u8 = 0;
 
-/// 21 bits for the Unicode scalar, 4 + 4 for palette indices and 3
-/// for attributes. Keeping the original four-byte footprint matters for
-/// the 100x40 desktop grid on the guarded BSP stack.
+/// Clusters that are more than one character: how many different ones a
+/// terminal shows at once at most, and how many characters of each it keeps.
+pub const CLUSTERS: usize = 512;
+pub const CLUSTER: usize = unicode_text::CLUSTER;
+/// What a cell with cluster 0 holds, beyond every scalar.
+const FIRST_CLUSTER: u32 = 0x11_0000;
+
+/// 21 bits for the Unicode scalar or the cluster, 4 + 4 for palette indices and 3
+/// for attributes, all relative to a blank cell, which is zero: a large
+/// grid of blanks takes no room in the kernel's file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell(u32);
 
@@ -60,79 +68,67 @@ const SCALAR_MASK: u32 = 0x1f_ffff;
 const FG_SHIFT: u32 = 21;
 const BG_SHIFT: u32 = 25;
 const ATTR_SHIFT: u32 = 29;
+const BLANK_BITS: u32 = ' ' as u32 | (DEFAULT_FG as u32) << FG_SHIFT | (DEFAULT_BG as u32) << BG_SHIFT;
 
 impl Cell {
     const fn new(ch: char, fg: u8, bg: u8, attrs: u8) -> Self {
-        Self((ch as u32) | ((fg as u32 & 15) << FG_SHIFT)
-            | ((bg as u32 & 15) << BG_SHIFT) | ((attrs as u32 & 7) << ATTR_SHIFT))
+        Self(((ch as u32) | ((fg as u32 & 15) << FG_SHIFT)
+            | ((bg as u32 & 15) << BG_SHIFT) | ((attrs as u32 & 7) << ATTR_SHIFT)) ^ BLANK_BITS)
     }
 
-    /// The actual decoded scalar, regardless of the available font.
+    const fn bits(self) -> u32 {
+        self.0 ^ BLANK_BITS
+    }
+
+    /// The actual decoded scalar, regardless of the available font. A
+    /// cluster's characters are [`Terminal::cluster`]'s to tell.
     pub fn ch(self) -> char {
-        char::from_u32(self.0 & SCALAR_MASK).unwrap_or('\u{fffd}')
+        char::from_u32(self.bits() & SCALAR_MASK).unwrap_or('\u{fffd}')
+    }
+
+    fn cluster(self) -> Option<usize> {
+        (self.bits() & SCALAR_MASK).checked_sub(FIRST_CLUSTER).map(|n| n as usize).filter(|&n| n < CLUSTERS)
+    }
+
+    fn with_cluster(self, n: usize) -> Self {
+        Self(((self.bits() & !SCALAR_MASK) | (FIRST_CLUSTER + n as u32)) ^ BLANK_BITS)
     }
 
     pub const fn fg(self) -> u8 {
-        ((self.0 >> FG_SHIFT) & 15) as u8
+        ((self.bits() >> FG_SHIFT) & 15) as u8
     }
 
     pub const fn bg(self) -> u8 {
-        ((self.0 >> BG_SHIFT) & 15) as u8
+        ((self.bits() >> BG_SHIFT) & 15) as u8
     }
 
     pub const fn attrs(self) -> u8 {
-        (self.0 >> ATTR_SHIFT) as u8
+        (self.bits() >> ATTR_SHIFT) as u8
     }
 
     fn with_char(self, ch: char) -> Self {
-        Self((self.0 & !SCALAR_MASK) | ch as u32)
+        Self(((self.bits() & !SCALAR_MASK) | ch as u32) ^ BLANK_BITS)
     }
 
     fn with_fg(self, fg: u8) -> Self {
-        Self((self.0 & !(15 << FG_SHIFT)) | (u32::from(fg & 15) << FG_SHIFT))
+        Self(((self.bits() & !(15 << FG_SHIFT)) | (u32::from(fg & 15) << FG_SHIFT)) ^ BLANK_BITS)
     }
 
     fn with_bg(self, bg: u8) -> Self {
-        Self((self.0 & !(15 << BG_SHIFT)) | (u32::from(bg & 15) << BG_SHIFT))
+        Self(((self.bits() & !(15 << BG_SHIFT)) | (u32::from(bg & 15) << BG_SHIFT)) ^ BLANK_BITS)
     }
 
     fn with_attrs(self, attrs: u8) -> Self {
-        Self((self.0 & !(7 << ATTR_SHIFT)) | (u32::from(attrs & 7) << ATTR_SHIFT))
+        Self(((self.bits() & !(7 << ATTR_SHIFT)) | (u32::from(attrs & 7) << ATTR_SHIFT)) ^ BLANK_BITS)
     }
 }
 
 pub const BLANK: Cell = Cell::new(' ', DEFAULT_FG, DEFAULT_BG, 0);
-const _: () = assert!(core::mem::size_of::<Cell>() == 4);
+const _: () = assert!(core::mem::size_of::<Cell>() == 4 && BLANK.0 == 0);
 
-/// Canonical compositions (Unicode NFC) of a letter and one mark, for the
-/// marks Latin, Turkish and Greek text use: each mark with pairs of base
-/// and composed letter.
-const COMPOSE: [(char, &str); 13] = [
-    ('\u{0300}', "aàeèiìoòuùyỳAÀEÈIÌOÒUÙYỲnǹNǸwẁWẀ"),
-    ('\u{0301}', "aáeéiíoóuúyýAÁEÉIÍOÓUÚYÝcćCĆnńNŃsśSŚgǵGǴzźZŹrŕRŔlĺLĹkḱKḰwẃWẂαάεέηήιίοόυύωώΑΆΕΈΗΉΙΊΟΌΥΎΩΏ"),
-    ('\u{0302}', "aâeêiîoôuûyŷAÂEÊIÎOÔUÛYŶcĉCĈsŝSŜgĝGĜzẑZẐhĥHĤjĵJĴwŵWŴ"),
-    ('\u{0303}', "aãeẽiĩoõuũyỹAÃEẼIĨOÕUŨYỸnñNÑ"),
-    ('\u{0308}', "aäeëiïoöuüyÿAÄEËIÏOÖUÜYŸtẗhḧHḦwẅWẄιϊυϋΙΪΥΫ"),
-    ('\u{030a}', "aåuůyẙAÅUŮwẘ"),
-    ('\u{0327}', "eȩEȨcçCÇnņNŅsşSŞgģGĢrŗRŖlļLĻtţTŢdḑDḐkķKĶhḩHḨ"),
-    ('\u{0306}', "aăeĕiĭoŏuŭAĂEĔIĬOŎUŬgğGĞ"),
-    ('\u{030c}', "aǎeěiǐoǒuǔAǍEĚIǏOǑUǓcčCČnňNŇsšSŠgǧGǦzžZŽrřRŘlľLĽtťTŤdďDĎkǩKǨhȟHȞjǰ"),
-    ('\u{0307}', "aȧeėoȯyẏAȦEĖIİOȮYẎcċCĊnṅNṄsṡSṠgġGĠzżZŻrṙRṘtṫTṪdḋDḊhḣHḢwẇWẆ"),
-    ('\u{0304}', "aāeēiīoōuūyȳAĀEĒIĪOŌUŪYȲgḡGḠ"),
-    ('\u{030b}', "oőuűOŐUŰ"),
-    ('\u{0328}', "aąeęiįoǫuųAĄEĘIĮOǪUŲ"),
-];
-
-/// The precomposed letter for `base` followed by `mark`, if Unicode has one.
-pub fn compose(base: char, mark: char) -> Option<char> {
-    let (_, pairs) = COMPOSE.iter().find(|(m, _)| *m == mark)?;
-    let mut chars = pairs.chars();
-    while let (Some(b), Some(c)) = (chars.next(), chars.next()) {
-        if b == base {
-            return Some(c);
-        }
-    }
-    None
+/// The characters of an entry of the table.
+fn characters(entry: &[u32; CLUSTER]) -> impl Iterator<Item = char> {
+    entry.iter().take_while(|&&ch| ch != 0).filter_map(|&ch| char::from_u32(ch))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +151,41 @@ struct Cursor {
     pending_wrap: bool,
 }
 
-pub struct Terminal<const COLS: usize, const ROWS: usize> {
+/// A set of a grid's rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rows([u64; Rows::MOST / 64]);
+
+impl Rows {
+    /// The most rows a grid has.
+    pub const MOST: usize = 576;
+    pub const NONE: Self = Self([0; Self::MOST / 64]);
+
+    pub fn add(&mut self, row: usize) {
+        self.0[row / 64] |= 1 << (row % 64);
+    }
+
+    #[cfg(test)]
+    pub fn of(rows: &[usize]) -> Self {
+        rows.iter().fold(Self::NONE, |mut all, &row| { all.add(row); all })
+    }
+
+    #[cfg(not(wolfos_desktop))]
+    pub fn has(&self, row: usize) -> bool {
+        self.0[row / 64] & 1 << (row % 64) != 0
+    }
+
+    /// The first and the last of them.
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+    pub fn ends(&self) -> Option<(usize, usize)> {
+        let first = self.0.iter().position(|&word| word != 0)?;
+        let last = self.0.iter().rposition(|&word| word != 0)?;
+        Some((first * 64 + self.0[first].trailing_zeros() as usize, last * 64 + 63 - self.0[last].leading_zeros() as usize))
+    }
+}
+
+/// `NAMES` is how many different clusters of several characters it shows at
+/// once, at most [`CLUSTERS`].
+pub struct Terminal<const COLS: usize, const ROWS: usize, const NAMES: usize = CLUSTERS> {
     cells: [[Cell; COLS]; ROWS],
     /// The grid in use: at most `COLS` x `ROWS`, changed by `resize`.
     cols: usize,
@@ -178,7 +208,11 @@ pub struct Terminal<const COLS: usize, const ROWS: usize> {
     utf8_value: u32,
     utf8_len: u8,
     /// One bit per row that changed since `take_dirty`.
-    dirty: u128,
+    dirty: Rows,
+    /// The clusters cells name: their characters, zero after the last.
+    clusters: [[u32; CLUSTER]; NAMES],
+    /// How many of them were used, from the first.
+    named: usize,
 }
 
 /// The ISO-8859-9 (Latin-5) byte for a printable code point: ASCII, and
@@ -198,14 +232,14 @@ pub fn latin5(code_point: u32) -> Option<u8> {
     }
 }
 
-impl<const COLS: usize, const ROWS: usize> Default for Terminal<COLS, ROWS> {
+impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Default for Terminal<COLS, ROWS, NAMES> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
-    const VALID: () = assert!(COLS >= 2 && COLS <= 1024 && ROWS >= 2 && ROWS <= 128);
+impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, ROWS, NAMES> {
+    const VALID: () = assert!(COLS >= 2 && COLS <= 2048 && ROWS >= 2 && ROWS <= Rows::MOST && NAMES <= CLUSTERS);
 
     pub const fn new() -> Self {
         let () = Self::VALID;
@@ -233,14 +267,55 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             utf8_value: 0,
             utf8_len: 0,
             dirty: Self::all_rows(ROWS),
+            clusters: [[0; CLUSTER]; NAMES],
+            named: 0,
         }
     }
 
-    const fn all_rows(rows: usize) -> u128 {
-        if rows == 128 {
-            u128::MAX
-        } else {
-            (1u128 << rows) - 1
+    const fn all_rows(rows: usize) -> Rows {
+        let mut all = Rows::NONE;
+        let mut row = 0;
+        while row < rows {
+            all.0[row / 64] |= 1 << (row % 64);
+            row += 1;
+        }
+        all
+    }
+
+    /// A new terminal in place: a large grid would not fit on the stack.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let () = Self::VALID;
+        // Taken apart, so that a field added later can't be forgotten here.
+        let Terminal::<2, 2> {
+            cells: _, cols: _, rows: _, top: _, bottom: _, dirty: _, clusters: _, named: _,
+            cursor, saved, cursor_visible, application_cursor, state, params, count, private,
+            utf8_left, utf8_value, utf8_len,
+        } = Terminal::<2, 2>::new();
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` is valid for writes and each field is written once;
+        // a zero cell is `BLANK`. All fields are then initialised.
+        unsafe {
+            (&raw mut (*p).cells).write_bytes(0, 1);
+            (&raw mut (*p).clusters).write_bytes(0, 1);
+            (&raw mut (*p).named).write(0);
+            (&raw mut (*p).cols).write(COLS);
+            (&raw mut (*p).rows).write(ROWS);
+            (&raw mut (*p).top).write(0);
+            (&raw mut (*p).bottom).write(ROWS - 1);
+            (&raw mut (*p).dirty).write(Self::all_rows(ROWS));
+            (&raw mut (*p).cursor).write(cursor);
+            (&raw mut (*p).saved).write(saved);
+            (&raw mut (*p).cursor_visible).write(cursor_visible);
+            (&raw mut (*p).application_cursor).write(application_cursor);
+            (&raw mut (*p).state).write(state);
+            (&raw mut (*p).params).write(params);
+            (&raw mut (*p).count).write(count);
+            (&raw mut (*p).private).write(private);
+            (&raw mut (*p).utf8_left).write(utf8_left);
+            (&raw mut (*p).utf8_value).write(utf8_value);
+            (&raw mut (*p).utf8_len).write(utf8_len);
+            slot.assume_init_mut()
         }
     }
 
@@ -248,10 +323,12 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     /// grid in use. In place, because a whole new terminal would be built
     /// on the stack first, and the desktop's is tens of KiB.
     pub fn reset(&mut self) {
-        let rows = self.rows;
-        for line in self.cells.iter_mut() {
-            line.fill(BLANK);
+        let (cols, rows) = (self.cols, self.rows);
+        // Everything outside the grid is blank already.
+        for line in &mut self.cells[..rows] {
+            line[..cols].fill(BLANK);
         }
+        self.named = 0;
         let cursor = Cursor {
             row: 0,
             col: 0,
@@ -298,9 +375,10 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         }
         // Everything outside both the old and the new grid is blank.
         let (keep_cols, keep_rows) = (cols.min(self.cols), rows.min(self.rows));
-        for (r, line) in self.cells.iter_mut().enumerate() {
+        let (used_cols, used_rows) = (cols.max(self.cols), rows.max(self.rows));
+        for (r, line) in self.cells[..used_rows].iter_mut().enumerate() {
             let from = if r < keep_rows { keep_cols } else { 0 };
-            line[from..].fill(BLANK);
+            line[from..used_cols].fill(BLANK);
         }
         (self.cols, self.rows) = (cols, rows);
         (self.top, self.bottom) = (0, rows - 1);
@@ -350,12 +428,12 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     }
 
     /// Rows changed since the last call, one bit per row.
-    pub fn take_dirty(&mut self) -> u128 {
+    pub fn take_dirty(&mut self) -> Rows {
         core::mem::take(&mut self.dirty)
     }
 
     fn touch(&mut self, row: usize) {
-        self.dirty |= 1 << row;
+        self.dirty.add(row);
     }
 
     fn touch_rows(&mut self, from: usize, to: usize) {
@@ -448,9 +526,13 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 
     fn print(&mut self, ch: char) {
         let ch = if ch == WIDE_TAIL { '\u{fffd}' } else { ch };
-        let width = unicode_width::width(ch);
+        if unicode_text::may_join(ch) && self.join(ch) {
+            return;
+        }
+        let width = unicode_text::width(ch);
         if width == 0 {
-            return self.combine(ch);
+            // A mark with nothing before it, or one that shows nothing.
+            return;
         }
         if self.cursor.pending_wrap {
             self.cursor.col = 0;
@@ -506,8 +588,12 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         let line = &mut self.cells[row];
         for col in 0..cols {
             let tail = line[col].ch() == WIDE_TAIL;
-            let led = col > 0 && unicode_width::is_wide(line[col - 1].ch());
-            let wide = unicode_width::is_wide(line[col].ch());
+            let is_wide = |cell: Cell| match cell.cluster() {
+                Some(n) => unicode_text::cluster_width(characters(&self.clusters[n])) == 2,
+                None => unicode_width::is_wide(cell.ch()),
+            };
+            let led = col > 0 && is_wide(line[col - 1]);
+            let wide = is_wide(line[col]);
             let followed = col + 1 < cols && line[col + 1].ch() == WIDE_TAIL;
             if (tail && !led) || (wide && !followed) {
                 line[col] = line[col].with_char(' ');
@@ -515,19 +601,122 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         }
     }
 
-    /// A combining mark: join the character just written, if any.
-    fn combine(&mut self, mark: char) {
+    /// The characters of a cell's cluster; for any other cell, its one.
+    pub fn cluster(&self, cell: Cell, out: &mut [char; CLUSTER]) -> usize {
+        let Some(n) = cell.cluster() else {
+            out[0] = cell.ch();
+            return 1;
+        };
+        let mut count = 0;
+        for (out, ch) in out.iter_mut().zip(characters(&self.clusters[n])) {
+            *out = ch;
+            count += 1;
+        }
+        count
+    }
+
+    /// Whether a cell holds more than one character.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn is_cluster(&self, cell: Cell) -> bool {
+        cell.cluster().is_some()
+    }
+
+    /// Make `ch` part of the cluster just written, if it belongs to that.
+    fn join(&mut self, ch: char) -> bool {
         let Cursor { row, col, pending_wrap, .. } = self.cursor;
         // After the last column the character just written is under the
         // cursor; otherwise it is left of it.
-        let col = if pending_wrap { col } else { match col.checked_sub(1) { Some(c) => c, None => return } };
+        let last = if pending_wrap { col } else { match col.checked_sub(1) { Some(c) => c, None => return false } };
         // The second half of a wide character: the mark joins the first.
-        let col = if self.cells[row][col].ch() == WIDE_TAIL { col.saturating_sub(1) } else { col };
-        let cell = self.cells[row][col];
-        if let Some(composed) = compose(cell.ch(), mark) {
-            self.cells[row][col] = cell.with_char(composed);
-            self.touch(row);
+        let wide = self.cells[row][last].ch() == WIDE_TAIL && self.cells[row][last].cluster().is_none();
+        let first = if wide { last.saturating_sub(1) } else { last };
+        let cell = self.cells[row][first];
+        let mut all = ['\0'; CLUSTER];
+        let count = self.cluster(cell, &mut all);
+        let mut clusters = unicode_text::Clusters::new();
+        for &before in &all[..count] {
+            clusters.begins(before);
         }
+        if clusters.begins(ch) {
+            return false;
+        }
+        if count == CLUSTER {
+            return true;
+        }
+        let composed = if count == 1 { unicode_text::compose(all[0], ch) } else { None };
+        all[count] = ch;
+        let cell = match composed {
+            Some(composed) => cell.with_char(composed),
+            None => match self.name(&all[..=count]) {
+                Some(n) => cell.with_cluster(n),
+                None => return true,
+            },
+        };
+        self.cells[row][first] = cell;
+        self.touch(row);
+        // One more letter may take a second cell.
+        let width = composed.map_or_else(|| unicode_text::cluster_width(all[..=count].iter().copied()), unicode_text::width);
+        if width == 2 && !wide {
+            if first + 1 == self.cols {
+                // It goes to the next line, as a wide character does.
+                self.cells[row][first] = self.cursor.pen.with_char(' ');
+                self.cursor.col = 0;
+                self.line_feed();
+                let row = self.cursor.row;
+                self.unpair(row, 0);
+                self.unpair(row, 1);
+                self.cells[row][0] = cell;
+                self.cells[row][1] = cell.with_char(WIDE_TAIL);
+                self.touch(row);
+                self.after(1);
+            } else {
+                self.unpair(row, first + 1);
+                self.cells[row][first + 1] = cell.with_char(WIDE_TAIL);
+                self.after(first + 1);
+            }
+        }
+        true
+    }
+
+    /// Put the cursor after a character whose last cell is `col`.
+    fn after(&mut self, col: usize) {
+        self.cursor.pending_wrap = col + 1 == self.cols;
+        self.cursor.col = (col + 1).min(self.cols - 1);
+    }
+
+    /// The table's entry for a cluster; None if every entry shows somewhere.
+    fn name(&mut self, all: &[char]) -> Option<usize> {
+        let mut entry = [0; CLUSTER];
+        for (to, &ch) in entry.iter_mut().zip(all) {
+            *to = ch as u32;
+        }
+        if let Some(n) = self.clusters[..self.named].iter().position(|had| *had == entry) {
+            return Some(n);
+        }
+        let n = if self.named < NAMES { self.named } else {
+            // Free those no cell names any more; their places are used again.
+            let mut used = [0u64; CLUSTERS.div_ceil(64)];
+            for line in &self.cells[..self.rows] {
+                for n in line[..self.cols].iter().filter_map(|cell| cell.cluster()) {
+                    used[n / 64] |= 1 << (n % 64);
+                }
+            }
+            for n in [self.cursor.pen, self.saved.pen].iter().filter_map(|cell| cell.cluster()) {
+                used[n / 64] |= 1 << (n % 64);
+            }
+            let mut free = None;
+            for (n, had) in self.clusters.iter_mut().enumerate() {
+                if used[n / 64] & 1 << (n % 64) == 0 {
+                    // No cluster is empty, so this matches none.
+                    *had = [0; CLUSTER];
+                    free = free.or(Some(n));
+                }
+            }
+            free?
+        };
+        self.clusters[n] = entry;
+        self.named = self.named.max(n + 1);
+        Some(n)
     }
 
     fn control(&mut self, byte: u8) {
@@ -814,6 +1003,44 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_terminal_built_in_place_is_a_new_one() {
+        let mut slot = Box::<Terminal<9, 4>>::new_uninit();
+        // Not zeros, so that a field left out would show.
+        // SAFETY: any bytes may stand in a `MaybeUninit`.
+        unsafe { slot.as_mut_ptr().write_bytes(0xa5, 1) };
+        let placed = Terminal::place(&mut slot);
+        let mut new = Terminal::<9, 4>::new();
+        for bytes in [&b""[..], b"ab\x1b[7mc\r\n\x1b[2;3r\xc5\x9f", b"1\r\n2\r\n3\r\n4"] {
+            placed.feed(bytes);
+            new.feed(bytes);
+            assert_eq!(placed.take_dirty(), new.take_dirty());
+            assert_eq!((placed.size(), placed.cursor()), (new.size(), new.cursor()));
+            for (row, col) in (0..4).flat_map(|row| (0..9).map(move |col| (row, col))) {
+                assert_eq!(placed.cell(row, col), new.cell(row, col));
+            }
+        }
+        placed.reset();
+        assert_eq!(placed.take_dirty(), Rows::of(&[0, 1, 2, 3]));
+    }
+
+    fn bits(rows: Rows) -> u32 {
+        assert!(rows.0[1..].iter().all(|&word| word == 0));
+        rows.0[0] as u32
+    }
+
+    #[test]
+    fn a_set_of_rows_knows_its_ends() {
+        let mut rows = Rows::NONE;
+        assert_eq!(rows.ends(), None);
+        for row in [70, 3, 575, 64] {
+            rows.add(row);
+        }
+        assert_eq!(rows.ends(), Some((3, 575)));
+        assert!(rows.has(64) && rows.has(575) && !rows.has(65));
+    }
+
+
     type T = Terminal<10, 4>;
 
     fn rows<const C: usize, const R: usize>(t: &Terminal<C, R>) -> Vec<String> {
@@ -860,7 +1087,7 @@ mod tests {
         assert!(t.resize(4, 2));
         assert_eq!(t.size(), (4, 2));
         assert_eq!(t.cursor(), (1, 2));
-        assert_eq!(t.take_dirty(), 0b11);
+        assert_eq!(bits(t.take_dirty()), 0b11);
         assert_eq!(rows(&t), ["cd        ", "ef        ", "          ", "          "]);
         // Text now wraps and scrolls inside the smaller grid.
         t.feed(b"gh");
@@ -876,7 +1103,7 @@ mod tests {
         t.feed(b"\x1b[1;1HWXYZ");
         assert!(t.resize(10, 4));
         assert_eq!(rows(&t), ["WXYZ      ", "          ", "          ", "          "]);
-        assert_eq!(t.take_dirty(), 0b1111);
+        assert_eq!(bits(t.take_dirty()), 0b1111);
         // Insert and delete characters stay inside the grid.
         assert!(t.resize(6, 3));
         t.feed(b"\x1b[1;2H\x1b[2@");
@@ -1157,14 +1384,14 @@ mod tests {
     #[test]
     fn only_changed_rows_are_reported() {
         let mut t = T::new();
-        assert_eq!(t.take_dirty(), 0b1111);
-        assert_eq!(t.take_dirty(), 0);
+        assert_eq!(bits(t.take_dirty()), 0b1111);
+        assert_eq!(bits(t.take_dirty()), 0);
         t.feed(b"\x1b[3;1Hx");
-        assert_eq!(t.take_dirty(), 0b0100);
+        assert_eq!(bits(t.take_dirty()), 0b0100);
         t.feed(b"\x1b[H\x1b[5C");
-        assert_eq!(t.take_dirty(), 0, "moving the cursor changes no cell");
+        assert_eq!(bits(t.take_dirty()), 0, "moving the cursor changes no cell");
         t.feed(b"\x1b[4;1H\n");
-        assert_eq!(t.take_dirty(), 0b1111);
+        assert_eq!(bits(t.take_dirty()), 0b1111);
     }
 
     #[test]
@@ -1257,10 +1484,10 @@ mod tests {
         let row: String = (0..5).map(|c| t.cell(0, c).ch()).collect();
         assert_eq!(row, "éğİñå");
         assert_eq!(t.cursor(), (0, 5));
-        // A mark with no precomposed letter is dropped; so is one at the
-        // start of a line; neither takes a cell.
+        // A mark with no precomposed letter stays beside it in the cell; one
+        // at the start of a line is dropped; neither takes a cell.
         t.feed("x\u{301}\r\n\u{308}o\u{308}".as_bytes());
-        assert_eq!(t.cell(0, 5).ch(), 'x');
+        assert_eq!(text(&t, 0, 5), "x\u{301}");
         assert_eq!((t.cell(1, 0).ch(), t.cursor()), ('ö', (1, 1)));
         // In the last column, with the wrap pending, it joins that cell.
         let mut t = Terminal::<3, 2>::new();
@@ -1270,20 +1497,88 @@ mod tests {
         assert_eq!((t.cell(1, 0).ch(), t.cursor()), ('d', (1, 1)));
     }
 
+    /// A cell's characters.
+    fn text<const C: usize, const R: usize>(t: &Terminal<C, R>, row: usize, col: usize) -> String {
+        let mut all = ['\0'; CLUSTER];
+        let count = t.cluster(t.cell(row, col), &mut all);
+        all[..count].iter().collect()
+    }
+
     #[test]
-    fn compositions_follow_unicode() {
-        for (base, mark, composed) in [('s', '\u{327}', 'ş'), ('S', '\u{327}', 'Ş'), ('u', '\u{308}', 'ü'),
-                                       ('c', '\u{30c}', 'č'), ('ο', '\u{301}', 'ό'), ('o', '\u{30b}', 'ő')] {
-            assert_eq!(compose(base, mark), Some(composed));
+    fn clusters_take_one_cell_or_two() {
+        let mut t = Box::new(Terminal::<12, 2>::new());
+        t.feed("नमस्ते שׁ".as_bytes());
+        assert_eq!((text(&t, 0, 0), text(&t, 0, 1), text(&t, 0, 2)), ("न".into(), "म".into(), "स्ते".into()));
+        assert_eq!((t.cell(0, 3).ch(), t.cell(0, 4).ch(), text(&t, 0, 5)), (WIDE_TAIL, ' ', "שׁ".into()));
+        assert_eq!((t.cursor(), t.is_cluster(t.cell(0, 2)), t.is_cluster(t.cell(0, 0))), ((0, 6), true, false));
+        // The cells are the ones the widths say.
+        assert_eq!(unicode_text::text_width("नमस्ते שׁ"), 6);
+        // A family and a flag; the second flag is another cluster.
+        t.feed("\r\n👩\u{200d}👧🇹🇷🇩🇪x".as_bytes());
+        assert_eq!((text(&t, 1, 0), text(&t, 1, 2), text(&t, 1, 4)), ("👩\u{200d}👧".into(), "🇹🇷".into(), "🇩🇪".into()));
+        assert_eq!((t.cell(1, 6).ch(), t.cursor()), ('x', (1, 7)));
+        // Half of one over which something is written goes, as of any wide one.
+        t.feed(b"\x1b[1;4Hz");
+        assert_eq!((t.cell(0, 2).ch(), t.cell(0, 3).ch()), (' ', 'z'));
+        // Direction marks and overrides show nothing and change nothing.
+        t.feed("\x1bca\u{202e}b\u{200f}c".as_bytes());
+        assert_eq!((rows(&t)[0].trim_end(), t.cursor()), ("abc", (0, 3)));
+        // A mark on a blank stays with it; one on nothing goes.
+        t.feed("\r\n\u{301} \u{301}\u{5b8}".as_bytes());
+        assert_eq!((t.cursor(), text(&t, 1, 0)), ((1, 1), " \u{301}\u{5b8}".into()));
+    }
+
+    #[test]
+    fn a_cluster_that_grows_past_the_last_column_wraps_whole() {
+        let mut t = Box::new(Terminal::<4, 2>::new());
+        t.feed("abcक्".as_bytes());
+        assert_eq!((text(&t, 0, 3), t.cursor()), ("क्".into(), (0, 3)));
+        t.feed("ष".as_bytes());
+        assert_eq!((t.cell(0, 3).ch(), text(&t, 1, 0), t.cell(1, 1).ch(), t.cursor()), (' ', "क्ष".into(), WIDE_TAIL, (1, 2)));
+        // To the last column: the wrap is pending, and more joins it.
+        t.feed("क्ष\u{901}".as_bytes());
+        assert_eq!((text(&t, 1, 2), t.cursor()), ("क्ष\u{901}".into(), (1, 3)));
+        t.feed(b"\r\n12345");
+        assert_eq!(t.cell(1, 0).ch(), '5');
+        // A symbol asked for as an emoji grows likewise.
+        t.feed("\x1bcab⚠".as_bytes());
+        assert_eq!((t.cell(0, 2).ch(), t.cursor()), ('⚠', (0, 3)));
+        t.feed("\u{fe0f}".as_bytes());
+        assert_eq!((text(&t, 0, 2), t.cell(0, 3).ch(), t.cursor()), ("⚠\u{fe0f}".into(), WIDE_TAIL, (0, 3)));
+        t.feed("\x1bcabc⚠\u{fe0f}⌚".as_bytes());
+        assert_eq!((t.cell(0, 3).ch(), text(&t, 1, 0), t.cell(1, 2).ch()), (' ', "⚠\u{fe0f}".into(), '⌚'));
+    }
+
+    #[test]
+    fn the_table_of_clusters_is_used_again() {
+        let mut t = Box::new(Terminal::<64, 4>::new());
+        // More different clusters than it has room for, over and over.
+        let letters: Vec<char> = (0x5d0..0x5eb).chain(0x628..0x63b).filter_map(char::from_u32).collect();
+        let mut n = 0;
+        for a in &letters {
+            for mark in ['\u{5b0}', '\u{5b8}', '\u{5bc}', '\u{5c1}', '\u{64b}', '\u{64f}', '\u{651}', '\u{652}'] {
+                for second in ['\u{5b4}', '\u{5b7}', '\u{650}'] {
+                    let cluster: String = [*a, mark, second].iter().collect();
+                    t.feed(cluster.as_bytes());
+                    let (row, col) = t.cursor();
+                    let col = if t.cursor.pending_wrap { col } else { col - 1 };
+                    assert_eq!(text(&t, row, col), cluster);
+                    n += 1;
+                }
+            }
         }
-        assert_eq!(compose('q', '\u{301}'), None);
-        assert_eq!(compose('a', '\u{20d7}'), None);
-        // Every mark takes no cell, and every pair is a base and one
-        // composed scalar.
-        for (mark, pairs) in COMPOSE {
-            assert_eq!(unicode_width::width(mark), 0);
-            assert_eq!(pairs.chars().count() % 2, 0);
+        assert!(n > 2 * CLUSTERS);
+        // With every entry on the screen, a new one is its first letter.
+        let mut t = Box::new(Terminal::<256, 5>::new());
+        for n in 0..CLUSTERS as u32 {
+            t.feed(format!("{}\u{5b8}\u{5b7}", char::from_u32(0x4e00 + n).unwrap()).as_bytes());
         }
+        t.feed("א\u{5b8}".as_bytes());
+        let (row, col) = t.cursor();
+        assert_eq!(text(&t, row, col - 1), "א");
+        // A reset frees them all.
+        t.feed("\x1bcא\u{5b8}".as_bytes());
+        assert_eq!((text(&t, 0, 0), t.named), ("א\u{5b8}".into(), 1));
     }
 
     #[test]
@@ -1317,6 +1612,8 @@ mod tests {
         // A mark after a wide character joins it; U+FFFF is never a tail.
         let mut t = T::new();
         t.feed("か\u{3099}\u{ffff}".as_bytes());
-        assert_eq!((t.cell(0, 0).ch(), t.cell(0, 1).ch(), t.cell(0, 2).ch()), ('か', WIDE_TAIL, '\u{fffd}'));
+        assert_eq!((t.cell(0, 0).ch(), t.cell(0, 1).ch(), t.cell(0, 2).ch()), ('が', WIDE_TAIL, '\u{fffd}'));
+        t.feed("\r漢\u{301}".as_bytes());
+        assert_eq!((text(&t, 0, 0), t.cell(0, 1).ch(), t.cursor()), ("漢\u{301}".into(), WIDE_TAIL, (0, 2)));
     }
 }

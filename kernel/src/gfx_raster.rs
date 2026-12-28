@@ -27,6 +27,7 @@ const ONE: i64 = 1 << SUBPIXEL_BITS;
 const HALF: i64 = ONE / 2;
 /// Largest surface edge and largest vertex distance from the origin, in
 /// pixels. Keeps every edge product inside i64 with room to spare.
+#[cfg(not(wolfos_desktop))]
 pub const MAX_PIXELS: u32 = 1 << 14;
 #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 const MAX_COORD: i32 = (MAX_PIXELS as i32) << SUBPIXEL_BITS;
@@ -100,6 +101,7 @@ pub struct State {
     pub blend: Blend,
 }
 
+#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blend {
     /// The fragment replaces the pixel.
@@ -107,7 +109,7 @@ pub enum Blend {
     /// Premultiplied-alpha "over": `src + dst * (255 - src_alpha) / 255`
     /// per channel, rounded to nearest. A channel that is not premultiplied
     /// (larger than its alpha) saturates at 255. Only the compositor blends.
-    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
     SourceOver,
 }
 
@@ -172,7 +174,6 @@ impl Texture<'_> {
     feature = "qemu-stdvga-compositor-smoke",
     feature = "qemu-stdvga-desktop-terminal-smoke",
     feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
 ))]
 pub fn div255(t: u32) -> u32 {
     let t = t + 128;
@@ -196,7 +197,6 @@ pub fn modulate(a: u32, b: u32) -> u32 {
     feature = "qemu-stdvga-compositor-smoke",
     feature = "qemu-stdvga-desktop-terminal-smoke",
     feature = "usb-desktop-terminal-smoke",
-    wolfos_desktop,
 ))]
 pub fn over(src: u32, dst: u32) -> u32 {
     let keep = 255 - (src >> 24);
@@ -208,6 +208,7 @@ pub fn over(src: u32, dst: u32) -> u32 {
     out
 }
 
+#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidSurface,
@@ -223,7 +224,7 @@ pub enum Error {
     IndexRange,
     /// An image shorter than its size, from the compositor's `blit` or a
     /// textured draw.
-    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
     InvalidTexture,
     /// Fewer texture coordinates than vertices, or one out of range.
     #[cfg(test)]
@@ -242,6 +243,7 @@ pub struct Stats {
     pub written: u64,
 }
 
+#[cfg(not(wolfos_desktop))]
 pub struct Surface<'a> {
     pub width: u32,
     pub height: u32,
@@ -251,6 +253,7 @@ pub struct Surface<'a> {
     pub depth: Option<&'a mut [u16]>,
 }
 
+#[cfg(not(wolfos_desktop))]
 impl Surface<'_> {
     /// The buffers hold the surface.
     fn check_buffers(&self) -> Result<(), Error> {
@@ -301,7 +304,7 @@ impl Surface<'_> {
 }
 
 /// A packed image placed 1:1 on a surface by `blit`.
-#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 #[derive(Clone, Copy, Debug)]
 pub struct Image<'a> {
     pub x: i32,
@@ -315,7 +318,7 @@ pub struct Image<'a> {
 /// return the pixels written. It gives exactly the pixels `draw_textured`
 /// gives for the image's quad with white vertices, without interpolating
 /// a coordinate per pixel, and checks everything before the first write.
-#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 pub fn blit(surface: &mut Surface<'_>, scissor: Rect, blend: Blend, image: &Image<'_>) -> Result<u64, Error> {
     surface.check_buffers()?;
     surface.check_scissor(scissor)?;
@@ -673,7 +676,7 @@ fn raster(
                 let color = shade(*triangle, &fragment, weights, area);
                 surface.color[at] = match state.blend {
                     Blend::Replace => color,
-                    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop))]
+                    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
                     Blend::SourceOver => over(color, surface.color[at]),
                 };
                 stats.written += 1;

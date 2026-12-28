@@ -404,6 +404,7 @@ iso: limine/limine kernel
 	mkdir -p $(OUT)/iso-root-$(FLAVOR)/boot/limine $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT
 	cp $(OUT)/wolfos-kernel-$(FLAVOR) $(OUT)/iso-root-$(FLAVOR)/boot/wolfos-kernel
 	cp boot/limine.conf $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine.conf
+	if grep -q wolf-fonts.ttc $(OUT)/wolfos-kernel-$(FLAVOR); then cat boot/wolf-fonts.ttc boot/NOTICES.txt boot/wolf-words.bin > $(OUT)/iso-root-$(FLAVOR)/boot/wolf-fonts.ttc && cp boot/NOTICES.txt $(OUT)/iso-root-$(FLAVOR)/; fi
 	cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin $(OUT)/iso-root-$(FLAVOR)/boot/limine/
 	cp limine/BOOTX64.EFI $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT/
 	python3 scripts/limine_bios_stages.py limine/limine-bios-hdd.h $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine-bios-hdd.bin
@@ -456,6 +457,8 @@ desktop-session-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_kernel_stack_frames.py
 	# The desktop runs on the 128 KiB boot stack (ADR-0145, ADR-0333).
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_kernel_empty_data.py
+	python3 scripts/kernel_empty_data.py $(OUT)/wolfos-kernel-normal
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_vfs_smoke.py
 	python3 scripts/qemu_desktop_vfs_smoke.py $(OUT)/wolfos-normal.iso
@@ -464,10 +467,10 @@ desktop-session-smoke:
 	python3 scripts/qemu_desktop_clock_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_wolfaudio_desktop_smoke.py $(OUT)/wolfos-normal.iso
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_viewport_smoke.py
-	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 640x480 --scales 75
 	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 800x600
-	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 1920x1080 --scales 100,200
-	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 3840x2160 --scales 200,400
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 1920x1080 --scales 75,100,125,175,200,auto
+	python3 scripts/qemu_desktop_viewport_smoke.py --iso-root $(OUT)/iso-root-normal --resolution 3840x2160 --scales 150,200,250,400
 	# Its size at run time, up to 8K, and a second screen (ADR-0436).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_screens_smoke.py
 	python3 scripts/qemu_desktop_screens_smoke.py $(OUT)/wolfos-normal.iso
@@ -477,6 +480,12 @@ desktop-session-smoke:
 	# A 4 MiB file and more than 128 entries on a disk (ADR-0440).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_storage_smoke.py
 	python3 scripts/qemu_desktop_storage_smoke.py $(OUT)/wolfos-normal.iso
+	# Input methods and layouts, read back from the disk (ADR-0452).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_writing_smoke.py
+	python3 scripts/qemu_desktop_writing_smoke.py $(OUT)/wolfos-normal.iso
+	# Pictures of the desktop, large windows and the calculator (ADR-0444).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_pictures_smoke.py
+	python3 scripts/qemu_desktop_pictures_smoke.py $(OUT)/wolfos-normal.iso
 	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_limine_bios_stages.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py
@@ -510,6 +519,7 @@ desktop-disk-smoke:
 .PHONY: ps2-desktop-terminal-smoke
 ps2-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=ps2-desktop-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-ps2-desktop-terminal --max-kib 32
 	python3 scripts/qemu_desktop_terminal_live_smoke.py $(OUT)/wolfos-ps2-desktop-terminal.iso
 
 .PHONY: ps2-graphics-irq-smoke
@@ -884,11 +894,13 @@ qemu-stdvga-compositor-smoke:
 .PHONY: qemu-stdvga-terminal-smoke
 qemu-stdvga-terminal-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-qemu-stdvga-terminal --max-kib 32
 	python3 scripts/qemu_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-terminal.iso
 
 .PHONY: qemu-stdvga-desktop-terminal-smoke
 qemu-stdvga-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-desktop-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-qemu-stdvga-desktop-terminal --max-kib 32
 	python3 scripts/qemu_desktop_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-desktop-terminal.iso
 
 .PHONY: address-space-retirement-smoke
@@ -1095,11 +1107,13 @@ ahci-wolffs-smoke:
 .PHONY: usb-desktop-terminal-smoke
 usb-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=usb-desktop-terminal
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-usb-desktop-terminal --max-kib 32
 	python3 scripts/qemu_usb_desktop_terminal_smoke.py $(OUT)/wolfos-usb-desktop-terminal.iso
 
 .PHONY: usb-desktop-pointer-smoke
 usb-desktop-pointer-smoke:
 	$(MAKE) iso FLAVOR=usb-desktop-pointer
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-usb-desktop-pointer --max-kib 32
 	python3 scripts/qemu_usb_desktop_pointer_smoke.py $(OUT)/wolfos-usb-desktop-pointer.iso
 
 edu-msi-smoke:
@@ -1449,7 +1463,7 @@ test:
 	rustc --edition=2024 --crate-type lib --crate-name wolfos_model model/src/lib.rs -o $(OUT)/libwolfos_model.rlib
 	rustc --edition=2024 --test kernel/src/boot_slots.rs -o $(OUT)/boot_slots_tests
 	$(OUT)/boot_slots_tests
-	rustc --edition=2024 -O -C debug-assertions=on --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
+	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
 	$(OUT)/wolffs_tests
 	rustc --edition=2024 --test kernel/src/net.rs -o $(OUT)/net_tests
 	$(OUT)/net_tests
@@ -1511,13 +1525,13 @@ test:
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests
 	$(OUT)/prefixed_lines_tests
-	rustc --edition=2024 --test kernel/src/display_scale.rs -o $(OUT)/display_scale_tests
+	rustc --edition=2024 --test model/src/display_scale.rs -o $(OUT)/display_scale_tests
 	$(OUT)/display_scale_tests
-	rustc --edition=2024 --test kernel/src/terminal.rs -o $(OUT)/terminal_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal.rs -o $(OUT)/terminal_tests
 	$(OUT)/terminal_tests
-	rustc --edition=2024 --test kernel/src/terminal_render.rs -o $(OUT)/terminal_render_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_render.rs -o $(OUT)/terminal_render_tests
 	$(OUT)/terminal_render_tests --skip terminal::
-	rustc --edition=2024 --test kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
 	$(OUT)/terminal_keys_tests --skip terminal::
 	rustc --edition=2024 --test kernel/src/qxl_rom_contract.rs -o $(OUT)/qxl_rom_contract_tests
 	$(OUT)/qxl_rom_contract_tests
@@ -1525,19 +1539,19 @@ test:
 	$(OUT)/gpu_sw_queue_contract_tests
 	rustc --edition=2024 --test kernel/src/gfx_raster.rs -o $(OUT)/gfx_raster_tests
 	$(OUT)/gfx_raster_tests
-	rustc --edition=2024 --test kernel/src/compositor.rs -o $(OUT)/compositor_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/compositor.rs -o $(OUT)/compositor_tests
 	$(OUT)/compositor_tests --skip gfx_raster::
-	rustc --edition=2024 --test kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
 	$(OUT)/desktop_input_tests --skip compositor::
-	rustc --edition=2024 --test kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
 	$(OUT)/hid_keymap_tests --skip terminal_keys::
-	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
 	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
 	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render:: --skip desktop_shell:: --skip taskbar:: --skip wolf_settings:: --skip launcher:: --skip wolf_files:: --skip wolf_editor:: --skip app_windows:: --skip wolfgfx::
-	rustc --edition=2024 --test kernel/src/window_frame.rs -o $(OUT)/window_frame_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/window_frame.rs -o $(OUT)/window_frame_tests
 	$(OUT)/window_frame_tests --skip terminal_render::
-	rustc --edition=2024 --test kernel/src/taskbar.rs -o $(OUT)/taskbar_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/taskbar.rs -o $(OUT)/taskbar_tests
 	$(OUT)/taskbar_tests --skip window_frame::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_settings.rs -o $(OUT)/wolf_settings_tests
 	$(OUT)/wolf_settings_tests
@@ -1545,7 +1559,7 @@ test:
 	$(OUT)/launcher_tests
 	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
 	$(OUT)/wolf_files_tests --skip wolffs::
-	rustc --edition=2024 --test kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
 	$(OUT)/wolf_editor_tests --skip unicode_width::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
 	$(OUT)/desktop_shell_tests --skip unicode_width::
@@ -1553,7 +1567,9 @@ test:
 	$(OUT)/smp_balance_tests
 	rustc --edition=2024 --test kernel/src/ata_pio.rs -o $(OUT)/ata_pio_tests
 	$(OUT)/ata_pio_tests
-	rustc --edition=2024 --test kernel/src/desktop_cursor.rs -o $(OUT)/desktop_cursor_tests
+	rustc --edition=2024 --test kernel/src/patience.rs -o $(OUT)/patience_tests
+	$(OUT)/patience_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_cursor.rs -o $(OUT)/desktop_cursor_tests
 	$(OUT)/desktop_cursor_tests
 	rustc --edition=2024 --test kernel/src/ps2_mouse.rs -o $(OUT)/ps2_mouse_tests
 	$(OUT)/ps2_mouse_tests
@@ -1809,7 +1825,7 @@ test:
 	$(OUT)/user_args_tests
 	rustc --edition=2024 --test kernel/src/run_queue.rs -o $(OUT)/run_queue_tests
 	$(OUT)/run_queue_tests
-	rustc --edition=2024 --test kernel/src/wolfgfx.rs -o $(OUT)/wolfgfx_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolfgfx.rs -o $(OUT)/wolfgfx_tests
 	$(OUT)/wolfgfx_tests --skip terminal_render::
 	rustc --edition=2024 --test kernel/src/app_windows.rs -o $(OUT)/app_windows_tests
 	$(OUT)/app_windows_tests

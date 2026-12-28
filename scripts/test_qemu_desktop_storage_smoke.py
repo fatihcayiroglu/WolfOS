@@ -1,6 +1,6 @@
 import unittest
 
-from qemu_desktop_storage_smoke import FILES, KIB, ON_DISK, first, second
+from qemu_desktop_storage_smoke import CHANGES, FILES, KIB, ON_DISK, first, second
 
 END = "WOLFOS_APP_EXIT name=disktest pid=1 exit=0 cpl3=1 own_cr3=1 pmm_no_leak=1"
 
@@ -22,7 +22,9 @@ def log_first():
 
 def log_second():
     return (["WOLFOS_SYSTEM_DISK active=a previous=0 started_from=a", files("disk", ON_DISK)]
-            + commands("run") + [END] + commands("disk_check", "poweroff"))
+            + commands("run") + [END] + commands("run")
+            + [f"WOLFOS_APP_CHANGED pid=2 did={did} path=data/disktest/{path}" for did, path in CHANGES]
+            + [END] + commands("disk_check", "poweroff"))
 
 
 class StorageSmokeTest(unittest.TestCase):

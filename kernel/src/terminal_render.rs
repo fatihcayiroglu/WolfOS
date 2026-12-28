@@ -15,7 +15,7 @@ pub mod terminal;
 #[cfg(not(test))]
 use crate::terminal;
 
-use terminal::{BOLD, Cell, INVERSE, Terminal, UNDERLINE};
+use terminal::{BOLD, Cell, INVERSE, Rows, Terminal, UNDERLINE};
 
 pub const GLYPH_COLS: usize = 5;
 pub const GLYPH_ROWS: usize = 9;
@@ -188,9 +188,16 @@ const fn seven(rows: [u8; 7]) -> [u8; GLYPH_ROWS] {
     [rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6], 0, 0]
 }
 
+/// What shows for a character no font has: an empty box, which no character
+/// a person types looks like.
+pub const MISSING: [u8; GLYPH_ROWS] = seven([31, 17, 17, 17, 17, 17, 31]);
+/// U+FFFD, which stands for text that is not text: a crossed box.
+pub const BROKEN: [u8; GLYPH_ROWS] = seven([31, 17, 27, 21, 27, 17, 31]);
+
 /// A compact, original WolfOS bitmap extension. Identical letter shapes
 /// reuse the existing ASCII design rather than changing the scalar stored
-/// by the terminal. Unsupported scripts use the existing question mark.
+/// by the terminal. A character without a design here shows as
+/// [`MISSING`], one that could not be decoded as [`BROKEN`].
 pub fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
     if let Some(byte) = terminal::latin5(ch as u32) {
         let rows = glyph(byte);
@@ -388,10 +395,12 @@ pub fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
         '↓' => [4,4,4,21,14,4,0],
         '✓' => [0,0,1,2,20,8,0],
         '…' => [0,0,0,0,0,0,21],
-        _ => return *glyph(b'?'),
+        '\u{fffd}' => return BROKEN,
+        _ => return MISSING,
     })
 }
 
+#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The buffer is smaller than its geometry, or the pitch is short.
@@ -400,6 +409,7 @@ pub enum Error {
     TooSmall,
 }
 
+#[cfg(not(wolfos_desktop))]
 pub struct Target<'a> {
     pub width: usize,
     pub height: usize,
@@ -408,9 +418,10 @@ pub struct Target<'a> {
     pub pixels: &'a mut [u32],
 }
 
+#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
-    pub rows: u128,
+    pub rows: Rows,
     pub cells: u32,
 }
 
@@ -428,33 +439,49 @@ impl Renderer {
     }
 
     /// Draw every row that changed since the last frame.
-    pub fn frame<const COLS: usize, const ROWS: usize>(
+    #[cfg(not(wolfos_desktop))]
+    pub fn frame<const COLS: usize, const ROWS: usize, const NAMES: usize>(
         &mut self,
-        term: &mut Terminal<COLS, ROWS>,
+        term: &mut Terminal<COLS, ROWS, NAMES>,
         target: &mut Target<'_>,
     ) -> Result<Frame, Error> {
         let (cols, rows_used) = term.size();
         check(cols, rows_used, target)?;
-        let cursor = term.cursor_visible().then(|| term.cursor());
-        let mut rows = term.take_dirty();
-        for (row, _) in [self.drawn_cursor, cursor].into_iter().flatten() {
-            if self.drawn_cursor != cursor {
-                rows |= 1 << row;
-            }
-        }
+        let rows = self.changes(term);
+        let cursor = self.drawn_cursor;
         let mut frame = Frame { rows, cells: 0 };
-        for row in (0..rows_used).filter(|row| rows & (1 << row) != 0) {
+        for row in (0..rows_used).filter(|&row| rows.has(row)) {
             for col in 0..cols {
                 let inverted = cursor == Some((row, col));
                 draw_cell(target, row, col, term.cell(row, col), inverted);
                 frame.cells += 1;
             }
         }
-        self.drawn_cursor = cursor;
         Ok(frame)
+    }
+
+    /// Where the cursor was when the rows were last asked for.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        self.drawn_cursor
+    }
+
+    /// The rows that look different since the last call; they count as
+    /// drawn from now on.
+    pub fn changes<const COLS: usize, const ROWS: usize, const NAMES: usize>(&mut self, term: &mut Terminal<COLS, ROWS, NAMES>) -> Rows {
+        let cursor = term.cursor_visible().then(|| term.cursor());
+        let mut rows = term.take_dirty();
+        if self.drawn_cursor != cursor {
+            for (row, _) in [self.drawn_cursor, cursor].into_iter().flatten() {
+                rows.add(row);
+            }
+        }
+        self.drawn_cursor = cursor;
+        rows
     }
 }
 
+#[cfg(not(wolfos_desktop))]
 fn check(cols: usize, rows: usize, target: &Target<'_>) -> Result<(), Error> {
     let needed = target
         .pitch
@@ -470,18 +497,120 @@ fn check(cols: usize, rows: usize, target: &Target<'_>) -> Result<(), Error> {
 }
 
 /// Foreground and background for a cell.
+#[cfg(any(test, not(wolfos_desktop)))]
 pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
+    colours_on(cell, cursor, PALETTE[0])
+}
+
+/// The same where the first background colour shows as `ground`.
+fn colours_on(cell: Cell, cursor: bool, ground: u32) -> (u32, u32) {
     let mut fg = cell.fg();
     if cell.attrs() & BOLD != 0 && fg < 8 {
         fg += 8;
     }
-    let (mut fg, mut bg) = (PALETTE[usize::from(fg)], PALETTE[usize::from(cell.bg())]);
+    let bg = if cell.bg() == 0 { ground } else { PALETTE[usize::from(cell.bg())] };
+    let (mut fg, mut bg) = (PALETTE[usize::from(fg)], bg);
     if (cell.attrs() & INVERSE != 0) != cursor {
         core::mem::swap(&mut fg, &mut bg);
     }
     (fg, bg)
 }
 
+/// Draw the cells of `term` that the painter's tile shows, each
+/// `CELL_W` x `CELL_H` units (ADR-0445). At 100% this is what
+/// [`Renderer::frame`] draws, on `ground` where that is black. In high
+/// `contrast` every character is far from its background (ADR-0458).
+#[cfg(any(test, wolfos_desktop))]
+pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
+    term: &Terminal<COLS, ROWS, NAMES>,
+    cursor: Option<(usize, usize)>,
+    (ground, contrast): (u32, bool),
+    painter: &mut wolfos_model::paint::Painter<'_, '_>,
+) {
+    let (width, height) = (CELL_W as u32, CELL_H as u32);
+    let (cols, rows) = painter.cells((width, height));
+    let (all_cols, all_rows) = term.size();
+    let cols = cols.start..cols.end.min(all_cols);
+    for row in rows.start..rows.end.min(all_rows) {
+        let look = |col: usize| {
+            let (fg, bg) = colours_on(term.cell(row, col), cursor == Some((row, col)), ground);
+            (if contrast { wolfos_model::ease::readable(fg, bg) } else { fg }, bg)
+        };
+        let y = (row * CELL_H) as i32;
+        // A line with anything the designs here don't have is set as a whole.
+        if (0..all_cols).any(|col| needs_type(term, term.cell(row, col))) && let Some(setter) = painter.take_typesetter() {
+            set_line(term, row, look, setter);
+            setter.draw(painter, 0, y, |painter, x, ch, fg| paint_glyph(painter, x, y, &unicode_glyph(ch), fg));
+            painter.put_typesetter(setter);
+            continue;
+        }
+        // Backgrounds first, in runs of one colour.
+        let mut from = cols.start;
+        while from < cols.end {
+            let (_, bg) = look(from);
+            let to = (from + 1..cols.end).find(|&col| look(col).1 != bg).unwrap_or(cols.end);
+            painter.fill((from * CELL_W) as i32, y, ((to - from) * CELL_W) as u32, height, bg);
+            from = to;
+        }
+        for col in cols.clone() {
+            let cell = term.cell(row, col);
+            let (fg, _) = look(col);
+            let x = (col * CELL_W) as i32;
+            if cell.ch() != ' ' && cell.ch() != terminal::WIDE_TAIL {
+                paint_glyph(painter, x, y, &unicode_glyph(cell.ch()), fg);
+            }
+            if cell.attrs() & UNDERLINE != 0 {
+                painter.fill(x, y + CELL_H as i32 - 1, width, 1, fg);
+            }
+        }
+    }
+}
+
+/// Whether there is a design of a character here.
+#[cfg(any(test, wolfos_desktop))]
+pub fn has_glyph(ch: char) -> bool {
+    unicode_glyph(ch) != MISSING
+}
+
+/// Whether a cell shows as it should only by a font and in its line.
+#[cfg(any(test, wolfos_desktop))]
+fn needs_type<const COLS: usize, const ROWS: usize, const NAMES: usize>(term: &Terminal<COLS, ROWS, NAMES>, cell: Cell) -> bool {
+    let ch = cell.ch();
+    ch > '~' && ch != terminal::WIDE_TAIL && (term.is_cluster(cell) || !has_glyph(ch))
+}
+
+/// Give the clusters of a row to `setter`, in the order they are read.
+#[cfg(any(test, wolfos_desktop))]
+fn set_line<const COLS: usize, const ROWS: usize, const NAMES: usize>(
+    term: &Terminal<COLS, ROWS, NAMES>, row: usize, look: impl Fn(usize) -> (u32, u32), setter: &mut wolfos_model::typeset::Typesetter,
+) {
+    let (cols, _) = term.size();
+    let mut all = ['\0'; terminal::CLUSTER];
+    setter.begin();
+    let mut col = 0;
+    while col < cols {
+        let cell = term.cell(row, col);
+        let count = term.cluster(cell, &mut all);
+        let cells = 1 + usize::from(col + 1 < cols && term.cell(row, col + 1).ch() == terminal::WIDE_TAIL && !term.is_cluster(term.cell(row, col + 1)));
+        let (fg, bg) = look(col);
+        let designed = count == 1 && has_glyph(all[0]);
+        if !setter.push(&all[..count], cells as u8, designed, (fg, bg, cell.attrs() & UNDERLINE != 0)) {
+            break;
+        }
+        col += cells;
+    }
+    setter.arrange();
+}
+
+/// Draw one glyph's strokes in the cell at (`x`, `y`) of the window.
+#[cfg(any(test, wolfos_desktop))]
+pub fn paint_glyph(painter: &mut wolfos_model::paint::Painter<'_, '_>, x: i32, y: i32, rows: &[u8; GLYPH_ROWS], colour: u32) {
+    let rows = rows.map(u16::from);
+    let pattern = wolfos_model::paint::Pattern { rows: &rows, cols: GLYPH_COLS as u8, pitch: (CELL_W as u8, CELL_H as u8) };
+    painter.pattern(x, y, CELL_W as u32, CELL_H as u32, pattern, colour);
+}
+
+#[cfg(not(wolfos_desktop))]
 fn draw_cell(target: &mut Target<'_>, row: usize, col: usize, cell: Cell, cursor: bool) {
     let (fg, bg) = colours(cell, cursor);
     // A wide character's second cell is drawn blank, in its colours.
@@ -575,6 +704,38 @@ pub mod scene {
 mod tests {
     use super::*;
 
+    /// At 100% a painted terminal is what the renderer draws, pixel for
+    /// pixel, whatever tiles it is painted in.
+    #[test]
+    fn painted_cells_are_the_rendered_ones() {
+        use wolfos_model::{display_viewport::{Area, Viewport}, paint::{self, Glyphs, Map, Painter}};
+        const COLS: usize = 14;
+        const ROWS: usize = 4;
+        let (width, height) = ((COLS * CELL_W) as u32, (ROWS * CELL_H) as u32);
+        let mut term = Terminal::<COLS, ROWS>::new();
+        term.feed("Aa\x1b[7mQg\x1b[m \x1b[4mund\x1b[m\r\n\x1b[1;32mşİ€\x1b[44m xy".as_bytes());
+        let mut renderer = Renderer::new();
+        let mut drawn = vec![0; (width * height) as usize];
+        renderer.frame(&mut term, &mut Target { pixels: &mut drawn, width: width as usize, height: height as usize, pitch: width as usize }).unwrap();
+        assert!(renderer.cursor().is_some());
+        let (mut slots, mut samples, mut pool) = (vec![None; paint::SLOTS], vec![0; paint::SAMPLES], vec![0; paint::POOL]);
+        let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
+        let map = Map::new(Viewport::scaled(640, 480, 100).unwrap(), 0, 0);
+        for (tile_w, tile_h) in [(width, height), (7, 5), (33, 10)] {
+            for (x, y) in (0..height).step_by(tile_h as usize).flat_map(|y| (0..width).step_by(tile_w as usize).map(move |x| (x, y))) {
+                let (w, h) = (tile_w.min(width - x), tile_h.min(height - y));
+                let mut tile = vec![0; (w * h) as usize];
+                let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
+                painter.enter(0, 0, width, height);
+                paint(&term, renderer.cursor(), (PALETTE[0], false), &mut painter);
+                for (row, line) in tile.chunks(w as usize).enumerate() {
+                    let at = (y as usize + row) * width as usize + x as usize;
+                    assert_eq!(line, &drawn[at..at + w as usize], "{x},{y} row {row}");
+                }
+            }
+        }
+    }
+
     const COLS: usize = 8;
     const ROWS: usize = 3;
     const W: usize = COLS * CELL_W + 3;
@@ -613,11 +774,15 @@ mod tests {
     }
 
     fn expected(ch: u8) -> [u8; CELL_H] {
-        let mut out = [0u8; CELL_H];
-        for (o, g) in out.iter_mut().zip(glyph(ch)) {
-            *o = g << 1;
+        expected_rows(glyph(ch))
+    }
+
+    fn expected_rows(glyph: &[u8; GLYPH_ROWS]) -> [u8; CELL_H] {
+        let mut rows = [0; CELL_H];
+        for (out, row) in rows.iter_mut().zip(glyph) {
+            *out = row << 1;
         }
-        out
+        rows
     }
 
     #[test]
@@ -694,14 +859,19 @@ mod tests {
                    абвгдеёжзийклмнопрстуфхцчшщъыьэюяЄєІіЇїҐґЎў€₺←→↑↓✓\
                    ΆΈΉΊΌΎΏάέήίόύώΪΫϊϋΐΰÀÁÄÃÅÈÉËÌÍÏÑÒÓÕÙÚÝŸàáäãåèëìíïñòóõùúýÿÆæŒœØøÐðÞþß".chars() {
             let rows = unicode_glyph(ch);
-            assert_ne!(rows, *glyph(b'?'), "{ch} has no bitmap");
+            assert!(![*glyph(b'?'), MISSING, BROKEN].contains(&rows), "{ch} has no bitmap");
             assert!(rows.iter().all(|&row| row < 32), "{ch} spills out of its cell");
             assert!(rows.iter().any(|&row| row != 0));
         }
         assert_ne!(unicode_glyph('Ω'), unicode_glyph('Ж'));
         assert_ne!(unicode_glyph('я'), unicode_glyph('π'));
-        for ch in ['漢', '😀', '\u{fffd}'] {
-            assert_eq!(unicode_glyph(ch), *glyph(b'?'));
+        for ch in ['漢', '😀'] {
+            assert_eq!(unicode_glyph(ch), MISSING);
+        }
+        assert_eq!(unicode_glyph('\u{fffd}'), BROKEN);
+        // Nothing a person types looks like either of them.
+        for ch in (' '..='~').chain("αωАяéİş".chars()) {
+            assert!(![MISSING, BROKEN].contains(&unicode_glyph(ch)), "{ch}");
         }
     }
 
@@ -731,9 +901,9 @@ mod tests {
         assert_eq!(term.cell(0, 5).ch(), '漢');
         assert_eq!(term.cell(0, 7).ch(), ' ');
         assert_eq!(term.cell(1, 0).ch(), '😀');
-        assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected_rows(&MISSING));
         assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), [0; CELL_H]);
-        assert_eq!(read_cell(&pixels, 1, 0, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 1, 0, PALETTE[7]), expected_rows(&MISSING));
         assert_eq!(read_cell(&pixels, 1, 1, PALETTE[7]), [0; CELL_H]);
     }
 
@@ -748,7 +918,7 @@ mod tests {
         let mut small = Target { width: w, height: h, pitch: w, pixels: &mut pixels };
         let mut r = Renderer::new();
         let frame = r.frame(&mut term, &mut small).unwrap();
-        assert_eq!(frame, Frame { rows: 0b11, cells: 6 });
+        assert_eq!(frame, Frame { rows: Rows::of(&[0, 1]), cells: 6 });
         assert!(pixels[..w * h].iter().all(|p| *p != CANARY));
         assert_eq!(pixels[w * h], CANARY);
         assert_eq!(read_cell_pitch(&pixels, w, 0, 2, PALETTE[7]), expected(b'c'));
@@ -770,7 +940,7 @@ mod tests {
         assert_eq!(
             frame,
             Frame {
-                rows: 0b111,
+                rows: Rows::of(&[0, 1, 2]),
                 cells: (COLS * ROWS) as u32
             }
         );
@@ -813,7 +983,7 @@ mod tests {
 
         term.feed(b"\x1b[3;2H");
         let frame = renderer.frame(&mut term, &mut target(&mut pixels)).unwrap();
-        assert_eq!(frame.rows, 0b101);
+        assert_eq!(frame.rows, Rows::of(&[0, 2]));
         assert_eq!(read_cell(&pixels, 0, 0, PALETTE[7]), [0; CELL_H]);
         assert_eq!(read_cell(&pixels, 2, 1, PALETTE[7]), [0x3f; CELL_H]);
 
@@ -825,7 +995,7 @@ mod tests {
                 .frame(&mut term, &mut target(&mut pixels))
                 .unwrap()
                 .rows,
-            0b100
+            Rows::of(&[2])
         );
         assert_eq!(read_cell(&pixels, 2, 1, PALETTE[7]), expected(b'Z'));
         assert_eq!(&pixels[CELL_H * PITCH..2 * CELL_H * PITCH], &row1[..]);
@@ -926,7 +1096,7 @@ mod tests {
         );
         // Nothing was drawn and the dirty rows are still pending.
         assert!(pixels.iter().all(|p| *p == CANARY));
-        assert_eq!(term.take_dirty(), 0b111);
+        assert_eq!(term.take_dirty(), Rows::of(&[0, 1, 2]));
     }
 
     #[test]
@@ -987,7 +1157,7 @@ mod tests {
 
     #[test]
     fn what_a_german_keyboard_types_has_its_own_glyph() {
-        let unknown = *glyph(b'?');
+        let unknown = MISSING;
         for c in "äöüÄÖÜß§°´²³µ€áéíóúýàèìòùâêîôûÁÉÍÓÚÝÀÈÌÒÙÂÊÎÔÛ^`~{}[]|\\@".chars() {
             assert_ne!(unicode_glyph(c), unknown, "{c} has no glyph");
         }

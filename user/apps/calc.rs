@@ -1,0 +1,183 @@
+//! WolfOS desktop application "calc" (ADR-0444), in Rust: a calculator.
+//!
+//!     calc             a window with keys to click or type
+//!     calc 2*(3+4)     prints the answer
+//!
+//! Enter puts the answer in place of the sum, Backspace takes the last key
+//! back, Escape clears and the close button quits. It exits 0, or 1 if the
+//! sum it was given has no answer.
+#![no_std]
+#![no_main]
+
+#[macro_use]
+extern crate wolfos;
+
+#[path = "../../model/src/calculator.rs"]
+mod calculator;
+
+use calculator::TEXT;
+use wolfos::{Gfx, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_RESIZE, EV_SCALE};
+
+/// The keys, four to a row. C clears, < takes one key back.
+const KEYS: &[u8; 20] = b"C()/789*456-123+0.%=";
+const LONGEST: usize = 64;
+const BACKGROUND: u32 = 0xff1e_2430;
+const DISPLAY: u32 = 0xff11_151d;
+const KEY: u32 = 0xff33_3d50;
+const SIGN: u32 = 0xff3f_4f6e;
+const EQUALS: u32 = 0xffd9_904a;
+const TEXT_COLOUR: u32 = 0xfff0_f0f0;
+const DIM: u32 = 0xff93_a0b8;
+/// One character of the font, and the display's height.
+const CELL: (i32, i32) = (6, 10);
+const TOP: i32 = 76;
+const GAP: i32 = 6;
+
+static mut LIST: Gfx = Gfx::new();
+
+struct Sum {
+    text: [u8; LONGEST],
+    len: usize,
+    /// The sum is an answer: a digit starts a new one.
+    answered: bool,
+}
+
+impl Sum {
+    fn text(&self) -> &str { core::str::from_utf8(&self.text[..self.len]).unwrap_or("") }
+
+    fn key(&mut self, key: u8) {
+        match key {
+            b'C' | b'c' => self.len = 0,
+            b'<' => self.len = self.len.saturating_sub(1),
+            b'=' => {
+                let mut answer = [0; TEXT];
+                if let Ok(value) = calculator::value(&self.text[..self.len]) {
+                    let answer = calculator::write(value, &mut answer).as_bytes();
+                    self.text[..answer.len()].copy_from_slice(answer);
+                    self.len = answer.len();
+                    self.answered = true;
+                }
+                return;
+            }
+            b'0'..=b'9' | b'.' | b',' | b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')' => {
+                if self.answered && matches!(key, b'0'..=b'9' | b'.' | b',' | b'(') {
+                    self.len = 0;
+                }
+                if self.len < LONGEST {
+                    self.text[self.len] = if key == b',' { b'.' } else { key };
+                    self.len += 1;
+                }
+            }
+            _ => return,
+        }
+        self.answered = false;
+    }
+}
+
+/// Key `n`'s place in a window of `size`: x, y, width, height.
+fn place(n: usize, (w, h): (i32, i32)) -> (i32, i32, i32, i32) {
+    let (kw, kh) = ((w - GAP) / 4, (h - TOP - GAP) / 5);
+    let (column, row) = ((n % 4) as i32, (n / 4) as i32);
+    (GAP + column * kw, TOP + GAP + row * kh, (kw - GAP).max(1), (kh - GAP).max(1))
+}
+
+/// `text` from the right end, as much of its end as fits.
+fn right(list: &mut Gfx, text: &str, y: i32, w: i32, scale: i32, colour: u32) {
+    let fits = ((w - 2 * GAP) / (CELL.0 * scale)).max(1) as usize;
+    let text = &text[text.len().saturating_sub(fits)..];
+    let x = w - GAP - text.len() as i32 * CELL.0 * scale;
+    list.text(x as i16, y as i16, colour, scale as u8, text);
+}
+
+fn draw(window: &Window, list: &mut Gfx, sum: &Sum, size: (i32, i32)) -> bool {
+    list.reset().clear(BACKGROUND).rect(0, 0, size.0 as u16, TOP as u16, DISPLAY);
+    right(list, sum.text(), 12, size.0, 2, TEXT_COLOUR);
+    // The answer so far; an unfinished sum has none yet.
+    let mut buffer = [0; TEXT];
+    let answer = match calculator::value(sum.text().as_bytes()) {
+        Ok(value) => calculator::write(value, &mut buffer),
+        Err(calculator::Error::Syntax(at)) if at >= sum.len => "",
+        Err(error) => error.text(),
+    };
+    right(list, answer, 46, size.0, 2, DIM);
+    for (n, key) in KEYS.iter().enumerate() {
+        let (x, y, w, h) = place(n, size);
+        let colour = match key {
+            b'=' => EQUALS,
+            b'0'..=b'9' | b'.' => KEY,
+            _ => SIGN,
+        };
+        let label = core::slice::from_ref(key);
+        list.rect(x as i16, y as i16, w as u16, h as u16, colour);
+        list.text((x + w / 2 - CELL.0) as i16, (y + h / 2 - CELL.1) as i16, TEXT_COLOUR, 2, core::str::from_utf8(label).unwrap_or("?"));
+    }
+    window.draw(list).is_ok()
+}
+
+fn window() -> i32 {
+    let mut size = (232, 330);
+    let Ok(window) = Window::new(size.0 as u32, size.1 as u32, "Calculator") else { return 3 };
+    // SAFETY: the program has one thread; nothing else refers to this.
+    let list = unsafe { &mut *(&raw mut LIST) };
+    let mut sum = Sum { text: [0; LONGEST], len: 0, answered: false };
+    let mut changed = true;
+    loop {
+        if changed && !draw(&window, list, &sum, size) {
+            return 4;
+        }
+        changed = true;
+        match window.event(1000) {
+            Ok(Some(e)) if e.kind == EV_CLOSE => return 0,
+            Ok(Some(e)) if e.kind == EV_SCALE => {}
+            Ok(Some(e)) if e.kind == EV_RESIZE => size = (i32::from(e.x), i32::from(e.y)),
+            Ok(Some(e)) if e.kind == EV_BUTTON && e.down && e.code == 0 => {
+                let (x, y) = (i32::from(e.x), i32::from(e.y));
+                let hit = (0..KEYS.len()).find(|&n| {
+                    let (left, top, w, h) = place(n, size);
+                    (left..left + w).contains(&x) && (top..top + h).contains(&y)
+                });
+                match hit {
+                    Some(n) => sum.key(KEYS[n]),
+                    None => changed = false,
+                }
+            }
+            Ok(Some(e)) if e.kind == EV_KEY && e.down => match e.code {
+                // Enter, Escape and Backspace; then what the key types.
+                0x28 | 0x58 => sum.key(b'='),
+                0x29 => sum.key(b'C'),
+                0x2a => sum.key(b'<'),
+                _ if e.text_len == 1 => sum.key(e.text[0]),
+                _ => changed = false,
+            },
+            Ok(_) => changed = false,
+            Err(_) => return 5,
+        }
+    }
+}
+
+fn main(args: wolfos::Args) -> i32 {
+    if args.len() < 2 {
+        return window();
+    }
+    let mut sum = Sum { text: [0; LONGEST], len: 0, answered: false };
+    for byte in (1..args.len()).flat_map(|n| args.get(n).unwrap_or("?").bytes().chain(*b" ")) {
+        if sum.len == LONGEST {
+            println!("calc: too long");
+            return 1;
+        }
+        sum.text[sum.len] = byte;
+        sum.len += 1;
+    }
+    match calculator::value(sum.text().as_bytes()) {
+        Ok(value) => {
+            println!("{}", calculator::write(value, &mut [0; TEXT]));
+            0
+        }
+        Err(error) => {
+            println!("calc: {}", error.text());
+            1
+        }
+    }
+}
+
+entry!(main);

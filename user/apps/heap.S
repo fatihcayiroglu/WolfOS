@@ -3,9 +3,9 @@
 // It maps four read-write pages and one read-only page, and checks that
 // they are zeroed, usable and kept apart by a guard page; makes the first
 // page read-only, so a READ into it is refused with -EFAULT while one
-// into the next page works; unmaps the four; checks the limits (1024
-// pages a call, 2048 a process, never executable; ADR-0438); reads into
-// 1024 pages across the edge of two page tables; and leaves 1025 pages
+// into the next page works; unmaps the four; checks the limits (4096
+// pages a call, 8192 a process, never executable; ADR-0456); reads into
+// 4096 pages across the edge of two page tables; and leaves 4097 pages
 // for the kernel to take back when it exits. It prints "heap ok" and
 // exits 0, or exits with the step that went wrong.
 //   40 MEM_MAP, 41 MEM_UNMAP, 42 MEM_PROTECT, 6 OPEN, 7 READ, 8 CLOSE,
@@ -93,16 +93,16 @@ _start:
     cmp rax, EINVAL
     jne fail6
 
-    // Limits: 1024 pages a call, 2048 a process, nothing executable.
+    // Limits: 4096 pages a call, 8192 a process, nothing executable.
     mov eax, SYS_MEM_MAP
-    mov edi, 1025
+    mov edi, 4097
     mov esi, PROT_READ | PROT_WRITE
     xor edx, edx
     int 0x80
     cmp rax, EINVAL
     jne fail7
     mov eax, SYS_MEM_MAP
-    mov edi, 1024
+    mov edi, 4096
     mov esi, PROT_READ | PROT_WRITE
     xor edx, edx
     int 0x80
@@ -110,7 +110,7 @@ _start:
     jle fail7
     mov r14, rax
     mov eax, SYS_MEM_MAP
-    mov edi, 1024
+    mov edi, 4096
     mov esi, PROT_READ | PROT_WRITE
     xor edx, edx
     int 0x80
@@ -142,7 +142,7 @@ _start:
     je fail8
     cmp qword ptr [rbx + 8], 0
     je fail8
-    mov qword ptr [r14 + 1024 * 4096 - 8], 1
+    mov qword ptr [r14 + 4096 * 4096 - 8], 1
     mov eax, SYS_CLOSE
     mov rdi, r13
     xor esi, esi
@@ -160,7 +160,7 @@ print:
     inc rbx
     jmp print
 done:
-    // The 1025 pages still mapped go back when it ends.
+    // The 4097 pages still mapped go back when it ends.
     wolf_exit 0
 
 fail1: wolf_exit 1

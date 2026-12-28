@@ -126,7 +126,7 @@ INPUT = re.compile(
 BACKGROUND = (0x1B, 0x24, 0x33)
 ARROW_OUTLINE = (0x00, 0x00, 0x00)
 ARROW_FILL = (0xFF, 0xFF, 0xFF)
-# The status bar is 2 rows of 10-pixel cells, 4 pixels from the top.
+# The status bar is 2 rows of 10-pixel cells, 6 pixels from the top.
 STATUS_Y = 14
 DRAG = (-40, -16)
 # WolfMonitor is dragged by its title bar (ADR-0329).
@@ -149,7 +149,7 @@ GRIP = 5
 BELOW_STATUS = 32
 CELL = (6, 10)
 TERMINAL_GRID = (100, 40)
-MAX_GRID = (133, 52)
+MAX_GRID = (1706, 568)
 # A grip drag of 120 left and 55 up: 20 columns and 5.5 rows fewer.
 GRIP_DRAG = (-120, -55)
 GRIP_GRID = (80, 34)
@@ -227,11 +227,11 @@ PAINT_COMMANDS = (
 # `run heap` (ADR-0350, ADR-0438): MAP, MAP, PROTECT, OPEN, two READs, two
 # UNMAPs, three MAPs, PROTECT, READ, CLOSE, a PUTC per byte of "heap ok\n",
 # EXIT. It leaves 1025 pages mapped; with their three tables and each one's
-# record, 1031 frames go back.
+# record, 4115 frames go back.
 HEAP_COMMAND = ("r", "u", "n", "spc", "h", "e", "a", "p", "ret")
 HEAP_RUN = ("heap", 11, 0, 14 + len("heap ok\n") + 1)
 C_AND_RUST = ("14", "15", "16", "17", "18", "19", "20", "21")
-HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=1031"
+HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=4115"
 # `run pingd &` and `run ping` (ADR-0351). pingd: CREATE, a RECEIVE that
 # waits, SEND, CLOSE, EXIT, plus a RECEIVE for each wait that ran out.
 # ping: CREATE, a LOOKUP (and a SLEEP and LOOKUP more while pingd has no
@@ -563,7 +563,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     ping_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=ping ")]
     if [rows[i] for i in closed] != [PORTS_CLOSED] or closed[0] > ping_exit[0]:
         raise ValueError(f"expected ping's one port closed for it, before its exit, got {[rows[i] for i in closed]}")
-    # Heap frames go back before the exit they belong to: heap's 1031, the
+    # Heap frames go back before the exit they belong to: heap's 4115, the
     # stack every C and Rust program maps (16 pages, a table and its
     # record) and any pages their runtimes mapped.
     exit_at = {m.group(2): i for i, m in ((i, APP_EXIT.fullmatch(row)) for i, row in enumerate(rows)) if m}
@@ -574,8 +574,8 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             if not match or match.group(1) in freed or i > exit_at.get(match.group(1), -1) or int(match.group(2)) < 1:
                 raise ValueError(f"heap frames freed out of place: {row}")
             freed[match.group(1)] = int(match.group(2))
-    if freed.get("11") != 1031 or freed.get("18") != 18 or freed.get("19") != 18:
-        raise ValueError(f"expected heap's 1031 frames and board's and peek's stacks freed, got {freed}")
+    if freed.get("11") != 4115 or freed.get("18") != 18 or freed.get("19") != 18:
+        raise ValueError(f"expected heap's 4115 frames and board's and peek's stacks freed, got {freed}")
     if set(freed) != {"11", *C_AND_RUST} or min(freed.values()) < 18:
         raise ValueError(f"expected frames back from heap and every C and Rust program, got {freed}")
     shared = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SHARED_FREED ")]
@@ -607,7 +607,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             f"spin killed after {exits[3].group(5)} ticks, hello ran again from WolfFS, "
             f"reader read docs/readme.txt and its argument notes/today.txt through file calls, "
             f"note saved data/note/note.txt in its own folder, {windows}, "
-            f"heap mapped, protected and unmapped pages and its last 1031 frames went back, "
+            f"heap mapped, protected and unmapped pages and its last 4115 frames went back, "
             f"ping found pingd's port by name and got its pong, cinfo and ls ran in C, rinfo in Rust, "
             f"plot ran from WolfFS with {leased['17']} frames, every leased frame freed, "
             f"peek (Rust) read board's (C) shared page read-only, was refused write access, and the page went back, "
@@ -693,7 +693,7 @@ def taskbar_point(r: "Ready", index: int) -> tuple[int, int]:
 
 def taskbar_colour(source: str) -> tuple[int, int, int]:
     """The taskbar's own colour, read from the Rust source."""
-    found = re.findall(r"^const BAR: u32 = 0x([0-9a-f_]+);", source, re.MULTILINE)
+    found = re.findall(r"^pub const BAR: u32 = 0x([0-9a-f_]+);", source, re.MULTILINE)
     if len(found) != 1:
         raise ValueError("taskbar colour not published exactly once")
     value = int(found[0].replace("_", ""), 16)
@@ -788,8 +788,8 @@ def check_offline(rows: list[str], adapters: str) -> None:
 
 
 def check_session_viewport(rows: list[str], at: int, r: Ready) -> str:
-    """The full desktop session uses the unscaled, centered viewport.
-    Scaled modes have a separate pixel-exact viewport test."""
+    """The full desktop session fills its screen unscaled. Scaled modes have
+    a viewport test of their own."""
     found = [(i, VIEWPORT.fullmatch(row)) for i, row in enumerate(rows)
              if row.startswith("WOLFOS_DESKTOP_VIEWPORT")]
     if len(found) != 1 or found[0][0] != at + 1 or found[0][1] is None:
@@ -797,9 +797,9 @@ def check_session_viewport(rows: list[str], at: int, r: Ready) -> str:
     lw, lh, fw, fh, x, y, pw, ph, pitch = map(int, found[0][1].groups())
     if ((lw, lh, x, y) != (r.width, r.height, r.x0, r.y0)
             or (pw, ph) != (lw, lh) or min(lw, lh) <= 0
-            or fw < pw or fh < ph or (x, y) != ((fw-pw)//2, (fh-ph)//2)
+            or (fw, fh) != (pw, ph) or (x, y) != (0, 0)
             or pitch < fw*4 or pitch % 4):
-        raise ValueError("desktop session viewport is not the declared centered unscaled mode")
+        raise ValueError("desktop session viewport is not the whole screen, unscaled")
     return rows[at+1]
 
 
@@ -1094,8 +1094,8 @@ def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
     """The arrow at the pointer, the background where the terminal was,
     the taskbar along the desktop's bottom edge."""
     width, height, pixels = ppm(image)
-    if width < r.x0 + r.width or height < r.y0 + r.height:
-        raise ValueError("screendump smaller than the desktop")
+    if (r.x0, r.y0) != (0, 0) or (width, height) != (r.width, r.height):
+        raise ValueError("the screendump size is not the desktop's")
 
     def at(x: int, y: int) -> tuple[int, int, int]:
         i = (y * width + x) * 3
@@ -1117,8 +1117,6 @@ def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
         raise ValueError(f"no taskbar at the desktop's bottom-left corner: {at(r.x0, r.y0 + r.height - 1)}")
     if at(r.x0, r.y0 + r.height - 1 - TASKBAR_H) != BACKGROUND:
         raise ValueError("desktop corner above the taskbar is not the background")
-    if r.x0 > 0 and at(0, 0) != BACKGROUND:
-        raise ValueError("framebuffer around the desktop is not the background")
     # After clear, the prompt and font command are on row zero. The next
     # row begins with ΩЖяπ€; verify all six-by-ten pixels of each glyph,
     # independently of the guest's report and away from the mouse cursor.
@@ -1199,6 +1197,11 @@ class Qmp:
             self.execute("send-key", keys=[{"type": "qcode", "data": part} for part in parts])
 
     def send(self, *events: dict) -> None:
+        motion = [abs(event["data"]["value"]) for event in events if event["type"] == "rel"]
+        if motion and max(motion) > MOST_MOTION:
+            for step in strides(events, MOST_MOTION):
+                self.send(*step)
+            return
         self.execute("input-send-event", events=list(events))
         if any(event["type"] in ("rel", "btn") for event in events):
             # QEMU's PS/2 mouse holds five packets. A motion that does not
@@ -1214,6 +1217,22 @@ def key(name: str, down: bool) -> dict:
 
 def button(down: bool) -> dict:
     return {"type": "btn", "data": {"down": down, "button": "left"}}
+
+
+# A PS/2 packet moves at most 127, and QEMU's mouse holds five packets.
+MOST_MOTION = 500
+
+
+def strides(events: tuple[dict, ...], most: int) -> list[list[dict]]:
+    """A long motion as several, none longer than `most` along an axis."""
+    count = max(-(-abs(event["data"]["value"]) // most) for event in events)
+    steps = []
+    for n in range(count):
+        parts = ((event["data"], event["data"]["value"]) for event in events)
+        # Whole numbers that add up to the motion, whatever its sign.
+        steps.append([{"type": "rel", "data": {**data, "value": value * (n + 1) // count - value * n // count}}
+                      for data, value in parts])
+    return steps
 
 
 def rel(dx: int, dy: int) -> list[dict]:

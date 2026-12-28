@@ -38,6 +38,21 @@ pub fn first_clear_bit(bitmap: &[u8], start: usize, end: usize) -> Option<usize>
     None
 }
 
+/// The lowest of `count` clear bits in a row in `[start, end)`.
+#[cfg(any(test, wolfos_desktop))]
+pub fn first_clear_run(bitmap: &[u8], start: usize, end: usize, count: usize) -> Option<usize> {
+    let mut from = first_clear_bit(bitmap, start, end).filter(|_| count != 0)?;
+    loop {
+        let set = |at: usize| bitmap[at / 8] & 1 << (at % 8) != 0;
+        let past = from.checked_add(count).filter(|&past| past <= end)?;
+        // The last bit that is set decides where a run can begin.
+        match (from..past).rev().find(|&at| set(at)) {
+            None => return Some(from),
+            Some(at) => from = first_clear_bit(bitmap, at + 1, end)?,
+        }
+    }
+}
+
 /// A read-only reconciliation of the allocator's actual bitmap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitmapAudit {
@@ -95,10 +110,28 @@ pub fn audit_bitmap(
 
 #[cfg(test)]
 mod tests {
-    use super::{first_clear_bit, audit_bitmap, AuditError, BitmapAudit};
+    use super::{first_clear_bit, first_clear_run, audit_bitmap, AuditError, BitmapAudit};
 
     fn clear(bitmap: &mut [u8], frame: usize) {
         bitmap[frame / 8] &= !(1 << (frame % 8));
+    }
+
+    #[test]
+    fn a_run_is_the_first_that_is_long_enough() {
+        // Every map of 14 bits, against looking at each place.
+        for map in 0u16..1 << 14 {
+            let bits = map.to_le_bytes();
+            for (start, end) in [(0, 14), (3, 14), (1, 9), (5, 5)] {
+                for count in [1, 2, 3, 5, 14] {
+                    let clear = |from: usize| (from..from + count).all(|at| map & 1 << at == 0);
+                    let expected = (start..end).find(|&from| from + count <= end && clear(from));
+                    assert_eq!(first_clear_run(&bits, start, end, count), expected, "{map:014b} {start}..{end} {count}");
+                }
+            }
+        }
+        assert_eq!(first_clear_run(&[0], 0, 8, 0), None);
+        assert_eq!(first_clear_run(&[0], 0, 8, usize::MAX), None);
+        assert_eq!(first_clear_run(&[0], 0, 9, 1), None);
     }
 
     #[test]

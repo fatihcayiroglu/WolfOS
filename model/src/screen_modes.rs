@@ -9,9 +9,10 @@
 //! real card is programmed here.
 
 /// The sizes offered, smallest first.
-pub const MODES: [(u32, u32); 9] = [
+pub const MODES: [(u32, u32); 13] = [
     (640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 800),
-    (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320),
+    (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (3440, 1440),
+    (3840, 2160), (5120, 2880), (7680, 4320),
 ];
 /// Screens the desktop drives: the one it booted on and one more.
 pub const SCREENS: usize = 2;
@@ -49,6 +50,8 @@ pub struct Info {
     /// Bit `n`: `MODES[n]` can be set. None for a screen whose size only the
     /// firmware chooses, and for an absent one.
     pub offered: u16,
+    /// How large it says it is, across and down.
+    pub millimetres: Option<(u32, u32)>,
 }
 
 impl Info {
@@ -89,10 +92,14 @@ pub fn memory(dispi: &mut impl Dispi) -> Option<u64> {
     (IDS.contains(&dispi.read(ID)) && bytes != 0).then_some(bytes)
 }
 
-/// The modes that fit in `bytes` of video memory, as [`Info::offered`].
+/// The adapter's widths are multiples of this; it rounds others down.
+const WIDTHS: u32 = 8;
+
+/// The modes the adapter can show with `bytes` of video memory, as
+/// [`Info::offered`].
 pub fn fitting(bytes: u64) -> u16 {
     MODES.iter().enumerate()
-        .filter(|(_, (w, h))| u64::from(*w) * u64::from(*h) * PIXEL <= bytes)
+        .filter(|(_, (w, h))| w % WIDTHS == 0 && u64::from(*w) * u64::from(*h) * PIXEL <= bytes)
         .fold(0, |bits, (n, _)| bits | 1 << n)
 }
 
@@ -273,16 +280,18 @@ mod tests {
         let mut card = adapter(256);
         assert_eq!(memory(&mut card), Some(256 << 20));
         assert_eq!(shown(&mut card), Some((1024, 768)));
-        for size in MODES {
+        for size in MODES.into_iter().filter(|size| size.0 % 8 == 0) {
             set(&mut card, size).unwrap();
             assert_eq!(shown(&mut card), Some(size));
         }
         off(&mut card);
         assert_eq!(shown(&mut card), None);
-        assert_eq!(fitting(256 << 20), 0x1ff);
-        assert_eq!(fitting(MOST_BYTES), 0x1ff);
+        // All but 1366 pixels, which this adapter cannot make a row of.
+        assert_eq!(fitting(256 << 20), 0x1fdf);
+        assert_eq!(fitting(MOST_BYTES), 0x1fdf);
+        assert!(MODES.is_sorted_by_key(|(w, h)| w * h));
         // 16 MiB, QEMU's default, holds 1440p but not 4K.
-        assert_eq!(fitting(16 << 20), 0x7f);
+        assert_eq!(fitting(16 << 20), 0x1df);
         assert_eq!(fitting(0), 0);
     }
 
@@ -324,7 +333,7 @@ mod tests {
 
     #[test]
     fn stepping_goes_through_what_is_offered() {
-        let mut info = Info { size: Some((2560, 1440)), offered: fitting(16 << 20) };
+        let mut info = Info { size: Some((2560, 1440)), offered: fitting(16 << 20), millimetres: None };
         assert_eq!(info.next(1, false), Some(Some((640, 480))));
         assert_eq!(info.next(1, true), Some(None));
         assert_eq!(info.next(-1, true), Some(Some((1920, 1080))));
@@ -333,7 +342,7 @@ mod tests {
         assert_eq!(info.next(-1, true), Some(Some((2560, 1440))));
         // From a size of the firmware's own.
         info.size = Some((1440, 900));
-        assert_eq!(info.next(1, false), Some(Some((1920, 1080))));
+        assert_eq!(info.next(1, false), Some(Some((1600, 900))));
         assert_eq!(info.next(-1, false), Some(Some((1280, 800))));
         assert_eq!(Info::default().next(1, true), None);
         assert!(!info.offers((3840, 2160)) && !info.offers((1440, 900)) && info.offers((640, 480)));

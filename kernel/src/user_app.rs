@@ -60,7 +60,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 27] = [
+pub static PROGRAMS: [(&str, &str); 29] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -88,10 +88,12 @@ pub static PROGRAMS: [(&str, &str); 27] = [
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
     ("disktest", "writes files, reads them back and checks them (C)"),
+    ("calc", "a calculator: calc, or calc SUM to print the answer (Rust)"),
+    ("view", "shows a picture: view FILE.bmp (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 27] = [
+static IMAGES: [&[u8]; 29] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -119,6 +121,8 @@ static IMAGES: [&[u8]; 27] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -2362,6 +2366,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
         | app_files::SYS_SEEK | app_files::SYS_LIST
+        | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_IMAGE_DESTROY
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH

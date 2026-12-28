@@ -10,6 +10,7 @@ pub mod window_frame;
 #[cfg(not(test))]
 use crate::window_frame;
 use window_frame::text;
+use wolfos_model::paint::Painter;
 
 /// Height of the bar.
 pub const HEIGHT: u32 = 20;
@@ -23,7 +24,7 @@ const TEXT_Y: u32 = BUTTON_Y + (BUTTON_H - 9) / 2;
 /// Characters a button's label can show.
 const LABEL: usize = ((BUTTON_W - 2 * TEXT_DX) / 6) as usize;
 
-const BAR: u32 = 0xff10_141c;
+pub const BAR: u32 = 0xff10_141c;
 const TOP_EDGE: u32 = 0xff3a_3f4a;
 
 /// Where an application stands, as its button shows it.
@@ -52,6 +53,22 @@ const fn colours(state: State) -> Colours {
         State::Open => Colours { button: 0xff3a_3f4a, text: 0xffd8_dce2 },
         State::Focused => Colours { button: 0xff2f_6db5, text: 0xffff_ffff },
     }
+}
+
+/// The same in high contrast (ADR-0458): what is shown is also told by an
+/// outline, and the focused one by being the only light one.
+const fn strong(state: State) -> Colours {
+    let (button, text) = match state {
+        State::Closed | State::Minimized => (0xff00_0000, 0xffaa_aaaa),
+        State::Open => (0xff00_0000, 0xffff_ffff),
+        State::Focused => (0xffff_ffff, 0xff00_0000),
+    };
+    Colours { button, text }
+}
+
+/// The bars' ground and the line along them.
+pub const fn ground(contrast: bool) -> (u32, u32) {
+    if contrast { (0xff00_0000, 0xffff_ffff) } else { (BAR, TOP_EDGE) }
 }
 
 /// The button colour a state is drawn with, for tests and screen checks.
@@ -84,25 +101,6 @@ pub fn on_start(x: i32, y: i32, width: u32) -> bool {
     (x0..x0 + START_W as i32).contains(&x) && (0..HEIGHT as i32).contains(&y)
 }
 
-/// Draw the Wolf button on a bar `width` wide, lit while the launcher is
-/// open. Returns `None` if the buffer is too small for the bar.
-pub fn draw_start(pixels: &mut [u32], width: u32, pitch: u32, open: bool) -> Option<()> {
-    if pitch < width || width < START_W + 2 * GAP {
-        return None;
-    }
-    if pixels.len() < (pitch * (HEIGHT - 1) + width) as usize {
-        return None;
-    }
-    let c = colours(if open { State::Focused } else { State::Open });
-    let x0 = start_x(width);
-    for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
-        let line = (y * pitch + x0) as usize;
-        pixels[line..line + START_W as usize].fill(c.button);
-    }
-    text(pixels, pitch, x0 + (START_W - 4 * 6) / 2, TEXT_Y, b"Wolf", 4, c.text);
-    Some(())
-}
-
 /// The button under bar coordinates (`x`, `y`), among `count` buttons.
 pub fn button_at(x: i32, y: i32, count: usize) -> Option<usize> {
     if x < 0 || y < 0 || y as u32 >= HEIGHT {
@@ -114,57 +112,64 @@ pub fn button_at(x: i32, y: i32, count: usize) -> Option<usize> {
     (index < count && inside).then_some(index)
 }
 
-/// Draw the bar, `width` x `HEIGHT`, `pitch` pixels to a row, with one
-/// button per `(label, state)`. A minimised application's label is shown in
-/// brackets. Returns `None` if the buffer is too small or the buttons
-/// don't fit.
-pub fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State)]) -> Option<()> {
-    if pitch < width || buttons.len() > capacity(width) {
+/// Draw the bar, `width` x `HEIGHT`, in the window the painter is at: one
+/// button per `(label, state)`, and the Wolf button, lit while the launcher
+/// is open. None, with nothing drawn, if the buttons don't fit. A minimised application's label is shown in
+/// brackets, a closed one's button as an outline.
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State)], open: bool, contrast: bool) -> Option<()> {
+    if buttons.len() > capacity(width) {
         return None;
     }
-    let needed = (pitch * (HEIGHT - 1) + width) as usize;
-    if pixels.len() < needed {
-        return None;
-    }
-    for y in 0..HEIGHT {
-        let row = &mut pixels[(y * pitch) as usize..(y * pitch + width) as usize];
-        row.fill(if y == 0 { TOP_EDGE } else { BAR });
-    }
+    let (bar, line) = ground(contrast);
+    let colours = if contrast { strong } else { colours };
+    painter.fill(0, 0, width, HEIGHT, bar);
+    painter.fill(0, 0, width, 1, line);
     for (index, &(label, state)) in buttons.iter().enumerate() {
         let c = colours(state);
-        let x0 = button_x(index);
-        for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
-            let line = (y * pitch + x0) as usize;
-            pixels[line..line + BUTTON_W as usize].fill(c.button);
+        let look = (c.text, c.button);
+        let x = button_x(index) as i32;
+        painter.fill(x, BUTTON_Y as i32, BUTTON_W, BUTTON_H, c.button);
+        if state == State::Closed && !contrast || state == State::Open && contrast {
+            painter.outline(x, BUTTON_Y as i32, BUTTON_W, BUTTON_H, line);
         }
-        if state == State::Closed {
-            // An outline, so a closed application still reads as a button.
-            for x in x0..x0 + BUTTON_W {
-                pixels[(BUTTON_Y * pitch + x) as usize] = TOP_EDGE;
-                pixels[((BUTTON_Y + BUTTON_H - 1) * pitch + x) as usize] = TOP_EDGE;
-            }
-            for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
-                pixels[(y * pitch + x0) as usize] = TOP_EDGE;
-                pixels[(y * pitch + x0 + BUTTON_W - 1) as usize] = TOP_EDGE;
-            }
-        }
-        let x = x0 + TEXT_DX;
+        let (x, y) = (x + TEXT_DX as i32, TEXT_Y as i32);
         if state == State::Minimized {
             let room = LABEL.saturating_sub(2);
-            let shown = label.len().min(room);
-            text(pixels, pitch, x, TEXT_Y, b"[", 1, c.text);
-            text(pixels, pitch, x + 6, TEXT_Y, label, room, c.text);
-            text(pixels, pitch, x + 6 * (shown as u32 + 1), TEXT_Y, b"]", 1, c.text);
+            text(painter, x, y, b"[", 1, look);
+            let shown = text(painter, x + 6, y, label, room, look);
+            text(painter, x + 6 * (shown as i32 + 1), y, b"]", 1, look);
         } else {
-            text(pixels, pitch, x, TEXT_Y, label, LABEL, c.text);
+            text(painter, x, y, label, LABEL, look);
         }
     }
+    let c = colours(if open { State::Focused } else { State::Open });
+    let x = start_x(width) as i32;
+    painter.fill(x, BUTTON_Y as i32, START_W, BUTTON_H, c.button);
+    text(painter, x + (START_W as i32 - 4 * 6) / 2, TEXT_Y as i32, b"Wolf", 4, (c.text, c.button));
+    if contrast {
+        painter.outline(x, BUTTON_Y as i32, START_W, BUTTON_H, line);
+    }
     Some(())
+}
+
+/// Draw the status bar's ground, `width` x `height`: the taskbar's mirrored.
+pub fn paint_status(painter: &mut Painter<'_, '_>, width: u32, height: u32, contrast: bool) {
+    let (bar, line) = ground(contrast);
+    painter.fill(0, 0, width, height, bar);
+    painter.fill(0, height as i32 - 1, width, 1, line);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State)]) -> Option<()> {
+        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, buttons, false, false))
+    }
+
+    fn draw_start(pixels: &mut [u32], width: u32, pitch: u32, open: bool) -> Option<()> {
+        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, &[], open, false))
+    }
 
     #[test]
     fn the_wolf_button_sits_at_the_right_end_clear_of_the_others() {
@@ -252,7 +257,7 @@ mod tests {
     fn labels_are_drawn_and_a_minimised_one_is_bracketed() {
         let open = bar(&[(b"Term", State::Open)]);
         let minimised = bar(&[(b"Term", State::Minimized)]);
-        let lit = |p: &[u32], colour: u32| (0..HEIGHT).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| at(p, x, y) == colour).count();
+        let lit = |p: &[u32], colour: u32| (0..HEIGHT).flat_map(|y| (0..start_x(W)).map(move |x| (x, y))).filter(|&(x, y)| at(p, x, y) == colour).count();
         assert!(lit(&open, colours(State::Open).text) > 10);
         // Brackets add lit pixels the plain label doesn't have.
         assert!(lit(&minimised, colours(State::Minimized).text) > lit(&open, colours(State::Open).text));
@@ -262,6 +267,23 @@ mod tests {
             for x in button_x(0) + BUTTON_W..button_x(1) {
                 assert_ne!(at(&long, x, y), colours(State::Focused).text, "{x},{y}");
             }
+        }
+    }
+
+    #[test]
+    fn in_high_contrast_states_are_told_by_more_than_a_shade() {
+        use wolfos_model::ease::contrast;
+        let look = |state| {
+            let mut p = vec![0u32; (W * HEIGHT) as usize];
+            window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &[(b"Term", state)], false, true)).unwrap();
+            let (x, y) = (button_x(0), BUTTON_Y);
+            (at(&p, x, y), at(&p, x + 1, y + 1))
+        };
+        assert_eq!(look(State::Closed), (0xff00_0000, 0xff00_0000));
+        assert_eq!(look(State::Open), (0xffff_ffff, 0xff00_0000), "an outline");
+        assert_eq!(look(State::Focused), (0xffff_ffff, 0xffff_ffff));
+        for state in [State::Closed, State::Minimized, State::Open, State::Focused] {
+            assert!(contrast(strong(state).text, strong(state).button) >= 70, "{state:?}");
         }
     }
 

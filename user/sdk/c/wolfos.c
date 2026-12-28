@@ -277,7 +277,7 @@ void *malloc(size_t size) {
             if (p) return p;
         }
     }
-    if (size > 1024 * PAGE - sizeof(struct header)) return 0; /* one MEM_MAP's most */
+    if (size > 4096 * PAGE - sizeof(struct header)) return 0; /* one MEM_MAP's most */
     u64 pages = (size + sizeof(struct header) + PAGE - 1) / PAGE;
     i64 at = wolf_map(pages, PROT_READ | PROT_WRITE);
     if (at < 0) return 0;
@@ -336,6 +336,16 @@ i64 wolf_spawn(int argc, const char *const *argv) {
 }
 
 /* ---- folders ---- */
+
+i64 wolf_remove(const char *name) { return wolf_call(SYS_REMOVE, (u64)name, strlen(name), 0); }
+i64 wolf_make_folder(const char *name) { return wolf_call(SYS_MAKE_FOLDER, (u64)name, strlen(name), 0); }
+i64 wolf_file_info(const char *path, struct wolf_info *out) { return wolf_call(SYS_FILE_INFO, (u64)path, strlen(path), (u64)out); }
+
+i64 wolf_rename(const char *from, const char *to) {
+    size_t a = strlen(from), b = strlen(to);
+    if (a > 0xffff || b > 0xffff) return -EINVAL;
+    return wolf_call(SYS_RENAME, (u64)from, a | (u64)b << 16, (u64)to);
+}
 
 i64 wolf_each_entry(const char *path, void (*each)(const char *, int, void *), void *ctx) {
     char buf[256];
@@ -429,12 +439,19 @@ void gfx_view(struct gfx_list *l, int cx, int cy, int focal) {
 void gfx_raster(struct gfx_list *l, int flags) {
     if (room(l, 2)) op(l, 14), op(l, (u8)flags);
 }
-void gfx_image(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int x, int y) {
+static void image_part(struct gfx_list *l, int code, i64 image, int sx, int sy, int w, int h, int x, int y) {
     u32 id = (u32)image;
-    if (!room(l, 17)) return;
-    op(l, 15);
+    op(l, (u8)code);
     bytes(l, &id, 4);
     s16(l, sx), s16(l, sy), s16(l, w), s16(l, h), s16(l, x), s16(l, y);
+}
+void gfx_image(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int x, int y) {
+    if (room(l, 17)) image_part(l, 15, image, sx, sy, w, h, x, y);
+}
+void gfx_stretch(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int x, int y, int dw, int dh) {
+    if (!room(l, 21)) return;
+    image_part(l, 16, image, sx, sy, w, h, x, y);
+    s16(l, dw), s16(l, dh);
 }
 
 /* WolfAudio (ADR-0425). */

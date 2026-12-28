@@ -160,6 +160,25 @@ impl Store for MountedStore<'_> {
         if !added { each(ROOT, true); }
         Ok(())
     }
+
+    fn remove(&mut self, path: &str) -> Result<(), Fail> {
+        if self.system(path) { return Err(Fail::Permission); }
+        self.primary.remove(path)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> {
+        if self.system(from) || self.system(to) { return Err(Fail::Permission); }
+        self.primary.rename(from, to)
+    }
+
+    fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> {
+        if !self.system(path) { return self.primary.info(path); }
+        match self.boot.bytes(path) {
+            Ok(bytes) => Ok((bytes.len() as u64, false)),
+            Err(Fail::Folder) => Ok((0, true)),
+            Err(fail) => Err(fail),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +216,28 @@ mod tests {
             for name in self.files.keys().filter(|name| !name.contains('/')) { each(name, false); }
             Ok(())
         }
+        fn remove(&mut self, _: &str) -> Result<(), Fail> { self.writes += 1; Ok(()) }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), Fail> { self.writes += 1; Ok(()) }
+        fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> {
+            self.files.get(path).map(|b| (b.len() as u64, false)).ok_or(Fail::NotFound)
+        }
+    }
+
+    #[test]
+    fn the_boot_archive_is_described_but_never_changed() {
+        let boot = BootFiles::new(PROGRAMS, image);
+        let mut primary = Primary::default();
+        primary.files.insert("n".into(), b"abc".to_vec());
+        let mut store = MountedStore::new(&mut primary, &boot, true);
+        assert_eq!(store.info("system/apps/hello.elf"), Ok((9, false)));
+        assert_eq!(store.info("system/apps"), Ok((0, true)));
+        assert_eq!(store.info("system/none"), Err(Fail::NotFound));
+        assert_eq!(store.info("n"), Ok((3, false)));
+        assert_eq!(store.remove("system/readme.txt"), Err(Fail::Permission));
+        assert_eq!(store.rename("system/readme.txt", "x"), Err(Fail::Permission));
+        assert_eq!(store.rename("n", "system/x"), Err(Fail::Permission));
+        assert_eq!(store.remove("n"), Ok(()));
+        assert_eq!(primary.writes, 1);
     }
 
     #[test]

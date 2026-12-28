@@ -3,9 +3,13 @@
 
 On QEMU's standard VGA with a second one beside it: a size nobody confirms
 goes back by itself, each offered size up to 8K is set and confirmed from
-WolfTerminal and checked pixel by pixel, the pointer crosses to the second
+WolfTerminal and its picture checked, the pointer crosses to the second
 screen, and that one is resized and switched off. Then on a VirtIO adapter,
-whose size WolfOS can't set, with a `bochs-display` as the second screen."""
+whose size WolfOS can't set, with a `bochs-display` as the second screen.
+Then how two screens stand (ADR-0455): left and right, the bars on the second,
+that one turned, and both showing the same, each compared pixel by pixel.
+Last a window dragged to a screen with twice the pixels to a unit: its text is
+drawn anew, the same as on a screen that always had them."""
 import argparse
 from pathlib import Path
 import re
@@ -14,15 +18,15 @@ import tempfile
 import threading
 import time
 
-from qemu_desktop_viewport_smoke import BG, READY, SCALE, validate_capture
+from qemu_desktop_viewport_smoke import BG, READY, SCALE, canvas_of, check_scale, validate_capture
 from qemu_wolfdisplay_dual_head_smoke import Qmp, connected_loopback, ppm
 
-SIZES = ("640x480", "800x600", "1024x768", "1280x720", "1280x800",
-         "1920x1080", "2560x1440", "3840x2160", "7680x4320")
-LINE = r"WOLFOS_DESKTOP_SCREEN screen=(%s) size=(\d+x\d+|off)(?: logical=(\d+)x(\d+) left=(\d+) physical=(\d+),(\d+):(\d+)x(\d+))?\r?\n"
+SIZES = ("640x480", "800x600", "1024x768", "1280x720", "1280x800", "1600x900",
+         "1920x1080", "2560x1440", "3440x1440", "3840x2160", "5120x2880", "7680x4320")
+LINE = r"WOLFOS_DESKTOP_SCREEN screen=(%s) size=(\d+x\d+|off)(?: logical=(\d+)x(\d+) left=(\d+) percent=(\d+)((?: (?:top|turn|inset)=[\dx-]+)*))?\r?\n"
 # A change of the first also moves the second's part of the desktop.
 FIRST, SECOND = (re.compile(LINE % n) for n in "12")
-ADAPTER = re.compile(r"WOLFOS_DESKTOP_ADAPTER screen=(\d) size=(\d+x\d+) offered=0x([0-9a-f]+) dma=0\r?\n")
+ADAPTER = re.compile(r"WOLFOS_DESKTOP_ADAPTER screen=(\d) size=(\d+x\d+) offered=0x([0-9a-f]+) mm=(\d+)x(\d+) dma=0\r?\n")
 # WolfTerminal starts on the Turkish Q layout.
 KEYS = {" ": "spc", "i": "apostrophe"}
 BAD = ("WOLFOS_DESKTOP_ERROR", "WOLFOS_DESKTOP_UNAVAILABLE", "WOLFOS_DESKTOP_SCREEN_REFUSED", "WOLFOS_PANIC", "KERNEL PANIC")
@@ -33,22 +37,11 @@ def size_of(text):
     return width, height
 
 
-def inside(shot, row):
-    """The canvas's part of a capture whose size and border are what the
-    SCREEN line `row` says."""
-    width, height, data = shot
-    left, top, w, h = map(int, row[5:9])
-    if (width, height) != size_of(row[1]):
-        raise ValueError(f"captured {width}x{height}, the desktop says {row[1]}")
-    if (left, top, w, h) == (0, 0, width, height):
-        return shot
-    stride = width * 3
-    for y in range(height):
-        line = data[y * stride:(y + 1) * stride]
-        border = line if not top <= y < top + h else line[:left * 3] + line[(left + w) * 3:]
-        if border != BG * (len(border) // 3):
-            raise ValueError(f"row {y} is not background outside the canvas")
-    return w, h, b"".join(data[y * stride + left * 3:y * stride + (left + w) * 3] for y in range(top, top + h))
+def whole(shot, row):
+    """A capture of the size the SCREEN line `row` says."""
+    if shot[:2] != size_of(row[1]):
+        raise ValueError(f"captured {shot[0]}x{shot[1]}, the desktop says {row[1]}")
+    return shot
 
 
 def blank(shot):
@@ -57,8 +50,25 @@ def blank(shot):
     return data == BG * (width * height)
 
 
+def upright(shot, turn):
+    """A capture of a screen turned `turn` degrees, as one reads it."""
+    width, height, data = shot
+    pixels = [data[i:i + 3] for i in range(0, len(data), 3)]
+    lines = [pixels[y * width:(y + 1) * width] for y in range(height)]
+    for _ in range(turn // 90):
+        # Undo a quarter turn clockwise.
+        lines = [list(line) for line in zip(*lines)][::-1]
+    return len(lines[0]), len(lines), b"".join(b"".join(line) for line in lines)
+
+
+def part(shot, x, y, w, h):
+    """The rows of a part of a capture."""
+    width, _, data = shot
+    return [data[(row * width + x) * 3:(row * width + x + w) * 3] for row in range(y, y + h)]
+
+
 class Guest:
-    def __init__(self, iso, devices, work):
+    def __init__(self, iso, devices, work, more=()):
         host, guest = connected_loopback()
         self.work = work
         command = ["qemu-system-x86_64", "-M", "q35", "-m", "768M", "-smp", "2", "-display", "none",
@@ -67,6 +77,7 @@ class Guest:
                    "-vga", "none"]
         for device in devices:
             command += ["-device", device]
+        command += more
         self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=(guest.fileno(),))
         guest.close()
         self.qmp = Qmp(host)
@@ -101,8 +112,8 @@ class Guest:
         with self.lock:
             return len(self.text)
 
-    def press(self, key):
-        self.qmp.run("send-key", keys=[{"type": "qcode", "data": key}])
+    def press(self, *held):
+        self.qmp.run("send-key", keys=[{"type": "qcode", "data": key} for key in held])
         time.sleep(0.12)
 
     def type(self, line):
@@ -133,9 +144,11 @@ def check_first(guest, row, start):
     scale = list(SCALE.finditer(guest.text[start:].encode()))
     if not scale:
         raise ValueError("the first screen changed without a SCALE line")
-    logical = (int(row[2]), int(row[3]))
-    shot = inside(guest.capture("one"), row)
-    validate_capture(shot, shot[:2], logical, (int(scale[-1][8]), int(scale[-1][9])))
+    screen = size_of(row[1])
+    percent, corner = check_scale(scale[-1].groups(), 0, screen)
+    if (tuple(map(int, row[2:4])), row[4], int(row[5])) != (canvas_of(screen, percent), "0", percent):
+        raise ValueError(f"wrong canvas for {row[1]}: {row}")
+    validate_capture(whole(guest.capture("one"), row), screen, percent, corner)
 
 
 def standard(iso, work):
@@ -144,7 +157,8 @@ def standard(iso, work):
         guest.wait(READY, seconds=180)
         guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
         found = {row[0]: row for row in ADAPTER.findall(guest.text)}
-        if set(found) != {"1", "2"} or found["1"][2] != "1ff" or found["2"][2] != "ff" or found["2"][1] != "1280x720":
+        if set(found) != {"1", "2"} or found["1"][2] != "1fdf" or found["2"][2] != "fdf" or found["2"][1] != "1280x720" \
+                or any(int(n) < 100 for row in found.values() for n in row[3:]):
             raise ValueError(f"wrong adapters: {found}")
         first = found["1"][1]
         if not blank(guest.capture("two")):
@@ -185,7 +199,7 @@ def standard(iso, work):
             guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
             check_first(guest, row.groups(), start)
             shown = size
-            print(f"PASS: {size} set, confirmed and kept; {row[3]}x{row[4]} canvas verified pixel by pixel")
+            print(f"PASS: {size} set, confirmed and kept; {row[3]}x{row[4]} canvas at {row[6]}% verified")
 
         start = guest.mark()
         guest.type("resolution 2 1920x1080")
@@ -249,16 +263,183 @@ def fixed(iso, work):
         guest.close()
 
 
+def arranged(iso, work):
+    guest = Guest(iso, ["VGA,id=one,vgamem_mb=32", "secondary-vga,id=two,vgamem_mb=32"], work)
+
+    def change(line, first, second, keep=True):
+        """Type `line` and check what both screens then say: where their part
+        begins, and the rest of the line."""
+        start = guest.mark()
+        guest.type(line)
+        for pattern, want in ((FIRST, first), (SECOND, second)):
+            if want:
+                row = guest.wait(pattern, start)
+                if (row[5], row[7]) != want:
+                    raise ValueError(f"{line}: {row[0]}")
+        if keep:
+            guest.press("ret")
+            guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
+        return start
+
+    try:
+        guest.wait(READY, seconds=180)
+        guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
+        guest.type("scale 100")
+        whole_first = guest.capture("one")
+        (w, h), (w2, h2) = whole_first[:2], (1280, 720)
+
+        start = change("screens second left", (str(w2), ""), None, keep=False)
+        if not blank(guest.capture("two")):
+            raise ValueError("the second screen at the left is not the empty desktop")
+        back = guest.wait(LINE % "1" , guest.mark(), 25)
+        if back[5] != "0" or "WOLFOS_DESKTOP_SETTINGS_SAVED" in guest.text[start:]:
+            raise ValueError(f"an arrangement nobody confirmed stayed: {back[0]}")
+        print("PASS: the second screen stood at the left, and went back when nobody confirmed it")
+
+        change("screens primary 2", None, None)
+        shot = guest.capture("two")
+        if part(shot, 0, h2 - 20, w2, 20) != part(whole_first, 0, h - 20, w, 20)[:20] and w == w2:
+            raise ValueError("the taskbar is not on the second screen")
+        name, bar = part(shot, 0, 0, 40, 14), part(shot, w2 - 60, h2 - 20, 60, 20)
+        if name != part(whole_first, 0, 0, 40, 14):
+            raise ValueError("the status bar is not on the second screen")
+        bare = guest.capture("one")
+        if any(BG * w != row for row in part(bare, 0, 0, w, 14) + part(bare, 0, h - 14, w, 14)):
+            raise ValueError("the first screen still has the bars")
+        print("PASS: the bars moved to the second screen")
+
+        for turn in (90, 180, 270):
+            change(f"screens turn 2 {turn}", None, (str(w), f" turn={turn}"))
+            got = guest.capture("two")
+            if got[:2] != (w2, h2):
+                raise ValueError(f"turning changed the screen's size to {got[:2]}")
+            got = upright(got, turn)
+            size = (w2, h2) if turn == 180 else (h2, w2)
+            if got[:2] != size or part(got, 0, 0, 40, 14) != name or part(got, size[0] - 60, size[1] - 20, 60, 20) != bar:
+                raise ValueError(f"the picture turned by {turn} is not the desktop")
+        print("PASS: the second screen turned by 90, 180 and 270 degrees shows the same bars, pixel by pixel")
+        change("screens turn 2 0", None, (str(w), ""))
+
+        change("screens second mirror", ("0", f" inset={(w - w2) // 2}x{(h - h2) // 2}"), ("0", ""))
+        one, two = guest.capture("one"), guest.capture("two")
+        left, top = (w - w2) // 2, (h - h2) // 2
+        # The clock may go on between the two.
+        if part(one, left, top + 40, w2, h2 - 40) != part(two, 0, 40, w2, h2 - 40):
+            raise ValueError("the two screens don't show the same")
+        around = part(one, 0, 0, w, top) + part(one, 0, top + h2, w, h - top - h2)
+        if any(any(row) for row in around) or blank(two):
+            raise ValueError("the picture is not in the middle of black")
+        print("PASS: both screens show the same desktop, in the middle of the larger one")
+
+        # The terminal's window is twice as large; its text is still sharp.
+        start = guest.mark()
+        guest.type("screens text 200")
+        guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
+        large = guest.capture("two")
+        if large == two or part(large, w2 - 60, h2 - 20, 60, 20) != bar:
+            raise ValueError("the text did not change, or the bars did")
+        start = guest.mark()
+        guest.type("halt")
+        guest.wait("WOLFOS_DESKTOP_HALT", start)
+        print("PASS: the windows' text is larger and the desktop went on")
+    except Exception:
+        print(guest.text[-6000:])
+        raise
+    finally:
+        guest.close()
+
+
+def inside(shot, width):
+    """The first `width` black pixels side by side: where a terminal's text
+    begins."""
+    w, h, data = shot
+    for y in range(h):
+        row = data[y * w * 3:(y + 1) * w * 3]
+        at = row.find(bytes(width * 3))
+        if at >= 0:
+            return -(-at // 3), y
+    raise ValueError("no terminal")
+
+
+def moved(iso, work):
+    guest = Guest(iso, ["VGA,id=one,vgamem_mb=32", "secondary-vga,id=two,vgamem_mb=32"], work)
+
+    def button(down):
+        guest.qmp.run("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+        time.sleep(0.1)
+
+    def text(shot):
+        """The first two lines a terminal shows, at 200%."""
+        return part(shot, *inside(shot, 400), 480, 38)
+
+    try:
+        guest.wait(READY, seconds=180)
+        guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
+        time.sleep(0.5)
+        # WolfMonitor's window is black too: it is closed.
+        start = guest.mark()
+        guest.press("alt", "tab")
+        guest.press("alt", "f4")
+        guest.wait("WOLFOS_DESKTOP_WINDOW app=3 state=closed", start)
+
+        def size(line, pattern, percent):
+            start = guest.mark()
+            guest.type(line)
+            row = guest.wait(pattern, start)
+            if row[6] != percent:
+                raise ValueError(f"{line}: {row[0]}")
+            guest.press("ret")
+            guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
+            return row
+
+        size("resolution 2560x1440", FIRST, "200")
+        fine = text(guest.capture("one"))
+        size("resolution 1280x720", FIRST, "100")
+        second = size("resolution 2 2560x1440", SECOND, "200")
+        if not blank(guest.capture("two")):
+            raise ValueError("the second screen should be empty")
+        coarse = guest.capture("one")
+        if part(coarse, *inside(coarse, 400), 480, 38) == fine:
+            raise ValueError("the first screen should show the text at 100%")
+        # The left Windows key moves a window by any part of it.
+        key = lambda down: guest.qmp.run("input-send-event", events=[
+            {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": "meta_l"}}}])
+        key(True)
+        button(True)
+        for _ in range(int(second[5]) // 50):
+            guest.move(50, 0)
+        button(False)
+        key(False)
+        if text(guest.capture("two")) != fine:
+            raise ValueError("the text of a window moved to a finer screen is not that screen's")
+        bare = guest.capture("one")
+        if any(BG * bare[0] != row for row in part(bare, 0, 40, bare[0], bare[1] - 80)):
+            raise ValueError("the window left something on the first screen")
+        start = guest.mark()
+        guest.type("halt")
+        guest.wait("WOLFOS_DESKTOP_HALT", start)
+        print("PASS: a window dragged from a screen at 100% to one at 200% has that one's text, pixel by pixel")
+    except Exception:
+        print(guest.text[-6000:])
+        raise
+    finally:
+        guest.close()
+
+
+PARTS = {"sizes": standard, "fixed": fixed, "arranged": arranged, "moved": moved}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
+    parser.add_argument("--part", choices=PARTS, action="append")
     args = parser.parse_args()
     if not args.iso.is_file():
         parser.error("ISO missing")
     with tempfile.TemporaryDirectory(prefix="wolfos-screens-") as work:
         try:
-            standard(args.iso, Path(work))
-            fixed(args.iso, Path(work))
+            for part_name in args.part or PARTS:
+                PARTS[part_name](args.iso, Path(work))
         except (OSError, ValueError, RuntimeError, TimeoutError) as error:
             print(f"FAIL: {error}")
             return 1

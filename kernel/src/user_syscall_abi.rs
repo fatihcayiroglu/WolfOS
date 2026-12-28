@@ -316,7 +316,8 @@ pub fn dispatch(number: u64, arg0: u64, arg1: u64) -> Outcome {
             }
         },
         SYS_PUTC => {
-            if arg1 != 0 || arg0 > 127 || (arg0 != 10 && !(32..=126).contains(&arg0)) {
+            // ASCII but controls, or a byte of a longer UTF-8 character.
+            if arg1 != 0 || !matches!(arg0, 10 | 32..=126 | 128..=255) {
                 Outcome::Return(EINVAL)
             } else {
                 Outcome::WriteByte(arg0 as u8)
@@ -436,11 +437,12 @@ mod tests {
     }
 
     #[test]
-    fn ascii_console_only_accepts_single_valid_byte_and_zeroed_reserved_arg() {
+    fn console_only_accepts_single_text_byte_and_zeroed_reserved_arg() {
         assert_eq!(dispatch(4, b'H' as u64, 0), Outcome::WriteByte(b'H'));
         assert_eq!(dispatch(4, b'\n' as u64, 0), Outcome::WriteByte(b'\n'));
-        for (byte, reserved) in [(0, 0), (9, 0), (31, 0), (127, 0),
-            (128, 0), (u64::MAX, 0), (b'A' as u64, 1)]
+        assert_eq!(dispatch(4, 0xc5, 0), Outcome::WriteByte(0xc5));
+        for (byte, reserved) in [(0, 0), (9, 0), (27, 0), (31, 0), (127, 0),
+            (256, 0), (256 + b'A' as u64, 0), (u64::MAX, 0), (b'A' as u64, 1)]
         {
             assert_eq!(dispatch(4, byte, reserved), Outcome::Return(EINVAL));
         }

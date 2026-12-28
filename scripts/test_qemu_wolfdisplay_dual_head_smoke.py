@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import tempfile
 import unittest
+from pathlib import Path
 
-from qemu_wolfdisplay_dual_head_smoke import check_capture, check_dual, connected_loopback, expected_head, scene
+from qemu_wolfdisplay_dual_head_smoke import check_capture, check_dual, connected_loopback, expected_head, ppm, scene
 
 # The lines QEMU 8.2 gave with both heads at 1024x768.
 REAL = [
@@ -145,6 +147,16 @@ class DualHeadTests(unittest.TestCase):
         self.assertIsNotNone(check_capture("grown", [shot(first), shot(second)]))
         self.assertIsNone(check_capture("restored", [shot(first), shot(second)]))
         self.assertEqual(scene(1024, 0)[0], 128)
+
+    def test_a_first_pixel_that_looks_like_a_blank_is_a_pixel(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "screen.ppm"
+            for first in (0x20, 0x0a, 0x0b, 0x0c, 0x41):
+                pixels = bytes([first] * 3 + [1, 2, 3])
+                path.write_bytes(b"P6\n2 1\n255\n" + pixels)
+                self.assertEqual(ppm(path), (2, 1, pixels))
+            path.write_bytes(b"P6\n2 1\n255\n" + pixels[1:])
+            self.assertRaisesRegex(ValueError, "short", ppm, path)
 
     def test_missing_failed_or_out_of_order(self):
         for prefix in ("WOLFOS_WOLFDISPLAY_HEAD", "WOLFOS_WOLFDISPLAY_LAYOUT", "WOLFOS_VIRTIO_GPU_EDID_LIVE_TEST_OK"):

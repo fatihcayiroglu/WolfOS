@@ -14,7 +14,7 @@ static void fail(const char *what, int line) {
 }
 #define assert(x) ((x) ? (void)0 : fail(#x, __LINE__))
 
-static _Alignas(4096) u8 pool[2048 * 4096];
+static _Alignas(4096) u8 pool[8192 * 4096];
 static int pages_used, maps, unmaps;
 static char out[256];
 static int out_len;
@@ -25,11 +25,12 @@ static size_t command_len;
 static size_t audio_len, audio_at;
 static i64 audio_queued = 3;
 static int audio_calls, sleeps;
+static u64 named[4];
 
 i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     switch (number) {
     case SYS_MEM_MAP:
-        if (b != (PROT_READ | PROT_WRITE) || a == 0 || a > 1024 || pages_used + (int)a > 2048) return -ENOMEM;
+        if (b != (PROT_READ | PROT_WRITE) || a == 0 || a > 4096 || pages_used + (int)a > 8192) return -ENOMEM;
         maps++;
         pages_used += (int)a;
         memset(pool + (pages_used - (int)a) * 4096, 0, a * 4096);
@@ -101,6 +102,15 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         if (b == 0) return -EINVAL;
         affinity = b;
         return 0;
+    case SYS_REMOVE:
+    case SYS_RENAME:
+    case SYS_MAKE_FOLDER:
+        named[0] = number, named[1] = a, named[2] = b, named[3] = c;
+        return 0;
+    case SYS_FILE_INFO:
+        if (b != 9 || memcmp((const char *)a, "docs/a.md", 9)) return -ENOENT;
+        *(struct wolf_info *)c = (struct wolf_info){ 1234, INFO_OWN };
+        return 0;
     default:
         return -ENOSYS;
     }
@@ -137,8 +147,8 @@ int main(void) {
     assert(big);
     free(big);
     assert(unmaps == before + 1);
-    assert(!malloc(1024 * 4096));
-    big = malloc(1024 * 4096 - 16);
+    assert(!malloc(4096 * 4096));
+    big = malloc(4096 * 4096 - 16);
     assert(big);
     free(big);
     /* Many small blocks: 1.5 MiB of them, each its own. */
@@ -227,6 +237,15 @@ int main(void) {
     l.len = sizeof l.bytes - 16;
     gfx_image(&l, 1, 0, 0, 1, 1, 0, 0);
     assert(l.len == sizeof l.bytes - 16);
+    /* Stretched over units (ADR-0457), and the pixels a window has there. */
+    gfx_reset(&l);
+    gfx_stretch(&l, 0x10002, 1, 2, 30, 40, -5, 6, 20, 300);
+    const u8 over[] = { 16, 2, 0, 1, 0, 1, 0, 2, 0, 30, 0, 40, 0, 0xfb, 0xff, 6, 0, 20, 0, 0x2c, 1 };
+    assert(l.len == sizeof over && !memcmp(l.bytes, over, sizeof over));
+    l.len = sizeof l.bytes - 20;
+    gfx_stretch(&l, 1, 0, 0, 1, 1, 0, 0, 1, 1);
+    assert(l.len == sizeof l.bytes - 20);
+    assert(wolf_pixel(7, 100) == 7 && wolf_pixel(7, 150) == 11 && wolf_pixel(4, 75) == 3 && wolf_pixel(1024, 400) == 4096);
     /* CPU affinity (ADR-0365): the calls and their arguments. */
     assert(wolf_affinity() == 0xffff && wolf_cpu() == 3);
     assert(wolf_set_affinity(0x6) == 0 && wolf_affinity() == 0x6);
@@ -258,6 +277,18 @@ int main(void) {
     assert(!wolf_date_at(951782400, &d) && d.year == 2000 && d.month == 2 && d.day == 29 && d.weekday == 1);
     assert(!wolf_date_at(0, &d) && d.year == 1970 && d.month == 1 && d.day == 1 && d.weekday == 3);
     assert(wolf_date_at(-ENODEV, &d) == -EINVAL && wolf_date_at(253402300800, &d) == -EINVAL);
+    /* Files in the program's own folder (ADR-0442). */
+    const char *from = "old.txt", *to = "docs/new.txt";
+    assert(!wolf_rename(from, to) && named[0] == SYS_RENAME && named[1] == (u64)from && named[2] == (7 | 12 << 16) && named[3] == (u64)to);
+    assert(!wolf_remove(from) && named[0] == SYS_REMOVE && named[1] == (u64)from && named[2] == 7 && named[3] == 0);
+    assert(!wolf_make_folder("docs") && named[0] == SYS_MAKE_FOLDER && named[2] == 4 && named[3] == 0);
+    static char endless[65537];
+    memset(endless, 'x', 65536);
+    named[0] = 0;
+    assert(wolf_rename(endless, to) == -EINVAL && wolf_rename(from, endless) == -EINVAL && named[0] == 0);
+    struct wolf_info info;
+    assert(wolf_file_info("gone", &info) == -ENOENT);
+    assert(!wolf_file_info("docs/a.md", &info) && info.size == 1234 && info.bits == INFO_OWN);
     const char *ok = "c_sdk: all tests passed\n";
     write(1, ok, strlen(ok));
     return 0;

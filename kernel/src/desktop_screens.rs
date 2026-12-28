@@ -20,6 +20,7 @@ use wolfos_model::screen_modes::{self, Dispi, Info, SCREENS};
 use x86_64::structures::paging::{Mapper, Page, PageSize, PageTableFlags, PhysFrame, Size2MiB, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 
+use wolfos_model::display_scale::{self, EDID_BYTES};
 use crate::iommu_detect::TableAllocator;
 use crate::pci::{self, PciAddress};
 use crate::terminal_window::desk;
@@ -78,11 +79,15 @@ struct Card {
     offered: u16,
     /// Shown now, as last read back.
     size: Option<(u32, u32)>,
+    /// How large its screen says it is.
+    millimetres: Option<(u32, u32)>,
 }
 
 pub struct Adapters {
     /// What Limine set up.
     pub boot: Frame,
+    /// How large that screen says it is.
+    millimetres: Option<(u32, u32)>,
     cards: [Option<Card>; SCREENS],
 }
 
@@ -92,8 +97,8 @@ impl Adapters {
     /// before anything else maps its slots.
     // Its own frame: the desktop's session loop is large enough.
     #[inline(never)]
-    pub fn find(boot: Frame, hhdm: u64, entries: &[&Entry]) -> Self {
-        let mut found = Self { boot, cards: [None, None] };
+    pub fn find(boot: Frame, millimetres: Option<(u32, u32)>, hhdm: u64, entries: &[&Entry]) -> Self {
+        let mut found = Self { boot, millimetres, cards: [None, None] };
         let start = (boot.pixels as u64).wrapping_sub(hhdm);
         pci::for_each_function(|address| {
             let id = pci::function_identity(address);
@@ -122,8 +127,9 @@ impl Adapters {
         for (screen, card) in found.cards.iter().enumerate() {
             if let Some(card) = card {
                 let (width, height) = card.size.unwrap_or((0, 0));
+                let (across, down) = card.millimetres.unwrap_or((0, 0));
                 serial::write_fmt(format_args!(
-                    "WOLFOS_DESKTOP_ADAPTER screen={} size={width}x{height} offered={:#x} dma=0\n", screen + 1, card.offered,
+                    "WOLFOS_DESKTOP_ADAPTER screen={} size={width}x{height} offered={:#x} mm={across}x{down} dma=0\n", screen + 1, card.offered,
                 ));
             }
         }
@@ -176,7 +182,10 @@ impl Card {
             }.ok()?.flush();
         }
         let size = screen_modes::shown(&mut registers);
-        Some(Self { registers, pixels: base as *mut u32, offered: screen_modes::fitting(bytes), size })
+        // The BAR begins with the screen's EDID, or zeros without one.
+        // SAFETY: bytes of the register page mapped above.
+        let edid: [u8; EDID_BYTES] = core::array::from_fn(|n| unsafe { registers.0.add(n).read_volatile() });
+        Some(Self { registers, pixels: base as *mut u32, offered: screen_modes::fitting(bytes), size, millimetres: millimetres(&edid) })
     }
 
     fn set(&mut self, size: Option<(u32, u32)>) -> bool {
@@ -197,6 +206,28 @@ impl Card {
         }
         took.is_ok() && self.size == size
     }
+}
+
+/// How large the screen of this EDID says it is; a damaged one says nothing.
+pub fn millimetres(edid: &[u8]) -> Option<(u32, u32)> {
+    display_scale::physical_size(edid).ok()?.map(|size| (size.width_mm, size.height_mm))
+}
+
+/// The same for the screen Limine set up, from the EDID it hands on. Read
+/// before anything takes the boot loader's memory.
+pub fn boot_millimetres(frame: &limine::framebuffer::Framebuffer) -> Option<(u32, u32)> {
+    // The crate makes a slice of the pointer even when it is null, so the
+    // two last fields of the protocol's structure are read here.
+    const { assert!(size_of::<limine::framebuffer::Framebuffer>() == 64) };
+    let words = core::ptr::from_ref(frame).cast::<u64>();
+    // SAFETY: inside the structure, which is made of 8 words.
+    let (length, edid) = unsafe { (words.add(6).read(), words.add(7).read()) };
+    if edid == 0 || length < EDID_BYTES as u64 {
+        return None;
+    }
+    // SAFETY: Limine says that many bytes are there, in memory it mapped.
+    let edid = unsafe { (edid as *const [u8; EDID_BYTES]).read_unaligned() };
+    millimetres(&edid)
 }
 
 /// A 32-bit memory BAR's address, if the firmware gave it one.
@@ -227,8 +258,12 @@ impl desk::Screens for Shared<'_> {
     fn info(&self, screen: usize) -> Info {
         let adapters = self.0.borrow();
         match &adapters.cards[screen] {
-            Some(card) => Info { size: card.size, offered: card.offered },
-            None => Info { size: adapters.frame(screen).map(|frame| (frame.width, frame.height)), offered: 0 },
+            Some(card) => Info { size: card.size, offered: card.offered, millimetres: card.millimetres },
+            None => Info {
+                size: adapters.frame(screen).map(|frame| (frame.width, frame.height)),
+                millimetres: adapters.millimetres.filter(|_| screen == 0),
+                ..Info::default()
+            },
         }
     }
 

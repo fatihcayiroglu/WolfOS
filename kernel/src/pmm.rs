@@ -13,6 +13,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use limine::memmap::{Entry, MEMMAP_USABLE};
 
+#[cfg(any(test, wolfos_desktop))]
+use crate::pmm_bitmap_scan::first_clear_run;
 use crate::pmm_bitmap_scan::{first_clear_bit, audit_bitmap, AuditError, BitmapAudit};
 use crate::pmm_layout::{
     bitmap_bytes_for_frames, metadata_pages_for_frames, physical_address,
@@ -175,6 +177,24 @@ impl FrameState {
         None
     }
 
+    /// `count` free frames in a row, one region's: the first one's address.
+    #[cfg(any(test, wolfos_desktop))]
+    fn allocate_run(&mut self, count: usize) -> Option<u64> {
+        if !self.initialized || count == 0 {
+            return None;
+        }
+        let first = {
+            // SAFETY: as in `allocate`; the slice ends before `mark`.
+            let bitmap = unsafe { core::slice::from_raw_parts(self.bitmap_addr as *const u8, self.bitmap_bytes) };
+            self.regions[..self.count].iter()
+                .find_map(|r| first_clear_run(bitmap, r.first_bit, r.first_bit + r.pages, count))?
+        };
+        let addr = self.physical_address(first)?;
+        (first..first + count).for_each(|index| self.mark(index, true));
+        self.used += count;
+        Some(addr)
+    }
+
     /// Bit index of a managed frame, or `None` if `addr` is unaligned
     /// or outside every managed region.
     #[cfg(any(test, feature = "qemu-iommu-smoke"))]
@@ -332,6 +352,12 @@ pub fn initialize(entries: &[&Entry], hhdm_offset: u64) -> Result<(), InitError>
 
 pub fn allocate_frame() -> Option<u64> {
     FRAMES.with(FrameState::allocate)
+}
+
+/// `count` frames that lie together, kept for good: the first one's address.
+#[cfg(wolfos_desktop)]
+pub fn allocate_run(count: usize) -> Option<u64> {
+    FRAMES.with(|state| state.allocate_run(count))
 }
 
 #[cfg(any(test, wolfos_desktop, feature = "smoke-exit"))]

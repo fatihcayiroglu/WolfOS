@@ -5,7 +5,8 @@ On a blank emulated IDE disk, `disk install` is typed, then `disktest` writes
 a 4 MiB file and 200 small ones into its folder and checks every byte, the
 shell copies the large file, and `disk check` reads the whole volume. Started
 again from the disk alone, the volume, now with more than 128 entries, mounts,
-and `disktest check` and `disk check` find the same files. Port I/O only.
+and `disktest check` and `disk check` find the same files; `disktest names`
+makes, renames and removes files and folders of its own (ADR-0442). Port I/O only.
 """
 from __future__ import annotations
 
@@ -24,9 +25,15 @@ EXIT = re.compile(r"WOLFOS_APP_EXIT name=(\w+) pid=\d+ exit=(-?\d+) .* pmm_no_le
 SAVED = re.compile(r"WOLFOS_APP_SAVED pid=\d+ path=data/disktest/(\S+) bytes=(\d+)")
 
 
-def program(rows: list[str]) -> None:
+CHANGED = re.compile(r"WOLFOS_APP_CHANGED pid=\d+ did=(\w+) path=data/disktest/(\S+)")
+#: What `disktest names` does, in order (ADR-0442).
+CHANGES = [("made_folder", "box"), ("removed", "box/new"), ("renamed", "kept"), ("renamed", "bag"),
+           ("removed", "bag"), ("removed", "kept")]
+
+
+def program(rows: list[str], runs: int = 1) -> None:
     ends = [match.groups() for row in rows if (match := EXIT.fullmatch(row))]
-    if ends != [("disktest", "0", "1")]:
+    if ends != [("disktest", "0", "1")] * runs:
         raise ValueError(f"disktest ended {ends}")
 
 
@@ -39,8 +46,11 @@ def first(rows: list[str]) -> None:
 
 
 def second(rows: list[str]) -> None:
-    check(rows, ["run", "disk_check", "poweroff"], ("a", "0", "a"), ON_DISK)
-    program(rows)
+    check(rows, ["run", "run", "disk_check", "poweroff"], ("a", "0", "a"), ON_DISK)
+    program(rows, 2)
+    changes = [match.groups() for row in rows if (match := CHANGED.fullmatch(row))]
+    if changes != CHANGES:
+        raise ValueError(f"disktest changed {changes}")
 
 
 def main() -> int:
@@ -57,8 +67,8 @@ def main() -> int:
                               "cp data/disktest/large copy", "disk check"], cd=Path(sys.argv[1]).resolve(),
                        after={"run": done}))
             print(f"PASS: wrote and checked a {KIB} KiB file and {FILES} more, and copied the large one", flush=True)
-            second(boot(disk, [f"run disktest check {KIB} {FILES}", "disk check"], after={"run": done}))
-            print(f"PASS: the {ON_DISK} files are whole on the next start", flush=True)
+            second(boot(disk, [f"run disktest check {KIB} {FILES}", "run disktest names", "disk check"], after={"run": done}))
+            print(f"PASS: the {ON_DISK} files are whole on the next start; a program renamed and removed its own", flush=True)
     except (RuntimeError, TimeoutError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"FAIL: {exc}")
         return 1

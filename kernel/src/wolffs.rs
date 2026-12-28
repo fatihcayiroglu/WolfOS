@@ -204,11 +204,11 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
 }
 
-/// A file name: 1..=32 printable ASCII bytes, no `/`.
+/// A file name: 1 to 32 bytes of text that `may_name` takes (ADR-0453), in
+/// which a name has one spelling and hides nothing; no `/`. All printable
+/// ASCII still does, so older volumes read as before.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= NAME_BYTES
-        && name.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'/')
+    name.len() <= NAME_BYTES && wolfos_model::unicode_text::may_name(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2419,11 +2419,11 @@ mod tests {
         let (mut dev, mut volume, mut scratch) = fresh(16);
         // A '/' only separates names (ADR-0209): an empty name around it is
         // as bad as any other.
-        for bad in ["", "/a", "a/", "a//b", "/", "tab\t", "ç", &"x".repeat(33)] {
+        for bad in ["", "/a", "a/", "a//b", "/", "tab\t", "c\u{327}", "a\u{202e}", "日本語日本語日本語日本", &"x".repeat(33)] {
             assert_eq!(volume.write(&mut dev, &mut scratch, bad, b"1"), Err(Error::BadName), "{bad:?}");
         }
         assert_eq!(volume.write(&mut dev, &mut scratch, "a/b", b"1"), Err(Error::NotFound));
-        assert!(valid_name(&"x".repeat(32)));
+        assert!(valid_name(&"x".repeat(32)) && valid_name("ölçüm.txt") && valid_name("日本語日本語日本語日") && valid_name("مرحبا"));
         // 16 blocks: 2 slots, a directory, and 13 data blocks; a change
         // needs room for its new directory too.
         assert_eq!(

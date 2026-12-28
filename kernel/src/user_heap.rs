@@ -1,7 +1,7 @@
 //! Memory a desktop program asks for at run time (ADR-0350): map, unmap
 //! and protect pages in a heap window of its own address space.
 //!
-//! - The window is `TABLES` page tables (2 MiB each, ADR-0438) at
+//! - The window is `TABLES` page tables (2 MiB each, ADR-0456) at
 //!   `WINDOW_OFFSET` inside the 1 GiB its image lives in. A table is hung
 //!   from the image's own page directory when its first page is mapped,
 //!   and only if that entry is free. The image, its stack and the kernel
@@ -24,16 +24,16 @@
 //! CR3 load flushes every translation (PCID off, user leaves not global).
 
 const ENTRIES: usize = 512;
-/// Page tables of one window, and the pages they hold (16 MiB).
-pub const TABLES: usize = 8;
+/// Page tables of one window, and the pages they hold (64 MiB).
+pub const TABLES: usize = 32;
 pub const WINDOW_PAGES: usize = TABLES * ENTRIES;
 /// Where the window starts in the image's 1 GiB: page directory entry 8.
 pub const WINDOW_INDEX: usize = 8;
 pub const WINDOW_OFFSET: u64 = (WINDOW_INDEX as u64) << 21;
-/// Pages a process may have mapped at once (8 MiB).
-pub const QUOTA: usize = 2048;
-/// The most one call maps (4 MiB).
-pub const MAX_MAP: usize = 1024;
+/// Pages a process may have mapped at once (32 MiB).
+pub const QUOTA: usize = 8192;
+/// The most one call maps (16 MiB).
+pub const MAX_MAP: usize = 4096;
 
 const PAGE: u64 = 4096;
 const PRESENT: u64 = 1;
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn the_window_is_used_to_its_last_page_and_no_further() {
-        let mut m = memory(3000);
+        let mut m = memory(QUOTA + 1000);
         let mut heap = Heap::new(DIRECTORY, IMAGE);
         // Regions of one page and its guard, but for the last two places.
         for at in (0..WINDOW_PAGES - 2).step_by(2).take(QUOTA - 1) {

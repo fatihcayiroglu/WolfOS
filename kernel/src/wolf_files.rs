@@ -17,6 +17,8 @@ pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
 pub use wolffs::Error;
 use wolffs::{Entry, IoError, NAME_BYTES};
+use wolfos_model::line_edit::{Did, Line};
+use wolfos_model::unicode_text;
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::system_disk::{self, Slot};
 
@@ -232,6 +234,15 @@ pub enum Event {
     Committed,
     /// Open this file in WolfEditor (`edit_path` holds its path).
     Edit,
+    /// Show this file (`shown_path`) with this built-in program.
+    Show(&'static str),
+}
+
+/// The built-in program that shows files with this name (ADR-0444).
+fn shows(name: &str) -> Option<&'static str> {
+    let (_, ending) = name.rsplit_once('.')?;
+    [("bmp", "view"), ("png", "view"), ("jpg", "view"), ("jpeg", "view"), ("wav", "play")].into_iter()
+        .find_map(|(known, program)| ending.eq_ignore_ascii_case(known).then_some(program))
 }
 
 const UP: u16 = 0x52;
@@ -264,13 +275,21 @@ pub enum Ask {
 #[derive(Clone, Copy)]
 struct Prompt {
     ask: Ask,
-    text: [u8; NAME_BYTES],
-    len: usize,
+    line: Line<NAME_BYTES>,
 }
 
 impl Prompt {
     fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.text[..self.len]).unwrap_or("")
+        self.line.as_str()
+    }
+
+    fn lead(&self) -> &'static str {
+        match self.ask {
+            Ask::NewFolder => " New folder: ",
+            Ask::NewFile => " New file: ",
+            Ask::Rename => " Rename to: ",
+            Ask::Search => " Search: ",
+        }
     }
 }
 
@@ -402,6 +421,7 @@ pub struct Files<'a> {
     note: Note,
     /// A name or search being typed.
     prompt: Option<Prompt>,
+    copied: Option<Line<NAME_BYTES>>,
     /// Only entries whose names contain this are listed.
     search: Option<Prompt>,
     /// Files by size, largest first, instead of by name.
@@ -445,6 +465,7 @@ impl<'a> Files<'a> {
             cut_archive: false,
             note: Note::None,
             prompt: None,
+            copied: None,
             search: None,
             by_size: false,
             edit: None,
@@ -596,7 +617,7 @@ impl<'a> Files<'a> {
         if medium.slot.is_some() {
             return Err(SystemError::FromDisk);
         }
-        system_disk::update(&mut Whole(*disk), medium.files.kernel).map_err(SystemError::Disk)
+        system_disk::update(&mut Whole(*disk), medium.files.kernel, medium.files.fonts).map_err(SystemError::Disk)
     }
 
     /// Start the installed disk's previous kernel from now on.
@@ -674,6 +695,13 @@ impl<'a> Files<'a> {
         self.confirm = None;
         self.viewing = None;
         self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+    }
+
+    /// The file to show, after `Event::Show`.
+    pub fn shown_path<'o>(&self, out: &'o mut [u8; PATH_BYTES]) -> Option<&'o str> {
+        let path = self.selected_path()?;
+        out[..path.len].copy_from_slice(&path.bytes[..path.len]);
+        core::str::from_utf8(&out[..path.len]).ok()
     }
 
     /// The file WolfEditor should open, after `Event::Edit`.
@@ -789,7 +817,9 @@ impl<'a> Files<'a> {
     /// Enter on a prompt: create, rename or search, in one transaction
     /// where WolfFS is changed.
     fn answer(&mut self, prompt: Prompt) -> Event {
-        let name = prompt.as_str();
+        // A name has one spelling, however it was typed.
+        let mut spelled = [0; 3 * NAME_BYTES];
+        let name = unicode_text::nfc(prompt.as_str(), &mut spelled).unwrap_or("");
         if prompt.ask == Ask::Search {
             self.search = (!name.is_empty()).then_some(prompt);
             self.selected = 0;
@@ -829,8 +859,19 @@ impl<'a> Files<'a> {
         Event::Committed
     }
 
-    /// Typed bytes while a prompt is open: printable ASCII but '/' adds,
-    /// Backspace takes back, Enter answers, Escape cancels.
+    /// Whether a prompt is open and takes text.
+    pub fn asking(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// What was copied from the prompt since this was asked last, for the
+    /// clipboard.
+    pub fn take_copied(&mut self) -> Option<Line<NAME_BYTES>> {
+        self.copied.take()
+    }
+
+    /// Keys while a prompt is open: text but '/' and the line editing every
+    /// application has (ADR-0454); Enter answers, Escape cancels.
     fn prompt_input(&mut self, mut prompt: Prompt, usage: u16, typed: &[u8]) -> Event {
         match (usage, typed) {
             (ENTER | KEYPAD_ENTER, _) => {
@@ -841,13 +882,33 @@ impl<'a> Files<'a> {
                 self.prompt = None;
                 return Event::Changed;
             }
-            (BACKSPACE, _) => prompt.len = prompt.len.saturating_sub(1),
+            (BACKSPACE, _) => {
+                prompt.line.key(prompt.lead(), &[0x7f]);
+            }
+            (DELETE, _) => {
+                prompt.line.key(prompt.lead(), b"\x1b[3~");
+            }
+            (_, [0x01]) => prompt.line.select_all(),
+            (_, [0x03]) => self.copied = prompt.line.selected().map(Line::of).or(self.copied),
+            (_, [0x18]) => {
+                if let Some(selected) = prompt.line.selected() {
+                    self.copied = Some(Line::of(selected));
+                    prompt.line.remove();
+                }
+            }
+            (_, [0x1b, ..]) => {
+                prompt.line.key(prompt.lead(), typed);
+            }
             _ => {
-                for &b in typed {
-                    if (b' '..=b'~').contains(&b) && b != b'/' && prompt.len < NAME_BYTES {
-                        prompt.text[prompt.len] = b;
-                        prompt.len += 1;
+                // As much of it as a name has room for, in whole characters.
+                let text = core::str::from_utf8(typed).unwrap_or("");
+                let mut at = 0;
+                while at < text.len() {
+                    let end = unicode_text::next_cluster(text, at);
+                    if &text[at..end] != "/" && prompt.line.key(prompt.lead(), &typed[at..end]) == Did::Full {
+                        break;
                     }
+                    at = end;
                 }
             }
         }
@@ -859,13 +920,11 @@ impl<'a> Files<'a> {
         if ask != Ask::Search && self.archive_dir != ArchiveDir::Primary {
             return self.refused(Error::ReadOnly);
         }
-        let mut prompt = Prompt { ask, text: [0; NAME_BYTES], len: 0 };
+        let mut prompt = Prompt { ask, line: Line::EMPTY };
         if ask == Ask::Rename {
             let Some(entry) = self.selected_entry() else { return Event::None };
             if entry.read_only() { return self.refused(Error::ReadOnly); }
-            let name = entry.name().as_bytes();
-            prompt.text[..name.len()].copy_from_slice(name);
-            prompt.len = name.len();
+            prompt.line = Line::of(entry.name());
         }
         self.prompt = Some(prompt);
         Event::Changed
@@ -990,7 +1049,7 @@ impl<'a> Files<'a> {
         let mut rows = Rows::new();
         let Some(volume) = &self.volume else { return rows };
         let wanted = self.search.as_ref().map(Prompt::as_str);
-        let matches = |name: &str| wanted.is_none_or(|w| contains_ignoring_case(name, w));
+        let matches = |name: &str| wanted.is_none_or(|w| unicode_text::contains(name, w));
         if self.archive_dir == ArchiveDir::Primary {
             for (slot, entry) in volume.children_at(self.dir) {
                 if matches(entry.name()) {
@@ -1193,6 +1252,9 @@ impl<'a> Files<'a> {
     /// file larger than the viewer is refused (`BufferTooSmall`), never cut.
     fn open(&mut self, entry: BrowserEntry) -> Event {
         let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
+        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, shows(entry.name())) {
+            return Event::Show(program);
+        }
         let result = match entry {
             BrowserEntry::Archive { .. } => {
                 self.archive.filter(|_| self.archive_mounted()).ok_or(Error::NotFound)
@@ -1215,9 +1277,9 @@ impl<'a> Files<'a> {
     /// then the listing with the selection in inverse video, or the file
     /// shown. `cols` x `rows` is the window's grid. Returns the bytes
     /// written, or `None` if `out` is too small.
-    pub fn text(&self, cols: usize, rows: usize, out: &mut [u8]) -> Option<usize> {
-        let mut w = Writer { out, n: 0 };
-        w.put(b"\x1b[H\x1b[2J\x1b[1m /")?;
+    pub fn text_to(&self, cols: usize, rows: usize, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<()> {
+        let mut w = Writer { sink };
+        w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m /")?;
         let mut path = [0u8; PATH_BYTES];
         let shown = self.path(&mut path);
         w.fit(shown.as_bytes(), cols.saturating_sub(24))?;
@@ -1225,7 +1287,7 @@ impl<'a> Files<'a> {
         let Some((generation, files, free)) = self.summary() else {
             w.put(b"\r\n no volume: ")?;
             w.put(error_name(self.error.unwrap_or(Error::NotFormatted)))?;
-            return Some(w.n);
+            return Some(());
         };
         if self.archive_dir != ArchiveDir::Primary {
             w.put(b"\r\n Boot archive (read-only)")?;
@@ -1248,7 +1310,7 @@ impl<'a> Files<'a> {
                 w.put(b"\r\n ")?;
                 w.fit(line, cols.saturating_sub(1))?;
             }
-            return Some(w.n);
+            return Some(());
         }
         let rows_shown = self.listing();
         if rows_shown.len == 0 {
@@ -1263,11 +1325,11 @@ impl<'a> Files<'a> {
             w.put(if selected { b"\x1b[7m > " } else { b"   " })?;
             let name = entry.name().as_bytes();
             let width = cols.saturating_sub(14).min(NAME_BYTES + 1);
-            w.fit(name, width)?;
+            let shown = w.fit(name, width)?;
             if entry.is_dir() {
                 w.put(b"/")?;
             }
-            let used = 3 + name.len().min(width) + usize::from(entry.is_dir());
+            let used = 3 + shown + usize::from(entry.is_dir());
             for _ in used..cols.saturating_sub(10) {
                 w.put(b" ")?;
             }
@@ -1282,7 +1344,7 @@ impl<'a> Files<'a> {
             }
         }
         self.note_text(&mut w, rows, cols)?;
-        Some(w.n)
+        Some(())
     }
 
     /// The note, alone on the last row.
@@ -1291,17 +1353,31 @@ impl<'a> Files<'a> {
             w.put(b"\x1b[")?;
             w.number(rows as u64)?;
             w.put(b";1H\x1b[2K\x1b[7m")?;
-            let lead: &[u8] = match prompt.ask {
-                Ask::NewFolder => b" New folder: ",
-                Ask::NewFile => b" New file: ",
-                Ask::Rename => b" Rename to: ",
-                Ask::Search => b" Search: ",
-            };
-            w.put(lead)?;
+            let lead = prompt.lead();
+            w.put(lead.as_bytes())?;
             let room = cols.saturating_sub(lead.len() + 1);
-            let text = &prompt.text[prompt.len.saturating_sub(room)..prompt.len];
-            w.fit(text, room)?;
-            return w.put(b"_\x1b[m");
+            let (text, cursor) = (prompt.as_str(), prompt.line.cursor());
+            // The part of a long one that ends with the cursor.
+            let mut from = 0;
+            while unicode_text::text_width(&text[from..cursor]) > room {
+                from = unicode_text::next_cluster(text, from);
+            }
+            let to = from + unicode_text::fit(&text[from..], room).0;
+            // What is selected shows as the window's text does.
+            let (start, end) = prompt.line.selection().unwrap_or((to, to));
+            let (start, end) = (start.clamp(from, to), end.clamp(from, to));
+            w.put(text[from..start].as_bytes())?;
+            if start < end {
+                w.put(b"\x1b[m")?;
+                w.put(text[start..end].as_bytes())?;
+                w.put(b"\x1b[7m")?;
+            }
+            w.put(text[end..to].as_bytes())?;
+            w.put(b"\x1b[m\x1b[")?;
+            w.number(rows as u64)?;
+            w.put(b";")?;
+            w.number((lead.len() + unicode_text::text_width(&text[from..cursor]) + 1) as u64)?;
+            return w.put(b"H\x1b[?25h");
         }
         if self.note == Note::Properties {
             let entry = self.selected_entry()?;
@@ -1360,9 +1436,7 @@ impl<'a> Files<'a> {
         w.put(b";1H\x1b[2K\x1b[7m")?;
         let mut left = cols;
         for part in [lead, held.as_ref().map_or(&b""[..], |h| h.name().as_bytes()), tail] {
-            let take = part.len().min(left);
-            w.fit(&part[..take], take)?;
-            left -= take;
+            left -= w.fit(part, left)?;
         }
         w.put(b"\x1b[m")
     }
@@ -1376,12 +1450,6 @@ fn join(folder: &str, name: &str) -> Option<Held> {
         n += part.len();
     }
     Some(Held::of(core::str::from_utf8(&out[..n]).ok()?))
-}
-
-/// Whether `name` contains `wanted`, ASCII letters matched in any case.
-fn contains_ignoring_case(name: &str, wanted: &str) -> bool {
-    let (name, wanted) = (name.as_bytes(), wanted.as_bytes());
-    wanted.is_empty() || name.windows(wanted.len()).any(|w| w.eq_ignore_ascii_case(wanted))
 }
 
 /// The rows of a listing: numbers, not entries, so a full volume's fit on
@@ -1438,23 +1506,39 @@ pub const fn error_name(error: Error) -> &'static [u8] {
 }
 
 struct Writer<'o> {
-    out: &'o mut [u8],
-    n: usize,
+    sink: &'o mut dyn FnMut(&[u8]) -> Option<()>,
 }
 
 impl Writer<'_> {
     fn put(&mut self, bytes: &[u8]) -> Option<()> {
-        self.out.get_mut(self.n..self.n + bytes.len())?.copy_from_slice(bytes);
-        self.n += bytes.len();
-        Some(())
+        (self.sink)(bytes)
     }
 
-    /// Up to `width` bytes, printable ASCII only.
-    fn fit(&mut self, bytes: &[u8], width: usize) -> Option<()> {
-        for &b in bytes.iter().take(width) {
-            self.put(&[if (0x20..0x7f).contains(&b) { b } else { b'?' }])?;
+    /// As much of `bytes`, as text, as `width` cells hold; the cells it takes.
+    fn fit(&mut self, bytes: &[u8], width: usize) -> Option<usize> {
+        let mut clusters = unicode_text::Clusters::new();
+        let mut used = 0;
+        // A cluster goes out once it is known to have room, and as much of
+        // it as a cell keeps.
+        let mut held = [0u8; 4 * unicode_text::CLUSTER];
+        let (mut len, mut cells, mut first) = (0, 0, ' ');
+        for ch in unicode_text::shown(bytes) {
+            if clusters.begins(ch) {
+                self.put(&held[..len])?;
+                used += cells;
+                (len, cells, first) = (0, 0, ch);
+            }
+            if let Some(room) = held.get_mut(len..len + ch.len_utf8()) {
+                ch.encode_utf8(room);
+                len += ch.len_utf8();
+                cells = unicode_text::wider(cells, first, ch);
+            }
+            if used + cells > width {
+                return Some(used);
+            }
         }
-        Some(())
+        self.put(&held[..len])?;
+        Some(used + cells)
     }
 
     fn number(&mut self, mut value: u64) -> Option<()> {
@@ -1524,9 +1608,20 @@ mod tests {
             .map(|e| format!("{}{}", e.name(), if e.is_dir() { "/" } else { "" })).collect()
     }
 
+    /// What the window is sent, if `out` holds it.
+    fn written(files: &Files<'_>, out: &mut [u8]) -> Option<usize> {
+        let mut n = 0;
+        files.text_to(50, 16, &mut |bytes| {
+            out.get_mut(n..n + bytes.len())?.copy_from_slice(bytes);
+            n += bytes.len();
+            Some(())
+        })?;
+        Some(n)
+    }
+
     fn text(files: &Files<'_>) -> String {
         let mut out = vec![0u8; 4096];
-        let n = files.text(50, 16, &mut out).unwrap();
+        let n = written(files, &mut out).unwrap();
         String::from_utf8(out[..n].to_vec()).unwrap()
     }
 
@@ -1681,6 +1776,13 @@ mod tests {
     }
 
     #[test]
+    fn files_with_a_program_of_their_own_are_shown_by_it() {
+        assert_eq!([shows("a.bmp"), shows("A.BMP"), shows(".wav"), shows("bmp"), shows("a.bmp.txt"), shows("ağ.x"), shows("")],
+            [Some("view"), Some("view"), Some("play"), None, None, None, None]);
+        assert_eq!([shows("a.png"), shows("a.b.JPG"), shows("ğ.jpeg"), shows("a.jpgs")], [Some("view"), Some("view"), Some("view"), None]);
+    }
+
+    #[test]
     fn keys_browse_folders_and_open_files_with_checked_contents() {
         let mut files = started();
         assert_eq!(files.key(DOWN, false, b""), Event::None);
@@ -1715,7 +1817,7 @@ mod tests {
     fn the_text_lists_folders_first_with_sizes_and_the_selection() {
         let files = started();
         let shown = text(&files);
-        assert!(shown.starts_with("\x1b[H\x1b[2J\x1b[1m /\x1b[m"), "{shown}");
+        assert!(shown.starts_with("\x1b[?25l\x1b[H\x1b[2J\x1b[1m /\x1b[m"), "{shown}");
         let generation = files.summary().unwrap().0;
         assert!(shown.contains(&format!("WolfFS gen {generation}, 4 files, ")), "{shown}");
         assert!(shown.contains("\x1b[7m > docs/"), "{shown}");
@@ -1725,7 +1827,7 @@ mod tests {
         assert!(shown.find("notes/").unwrap() < shown.find("hello.txt").unwrap());
         // Too small a buffer is refused, not cut.
         let mut out = [0u8; 40];
-        assert_eq!(files.text(50, 16, &mut out), None);
+        assert_eq!(written(&files, &mut out), None);
     }
 
     fn note_row(files: &Files<'_>) -> String {
@@ -1816,7 +1918,7 @@ mod tests {
         let mut files = started();
         let generation = files.summary().unwrap().0;
         assert_eq!(files.key(KEY_N, true, b"n"), Event::Changed);
-        assert!(note_row(&files).starts_with(" New folder: _"));
+        assert!(note_row(&files).starts_with(" New folder: "));
         assert_eq!(answer(&mut files, "music"), Event::Committed);
         assert_eq!(names(&files), ["docs/", "music/", "notes/", "hello.txt"]);
         assert!(text(&files).contains("\x1b[7m > music/"));
@@ -1830,7 +1932,7 @@ mod tests {
         assert_eq!(answer(&mut files, "todo.txt"), Event::Failed(Error::AlreadyExists));
         // Rename starts from the current name; Backspace edits it.
         assert_eq!(files.key(F2, true, b""), Event::Changed);
-        assert!(note_row(&files).starts_with(" Rename to: todo.txt_"), "{}", note_row(&files));
+        assert!(note_row(&files).starts_with(" Rename to: todo.txt"), "{}", note_row(&files));
         for _ in 0..4 {
             files.key(BACKSPACE, true, &[0x7f]);
         }
@@ -1844,6 +1946,74 @@ mod tests {
         files.key(0x04, true, b"x");
         assert_eq!(files.key(ESCAPE, true, b"\x1b"), Event::Changed);
         assert_eq!(names(&files).len(), 5);
+    }
+
+    #[test]
+    fn names_of_every_script_are_typed_found_and_renamed() {
+        let mut files = started();
+        let ask = |files: &mut Files<'_>, key: u16, text: &str| {
+            files.key(key, true, b"");
+            for c in text.chars() {
+                files.key(0x04, true, c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            files.key(ENTER, true, b"\r")
+        };
+        for name in ["Günlük", "日本語", "שלום", "سلام", "हिन्दी"] {
+            assert_eq!(ask(&mut files, KEY_N, name), Event::Committed, "{name}");
+            assert!(names(&files).contains(&format!("{name}/")), "{:?}", names(&files));
+        }
+        // Spelled with a mark of its own it is the same name.
+        assert_eq!(ask(&mut files, KEY_N, "Gu\u{308}nlu\u{308}k"), Event::Failed(Error::AlreadyExists));
+        // What hides or turns a name round is not taken.
+        assert_eq!(ask(&mut files, KEY_N, "a\u{202e}txt"), Event::Committed);
+        assert!(names(&files).contains(&"atxt/".to_string()));
+        // More than a name holds is not taken, and never cut in a letter.
+        files.key(KEY_N, true, b"");
+        files.key(0x04, true, "日".repeat(20).as_bytes());
+        assert_eq!(files.key(ENTER, true, b"\r"), Event::Committed);
+        assert!(names(&files).contains(&format!("{}/", "日".repeat(10))));
+    }
+
+    #[test]
+    fn a_file_of_marks_and_wide_letters_is_shown_whatever_it_takes() {
+        let mut files = started();
+        let line = format!("{}\n", "क्षि".repeat(40) + &"e\u{301}\u{302}\u{303}".repeat(50));
+        for (path, text) in [("a.txt", line.clone()), ("b.txt", "\u{301}".repeat(500))] {
+            files.write_file(path, text.as_bytes()).unwrap();
+            let at = names(&files).iter().position(|n| n == path).unwrap();
+            files.selected = at;
+            assert!(matches!(files.key(ENTER, true, b"\r"), Event::Opened(_)));
+            let mut most = 0;
+            files.text_to(50, 16, &mut |bytes| {
+                most += bytes.len();
+                Some(())
+            }).unwrap();
+            // Every cell of the window with all a cell keeps.
+            assert!(most <= 16 * 50 * 4 * unicode_text::CLUSTER, "{most}");
+            files.key(ESCAPE, true, b"");
+        }
+    }
+
+    #[test]
+    fn a_prompt_has_a_cursor_a_selection_and_the_clipboard() {
+        let mut files = started();
+        files.key(KEY_N, true, b"n");
+        for key in ["é", "日", "x", "\x1b[D", "\x1b[D"] {
+            files.key(0x04, true, key.as_bytes());
+        }
+        assert!(text(&files).ends_with(&format!(" New folder: é日x\x1b[m\x1b[16;15H\x1b[?25h")), "{:?}", text(&files));
+        files.key(0x04, true, b"\x1b[1;2C");
+        assert!(text(&files).contains(" New folder: é\x1b[m日\x1b[7mx\x1b[m"));
+        files.key(0x04, true, &[0x18]);
+        assert_eq!(files.take_copied().unwrap().as_str(), "日");
+        assert!(files.take_copied().is_none());
+        files.key(DELETE, true, b"\x1b[3~");
+        files.key(0x04, true, &[0x01]);
+        files.key(0x04, true, &[0x03]);
+        assert_eq!(files.take_copied().unwrap().as_str(), "é");
+        files.key(0x04, true, "yeni".as_bytes());
+        assert_eq!(files.key(ENTER, true, b"\r"), Event::Committed);
+        assert!(names(&files).contains(&"yeni/".to_string()));
     }
 
     #[test]
@@ -2065,7 +2235,7 @@ mod tests {
         stages[510..512].copy_from_slice(&[0x55, 0xaa]);
         let stages: &'static [u8] = stages.leak();
         let medium = |kernel: &'static [u8], slot| Medium {
-            files: system_disk::Files { kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ" },
+            files: system_disk::Files { kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ", fonts: b"fonts" },
             slot,
             seed: [3; 16],
         };

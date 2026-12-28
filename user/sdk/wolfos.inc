@@ -12,15 +12,19 @@
 .equ SYS_WOLFOS_ID, 1      # () -> the WolfOS ABI id
 .equ SYS_U32_ADD, 2        # (a, b) -> a + b, checked
 .equ SYS_EXIT_ZERO, 3      # () -> does not return
-.equ SYS_PUTC, 4           # (byte) -> 0; printable ASCII or newline to WolfTerminal
+.equ SYS_PUTC, 4           # (byte) -> 0; a byte of UTF-8 text, or newline, to WolfTerminal
 .equ SYS_EXIT_STATUS, 9    # (status) -> does not return
 
 // Files (ADR-0343, ADR-0345), answered by the desktop.
 .equ SYS_OPEN, 6           # (path, length) -> fd; read-only, volume-wide
-.equ SYS_READ, 7           # (fd, buffer, count) -> bytes, at most 256
+.equ SYS_READ, 7           # (fd, buffer, count) -> bytes, at most 4096
 .equ SYS_CLOSE, 8          # (fd) -> 0; saves a file being written
 .equ SYS_CREATE, 24        # (name, length) -> fd for data/PROGRAM/name
-.equ SYS_WRITE, 25         # (fd, buffer, count) -> bytes, at most 256
+.equ SYS_WRITE, 25         # (fd, buffer, count) -> bytes, at most 4096
+.equ SYS_REMOVE, 77        # (name, length) -> 0; in data/PROGRAM/ (ADR-0442)
+.equ SYS_RENAME, 78        # (name, length | new length << 16, new name) -> 0
+.equ SYS_MAKE_FOLDER, 79   # (name, length) -> 0
+.equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0
 
 // Processes and time (ADR-0341).
 .equ SYS_YIELD, 20         # () -> 0; the rest of the slice goes
@@ -89,8 +93,8 @@
 .equ SYS_WIN_DESTROY, 33   # (handle) -> 0
 
 // Memory (ADR-0350): fresh zeroed pages in a heap window, never
-// executable, with a guard page around each region; at most 1024
-// pages a call and 2048 a process (ADR-0438).
+// executable, with a guard page around each region; at most 4096
+// pages a call and 8192 a process (ADR-0456).
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0
@@ -114,11 +118,11 @@
 .equ MSG_DATA, 16          # the message
 .equ MSG_RECORD, 80        # a record's size
 
-// Window sizes: 64x48 to 480x320 pixels, titles of 1 to 32 bytes.
+// Window sizes: 64x48 to 1024x768 pixels, titles of 1 to 32 bytes.
 .equ WIN_MIN_W, 64
 .equ WIN_MIN_H, 48
-.equ WIN_MAX_W, 480
-.equ WIN_MAX_H, 320
+.equ WIN_MAX_W, 1024
+.equ WIN_MAX_H, 768
 
 // A 16-byte event record (WIN_EVENT): offsets and kinds.
 .equ EV_KIND, 0            # byte: one of EV_* below
@@ -137,6 +141,7 @@
 .equ EV_CLOSE, 4           # the close button: the program decides
 .equ EV_RESIZE, 5
 .equ EV_FOCUS, 6
+.equ EV_SCALE, 7            # EV_X: pixels to a hundred units (ADR-0457)
 
 // WolfGFX command lists (ADR-0348): one macro per command, for lists in
 // a data section. Colours are 0xAARRGGBB; alpha below 0xff blends.
@@ -169,6 +174,13 @@
     .byte 6
     .short \x, \y, \w, \h
 .endm
+// gfx_stretch IMAGE, SX, SY, W, H, X, Y, DW, DH: part of an image over DW x DH
+// units (ADR-0457).
+.macro gfx_stretch image, sx, sy, w, h, x, y, dw, dh
+    .byte 16
+    .long \image
+    .short \sx, \sy, \w, \h, \x, \y, \dw, \dh
+.endm
 
 // Errors, as RAX holds them.
 .equ ENOENT, -2
@@ -190,6 +202,7 @@
 .equ EMFILE, -24
 .equ EFBIG, -27
 .equ ENOSPC, -28
+.equ ENOTEMPTY, -39
 .equ ENOSYS, -38
 
 // wolf_call NUMBER: the call, with its arguments already in RDI, RSI, RDX.

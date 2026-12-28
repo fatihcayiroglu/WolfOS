@@ -61,7 +61,7 @@ int main(void) {
         } else if (e.kind == EV_RESIZE) {
             w = (u32)e.x;
             h = (u32)e.y;
-        } else {
+        } else if (e.kind != EV_SCALE) {
             continue;
         }
         if (draw(win, w, h, tick, paused) <= 0) return 4;
