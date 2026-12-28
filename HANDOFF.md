@@ -3,9 +3,9 @@
 ## Güncelleme 2026-12-28 (3) — depolama paketi
 
 - PR #694 (`18e38e2`, ADR-0468..0472) P0'da. O bitene kadar yeni depolama commit'leri yalnızca bu yedekte; PR dalına GÖNDERME.
-- **ADR-0473 bitti**: beklemeyen NVMe/AHCI/IDE sürücüleri, 4+4 paralel komut, FUA, denetleyici yeniden başlatma. Model 19/19, QEMU nvme/ahci/slow/protected/install geçti. Tam `make test` paket sonunda.
-- **ADR-0474 bitti**: dosya okumaları masaüstünü bekletmiyor (yavaş diskte 1,8 s okuma, en çok 19 ms bekletme).
-- **ADR-0475 ve 0476 yazıldı** (dürüst kayıt durumu, SYNC çağrısı, `disk eject`, çökme sonrası otomatik denetim, yük sınaması). PR 694 main'e birleşti (f583448). Kalan: dört sürümün sınamaları, önce/sonra ölçümü, `make test`, yeni PR.
+- **ADR-0480 bitti**: beklemeyen NVMe/AHCI/IDE sürücüleri, 4+4 paralel komut, FUA, denetleyici yeniden başlatma. Model 19/19, QEMU nvme/ahci/slow/protected/install geçti. Tam `make test` paket sonunda.
+- **ADR-0481 bitti**: dosya okumaları masaüstünü bekletmiyor (yavaş diskte 1,8 s okuma, en çok 19 ms bekletme).
+- **ADR-0482 ve 0476 yazıldı** (dürüst kayıt durumu, SYNC çağrısı, `disk eject`, çökme sonrası otomatik denetim, yük sınaması). PR 694 main'e birleşti (f583448). Kalan: dört sürümün sınamaları, önce/sonra ölçümü, `make test`, yeni PR.
 
 ## Güncelleme 2026-12-28 (2)
 
@@ -24,9 +24,9 @@ dalı `claude/vigilant-curie-djd7ef`, main'e giden yol PR'dır.
 ## Durum (son)
 
 - PR 694 (ADR-0468..0472) birleşti: main `f583448`, main P0 yeşil.
-- Depolama paketi "Asenkron Disk I/O ve Veri Güvenliği" kod olarak bitti: ADR-0473
-  (aynı anda birden çok komut, FUA, iptal, zaman aşımı), ADR-0474 (okuma masaüstünü
-  tutmaz), ADR-0475 (kaydedildi = diskte; SYS_SYNC 88; eject), ADR-0476 (kesinti
+- Depolama paketi "Asenkron Disk I/O ve Veri Güvenliği" kod olarak bitti: ADR-0480
+  (aynı anda birden çok komut, FUA, iptal, zaman aşımı), ADR-0481 (okuma masaüstünü
+  tutmaz), ADR-0482 (kaydedildi = diskte; SYS_SYNC 88; eject), ADR-0483 (kesinti
   sonrası denetim, diskin payı, dizinler, kapatma kilidi düzeltmesi).
 - Dört imaj 0 uyarı; en büyük yığın çerçevesi 32424 / 32768 bayt (`desktop`).
 - Sıradaki: PR, P0 + uyarı denetimi, birleştirme, main CI doğrulaması.
@@ -41,8 +41,10 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
 
 ## Sıradaki işler
 
-1. Depolama paketinin PR'ı (yukarıda).
-2. Yukarıdaki kayıp USB, AMD-Vi ve touchpad işleri.
-3. WolfPower, sonra öteki paketler sırayla.
+1. Depolama paketinin PR'ı (`claude/vigilant-curie-djd7ef`): P0 + uyarı denetimi, birleştirme, main CI.
+2. PR 695 (`claude/sweet-darwin-ihya4k`, başka oturum) USB, AMD-Vi, USB ses, touchpad ve
+   algılayıcıları ADR-0473..0479 ile yapıyor. Bunları yeniden yapma, o dala dokunma. Yukarıdaki
+   "kurtarılamayanlar" listesi o PR ile karşılanıyor.
+3. Sonra o PR'da olmayanlar: WolfPower'ın kalanı (tickless, C/P durumları, askıya alma), öteki paketler.
 
-Boş ADR numarası: 0477. Boş sistem çağrısı: 89. QEMU kanıtı fiziksel donanım desteği değildir.
+Boş ADR numarası: 0484. Boş sistem çağrısı: 89. QEMU kanıtı fiziksel donanım desteği değildir.
