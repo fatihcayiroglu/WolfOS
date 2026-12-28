@@ -772,6 +772,10 @@ impl<'a> Host<'a> {
                     usb_input::Event::Motion { dx: state.x, dy: state.y, buttons: *buttons }
                 };
                 self.input.push(event);
+                if state.wheel != 0 {
+                    // HID counts away from the user.
+                    self.input.push(usb_input::Event::Wheel { steps: state.wheel.saturating_neg() });
+                }
             }
             Some(Kind::Hub { number }) => {
                 // A bit for each port that changed, the first for the hub.

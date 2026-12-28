@@ -43,9 +43,8 @@ pub enum Event {
         button: u8,
         down: bool,
     },
-    /// No live device sends a wheel yet: the PS/2 mouse is set up in its
-    /// three-byte mode.
-    #[cfg(test)]
+    /// Steps of the wheel, positive towards the user.
+    #[cfg(any(test, wolfos_desktop))]
     Wheel {
         dy: i32,
     },
@@ -72,7 +71,7 @@ pub enum Delivery {
         button: u8,
         down: bool,
     },
-    #[cfg(test)]
+    #[cfg(any(test, wolfos_desktop))]
     Wheel {
         id: u32,
         x: i32,
@@ -140,7 +139,7 @@ impl Router {
         (self.x, self.y)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, wolfos_desktop))]
     pub fn buttons(&self) -> u8 {
         self.buttons
     }
@@ -302,7 +301,7 @@ impl Router {
                     Ok(delivery)
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, wolfos_desktop))]
             Event::Wheel { dy } => {
                 if self.drag.is_some() || dy == 0 {
                     return Ok(None);

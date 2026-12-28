@@ -209,6 +209,12 @@ def run(iso, work):
         shown(guest, canvas, [crop(big, (LARGE[0] - ROOM[0]) // 2 + 64, (LARGE[1] - ROOM[1]) // 2, *ROOM)], 0, top=0)
         guest.press("0")
         shown(guest, canvas, [small, middle], 0, top=0)
+        # The wheel over the window, away and back: 25, 50, 75, 100, 75...
+        for turns, number in ((-3, 1), (3, 0)):
+            guest.move(500, 400)
+            guest.wheel(turns)
+            corner(guest)
+            shown(guest, canvas, [small, middle], number, top=0)
         start = guest.mark()
         guest.press("q")
         ended(guest, "view", 0, start)

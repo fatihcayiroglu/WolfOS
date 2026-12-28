@@ -35,10 +35,12 @@ mod png;
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use picture_view::{Scaler, View, Zoom};
-use wolfos::{pixel, File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_POINTER, EV_RESIZE, EV_SCALE};
+use wolfos::{pixel, File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
 
 /// The bar under the picture.
 const BAR: u32 = 24;
+/// Sizes there are to go through.
+const SIZES: u32 = picture_view::STEPS.len() as u32;
 /// The largest window a program gets, and the smallest this one asks for.
 const LARGEST: (u32, u32) = (1024, 768);
 const SMALLEST: (u32, u32) = (320, 120);
@@ -442,6 +444,7 @@ fn main(args: wolfos::Args) -> i32 {
         let cut = shown.as_ref().is_ok_and(|shown| shown.view.cut());
         let mut pan = (0, 0);
         let mut ask = None;
+        let mut times = 1;
         match event.kind {
             EV_CLOSE => return 0,
             EV_RESIZE | EV_SCALE => {
@@ -485,6 +488,11 @@ fn main(args: wolfos::Args) -> i32 {
                     hold = Some((x, y));
                 }
             }
+            // Away from the user is nearer, as on a map.
+            EV_WHEEL => {
+                ask = Some(if event.steps() < 0 { Do::Larger } else { Do::Smaller });
+                times = event.steps().unsigned_abs().min(SIZES);
+            }
             EV_POINTER => {
                 if let Some(from) = hold {
                     let to = (i32::from(event.x), i32::from(event.y));
@@ -511,7 +519,8 @@ fn main(args: wolfos::Args) -> i32 {
             }
             None | Some(Do::Before | Do::Next) => {}
             Some(size_wanted) => {
-                if let Ok(shown) = &mut shown {
+                for _ in 0..times {
+                    let Ok(shown) = &mut shown else { break };
                     let zoom = match size_wanted {
                         Do::Actual => Zoom::Percent(100),
                         Do::Larger | Do::Smaller => shown.view.step(size_wanted == Do::Larger),

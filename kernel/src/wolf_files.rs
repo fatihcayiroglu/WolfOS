@@ -263,6 +263,8 @@ pub enum Event {
 
 const UP: u16 = 0x52;
 const HOME: u16 = 0x4a;
+/// Steps of the wheel that count at once.
+const MAX_STEPS: u32 = 32;
 const PAGE_UP: u16 = 0x4b;
 const END: u16 = 0x4d;
 const PAGE_DOWN: u16 = 0x4e;
@@ -1207,6 +1209,27 @@ impl<'a> Files<'a> {
         self.viewing.map(|len| &self.view[..len])
     }
 
+    /// Turns of the wheel, positive towards the user: three lines of the
+    /// file shown each, or one entry of the list, which ends at its ends.
+    pub fn wheel(&mut self, steps: i32) -> Event {
+        if self.prompt.is_some() {
+            return Event::None;
+        }
+        let each = if self.viewing.is_some() { 3 } else { 1 };
+        let mut event = Event::None;
+        for _ in 0..steps.unsigned_abs().min(MAX_STEPS) * each {
+            let end = if steps < 0 { 0 } else { self.listing().len.saturating_sub(1) };
+            if self.viewing.is_none() && self.selected == end {
+                break;
+            }
+            match self.key(if steps < 0 { UP } else { DOWN }, true, b"") {
+                Event::None => break,
+                moved => event = moved,
+            }
+        }
+        event
+    }
+
     /// One press or release of a HID usage: Up and Down move in the list;
     /// Enter opens a folder or reads a file; Backspace closes the file
     /// shown or goes up one folder; Escape closes the file.
@@ -1904,8 +1927,25 @@ mod tests {
         assert!(rows(&files, 40, 12)[..11].iter().any(|row| row.contains("line 39")));
         files.key(HOME, true, b"");
         assert_eq!(files.top, 0);
+        // The wheel goes three lines a step, and no further than an end.
+        assert_eq!((files.wheel(2), files.top), (Event::Changed, 6));
+        assert_eq!((files.wheel(-1), files.top), (Event::Changed, 3));
+        files.wheel(i32::MAX);
+        let end = files.top;
+        files.key(END, true, b"");
+        assert_eq!(files.top, end);
+        assert_eq!((files.wheel(1), files.wheel(i32::MIN), files.top), (Event::None, Event::Changed, 0));
         // In the listing they go by pages too.
         files.key(ESCAPE, true, b"");
+        files.key(HOME, true, b"");
+        assert_eq!((files.wheel(-1), files.wheel(1), files.selected), (Event::None, Event::Changed, 1));
+        // It takes back the question a first Delete asked, as a key does.
+        files.key(DELETE, true, b"");
+        assert!(files.confirm.is_some());
+        files.wheel(1);
+        assert!(files.confirm.is_none());
+        files.wheel(100);
+        assert_eq!((files.wheel(1), files.selected), (Event::None, files.listing().len - 1));
         files.key(END, true, b"");
         assert_eq!(files.selected, files.listing().len - 1);
         files.key(HOME, true, b"");

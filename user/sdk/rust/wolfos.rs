@@ -672,6 +672,15 @@ pub const EV_FOCUS: u8 = 6;
 /// The window has `x` pixels to a hundred units now (ADR-0457): 100 until
 /// told. What was drawn stays; drawn again, it has the new detail.
 pub const EV_SCALE: u8 = 7;
+/// The wheel was turned over the window (ADR-0469): [`Event::steps`].
+pub const EV_WHEEL: u8 = 8;
+
+impl Event {
+    /// Steps of the wheel, positive towards the user.
+    pub fn steps(&self) -> i32 {
+        if self.kind == EV_WHEEL { i32::from(self.code as i16) } else { 0 }
+    }
+}
 
 /// The first pixel of unit `at` in a window with `percent` pixels to a
 /// hundred units: what [`Gfx::stretch`] draws over units `a` to `b` is copied

@@ -1150,6 +1150,9 @@ pub mod desk {
 
     /// Ticks for which a program's answer to a key or a click is waited for.
     const LISTEN_TICKS: u64 = 200;
+    /// Steps of the wheel that count at once, and lines of a text to each.
+    const WHEEL_STEPS: u32 = 32;
+    const WHEEL_LINES: i32 = 3;
 
     /// The row of a window's grid with a part in inverse video, its chosen
     /// entry, if there is one.
@@ -4532,6 +4535,54 @@ pub mod desk {
             self.steer(event, buttons, held, screen)
         }
 
+        /// Turn the wheel by `steps`, positive towards the user: the window
+        /// under the pointer moves, whichever the keyboard is on (ADR-0469).
+        #[inline(never)]
+        pub fn wheel(&mut self, steps: i32, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            let turned = self.router.handle(&mut self.desktop, Event::Wheel { dy: steps })?;
+            let Some(Delivery::Wheel { id, x, y, dy }) = turned else { return Ok(None) };
+            let (key, times) = (if dy < 0 { UP } else { DOWN }, dy.unsigned_abs().min(WHEEL_STEPS));
+            match id {
+                FILES_ID => {
+                    if self.files.wheel(dy) != wolf_files::Event::None {
+                        self.show_files()?;
+                    }
+                }
+                EDITOR_ID => {
+                    let (_, rows) = self.editor_window.grid();
+                    let lines = dy.clamp(-(WHEEL_STEPS as i32), WHEEL_STEPS as i32) * WHEEL_LINES;
+                    if self.editor.scroll(lines, rows) {
+                        self.show_editor()?;
+                    }
+                }
+                SETTINGS_ID => {
+                    for _ in 0..times {
+                        self.settings.key(key, true, self.speed, self.audio, self.setup.ease);
+                    }
+                    self.show_settings()?;
+                }
+                MONITOR_ID => {
+                    for _ in 0..times {
+                        self.monitor_key(key)?;
+                    }
+                }
+                LAUNCHER_ID => {
+                    for _ in 0..times {
+                        self.menu.key(key, true);
+                    }
+                    self.show_launcher()?;
+                }
+                _ => {
+                    if let Some(slot) = program(id) {
+                        let buttons = self.router.buttons();
+                        self.windows.push_motion(slot, app_windows::Event::wheel(x, y, dy, buttons));
+                    }
+                }
+            }
+            self.after()?;
+            self.compose(screen)
+        }
+
         /// Follow the pointer to where `event` takes it, then the buttons.
         fn steer(
             &mut self,
@@ -6383,6 +6434,20 @@ pub mod desk {
             let got = events(&mut desk, pid, handle);
             assert!(got.contains(&app_windows::Event::button(5, 7, 0, true, 1)), "{got:?}");
             assert!(got.contains(&app_windows::Event::button(5, 7, 0, false, 0)), "{got:?}");
+            // The wheel is heard by the window under the pointer.
+            for steps in [1, 1, -3] {
+                desk.wheel(steps, &mut b.screen).unwrap();
+            }
+            assert_eq!(events(&mut desk, pid, handle), [app_windows::Event::wheel(5, 7, -1, 0)]);
+            desk.show(SETTINGS_ID).unwrap();
+            let (mx, my, _, _) = desk.window(SETTINGS_ID).unwrap();
+            let row = desk.settings.selected();
+            to(&mut desk, mx + 4, my + 4, &mut 0, &mut b.screen);
+            desk.wheel(1, &mut b.screen).unwrap();
+            assert_ne!(desk.settings.selected(), row);
+            assert!(events(&mut desk, pid, handle).iter().all(|event| event.bytes[0] != app_windows::WHEEL));
+            desk.show(TERMINAL_ID).unwrap();
+            desk.show(app).unwrap();
             // The close button asks the program; the window stays.
             frame_button(&mut desk, app, CLOSE, &mut b.screen);
             assert_eq!(events(&mut desk, pid, handle).last(), Some(&app_windows::Event::close()));

@@ -56,6 +56,6 @@ its own.
   registers have to be laid out as QEMU's are. The translator of a high-speed
   hub is tested as data only: QEMU has no such hub.
 - No SuperSpeed hubs, one interface a device (the first), keyboards by the
-  boot protocol, no wheel, one disk of 512-byte blocks.
+  boot protocol, one disk of 512-byte blocks.
 - No USB sound, camera or Bluetooth on the desktop; sound and Bluetooth have
   their own proofs.

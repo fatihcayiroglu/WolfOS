@@ -1,5 +1,5 @@
-//! PS/2 mouse on the i8042's auxiliary port: the standard three-byte
-//! packet decoder (pure, host-tested) and, in the kernel, the bounded
+//! PS/2 mouse on the i8042's auxiliary port: the packet decoder, of three
+//! bytes or, for a mouse with a wheel, four (pure, host-tested) and, in the kernel, the bounded
 //! controller sequence that turns the port and the mouse's reports on.
 //!
 //! Encodings come from the reference copies in the project's refs folder:
@@ -11,7 +11,10 @@
 //!
 //! Packet byte 0: bit 3 always set, bits 0..3 left/right/middle, bit 4 X
 //! sign, bit 5 Y sign, bits 6 and 7 X/Y overflow. Bytes 1 and 2 are the
-//! low eight bits of the nine-bit motion. Y grows upwards on the wire.
+//! low eight bits of the nine-bit motion. Y grows upwards on the wire. A
+//! mouse asked for 200, 100 and then 80 reports a second that has a wheel
+//! answers with another name from then on and sends a fourth byte: how far
+//! the wheel was turned, signed, positive towards the user.
 
 /// Byte 0 always has this bit; a byte 0 without it is out of step.
 const ALWAYS_ONE: u8 = 0x08;
@@ -30,20 +33,24 @@ pub struct Motion {
     pub dy: i32,
     /// Bit 0 left, bit 1 right, bit 2 middle.
     pub buttons: u8,
+    /// Steps of the wheel, positive towards the user: further down.
+    pub wheel: i32,
 }
 
 /// Collects bytes into packets and resynchronises on a bad first byte.
 #[derive(Clone, Copy, Debug)]
 pub struct Packets {
-    bytes: [u8; 3],
+    bytes: [u8; 4],
+    size: usize,
     len: usize,
     dropped: u32,
     overflowed: u32,
 }
 
 impl Packets {
-    pub const fn new() -> Self {
-        Self { bytes: [0; 3], len: 0, dropped: 0, overflowed: 0 }
+    /// `wheel` is what `enable` found.
+    pub const fn new(wheel: bool) -> Self {
+        Self { bytes: [0; 4], size: if wheel { 4 } else { 3 }, len: 0, dropped: 0, overflowed: 0 }
     }
 
     /// Bytes thrown away while looking for the start of a packet.
@@ -63,22 +70,24 @@ impl Packets {
         }
         self.bytes[self.len] = byte;
         self.len += 1;
-        if self.len < 3 {
+        if self.len < self.size {
             return None;
         }
         self.len = 0;
-        let [head, x, y] = self.bytes;
+        let [head, x, y, turned] = self.bytes;
+        let wheel = if self.size == 4 { i32::from(turned as i8) } else { 0 };
         let buttons = head & BUTTONS;
         if head & OVERFLOW != 0 {
             // The counts wrapped: the direction is unknown, so move nowhere.
             self.overflowed += 1;
-            return Some(Motion { dx: 0, dy: 0, buttons });
+            return Some(Motion { dx: 0, dy: 0, buttons, wheel });
         }
         let nine = |low: u8, negative: bool| i32::from(low) - if negative { 256 } else { 0 };
         Some(Motion {
             dx: nine(x, head & X_SIGN != 0),
             dy: -nine(y, head & Y_SIGN != 0),
             buttons,
+            wheel,
         })
     }
 }
@@ -115,6 +124,12 @@ mod controller {
 
     const MOUSE_SET_DEFAULTS: u8 = 0xf6;
     const MOUSE_ENABLE_REPORTS: u8 = 0xf4;
+    const MOUSE_SAMPLE_RATE: u8 = 0xf3;
+    const MOUSE_NAME: u8 = 0xf2;
+    /// The name of a mouse with a wheel, and the rates that ask for one.
+    const WITH_WHEEL: u8 = 3;
+    const KNOCK: [u8; 3] = [200, 100, 80];
+    const RATE: u8 = 100;
     const ACK: u8 = 0xfa;
 
     /// About a few milliseconds of status reads each.
@@ -180,10 +195,24 @@ mod controller {
         }
     }
 
+    /// Whether the mouse has a wheel, which it then reports.
+    fn wheel() -> Result<bool, &'static str> {
+        for rate in KNOCK {
+            to_mouse(MOUSE_SAMPLE_RATE)?;
+            to_mouse(rate)?;
+        }
+        to_mouse(MOUSE_NAME)?;
+        let name = read(true)?;
+        to_mouse(MOUSE_SAMPLE_RATE)?;
+        to_mouse(RATE)?;
+        Ok(name == WITH_WHEEL)
+    }
+
     /// Turn the auxiliary port and the mouse's reports on, with its IRQ
     /// enabled in the controller's mode byte. Keyboard input is held off
-    /// meanwhile and turned back on before returning, either way.
-    pub fn enable() -> Result<(), &'static str> {
+    /// meanwhile and turned back on before returning, either way. Whether
+    /// the mouse has a wheel.
+    pub fn enable() -> Result<bool, &'static str> {
         command(KBD_DISABLE)?;
         // Anything already waiting belongs to no one now.
         for _ in 0..16 {
@@ -198,9 +227,11 @@ mod controller {
             command(AUX_ENABLE)?;
             let result = (|| {
                 to_mouse(MOUSE_SET_DEFAULTS)?;
+                let wheel = wheel()?;
                 to_mouse(MOUSE_ENABLE_REPORTS)?;
                 command(WRITE_MODE)?;
-                data((mode | MODE_AUX_INT) & !MODE_AUX_DISABLED)
+                data((mode | MODE_AUX_INT) & !MODE_AUX_DISABLED)?;
+                Ok(wheel)
             })();
             if result.is_err() {
                 // Leave the port as it was found: off, its IRQ off.
@@ -226,42 +257,42 @@ mod tests {
 
     #[test]
     fn motion_signs_follow_the_screen() {
-        let mut p = Packets::new();
+        let mut p = Packets::new(false);
         // Right 5, up 3 on the wire: down -3 on screen.
-        assert_eq!(packet(&mut p, [0x08, 5, 3]), Some(Motion { dx: 5, dy: -3, buttons: 0 }));
+        assert_eq!(packet(&mut p, [0x08, 5, 3]), Some(Motion { dx: 5, dy: -3, buttons: 0, wheel: 0 }));
         // Left 1, down 2 on the wire.
-        assert_eq!(packet(&mut p, [0x08 | 0x10 | 0x20, 0xff, 0xfe]), Some(Motion { dx: -1, dy: 2, buttons: 0 }));
+        assert_eq!(packet(&mut p, [0x08 | 0x10 | 0x20, 0xff, 0xfe]), Some(Motion { dx: -1, dy: 2, buttons: 0, wheel: 0 }));
         // The extremes of nine bits.
-        assert_eq!(packet(&mut p, [0x08 | 0x10, 0x00, 0xff]), Some(Motion { dx: -256, dy: -255, buttons: 0 }));
-        assert_eq!(packet(&mut p, [0x08 | 0x20, 0x7f, 0x00]), Some(Motion { dx: 127, dy: 256, buttons: 0 }));
+        assert_eq!(packet(&mut p, [0x08 | 0x10, 0x00, 0xff]), Some(Motion { dx: -256, dy: -255, buttons: 0, wheel: 0 }));
+        assert_eq!(packet(&mut p, [0x08 | 0x20, 0x7f, 0x00]), Some(Motion { dx: 127, dy: 256, buttons: 0, wheel: 0 }));
     }
 
     #[test]
     fn the_three_buttons_and_nothing_else() {
-        let mut p = Packets::new();
+        let mut p = Packets::new(false);
         for buttons in 0..8u8 {
             let m = packet(&mut p, [0x08 | buttons, 0, 0]).unwrap();
-            assert_eq!(m, Motion { dx: 0, dy: 0, buttons });
+            assert_eq!(m, Motion { dx: 0, dy: 0, buttons, wheel: 0 });
         }
     }
 
     #[test]
     fn a_first_byte_without_bit_3_is_skipped_until_one_has_it() {
-        let mut p = Packets::new();
+        let mut p = Packets::new(false);
         assert_eq!(p.feed(0x00), None);
         assert_eq!(p.feed(0x05), None);
         assert_eq!(p.dropped(), 2);
-        assert_eq!(packet(&mut p, [0x09, 2, 0]), Some(Motion { dx: 2, dy: 0, buttons: 1 }));
+        assert_eq!(packet(&mut p, [0x09, 2, 0]), Some(Motion { dx: 2, dy: 0, buttons: 1, wheel: 0 }));
         // Bit 3 in byte 1 or 2 is just motion.
-        assert_eq!(packet(&mut p, [0x08, 0x08, 0x08]), Some(Motion { dx: 8, dy: -8, buttons: 0 }));
+        assert_eq!(packet(&mut p, [0x08, 0x08, 0x08]), Some(Motion { dx: 8, dy: -8, buttons: 0, wheel: 0 }));
         assert_eq!(p.dropped(), 2);
     }
 
     #[test]
     fn overflow_keeps_the_buttons_and_moves_nowhere() {
-        let mut p = Packets::new();
-        assert_eq!(packet(&mut p, [0x08 | 0x40 | 0x01, 0x12, 0x34]), Some(Motion { dx: 0, dy: 0, buttons: 1 }));
-        assert_eq!(packet(&mut p, [0x08 | 0x80 | 0x02, 0x12, 0x34]), Some(Motion { dx: 0, dy: 0, buttons: 2 }));
+        let mut p = Packets::new(false);
+        assert_eq!(packet(&mut p, [0x08 | 0x40 | 0x01, 0x12, 0x34]), Some(Motion { dx: 0, dy: 0, buttons: 1, wheel: 0 }));
+        assert_eq!(packet(&mut p, [0x08 | 0x80 | 0x02, 0x12, 0x34]), Some(Motion { dx: 0, dy: 0, buttons: 2, wheel: 0 }));
         assert_eq!(p.overflowed(), 2);
     }
 
@@ -273,9 +304,23 @@ mod tests {
             let dy = -dy_screen;
             [0x08 | (u8::from(dx < 0) << 4) | (u8::from(dy < 0) << 5) | buttons, dx as u8, dy as u8]
         };
-        let mut p = Packets::new();
+        let mut p = Packets::new(false);
         for (dx, dy, b) in [(40, 30, 0), (-127, 127, 1), (0, -64, 4), (127, -127, 3)] {
-            assert_eq!(packet(&mut p, wire(dx, dy, b)), Some(Motion { dx, dy, buttons: b }));
+            assert_eq!(packet(&mut p, wire(dx, dy, b)), Some(Motion { dx, dy, buttons: b, wheel: 0 }));
         }
+    }
+
+    #[test]
+    fn a_mouse_with_a_wheel_sends_a_fourth_byte() {
+        let mut p = Packets::new(true);
+        for (byte, wheel) in [(1u8, 1), (0xff, -1), (0, 0), (0x80, -128)] {
+            assert_eq!(packet(&mut p, [0x08 | 0x10, 0xfe, 0]), None);
+            assert_eq!(p.feed(byte), Some(Motion { dx: -2, dy: 0, buttons: 0, wheel }));
+        }
+        // Its turns count even where the motion overflowed.
+        assert_eq!(packet(&mut p, [0x08 | 0x40, 9, 9]), None);
+        assert_eq!(p.feed(2), Some(Motion { dx: 0, dy: 0, buttons: 0, wheel: 2 }));
+        // The next first byte is looked at as one.
+        assert_eq!((p.feed(0x01), p.dropped()), (None, 1));
     }
 }

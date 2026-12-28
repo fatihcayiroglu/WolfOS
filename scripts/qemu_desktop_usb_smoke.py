@@ -21,7 +21,7 @@ import time
 
 from protected_desktop_smoke import ATTACHED, DISK_BYTES, FORBIDDEN, UNIT_DEVICE, Desktop, nvme, require
 from qemu_desktop_devices_smoke import CLOSED, leave
-from qemu_desktop_session_smoke import button, key, ready, rel, start_point, taskbar_point
+from qemu_desktop_session_smoke import button, key, ready, rel, launcher_corner, start_point, taskbar_point
 
 PLUGGED = re.compile(r"^WOLFOS_USB_PLUGGED port=([\d.]+) slot=(\d+) speed=(\w+) id=([0-9a-f]{4}:[0-9a-f]{4}) kind=(\w+)$")
 SUMMARY = re.compile(
@@ -140,6 +140,16 @@ def proof(iso: Path) -> None:
             click(place(r, taskbar_point(r, 1)), "WOLFOS_DESKTOP_FOCUS window=3\r\n")
             click(place(r, launcher), "WOLFOS_DESKTOP_LAUNCHER state=open")
             click(place(r, launcher), "WOLFOS_DESKTOP_LAUNCHER state=closed")
+            # Over WolfMonitor's entry, one step of the wheel further is WolfSettings.
+            click(place(r, launcher), "WOLFOS_DESKTOP_LAUNCHER state=open")
+            left, top = launcher_corner(r)
+            qmp.send(*place(r, (left + 60, top + 25)))
+            for down in (True, False):
+                qmp.send({"type": "btn", "data": {"down": down, "button": "wheel-down"}})
+            time.sleep(0.5)
+            start = len(desktop.output)
+            qmp.keys("ret")
+            desktop.wait("WOLFOS_DESKTOP_WINDOW app=4 state=open", start)
             unplug("stick0")
             click(place(r, taskbar_point(r, 0)), "WOLFOS_DESKTOP_FOCUS window=2\r\n")
             desktop.enter("mkdir late", PULLED)

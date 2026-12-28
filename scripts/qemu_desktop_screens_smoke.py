@@ -126,6 +126,14 @@ class Guest:
             {"type": "rel", "data": {"axis": axis, "value": value}} for axis, value in (("x", dx), ("y", dy))])
         time.sleep(0.05)
 
+    def wheel(self, steps):
+        """Turn the wheel, positive towards the user."""
+        for _ in range(abs(steps)):
+            for down in (True, False):
+                self.qmp.run("input-send-event", events=[
+                    {"type": "btn", "data": {"down": down, "button": "wheel-down" if steps > 0 else "wheel-up"}}])
+            time.sleep(0.05)
+
     def capture(self, device):
         # The picture is out once the guest waits for input again. A large
         # screen on a busy host takes longer: it is out when it stays as it is.

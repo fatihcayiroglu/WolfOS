@@ -299,7 +299,9 @@ def proof(iso: Path) -> None:
         print("PASS: the same files on a SATA disk beside the network; no sound device was missed", flush=True)
 
         before = image.read_bytes()
-        output = boot("no remapping unit", lambda desktop: desktop.halt("WOLFOS_DEVICES_NONE"), whole, environment)
+        output = boot("no remapping unit", lambda desktop: desktop.halt("WOLFOS_DEVICES_NONE"),
+                      # A keyboard there would be typed at, and nothing may read it.
+                      [*USB[:2], *whole[len(USB):]], environment)
         require(check_unprotected(output))
         if image.read_bytes() != before:
             raise ValueError("a disk nothing protects was written")

@@ -8,6 +8,8 @@ pub enum Event {
     Key { usage: u16, down: bool },
     /// A mouse moved by this much, and the buttons now held.
     Motion { dx: i32, dy: i32, buttons: u8 },
+    /// A wheel was turned by this many steps, positive towards the user.
+    Wheel { steps: i32 },
     /// A tablet is at this 32768th of the screen each way.
     Place { x: u16, y: u16, buttons: u8 },
 }
@@ -35,6 +37,10 @@ impl Queue {
             match (last, event) {
                 (Event::Motion { dx, dy, buttons }, Event::Motion { dx: x, dy: y, buttons: now }) if *buttons == now => {
                     (*dx, *dy) = (dx.saturating_add(x), dy.saturating_add(y));
+                    return;
+                }
+                (Event::Wheel { steps }, Event::Wheel { steps: more }) => {
+                    *steps = steps.saturating_add(more);
                     return;
                 }
                 (Event::Place { x, y, buttons }, Event::Place { x: to_x, y: to_y, buttons: now }) if *buttons == now => {
@@ -132,6 +138,9 @@ mod tests {
         }
         queue.push(Event::Motion { dx: 1, dy: 1, buttons: 1 });
         queue.push(Event::Key { usage: 4, down: true });
+        for steps in [3, -1] {
+            queue.push(Event::Wheel { steps });
+        }
         queue.push(Event::Place { x: 1, y: 2, buttons: 0 });
         queue.push(Event::Place { x: 3, y: 4, buttons: 0 });
         queue.push(Event::Place { x: 3, y: 4, buttons: 1 });
@@ -139,6 +148,7 @@ mod tests {
             Event::Motion { dx: 2000, dy: -1000, buttons: 0 },
             Event::Motion { dx: 1, dy: 1, buttons: 1 },
             Event::Key { usage: 4, down: true },
+            Event::Wheel { steps: 2 },
             Event::Place { x: 3, y: 4, buttons: 0 },
             Event::Place { x: 3, y: 4, buttons: 1 },
         ] {
