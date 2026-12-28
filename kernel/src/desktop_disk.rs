@@ -1,97 +1,132 @@
-//! The desktop with its files on a disk whose driver does DMA (ADR-0434):
-//! the driver of one NVMe or AHCI disk, run behind the VT-d unit, lends it to
-//! the desktop's WolfFS volume until `halt`.
+//! The desktop's persistent disk: the queue of `write_behind` between WolfFS
+//! and one driver (ADR-0471). The disk is the legacy IDE one, which stays for
+//! good, or an NVMe or AHCI disk behind the VT-d unit, whose driver lends it
+//! until `halt` (ADR-0434).
 
 use crate::serial;
+use crate::user_app;
 use crate::wolffs::{Disk, IoError};
+use wolfos_model::write_behind::{self, Behind};
+pub(crate) use wolfos_model::write_behind::Drive;
+#[cfg(any(nvme_desktop, ahci_desktop))]
+pub(crate) use wolfos_model::write_behind::Failure;
 
 /// The block size WolfFiles works with.
 pub(crate) const BLOCK: usize = crate::wolf_files::BLOCK;
+const _: () = assert!(BLOCK == write_behind::BLOCK);
 
-/// Why a command moved no block.
-pub(crate) enum Failure {
-    /// The disk refused this one; the next may work.
-    Refused,
-    /// The driver no longer knows what the controller does. Its buffers
-    /// may still be written, so nothing may be asked of it again.
-    Broken(&'static str),
-}
+/// What may wait for the disk: 4 MiB, the largest file.
+const WAITING: usize = 8192;
+/// Pages kept of what was read: 1 MiB.
+const KEPT: usize = 256;
+/// How long a flush is waited for, in ticks. Well within what a sound or the
+/// eye bridges, and longer than most disks take.
+const PATIENCE: u64 = 2;
+/// Looks at a command before the desktop goes on without it.
+const LOOKS: u32 = 2000;
 
-/// One disk through its driver, a block a command.
-pub(crate) trait Drive {
-    fn blocks(&self) -> u64;
-    /// `block` is `BLOCK` bytes and `lba` is on the disk in both.
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure>;
-    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), Failure>;
-    /// What was written stays when the power goes.
-    fn flush(&mut self) -> Result<(), Failure>;
-}
-
-/// The disk as WolfFS sees it. `drive` is set only while `run` borrows it.
-struct Lent {
+struct State {
+    /// Set only while the driver is lent.
     drive: Option<*mut dyn Drive>,
-    blocks: u64,
-    broken: Option<&'static str>,
-    reads: u64,
-    writes: u64,
-    flushes: u64,
-    refused: u64,
+    queue: Behind<WAITING, KEPT>,
+    said: bool,
+    shown: bool,
 }
 
-static mut LENT: Lent = Lent { drive: None, blocks: 0, broken: None, reads: 0, writes: 0, flushes: 0, refused: 0 };
+static mut STATE: State = State { drive: None, queue: Behind::NEW, said: false, shown: false };
 
-impl Lent {
-    fn ask(&mut self, what: impl FnOnce(&mut dyn Drive) -> Result<(), Failure>) -> Result<(), IoError> {
-        let Some(drive) = self.drive.filter(|_| self.broken.is_none()) else { return Err(IoError) };
-        // SAFETY: `run` holds the only borrow of the drive for as long as
-        // this pointer is set, and does not use it meanwhile.
-        match what(unsafe { &mut *drive }) {
-            Ok(()) => Ok(()),
-            Err(Failure::Refused) => {
-                self.refused += 1;
-                Err(IoError)
-            }
-            Err(Failure::Broken(why)) => {
-                self.broken = Some(why);
-                serial::write_fmt(format_args!("WOLFOS_DISK_FAILED reason={why}\n"));
-                Err(IoError)
-            }
-        }
+/// Boot CPU only, and never from inside a wait for the disk: `waiting` serves
+/// audio calls, none of which comes here.
+fn state<R>(what: impl FnOnce(&mut Behind<WAITING, KEPT>, &mut dyn Drive) -> R) -> Option<R> {
+    // SAFETY: as above, so this is the only reference.
+    let state = unsafe { &mut *(&raw mut STATE) };
+    // SAFETY: whoever lent the driver does not use it while this is set.
+    let result = what(&mut state.queue, unsafe { &mut *state.drive? });
+    if let Some(why) = state.queue.ended() && !state.said {
+        state.said = true;
+        serial::write_fmt(format_args!("WOLFOS_DISK_FAILED reason={why}\n"));
     }
-
-    fn holds(&self, lba: u64, len: usize) -> Result<(), IoError> {
-        if lba < self.blocks && len == BLOCK { Ok(()) } else { Err(IoError) }
-    }
+    Some(result)
 }
+
+/// The disk as WolfFS sees it.
+struct Lent;
+
+static mut LENT: Lent = Lent;
 
 impl Disk for Lent {
     fn block_size(&self) -> usize {
         BLOCK
     }
     fn blocks(&self) -> u64 {
-        self.blocks
+        state(|_, drive| drive.blocks()).unwrap_or(0)
     }
     fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
-        self.holds(lba, block.len())?;
-        self.ask(|drive| drive.read(lba, block))?;
-        self.reads += 1;
-        Ok(())
+        state(|queue, drive| queue.read(drive, lba, block)).and_then(Result::ok).ok_or(IoError)
     }
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
-        self.holds(lba, block.len())?;
-        self.ask(|drive| drive.write(lba, block))?;
-        self.writes += 1;
-        Ok(())
+        state(|queue, drive| queue.write(drive, lba, block)).and_then(Result::ok).ok_or(IoError)
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        self.ask(|drive| drive.flush())?;
-        self.flushes += 1;
-        Ok(())
+        let until = user_app::ticks() + PATIENCE;
+        state(|queue, drive| queue.flush(drive, || user_app::ticks() < until)).and_then(Result::ok).ok_or(IoError)
     }
+    fn settle(&mut self) -> Result<(), IoError> {
+        // Whoever asks wants to know what the disk itself has.
+        state(|queue, drive| {
+            let settled = queue.settle(drive);
+            queue.forget();
+            settled
+        }).and_then(Result::ok).ok_or(IoError)
+    }
+}
+
+/// `drive` as the desktop's disk for good. Boot CPU only, once.
+pub(crate) fn lend(drive: &'static mut dyn Drive) -> &'static mut dyn Disk {
+    // SAFETY: boot CPU only, before the desktop uses the disk.
+    unsafe {
+        STATE.drive = Some(drive);
+        &mut *(&raw mut LENT)
+    }
+}
+
+/// Give the disk what waits for it, for a tick at most.
+pub(crate) fn carry_on() {
+    let until = user_app::ticks() + 1;
+    state(|queue, drive| {
+        let mut looks = 0;
+        while queue.busy() && looks < LOOKS && user_app::ticks() < until {
+            looks = if queue.step(drive) { 0 } else { looks + 1 };
+            core::hint::spin_loop();
+        }
+    });
+}
+
+/// Wait until nothing waits any more: the machine is about to stop.
+pub(crate) fn settle() {
+    if let Some(counts) = state(|queue, drive| {
+        let _ = queue.settle(drive);
+        queue.counts()
+    }) {
+        serial::write_fmt(format_args!(
+            "WOLFOS_DISK_QUEUE writes={} flushes={} promised={} deepest={}\n",
+            counts.writes, counts.flushes, counts.promised, counts.deepest
+        ));
+    }
+}
+
+/// Whether writing has ended since this was last asked.
+pub(crate) fn ended() -> bool {
+    // SAFETY: boot CPU only, as in `state`.
+    let state = unsafe { &mut *(&raw mut STATE) };
+    let news = state.said && !state.shown;
+    state.shown |= news;
+    news
 }
 
 /// `desktop`, which runs until `halt`, with `drive` as its persistent disk.
 /// Boot CPU only, one disk at a time.
+#[cfg(any(nvme_desktop, ahci_desktop))]
 pub(crate) fn run(
     bus: &str,
     drive: &mut dyn Drive,
@@ -100,29 +135,28 @@ pub(crate) fn run(
     let blocks = drive.blocks();
     serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus={bus} sectors={blocks} dma=1\n"));
     // SAFETY: only the lifetime changes. The pointer is taken back below,
-    // before the borrow ends, and `Lent` alone uses it.
-    let drive = unsafe { core::mem::transmute::<*mut (dyn Drive + '_), *mut (dyn Drive + 'static)>(drive) };
-    // SAFETY: boot CPU only, one disk at a time; nothing else names LENT but the
-    // desktop, through this reference, until it returns.
-    let lent = unsafe { &mut *(&raw mut LENT) };
-    (lent.drive, lent.blocks) = (Some(drive), blocks);
-    let ran = desktop(lent);
-    // SAFETY: as above; the desktop has returned and touches no file again.
-    let lent = unsafe { &mut *(&raw mut LENT) };
-    lent.drive = None;
+    // before the borrow ends, and `state` alone uses it.
+    let drive = unsafe { &mut *core::mem::transmute::<*mut (dyn Drive + '_), *mut (dyn Drive + 'static)>(drive) };
+    let ran = desktop(lend(drive));
+    // `halt` has done so already, unless the desktop never came up.
+    state(|queue, drive| queue.settle(drive));
+    // SAFETY: as in `state`; the desktop has returned and touches no file again.
+    let state = unsafe { &mut *(&raw mut STATE) };
+    state.drive = None;
     ran?;
-    if let Some(why) = lent.broken {
+    if let Some(why) = state.queue.ended().filter(|_| state.queue.lost()) {
         return Err(why);
     }
+    let counts = state.queue.counts();
     serial::write_fmt(format_args!(
         "WOLFOS_DISK_DESKTOP_OK reads={} writes={} flushes={} refused={}\n",
-        lent.reads, lent.writes, lent.flushes, lent.refused
+        counts.reads, counts.writes, counts.flushes, counts.refused
     ));
     Ok(())
 }
 
 /// The desktop with `drive` as its only device.
-#[cfg(not(protected_desktop))]
+#[cfg(all(any(nvme_desktop, ahci_desktop), not(protected_desktop)))]
 pub(crate) fn alone(bus: &str, drive: &mut dyn Drive) -> Result<(), &'static str> {
     use wolfos_model::{audio_service, net_service};
     run(bus, drive, |disk| {

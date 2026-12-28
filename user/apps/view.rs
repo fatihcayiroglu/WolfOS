@@ -35,7 +35,7 @@ mod png;
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use picture_view::{Scaler, View, Zoom};
-use wolfos::{pixel, File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_POINTER, EV_RESIZE, EV_SCALE};
+use wolfos::{pixel, File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
 
 /// The bar under the picture.
 const BAR: u32 = 24;
@@ -485,6 +485,8 @@ fn main(args: wolfos::Args) -> i32 {
                     hold = Some((x, y));
                 }
             }
+            // Away from the user is closer, as on maps.
+            EV_WHEEL => ask = Some(if event.wheel() < 0 { Do::Larger } else { Do::Smaller }),
             EV_POINTER => {
                 if let Some(from) = hold {
                     let to = (i32::from(event.x), i32::from(event.y));

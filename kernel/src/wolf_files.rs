@@ -179,6 +179,12 @@ impl Disk for Store<'_> {
             Store::Disk(disk) | Store::System(disk, _) => disk.flush(),
         }
     }
+    fn settle(&mut self) -> Result<(), IoError> {
+        match self {
+            Store::Ram(_) => Ok(()),
+            Store::Disk(disk) | Store::System(disk, _) => disk.settle(),
+        }
+    }
 }
 
 /// Blocks at the start of a disk that must all read as zero before
@@ -808,6 +814,11 @@ impl<'a> Files<'a> {
         volume.copy(&mut self.disk, &mut self.scratch, from, to)
     }
 
+    /// Wait until every change is on the disk.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        self.disk.settle().map_err(|_| Error::Io)
+    }
+
     /// Read every file against its checksum (ADR-0207), giving `bad` the
     /// path of each that fails, and why. Nothing is written.
     pub fn check(&mut self, bad: &mut dyn FnMut(&str, Error)) -> Result<wolffs::Verified, Error> {
@@ -941,6 +952,22 @@ impl<'a> Files<'a> {
     /// Whether a prompt is open and takes text.
     pub fn asking(&self) -> bool {
         self.prompt.is_some()
+    }
+
+    /// Go `lines` on in the file shown or the list, back with less than none.
+    /// Unlike the arrow keys it stops at a list's ends.
+    pub fn scroll(&mut self, lines: i32) {
+        if self.asking() {
+            return;
+        }
+        if self.viewing.is_some() {
+            for _ in 0..lines.unsigned_abs() {
+                let _ = self.key(if lines < 0 { UP } else { DOWN }, true, b"");
+            }
+        } else if self.volume.is_some() {
+            let last = self.listing().len.saturating_sub(1);
+            self.selected = self.selected.saturating_add_signed(lines as isize).min(last);
+        }
     }
 
     /// What was copied from the prompt since this was asked last, for the

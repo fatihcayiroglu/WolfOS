@@ -15,6 +15,8 @@
 // and the event wait gate built on them.
 pub mod access_tree;
 pub mod ati_2d;
+pub mod device_manager;
+pub mod device_profile;
 pub mod display_features;
 pub mod bmp;
 pub mod deflate;
@@ -25,6 +27,7 @@ pub mod png_writer;
 pub mod calculator;
 pub mod civil_time;
 pub mod screenshot;
+pub mod write_behind;
 pub mod process_lifecycle;
 pub mod process_table;
 pub mod ring3_event_wait_gate;

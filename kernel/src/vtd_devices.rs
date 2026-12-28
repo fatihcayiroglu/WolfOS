@@ -269,7 +269,11 @@ impl Host<'_, '_, '_, '_> {
             let _ = self.unmap(registers);
             return Err("frame_allocation_failed");
         };
+        crate::device_watch::claim(function, D::NAME, true);
         let (outcome, quiet) = self.domain::<D, N>(&endpoint, function, command, &mut frames, serve);
+        if quiet {
+            crate::device_watch::release(function);
+        }
         // Memory the device might still reach is kept, never freed, and its
         // registers stay mapped with it.
         if !quiet {

@@ -213,28 +213,41 @@ impl Port<'_> {
     /// Issue the prepared commands in `mask` with one PxCI write and wait
     /// until every one completes or the port reports an error.
     fn issue(&mut self, mask: u32) -> Result<(), Refusal> {
-        // The headers and tables are ordinary stores to write-back memory;
-        // the fence keeps them ahead of the uncached PxCI store.
-        fence(Ordering::SeqCst);
-        write32(self.register(layout::PX_CI), mask);
-        self.commands += mask.count_ones();
-        let ci = self.register(layout::PX_CI);
-        let is = self.register(layout::PX_IS);
-        let mut done = false;
+        self.start_issue(mask);
+        let mut done = None;
         let mut patience = Patience::new(WAIT_SPINS / 64);
         while patience.more() {
-            if read32(is) & layout::IS_FATAL != 0 {
-                break;
-            }
-            if read32(ci) & mask == 0 {
-                done = true;
+            done = self.look(mask);
+            if done.is_some() {
                 break;
             }
             #[cfg(protected_desktop)]
             crate::desktop_session::keep_sounding();
             core::hint::spin_loop();
         }
+        self.end(mask, done == Some(true))
+    }
+
+    fn start_issue(&mut self, mask: u32) {
+        // The headers and tables are ordinary stores to write-back memory;
+        // the fence keeps them ahead of the uncached PxCI store.
         fence(Ordering::SeqCst);
+        write32(self.register(layout::PX_CI), mask);
+        self.commands += mask.count_ones();
+    }
+
+    /// Whether the commands in `mask` completed, or `None` while they may.
+    fn look(&self, mask: u32) -> Option<bool> {
+        if read32(self.register(layout::PX_IS)) & layout::IS_FATAL != 0 {
+            return Some(false);
+        }
+        (read32(self.register(layout::PX_CI)) & mask == 0).then_some(true)
+    }
+
+    /// Close the books on the commands in `mask`.
+    fn end(&mut self, mask: u32, done: bool) -> Result<(), Refusal> {
+        fence(Ordering::SeqCst);
+        let is = self.register(layout::PX_IS);
         let status = read32(is);
         if done && status & layout::IS_FATAL == 0 {
             // Completion interrupts are off; clear what the commands set.
@@ -814,6 +827,7 @@ pub(crate) mod translated {
         #[cfg(not(protected_desktop))]
         use crate::desktop_disk;
         use crate::desktop_disk::{BLOCK, Drive, Failure};
+        use crate::patience::Patience;
         use crate::serial;
 
         const _: () = assert!(SECTOR == BLOCK);
@@ -826,6 +840,8 @@ pub(crate) mod translated {
         struct Sata<'p, 'f> {
             port: &'p mut Port<'f>,
             sectors: u64,
+            /// How long the command in slot 0 has been under way.
+            under_way: Option<Patience>,
         }
 
         impl Sata<'_, '_> {
@@ -846,24 +862,46 @@ pub(crate) mod translated {
             }
         }
 
+        impl Sata<'_, '_> {
+            fn start(&mut self, command: u8, lba: u64, bytes: usize) -> Result<(), Failure> {
+                let buffer = if bytes == 0 { 0 } else { self.port.frames.dma[DATA_C] };
+                self.port.prepare(0, command, lba, (bytes / BLOCK) as u16, buffer, bytes as u32).map_err(Failure::Broken)?;
+                self.port.start_issue(1);
+                self.under_way = Some(Patience::new(super::super::WAIT_SPINS / 64));
+                Ok(())
+            }
+        }
+
         impl Drive for Sata<'_, '_> {
             fn blocks(&self) -> u64 {
                 self.sectors
             }
-            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
-                let outcome = self.port.one(0, layout::ATA_READ_DMA_EXT, lba, 1, Some((DATA_A, 0)));
+            fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure> {
+                let outcome = self.port.one(0, layout::ATA_READ_DMA_EXT, lba, (blocks.len() / BLOCK) as u16, Some((DATA_A, 0)));
                 self.settle(outcome)?;
-                block.copy_from_slice(&self.port.frames.page(DATA_A)[..BLOCK]);
+                blocks.copy_from_slice(&self.port.frames.page(DATA_A)[..blocks.len()]);
                 Ok(())
             }
-            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), Failure> {
-                self.port.frames.page(DATA_C)[..BLOCK].copy_from_slice(block);
-                let outcome = self.port.one(0, layout::ATA_WRITE_DMA_EXT, lba, 1, Some((DATA_C, 0)));
-                self.settle(outcome)
+            fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
+                self.port.frames.page(DATA_C)[..blocks.len()].copy_from_slice(blocks);
+                self.start(layout::ATA_WRITE_DMA_EXT, lba, blocks.len())
             }
-            fn flush(&mut self) -> Result<(), Failure> {
-                let outcome = self.port.one(0, layout::ATA_FLUSH_CACHE_EXT, 0, 0, None);
-                self.settle(outcome)
+            fn start_flush(&mut self) -> Result<(), Failure> {
+                self.start(layout::ATA_FLUSH_CACHE_EXT, 0, 0)
+            }
+            fn finished(&mut self) -> Option<Result<(), Failure>> {
+                let patience = self.under_way.as_mut()?;
+                let done = match self.port.look(1) {
+                    None if patience.still() => return None,
+                    done => done == Some(true),
+                };
+                self.under_way = None;
+                let outcome = self.port.end(1, done);
+                Some(self.settle(outcome))
+            }
+            #[cfg(protected_desktop)]
+            fn waiting(&mut self) {
+                crate::desktop_session::keep_sounding();
             }
         }
 
@@ -891,7 +929,7 @@ pub(crate) mod translated {
         ) -> Result<Evidence, &'static str> {
             *controller_was_enabled = read32(layout::REG_GHC) & layout::GHC_AE != 0;
             let (found, (), commands) = run(frames, |port, identity| {
-                desktop(&mut Sata { port, sectors: identity.sectors })?;
+                desktop(&mut Sata { port, sectors: identity.sectors, under_way: None })?;
                 let mut io = Io { port };
                 if io.read(frames.dma[DATA_C])? != 0 {
                     return Err("reference_read_failed");

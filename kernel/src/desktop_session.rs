@@ -37,6 +37,7 @@ use wolfos_model::speech::Speaker;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
+use wolfos_model::write_behind::Failure;
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -60,6 +61,8 @@ pub struct Boot {
     pub cpus: usize,
     pub pci: crate::pci::PciSummary,
     pub power: Option<acpi_walk::PowerPlan>,
+    /// What kind of machine it is (ADR-0469).
+    pub device: wolfos_model::device_profile::Seen,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
     /// The fonts file the start-up medium brings (ADR-0449).
@@ -85,21 +88,26 @@ impl Boot {
 /// The persistent disk, when a legacy IDE channel has one (ADR-0342).
 struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>);
 
-impl crate::wolffs::Disk for AtaDisk {
-    fn block_size(&self) -> usize {
-        ata_pio::SECTOR
-    }
+/// The driver finds its way back after any error, so none is `Broken`.
+impl crate::desktop_disk::Drive for AtaDisk {
     fn blocks(&self) -> u64 {
         self.0.sectors()
     }
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), crate::wolffs::IoError> {
-        self.0.read_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
+        self.0.read_sector(lba, block).map_err(|_| Failure::Refused)
     }
-    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), crate::wolffs::IoError> {
-        self.0.write_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
+        self.0.start_write(lba, blocks).map_err(|_| Failure::Refused)
     }
-    fn flush(&mut self) -> Result<(), crate::wolffs::IoError> {
-        self.0.flush().map_err(|_| crate::wolffs::IoError)
+    fn start_flush(&mut self) -> Result<(), Failure> {
+        self.0.start_flush().map_err(|_| Failure::Refused)
+    }
+    fn finished(&mut self) -> Option<Result<(), Failure>> {
+        Some(self.0.finished()?.map_err(|_| Failure::Refused))
+    }
+    /// The processor hands over every sector itself.
+    fn most(&self) -> usize {
+        1
     }
 }
 
@@ -108,22 +116,25 @@ static mut ATA_DISK: Option<AtaDisk> = None;
 /// A disk on the primary channel of a PCI IDE controller in
 /// compatibility mode. No port is touched unless PCI reports one, and no
 /// DMA or PCI command register is ever written.
-fn find_disk() -> Option<&'static mut AtaDisk> {
-    let mut legacy = false;
+fn find_disk() -> Option<&'static mut dyn wolf_files::Disk> {
+    let mut legacy = None;
     crate::pci::for_each_function(|address| {
         let id = crate::pci::function_identity(address);
-        legacy |= ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface);
+        if ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface) {
+            legacy = legacy.or(Some(address));
+        }
     });
-    if !legacy {
+    let Some(controller) = legacy else {
         serial::write_line("WOLFOS_DISK_NONE reason=no_legacy_ide_channel");
         return None;
-    }
+    };
     match ata_pio::Ata::probe(ata_pio::LegacyPorts, ata_pio::PRIMARY, ata_pio::PRIMARY_CONTROL) {
         Ok(ata) => {
             serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus=ata_pio sectors={} dma=0\n", ata.sectors()));
+            crate::device_watch::claim(controller, "ATA PIO", false);
             // SAFETY: boot CPU only, once, before the desk exists.
             let slot = unsafe { &mut *(&raw mut ATA_DISK) };
-            Some(slot.insert(AtaDisk(ata)))
+            Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata))))
         }
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
@@ -652,16 +663,27 @@ impl Processes for KernelProcs<'_, '_> {
         }
     }
     fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
-        let hardware = crate::pci::inventory();
-        for found in hardware.functions() {
+        let ledger = crate::device_watch::ledger();
+        for entry in ledger.entries() {
             each(&DeviceInfo {
-                at: (found.bus, found.device, found.function),
-                ids: (found.vendor_id, found.device_id),
-                kind: found.kind(),
-                support: found.support().label(),
+                at: entry.at(),
+                ids: (entry.found.vendor_id, entry.found.device_id),
+                kind: entry.found.kind(),
+                support: entry.state().label(),
+                word: entry.state().word(),
+                dma: entry.dma(),
+                system: entry.system(),
             });
         }
-        hardware.total()
+        ledger.total()
+    }
+    fn stop_device(&mut self, at: wolfos_model::device_manager::At, reset: bool) -> Result<(), &'static str> {
+        if reset {
+            return crate::device_watch::reset(at);
+        }
+        crate::device_watch::stop(at)?;
+        crate::device_watch::let_go(at);
+        Ok(())
     }
     fn sounds(&mut self, each: &mut dyn FnMut(&SoundInfo)) -> bool {
         use audio_service::Direction;
@@ -879,8 +901,8 @@ mod sounding {
         }
     }
 
-    /// A disk's driver calls this as often as it likes while it waits. If a
-    /// sound is open, programs get a tick of every three, and only their
+    /// A disk's driver calls this as often as it likes while it waits. The
+    /// network's packets are taken and answered (ADR-0472). If a sound is open, programs get a tick of every three, and only their
     /// audio calls are answered: any other might need the disk that is busy,
     /// or the desk, which is waiting for it.
     pub(crate) fn keep() {
@@ -893,7 +915,11 @@ mod sounding {
             return;
         }
         // SAFETY: as above.
-        serve(unsafe { session.as_ref() }, now);
+        let session = unsafe { session.as_ref() };
+        if let Ok(mut services) = session.try_borrow_mut() {
+            services.link.poll();
+        }
+        serve(session, now);
         *served = user_app::ticks();
     }
 
@@ -1289,8 +1315,30 @@ fn facts(boot: &Boot) -> Facts {
         unix: user_app::wall(),
         // And this.
         zone: 0,
+        device: boot.device,
         power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
     }
+}
+
+/// See whether a device came or went, and say so in the status bar.
+#[inline(never)]
+fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut Desk<'_>) {
+    use wolfos_model::device_manager::Event;
+    let mut told = |text: &str| if let Err(error) = desk.notify(text.as_bytes()) {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=devices reason={error}\n"));
+    };
+    crate::device_watch::service_slots(now, &mut told);
+    if crate::desktop_disk::ended() {
+        told("The disk refuses writes: the last changes are not on it");
+    }
+    watch.step(now, |event| {
+        let (found, what) = match event {
+            Event::Added(found) => (found, "was added"),
+            Event::Removed(found, false) => (found, "was removed"),
+            Event::Removed(found, true) => (found, "was removed while in use"),
+        };
+        told(Text::<80>::of(format_args!("{} {what}", found.kind())).as_str());
+    });
 }
 
 /// Why the desktop can't be shown; the boot then halts as it always did.
@@ -1301,7 +1349,7 @@ fn unavailable(reason: &str) -> ! {
 
 /// Whether to look for the mouse: the firmware's word on the 8042 when its
 /// FADT carries the flag, else a bounded probe.
-fn mouse(boot: &Boot) -> Result<(), &'static str> {
+fn mouse(boot: &Boot) -> Result<bool, &'static str> {
     if boot.power.as_ref().and_then(|plan| plan.fadt.i8042()) == Some(false) {
         return Err("no_8042");
     }
@@ -1323,6 +1371,7 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
     let idle_until = user_app::ticks() + u64::from(user_app::TICK_HZ);
     loop {
         services.borrow_mut().poll();
+        crate::desktop_disk::carry_on();
         refresh();
         x86_64::instructions::interrupts::disable();
         if *keyboard {
@@ -1464,6 +1513,10 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
         evidence(packets);
         // No engine may run on into a stopped or restarting machine.
         services.borrow_mut().stop();
+        // `halt` waits for the disk once the programs have ended.
+        if !matches!(action, Action::Halt) {
+            crate::desktop_disk::settle();
+        }
     }
     match action {
         // The desk handles these itself.
@@ -1525,6 +1578,7 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     }
     // A call answered above may have opened the device again.
     services.borrow_mut().stop();
+    crate::desktop_disk::settle();
     x86_64::instructions::interrupts::disable();
     serial::write_line("WOLFOS_DESKTOP_HALT");
 }
@@ -1626,7 +1680,7 @@ fn desktop(
     // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
     // disk waits for `disk format`; any other disk is left alone.
     let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
-    if let Some(disk) = disk.or_else(|| find_disk().map(|disk| disk as _)) {
+    if let Some(disk) = disk.or_else(find_disk) {
         match wolf_files.use_disk(disk) {
             Ok(()) => {}
             Err((disk, why)) => {
@@ -1713,7 +1767,8 @@ fn desktop(
     x86_64::instructions::interrupts::disable();
     let found = mouse(&boot);
     match found {
-        Ok(()) => {
+        Ok(wheel) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_DEVICE wheel={}\n", u8::from(wheel)));
             user_app::start_clock();
             ps2_irq::start_with_aux();
         }
@@ -1765,7 +1820,7 @@ fn desktop(
     // From when on this kernel has shown that it works.
     let proven = user_app::ticks() + PROVEN_TICKS;
     let mut set1 = Set1::new();
-    let mut packets = ps2_mouse::Packets::new();
+    let mut packets = if found == Ok(true) { ps2_mouse::Packets::with_wheel() } else { ps2_mouse::Packets::new() };
     let mut held = 0u8;
     let mut keyboard = true;
     let mut pointer = shown.arrow;
@@ -1791,6 +1846,7 @@ fn desktop(
     let mut refreshed = 0u64;
     // And when it next looks at the clock chip, which counts better.
     let mut look = CLOCK_TICKS;
+    let mut watch = crate::device_watch::Watch::new();
     loop {
         match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {
             Input::Idle => {
@@ -1808,6 +1864,7 @@ fn desktop(
                 if now >= proven {
                     prove(&mut desk);
                 }
+                watch_devices(&mut watch, now, &mut desk);
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, &mut shown)) {
@@ -1848,6 +1905,9 @@ fn desktop(
             }
             Input::Mouse(byte) => {
                 let Some(motion) = packets.feed(byte) else { continue };
+                if let Err(error) = desk.wheel(motion.wheel) {
+                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=wheel reason={error}\n"));
+                }
                 match desk.pointer(motion.dx, motion.dy, motion.buttons, &mut held, &mut shown) {
                     Ok(_) => {
                         // Restart or Power off chosen in the launcher.

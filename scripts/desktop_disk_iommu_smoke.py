@@ -211,6 +211,8 @@ def proof(kind: str, iso: Path) -> None:
         def second(desktop):
             desktop.enter("run apps/hello.elf", "WOLFOS_APP_EXIT name=hello ")
             desktop.save("second.txt", "wolfdisksecond")
+            # On a disk that takes long a save may still wait (ADR-0471).
+            desktop.enter("disk sync", "WOLFOS_DESKTOP_COMMAND name=disk_sync\r\n")
 
         output = boot("second boot", plain, second)
         require(check_mount(kind, output, 3))

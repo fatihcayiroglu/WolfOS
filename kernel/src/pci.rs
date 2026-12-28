@@ -29,22 +29,6 @@ const MAX_LOGGED: usize = 20;
 /// the incomplete enumeration rather than guess.
 pub const MAX_DISPLAY_IDENTITIES: usize = 4;
 
-/// The functions kept for the desktop's `devices` command.
-#[cfg(wolfos_desktop)]
-pub type Inventory = wolfos_model::hardware::Inventory<64>;
-/// Filled once by `discover`; not part of the summary, which is copied on
-/// the boot stack.
-#[cfg(wolfos_desktop)]
-static mut INVENTORY: Inventory = Inventory::new();
-
-/// The functions `discover` found.
-#[cfg(wolfos_desktop)]
-pub fn inventory() -> &'static Inventory {
-    // SAFETY: only `discover` writes it, on the boot CPU before the desktop,
-    // the only reader, starts.
-    unsafe { &*(&raw const INVENTORY) }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PciAddress {
     pub bus: u8,
@@ -253,7 +237,7 @@ pub(crate) fn config_read_u16(address: PciAddress, offset: u8) -> u16 {
     (config_read_u32(address, offset & !3) >> (8 * u32::from(offset & 2))) as u16
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
         | ((bus as u32) << 16)
@@ -262,7 +246,7 @@ fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
         | (u32::from(offset) & 0xfc)
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
 fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
     // Dedicated QEMU-only BAR-size test. Never exported to regular PCI
     // discovery or enabled for physical hardware.
@@ -281,11 +265,12 @@ fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
 /// so Slot Status' write-one-to-clear bits are written only when they
 /// are the target. Same constraints as [`read_u32`]: BSP only,
 /// interrupts disabled.
-/// Resource assignment for a hot-added function (ADR-0311): a 32-bit
+/// Resource assignment for a hot-added function (ADR-0311), and what a
+/// function had before it was reset (ADR-0470): a 32-bit
 /// write of one BAR dword in the first 256 bytes. Same constraints as
 /// [`read_u32`]: BSP only, interrupts disabled. Only dword-aligned BAR
 /// offsets of a header type 0 function are written.
-#[cfg(feature = "pcie-hotplug-smoke")]
+#[cfg(any(wolfos_desktop, feature = "pcie-hotplug-smoke"))]
 pub(crate) fn legacy_write_bar(address: PciAddress, offset: u8, value: u32) {
     if !(0x10..=0x24).contains(&offset) || offset & 3 != 0 {
         return;
@@ -293,7 +278,7 @@ pub(crate) fn legacy_write_bar(address: PciAddress, offset: u8, value: u32) {
     write_config_u32(address.bus, address.device, address.function, offset, value);
 }
 
-#[cfg(feature = "pcie-hotplug-smoke")]
+#[cfg(any(wolfos_desktop, feature = "pcie-hotplug-smoke"))]
 pub(crate) fn legacy_write_u16(address: PciAddress, offset: u8, value: u16) {
     if offset & 1 != 0 {
         return;
@@ -911,17 +896,7 @@ fn record(
     }
     summary.devices += 1;
     #[cfg(wolfos_desktop)]
-    // SAFETY: boot CPU only, during `discover`; no reference is alive.
-    unsafe { &mut *(&raw mut INVENTORY) }.record(wolfos_model::hardware::Found {
-        bus,
-        device: slot,
-        function,
-        vendor_id: vendor,
-        device_id: device,
-        class,
-        subclass,
-        interface: prog_if,
-    });
+    crate::device_watch::record((bus, slot, function));
     match class {
         0x01 => summary.storage += 1,
         0x02 => summary.networks += 1,

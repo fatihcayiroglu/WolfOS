@@ -42,7 +42,7 @@ impl core::fmt::Display for Requester {
     }
 }
 
-fn allowed_firmware_region(physical: u64, length: usize, memmap: &[&Entry]) -> bool {
+pub(crate) fn allowed_firmware_region(physical: u64, length: usize, memmap: &[&Entry]) -> bool {
     let Some(end) = physical.checked_add(length as u64) else { return false; };
     memmap.iter().copied().any(|entry| {
         let allowed = entry.type_ == MEMMAP_ACPI_RECLAIMABLE
@@ -685,6 +685,8 @@ fn discover_inner(
     // than one FACP the DSDT is not chosen, and nothing is asked.
     let (osc_bridges, osc_ranges_known) =
         report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, &ssdts, ssdt_count, hhdm, memmap);
+    #[cfg(wolfos_desktop)]
+    crate::device_watch::find_slots(&osc_bridges, osc_ranges_known);
     // Keep only the ownership-checked MCFG for the later one-pass DMA inventory.
     let mut approved_mcfg = None;
     let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {
@@ -1349,6 +1351,58 @@ pub struct PowerPlan {
     pub fadt: crate::acpi_power::Fadt,
     /// `\_S5` sleep types, if the DSDT has a usable one.
     pub s5: Option<crate::acpi_power::SleepTypes>,
+}
+
+/// Whether the DSDT or an SSDT declares a battery and a lid (PNP0C0A,
+/// PNP0C0D). A declared one is `Some(true)` even if the firmware may say
+/// later that it is absent; `None` where a table could not be read whole.
+#[cfg(wolfos_desktop)]
+pub fn battery_and_lid(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> (Option<bool>, Option<bool>) {
+    use crate::aml::{Object, Walk, for_each_object, names_id};
+
+    let (mut battery, mut lid, mut whole) = (false, false, true);
+    let mut look = |bytes: &[u8]| {
+        let read = for_each_object(&bytes[SDT_HEADER_LEN..], &mut |path, object| {
+            if let Object::Name(data) = object
+                && path.last().is_some_and(|name| name == *b"_HID" || name == *b"_CID")
+            {
+                battery |= names_id(data, b"PNP0C0A");
+                lid |= names_id(data, b"PNP0C0D");
+            }
+            Walk::Continue
+        });
+        // What stands inside a conditional was not seen.
+        whole &= read == Ok(false);
+    };
+    let mut others = || -> Option<u64> {
+        let root = match info.xsdt_physical {
+            Some(xsdt) if xsdt != 0 => xsdt,
+            _ => info.rsdt_physical.into(),
+        };
+        // SAFETY: as in `discover_inner`, every table is bounds- and
+        // checksum-checked inside mapped ACPI firmware RAM before it is read.
+        let root = unsafe { load_sdt(root, hhdm, memmap) }.ok()?;
+        let root = RootTable::parse(&root).ok()?;
+        let mut dsdt = None;
+        for index in 0..root.len().min(MAX_ROOT_ENTRIES) {
+            // SAFETY: see above.
+            let table = unsafe { load_sdt(root.physical_at(index)?, hhdm, memmap) }.ok()?;
+            match &table.signature() {
+                b"SSDT" => look(table.bytes()),
+                b"FACP" => dsdt = Some(crate::acpi_power::parse_fadt(table.bytes()).ok()?.dsdt),
+                _ => {}
+            }
+        }
+        dsdt
+    };
+    let dsdt = others();
+    // SAFETY: see above.
+    match dsdt.and_then(|dsdt| unsafe { load_sdt(dsdt, hhdm, memmap) }.ok()) {
+        Some(dsdt) if dsdt.signature() == *b"DSDT" => look(dsdt.bytes()),
+        _ => whole = false,
+    }
+    let said = |found: bool| if found || whole { Some(found) } else { None };
+    (said(battery), said(lid))
 }
 
 /// Read the FADT and `\_S5`, printing WOLFOS_ACPI_FADT_OK and

@@ -6,6 +6,7 @@
 //! values into the file's text and back.
 
 use wolfos_model::audio_service::Controls;
+use wolfos_model::device_profile::{Decision, Profile};
 use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::lens::ZOOMS;
 use wolfos_model::net_policy::Access;
@@ -76,6 +77,8 @@ pub enum Row {
     App(usize),
     /// How many firewall rules there are; they are made in WolfTerminal.
     Rules,
+    /// What kind of machine it is, or that the firmware says (ADR-0469).
+    Device,
 }
 
 /// The programs that use the network.
@@ -99,12 +102,13 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 30] = [
+const ROWS: [Row; 31] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
     Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Letters,
     Row::Contrast, Row::Sticky, Row::Pointer, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys,
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
+    Row::Device,
 ];
 
 /// What a key asks the desktop to do.
@@ -133,6 +137,8 @@ pub enum Change {
     /// Another access for one of `NET_APPS`.
     App(usize, i8),
     Letters(i8),
+    /// The next kind of machine (+1) or the one before (-1).
+    Device(i8),
     Ease(Ease),
     /// The next size this screen offers (+1) or the one before (-1).
     Screen(usize, i8),
@@ -141,7 +147,7 @@ pub enum Change {
 /// The file the desktop keeps its settings in, at the volume's root.
 pub const FILE: &str = "settings.conf";
 /// The most bytes that file holds when written here.
-pub const FILE_BYTES: usize = 448;
+pub const FILE_BYTES: usize = 480;
 
 /// Settings read back from `FILE`: each one only if its line was there
 /// and its value one the desktop offers.
@@ -281,11 +287,13 @@ pub struct Settings {
     pub sound: bool,
     /// The network when the window was drawn.
     pub net: Net,
+    /// The kind of machine the firmware describes.
+    pub device: Decision,
 }
 
 impl Settings {
     pub const fn new() -> Self {
-        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 } }
+        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, device: Decision { profile: Profile::Desktop, source: wolfos_model::device_profile::Source::Fallback } }
     }
 
     pub const fn selected(&self) -> Row {
@@ -335,6 +343,7 @@ impl Settings {
             Row::App(app) => Change::App(app, step as i8),
             Row::Rules => Change::None,
             Row::Letters => Change::Letters(step as i8),
+            Row::Device => Change::Device(step as i8),
             Row::Contrast => Change::Ease(Ease { contrast: !ease.contrast, ..ease }),
             Row::Sticky => Change::Ease(Ease { sticky: !ease.sticky, ..ease }),
             Row::Reader => Change::Ease(Ease { reader: !ease.reader, ..ease }),
@@ -508,6 +517,17 @@ impl Settings {
                     let rules = self.net.rules as u16;
                     out(&digits(rules)[usize::from(rules < 10) + 1..]);
                 }
+                Row::Device => {
+                    out(b"Device           ");
+                    match setup.device {
+                        Some(profile) => out(profile.name().as_bytes()),
+                        None => {
+                            out(b"Auto (");
+                            out(self.device.profile.name().as_bytes());
+                            out(b")");
+                        }
+                    }
+                }
                 Row::Screen | Row::Second => {
                     let second = *row == Row::Second;
                     out(if second { b"Second screen    " } else { b"Screen size      " });
@@ -561,9 +581,9 @@ mod tests {
         s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
         assert_eq!((s.selected(), s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Other, Change::Other(1)));
         // The last row is where Down ends.
-        for _ in 0..25 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
-        assert_eq!(s.selected(), Row::Rules);
-        for _ in 0..22 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
+        for _ in 0..26 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
+        assert_eq!((s.selected(), s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Device, Change::Device(-1)));
+        for _ in 0..23 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         // Releases and other keys do nothing.
         assert_eq!(s.key(UP, false, 1, Controls::new(), Ease::PLAIN), Change::None);
@@ -694,14 +714,14 @@ mod audio_tests {
         };
         let lines = shown(&s).lines().count();
         assert_eq!(lines, SHOWN + 7);
-        assert!(shown(&s).contains("\r\n   ↓ 10 more\r\n") && !shown(&s).contains('↑'));
+        assert!(shown(&s).contains("\r\n   ↓ 11 more\r\n") && !shown(&s).contains('↑'));
         for key in [DOWN; 30].into_iter().chain([UP; 30]).chain([END, HOME, PAGE_DOWN, PAGE_DOWN, PAGE_UP, PAGE_UP]) {
             assert_eq!(s.key(key, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
             let text = shown(&s);
             assert_eq!((text.matches("\x1b[7m> ").count(), text.lines().count()), (1, lines), "{text}");
         }
         s.key(END, true, 1, Controls::new(), Ease::PLAIN);
-        assert!(shown(&s).contains("\r\n   ↑ 10 more\r\n") && !shown(&s).contains('↓') && s.selected() == Row::Rules);
+        assert!(shown(&s).contains("\r\n   ↑ 11 more\r\n") && !shown(&s).contains('↓') && s.selected() == Row::Device);
         assert!(shown(&s).contains("no admitted device"));
         s.sound = true;
         assert!(shown(&s).contains("Audio: WolfAudio\r\n"));
@@ -712,10 +732,10 @@ mod audio_tests {
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, letters: 200, ease: Ease { contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
+        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, letters: 200, device: Some(Profile::Workstation), ease: Ease { contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=workstation\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
@@ -723,12 +743,12 @@ mod audio_tests {
     #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, letters: 150, ease: Ease { contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false } };
+        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, letters: 150, device: Some(Profile::TwoInOne), ease: Ease { contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         s.all((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         let shown = String::from_utf8(shown).unwrap();
-        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Text size        150%", "High contrast    On", "Sticky keys      Off", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off"] {
+        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Text size        150%", "High contrast    On", "Sticky keys      Off", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Device           2-in-1"] {
             assert!(shown.contains(&format!("   {row}\r\n")), "{row}: {shown}");
         }
         assert!(shown.contains("Refresh rate: the screen's own"));
@@ -773,7 +793,7 @@ mod audio_tests {
         s.net.off = true;
         assert!(shown(&s).contains("Network          Off\r\n"));
         s.key(END, true, 1, Controls::new(), Ease::PLAIN);
-        for want in [Change::None, Change::App(3, -1), Change::App(2, -1), Change::App(1, -1), Change::App(0, -1), Change::Network] {
+        for want in [Change::Device(-1), Change::None, Change::App(3, -1), Change::App(2, -1), Change::App(1, -1), Change::App(0, -1), Change::Network] {
             assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), want);
             s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         }

@@ -40,6 +40,7 @@ whole too.
 
 - Windows, files and the network still wait for the disk; the drivers do not
   take turns with the desktop.
+  ADR-0471 changes this for saves.
 - Only the flavor with a disk and a sound device behind VT-d has both. Normal
   boot admits neither (ADR-0435).
 - No physical disk or sound device was tried.

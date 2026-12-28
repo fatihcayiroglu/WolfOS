@@ -15,9 +15,10 @@ One 8 MiB image goes through six boots of the same ISO, typed at over QMP:
    the desktop runs without them;
 4. a SATA controller without a disk and a codec no driver knows: both are
    attached, refused by their drivers and detached, and the desktop runs;
-5. and 6. an NVMe and a SATA disk that write no faster than a slow drive: a
-   recording is saved while a tone plays, and not a sample of it is lost
-   (ADR-0467).
+5. and 6. an NVMe and a SATA disk that take two writes a second: a
+   recording is saved and a page fetched while a tone plays, not a sample of
+   it is lost (ADR-0467), and the disk is still at the saves when the network
+   is done (ADR-0471).
 
 The image, the host's server and the host's recording decide, not only what
 the kernel says. This proves nothing about physical devices.
@@ -44,9 +45,9 @@ IOVA_BASE = 0x40_0000_0000
 IOVA_STEP = 1 << 30
 WAV_BYTES = 4044
 TONE = (440, 4000)  # Hz, ms
-# 25 ms for each block written: saving one file takes longer than the sound
-# that is ever queued.
-SLOW = ",throttling.iops-write=40"
+# Half a second for each command, which writes up to 8 blocks: saving
+# one file takes far longer than the sound that is ever queued.
+SLOW = ",throttling.iops-write=2"
 # name: frames in all, read-only, write-only and both
 DEVICES = {"nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
 ATTACHED = re.compile(
@@ -319,6 +320,8 @@ def proof(iso: Path) -> None:
         require(check_left_out(output, {"ahci": "no_sata_disk", "hda": "not_synthetic_capture_codec"}))
         print("PASS: devices their drivers refused were detached and the desktop ran without them", flush=True)
 
+        unfinished = []
+
         def patient(desktop):
             playing = desktop.start(f"play tone {TONE[0]} {TONE[1]}", allow=False)
             recording = desktop.start("record 500", allow=False)
@@ -327,17 +330,25 @@ def proof(iso: Path) -> None:
             if f"WOLFOS_APP_EXIT name=play pid={playing} ".encode() in desktop.output:
                 raise ValueError("the tone was over before the disk was done")
             desktop.ended("record", recording)
+            desktop.fetch(web.port)
+            if f"WOLFOS_APP_EXIT name=play pid={playing} ".encode() in desktop.output:
+                raise ValueError("the tone was over before the network was done")
+            unfinished.append(image.read_bytes())
             desktop.ended("play", playing)
             desktop.halt()
 
         for name, disk in (("nvme", nvme), ("ahci", sata)):
             sink.unlink()
-            output = boot(f"a slow {name} disk", patient, [*UNIT_DEVICE, *disk(image, SLOW), *audio], environment)
-            require(check_output(output, (name, "hda")))
+            output = boot(f"a slow {name} disk", patient, [*UNIT_DEVICE, *disk(image, SLOW), *NETWORK, *audio], environment)
+            require(check_output(output, (name, "e1000e", "hda")))
+            if not re.search(r"(?m)^WOLFOS_DISK_QUEUE writes=\d+ flushes=\d+ promised=[1-9]", output):
+                raise ValueError("no save was left to the disk")
+            if unfinished.pop() == image.read_bytes():
+                raise ValueError("the disk was done before the network: nothing shows that one did not wait for the other")
             if "WOLFOS_AUDIO_DESKTOP_OK play_restarts=0 record_restarts=0" not in output:
                 raise ValueError("the sound was interrupted")
             check_tone(sink)
-            print(f"PASS: a tone went on whole while a slow {name} disk wrote", flush=True)
+            print(f"PASS: a tone went on whole and a page came while a slow {name} disk wrote", flush=True)
 
 
 def main() -> int:
