@@ -32,7 +32,7 @@ WOLFOS_DEVICE_OK name=hda domain=4 unmapped_denied=1 neighbour_denied=1 revoked_
 WOLFOS_DEVICE_OK name=e1000e domain=3 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=14 detached=1 bus_master_left=0 records=0
 WOLFOS_DEVICE_OK name=nvme domain=2 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=8 detached=1 bus_master_left=0 records=0
 WOLFOS_DEVICE_OK name=xhci domain=1 unmapped_denied=1 neighbour_denied=0 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=57 detached=1 bus_master_left=0 records=0
-WOLFOS_DEVICES_OK served=4 family=amdvi domain_flushes=184 canary_intact=1 te=0 ir=0
+WOLFOS_DEVICES_OK served=4 family=amdvi domain_flushes=188 canary_intact=1 te=0 ir=0
 WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """
 LEFT_OUT = """\
@@ -90,7 +90,7 @@ class OutputTests(unittest.TestCase):
         self.assertIsNotNone(smoke.check_output(WHOLE, DEVICES, amd=True))
         self.changed(lambda log: smoke.check_output(log, devices, amd=True), AMD, (
             ("blocked=256", "blocked=255"), ("isolation=111111", "isolation=110111"), ("te=0 ir=0", "te=1 ir=0"),
-            ("domain_flushes=184", "domain_flushes=183"), ("neighbour_denied=1", "neighbour_denied=0"),
+            ("domain_flushes=188", "domain_flushes=187"), ("neighbour_denied=1", "neighbour_denied=0"),
             ("revoked_denied=1", "revoked_denied=0"), ("records=0", "records=3"), ("canary_intact=1", "canary_intact=0"),
         ))
 
