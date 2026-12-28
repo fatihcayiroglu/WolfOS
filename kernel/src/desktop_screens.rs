@@ -115,6 +115,7 @@ impl Adapters {
     #[inline(never)]
     pub fn find(boot: Frame, millimetres: Option<(u32, u32)>, hhdm: u64, entries: &[&Entry]) -> Self {
         let mut found = Self { boot, millimetres, cards: [None, None] };
+        let mut at = [None; SCREENS];
         let start = (boot.pixels as u64).wrapping_sub(hhdm);
         pci::for_each_function(|address| {
             let id = pci::function_identity(address);
@@ -136,6 +137,7 @@ impl Adapters {
             if found.cards[screen].is_some() || pci::command_register(address) & COMMAND_MEMORY == 0 {
                 return;
             }
+            at[screen] = Some(address);
             found.cards[screen] = match ati {
                 None => Bochs::map(screen, pixels, registers, hhdm, entries).map(Card::Bochs),
                 Some(family) => map_ati(screen, address, family, (pixels, registers), (screen == 0).then_some(boot), hhdm, entries).map(Card::Ati),
@@ -155,6 +157,9 @@ impl Adapters {
         }
         for (screen, card) in found.cards.iter().enumerate() {
             if let Some(card) = card {
+                if let Some(address) = at[screen] {
+                    crate::device_watch::claim(address, if matches!(card, Card::Ati(_)) { "WolfGPU 2D" } else { "WolfGPU" }, false);
+                }
                 let (width, height) = card.size().unwrap_or((0, 0));
                 let (across, down) = card.millimetres().unwrap_or((0, 0));
                 serial::write_fmt(format_args!(

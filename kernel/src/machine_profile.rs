@@ -102,7 +102,7 @@ pub fn find(entries: &[&Entry], hhdm: u64, points: [u64; 2], power: Option<&Powe
     let decision = device_profile::decide(hypervisor, &smbios, &acpi);
     let seen = |found: Option<bool>| found.map_or("unknown", |found| if found { "1" } else { "0" });
     serial::write_fmt(format_args!(
-        "WOLFOS_DEVICE_PROFILE kind={} source={} smbios={read} structures={} chassis={:#04x} power_profile={} battery={} lid={} hypervisor={}\n",
+        "WOLFOS_MACHINE_PROFILE kind={} source={} smbios={read} structures={} chassis={:#04x} power_profile={} battery={} lid={} hypervisor={}\n",
         decision.profile.code(), decision.source.code(), smbios.structures, smbios.chassis, acpi.power_profile,
         seen(if smbios.battery { Some(true) } else { battery }), seen(lid), u8::from(hypervisor || smbios.virtual_machine),
     ));

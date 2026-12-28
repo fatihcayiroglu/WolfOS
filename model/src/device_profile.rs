@@ -246,7 +246,11 @@ pub fn entry_point(bytes: &[u8]) -> Option<Table> {
         Table { address: u64::from_le_bytes(bytes[16..24].try_into().ok()?), length: size as usize }
     } else if bytes.starts_with(b"_SM_") {
         // 2.1's length was once written as 0x1e; it is 0x1f.
-        let length = usize::from(*bytes.get(5)?).max(0x1f);
+        let length = match *bytes.get(5)? {
+            0x1e => 0x1f,
+            length @ 0x1f..=u8::MAX => usize::from(length),
+            _ => return None,
+        };
         if !sums_to_zero(bytes.get(..length)?) || bytes[16..21] != *b"_DMI_" || !sums_to_zero(&bytes[16..31]) {
             return None;
         }
@@ -372,6 +376,31 @@ mod tests {
         for nowhere in [entry_32(0, 361), entry_32(0xf_0000, 3), entry_64(u64::MAX - 10, 900)] {
             assert_eq!(entry_point(&nowhere), None);
         }
+    }
+
+    #[test]
+    fn legacy_entry_point_accepts_only_documented_short_length() {
+        for reported in 0..=0x1f {
+            let mut entry = entry_32(0xf_5a40, 361);
+            entry[5] = reported;
+            // Keep both checksums valid: corruption tests that only flip a byte
+            // cannot detect a malformed length with a correct checksum.
+            entry[4] = 0;
+            entry[4] = 0u8.wrapping_sub(entry[..31].iter().fold(0, |s, &b| s.wrapping_add(b)));
+            assert!(sums_to_zero(&entry[..31]));
+            assert!(sums_to_zero(&entry[16..31]));
+            let expected = if reported >= 0x1e {
+                Some(Table { address: 0xf_5a40, length: 361 })
+            } else {
+                None
+            };
+            assert_eq!(entry_point(&entry), expected, "reported length {reported}");
+        }
+        // The historical 0x1e value still needs all 31 bytes available.
+        let mut entry = entry_32(0xf_5a40, 361);
+        entry[5] = 0x1e;
+        entry[4] = entry[4].wrapping_add(1);
+        assert_eq!(entry_point(&entry[..30]), None);
     }
 
     #[test]

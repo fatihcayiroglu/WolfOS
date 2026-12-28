@@ -1101,6 +1101,8 @@ mod pci_osc;
 mod acpi_pm_timer;
 mod acpi_walk;
 #[cfg(wolfos_desktop)]
+mod device_watch;
+#[cfg(wolfos_desktop)]
 mod machine_profile;
 mod ecam_window;
 mod bar_window;

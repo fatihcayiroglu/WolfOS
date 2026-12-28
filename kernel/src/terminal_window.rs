@@ -764,6 +764,7 @@ pub mod desk {
     use wolfos_model::boot_slots::SlotState;
     use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
+    use wolfos_model::device_manager::Dma;
     use wolfos_model::device_profile::Profile;
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
@@ -937,7 +938,7 @@ pub mod desk {
     const LEFT: u16 = 0x50;
     const RIGHT: u16 = 0x4f;
     /// WolfMonitor's pages.
-    const MONITOR_PAGES: u8 = 3;
+    const MONITOR_PAGES: u8 = 4;
     /// Status bar and frames sit this far below the top and apart.
     /// The status bar fills the first screen's top edge, as tall as its two
     /// rows and a margin above and below; the work area begins under it.
@@ -5093,6 +5094,7 @@ pub mod desk {
             match self.monitor_page {
                 1 => return self.show_processors(),
                 2 => return self.show_placement(),
+                3 => return self.show_devices(),
                 _ => {}
             }
             let facts = self.facts;
@@ -5327,6 +5329,50 @@ pub mod desk {
             }
             if live == 0 {
                 text.put(b"\r\n no programs running");
+            }
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// WolfMonitor's last page: the machine and its devices, without
+        /// what is part of the board (ADR-0470).
+        fn show_devices(&mut self) -> Result<(), DeskError> {
+            const SHOWN: usize = 14;
+            let mut text = Line::<768>::new();
+            text.put(b"\x1b[?25l\x1b[H\x1b[2J ");
+            text.put(self.setup.device.unwrap_or(self.facts.device.decision.profile).name().as_bytes());
+            text.put(b"\r\n DEVICE             USE     DMA");
+            let mut found = 0;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.devices(&mut |device| {
+                    if device.system {
+                        return;
+                    }
+                    found += 1;
+                    if found > SHOWN {
+                        return;
+                    }
+                    text.put(b"\r\n ");
+                    let kind = device.kind.as_bytes();
+                    text.put(&kind[..kind.len().min(18)]);
+                    for _ in kind.len().min(18)..19 {
+                        text.put(b" ");
+                    }
+                    text.put(device.word.as_bytes());
+                    for _ in device.word.len()..8 {
+                        text.put(b" ");
+                    }
+                    text.put(match device.dma {
+                        Dma::Off => b"off",
+                        Dma::On => b"ON",
+                        Dma::Isolated => b"walled",
+                    });
+                });
+            }
+            if found > SHOWN {
+                text.put(b"\r\n and ");
+                text.number((found - SHOWN) as u64);
+                text.put(b" more");
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -9301,6 +9347,14 @@ pub mod desk {
         struct Reported(Shared, usize);
 
         impl Processes for Reported {
+            fn devices(&mut self, each: &mut dyn FnMut(&super::super::desktop_shell::DeviceInfo)) -> usize {
+                for n in 0..16 {
+                    let (kind, word, dma) = if n % 2 == 0 { ("Ethernet", "none", Dma::On) } else { ("wireless or other network", "in use", Dma::Isolated) };
+                    // The second is a bridge, which is not shown.
+                    each(&super::super::desktop_shell::DeviceInfo { at: (0, n, 0), ids: (1, 1), kind, support: "", word, dma, system: n == 1 });
+                }
+                16
+            }
             fn spawn(&mut self, name: &str, image: &[u8]) -> Result<u64, &'static str> {
                 self.0.spawn(name, image)
             }
@@ -9371,7 +9425,12 @@ pub mod desk {
             assert_eq!(mon_row(&desk, 1).trim_end(), " PID NAME    CPU MASK   MOVES USE");
             assert_eq!(mon_row(&desk, 2).trim_end(), "   1 spin      3 0xc        2   0%");
             desk.monitor_key(RIGHT).unwrap();
+            let page: Vec<String> = (0..17).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
+            assert_eq!(page[..5], [" Desktop", " DEVICE             USE     DMA", " Ethernet           none    ON", " Ethernet           none    ON", " wireless or other  in use  walled"]);
+            assert_eq!(page[16], " and 1 more");
+            desk.monitor_key(RIGHT).unwrap();
             assert!(mon_row(&desk, 0).starts_with(" CPUs"));
+            desk.monitor_key(LEFT).unwrap();
             desk.monitor_key(LEFT).unwrap();
             assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
         }

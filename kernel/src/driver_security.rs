@@ -1431,9 +1431,8 @@ pub(crate) mod pcie_acs;
 
 /// Native PCI Express slot service (ADR-0302): attention-button
 /// requests, slot power and removal proof under a committed `_OSC`.
-/// Only the hot-plug proof services slots; the default boot leaves every
-/// slot as firmware left it.
-#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
+/// The hot-plug proof services slots, and the desktop does (ADR-0470).
+#[cfg(any(test, wolfos_desktop, feature = "pcie-hotplug-smoke"))]
 #[path = "driver_security/pcie_hotplug.rs"]
 pub(crate) mod pcie_hotplug;
 
