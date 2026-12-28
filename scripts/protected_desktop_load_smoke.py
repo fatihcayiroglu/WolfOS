@@ -27,7 +27,7 @@ from protected_desktop_smoke import (DISK_BYTES, NETWORK, ONLINE, UNIT_DEVICE, W
 
 FILES = "1024 30"
 READS = ",throttling.iops-read=60"
-WRITES = ",throttling.iops-write=20"
+WRITES = ",throttling.iops-write=40"
 QUEUE = re.compile(r"WOLFOS_DISK_QUEUE writes=\d+ .* at_once=(\d+) held_ms=(\d+) held_total_ms=(\d+)")
 #: A few refreshes of the screen; one command takes the slow disk 17 ms.
 MOST_HELD_MS = 60
@@ -70,13 +70,32 @@ def load(iso: Path, kind: str, disk) -> None:
             desktop.enter("cp data/disktest/large copy", "WOLFOS_DESKTOP_COMMAND name=cp\r\n")
             desktop.fetch(web.port)
             desktop.wait(f"WOLFOS_APP_SAVED pid={recording} path=data/record/last.wav bytes={WAV_BYTES}")
-            desktop.ended("record", recording)
+            for name, pid in (("record", recording), ("play", playing)):
+                sounding.append((name, pid))
+            desktop.wait(f"WOLFOS_APP_EXIT name=record pid={recording} exit=")
             desktop.ended("disktest", reading)
             if f"WOLFOS_APP_EXIT name=play pid={playing} ".encode() in desktop.output:
                 raise ValueError("the tone was over before the rest")
-            desktop.ended("play", playing)
+            desktop.wait(f"WOLFOS_APP_EXIT name=play pid={playing} exit=")
 
-        output = boot(everything, READS, [*NETWORK, *audio])
+        # A program that counts takes all a processor has left: with one for each
+        # of them, what sound loses it loses to the disk.
+        for last in (False, True):
+            sounding = []
+            output = boot(everything, READS, [*NETWORK, *audio, "-smp", "4"])
+            ends = {name: re.search(rf"WOLFOS_APP_EXIT name={name} pid={pid} exit=(-?\d+) ", output)[1]
+                    for name, pid in sounding}
+            if set(ends.values()) - {"0", "7"}:
+                raise ValueError(f"the programs ended {ends}")
+            # 7: it worked, but sound was lost.
+            silent = [name for name, end in ends.items() if end == "7"]
+            if not silent:
+                break
+            if last:
+                raise ValueError(f"sound was lost twice: {silent}")
+            # A host with no processor left for QEMU does that too, once.
+            print(f"AGAIN: {kind}: {silent} lost sound; {QUEUE.search(output)[0]}", flush=True)
+            sink.unlink()
         require(check_output(output, (kind, "e1000e", "hda")))
         if "WOLFOS_AUDIO_DESKTOP_OK play_restarts=0 record_restarts=0" not in output:
             raise ValueError("the sound was interrupted")

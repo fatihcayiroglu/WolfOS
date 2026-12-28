@@ -47,8 +47,12 @@ struct State {
     /// The disk took longer than `PATIENCE` last time: nobody waits for it
     /// again before it has brought something in time.
     slow: bool,
+    /// Who was last told to wait, how many commands had ended, and the tick.
+    unready: (u64, u64, u64),
     /// The cycle from which on somebody may wait again.
     rest: u64,
+    /// The same for looks at a disk that brought nothing.
+    idle: u64,
     held: Held,
 }
 
@@ -92,7 +96,7 @@ fn cycles() -> u64 {
 
 static mut STATE: State = State {
     drive: None, queue: Behind::NEW, said: false, shown: false, wanted: false, more: false,
-    progress: Progress { given: 0, kept: 0, failed: false }, seen: 0, slow: false, rest: 0,
+    progress: Progress { given: 0, kept: 0, failed: false }, seen: 0, slow: false, unready: (0, 0, 0), rest: 0, idle: 0,
     held: Held { round: 0, longest: 0, total: 0, from: None },
 };
 
@@ -166,6 +170,14 @@ impl Disk for Lent {
             unsafe { STATE.wanted |= !ready };
             return ready;
         }
+        // SAFETY: boot CPU only, as in `state`. Until the disk has done
+        // something the answer is most likely the same: programs ask in every
+        // round, and once a tick is enough.
+        let now = || unsafe { (who, (*(&raw const STATE.queue)).counts().ended(), user_app::ticks()) };
+        if unsafe { STATE.unready } == now() {
+            unsafe { STATE.wanted = true };
+            return false;
+        }
         let mut tried = false;
         let ready = patient(|queue, drive, until| loop {
             if queue.fits(room) && queue.fetch(drive, who, spans) {
@@ -185,6 +197,7 @@ impl Disk for Lent {
             // Only one that was waited for tells how fast the disk is.
             STATE.slow = !ready && (tried || STATE.slow);
             STATE.wanted |= !ready;
+            STATE.unready = if ready { (0, 0, 0) } else { now() };
         }
         ready
     }
@@ -213,7 +226,7 @@ pub(crate) fn carry_on() {
     unsafe { (*(&raw mut STATE.held)).next() };
     let until = user_app::ticks() + 1;
     // SAFETY: as above.
-    let rest = unsafe { STATE.rest };
+    let rest = unsafe { STATE.idle };
     // One look, where it is not its turn to wait.
     let most = if cycles() < rest { 1 } else { LOOKS };
     let waited = held(|queue, drive| {
@@ -229,7 +242,7 @@ pub(crate) fn carry_on() {
         if looks == 0 { 0 } else { cycles() - last }
     });
     // SAFETY: as above.
-    unsafe { STATE.rest = rest.max(cycles() + REST * waited.unwrap_or(0)) };
+    unsafe { STATE.idle = rest.max(cycles() + REST * waited.unwrap_or(0)) };
 }
 
 /// Whether the disk has kept a change, or failed, or done something somebody

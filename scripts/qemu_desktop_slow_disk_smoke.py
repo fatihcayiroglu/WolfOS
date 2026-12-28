@@ -171,7 +171,7 @@ def main():
         boot(iso, work, "refused", faulty + SLOW, refused, fails=True)
         if image.read_bytes()[:1024] != before:
             raise ValueError("a superblock was written after all")
-        if files(boot(iso, work, "after", plain, cut_off)) != kept:
+        if files(boot(iso, work, "after", plain, check)) != kept:
             raise ValueError("the volume changed though its superblock was refused")
         print("PASS: refused after it was promised: said, nothing written after it, and the volume whole", flush=True)
     return 0
