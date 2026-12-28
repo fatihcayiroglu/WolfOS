@@ -1030,7 +1030,7 @@ pub trait Volume {
         Storage::default()
     }
     /// Whether reading `path`, or with `copies` copying it, would not wait for
-    /// the disk (ADR-0474). If not, it is on its way: ask again.
+    /// the disk (ADR-0481). If not, it is on its way: ask again.
     fn ready(&mut self, _path: &str, _copies: bool) -> bool {
         true
     }
@@ -1062,12 +1062,12 @@ pub trait Volume {
         Ok(())
     }
     /// Whether every change is on the disk, or never will be: `settle` does
-    /// not wait then. If not, ask again (ADR-0475).
+    /// not wait then. If not, ask again (ADR-0482).
     fn settled(&mut self) -> bool {
         true
     }
     /// Whether `check` and `check_system` have their answer. If not, ask again
-    /// (ADR-0476).
+    /// (ADR-0483).
     fn checked(&mut self) -> bool {
         true
     }

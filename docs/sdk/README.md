@@ -100,7 +100,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 78 | RENAME | name, length \| new length << 16, new name | 0; both in `data/PROGRAM/`; a file at the new name is replaced in the same transaction |
 | 79 | MAKE_FOLDER | name, length | 0; in `data/PROGRAM/` |
 | 80 | FILE_INFO | path, length, record | 0; the record is the size (u64) and bits (u64): 1 a folder, 2 this program may change it |
-| 88 | SYNC | ticks 0 to 1000 | 0 once every file saved before is on the disk; -EAGAIN if it takes longer, -EIO if the disk failed, -ENODEV if files are only in memory (ADR-0475). CLOSE alone promises only that a reader finds the old file or the new one |
+| 88 | SYNC | ticks 0 to 1000 | 0 once every file saved before is on the disk; -EAGAIN if it takes longer, -EIO if the disk failed, -ENODEV if files are only in memory (ADR-0482). CLOSE alone promises only that a reader finds the old file or the new one |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 1024x768 (ADR-0443), titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |

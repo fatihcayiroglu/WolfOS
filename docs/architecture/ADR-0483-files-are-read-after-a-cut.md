@@ -1,4 +1,4 @@
-# ADR-0476: Files are read after a cut
+# ADR-0483: Files are read after a cut
 
 ## Context
 
@@ -35,7 +35,7 @@ What a flush has confirmed stays if the disk keeps its word:
 
 - Data and directory are flushed before the superblock that names them, and that
   one before the change counts as kept. NVMe and AHCI disks with a volatile
-  cache get FLUSH, and FUA where they have it (ADR-0473); IDE gets FLUSH CACHE.
+  cache get FLUSH, and FUA where they have it (ADR-0480); IDE gets FLUSH CACHE.
 - A change that was not confirmed is wholly there or not at all.
 - WolfOS can't tell a disk that lies about a flush, a write torn within a sector,
   or bits that rot in a file nobody reads. Checksums find such damage, they do
@@ -53,7 +53,7 @@ What a flush has confirmed stays if the disk keeps its word:
 
 ## Before and after
 
-`scripts/measure_desktop_disk.py`, two runs each, against main before ADR-0473.
+`scripts/measure_desktop_disk.py`, two runs each, against main before ADR-0480.
 QEMU with an IDE disk and two processors; it says nothing about real hardware.
 
 | | before | after |

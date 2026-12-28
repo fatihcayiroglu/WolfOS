@@ -40,7 +40,7 @@ pub enum Request {
 pub enum Note {
     None,
     Saved,
-    /// WolfFS took it, and the disk is still writing it (ADR-0475).
+    /// WolfFS took it, and the disk is still writing it (ADR-0482).
     Saving,
     /// It did, and the disk then failed.
     Lost,

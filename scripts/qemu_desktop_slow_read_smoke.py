@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QEMU acceptance for files that are read while the desktop goes on (ADR-0474).
+"""QEMU acceptance for files that are read while the desktop goes on (ADR-0481).
 
 A program is installed on an IDE disk and copied. Then, with the disk held to
 eight reads a second, the program is started, a file copied, and one shown and

@@ -1224,7 +1224,7 @@ pub mod desk {
         /// How far the disk was when the windows last said so.
         progress: Progress,
         /// The person asked to leave, in WolfTerminal or not, when the disk
-        /// had this much still to come (ADR-0475).
+        /// had this much still to come (ADR-0482).
         leaving: Option<(Action, bool, u64)>,
         /// They were told what is lost if they leave now.
         told: bool,
@@ -1898,7 +1898,7 @@ pub mod desk {
             self.files.read_file(path, out)
         }
 
-        /// How far the changes made so far have come (ADR-0475); `None` if they
+        /// How far the changes made so far have come (ADR-0482); `None` if they
         /// are only in memory.
         #[cfg(any(test, wolfos_desktop))]
         pub fn progress(&self) -> Option<Progress> {
@@ -1906,7 +1906,7 @@ pub mod desk {
         }
 
         /// Whether `read_file` of `path` would not wait for the disk, nor
-        /// starting it if it is a program (ADR-0474).
+        /// starting it if it is a program (ADR-0481).
         #[cfg(wolfos_desktop)]
         pub fn ready(&mut self, who: u64, path: &str) -> bool {
             self.files.ready(who, path, false) && self.files.package_ready(who, path)
@@ -2967,7 +2967,7 @@ pub mod desk {
         }
 
         /// Say in the windows how far the disk is with what was saved
-        /// (ADR-0475). False if they said so already.
+        /// (ADR-0482). False if they said so already.
         fn follow_disk(&mut self) -> Result<bool, DeskError> {
             let progress = self.files.progress();
             let before = core::mem::replace(&mut self.progress, progress);
@@ -3025,7 +3025,7 @@ pub mod desk {
         }
 
         /// How the files are on a disk that was not closed, once they have
-        /// been read (ADR-0476). The person is told too.
+        /// been read (ADR-0483). The person is told too.
         #[inline(never)]
         pub fn check_report(&mut self) -> Option<Result<wolf_files::Verified, wolf_files::Error>> {
             let report = self.files.take_report()?;
@@ -3060,7 +3060,7 @@ pub mod desk {
         }
 
         /// Go on with what waited for the disk and need not any more
-        /// (ADR-0474): what `key` would have said, if there was anything.
+        /// (ADR-0481): what `key` would have said, if there was anything.
         #[inline(never)]
         pub fn go_on(&mut self, facts: impl FnOnce() -> Facts, screen: &mut dyn Output) -> Result<Option<Outcome>, DeskError> {
             let progress = self.follow_disk()?;
@@ -9219,6 +9219,50 @@ pub mod desk {
             fn progress(&self) -> Progress {
                 REACHED.get()
             }
+        }
+
+        #[test]
+        fn a_disk_that_was_cut_off_is_read_as_the_desktop_goes_on_and_one_line_tells() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let bytes: &'static mut [u8] = Box::leak(vec![0u8; 4096 * 512].into_boxed_slice());
+            let raw: *const [u8] = bytes;
+            desk.set_spare_disk(Box::leak(Box::new(Behind(wolf_files::RamDisk::new(bytes)))));
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            type_us(&mut desk, "disk format\r", &mut b.screen);
+            desk.files.write_file("a.txt", &[7; 40_000]).unwrap();
+            assert!(desk.files.room(1, 40_000));
+            // What the disk has if the power goes now, and after `close_files`.
+            // SAFETY: nothing writes to the disk as this copies it.
+            let copy = || unsafe { (*raw).to_vec() };
+            let cut = copy();
+            desk.close_files();
+            let closed = copy();
+            let mut found = |mut disk: Vec<u8>, damaged: bool| {
+                if damaged {
+                    let at = disk.windows(600).position(|bytes| bytes == [7; 600]).unwrap();
+                    disk[at] = 8;
+                }
+                let disk = wolf_files::RamDisk::new(Box::leak(disk.into_boxed_slice()));
+                assert!(desk.files.use_disk(Box::leak(Box::new(Behind(disk)))).is_ok());
+                for _ in 0..1000 {
+                    desk.go_on(facts, &mut b.screen).unwrap();
+                    if let Some(report) = desk.check_report() {
+                        let line = String::from_utf8_lossy(desk.notice.as_ref().unwrap().0.as_bytes()).to_string();
+                        // Read to the end: the next round has nothing to do.
+                        desk.go_on(facts, &mut b.screen).unwrap();
+                        assert!(!desk.checking());
+                        return Some((report.unwrap().bad, line));
+                    }
+                }
+                None
+            };
+            let (bad, line) = found(cut.clone(), false).unwrap();
+            assert!(bad == 0 && line.contains("WolfOS was cut off: 1 files checked, all whole"), "{line}");
+            let (bad, line) = found(cut, true).unwrap();
+            assert!(bad == 1 && line.contains("1 of 1 files are damaged"), "{line}");
+            assert_eq!(found(closed, false), None);
         }
 
         #[test]

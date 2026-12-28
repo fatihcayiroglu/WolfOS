@@ -25,7 +25,7 @@ const KEPT: usize = 1152;
 /// eye bridges, and longer than most disks take.
 const PATIENCE: u64 = 2;
 /// After a wait nobody waits again for this many times as long: programs'
-/// calls, sound's above all, are answered between (ADR-0476).
+/// calls, sound's above all, are answered between (ADR-0483).
 const REST: u64 = 4;
 /// Looks at a command before the desktop goes on without it.
 const LOOKS: u32 = 20_000;

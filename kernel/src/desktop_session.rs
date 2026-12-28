@@ -206,7 +206,7 @@ unsafe fn open_files() -> &'static mut app_files::AppFiles<8, 2, 2048> {
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
 /// Which program started which (ADR-0439).
 static mut CHILDREN: process_calls::Children<{ user_app::MAX * process_calls::PER_PARENT }> = process_calls::Children::new();
-/// Programs that wait until what they saved is on the disk (ADR-0475).
+/// Programs that wait until what they saved is on the disk (ADR-0482).
 static mut SYNCS: app_files::Syncs<{ user_app::MAX }> = app_files::Syncs::new();
 /// Who may use audio, and the queues between programs and the device: too
 /// large for the stack. `run` alone borrows them, once.
@@ -1636,7 +1636,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
 const HALT_TICKS: u64 = 1000;
 
 /// Say how the files are after WolfOS was cut off, once they have been read,
-/// and go on with that reading (ADR-0476).
+/// and go on with that reading (ADR-0483).
 #[inline(never)]
 fn report_check(desk: &mut Desk<'_>) {
     match desk.check_report() {

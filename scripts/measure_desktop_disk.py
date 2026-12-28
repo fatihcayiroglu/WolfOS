@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare how two kernels use a disk (ADR-0476); not a gate.
+"""Compare how two kernels use a disk (ADR-0483); not a gate.
 
     measure_desktop_disk.py NAME=NORMAL_ISO...
 

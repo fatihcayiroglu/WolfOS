@@ -540,7 +540,7 @@ pub fn file_info(path: &str) -> Result<Info, u64> {
     Ok(Info { size: words[0], folder: words[1] & 1 != 0, own: words[1] & 2 != 0 })
 }
 /// Wait at most `ticks` (0 to 1000, 100 a second) until every file saved before
-/// is on the disk and stays there if the power goes (ADR-0475); saving one only
+/// is on the disk and stays there if the power goes (ADR-0482); saving one only
 /// makes sure that a reader finds the old or the new one. `Err` 11 if it takes
 /// longer, 5 if the disk failed, 19 if files are only in memory.
 pub fn sync(ticks: u64) -> Result<(), u64> {

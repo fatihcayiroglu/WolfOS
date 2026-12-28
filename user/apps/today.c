@@ -1,7 +1,7 @@
 /* WolfOS desktop application "today" (ADR-0433): the day and time where
  * the user is. `today NAME` also saves that line as data/today/NAME. Exits
  * 0, 1 if the machine has no clock, 2 if the file was not saved, or 3 if the
- * disk was still writing it ten seconds later (ADR-0475). */
+ * disk was still writing it ten seconds later (ADR-0482). */
 #include "wolfos.h"
 
 int main(int argc, char **argv) {

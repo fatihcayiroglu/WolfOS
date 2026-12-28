@@ -635,7 +635,7 @@ pub fn intact(dev: &mut impl BlockDevice, state: &State, slot: Slot) -> Result<b
     Intact::new(state, slot).step(dev, state, u32::MAX).map(|whole| whole == Some(true))
 }
 
-/// `intact`, a few sectors at a time (ADR-0476).
+/// `intact`, a few sectors at a time (ADR-0483).
 pub struct Intact {
     slot: Slot,
     /// The kernel's sectors read so far.

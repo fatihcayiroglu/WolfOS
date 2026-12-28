@@ -162,7 +162,7 @@ i64 wolf_file_info(const char *path, struct wolf_info *out);
 /* 0 once every file saved before is on the disk and stays there if the power
  * goes; closing one only makes sure that a reader finds the old or the new one.
  * -EAGAIN if that takes over `ticks` (0 to 1000, 100 a second), -EIO if the
- * disk failed, -ENODEV if files are only in memory (ADR-0475). */
+ * disk failed, -ENODEV if files are only in memory (ADR-0482). */
 static inline i64 wolf_sync(u64 ticks) { return wolf_call(SYS_SYNC, ticks, 0, 0); }
 /* A folder's entries from the `first`-th on, a line each, a folder's
  * ending in '/', whole lines into a 256-byte buffer: the bytes written.

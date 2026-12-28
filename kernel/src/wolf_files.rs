@@ -490,7 +490,7 @@ pub struct Files<'a> {
     check: Option<Checking>,
 }
 
-/// A check of the volume, some blocks at a time (ADR-0476).
+/// A check of the volume, some blocks at a time (ADR-0483).
 struct Checking {
     /// The person asked for it. Otherwise it began by itself.
     asked: bool,
@@ -894,7 +894,7 @@ impl<'a> Files<'a> {
     }
 
     /// Whether reading `path`, or with `copies` copying it, would not wait for
-    /// the disk (ADR-0474). If not, it is on its way: ask again as `who`.
+    /// the disk (ADR-0481). If not, it is on its way: ask again as `who`.
     pub fn ready(&mut self, who: u64, path: &str, copies: bool) -> bool {
         if self.archive_path(path) {
             return true;
@@ -940,7 +940,7 @@ impl<'a> Files<'a> {
         volume.copy(&mut self.disk, &mut self.scratch, from, to)
     }
 
-    /// How far the changes made so far have come (ADR-0475). A RAM disk has
+    /// How far the changes made so far have come (ADR-0482). A RAM disk has
     /// nothing under way, and keeps nothing either: see `on_disk`.
     pub fn progress(&self) -> Progress {
         self.disk.progress()
@@ -978,7 +978,7 @@ impl<'a> Files<'a> {
 
     /// Whether a check of every file against its checksum (ADR-0207), and of
     /// the kernels beside them, is done. If not it is begun, once every change
-    /// is on the disk, and `step_check` goes on with it (ADR-0476). `check`
+    /// is on the disk, and `step_check` goes on with it (ADR-0483). `check`
     /// and `check_kernels` then tell.
     pub fn checked(&mut self) -> bool {
         if self.check.as_ref().is_some_and(|check| check.asked && !check.told) {
@@ -1064,7 +1064,7 @@ impl<'a> Files<'a> {
     }
 
     /// Say on the disk that nothing was cut short, as the session ends
-    /// (ADR-0476): not before a volume that was not closed has been read.
+    /// (ADR-0483): not before a volume that was not closed has been read.
     pub fn close(&mut self) {
         if !self.on_disk() || self.progress().failed || self.check_unclosed() {
             return;
@@ -1880,7 +1880,7 @@ impl<'a> Files<'a> {
             }
             return w.put(b"\x1b[m");
         }
-        // Done as WolfFS sees it; the disk may be behind (ADR-0475).
+        // Done as WolfFS sees it; the disk may be behind (ADR-0482).
         let progress = self.progress();
         let kept: &[u8] = match (progress.failed, progress.waits()) {
             (true, _) => b" But the disk failed: it may be lost.",

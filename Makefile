@@ -508,7 +508,7 @@ desktop-session-smoke:
 	python3 scripts/qemu_desktop_device_smoke.py $(OUT)/wolfos-normal.iso
 	# Saves a slow disk gets later, and one that refuses them (ADR-0471).
 	python3 scripts/qemu_desktop_slow_disk_smoke.py $(OUT)/wolfos-normal.iso
-	# Files read while the desktop goes on (ADR-0474).
+	# Files read while the desktop goes on (ADR-0481).
 	python3 scripts/qemu_desktop_slow_read_smoke.py $(OUT)/wolfos-normal.iso
 	# Devices that come, go and are switched off (ADR-0470).
 	python3 scripts/qemu_desktop_slots_smoke.py $(OUT)/wolfos-normal.iso
@@ -1087,7 +1087,7 @@ protected-desktop-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_protected_desktop_smoke.py
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-protected-desktop --max-kib 32
 	python3 scripts/protected_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
-	# Everything at once, and a cut in the middle of it (ADR-0476).
+	# Everything at once, and a cut in the middle of it (ADR-0483).
 	python3 scripts/protected_desktop_load_smoke.py $(OUT)/wolfos-protected-desktop.iso
 
 .PHONY: e1000e-desktop-smoke

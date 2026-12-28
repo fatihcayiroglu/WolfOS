@@ -105,14 +105,14 @@ pub trait Disk {
     fn settle(&mut self) -> Result<(), IoError> {
         Ok(())
     }
-    /// How far what was flushed has come (ADR-0475). Nothing ever waits
+    /// How far what was flushed has come (ADR-0482). Nothing ever waits
     /// where a flush returns only once it is done.
     #[cfg(any(test, wolfos_desktop))]
     fn progress(&self) -> Progress {
         Progress::default()
     }
     /// Whether every block of `spans` can be read, and `room` blocks written,
-    /// without waiting for the medium (ADR-0474). If not they are on their
+    /// without waiting for the medium (ADR-0481). If not they are on their
     /// way: ask again, as the same `who`, until it is true.
     #[cfg(any(test, wolfos_desktop))]
     fn ready(&mut self, _who: u64, _room: usize, _spans: &Spans<'_>) -> bool {
@@ -178,7 +178,7 @@ pub enum Error {
     /// only (ADR-0303); nothing may change through it.
     #[cfg(any(test, wolffs_writer))]
     ReadOnly,
-    /// The user let go of the disk (ADR-0475).
+    /// The user let go of the disk (ADR-0482).
     #[cfg(any(test, wolfos_desktop))]
     Ejected,
 }
@@ -596,7 +596,7 @@ struct Super {
     /// The slot is a seal against kernels from before ADR-0440, which read
     /// this bit as part of an impossible length too.
     long: bool,
-    /// The volume was closed after this commit (ADR-0476). Kernels from
+    /// The volume was closed after this commit (ADR-0483). Kernels from
     /// before that skip such a slot by its length, and find the same contents
     /// in the other one.
     clean: bool,
@@ -1281,7 +1281,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     }
 
     /// Whether `read` of `name`, or with `copies` a copy of it, would not wait
-    /// for `dev` (ADR-0474); see `Disk::ready`. True if there is no such file.
+    /// for `dev` (ADR-0481); see `Disk::ready`. True if there is no such file.
     #[cfg(any(test, wolfos_desktop))]
     pub fn ready(&self, dev: &mut impl Disk, who: u64, name: &str, copies: bool) -> bool {
         let found = resolve(&self.entries, name).ok().and_then(|(parent, last)| lookup(&self.entries, parent, last));
@@ -1440,7 +1440,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     }
 
     /// Go on with `check`: read at most `CHECK_BLOCKS` more, and none that
-    /// would have to be waited for (ADR-0476). Files that change meanwhile are
+    /// would have to be waited for (ADR-0483). Files that change meanwhile are
     /// read again from their start.
     #[cfg(any(test, wolfos_desktop))]
     pub fn check(&self, dev: &mut impl Disk, scratch: &mut [u8], check: &mut Check) -> Result<Step, Error> {
@@ -1793,7 +1793,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     }
 
     /// Say on the medium that the volume was closed: whoever mounts it next
-    /// knows that nothing was cut short (ADR-0476). The next change takes that
+    /// knows that nothing was cut short (ADR-0483). The next change takes that
     /// back. Nothing is written if it says so already.
     #[cfg(any(test, wolfos_desktop))]
     pub fn close(&mut self, dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
@@ -3974,6 +3974,43 @@ mod tests {
         let data = pattern((volume.free_blocks() as usize + 1) * BS, 5);
         assert_eq!(trial_volume.write(&mut trial, &mut scratch, "big", &data), Err(Error::NoSpace));
         assert!(trial.writes.is_empty());
+    }
+
+    #[test]
+    fn a_disk_is_told_what_a_read_and_a_copy_take() {
+        struct Asked {
+            disk: Mem,
+            /// The last request: who, the room and the blocks.
+            last: (u64, usize, u64),
+        }
+        impl Disk for Asked {
+            fn block_size(&self) -> usize { self.disk.block_size() }
+            fn blocks(&self) -> u64 { self.disk.blocks() }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> { self.disk.read(lba, block) }
+            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> { self.disk.write(lba, block) }
+            fn flush(&mut self) -> Result<(), IoError> { self.disk.flush() }
+            fn ready(&mut self, who: u64, room: usize, spans: &Spans<'_>) -> bool {
+                self.last = (who, room, 0);
+                spans(&mut |_, count| self.last.2 += count);
+                false
+            }
+        }
+        let mut scratch = vec![0; BS];
+        let mut dev = Asked { disk: Mem::new(4096, BS), last: (0, 0, 0) };
+        format(&mut dev, &mut scratch).unwrap();
+        let mut volume = Volume::mount(&mut dev, &mut scratch).unwrap();
+        volume.write(&mut dev, &mut scratch, "a", &[1; 10 * BS + 1]).unwrap();
+        assert!(!volume.ready(&mut dev, 5, "a", false));
+        assert_eq!(dev.last, (5, 0, 11));
+        assert!(!volume.ready(&mut dev, 6, "a", true));
+        assert_eq!(dev.last, (6, 11 + COMMIT_ROOM, 11));
+        // A copy never writes more than was said.
+        let before = (dev.disk.writes.len(), dev.disk.flushes);
+        volume.write(&mut dev, &mut scratch, "b", &[1; 10 * BS + 1]).unwrap();
+        assert!(dev.disk.writes.len() - before.0 + dev.disk.flushes - before.1 <= dev.last.1);
+        // Nothing waits for what is not there, or for a disk without a queue.
+        assert!(volume.ready(&mut dev, 7, "none", true) && dev.last.0 == 6);
+        assert!(volume.ready(&mut dev.disk, 7, "a", true) && !dev.progress().waits());
     }
 
     #[test]

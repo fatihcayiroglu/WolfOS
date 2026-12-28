@@ -74,7 +74,7 @@ pub trait Backend {
     fn confined(&self, pid: u64) -> bool;
     /// Processes that could be started now.
     fn free(&self) -> usize;
-    /// Whether `start` would not wait for the disk (ADR-0474). If not, the
+    /// Whether `start` would not wait for the disk (ADR-0481). If not, the
     /// program is on its way: SPAWN is asked again later.
     fn ready(&mut self, _parent: u64, _program: Program<'_>) -> bool {
         true

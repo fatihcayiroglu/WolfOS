@@ -1,4 +1,4 @@
-//! Reads and writes a disk does while the desktop goes on (ADR-0471, ADR-0473).
+//! Reads and writes a disk does while the desktop goes on (ADR-0471, ADR-0480).
 //!
 //! WolfFS writes blocks and flushes. Here they wait in one queue. Between two
 //! flushes writes may pass each other, as they may in any disk's own cache;

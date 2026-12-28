@@ -238,7 +238,7 @@ def proof(kind: str, iso: Path) -> None:
         require(check_mount(kind, output, 4))
         # The write was refused beside others. NVMe says which it was, and that
         # save fails. AHCI does not, so all are done once more, one by one, and
-        # nothing fails (ADR-0473).
+        # nothing fails (ADR-0480).
         told = output.count("WOLFOS_AHCI_COMMAND_REFUSED")
         if told != (kind == "ahci"):
             raise ValueError(f"the refusal was seen {told} times")

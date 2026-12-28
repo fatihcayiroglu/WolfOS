@@ -1,4 +1,4 @@
-# ADR-0473: The disk does several things at once
+# ADR-0480: The disk does several things at once
 
 ## Context
 
@@ -28,7 +28,7 @@ answering ended the disk for good.
   `WOLFOS_DISK_RESTARTED`. Reads then go one at a time, so the one that hangs is
   known and refused alone. After an AHCI error every command in flight is
   *cancelled* and given again one by one, until the guilty one is known.
-- `fetch` asks for blocks without waiting. ADR-0474 uses it.
+- `fetch` asks for blocks without waiting. ADR-0481 uses it.
 
 ## Evidence
 

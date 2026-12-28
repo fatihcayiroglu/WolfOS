@@ -10,7 +10,7 @@ One 8 MiB image on the normal ISO's IDE disk goes through these boots:
    whether its file is on the disk, and `halt` waits for the last copy;
 3. copied again and the power cut with writes still waiting;
 4. read by itself, as the volume was not closed, and whole; one damaged after
-   that is named, and one that was closed is not read (ADR-0476);
+   that is named, and one that was closed is not read (ADR-0483);
 5. the disk refuses every superblock, after the save was promised: the desktop
    says so, writes nothing more, still reads, and halts when asked again;
 6. whole again, with what was there before the refusals.
