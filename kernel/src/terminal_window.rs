@@ -5632,6 +5632,14 @@ pub mod desk {
         }
 
         #[test]
+        fn a_desktop_that_no_installed_disk_started_confirms_no_kernel() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(desk.confirm_start(), Ok(false));
+        }
+
+        #[test]
         fn a_new_screen_size_is_kept_by_enter_and_goes_back_without_it() {
             let mut b = bufs();
             let mut screens = two((1024, 768), None, [screen_modes::fitting(16 << 20), 0]);

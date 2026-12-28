@@ -394,7 +394,7 @@ def main() -> int:
             jobs = [(update, newer), (signed, (keyed, newer)), (damage, newer), (crash, newer), (fault, (newer, args.iso_root / "boot/wolfos-kernel")), (no_writes, newer)]
             if args.bios:
                 jobs.append((uefi, args.bios.resolve()))
-            with ThreadPoolExecutor(2) as pool:
+            with ThreadPoolExecutor(3) as pool:
                 results = []
                 for number, (job, source) in enumerate(jobs):
                     copy = folder / f"disk{number}.img"

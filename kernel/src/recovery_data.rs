@@ -16,10 +16,6 @@
 //! No allocation, no unsafe.
 
 #[cfg(test)]
-use wolfos_image as boot_image_check;
-#[cfg(test)]
-use wolfos_model::boot_slots;
-#[cfg(test)]
 #[path = "boot_volume.rs"]
 mod boot_volume;
 #[cfg(test)]
@@ -286,7 +282,7 @@ mod tests {
     fn open<D: BlockDevice>(dev: &mut D, data: Option<Extent>) -> DataFiles<'_, D> {
         DataFiles::new(dev, data, Box::leak(Box::new(None)))
     }
-    use crate::boot_slots::Refusal;
+    use wolfos_model::boot_slots::Refusal;
     use crate::boot_volume::IoError;
     use crate::recovery::{Cause, Console, Reply};
     use core::fmt::{self, Write};
