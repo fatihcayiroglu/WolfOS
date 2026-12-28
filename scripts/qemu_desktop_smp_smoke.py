@@ -17,6 +17,10 @@ through the PS/2 keyboard over QMP only:
 4. `smp` prints the processor report;
 5. kills every spin, then powers off.
 
+Twice nothing runs for some seconds, before the first program and after
+the last one has ended: the host then counts the CPU time of each virtual
+CPU's thread, and every CPU must sleep nearly all of it (ADR-0461).
+
 The serial log must then show: the desktop prepared every AP and each
 came online; the FPU mode the CPU allows; both simd runs exiting 0; the
 spins spread over distinct APs; every spin that was on an AP when it was
@@ -29,6 +33,7 @@ emulator evidence only, not evidence from physical hardware.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -67,6 +72,20 @@ CORE = re.compile(rf"WOLFOS_SMP_CORE cpu={CPU} state=(boot|online|parked|fault) 
 STALLED = 2  # the AP the stall flavor stops (ADR-0367)
 REPORT = re.compile(r"WOLFOS_SMP_REPORT moves=(\d+) recalls=(\d+) rounds=(\d+) acks=(\d+) "
                     r"tlb=(flush|pcid|pcid\+invpcid) warm=(\d+) cold=(\d+) fpu=(off|fxsr|xsave|xsave\+avx)")
+# Seconds the virtual CPUs are watched with nothing to do, and before that,
+# for what was running to settle.
+IDLE_SECONDS = 4.0
+IDLE_SETTLE = 1.5
+# Most of a host CPU, in percent, that an idle virtual CPU's thread may use:
+# an application core only answers a ring about every other second, the
+# first core also takes the clock's 100 interrupts a second and draws the
+# time. A core that spins uses about 100.
+IDLE_AP_MOST = 5.0
+IDLE_BSP_MOST = 25.0
+# What the report shows, in percent, for an AP that runs a spin and for one
+# with no program.
+BUSY_LEAST = 80
+FREE_MOST = 5
 MAX_SPINS = 5
 PIN = (1, 0x4, 2)  # pid, mask, the CPU it must end on
 AMP = "shift-7"
@@ -109,6 +128,66 @@ def check_keys(rows: list[str], sent: int) -> str:
     if irqs != sent:
         raise ValueError(f"the keyboard delivered {irqs} of the {sent} bytes typed")
     return f"all {sent} key bytes arrived"
+
+
+def vcpu_seconds(pid: int, threads: list[int]) -> list[float]:
+    """CPU time each virtual CPU's thread of QEMU `pid` has used."""
+    used = []
+    for tid in threads:
+        # The name in parentheses may hold spaces: count from after it.
+        fields = Path(f"/proc/{pid}/task/{tid}/stat").read_text().rsplit(")", 1)[1].split()
+        used.append((int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"))
+    return used
+
+
+def idle_shares(proc: subprocess.Popen, qmp: Qmp) -> list[float]:
+    """Percent of a host CPU each virtual CPU uses while nothing runs."""
+    cpus = sorted(qmp.execute("query-cpus-fast"), key=lambda cpu: cpu["cpu-index"])
+    threads = [cpu["thread-id"] for cpu in cpus]
+    if len(set(threads)) != len(threads):
+        raise RuntimeError("QEMU runs several virtual CPUs in one thread: their use cannot be told apart")
+    time.sleep(IDLE_SETTLE)
+    start, before = time.monotonic(), vcpu_seconds(proc.pid, threads)
+    time.sleep(IDLE_SECONDS)
+    after, end = vcpu_seconds(proc.pid, threads), time.monotonic()
+    return [100 * (b - a) / (end - start) for a, b in zip(before, after)]
+
+
+def check_idle(windows: list[list[float]], cpus: int, stall: bool = False) -> str:
+    """Raise ValueError unless every virtual CPU slept in both windows. The
+    AP the stall test stops hangs with interrupts off, so it is left out of
+    the second."""
+    if len(windows) != 2 or any(len(shares) != cpus for shares in windows):
+        raise ValueError(f"expected two idle windows of {cpus} CPUs: {windows}")
+    most = [0.0, 0.0]
+    for when, shares in zip(("before any program", "after the last program"), windows):
+        for cpu, share in enumerate(shares):
+            if stall and cpu == STALLED and shares is windows[1]:
+                continue
+            limit = IDLE_AP_MOST if cpu else IDLE_BSP_MOST
+            if share > limit:
+                raise ValueError(f"CPU {cpu} used {share:.1f}% of a host CPU with nothing to run, {when}: "
+                                 f"at most {limit:.0f}%")
+            most[cpu > 0] = max(most[cpu > 0], share)
+    return f"idle: first CPU at most {most[0]:.1f}%" + (f", others {most[1]:.1f}%" if cpus > 1 else "")
+
+
+def check_usage(rows: list[str], cpus: int) -> str:
+    """Raise ValueError unless the processor report, printed while the
+    spins run, counts every AP with a program as busy and every other as
+    free, asleep or not: WolfMonitor shows the same counts."""
+    cores = {int(m.group(1)): (m.group(2), int(m.group(3)), int(m.group(4))) for m in map(CORE.fullmatch, rows) if m}
+    if any(cpu not in cores for cpu in range(cpus)):
+        raise ValueError(f"the report shows CPUs {sorted(cores)} of {cpus}")
+    working = 0
+    for cpu in range(1, cpus):
+        state, queue, busy = cores[cpu]
+        if state != "online":
+            continue
+        if (busy < BUSY_LEAST) if queue else (busy > FREE_MOST):
+            raise ValueError(f"the report shows CPU {cpu} {busy}% busy with {queue} programs")
+        working += queue > 0
+    return f"{working} busy APs counted as busy, the rest as free"
 
 
 def typed(text: str) -> list[str]:
@@ -342,8 +421,9 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None, stall: bool = Fals
                "and nothing placed there after" if stall else ""))
 
 
-def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> tuple[list[str], int]:
-    """The serial log, and the keyboard bytes typed."""
+def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> tuple[list[str], int, list[list[float]]]:
+    """The serial log, the keyboard bytes typed, and the share of a host
+    CPU each virtual CPU used in the two idle windows."""
     with tempfile.TemporaryDirectory(prefix="wolfos-desktop-smp-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
         cmd = ["qemu-system-x86_64", "-M", "q35", "-cpu", model, "-m", "512M", "-smp", str(cpus),
@@ -356,6 +436,7 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> tuple[list[st
         output = bytearray()
         qmp = None
         sent = 0
+        idle: list[list[float]] = []
         try:
             qmp = Qmp(qmp_path, deadline)
 
@@ -372,6 +453,7 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> tuple[list[st
                 keys(*typed(text))
                 wait_for(proc, output, marker, deadline, start=start)
 
+            idle.append(idle_shares(proc, qmp))
             command("layout us", b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n")
             spins, pinned = plan(cpus, stall)
             for pid in range(1, spins + 1):
@@ -413,6 +495,7 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> tuple[list[st
                 if pid == lost:
                     continue
                 command(f"kill {pid}", f"WOLFOS_APP_EXIT name=spin pid={pid} ".encode())
+            idle.append(idle_shares(proc, qmp))
             # The count line comes as Enter goes down, so that key's break
             # code is never sent: every byte sent is then one the count
             # must hold.
@@ -430,7 +513,7 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> tuple[list[st
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        return [row.rstrip("\r") for row in bytes(output).decode(errors="replace").splitlines()], sent
+        return [row.rstrip("\r") for row in bytes(output).decode(errors="replace").splitlines()], sent, idle
 
 
 def main() -> int:
@@ -448,9 +531,10 @@ def main() -> int:
     for cpus in (int(c) for c in args.cpus.split(",")):
         rows: list[str] = []
         try:
-            rows, sent = boot(args.iso, cpus, args.cpu_model, args.stall)
+            rows, sent, idle = boot(args.iso, cpus, args.cpu_model, args.stall)
             print("PASS: " + check(rows, cpus, None if args.fpu == "any" else args.fpu, args.stall)
-                  + ", " + check_keys(rows, sent))
+                  + ", " + check_keys(rows, sent) + ", " + check_usage(rows, cpus)
+                  + ", " + check_idle(idle, cpus, args.stall))
         except (ValueError, TimeoutError, RuntimeError, subprocess.TimeoutExpired) as error:
             failed += 1
             print(f"FAIL: {cpus} CPUs: {error}")
