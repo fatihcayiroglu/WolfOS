@@ -1497,7 +1497,7 @@ test:
 	$(OUT)/net6_tests
 	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests
 	$(OUT)/dns_tests
-	rustc --edition=2024 --test kernel/src/net_stack.rs -o $(OUT)/net_stack_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/net_stack.rs -o $(OUT)/net_stack_tests
 	$(OUT)/net_stack_tests
 	rustc --edition=2024 --test kernel/src/dns_udp.rs -o $(OUT)/dns_udp_tests
 	$(OUT)/dns_udp_tests

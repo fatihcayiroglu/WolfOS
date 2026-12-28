@@ -747,7 +747,8 @@ pub mod desk {
     use super::window_frame::{self, OFFSET, Part};
     use super::wolf_editor::{self, Editor};
     use super::wolf_files::{self, Files};
-    use super::wolf_settings::{self, Change, Settings};
+    use super::wolf_settings::{self, Change, NetNow, Settings};
+    use wolfos_model::net_policy::{self, Name, Policy};
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
     use super::{Keymap, encode};
@@ -1211,6 +1212,8 @@ pub mod desk {
         saves: (u64, usize),
         /// Whether the last settings change was written to WolfFS.
         stored: Option<bool>,
+        /// It was `network.conf`.
+        stored_network: bool,
         /// Settings written to WolfFS so far.
         settings_saves: u64,
         settings: Settings,
@@ -1768,6 +1771,7 @@ pub mod desk {
                 editor: wolf_editor,
                 saves: (0, 0),
                 stored: None,
+                stored_network: false,
                 settings_saves: 0,
                 settings: Settings::new(),
                 audio: wolfos_model::audio_service::Controls::new(),
@@ -1846,6 +1850,7 @@ pub mod desk {
         pub fn set_programs(&mut self, programs: Programs, procs: &'a mut dyn Processes) {
             self.shell.set_programs(programs);
             self.procs = Some(procs);
+            self.apply_network();
         }
 
         /// A blank persistent disk the shell's `disk format` may use.
@@ -1988,6 +1993,9 @@ pub mod desk {
                 self.show_status()?;
             }
             self.show_monitor()?;
+            if self.network_now() != self.settings.net {
+                self.show_settings()?;
+            }
             self.caption_follows()?;
             if self.helper.narrator.waiting() || now < self.helper.listen && self.focused().and_then(program).is_some() {
                 self.narrate()?;
@@ -2857,6 +2865,16 @@ pub mod desk {
                         }
                         Change::Place(step) => self.change_setup(Setup { place: self.setup.place.step(step), ..self.setup })?,
                         Change::Primary => self.change_setup(Setup { primary: 1 - self.setup.primary, ..self.setup })?,
+                        Change::Network => self.decide_network(&mut |policy| {
+                            (policy.off, policy.damaged) = (!policy.off, false);
+                            true
+                        })?,
+                        Change::App(app, step) => self.decide_network(&mut |policy| {
+                            let name = wolf_settings::NET_APPS[app];
+                            let access = policy.access(name).step(step);
+                            // Nothing is written over a file still to be mended.
+                            !policy.damaged && Name::new(name).is_some_and(|name| policy.set_access(name, access).is_ok())
+                        })?,
                         Change::Letters(step) => {
                             let at = LETTERS.iter().position(|&size| size == self.setup.letters).unwrap_or(0) as isize;
                             let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
@@ -2960,6 +2978,9 @@ pub mod desk {
                             self.zone = zone;
                             self.show_status()?;
                             self.store_settings()?;
+                        }
+                        if matches!(action, Action::Network) {
+                            self.store_network()?;
                         }
                         // A file command changed the volume: WolfFiles shows it.
                         if self.files.summary() != before {
@@ -3356,6 +3377,9 @@ pub mod desk {
                     // The settings file, edited by hand: use what it says.
                     if self.editor.path() == wolf_settings::FILE {
                         self.apply_stored()?;
+                    }
+                    if self.editor.path() == net_policy::FILE {
+                        self.apply_network();
                     }
                 }
                 Err(_) => editor.save_failed(),
@@ -5272,10 +5296,78 @@ pub mod desk {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
             let n = wolf_settings::store((self.layout, self.other), self.speed, self.audio, self.setup, self.zone, self.chosen, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
-            self.stored = Some(written);
+            (self.stored, self.stored_network) = (Some(written), false);
             self.settings_saves += u64::from(written);
             self.show_settings()?;
             self.show_files()
+        }
+
+        /// Change what the user decided about the network, and keep it.
+        #[inline(never)]
+        fn decide_network(&mut self, change: &mut dyn FnMut(&mut Policy) -> bool) -> Result<(), DeskError> {
+            let mut changed = false;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.net_policy(&mut |policy| {
+                    changed = change(policy);
+                    changed
+                });
+            }
+            if changed { self.store_network() } else { Ok(()) }
+        }
+
+        /// Write what the user decided about the network to WolfFS.
+        #[inline(never)]
+        fn store_network(&mut self) -> Result<(), DeskError> {
+            let Some(procs) = self.procs.as_deref_mut() else { return Ok(()) };
+            let mut text = [0u8; net_policy::FILE_BYTES];
+            let mut n = 0;
+            procs.net_policy(&mut |policy| {
+                n = policy.store(&mut text);
+                false
+            });
+            let written = self.files.write_file(net_policy::FILE, &text[..n]).is_ok();
+            (self.stored, self.stored_network) = (Some(written), true);
+            self.show_settings()?;
+            self.show_files()
+        }
+
+        /// What WolfFS keeps of it holds from now on; without such a file,
+        /// what a new system starts with. A file that is there but cannot be
+        /// read keeps the network off.
+        #[inline(never)]
+        fn apply_network(&mut self) {
+            let Some(procs) = self.procs.as_deref_mut() else { return };
+            let mut text = [0u8; 2 * net_policy::FILE_BYTES];
+            let kept = match self.files.read_file(net_policy::FILE, &mut text) {
+                Ok(n) => Policy::load(&text[..n]),
+                Err(_) if !self.files.exists(net_policy::FILE) => Policy::new(),
+                Err(_) => Policy::load(b"?"),
+            };
+            procs.net_policy(&mut |policy| {
+                *policy = kept;
+                true
+            });
+        }
+
+        /// The network as WolfSettings shows it.
+        #[inline(never)]
+        fn network_now(&mut self) -> wolf_settings::Net {
+            let Some(procs) = self.procs.as_deref_mut() else { return wolf_settings::Net::default() };
+            let mut net = wolf_settings::Net {
+                state: match procs.network(&mut |_| {}) {
+                    None => NetNow::NoDevice,
+                    Some(now) if !now.link => NetNow::NoLink,
+                    Some(now) if now.address.is_none() && now.address6.is_none() => NetNow::NoAddress,
+                    Some(_) => NetNow::Connected,
+                },
+                ..wolf_settings::Net::default()
+            };
+            procs.net_policy(&mut |policy| {
+                (net.off, net.rules) = (policy.off, policy.rules().count());
+                net.apps = wolf_settings::NET_APPS.map(|app| policy.access(app));
+                false
+            });
+            net
         }
 
         /// Use the settings kept in WolfFS, if the file is there: each
@@ -5372,11 +5464,12 @@ pub mod desk {
 
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
+            self.settings.net = self.network_now();
             let window = &mut *self.settings_window;
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
             window.term.feed(b"\r\n");
-            window.term.feed(wolf_settings::stored_note(self.stored));
+            window.term.feed(wolf_settings::stored_note(self.stored, self.stored_network));
             self.settings_window.redraw(&mut self.desktop)?;
             Ok(())
         }
@@ -7643,6 +7736,78 @@ pub mod desk {
                 assert_eq!((desk.scale(), area.width, area.height), (scale, canvas.0, canvas.1));
                 laid_out(&mut desk, &mut b.screen, canvas.0, canvas.1);
             }
+        }
+
+        #[test]
+        fn the_network_switch_rules_and_access_are_kept_and_shown() {
+            #[derive(Default)]
+            struct Ruled { policy: Policy, network: Option<super::super::desktop_shell::NetInfo> }
+            impl Processes for Ruled {
+                fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+                fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn super::super::desktop_shell::Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+                fn image(&self, name: &str) -> Option<&'static [u8]> { wolf_settings::NET_APPS.contains(&name).then_some(b"") }
+                fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+                fn set_priority(&mut self, _: u64, _: super::super::desktop_shell::Priority) -> Result<(), &'static str> { Err("no") }
+                fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+                fn network(&mut self, _: &mut dyn FnMut(&super::super::desktop_shell::NetConnection)) -> Option<super::super::desktop_shell::NetInfo> { self.network }
+                fn net_policy(&mut self, change: &mut dyn FnMut(&mut Policy) -> bool) {
+                    let mut policy = self.policy;
+                    if change(&mut policy) { self.policy = policy; }
+                }
+            }
+            let online = super::super::desktop_shell::NetInfo { link: true, address: Some([10, 0, 2, 15]), gateway: None, dns: None, address6: None, gateway6: None, dns6: None };
+            let decided = |desk: &mut Desk<'_>| {
+                let mut seen = Policy::new();
+                desk.procs.as_deref_mut().unwrap().net_policy(&mut |policy| { seen = *policy; false });
+                seen
+            };
+            let mut b = bufs();
+            let mut procs = Ruled { network: Some(online), ..Ruled::default() };
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_programs(&[], &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(!desk.files.exists(net_policy::FILE), "nothing decided, nothing written");
+            choose_layout(&mut desk, "us");
+            type_line(&mut desk, b"net rule block out any 25\r", &mut b.screen);
+            type_line(&mut desk, b"net app ask serve\r", &mut b.screen);
+            assert_eq!(read(&mut desk, net_policy::FILE), b"app ask serve\nrule block out any 25\n");
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            for _ in 0..24 { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            press(&mut desk, 0x4f, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, 0x4f, &mut b.screen);
+            let kept = b"network off\napp ask serve\napp fetch allow\nrule block out any 25\n";
+            assert_eq!(read(&mut desk, net_policy::FILE), kept);
+            for _ in 0..4 { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            let shown = (0..SETTINGS_ROWS).map(|n| set_row(&desk, n) + "\n").collect::<String>();
+            for row in ["Network          Off", "  fetch          Allowed", "  ask            Serves network", "Firewall rules   1"] {
+                assert!(shown.contains(row), "{row}: {shown}");
+            }
+            assert!(shown.contains("Saved to WolfFS: network.conf"));
+            // The next start has them, and the window follows the network.
+            let mut b = bufs();
+            b.wolf_files.write_file(net_policy::FILE, kept).unwrap();
+            let mut procs = Ruled { network: Some(online), ..Ruled::default() };
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_programs(&[], &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(decided(&mut desk), Policy::load(kept));
+            assert!(decided(&mut desk).off);
+            // One that cannot be read keeps the network off, and is not
+            // written over by a change of a detail.
+            let mut b = bufs();
+            b.wolf_files.write_file(net_policy::FILE, b"network on\nrule perhaps\n").unwrap();
+            let mut procs = Ruled::default();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_programs(&[], &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(decided(&mut desk).off);
+            choose_layout(&mut desk, "us");
+            type_line(&mut desk, b"net app ask allow\r", &mut b.screen);
+            assert_eq!(read(&mut desk, net_policy::FILE), b"network on\nrule perhaps\n");
+            type_line(&mut desk, b"net on\r", &mut b.screen);
+            assert_eq!(read(&mut desk, net_policy::FILE), b"");
+            assert_eq!(decided(&mut desk), Policy::new());
         }
 
         #[test]

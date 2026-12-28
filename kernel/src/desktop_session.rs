@@ -24,6 +24,8 @@ use crate::wolf_files::{self, Files};
 use wolfos_model::words::{Reader, Words};
 use wolfos_model::audio_mixer::{Mixer, Queues};
 use wolfos_model::audio_service::{self, Backend, Controls};
+use wolfos_model::app_permissions::PermissionError;
+use wolfos_model::net_policy::Policy;
 use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
@@ -287,8 +289,8 @@ impl<'d> Services<'d> {
         }
     }
     /// The process was admitted: it may be given consent from now on.
-    fn enroll(&mut self, pid: u64, image: &[u8], approved: Option<&'static [u8]>) -> bool {
-        self.service.enroll(pid, image, approved).is_ok() && self.network.enroll(pid, image, approved).is_ok()
+    fn enroll(&mut self, pid: u64, name: &str, image: &[u8], approved: Option<&'static [u8]>) -> bool {
+        self.service.enroll(pid, image, approved).is_ok() && self.network.enroll(pid, name, image, approved).is_ok()
     }
     /// Consent, streams and connections end with the process.
     fn retire(&mut self, pid: u64) {
@@ -487,7 +489,7 @@ impl KernelProcs<'_, '_> {
             Ok(pid) => {
                 // Before any syscall can be served for this freshly
                 // admitted, monotonically minted PID.
-                if !self.services.borrow_mut().enroll(pid, image, approved) {
+                if !self.services.borrow_mut().enroll(pid, name, image, approved) {
                     let _ = user_app::kill(pid);
                     return Err("the permission ledgers could not enroll the process");
                 }
@@ -616,6 +618,9 @@ impl Processes for KernelProcs<'_, '_> {
             NetConsent::Deny | NetConsent::Allow => services.network.allow(pid, consent == NetConsent::Allow, services.link),
             NetConsent::Serve | NetConsent::ServeAll => services.network.serve(pid, consent == NetConsent::ServeAll),
         };
+        if done == Err(PermissionError::Blocked) {
+            return refused("blocked", "you blocked this program (net app NAME ask)");
+        }
         if done.is_err() {
             return refused("unverified", "only a verified built-in process can receive consent");
         }
@@ -626,6 +631,17 @@ impl Processes for KernelProcs<'_, '_> {
             _ => serial::write_fmt(format_args!("WOLFOS_NET_CONSENT pid={pid} allowed={}\n", u8::from(consent == NetConsent::Allow))),
         }
         Ok(())
+    }
+    fn net_policy(&mut self, change: &mut dyn FnMut(&mut Policy) -> bool) {
+        let services = &mut *self.services.borrow_mut();
+        let mut policy = *services.network.policy();
+        if change(&mut policy) {
+            services.network.decide(&policy, services.link);
+            serial::write_fmt(format_args!(
+                "WOLFOS_NET_POLICY network={} apps={} rules={} readable={}\n",
+                if policy.off { "off" } else { "on" }, policy.apps().count(), policy.rules().count(), u8::from(!policy.damaged),
+            ));
+        }
     }
     fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         let hardware = crate::pci::inventory();
@@ -1340,7 +1356,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
         Action::Halt => {
             return true;
         }

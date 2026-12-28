@@ -2,6 +2,7 @@
 //! from the driver's rings, polled by the desktop's loop on the boot CPU.
 //! No interrupt is used; the clock wakes that loop 100 times a second.
 
+use wolfos_model::net_policy::{Mask, Policy};
 use wolfos_model::net_service::{Address, Backend, Error, Kind, Network, Phase};
 
 use crate::entropy::Generator;
@@ -28,6 +29,8 @@ struct Online<'a, N: Nic> {
     /// The clock at the last poll, and the number drawn for its second.
     now: u64,
     spread: u32,
+    /// The user switched the network off: for the stack, no cable.
+    off: bool,
     /// Why the device is no longer used.
     fault: Option<&'static str>,
 }
@@ -40,6 +43,7 @@ fn error(failure: Failure) -> Error {
         Failure::Unreachable => Error::Unreachable,
         Failure::Reset => Error::Reset,
         Failure::Busy => Error::Busy,
+        Failure::Blocked => Error::Denied,
     }
 }
 
@@ -85,7 +89,7 @@ impl<N: Nic> Online<'_, N> {
         let (link, address) = (self.stack.link(), self.stack.lease().map(|lease| lease.address));
         let global = self.stack.six().global();
         if let Some(up) = self.nic.link_up() {
-            self.stack.set_link(now, up);
+            self.stack.set_link(now, up && !self.off);
         }
         let (mut frame, mut out) = ([0; net::ETH_MAX_FRAME], [0; net::ETH_MAX_FRAME]);
         self.nic.reclaim()?;
@@ -159,15 +163,25 @@ impl<N: Nic> Backend for Online<'_, N> {
         }
     }
 
-    fn connect(&mut self, to: Kind, host: &str, port: u16) -> Result<usize, Error> {
-        self.working()?;
-        self.fill().map_err(|_| Error::Io)?;
-        self.stack.connect(self.now, kind(to), host, port).map_err(error)
+    fn decide(&mut self, policy: &Policy, mask: &dyn Fn(usize) -> Option<Mask>) {
+        self.stack.set_filters(policy.filters(), mask);
+        if !self.off && policy.off {
+            // The last words of what was open; then silence.
+            self.stack.hush();
+            self.poll();
+        }
+        self.off = policy.off;
     }
 
-    fn listen(&mut self, of: Kind, port: u16, all: bool) -> Result<usize, Error> {
+    fn connect(&mut self, mask: Mask, to: Kind, host: &str, port: u16) -> Result<usize, Error> {
         self.working()?;
-        self.stack.listen(kind(of), port, all).map_err(error)
+        self.fill().map_err(|_| Error::Io)?;
+        self.stack.connect(self.now, mask, kind(to), host, port).map_err(error)
+    }
+
+    fn listen(&mut self, mask: Mask, of: Kind, port: u16, all: bool) -> Result<usize, Error> {
+        self.working()?;
+        self.stack.listen(mask, kind(of), port, all).map_err(error)
     }
 
     fn accept(&mut self, listener: usize) -> Result<Option<(usize, Address)>, Error> {
@@ -259,7 +273,7 @@ pub(crate) fn run<N: Nic>(
     let (stack, buffers) = unsafe { (&mut *(&raw mut STACK), &mut *(&raw mut BUFFERS)) };
     stack.start(mac, random.u32().map_err(|_| "entropy_failed")?, buffers);
     let now = hpet_clock::now_ms().ok_or("network_clock_stopped")?;
-    let mut online = Online { nic, stack, random, now, spread: 0, fault: None };
+    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None };
     desktop(&mut online)?;
     if let Some(why) = online.fault {
         return Err(why);

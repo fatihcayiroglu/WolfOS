@@ -168,8 +168,11 @@ A program opens a byte stream to a host's TCP port, by name or address,
 IPv6 (`2001:db8::1`) or IPv4 (ADR-0431, ADR-0463). It never sees a packet, an address of the machine or another
 program's connection. Until the user types `net allow PID` in WolfTerminal
 every call but `NET_STATUS` answers `-EACCES`; `net deny PID` ends the
-program's connections at once. Consent is for one run of a verified built-in
-program, is never saved, and no system call grants it.
+program's connections at once. Consent is for a verified built-in program
+only, and no system call grants it. The user can also decide for good (`net
+app NAME allow`), refuse a program for good (`block`), or keep some hosts and
+ports from it (`net rule`, ADR-0464): then `-EACCES` comes from the call that
+opens, or from the next one if the connection was open.
 
 The calls never wait. `-ENODEV` (19) means no admitted device, `-ENETDOWN`
 (100) no network now, `-ENOENT` (2) no such host, `-ENETUNREACH` (101) no way there,

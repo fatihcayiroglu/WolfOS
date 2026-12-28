@@ -8,6 +8,7 @@
 use wolfos_model::audio_service::Controls;
 use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::lens::ZOOMS;
+use wolfos_model::net_policy::Access;
 use wolfos_model::speech::{Language, RATES};
 use wolfos_model::key_layouts::KeyLayout;
 use wolfos_model::civil_time::{parse_zone, zone_text};
@@ -69,13 +70,41 @@ pub enum Row {
     Rate,
     Loud,
     Keys,
+    /// The network: used or not, and what each program that uses it may do
+    /// without asking (ADR-0464).
+    Network,
+    App(usize),
+    /// How many firewall rules there are; they are made in WolfTerminal.
+    Rules,
 }
 
-const ROWS: [Row; 24] = [
+/// The programs that use the network.
+pub const NET_APPS: [&str; 4] = ["fetch", "get", "ask", "serve"];
+
+/// What the rows about the network show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Net {
+    pub off: bool,
+    pub state: NetNow,
+    pub apps: [Access; NET_APPS.len()],
+    pub rules: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetNow {
+    #[default]
+    NoDevice,
+    NoLink,
+    NoAddress,
+    Connected,
+}
+
+const ROWS: [Row; 30] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
     Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Letters,
     Row::Contrast, Row::Sticky, Row::Pointer, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys,
+    Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
 ];
 
 /// What a key asks the desktop to do.
@@ -99,6 +128,10 @@ pub enum Change {
     Turn(usize, i8),
     Place(i8),
     Primary,
+    /// Switch the network on or off.
+    Network,
+    /// Another access for one of `NET_APPS`.
+    App(usize, i8),
     Letters(i8),
     Ease(Ease),
     /// The next size this screen offers (+1) or the one before (-1).
@@ -229,9 +262,10 @@ pub fn load(text: &[u8]) -> Stored {
 }
 
 /// The window's last row: where the values are kept, or that they could
-/// not be written.
-pub const fn stored_note(written: Option<bool>) -> &'static [u8] {
+/// not be written. `network`: it was what the user decided about it.
+pub const fn stored_note(written: Option<bool>, network: bool) -> &'static [u8] {
     match written {
+        Some(true) if network => b" Saved to WolfFS: network.conf",
         None => b" Kept in WolfFS: settings.conf",
         Some(true) => b" Saved to WolfFS: settings.conf",
         Some(false) => b" Not saved: WolfFS refused it",
@@ -245,11 +279,13 @@ pub struct Settings {
     first: usize,
     /// Whether there is a sound device.
     pub sound: bool,
+    /// The network when the window was drawn.
+    pub net: Net,
 }
 
 impl Settings {
     pub const fn new() -> Self {
-        Self { row: 0, first: 0, sound: false }
+        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 } }
     }
 
     pub const fn selected(&self) -> Row {
@@ -295,6 +331,9 @@ impl Settings {
             Row::Turn(screen) => Change::Turn(screen, step as i8),
             Row::Place => Change::Place(step as i8),
             Row::Primary => Change::Primary,
+            Row::Network => Change::Network,
+            Row::App(app) => Change::App(app, step as i8),
+            Row::Rules => Change::None,
             Row::Letters => Change::Letters(step as i8),
             Row::Contrast => Change::Ease(Ease { contrast: !ease.contrast, ..ease }),
             Row::Sticky => Change::Ease(Ease { sticky: !ease.sticky, ..ease }),
@@ -442,6 +481,33 @@ impl Settings {
                     out(b"Mouse keys       ");
                     out(if setup.ease.keys { b"On" } else { b"Off" });
                 }
+                Row::Network => {
+                    out(b"Network          ");
+                    out(match (self.net.off, self.net.state) {
+                        (true, _) => b"Off",
+                        (_, NetNow::NoDevice) => b"On (no device)",
+                        (_, NetNow::NoLink) => b"On (no cable)",
+                        (_, NetNow::NoAddress) => b"On (no address)",
+                        (_, NetNow::Connected) => b"On (connected)",
+                    });
+                }
+                Row::App(app) => {
+                    out(b"  ");
+                    out(NET_APPS[*app].as_bytes());
+                    out(&b"               "[NET_APPS[*app].len()..]);
+                    out(match self.net.apps[*app] {
+                        Access::Ask => b"Asks",
+                        Access::Allow => b"Allowed",
+                        Access::Serve => b"Serves network",
+                        Access::ServeAll => b"Serves everybody",
+                        Access::Block => b"Blocked",
+                    });
+                }
+                Row::Rules => {
+                    out(b"Firewall rules   ");
+                    let rules = self.net.rules as u16;
+                    out(&digits(rules)[usize::from(rules < 10) + 1..]);
+                }
                 Row::Screen | Row::Second => {
                     let second = *row == Row::Second;
                     out(if second { b"Second screen    " } else { b"Screen size      " });
@@ -495,9 +561,9 @@ mod tests {
         s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
         assert_eq!((s.selected(), s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Other, Change::Other(1)));
         // The last row is where Down ends.
-        for _ in 0..19 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
-        assert_eq!(s.selected(), Row::Keys);
-        for _ in 0..16 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
+        for _ in 0..25 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
+        assert_eq!(s.selected(), Row::Rules);
+        for _ in 0..22 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         // Releases and other keys do nothing.
         assert_eq!(s.key(UP, false, 1, Controls::new(), Ease::PLAIN), Change::None);
@@ -586,8 +652,9 @@ mod tests {
         assert_eq!(load(b""), Stored::default());
         assert_eq!(load(b"layout=dvorak\nspeed=9\nspeed=22\nspeed\n=us\n\xff\xfe"), Stored::default());
         assert_eq!(load(b"speed=2"), Stored { layout: None, speed: Some(2), ..Stored::default() });
-        assert_ne!(stored_note(Some(true)), stored_note(Some(false)));
-        assert!(stored_note(None).ends_with(FILE.as_bytes()));
+        assert_ne!(stored_note(Some(true), false), stored_note(Some(false), false));
+        assert!(stored_note(Some(true), true).ends_with(wolfos_model::net_policy::FILE.as_bytes()));
+        assert!(stored_note(None, false).ends_with(FILE.as_bytes()));
     }
 }
 
@@ -627,14 +694,14 @@ mod audio_tests {
         };
         let lines = shown(&s).lines().count();
         assert_eq!(lines, SHOWN + 7);
-        assert!(shown(&s).contains("\r\n   ↓ 4 more\r\n") && !shown(&s).contains('↑'));
+        assert!(shown(&s).contains("\r\n   ↓ 10 more\r\n") && !shown(&s).contains('↑'));
         for key in [DOWN; 30].into_iter().chain([UP; 30]).chain([END, HOME, PAGE_DOWN, PAGE_DOWN, PAGE_UP, PAGE_UP]) {
             assert_eq!(s.key(key, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
             let text = shown(&s);
             assert_eq!((text.matches("\x1b[7m> ").count(), text.lines().count()), (1, lines), "{text}");
         }
         s.key(END, true, 1, Controls::new(), Ease::PLAIN);
-        assert!(shown(&s).contains("\r\n   ↑ 4 more\r\n") && !shown(&s).contains('↓') && s.selected() == Row::Keys);
+        assert!(shown(&s).contains("\r\n   ↑ 10 more\r\n") && !shown(&s).contains('↓') && s.selected() == Row::Rules);
         assert!(shown(&s).contains("no admitted device"));
         s.sound = true;
         assert!(shown(&s).contains("Audio: WolfAudio\r\n"));
@@ -674,7 +741,8 @@ mod audio_tests {
             assert_eq!(s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN), want);
             s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
         }
-        assert_eq!(s.selected(), Row::Keys);
+        assert_eq!(s.selected(), Row::Network);
+        s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         for (loud, less) in [(100, 90), (5, 0), (0, 0)] {
             assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease { loud, ..Ease::PLAIN }), Change::Ease(Ease { loud: less, ..Ease::PLAIN }));
@@ -684,6 +752,31 @@ mod audio_tests {
         s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         let set = Ease { contrast: true, sticky: true, pointer: 100, ..Ease::PLAIN };
         assert_eq!(s.key(LEFT, true, 1, Controls::new(), set), Change::Ease(Ease { pointer: 200, ..set }));
+    }
+
+    #[test]
+    fn the_network_is_shown_and_changed() {
+        let mut s = Settings::new();
+        s.net = Net { off: false, state: NetNow::Connected, apps: [Access::Ask, Access::Allow, Access::ServeAll, Access::Block], rules: 12 };
+        let shown = |s: &Settings| {
+            let mut out = Vec::new();
+            s.all((b"US", b"US"), 1, Controls::new(), Setup::PLAIN, [Info::default(); SCREENS], &mut |b: &[u8]| out.extend_from_slice(b));
+            String::from_utf8(out).unwrap()
+        };
+        for row in ["Network          On (connected)", "  fetch          Asks", "  get            Allowed", "  ask            Serves everybody", "  serve          Blocked", "Firewall rules   12"] {
+            assert!(shown(&s).contains(&format!("   {row}\r\n")), "{row}: {}", shown(&s));
+        }
+        for (state, said) in [(NetNow::NoDevice, "no device"), (NetNow::NoLink, "no cable"), (NetNow::NoAddress, "no address")] {
+            s.net = Net { state, rules: 3, ..Net::default() };
+            assert!(shown(&s).contains(&format!("Network          On ({said})\r\n")) && shown(&s).contains("Firewall rules   3\r\n"));
+        }
+        s.net.off = true;
+        assert!(shown(&s).contains("Network          Off\r\n"));
+        s.key(END, true, 1, Controls::new(), Ease::PLAIN);
+        for want in [Change::None, Change::App(3, -1), Change::App(2, -1), Change::App(1, -1), Change::App(0, -1), Change::Network] {
+            assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), want);
+            s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
+        }
     }
 
     #[test]

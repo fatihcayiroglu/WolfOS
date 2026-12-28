@@ -8,6 +8,7 @@
 //! the permission back ends its connections. Without a device, or without a
 //! network, every call answers at once and the rest of the system goes on.
 use crate::app_permissions::{AppPermissions, Permission, PermissionError};
+use crate::net_policy::{Access, Mask, Name, Policy};
 pub use crate::audio_service::UserMemory;
 
 pub const SYS_NET_STATUS: u64 = 68;
@@ -146,10 +147,14 @@ pub trait Backend {
     fn network(&self) -> Network;
     /// Follow the hardware and the clock.
     fn poll(&mut self) {}
+    /// The user's switch and the firewall's rules from now on; `mask` tells
+    /// which of them are about whoever has a connection.
+    fn decide(&mut self, _policy: &Policy, _mask: &dyn Fn(usize) -> Option<Mask>) {}
     /// Start to look `host` up, unless it is an address, and to connect.
-    fn connect(&mut self, kind: Kind, host: &str, port: u16) -> Result<usize, Error>;
+    /// `mask` is of the rules about whoever asks.
+    fn connect(&mut self, mask: Mask, kind: Kind, host: &str, port: u16) -> Result<usize, Error>;
     /// Wait for callers on `port`, of this network or of all if `all`.
-    fn listen(&mut self, _kind: Kind, _port: u16, _all: bool) -> Result<usize, Error> { Err(Error::NoDevice) }
+    fn listen(&mut self, _mask: Mask, _kind: Kind, _port: u16, _all: bool) -> Result<usize, Error> { Err(Error::NoDevice) }
     /// The next caller, and who it is; None if there is none now.
     fn accept(&mut self, _listener: usize) -> Result<Option<(usize, Address)>, Error> { Err(Error::NoDevice) }
     /// Queue a whole datagram; 0 if there is no room now.
@@ -175,7 +180,7 @@ pub trait Backend {
 pub struct NoDevice;
 impl Backend for NoDevice {
     fn network(&self) -> Network { Network::default() }
-    fn connect(&mut self, _: Kind, _: &str, _: u16) -> Result<usize, Error> { Err(Error::NoDevice) }
+    fn connect(&mut self, _: Mask, _: Kind, _: &str, _: u16) -> Result<usize, Error> { Err(Error::NoDevice) }
     fn phase(&self, _: usize) -> Result<Phase, Error> { Err(Error::NoDevice) }
     fn unsent(&self, _: usize) -> usize { 0 }
     fn send(&mut self, _: usize, _: &[u8]) -> Result<usize, Error> { Err(Error::NoDevice) }
@@ -203,16 +208,20 @@ pub struct Service<const SLOTS: usize> {
     permissions: AppPermissions<SLOTS>,
     connections: [Option<Connection>; CONNECTIONS],
     next: u64,
+    /// What each enrolled program is called, and what the user decided.
+    names: [Option<(u64, Name)>; SLOTS],
+    policy: Policy,
 }
 
 impl<const SLOTS: usize> Service<SLOTS> {
     pub const fn new() -> Self {
-        Self { permissions: AppPermissions::new(), connections: [None; CONNECTIONS], next: 1 }
+        Self { permissions: AppPermissions::new(), connections: [None; CONNECTIONS], next: 1, names: [None; SLOTS], policy: Policy::new() }
     }
 
     /// The process was admitted, not merely named by an untrusted caller. Only
-    /// one that runs an image the kernel approves can be allowed later.
-    pub fn enroll(&mut self, pid: u64, admitted: &[u8], approved: Option<&'static [u8]>) -> Result<(), PermissionError> {
+    /// one that runs an image the kernel approves can be allowed later, and
+    /// only such a one gets what the user decided for its name.
+    pub fn enroll(&mut self, pid: u64, name: &str, admitted: &[u8], approved: Option<&'static [u8]>) -> Result<(), PermissionError> {
         self.permissions.enroll(pid)?;
         if let Some(approved) = approved
             && let Err(error) = self.permissions.bind_verified_image(pid, admitted, approved)
@@ -220,7 +229,54 @@ impl<const SLOTS: usize> Service<SLOTS> {
             let _ = self.permissions.retire(pid);
             return Err(error);
         }
-        Ok(())
+        if let Some(name) = Name::new(name)
+            && let Some(free) = self.names.iter_mut().find(|entry| entry.is_none())
+        {
+            *free = Some((pid, name));
+        }
+        if self.permissions.image_verified(pid) { self.begin(pid) } else { Ok(()) }
+    }
+
+    /// Give a program what the user decided it has from its start.
+    fn begin(&mut self, pid: u64) -> Result<(), PermissionError> {
+        match self.access(pid) {
+            Access::Ask | Access::Block => Ok(()),
+            Access::Allow => self.permissions.grant(pid, Permission::Network),
+            access => self.serve(pid, access == Access::ServeAll),
+        }
+    }
+
+    fn name(&self, pid: u64) -> Option<Name> {
+        self.names.iter().flatten().find(|(of, _)| *of == pid).map(|(_, name)| *name)
+    }
+
+    fn access(&self, pid: u64) -> Access {
+        self.name(pid).map_or(Access::Ask, |name| self.policy.access(name.as_str()))
+    }
+
+    /// The rules about a program; all of them for one without a name.
+    fn mask(&self, pid: u64) -> Mask {
+        self.name(pid).map_or(Mask::MAX, |name| self.policy.mask(name.as_str()))
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// The user decided anew, from a trusted action: programs that run have
+    /// what is decided for them now, and what is refused ends at once.
+    /// Consent given to a run stays where nothing was changed for its name.
+    pub fn decide(&mut self, policy: &Policy, backend: &mut (impl Backend + ?Sized)) {
+        let before = core::mem::replace(&mut self.policy, *policy);
+        for (pid, name) in self.names.into_iter().flatten() {
+            let app = name.as_str();
+            if before.access(app) == policy.access(app) || !self.permissions.image_verified(pid) { continue }
+            // Neither can fail: the program is enrolled and verified.
+            let _ = self.allow(pid, false, backend);
+            let _ = self.begin(pid);
+        }
+        let masks = self.connections.map(|c| c.map(|c| (c.at, self.mask(c.pid))));
+        backend.decide(policy, &|at| masks.iter().flatten().find(|(of, _)| *of == at).map(|(_, mask)| *mask));
     }
 
     /// Called exclusively by the trusted desktop consent action. Denial ends
@@ -228,6 +284,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
     /// sent any more.
     pub fn allow(&mut self, pid: u64, allow: bool, backend: &mut (impl Backend + ?Sized)) -> Result<(), PermissionError> {
         if allow {
+            if self.access(pid) == Access::Block { return Err(PermissionError::Blocked); }
             return self.permissions.grant(pid, Permission::Network);
         }
         for permission in [Permission::Network, Permission::Serve, Permission::ServeAll] {
@@ -242,6 +299,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
     /// Also let the program be called, by this network or by everybody: from
     /// the same trusted action, and only on top of what `allow` gives.
     pub fn serve(&mut self, pid: u64, all: bool) -> Result<(), PermissionError> {
+        if self.access(pid) == Access::Block { return Err(PermissionError::Blocked); }
         self.permissions.grant(pid, Permission::Network)?;
         self.permissions.grant(pid, Permission::Serve)?;
         if all { self.permissions.grant(pid, Permission::ServeAll) } else { Ok(()) }
@@ -254,6 +312,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
     pub fn retire(&mut self, pid: u64, backend: &mut (impl Backend + ?Sized)) {
         self.end(backend, |c| c.pid == pid);
         let _ = self.permissions.retire(pid);
+        for entry in &mut self.names { entry.take_if(|(of, _)| *of == pid); }
     }
 
     /// End every connection. Handles are dead afterwards; consent stays.
@@ -330,7 +389,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
                     .ok_or(Error::Invalid)?;
                 let place = self.place(pid)?;
                 let (kind, role) = if number == SYS_NET_CONNECT { (Kind::Stream, Role::Stream) } else { (Kind::Datagram, Role::Datagram) };
-                let at = backend.connect(kind, host, port)?;
+                let at = backend.connect(self.mask(pid), kind, host, port)?;
                 Ok(self.keep(place, pid, at, role))
             }
             SYS_NET_LISTEN if c == 0 => {
@@ -342,7 +401,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
                     _ => return Err(Error::Invalid),
                 };
                 let place = self.place(pid)?;
-                let at = backend.listen(kind, port, self.permissions.allows(pid, Permission::ServeAll))?;
+                let at = backend.listen(self.mask(pid), kind, port, self.permissions.allows(pid, Permission::ServeAll))?;
                 Ok(self.keep(place, pid, at, role))
             }
             SYS_NET_ACCEPT if c == 0 => {
@@ -430,6 +489,8 @@ mod tests {
     const ELF: &[u8] = b"\x7fELF-approved";
     const A: u64 = 3;
     const B: u64 = 4;
+    /// What B and A are called.
+    const NAMES: [&str; 2] = ["ask", "fetch"];
 
     #[derive(Default)]
     struct Net {
@@ -443,17 +504,23 @@ mod tests {
         callers: Vec<Address>,
         letters: Vec<(Address, Vec<u8>)>,
         listening: Vec<(Kind, u16, bool)>,
+        masks: Vec<Mask>,
+        decided: Vec<(bool, [Option<Mask>; 3])>,
     }
     impl Backend for Net {
         fn network(&self) -> Network { self.online }
-        fn connect(&mut self, _: Kind, host: &str, port: u16) -> Result<usize, Error> {
+        fn decide(&mut self, policy: &Policy, mask: &dyn Fn(usize) -> Option<Mask>) {
+            self.decided.push((policy.off, core::array::from_fn(mask)));
+        }
+        fn connect(&mut self, mask: Mask, _: Kind, host: &str, port: u16) -> Result<usize, Error> {
             if self.online.address.is_none() { return Err(Error::Offline); }
+            self.masks.push(mask);
             self.asked.push((host.into(), port));
             let at = self.open.iter().position(Option::is_none).ok_or(Error::Busy)?;
             self.open[at] = Some(Ok(Phase::Open));
             Ok(at)
         }
-        fn listen(&mut self, kind: Kind, port: u16, all: bool) -> Result<usize, Error> {
+        fn listen(&mut self, _: Mask, kind: Kind, port: u16, all: bool) -> Result<usize, Error> {
             self.listening.push((kind, port, all));
             let at = self.open.iter().position(Option::is_none).ok_or(Error::Busy)?;
             self.open[at] = Some(Ok(Phase::Open));
@@ -515,7 +582,7 @@ mod tests {
     fn setup() -> (Service<4>, Net, Memory) {
         let mut service = Service::new();
         for pid in [A, B] {
-            service.enroll(pid, ELF, Some(ELF)).unwrap();
+            service.enroll(pid, NAMES[pid as usize % 2], ELF, Some(ELF)).unwrap();
             service.allow(pid, true, &mut NoDevice).unwrap();
         }
         let mut memory = Memory { bytes: [0; 4096], broken: false };
@@ -540,10 +607,43 @@ mod tests {
         s.allow(A, true, &mut net).unwrap();
         assert_eq!(s.call(A, SYS_NET_SEND, [h, 0, 4], &mut net, &mut m), no(Error::BadHandle), "consent revives no handle");
         // An image the kernel does not know cannot be allowed.
-        s.enroll(9, ELF, None).unwrap();
+        s.enroll(9, "ask", ELF, None).unwrap();
         assert_eq!(s.allow(9, true, &mut net), Err(PermissionError::UnverifiedImage));
-        assert_eq!(s.enroll(10, b"other", Some(ELF)), Err(PermissionError::ImageMismatch));
+        assert_eq!(s.enroll(10, "ask", b"other", Some(ELF)), Err(PermissionError::ImageMismatch));
         assert_eq!(s.call(0, SYS_NET_STATUS, [0; 3], &mut net, &mut m), no(Error::Denied));
+    }
+
+    #[test]
+    fn what_the_user_decided_for_a_program_holds_from_its_start_and_at_once() {
+        let policy = |text| Policy::parse(text).unwrap();
+        let (mut s, mut net, mut m) = (Service::<4>::new(), up(), setup().2);
+        let status = |s: &mut Service<4>, net: &mut Net, m: &mut Memory, pid| s.call(pid, SYS_NET_STATUS, [0; 3], net, m) & (ALLOWED | SERVE | SERVE_ALL);
+        s.decide(&policy("app fetch allow\napp serve serve\napp ask block\nrule block any 25\nrule block any for ask\n"), &mut net);
+        s.enroll(1, "fetch", ELF, Some(ELF)).unwrap();
+        s.enroll(2, "serve", ELF, Some(ELF)).unwrap();
+        // The name alone is nothing: this image is not the kernel's.
+        s.enroll(3, "fetch", ELF, None).unwrap();
+        s.enroll(4, "ask", ELF, Some(ELF)).unwrap();
+        assert_eq!([1, 2, 3, 4].map(|pid| status(&mut s, &mut net, &mut m, pid)), [ALLOWED, ALLOWED | SERVE, 0, 0]);
+        assert_eq!((s.allow(4, true, &mut net), s.serve(4, true)), (Err(PermissionError::Blocked), Err(PermissionError::Blocked)));
+        for pid in [1, 2] { s.call(pid, SYS_NET_CONNECT, [0, 11, 80], &mut net, &mut m); }
+        assert_eq!(net.masks, [1, 1], "the rule about another program is not theirs");
+        // Changing one leaves the other's connection.
+        s.decide(&policy("network off\napp fetch allow\nrule block any for fetch\n"), &mut net);
+        assert_eq!(net.resets, 1);
+        assert_eq!(net.decided[1], (true, [Some(1), None, None]));
+        assert_eq!([1, 2, 4].map(|pid| status(&mut s, &mut net, &mut m, pid)), [ALLOWED, 0, 0]);
+        s.allow(4, true, &mut net).unwrap();
+        // Consent for one run survives a change that is not about it.
+        s.decide(&policy("app serve serve-all\n"), &mut net);
+        assert_eq!([1, 2, 4].map(|pid| status(&mut s, &mut net, &mut m, pid)), [0, ALLOWED | SERVE | SERVE_ALL, ALLOWED]);
+        // A process that ended leaves its place to others.
+        for pid in 1..5 { s.retire(pid, &mut net); }
+        for pid in 5..50 {
+            s.enroll(pid, "serve", ELF, Some(ELF)).unwrap();
+            assert_eq!(status(&mut s, &mut net, &mut m, pid), ALLOWED | SERVE | SERVE_ALL);
+            s.retire(pid, &mut net);
+        }
     }
 
     #[test]
@@ -661,7 +761,7 @@ mod tests {
         s.serve(A, true).unwrap();
         s.call(A, SYS_NET_LISTEN, [1, 81, 0], &mut net, &mut m);
         assert_eq!(net.listening, [(Kind::Stream, 80, false), (Kind::Datagram, 81, true)]);
-        assert_eq!(s.enroll(9, ELF, None).and_then(|()| s.serve(9, false)), Err(PermissionError::UnverifiedImage));
+        assert_eq!(s.enroll(9, "ask", ELF, None).and_then(|()| s.serve(9, false)), Err(PermissionError::UnverifiedImage));
     }
 
     #[test]

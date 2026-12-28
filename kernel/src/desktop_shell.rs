@@ -29,6 +29,7 @@ use wolfos_model::lens::{Look, ZOOMS};
 use wolfos_model::speech::{Language, RATES};
 use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
 use wolfos_model::line_edit::{Did, Line};
+use wolfos_model::net_policy::{Access, Name, Policy, Rule};
 use wolfos_model::unicode_text;
 use wolfos_model::system_disk::Slot;
 use wolfos_model::civil_time::{local, parse_zone, weekday, zone_text, Civil, WEEKDAYS};
@@ -47,7 +48,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve",
+    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -143,6 +144,8 @@ pub enum Action {
     Resolution(usize, Option<(u32, u32)>),
     /// Show times this many minutes east of UTC.
     Zone(i16),
+    /// What the user decided about the network changed: keep it.
+    Network,
     /// Say what the windows are made of, for those who hear them.
     Tree,
     /// Save a picture of the desktop on WolfFiles' volume.
@@ -569,6 +572,9 @@ pub trait Processes {
     fn network(&mut self, _each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
         None
     }
+    /// What the user decided about the network for good: `change` reads it,
+    /// and if it says so what it made of it holds from now on.
+    fn net_policy(&mut self, _change: &mut dyn FnMut(&mut Policy) -> bool) {}
     /// Let a program use the network, or no longer, or be called as well.
     fn allow_network(&mut self, _pid: u64, _consent: NetConsent) -> Result<(), &'static str> {
         Err("network consent unavailable")
@@ -585,6 +591,84 @@ pub trait Processes {
     fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
         Err("no package manager on this desktop")
     }
+}
+
+/// `net on`, `off`, `apps`, `app`, `rules` and `rule` (ADR-0464): what holds
+/// for good. False if `line` is none of them, or not one of them in full.
+#[inline(never)]
+fn net_policy_command(line: &str, reply: &mut Reply, procs: &mut dyn Processes) -> bool {
+    let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim_ascii();
+    // Nothing is written over what the user may still want to mend.
+    const DAMAGED: &[u8] = b"network.conf cannot be read; mend it in WolfEditor, or start anew (net on)";
+    let mut done: Result<bool, &[u8]> = Err(b"nothing keeps the network's rules here");
+    let mut said = false;
+    match (verb, rest) {
+        ("on" | "off", "") => procs.net_policy(&mut |policy| {
+            (policy.off, policy.damaged) = (verb == "off", false);
+            done = Ok(true);
+            true
+        }),
+        ("apps" | "rules", "") => {
+            procs.net_policy(&mut |policy| {
+                done = Ok(false);
+                if verb == "apps" {
+                    for (name, access) in policy.apps() {
+                        reply.line(format_args!("  {:16} {}", name.as_str(), access.name()));
+                        said = true;
+                    }
+                } else {
+                    for (n, rule) in policy.rules().enumerate() {
+                        reply.line(format_args!("{:3} {rule}", n + 1));
+                        said = true;
+                    }
+                }
+                false
+            });
+            if done.is_ok() && !said {
+                reply.put(if verb == "apps" { b"every program asks (net allow PID)\r\n" } else { b"no rules: programs you allowed reach everything\r\n" });
+            }
+        }
+        ("app", rest) => {
+            let Some((name, access)) = rest.split_once(' ') else { return false };
+            let (Some(name), Some(access)) = (Name::new(name), Access::find(access.trim_ascii())) else { return false };
+            if procs.image(name.as_str()).is_none() {
+                done = Err(b"no such built-in program");
+            } else {
+                procs.net_policy(&mut |policy| {
+                    if policy.damaged { done = Err(DAMAGED); return false; }
+                    done = policy.set_access(name, access).map(|()| true).map_err(|_| &b"too many programs"[..]);
+                    done.is_ok()
+                });
+            }
+        }
+        ("rule", rest) => {
+            let removed = rest.strip_prefix("remove ").map(|n| n.trim_ascii().parse::<usize>());
+            let change = match removed {
+                Some(Ok(n)) => Err(n),
+                Some(Err(_)) => return false,
+                None => match Rule::parse(rest) { Some(rule) => Ok(rule), None => return false },
+            };
+            procs.net_policy(&mut |policy| {
+                if policy.damaged { done = Err(DAMAGED); return false; }
+                done = match change {
+                    Ok(rule) => policy.add(rule).map_err(|_| &b"there is no room for another rule"[..]),
+                    Err(n) => policy.remove(n).map_err(|_| &b"there is no such rule"[..]),
+                }.map(|()| true);
+                done.is_ok()
+            });
+        }
+        _ => return false,
+    }
+    match done {
+        Ok(true) => {
+            reply.action = Action::Network;
+            reply.put(b"done, and kept in network.conf\r\n");
+        }
+        Ok(false) => {}
+        Err(why) => { reply.put(b"net: "); reply.put(why); reply.put(b"\r\n"); }
+    }
+    true
 }
 
 struct Text { bytes: [u8; 48], length: usize }
@@ -943,6 +1027,19 @@ impl Reply {
         }
     }
 
+    /// One line of text; what does not fit is cut as with `put`.
+    fn line(&mut self, text: core::fmt::Arguments<'_>) {
+        struct Put<'a>(&'a mut Reply);
+        impl core::fmt::Write for Put<'_> {
+            fn write_str(&mut self, text: &str) -> core::fmt::Result {
+                self.0.put(text.as_bytes());
+                Ok(())
+            }
+        }
+        let _ = core::fmt::Write::write_fmt(&mut Put(self), text);
+        self.put(b"\r\n");
+    }
+
     fn hex(&mut self, value: u64) {
         let mut digits = [0u8; 16];
         for (i, digit) in digits.iter_mut().enumerate() {
@@ -972,6 +1069,17 @@ impl Reply {
             self.padded(c.unsent as u64, 8);
             self.put(b"\r\n");
         });
+        let (mut off, mut damaged) = (false, false);
+        procs.net_policy(&mut |policy| {
+            (off, damaged) = (policy.off, policy.damaged);
+            false
+        });
+        if damaged {
+            self.put(b"network.conf cannot be read, so its rules are not known:\r\n");
+        }
+        if off {
+            return self.put(b"the network is switched off (net on)\r\n");
+        }
         let Some(network) = network else {
             return self.put(b"no network device; everything else works without one\r\n");
         };
@@ -1590,11 +1698,17 @@ impl Shell {
             }
             [b'n', b'e', b't', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
                 reply.ran = Some("net");
+                if net_policy_command(core::str::from_utf8(trim(rest)).unwrap_or("?"), reply, procs) {
+                    return true;
+                }
                 let mut parts = words(trim(rest));
                 let (verb, pid, extra) = (parts.next(), parts.next(), parts.next());
                 let pid = pid.and_then(|p| core::str::from_utf8(p).ok()?.parse::<u64>().ok()).filter(|&p| p != 0 && parts.next().is_none());
                 match (verb, pid, extra) {
-                    (None, ..) => reply.network(procs),
+                    (None, ..) => {
+                        reply.network(procs);
+                        reply.put(b"net help tells of the switch, apps and rules\r\n");
+                    }
                     (Some(verb @ (b"allow" | b"deny" | b"serve")), Some(pid), None) | (Some(verb @ b"serve"), Some(pid), Some(b"all")) => {
                         let (consent, said): (_, &[u8]) = match (verb, extra) {
                             (b"allow", _) => (NetConsent::Allow, b"network allowed for PID "),
@@ -1611,7 +1725,7 @@ impl Shell {
                             Err(why) => { reply.put(b"net: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
                         }
                     }
-                    _ => reply.put(b"net | net allow PID | net deny PID | net serve PID [all]\r\n  (verified built-in only)\r\n"),
+                    _ => reply.put(b"net | net allow PID | net deny PID | net serve PID [all]\r\n  (verified built-in only)\r\nnet on | off | apps | app NAME ask|allow|serve|serve-all|block\r\nnet rules | rule block|allow [in|out] ADDRESS[/BITS]|any [PORT]\r\n  [for NAME] | rule remove NUMBER\r\n"),
                 }
                 return true;
             }
@@ -3679,14 +3793,18 @@ mod tests {
     #[test]
     fn net_shows_the_network_and_gives_and_takes_consent() {
         #[derive(Default)]
-        struct Wired { network: Option<NetInfo>, connections: Vec<NetConnection>, consent: Vec<(u64, NetConsent)> }
+        struct Wired { policy: Policy, network: Option<NetInfo>, connections: Vec<NetConnection>, consent: Vec<(u64, NetConsent)> }
         impl Processes for Wired {
             fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
             fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
             fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> { Err("no") }
             fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
             fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
-            fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+            fn image(&self, name: &str) -> Option<&'static [u8]> { ["fetch", "ask"].contains(&name).then_some(b"") }
+            fn net_policy(&mut self, change: &mut dyn FnMut(&mut Policy) -> bool) {
+                let mut policy = self.policy;
+                if change(&mut policy) { self.policy = policy; }
+            }
             fn network(&mut self, each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
                 self.connections.iter().for_each(|c| each(c));
                 self.network
@@ -3736,6 +3854,62 @@ mod tests {
         assert_eq!(procs.consent, [NetConsent::Allow, NetConsent::Deny, NetConsent::Serve, NetConsent::ServeAll].map(|consent| (3, consent)));
         assert!(run("nets", &mut procs).contains("nets"));
         assert!(run("help", &mut procs).contains("net, net allow|deny PID, net serve PID [all]\r\n"));
+    }
+
+    use wolfos_model::net_policy::RULES;
+
+    #[test]
+    fn net_keeps_what_the_user_decided_for_good() {
+        struct Ruled(Policy);
+        impl Processes for Ruled {
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+            fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> { Err("no") }
+            fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn image(&self, name: &str) -> Option<&'static [u8]> { ["fetch", "ask"].contains(&name).then_some(b"") }
+            fn net_policy(&mut self, change: &mut dyn FnMut(&mut Policy) -> bool) {
+                let mut policy = self.0;
+                if change(&mut policy) { self.0 = policy; }
+            }
+        }
+        let (mut shell, mut mem, mut procs) = (Shell::new(), Mem::seeded(), Ruled(Policy::load(b"?")));
+        let mut run = |line: &str, procs: &mut Ruled| {
+            let reply = shell.input_with(format!("{line}\r").as_bytes(), facts, &mut mem, procs);
+            (String::from_utf8(reply.as_bytes().to_vec()).unwrap(), reply.action)
+        };
+        assert!(run("net", &mut procs).0.contains("network.conf cannot be read, so its rules are not known:\r\nthe network is switched off (net on)\r\n"));
+        for line in ["net app fetch allow", "net rule block any"] {
+            let (said, action) = run(line, &mut procs);
+            assert!(said.contains("cannot be read; mend it") && action == Action::None);
+        }
+        assert_eq!(run("net on", &mut procs).1, Action::Network);
+        assert_eq!(procs.0, Policy::new());
+        assert!(run("net", &mut procs).0.contains("no network device"));
+        assert!(run("net apps", &mut procs).0.contains("every program asks"));
+        assert!(run("net rules", &mut procs).0.contains("no rules"));
+        for line in ["net app fetch allow", "net app ask serve-all", "net rule block out 10.0.0.0/8 25 for fetch", "net rule allow any", "net off"] {
+            let (said, action) = run(line, &mut procs);
+            assert!(said.contains("done, and kept in network.conf\r\n") && action == Action::Network, "{said}");
+        }
+        let (apps, action) = run("net apps", &mut procs);
+        assert!(apps.contains("  fetch            allow\r\n  ask              serve-all\r\n") && action == Action::None, "{apps}");
+        let rules = run("net rules", &mut procs).0;
+        assert!(rules.contains("  1 block out 10.0.0.0/8 25 for fetch\r\n  2 allow any\r\n"), "{rules}");
+        assert!(procs.0.off);
+        let kept = procs.0;
+        for (line, why) in [("net app other allow", "no such built-in program"), ("net rule remove 3", "there is no such rule"), ("net rule remove 0", "there is no such rule"),
+            ("net app fetch maybe", "net on | off"), ("net app fetch", "net on | off"), ("net rule block 10.0.0.0/33", "net on | off"), ("net rule", "net on | off"),
+            ("net rule remove x", "net on | off"), ("net off now", "net on | off"), ("net help", "net on | off")] {
+            let (said, action) = run(line, &mut procs);
+            assert!(said.contains(why) && action == Action::None, "{line}: {said}");
+        }
+        for _ in 2..RULES { assert_eq!(run("net rule block any", &mut procs).1, Action::Network); }
+        assert!(run("net rule block any", &mut procs).0.contains("no room for another rule"));
+        // The whole list fits one answer.
+        assert_eq!(run("net rules", &mut procs).0.matches(" any\r\n").count(), RULES - 1);
+        for _ in 2..RULES { run("net rule remove 3", &mut procs); }
+        assert_eq!(procs.0, kept);
     }
 
     #[test]

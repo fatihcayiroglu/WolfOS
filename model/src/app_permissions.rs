@@ -44,6 +44,8 @@ pub enum PermissionError {
     ImageMismatch,
     ImageTooLarge,
     AlreadyVerified,
+    /// The user keeps this program from it for good.
+    Blocked,
 }
 
 #[derive(Clone, Copy)]

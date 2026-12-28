@@ -38,6 +38,7 @@ use crate::{dhcp, dhcp6, dns, net, net6, tcp};
 use dhcp::{Client, Lease, Step};
 use net::{Arp, ArpOp, ETH_HEADER, ETHERTYPE_ARP, ETHERTYPE_IPV4, Ethernet, Handled, Host, IPV4_HEADER, IpAddr, Ipv4Addr, Ipv6Addr, Mac, PROTO_TCP, PROTO_UDP, UDP_HEADER, Udp};
 use net6::{Interface, Way};
+use wolfos_model::net_policy::{Filter, Mask, RULES, permits};
 use tcp::{Ended, State};
 
 /// Connections, listeners and datagram sockets, closing ones included.
@@ -92,6 +93,8 @@ pub enum Failure {
     TimedOut,
     /// Every slot is held, or the port is.
     Busy,
+    /// The firewall refuses it.
+    Blocked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +202,10 @@ struct Slot {
     orphan: Option<u64>,
     /// The listener that has not handed it out yet.
     parent: Option<usize>,
+    /// The firewall's rules about the program it belongs to, and whether the
+    /// other side called.
+    mask: Mask,
+    inward: bool,
     /// Addresses to try after this one, and until when this one has time.
     others: Found,
     patience: Option<u64>,
@@ -326,6 +333,7 @@ pub struct Stack {
     random: [u64; RANDOM],
     left: usize,
     identification: u16,
+    filters: [Option<Filter>; RULES],
     pub counts: Counts,
 }
 
@@ -386,6 +394,7 @@ impl Stack {
             random: [0; RANDOM],
             left: 0,
             identification: 0,
+            filters: [None; RULES],
             counts: Counts { received: 0, sent: 0, dropped: 0, refused: 0, leases: 0, links_lost: 0 },
         }
     }
@@ -477,9 +486,48 @@ impl Stack {
         }
     }
 
+    /// The firewall's rules from now on. What they refuse ends at once.
+    pub fn set_filters(&mut self, filters: [Option<Filter>; RULES], masks: impl Fn(usize) -> Option<Mask>) {
+        self.filters = filters;
+        for at in 0..SLOTS {
+            // One its program closed, or has not taken, keeps to the rules
+            // about everybody: whose it was is no longer known.
+            let every = self.slots[at].parent.unwrap_or(at);
+            self.slots[at].mask = masks(every).unwrap_or(Mask::MAX);
+        }
+        for at in 0..SLOTS {
+            let slot = &self.slots[at];
+            let ends = match slot.stage {
+                Stage::Tcp if slot.tcp.state() != State::Closed => { let ((_, own), (ip, port)) = slot.tcp.ends(); Some((ip, if slot.inward { own } else { port })) }
+                Stage::Post { partner, .. } => partner,
+                _ => None,
+            };
+            let Some((ip, port)) = ends else { continue };
+            if self.permits(at, slot.inward, ip, port) { continue }
+            self.hang_up(at);
+            let slot = &self.slots[at];
+            if slot.orphan.is_some() || slot.parent.is_some() { self.reset(at) } else { self.block(at) }
+        }
+    }
+
+    fn permits(&self, at: usize, inward: bool, ip: IpAddr, port: u16) -> bool {
+        let ip = match ip {
+            IpAddr::V4(ip) => core::net::IpAddr::from(ip.0),
+            IpAddr::V6(ip) => core::net::IpAddr::from(ip.0),
+        };
+        permits(&self.filters, self.slots[at].mask, inward, ip, port)
+    }
+
+    /// The slot's program learns that the firewall ended it.
+    fn block(&mut self, at: usize) {
+        if let Stage::Post { post, .. } = self.slots[at].stage { self.posts[post].used = false }
+        (self.slots[at].stage, self.slots[at].patience) = (Stage::Failed(Failure::Blocked), None);
+    }
+
     /// Connect to `host`, a name or an address: a stream, or datagrams to
-    /// and from it alone.
-    pub fn connect(&mut self, now: u64, kind: Kind, host: &str, port: u16) -> Result<usize, Failure> {
+    /// and from it alone. `mask` is of the firewall's rules about whoever
+    /// asks.
+    pub fn connect(&mut self, now: u64, mask: Mask, kind: Kind, host: &str, port: u16) -> Result<usize, Failure> {
         if !self.link || self.lease.is_none() && self.six.link_local().is_none() {
             return Err(Failure::Offline);
         }
@@ -491,7 +539,7 @@ impl Stack {
             self.source(ip).ok_or(Failure::Unreachable)?;
             let mut found = Found::NONE;
             found.add(ip);
-            self.prepare(at, kind, port, found);
+            self.prepare(at, mask, kind, port, found);
             return self.attempt(now, at).map(|()| at);
         }
         let mut name = [0; NAME_MAX];
@@ -505,13 +553,13 @@ impl Stack {
         }
         if let Some(known) = self.remembered.iter().flatten().find(|known| now < known.until && known.name[..known.len] == name[..host.len()]) {
             let found = known.found;
-            self.prepare(at, kind, port, found);
+            self.prepare(at, mask, kind, port, found);
             return self.attempt(now, at).map(|()| at);
         }
         self.servers().next().ok_or(Failure::NoAnswer)?;
         let random = self.draw().ok_or(Failure::Busy)?;
         let local = self.free_port(random as u16);
-        self.prepare(at, kind, port, Found::NONE);
+        self.prepare(at, mask, kind, port, Found::NONE);
         self.slots[at].stage = Stage::Looking(Lookup {
             name, len: host.len(), ids: [(random >> 16) as u16, (random >> 32) as u16], open, asked: [false; 2], port: local, tries: 0,
             next: now, found: Found::NONE, seconds: REMEMBER_SECONDS.1, settle_at: None, stream: false, read: 0,
@@ -520,11 +568,11 @@ impl Stack {
     }
 
     /// Nothing of the slot's last connection may be read through it.
-    fn prepare(&mut self, at: usize, kind: Kind, port: u16, others: Found) {
+    fn prepare(&mut self, at: usize, mask: Mask, kind: Kind, port: u16, others: Found) {
         let nowhere = (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let slot = &mut self.slots[at];
         slot.tcp.reopen(nowhere, nowhere, 0);
-        (slot.kind, slot.port, slot.others) = (kind, port, others);
+        (slot.mask, slot.inward, slot.kind, slot.port, slot.others) = (mask, false, kind, port, others);
         (slot.stage, slot.orphan, slot.parent, slot.patience) = (Stage::Free, None, None, None);
     }
 
@@ -533,6 +581,10 @@ impl Stack {
         let mut why = Failure::Unreachable;
         while let Some(ip) = self.slots[at].others.pop() {
             let Some(own) = self.source(ip) else { continue };
+            if !self.permits(at, false, ip, self.slots[at].port) {
+                why = Failure::Blocked;
+                continue;
+            }
             let Some(random) = self.draw() else {
                 why = Failure::Busy;
                 break;
@@ -565,14 +617,14 @@ impl Stack {
 
     /// Wait for callers on `port`: those of this network, or all if `wide`.
     /// It needs no network yet.
-    pub fn listen(&mut self, kind: Kind, port: u16, wide: bool) -> Result<usize, Failure> {
+    pub fn listen(&mut self, mask: Mask, kind: Kind, port: u16, wide: bool) -> Result<usize, Failure> {
         let taken = self.slots.iter().any(|slot| match slot.stage {
             Stage::Listening { port: other, .. } => kind == Kind::Stream && other == port,
             Stage::Post { port: other, .. } => kind == Kind::Datagram && other == port,
             _ => false,
         });
         let at = self.room().filter(|_| !taken).ok_or(Failure::Busy)?;
-        self.prepare(at, kind, port, Found::NONE);
+        self.prepare(at, mask, kind, port, Found::NONE);
         match kind {
             Kind::Stream => self.slots[at].stage = Stage::Listening { port, wide },
             Kind::Datagram => {
@@ -689,10 +741,14 @@ impl Stack {
     /// Queue a datagram to `to`; 0 if there is no room now.
     pub fn send_to(&mut self, at: usize, to: End, data: &[u8]) -> Result<usize, Failure> {
         self.phase(at)?;
-        let Stage::Post { post, partner, wide, .. } = self.slots[at].stage else { return Err(Failure::Unreachable) };
+        let Stage::Post { post, port, partner, wide } = self.slots[at].stage else { return Err(Failure::Unreachable) };
         // One that may hear only this network cannot speak beyond it.
         if partner.is_some_and(|partner| partner != to) || partner.is_none() && !wide && !self.local(to.0) || self.source(to.0).is_none() {
             return Err(Failure::Unreachable);
+        }
+        // Who may not call is not answered either.
+        if partner.is_none() && !self.permits(at, true, to.0, port) {
+            return Err(Failure::Blocked);
         }
         Ok(if self.posts[post].sending.push(to, data) { data.len() } else { 0 })
     }
@@ -777,6 +833,20 @@ impl Stack {
     pub fn reset_all(&mut self) {
         for at in 0..SLOTS {
             self.reset(at);
+        }
+    }
+
+    /// The user switched the network off: connections end, listeners wait for
+    /// it to come back. A slot some program still names is not given away.
+    pub fn hush(&mut self) {
+        for at in 0..SLOTS {
+            if !matches!(self.slots[at].stage, Stage::Tcp | Stage::Looking(_)) { continue }
+            if self.slots[at].orphan.is_some() || self.slots[at].parent.is_some() {
+                self.reset(at);
+            } else {
+                self.hang_up(at);
+                (self.slots[at].stage, self.slots[at].patience) = (Stage::Failed(Failure::Offline), None);
+            }
         }
     }
 
@@ -875,12 +945,13 @@ impl Stack {
             }
         }
         let near = self.local(from);
-        for slot in &self.slots {
+        for at in 0..SLOTS {
+            let slot = &self.slots[at];
             let Stage::Post { post, port, partner, wide } = slot.stage else { continue };
             if port != udp.destination_port { continue }
             let welcome = match partner {
                 Some(partner) => partner == end && !udp.data.is_empty(),
-                None => wide || near,
+                None => (wide || near) && self.permits(at, true, from, port),
             };
             if !welcome || slot.orphan.is_some() || !self.posts[post].received.push(end, udp.data) { self.counts.dropped += 1 }
             return;
@@ -934,8 +1005,10 @@ impl Stack {
     /// room says nothing, and they try again.
     fn called(&mut self, (local, remote): (End, End), syn: &tcp::Segment) -> bool {
         let near = self.local(remote.0);
-        let listener = self.slots.iter().position(|slot| {
+        let listener = (0..SLOTS).find(|&at| {
+            let slot = &self.slots[at];
             matches!(slot.stage, Stage::Listening { port, wide } if port == local.1 && (wide || near)) && slot.orphan.is_none()
+                && self.permits(at, true, remote.0, local.1)
         });
         let Some(listener) = listener else { return false };
         let waiting = |slot: &Slot| slot.parent == Some(listener);
@@ -950,8 +1023,9 @@ impl Stack {
         if let Some(at) = at
             && let Some(random) = self.draw()
         {
-            self.prepare(at, Kind::Stream, remote.1, Found::NONE);
+            self.prepare(at, self.slots[listener].mask, Kind::Stream, remote.1, Found::NONE);
             let slot = &mut self.slots[at];
+            slot.inward = true;
             slot.tcp.answer(local, remote, random as u32, syn);
             (slot.stage, slot.parent) = (Stage::Tcp, Some(listener));
         }
@@ -1404,7 +1478,7 @@ impl Slot {
     const FREE: Self = {
         let nowhere = (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         Self {
-            stage: Stage::Free, kind: Kind::Stream, port: 0, orphan: None, parent: None, others: Found::NONE, patience: None,
+            stage: Stage::Free, kind: Kind::Stream, port: 0, orphan: None, parent: None, mask: Mask::MAX, inward: false, others: Found::NONE, patience: None,
             tcp: tcp::Connection::open(nowhere, nowhere, 0, TIMING, &mut [], &mut []),
         }
     };
@@ -1532,7 +1606,7 @@ mod tests {
         }
         fn connect(&mut self, host: &str, port: u16) -> Result<usize, Failure> {
             self.fill();
-            self.stack.connect(self.now, Kind::Stream, host, port)
+            self.stack.connect(self.now, Mask::MAX, Kind::Stream, host, port)
         }
 
         fn ip6_to(&mut self, from: Ipv6Addr, to: Ipv6Addr, protocol: u8, hops: u8, build: impl FnOnce(&mut [u8]) -> usize) {
@@ -2131,7 +2205,7 @@ mod tests {
     fn datagrams_go_to_one_partner_and_only_it_is_heard() {
         let mut lan = Lan::both(true, false);
         lan.fill();
-        let at = lan.stack.connect(lan.now, Kind::Datagram, "both.test", 7).unwrap();
+        let at = lan.stack.connect(lan.now, Mask::MAX, Kind::Datagram, "both.test", 7).unwrap();
         lan.run(200);
         assert_eq!((lan.stack.phase(at), lan.stack.partner(at)), (Ok(Phase::Open), Some((FAR6.into(), 7))));
         assert_eq!((lan.stack.send(at, b"one"), lan.stack.send(at, &[2; MAX_LETTER])), (Ok(3), Ok(MAX_LETTER)));
@@ -2161,8 +2235,8 @@ mod tests {
     fn a_listener_takes_callers_of_this_network_only_unless_opened_wide() {
         let mut lan = Lan::both(true, false);
         let near = [IpAddr::V4(Ipv4Addr([10, 0, 2, 9])), six("2001:db8:1::9").into()];
-        assert_eq!(lan.stack.listen(Kind::Stream, 80, false), Ok(0));
-        assert_eq!(lan.stack.listen(Kind::Stream, 80, true), Err(Failure::Busy));
+        assert_eq!(lan.stack.listen(Mask::MAX, Kind::Stream, 80, false), Ok(0));
+        assert_eq!(lan.stack.listen(Mask::MAX, Kind::Stream, 80, true), Err(Failure::Busy));
         for far in [IpAddr::V4(FAR), FAR6.into()] {
             let peer = lan.call(far, 80);
             lan.run(100);
@@ -2194,7 +2268,7 @@ mod tests {
         let peer = lan.call(near[1], 80);
         lan.run(100);
         assert_eq!(lan.peers[peer].next, 0, "nobody is there any more");
-        let wide = lan.stack.listen(Kind::Stream, 80, true).unwrap();
+        let wide = lan.stack.listen(Mask::MAX, Kind::Stream, 80, true).unwrap();
         lan.call(FAR6.into(), 80);
         lan.run(100);
         assert!(lan.stack.accept(wide).unwrap().is_some());
@@ -2204,7 +2278,7 @@ mod tests {
     #[test]
     fn a_flood_of_callers_keeps_neither_programs_nor_callers_out() {
         let mut lan = Lan::both(true, false);
-        let listener = lan.stack.listen(Kind::Stream, 80, true).unwrap();
+        let listener = lan.stack.listen(Mask::MAX, Kind::Stream, 80, true).unwrap();
         for n in 0..300u32 {
             // They never confirm, as forged ones cannot.
             let from = IpAddr::V6(Ipv6Addr((0x2a00u128 << 112 | u128::from(n)).to_be_bytes()));
@@ -2224,7 +2298,7 @@ mod tests {
         lan.run(100);
         assert!(lan.peers[waiting].reset);
         // Even with every caller welcome, programs find a slot.
-        let listeners: Vec<_> = (81..86).map(|port| lan.stack.listen(Kind::Stream, port, true).unwrap()).collect();
+        let listeners: Vec<_> = (81..86).map(|port| lan.stack.listen(Mask::MAX, Kind::Stream, port, true).unwrap()).collect();
         for port in 81..86 { for _ in 0..4 { lan.call(six("2a00:1::3").into(), port); lan.run(20); } }
         assert_eq!(listeners.len(), 5);
         let at = lan.connect("both.test", 7).unwrap();
@@ -2235,8 +2309,8 @@ mod tests {
     #[test]
     fn a_datagram_server_hears_its_network_and_answers() {
         let mut lan = Lan::both(true, false);
-        let at = lan.stack.listen(Kind::Datagram, 5353, false).unwrap();
-        assert_eq!(lan.stack.listen(Kind::Datagram, 5353, false), Err(Failure::Busy));
+        let at = lan.stack.listen(Mask::MAX, Kind::Datagram, 5353, false).unwrap();
+        assert_eq!(lan.stack.listen(Mask::MAX, Kind::Datagram, 5353, false), Err(Failure::Busy));
         let (near, guest) = (six("2001:db8:1::9"), lan.stack.source(FAR6.into()).unwrap());
         lan.udp((FAR6, 9), (guest, 5353), b"from outside");
         lan.udp((near, 9), (guest, 5353), b"");
@@ -2250,6 +2324,89 @@ mod tests {
         assert_eq!(lan.stack.send(at, b"to whom?"), Ok(0));
         lan.run(100);
         assert_eq!(lan.letters, [(near.into(), 9, b"hello".to_vec())]);
+    }
+
+    fn rules(text: &str) -> [Option<Filter>; RULES] {
+        wolfos_model::net_policy::Policy::parse(text).unwrap().filters()
+    }
+
+    #[test]
+    fn the_firewall_refuses_before_a_packet_goes_out_and_tries_the_next_address() {
+        let mut lan = Lan::both(true, false);
+        lan.stack.set_filters(rules("rule block out 93.184.216.0/24\nrule block out any 9\n"), |_| None);
+        assert_eq!(lan.connect("93.184.216.34", 7), Err(Failure::Blocked));
+        assert_eq!(lan.stack.connect(lan.now, Mask::MAX, Kind::Datagram, "2a00::9", 9), Err(Failure::Blocked));
+        // A rule about somebody else is not this one's.
+        let at = lan.stack.connect(lan.now, 2, Kind::Stream, "93.184.216.34", 7).unwrap();
+        lan.run(200);
+        assert_eq!(lan.stack.phase(at), Ok(Phase::Open));
+        // Of a name's addresses, the one that may be reached.
+        lan.stack.set_filters(rules("rule block out ::/0\n"), |_| None);
+        assert_eq!(lan.stack.phase(at), Ok(Phase::Open), "nothing is said about it");
+        let both = lan.connect("both.test", 7).unwrap();
+        lan.run(300);
+        assert_eq!(lan.stack.phase(both), Ok(Phase::Open));
+        assert!(matches!(lan.stack.partner(both), Some((IpAddr::V4(_), 7))));
+        let six = lan.connect("six.test", 7).unwrap();
+        lan.run(300);
+        assert_eq!(lan.stack.phase(six), Err(Failure::Blocked));
+    }
+
+    #[test]
+    fn a_new_rule_ends_what_it_refuses_and_nothing_else() {
+        let mut lan = Lan::both(true, false);
+        let four = lan.connect("93.184.216.34", 7).unwrap();
+        let own = lan.connect("2a00::9", 7).unwrap();
+        let listener = lan.stack.listen(Mask::MAX, Kind::Stream, 80, true).unwrap();
+        let (taken, waiting) = (lan.call(FAR6.into(), 80), lan.call(six("2a00:1::1").into(), 80));
+        lan.run(200);
+        let caller = lan.stack.accept(listener).unwrap().unwrap();
+        lan.stack.set_filters(rules("rule block out 2a00::/16 7\nrule block in any 80\n"), |_| Some(3));
+        assert_eq!(lan.stack.phase(four), Ok(Phase::Open));
+        assert_eq!([own, caller].map(|at| lan.stack.phase(at)), [Err(Failure::Blocked); 2]);
+        lan.run(200);
+        assert!(lan.peers[taken].reset && lan.peers[waiting].reset, "both are told");
+        assert_eq!(lan.stack.accept(listener), Ok(None));
+        // Nobody new comes in; an outward rule would not have said so.
+        let late = lan.call(six("2a00:1::2").into(), 80);
+        lan.run(200);
+        assert!(lan.peers[late].reset && lan.stack.accept(listener) == Ok(None));
+    }
+
+    #[test]
+    fn a_network_switched_off_ends_connections_but_gives_no_slot_away() {
+        let mut lan = Lan::both(true, false);
+        let listener = lan.stack.listen(Mask::MAX, Kind::Stream, 80, true).unwrap();
+        let open = lan.connect("93.184.216.34", 7).unwrap();
+        lan.run(200);
+        let looking = lan.connect("wolfos.test", 7).unwrap();
+        lan.stack.hush();
+        lan.run(20);
+        assert!(lan.peers[0].reset, "the other side is told");
+        lan.link(false);
+        lan.link(true);
+        lan.run(3000);
+        let next = lan.connect("93.184.216.34", 7).unwrap();
+        assert!(![listener, open, looking].contains(&next));
+        assert_eq!([open, looking].map(|at| lan.stack.phase(at)), [Err(Failure::Offline); 2]);
+        lan.call(FAR6.into(), 80);
+        lan.run(200);
+        assert!(lan.stack.accept(listener).unwrap().is_some());
+    }
+
+    #[test]
+    fn datagrams_of_the_refused_are_neither_heard_nor_answered() {
+        let mut lan = Lan::both(true, false);
+        let at = lan.stack.listen(Mask::MAX, Kind::Datagram, 5353, true).unwrap();
+        lan.stack.set_filters(rules("rule block in 2001:db8:1::9\n"), |_| None);
+        let guest = lan.stack.source(FAR6.into()).unwrap();
+        let (near, other) = (six("2001:db8:1::9"), six("2001:db8:1::a"));
+        lan.udp((near, 9), (guest, 5353), b"hi");
+        lan.udp((other, 9), (guest, 5353), b"ho");
+        lan.run(20);
+        assert_eq!(lan.stack.letter(at), Some(((other.into(), 9), &b"ho"[..])));
+        assert_eq!(lan.stack.send_to(at, (near.into(), 9), b"x"), Err(Failure::Blocked));
+        assert_eq!(lan.stack.send_to(at, (other.into(), 9), b"x"), Ok(1));
     }
 
     #[test]

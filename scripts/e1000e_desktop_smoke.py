@@ -358,6 +358,82 @@ def host_network(iso: Path) -> str | None:
     return None
 
 
+def policy(iso: Path) -> str | None:
+    """What the user decides for good: access without asking, rules, the
+    switch (ADR-0464)."""
+    held = threading.Event()
+
+    def answer(connection, received):
+        if received == b"hold on\n":
+            held.wait(30)
+        if received.endswith(b"\n"):
+            connection.sendall(b"heard " + received)
+
+    with tempfile.TemporaryDirectory(prefix="wolfos-net-policy-") as tmp, Host(answer) as line, Host(answer) as other:
+        desktop = Desktop(iso, Path(tmp), ["-netdev", "user,id=n0,ipv6=off"])
+        at, elsewhere = f"10.0.2.2 {line.port}", f"10.0.2.2 {other.port}"
+
+        def decide(words, network="on", apps=1, rules=0):
+            desktop.enter(f"net {words}", f"WOLFOS_NET_POLICY network={network} apps={apps} rules={rules} readable=1\r\n")
+
+        def ask(where, words, status):
+            desktop.ended("ask", desktop.start(f"ask {where} {words}", allow=False), status)
+
+        try:
+            desktop.wait("WOLFOS_NET_POLICY network=on apps=0 rules=0 readable=1\r\n")
+            desktop.ready()
+            decide("app ask allow")
+            ask(at, "no question", 0)
+            # A rule ends the open connection it refuses, and only that one.
+            pids = []
+            for where, host in ((at, line), (elsewhere, other)):
+                pids.append(desktop.start(f"ask {where} hold on", allow=False))
+                wait_until(lambda: host.received and host.received[-1][0] == b"hold on\n", "the held line never came")
+            decide(f"rule block out 10.0.2.0/24 {line.port}", rules=1)
+            desktop.ended("ask", pids[0], 6)
+            held.set()
+            desktop.ended("ask", pids[1])
+            wait_until(lambda: line.received[-1][1], "the host never saw the end")
+            ask(at, "refused", 4)
+            ask(elsewhere, "still", 0)
+            # The first rule that fits decides; a rule about another program
+            # is not about this one.
+            decide("rule remove 1")
+            decide("rule block any for fetch", rules=1)
+            ask(at, "again", 0)
+            print("PASS: a program allowed for good asked nobody; a rule ended its connection and no other", flush=True)
+            # Off: nothing goes out, and what runs is told.
+            decide("off", network="off", rules=1)
+            desktop.wait("WOLFOS_NET_LINK up=0\r\n")
+            ask(at, "silence", 4)
+            back = len(desktop.output)
+            decide("on", rules=1)
+            desktop.wait("WOLFOS_NET_LINK up=1\r\n", back)
+            ask(at, "back", 0)
+            # Blocked for good: not even consent for one run.
+            decide("app ask block", rules=1)
+            pid = desktop.start(f"ask {at} blocked", allow=False)
+            desktop.enter(f"net allow {pid}", f"WOLFOS_NET_CONSENT_REFUSED pid={pid} reason=blocked\r\n")
+            desktop.kill("ask", pid)
+            output = desktop.halt()
+        except Exception:
+            print(desktop.output.decode(errors="replace")[-8000:], file=sys.stderr)
+            raise
+        finally:
+            held.set()
+            desktop.stop()
+    problem = check_output(output, leases=1, links_lost=1)
+    if problem:
+        return problem
+    heard = [heard for heard, _ in line.received]
+    if heard != [b"no question\n", b"hold on\n", b"again\n", b"back\n"]:
+        return f"the host heard {heard}"
+    if [heard for heard, _ in other.received] != [b"hold on\n", b"still\n"]:
+        return f"the other server heard {other.received}"
+    print("PASS: switched off nothing went out; a blocked program got no consent", flush=True)
+    return None
+
+
 def own_network(iso: Path) -> str | None:
     """The desktop on a network made here: names, lies and losses."""
     with tempfile.TemporaryDirectory(prefix="wolfos-net-lan-") as tmp:
@@ -459,7 +535,7 @@ def main() -> int:
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
         print("usage: e1000e_desktop_smoke.py E1000E_DESKTOP_ISO")
         return 2
-    for part in (host_network, own_network, six_network):
+    for part in (host_network, own_network, six_network, policy):
         problem = part(Path(sys.argv[1]))
         if problem:
             print(f"FAIL: {part.__name__}: {problem}")
