@@ -23,12 +23,13 @@ use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
 use wolfos_model::words::{Reader, Words};
 use wolfos_model::audio_mixer::{Mixer, Queues};
-use wolfos_model::audio_service::{self, Backend};
+use wolfos_model::audio_service::{self, Backend, Controls};
 use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::screenshot::Shot;
+use wolfos_model::speech::Speaker;
 use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
 use crate::{
@@ -193,6 +194,30 @@ struct Services<'d> {
     device: &'d mut dyn Backend,
     network: &'d mut net_service::Service<32>,
     link: &'d mut dyn net_service::Backend,
+    /// The screen reader's voice, heard through the same mixer (ADR-0460).
+    speaker: &'d RefCell<Speaker>,
+    spoken: Spoken,
+    /// The desktop's volume.
+    volume: Controls,
+}
+
+/// The processor's time-stamp counter.
+fn cycles() -> u64 {
+    // SAFETY: reading it has no effect.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// What came of the words the voice was given last.
+#[derive(Default)]
+struct Spoken {
+    /// Blocks of 5 ms made.
+    blocks: usize,
+    /// Clock ticks when it was given them, and when the first block was made.
+    given: u64,
+    first: u64,
+    /// Cycles since then, and those that went into making sound.
+    from: u64,
+    busy: u64,
 }
 
 impl<'d> Services<'d> {
@@ -209,7 +234,56 @@ impl<'d> Services<'d> {
     /// Follow both devices; at least 100 times a second.
     fn poll(&mut self) {
         self.parts().1.pump();
+        self.speak();
         self.link.poll();
+    }
+    /// Go on with what the screen reader says. Without a device to hear it on
+    /// its words are not kept.
+    fn speak(&mut self) {
+        // The desk has it only while it tells it something.
+        let mut speaker = self.speaker.borrow_mut();
+        let cut = speaker.take_cut();
+        if cut || !speaker.speaking() && self.spoken.blocks > 0 {
+            self.spoken_line(cut);
+        }
+        let volumes = [Controls::new().at(speaker.loud), self.volume];
+        let spoken = &mut self.spoken;
+        if spoken.from == 0 && speaker.speaking() {
+            (spoken.given, spoken.from) = (user_app::ticks(), cycles());
+        }
+        let mut mixer = Mixer { queues: &mut *self.queues, device: &mut *self.device };
+        let made = self.service.speak(volumes, cut, &mut mixer, &mut |pcm| {
+            let from = cycles();
+            let more = speaker.block(pcm);
+            spoken.busy += cycles() - from;
+            more
+        });
+        speaker.heard = made.is_some();
+        match made {
+            Some(blocks) => {
+                if spoken.blocks == 0 && blocks > 0 {
+                    spoken.first = user_app::ticks();
+                }
+                spoken.blocks += blocks;
+            }
+            None if speaker.speaking() => {
+                speaker.stop();
+                speaker.take_cut();
+            }
+            None => {}
+        }
+    }
+    /// How saying something went, for the log: never what was said.
+    fn spoken_line(&mut self, cut: bool) {
+        let Spoken { blocks, given, first, from, busy } = core::mem::take(&mut self.spoken);
+        let ms = |ticks: u64| ticks * 1000 / u64::from(user_app::TICK_HZ);
+        if blocks > 0 {
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_SPEECH ms={} wait_ms={} took_ms={} busy_permille={} cut={}\n",
+                blocks * 5, ms(first - given), ms(user_app::ticks() - given),
+                busy * 1000 / (cycles() - from).max(1), u8::from(cut),
+            ));
+        }
     }
     /// The process was admitted: it may be given consent from now on.
     fn enroll(&mut self, pid: u64, image: &[u8], approved: Option<&'static [u8]>) -> bool {
@@ -346,6 +420,9 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     fn draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<u64, win_calls::Refused> {
         self.0.program_draw(pid, handle, list).map(|drawn| drawn.commands as u64).map_err(refused)
     }
+    fn access(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<(), win_calls::Refused> {
+        self.0.program_access(pid, handle, list).map_err(refused)
+    }
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
         Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))
     }
@@ -367,7 +444,7 @@ fn refused(error: desk::ProgramError) -> win_calls::Refused {
     match error {
         desk::ProgramError::Window(app_windows::Fail::Handle) => win_calls::Refused::Handle,
         desk::ProgramError::Window(app_windows::Fail::Full) => win_calls::Refused::Full,
-        desk::ProgramError::Window(_) | desk::ProgramError::List(_) => win_calls::Refused::Invalid,
+        desk::ProgramError::Window(_) | desk::ProgramError::List(_) | desk::ProgramError::Access => win_calls::Refused::Invalid,
         // The window was found, so WolfGPU refusing its surface means the
         // process holds as much as it may.
         desk::ProgramError::Gpu(wolfgpu::Error::Quota | wolfgpu::Error::Full) => win_calls::Refused::Full,
@@ -880,6 +957,8 @@ static mut PROGRAM_WINDOWS: app_windows::AppWindows = app_windows::AppWindows::n
 /// The input method, its window, and where its sentences are worked out.
 static mut INPUT_METHOD: desk::Input = desk::Input::new();
 static mut INPUT_READER: Reader = Reader::new();
+static mut HELPER: desk::Helper = desk::Helper::new();
+static mut SPEAKER: RefCell<Speaker> = RefCell::new(Speaker::new());
 
 /// The windows with grids, built and opened in place: WolfTerminal's
 /// (ADR-0333), WolfSettings', WolfFiles' and WolfEditor's (ADR-0336).
@@ -1043,6 +1122,7 @@ fn facts(boot: &Boot) -> Facts {
         allocated_frames: stats.allocated_frames,
         // The desktop knows these.
         setup: wolfos_model::screen_setup::Setup::PLAIN,
+        sound: false,
         screens: Default::default(),
         unix: user_app::wall(),
         // And this.
@@ -1223,7 +1303,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Edit | Action::Wait | Action::Screenshot(_) => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
         Action::Halt => {
             return true;
         }
@@ -1345,7 +1425,9 @@ fn desktop(
     let (service, queues, network) = unsafe { (&mut *(&raw mut AUDIO), &mut *(&raw mut AUDIO_QUEUES), &mut *(&raw mut NETWORK)) };
     // SAFETY: as above; no program runs yet.
     app_files::AppFiles::place(unsafe { &mut *(&raw mut APP_FILES) });
-    let services = RefCell::new(Services { service, queues, device, network, link });
+    // SAFETY: boot CPU only, once; it is only ever shared from here on.
+    let speaker: &RefCell<Speaker> = unsafe { &*(&raw const SPEAKER) };
+    let services = RefCell::new(Services { service, queues, device, network, link, speaker, spoken: Spoken::default(), volume: Controls::new() });
     let Some(view) = Viewport::chosen(boot.width, boot.height, AUTO, None) else {
         unavailable("unsupported_screen")
     };
@@ -1368,8 +1450,7 @@ fn desktop(
     let slot = slot.map(|(slot, _)| slot);
     if files.is_some() || slot.is_some() {
         let mut seed = [0; 16];
-        // SAFETY: reading the time-stamp counter has no effect.
-        seed[..8].copy_from_slice(&unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
+        seed[..8].copy_from_slice(&cycles().to_le_bytes());
         seed[8..].copy_from_slice(&read_clock(&boot).unwrap_or(0).to_le_bytes());
         wolf_files.set_medium(wolf_files::Medium { files, accepts: crate::start_medium::accepts, slot, seed });
     }
@@ -1436,6 +1517,9 @@ fn desktop(
         input: unsafe { &mut *(&raw mut INPUT_METHOD) },
         // SAFETY: as for the windows above.
         reader: unsafe { &mut *(&raw mut INPUT_READER) },
+        // SAFETY: as for the windows above.
+        helper: unsafe { &mut *(&raw mut HELPER) },
+        speaker,
         words,
     };
     let mut kernel = KernelProcs { services: &services };
@@ -1531,6 +1615,7 @@ fn desktop(
     let mut layout = desk.layout();
     let mut speed = desk.speed();
     let mut audio = desk.audio_controls();
+    services.borrow_mut().volume = audio;
     let mut grid = (desk.grid(), desk.maximized());
     // Ticks when WolfMonitor last showed the processes.
     let mut refreshed = 0u64;
@@ -1592,7 +1677,6 @@ fn desktop(
                 let Some(motion) = packets.feed(byte) else { continue };
                 match desk.pointer(motion.dx, motion.dy, motion.buttons, &mut held, &mut shown) {
                     Ok(_) => {
-                        shown.move_arrow(&desk);
                         // Restart or Power off chosen in the launcher.
                         let (ran, action) = desk.take_action();
                         if let Some(name) = ran {
@@ -1609,6 +1693,9 @@ fn desktop(
                 }
             }
         }
+        // Keys may stand for the mouse, or have changed what is magnified.
+        shown.arrow = pointer || desk.pointer_by_keys();
+        shown.move_arrow(&desk);
         // A command may have ended a process (kill, Ctrl-C): report it.
         pump(&mut desk, &services);
         if desk.files_on_disk() != on_disk {
@@ -1695,6 +1782,7 @@ fn desktop(
         }
         if desk.audio_controls() != audio {
             audio = desk.audio_controls();
+            services.borrow_mut().volume = audio;
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_AUDIO volume={} muted={}\n",
                 audio.volume(), u8::from(audio.muted())));
         }

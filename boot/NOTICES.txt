@@ -5,6 +5,7 @@ LICENSE-MIT.
 Fonts (boot/wolf-fonts.ttc), made from Noto fonts: fewer characters, other
 units, no hinting. SIL Open Font License, Version 1.1.
 
+Copyright 2013 Google LLC
 Copyright 2015 Google Inc. All Rights Reserved.
 Copyright 2015 Google LLC. All Rights Reserved.
 Copyright 2015-2019 Google LLC. All Rights Reserved.

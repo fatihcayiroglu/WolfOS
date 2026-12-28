@@ -431,8 +431,9 @@ impl Layout {
     }
 
     /// Where the pointer ends when it moves from `from` toward `to`: `to`
-    /// itself when an output shows it, otherwise the nearest point of the
-    /// output it started on, so it never stops between outputs.
+    /// itself when an output shows it, otherwise along the edge it is pushed
+    /// against, onto the next output too, or the nearest point of the output
+    /// it started on, so it never stops between outputs.
     pub fn pointer(&self, from: (i32, i32), to: (i32, i32)) -> Option<(i32, i32)> {
         if self.locate(to.0, to.1).is_some() {
             return Some(to);
@@ -441,7 +442,9 @@ impl Layout {
             Some(on) => self.area(on.connector)?,
             None => self.area(self.primary?)?,
         };
-        Some(start.nearest(to.0, to.1))
+        let nearest = start.nearest(to.0, to.1);
+        let along = [(to.0, nearest.1), (nearest.0, to.1)];
+        Some(along.into_iter().find(|&(x, y)| self.locate(x, y).is_some()).unwrap_or(nearest))
     }
 
     /// Where a window of `window`'s size should go so its title bar can be
@@ -472,6 +475,19 @@ mod tests {
             layout.attach(connector, w, h).unwrap();
         }
         layout
+    }
+
+    #[test]
+    fn a_pointer_pushed_along_an_edge_goes_on_to_the_next_output() {
+        let layout = extended(&[(0, 800, 500), (1, 1280, 720)]);
+        // From the second's upper left corner on, up and to the left.
+        assert_eq!(layout.pointer((800, 0), (680, -120)), Some((680, 0)));
+        assert_eq!(layout.pointer((799, 0), (900, -5)), Some((900, 0)));
+        // The first ends higher: no way there from below, and no jump.
+        assert_eq!(layout.pointer((810, 700), (600, 700)), Some((800, 700)));
+        assert_eq!(layout.pointer((810, 700), (600, 900)), Some((800, 719)));
+        assert_eq!(layout.pointer((790, 499), (820, 520)), Some((820, 520)));
+        assert_eq!(layout.pointer((400, 400), (300, 600)), Some((300, 499)));
     }
 
     fn areas(layout: &Layout) -> Vec<(u8, Rect)> {

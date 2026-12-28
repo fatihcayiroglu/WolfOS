@@ -10,6 +10,7 @@ pub mod window_frame;
 #[cfg(not(test))]
 use crate::window_frame;
 use window_frame::text;
+use wolfos_model::icons::Icon;
 use wolfos_model::paint::Painter;
 
 /// Height of the bar.
@@ -19,13 +20,18 @@ pub const BUTTON_W: u32 = 112;
 const GAP: u32 = 4;
 const BUTTON_H: u32 = HEIGHT - 2 * 3;
 const BUTTON_Y: u32 = 3;
-const TEXT_DX: u32 = 6;
+const TEXT_DX: u32 = 18;
+/// An application's sign, left of its name.
+const ICON_DX: u32 = 5;
 const TEXT_Y: u32 = BUTTON_Y + (BUTTON_H - 9) / 2;
 /// Characters a button's label can show.
-const LABEL: usize = ((BUTTON_W - 2 * TEXT_DX) / 6) as usize;
+const LABEL: usize = ((BUTTON_W - TEXT_DX - 4) / 6) as usize;
 
 pub const BAR: u32 = 0xff10_141c;
 const TOP_EDGE: u32 = 0xff3a_3f4a;
+/// The line under what is open, and around what the keyboard is on.
+const ACCENT: u32 = 0xff7f_b2f0;
+const ICON_Y: i32 = (BUTTON_Y + (BUTTON_H - Icon::SIDE) / 2) as i32;
 
 /// Where an application stands, as its button shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +46,19 @@ pub enum State {
     Focused,
 }
 
+/// A button: its label, where its application stands, and its sign.
+pub type Button<'a> = (&'a [u8], State, Icon);
+
+/// How the bar as a whole looks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look {
+    /// The launcher is open.
+    pub open: bool,
+    pub contrast: bool,
+    /// The button the keyboard is on, the Wolf button after the last.
+    pub chosen: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Colours {
     button: u32,
@@ -48,7 +67,7 @@ struct Colours {
 
 const fn colours(state: State) -> Colours {
     match state {
-        State::Closed => Colours { button: BAR, text: 0xff6a_7078 },
+        State::Closed => Colours { button: BAR, text: 0xff8e_96a2 },
         State::Minimized => Colours { button: 0xff26_2a32, text: 0xffa8_aeb8 },
         State::Open => Colours { button: 0xff3a_3f4a, text: 0xffd8_dce2 },
         State::Focused => Colours { button: 0xff2f_6db5, text: 0xffff_ffff },
@@ -112,11 +131,17 @@ pub fn button_at(x: i32, y: i32, count: usize) -> Option<usize> {
     (index < count && inside).then_some(index)
 }
 
+/// Where button `index` of `count` is on a bar `width` wide, the Wolf button
+/// after the last: its left edge and its width.
+pub const fn span(index: usize, count: usize, width: u32) -> (u32, u32) {
+    if index < count { (button_x(index), BUTTON_W) } else { (start_x(width), START_W) }
+}
+
 /// Draw the bar, `width` x `HEIGHT`, in the window the painter is at: one
-/// button per `(label, state)`, and the Wolf button, lit while the launcher
+/// button per application, and the Wolf button, lit while the launcher
 /// is open. None, with nothing drawn, if the buttons don't fit. A minimised application's label is shown in
 /// brackets, a closed one's button as an outline.
-pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State)], open: bool, contrast: bool) -> Option<()> {
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], Look { open, contrast, chosen }: Look) -> Option<()> {
     if buttons.len() > capacity(width) {
         return None;
     }
@@ -124,7 +149,7 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State
     let colours = if contrast { strong } else { colours };
     painter.fill(0, 0, width, HEIGHT, bar);
     painter.fill(0, 0, width, 1, line);
-    for (index, &(label, state)) in buttons.iter().enumerate() {
+    for (index, &(label, state, icon)) in buttons.iter().enumerate() {
         let c = colours(state);
         let look = (c.text, c.button);
         let x = button_x(index) as i32;
@@ -132,6 +157,12 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State
         if state == State::Closed && !contrast || state == State::Open && contrast {
             painter.outline(x, BUTTON_Y as i32, BUTTON_W, BUTTON_H, line);
         }
+        // A line under what runs; the focused one's is whole.
+        if !contrast && matches!(state, State::Open | State::Focused) {
+            let inset = if state == State::Open { 40 } else { 0 };
+            painter.fill(x + inset, (BUTTON_Y + BUTTON_H) as i32 - 1, BUTTON_W - 2 * inset as u32, 1, ACCENT);
+        }
+        icon.paint(painter, x + ICON_DX as i32, ICON_Y, c.text);
         let (x, y) = (x + TEXT_DX as i32, TEXT_Y as i32);
         if state == State::Minimized {
             let room = LABEL.saturating_sub(2);
@@ -145,9 +176,17 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[(&[u8], State
     let c = colours(if open { State::Focused } else { State::Open });
     let x = start_x(width) as i32;
     painter.fill(x, BUTTON_Y as i32, START_W, BUTTON_H, c.button);
-    text(painter, x + (START_W as i32 - 4 * 6) / 2, TEXT_Y as i32, b"Wolf", 4, (c.text, c.button));
+    Icon::Wolf.paint(painter, x + 6, ICON_Y, c.text);
+    text(painter, x + 6 + Icon::SIDE as i32 + 5, TEXT_Y as i32, b"Wolf", 4, (c.text, c.button));
     if contrast {
         painter.outline(x, BUTTON_Y as i32, START_W, BUTTON_H, line);
+    }
+    if let Some(chosen) = chosen {
+        // Around the button, in the bar's own margin.
+        let (x, wide) = span(chosen, buttons.len(), width);
+        let ring = if contrast { 0xffff_ff00 } else { ACCENT };
+        painter.outline(x as i32 - 2, BUTTON_Y as i32 - 2, wide + 4, BUTTON_H + 4, ring);
+        painter.outline(x as i32 - 1, BUTTON_Y as i32 - 1, wide + 2, BUTTON_H + 2, ring);
     }
     Some(())
 }
@@ -164,11 +203,12 @@ mod tests {
     use super::*;
 
     fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State)]) -> Option<()> {
-        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, buttons, false, false))
+        let buttons: Vec<Button<'_>> = buttons.iter().map(|&(label, state)| (label, state, Icon::Program)).collect();
+        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, &buttons, Look::default()))
     }
 
     fn draw_start(pixels: &mut [u32], width: u32, pitch: u32, open: bool) -> Option<()> {
-        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, &[], open, false))
+        window_frame::picture(pixels, width, HEIGHT, pitch, |p| paint(p, width, &[], Look { open, ..Look::default() }))
     }
 
     #[test]
@@ -243,7 +283,7 @@ mod tests {
         assert_eq!(at(&p, 1, 10), BAR);
         for (index, (_, state)) in buttons.iter().enumerate() {
             // Right of the label, inside the button.
-            assert_eq!(at(&p, button_x(index) + 80, 10), button_colour(*state), "{state:?}");
+            assert_eq!(at(&p, button_x(index) + 108, 10), button_colour(*state), "{state:?}");
         }
         let distinct: std::collections::HashSet<u32> = buttons.iter().map(|b| button_colour(b.1)).collect();
         assert_eq!(distinct.len(), 4);
@@ -275,7 +315,7 @@ mod tests {
         use wolfos_model::ease::contrast;
         let look = |state| {
             let mut p = vec![0u32; (W * HEIGHT) as usize];
-            window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &[(b"Term", state)], false, true)).unwrap();
+            window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &[(b"Term", state, Icon::Terminal)], Look { contrast: true, ..Look::default() })).unwrap();
             let (x, y) = (button_x(0), BUTTON_Y);
             (at(&p, x, y), at(&p, x + 1, y + 1))
         };
@@ -284,6 +324,35 @@ mod tests {
         assert_eq!(look(State::Focused), (0xffff_ffff, 0xffff_ffff));
         for state in [State::Closed, State::Minimized, State::Open, State::Focused] {
             assert!(contrast(strong(state).text, strong(state).button) >= 70, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_button_the_keyboard_is_on_has_a_ring_of_its_own() {
+        for contrast in [false, true] {
+            let draw = |chosen| {
+                let mut p = vec![0u32; (W * HEIGHT) as usize];
+                let buttons: [Button<'_>; 2] = [(b"A", State::Focused, Icon::Files), (b"B", State::Closed, Icon::Editor)];
+                window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &buttons, Look { contrast, chosen, ..Look::default() })).unwrap();
+                p
+            };
+            let plain = draw(None);
+            for chosen in 0..3 {
+                let ringed = draw(Some(chosen));
+                let (from, wide) = span(chosen, 2, W);
+                let changed: Vec<u32> = (0..W * HEIGHT).filter(|&i| ringed[i as usize] != plain[i as usize]).map(|i| i % W).collect();
+                assert_eq!((changed.iter().min(), changed.iter().max()), (Some(&(from - 2)), Some(&(from + wide + 1))), "{chosen}");
+                // Nothing of the button itself changes.
+                assert_eq!(at(&ringed, from, BUTTON_Y), at(&plain, from, BUTTON_Y));
+            }
+        }
+    }
+
+    #[test]
+    fn names_can_be_read() {
+        use wolfos_model::ease::contrast;
+        for state in [State::Closed, State::Minimized, State::Open, State::Focused] {
+            assert!(contrast(colours(state).text, colours(state).button) >= 45, "{state:?}");
         }
     }
 

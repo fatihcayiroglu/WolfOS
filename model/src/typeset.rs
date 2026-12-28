@@ -13,10 +13,10 @@ use crate::font::{Font, Scale, cells};
 use crate::ot_layout::{MOST, Run};
 use crate::paint::{Painter, SAMPLES, glyph_key};
 use crate::shape::shape;
-use crate::unicode_text::{Script, mirrored, script};
+use crate::unicode_text::{SCRIPTS, Script, mirrored, script};
 
 /// Fonts used at most.
-const FONTS: usize = 24;
+const FONTS: usize = 32;
 /// Clusters and characters a line has at most: more than the widest
 /// terminal has cells.
 pub const PIECES: usize = 1792;
@@ -61,7 +61,9 @@ type Touched = (i32, i32, u32, u32);
 /// The fonts and the room to set a line with them.
 pub struct Typesetter {
     fonts: [Option<Font<'static>>; FONTS],
-    by_script: [u8; 26],
+    by_script: [u8; SCRIPTS],
+    /// The font of emoji.
+    pictures: u8,
     run: Run,
     word: [char; WORD],
     /// The word's glyphs' clusters: the piece each character is of.
@@ -91,10 +93,17 @@ fn size(script: Script) -> (u32, i32) {
     }
 }
 
+/// Whether a character asks for the one before as an emoji, or makes one of
+/// several with it.
+fn pictured(ch: char) -> bool {
+    matches!(ch, '\u{fe0f}' | '\u{200d}' | '\u{20e3}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{e0020}'..='\u{e007f}')
+}
+
 /// Whether a script's letters make up words that must not come apart.
 fn joined(script: Script) -> bool {
     use Script::*;
-    matches!(script, Arabic | Devanagari | Bengali | Gurmukhi | Gujarati | Oriya | Tamil | Telugu | Kannada | Malayalam)
+    matches!(script, Arabic | Devanagari | Bengali | Gurmukhi | Gujarati | Oriya | Tamil | Telugu | Kannada | Malayalam
+        | Sinhala | Khmer | Myanmar | Tibetan | Syriac | Mongolian)
 }
 
 impl Typesetter {
@@ -102,7 +111,8 @@ impl Typesetter {
     pub const fn new() -> Self {
         Self {
             fonts: [None; FONTS],
-            by_script: [NO_FONT; 26],
+            by_script: [NO_FONT; SCRIPTS],
+            pictures: NO_FONT,
             run: Run::new(),
             word: ['\0'; WORD],
             of: [0; WORD],
@@ -124,7 +134,7 @@ impl Typesetter {
     /// first; how many there are. Characters keep showing as missing without.
     pub fn load(&mut self, file: &'static [u8]) -> usize {
         self.fonts = [None; FONTS];
-        self.by_script = [NO_FONT; 26];
+        self.by_script = [NO_FONT; SCRIPTS];
         self.known.fill((NO_FONT, 0, (0, 0, 0, 0)));
         let mut count = 0;
         for font in (0..crate::font::count(file)).filter_map(|n| Font::new(file, n)).take(FONTS) {
@@ -136,10 +146,12 @@ impl Typesetter {
             (Script::Devanagari, 'क'), (Script::Bengali, 'ক'), (Script::Gurmukhi, 'ਕ'), (Script::Gujarati, 'ક'), (Script::Tamil, 'க'),
             (Script::Telugu, 'క'), (Script::Kannada, 'ಕ'), (Script::Malayalam, 'ക'), (Script::Thai, 'ก'), (Script::Lao, 'ກ'),
             (Script::Armenian, 'ա'), (Script::Georgian, 'ა'), (Script::Han, '一'), (Script::Hiragana, 'あ'), (Script::Katakana, 'ア'),
-            (Script::Hangul, '가'), (Script::Bopomofo, 'ㄅ'),
+            (Script::Hangul, '가'), (Script::Bopomofo, 'ㄅ'), (Script::Sinhala, 'ක'), (Script::Khmer, 'ក'), (Script::Myanmar, 'က'),
+            (Script::Tibetan, 'ཀ'), (Script::Syriac, 'ܐ'), (Script::Mongolian, 'ᠠ'),
         ] {
             self.by_script[n as usize] = self.first_with(sign);
         }
+        self.pictures = self.first_with('😀');
         count
     }
 
@@ -180,7 +192,13 @@ impl Typesetter {
         }
         self.text[self.chars..self.chars + count].copy_from_slice(&cluster[..count]);
         let script = script(first);
-        let font = if plain { NO_FONT } else { self.font_for(script, first) };
+        let font = if plain {
+            NO_FONT
+        } else if count > 1 && self.font(self.pictures).is_some_and(|font| font.glyph(first).is_some()) && cluster.iter().any(|&ch| pictured(ch)) {
+            self.pictures
+        } else {
+            self.font_for(script, first)
+        };
         self.pieces[self.count] = Piece {
             first: self.chars as u16, count: count as u8, cells, plain, font, script, fg, bg, underlined, x: 0, width: 0,
         };
@@ -466,7 +484,7 @@ impl Default for Typesetter {
 }
 
 /// `cells` the largest mask needs is what there is.
-const _: () = assert!(cells(96, 160) <= SAMPLES + 1024);
+const _: () = assert!(cells(192, 160) <= SAMPLES + 1024);
 const _: () = assert!(WORD * 2 <= MOST);
 
 #[cfg(test)]
@@ -482,7 +500,7 @@ mod tests {
 
     fn setter() -> Box<Typesetter> {
         let mut setter = Box::new(Typesetter::new());
-        assert_eq!(setter.load(FILE), 22);
+        assert_eq!(setter.load(FILE), 30);
         setter
     }
 
@@ -529,10 +547,12 @@ mod tests {
         n
     }
 
-    const SAMPLE: [&str; 16] = [
+    const SAMPLE: [&str; 20] = [
         "WolfOS: 你好，世界 漢字 日本語 カタカナ ひらがな", "한국어 안녕하세요 세계", "السلام عليكم ورحمة الله", "wolf> مرحبا بالعالم 123 ok",
         "שלום עולם (טוב) 42", "בְּרֵאשִׁית בָּרָא", "नमस्ते दुनिया हिन्दी क्षत्रिय", "বাংলা কৃষ্ণ", "ਪੰਜਾਬੀ ਸ੍ਰੀ ગુજરાતી", "தமிழ் வணக்கம்",
         "తెలుగు ಕನ್ನಡ", "മലയാളം കൃഷ്ണ", "สวัสดี น้ำ ที่นี่ ສະບາຍດີ", "Հայերեն ქართული", "→ ☺ ♥ ∑ √ ∞ ⠿", "ab  שלום  12 KB  end",
+        "සිංහල ශ්‍රී ලංකා ខ្មែរ ព្រះ ស្ត្រី កៅអី", "မြန်မာ မင်္ဂလာပါ ကျေးဇူး ᠮᠣᠩᠭᠣᠯ ᠪᠢᠴᠢᠭ", "བོད་སྐད་ བསྒྲུབས་ རྫོང་ཁ་ ܣܘܪܝܝܐ ܫܠܳܡܳܐ",
+        "😀 👍🏽 👨‍👩‍👧‍👦 🇹🇷 ❤️‍🔥 1️⃣ 🏴󠁧󠁢󠁳󠁣󠁴󠁿 𝄞 ♟ ⚙",
     ];
 
     fn picture(name: &str, (width, pixels): &(u32, Vec<u32>)) {
@@ -581,6 +601,11 @@ mod tests {
         assert_eq!(seen("שלום  12 KB"), "םולש  12 KB");
         assert_eq!(seen("│ שלום │ 12 │"), "│ םולש │ 12 │");
         assert_eq!(seen("  שלום"), "םולש  ");
+        // Files as WolfTerminal and WolfFiles list them.
+        assert_eq!(seen("  שלום/  folder"), "  םולש/  folder");
+        assert_eq!(seen("  דוח-2024.txt  19 B"), "  2024-חוד.txt  19 B");
+        assert_eq!(seen("  \"שלום עולם\"  19 B"), "  \"םלוע םולש\"  19 B");
+        assert_eq!(seen("wolf:~$ cat שלום.txt"), "wolf:~$ cat םולש.txt");
         assert_eq!(seen(""), "");
     }
 
@@ -590,7 +615,7 @@ mod tests {
         // Between words that fill it, an empty row stays empty, and so does
         // what is after a word.
         for percent in [100, 150, 300] {
-            for word in SAMPLE.iter().flat_map(|line| line.split(' ')).chain(["ஸ்ரீ", "ٱللَّهِ", "ष्ट्र्य", "ผู้ใหญ่", "ക്ക്ല"]) {
+            for word in SAMPLE.iter().flat_map(|line| line.split(' ')).chain(["ஸ்ரீ", "ٱللَّهِ", "ཧཱུྃ", "ង្គ្រ", "ကြွှေ", "ක්‍ෂ්‍ර", "ष्ट्र्य", "ผู้ใหญ่", "ക്ക്ല"]) {
                 let cells: usize = {
                     let mut at = 0;
                     let mut sum = 0;
@@ -614,7 +639,7 @@ mod tests {
         let mut setter = setter();
         for percent in [100, 125, 150, 175, 200, 300, 400] {
             // No column of pixels between the first and the last is empty.
-            for word in ["سسسسس", "بتثنب", "नमन", "সমস"] {
+            for word in ["سسسسس", "بتثنب", "नमन", "সমস", "ܒܒܒܒ", "ᠨᠠᠮᠠ"] {
                 let (width, pixels) = lines(&mut setter, &[word], percent, 5, (4096, 4096));
                 let lit: Vec<bool> = (0..width as usize)
                     .map(|x| pixels.iter().skip(x).step_by(width as usize).any(|p| p & 0xff > 0x48)).collect();
@@ -654,10 +679,10 @@ mod tests {
         let setter = setter();
         // As the fonts have them, whatever else they lack.
         for (first, last) in [
-            (0x21, 0x36f), (0x391, 0x3e1), (0x400, 0x52f), (0x530, 0x58f), (0x900, 0xaff), (0xb80, 0xbff), (0xd00, 0xd7f), (0xe00, 0xe7f), (0x10a0, 0x139f),
+            (0x21, 0x36f), (0x391, 0x3e1), (0x400, 0x52f), (0x530, 0x58f), (0x900, 0xaff), (0xb80, 0xbff), (0xd00, 0xd7f), (0xd80, 0xdff), (0xe00, 0xe7f), (0xf00, 0xfda), (0x700, 0x74f), (0x1000, 0x109f), (0x1780, 0x17f9), (0x1800, 0x180e), (0x1810, 0x18aa), (0x19e0, 0x19ff), (0x10a0, 0x139f),
             (0x1c80, 0x1cbf), (0x1d00, 0x1dbf), (0x1e00, 0x1fff), (0x2100, 0x22ff), (0x2460, 0x24ff), (0x25a0, 0x26ff), (0x27c0, 0x2bff),
             (0x2e80, 0x2fdf), (0x3041, 0x312f), (0x3131, 0x31bb), (0x31f0, 0x32ff), (0xab30, 0xab6f), (0xac00, 0xd7a3), (0xfe10, 0xfe19),
-            (0xfe20, 0xfe6f), (0xff01, 0xffee),
+            (0xfe20, 0xfe6f), (0xff01, 0xffee), (0x1d100, 0x1d1e8), (0x1d400, 0x1d7ff), (0x1f300, 0x1f6fc), (0x1f90c, 0x1faf8), (0x1fb00, 0x1fbf9),
         ] {
             for ch in (first..=last).filter_map(char::from_u32).filter(|&ch| assigned(ch) && !acts(ch) && ch != '\u{a0}' && ch != '\u{ad}') {
                 assert!(setter.has(ch), "U+{:04X}", ch as u32);

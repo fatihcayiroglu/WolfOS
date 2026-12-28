@@ -104,6 +104,57 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
 | 33 | WIN_DESTROY | handle | 0 |
+| 81 | WIN_ACCESS | handle, list, length | 0; what the window is made of, in place of what it said before; length 0 takes it back (ADR-0460) |
+
+## For those who hear the screen, or use no mouse
+
+A program tells the screen reader and the magnifier what its window is made
+of (ADR-0460): its parts, each with a role, a name, a value, its place and
+its state, and which one the keyboard is on. `access tree` in WolfTerminal
+shows what a program told. Without it the screen reader has only the text the
+program drew.
+
+```rust
+use wolfos::access::{Access, Did, Focus, Role, CHECKED};
+
+access.reset();
+access.add(Role::Edit, "Name", name, (10, 10, 200, 20));
+access.add(Role::Password, "Password", "", (10, 40, 200, 20));
+let stay = access.add(Role::Check, "Stay signed in", "", (10, 70, 200, 20)).unwrap();
+access.state(stay, if stays { CHECKED } else { 0 });
+access.add(Role::Button, "OK", "", (10, 100, 80, 20));
+window.describe(&mut access, Some(focus.on))?;
+
+// A key of the window: Tab, Shift+Tab and the arrows move, Enter and Space press.
+match focus.key(event.code, event.down, &access) {
+    Did::Moved => draw_again(),
+    Did::Pressed(part) => press(part),
+    Did::Nothing => type_it(&event),
+}
+```
+
+In C the same is `struct wolf_access` with `wolf_access_reset`,
+`wolf_access_add`, `wolf_access_cursor`, `wolf_access_send`, `wolf_access_key`
+and `wolf_access_at`. Send the list again whenever something in it changes,
+draw where the keyboard is yourself, and name what has only a picture. A value
+that is to be said when it changes, wherever the keyboard is, has the state
+LIVE. `user/apps/calc.rs` is an example.
+
+Roles are 1 group, 2 label, 3 button, 4 edit, 5 password, 6 check box, 7 list,
+8 item, 9 menu, 10 slider, 11 heading and 12 picture; states are the bits 1
+checked, 2 not available, 4 selected and 8 live. The list is, little-endian:
+
+| Bytes | What |
+|---|---|
+| 1 | how many parts, at most 64 |
+| 1 | the part the keyboard is on, 0xff if on none; one that is not available is refused |
+| 2 | 0 |
+| 16 a part | role, state, the part it belongs to (one before it, 0xff for the window), length of the name, length of the value, 0, then left, top (i16), width, height, the cursor's byte in the value (u16) |
+| at most 2048 | each part's name and value, UTF-8, one after another |
+
+A list that is not whole, has control characters or gives a password a value is
+refused with `-EINVAL`, and what was told before stays. The desktop never sees
+a password: the SDK leaves its value out.
 
 ## Network
 

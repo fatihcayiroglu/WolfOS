@@ -237,7 +237,8 @@ def replace_kernel(disk: Path, change, whole_record: bool) -> None:
         which = max((0, 1), key=lambda copy: int.from_bytes(copies[copy][8:12], "little") if copies[copy][:4] == b"WBSR" else -1)
         old = copies[which]
         image.seek(SLOT_B)
-        kernel = bytearray(image.read(32_768 * 512))
+        # The fonts of the slot may go on behind the kernel's own place.
+        kernel = bytearray(image.read(20_480 * 512))
         if kernel[:4] != b"\x7fELF":
             raise ValueError("no kernel in slot b")
         digest = old[20 + 42 + 10:20 + 84]

@@ -9,6 +9,7 @@ use core::cell::RefCell;
 use core::mem::MaybeUninit;
 
 use wolfos_model::display_viewport::Area as PixelArea;
+use wolfos_model::lens::{self, Glass, without};
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screen_setup::Turn;
@@ -34,6 +35,7 @@ struct Memory {
     samples: [u16; paint::SAMPLES],
     pool: [u8; paint::POOL],
     arrows: [Arrow; SCREENS],
+    large_arrows: [Arrow; SCREENS],
     type_setter: Typesetter,
 }
 
@@ -43,6 +45,7 @@ static mut MEMORY: Memory = Memory {
     samples: [0; paint::SAMPLES],
     pool: [0; paint::POOL],
     arrows: [const { Arrow::new() }; SCREENS],
+    large_arrows: [const { Arrow::new() }; SCREENS],
     type_setter: Typesetter::new(),
 };
 
@@ -59,6 +62,20 @@ static mut PACKING: Packing = Packing { work: png_writer::Work::EMPTY, above: [0
 struct Output {
     frame: Frame,
     on: ScreenView,
+    /// Whether that is without the magnifier.
+    plain: bool,
+    /// The part of it under the magnifier's glass.
+    glass: Option<Glass>,
+}
+
+impl Output {
+    fn map(&self) -> Map {
+        Map::new(self.on.view, self.on.left, self.on.top)
+    }
+}
+
+fn glass_map(glass: &Glass) -> Map {
+    Map::new(glass.view, glass.left, glass.top)
 }
 
 /// The screens the desktop is shown on.
@@ -76,6 +93,8 @@ pub struct Shown<'a> {
     tile: &'static mut [u32],
     glyphs: &'static RefCell<Glyphs<'static>>,
     arrows: &'static mut [Arrow; SCREENS],
+    /// The arrow in the glass.
+    large_arrows: &'static mut [Arrow; SCREENS],
 }
 
 impl desk::Output for Shown<'_> {
@@ -83,6 +102,7 @@ impl desk::Output for Shown<'_> {
     #[inline(never)]
     fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
         let began = self.follow(desk).then(user_app::ticks);
+        self.move_arrow(desk);
         for change in changes.iter() {
             self.repaint(desk, (change.x, change.y, change.width, change.height));
         }
@@ -120,6 +140,7 @@ impl<'a> Shown<'a> {
             tile: &mut memory.tile,
             glyphs,
             arrows: &mut memory.arrows,
+            large_arrows: &mut memory.large_arrows,
         }
     }
 
@@ -130,21 +151,89 @@ impl<'a> Shown<'a> {
 
     /// Paint one area of the canvas wherever it is shown.
     fn repaint(&mut self, desk: &Desk<'_>, (x, y, width, height): cursor::Area) {
-        for (output, arrow) in self.outputs.iter().zip(self.arrows.iter()) {
-            let Some(output) = output else { continue };
-            let map = Map::new(output.on.view, output.on.left, output.on.top);
-            let Some(area) = map.area(x as i32, y as i32, width, height) else { continue };
-            let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
+        for n in 0..SCREENS {
+            let Some(output) = self.outputs[n] else { continue };
+            if let Some(area) = output.map().area(x as i32, y as i32, width, height) {
+                self.paint_plain(desk, n, &output, area);
+            }
+            if let Some(area) = output.glass.and_then(|glass| glass_map(&glass).area(x as i32, y as i32, width, height)) {
+                self.paint_glass(desk, n, &output, area);
+            }
+        }
+    }
+
+    /// Paint pixels of a screen, but for those its glass covers.
+    fn paint_plain(&mut self, desk: &Desk<'_>, n: usize, output: &Output, area: PixelArea) {
+        let map = output.map();
+        let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
+        for area in without(area, output.glass.map(|glass| glass.area)) {
             tiles(area, |tile| {
                 let pixels = &mut self.tile[..(tile.width * tile.height) as usize];
                 let glyphs = &mut *self.glyphs.borrow_mut();
                 let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) else { return };
                 desk.paint(&mut painter);
                 if let Some(tip) = tip {
-                    arrow.draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
+                    self.arrows[n].draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
                 }
                 output.frame.copy(pixels, tile, output.on);
             });
+        }
+    }
+
+    /// Paint pixels of a screen's glass, counted from its corner.
+    #[inline(never)]
+    fn paint_glass(&mut self, desk: &Desk<'_>, n: usize, output: &Output, area: PixelArea) {
+        let Some(glass) = output.glass else { return };
+        let map = glass_map(&glass);
+        let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
+        let (rim, colour) = (lens::rim(output.on.view.percent()), desk.rim_colour());
+        let PixelArea { width, height, .. } = glass.area;
+        tiles(area, |tile| {
+            let pixels = &mut self.tile[..(tile.width * tile.height) as usize];
+            let glyphs = &mut *self.glyphs.borrow_mut();
+            let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) else { return };
+            desk.paint(&mut painter);
+            if let Some(tip) = tip {
+                self.large_arrows[n].draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
+            }
+            for (y, line) in (tile.y..).zip(pixels.chunks_exact_mut(tile.width as usize)) {
+                let all = y < rim || y >= height - rim;
+                for (x, pixel) in (tile.x..).zip(line) {
+                    if all || x < rim || x >= width - rim {
+                        *pixel = colour;
+                    }
+                }
+            }
+            output.frame.copy(pixels, PixelArea { x: glass.area.x + tile.x, y: glass.area.y + tile.y, ..tile }, output.on);
+        });
+    }
+
+    /// Have each screen's glass where the desk says and paint what that
+    /// changes.
+    fn move_glass(&mut self, desk: &Desk<'_>) {
+        for n in 0..SCREENS {
+            let glass = desk.glass(n);
+            let Some(output) = self.outputs[n].as_mut() else { continue };
+            let before = core::mem::replace(&mut output.glass, glass);
+            if before == glass {
+                continue;
+            }
+            let output = *output;
+            if let Some(glass) = glass {
+                if before.map(|before| before.view.percent()) != Some(glass.view.percent()) {
+                    self.shape_large(n);
+                }
+                self.paint_glass(desk, n, &output, glass.view.physical());
+            }
+            if let Some(before) = before {
+                self.paint_plain(desk, n, &output, before.area);
+            }
+        }
+    }
+
+    fn shape_large(&mut self, n: usize) {
+        if let Some(glass) = self.outputs[n].and_then(|output| output.glass) {
+            self.large_arrows[n].shape(glass.view.percent(), self.size);
         }
     }
 
@@ -152,19 +241,20 @@ impl<'a> Shown<'a> {
     /// anything laid out for it is shown. Whether there was any.
     fn follow(&mut self, desk: &Desk<'_>) -> bool {
         let adapters = self.adapters.borrow();
-        let views: [_; SCREENS] = core::array::from_fn(|n| desk.screen_view(n));
-        let mut any = false;
+        let views: [_; SCREENS] = core::array::from_fn(|n| desk.seen_view(n));
+        let (mut any, mut moved) = (false, false);
         let size = desk.pointer_size();
         if size != core::mem::replace(&mut self.size, size) {
             for (output, arrow) in self.outputs.iter().zip(self.arrows.iter_mut()) {
                 if let Some(output) = output {
-                    arrow.shape(output.on.view.percent() * size / 100);
+                    arrow.shape(output.on.view.percent(), size);
                 }
             }
+            (0..SCREENS).for_each(|n| self.shape_large(n));
             any = true;
         }
         for (n, (view, output)) in views.into_iter().zip(self.outputs.iter_mut()).enumerate() {
-            let now = view.zip(adapters.frame(n)).map(|(on, frame)| Output { frame, on });
+            let now = view.zip(adapters.frame(n)).map(|(on, frame)| Output { frame, on, plain: desk.screen_view(n) == Some(on), glass: None });
             let same = match (&now, &*output) {
                 (None, None) => true,
                 (Some(a), Some(b)) => {
@@ -176,16 +266,31 @@ impl<'a> Shown<'a> {
             if same {
                 continue;
             }
+            // The magnifier alone changes what of the canvas is seen, not
+            // how the screen stands.
+            if let (Some(now), Some(before)) = (&now, output.as_mut())
+                && !(now.plain && before.plain)
+                && (now.on.turn, now.on.inset) == (before.on.turn, before.on.inset)
+                && now.frame.pixels == before.frame.pixels
+                && (now.frame.width, now.frame.height) == (before.frame.width, before.frame.height)
+            {
+                if now.on.view.percent() != before.on.view.percent() {
+                    self.arrows[n].shape(now.on.view.percent(), size);
+                }
+                *before = *now;
+                moved = true;
+                continue;
+            }
             any = true;
             *output = now;
-            let Some(Output { frame, on: ScreenView { view, left, top, turn, inset } }) = now else {
+            let Some(Output { frame, on: ScreenView { view, left, top, turn, inset }, .. }) = now else {
                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_SCREEN screen={} size=off\n", n + 1));
                 continue;
             };
             if inset != (0, 0) {
                 frame.clear();
             }
-            self.arrows[n].shape(view.percent() * size / 100);
+            self.arrows[n].shape(view.percent(), size);
             let (width, height) = view.logical_size();
             serial::write_fmt(format_args!(
                 "WOLFOS_DESKTOP_SCREEN screen={} size={}x{} logical={width}x{height} left={left} percent={}{}\n",
@@ -199,7 +304,7 @@ impl<'a> Shown<'a> {
                 ));
             }
         }
-        if any {
+        if any || moved {
             self.canvas = desk.canvas();
             let (x, y) = desk.pointer_at();
             self.pointer = (x as u32, y as u32);
@@ -210,6 +315,7 @@ impl<'a> Shown<'a> {
     fn arrow_area(&self) -> Option<cursor::Area> {
         let (width, height) = self.canvas;
         self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, width, height, self.size)).flatten()
+            .map(|area| cursor::reach(area, width, height))
     }
 
     /// Put the arrow where the desk has the pointer, repainting where it was
@@ -219,11 +325,13 @@ impl<'a> Shown<'a> {
         let (x, y) = desk.pointer_at();
         let to = (x as u32, y as u32);
         if !self.arrow || to == self.pointer {
+            self.move_glass(desk);
             return;
         }
         let before = self.arrow_area();
         self.pointer = to;
         let after = self.arrow_area();
+        self.move_glass(desk);
         match (before, after) {
             (Some(a), Some(b)) if cursor::overlap(a, b) => self.repaint(desk, cursor::union(a, b)),
             _ => {

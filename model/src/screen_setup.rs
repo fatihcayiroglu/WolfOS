@@ -6,6 +6,8 @@
 use crate::display_layout::{Arrangement, Layout};
 use crate::display_viewport::{AUTO, SCALES};
 use crate::ease::{Ease, POINTERS};
+use crate::lens::{Look, ZOOMS};
+use crate::speech::{Language, RATES};
 use crate::screen_modes::SCREENS;
 
 /// How far a screen stands turned, clockwise.
@@ -103,14 +105,26 @@ pub struct Setup {
     pub place: Place,
     /// The screen with the bars, where there is one.
     pub primary: u8,
-    /// How large text windows write, in percent: one of `LETTERS`.
+    /// How large text windows write, in percent, or `AUTO`: one of `LETTERS`.
     pub letters: u16,
     /// High contrast, sticky keys and the pointer's size (ADR-0458).
     pub ease: Ease,
 }
 
-/// The sizes text windows offer: those whose cells are whole units.
-pub const LETTERS: [u16; 3] = [100, 150, 200];
+/// The sizes text windows offer: `AUTO`, and those whose cells are whole units.
+pub const LETTERS: [u16; 4] = [AUTO, 100, 150, 200];
+/// A canvas from this size on has text half as large again by itself: it is
+/// that large because its pixels are small.
+const ROOMY: (u32, u32) = (1600, 900);
+
+/// The size `letters` stands for where the bars are on a canvas of this size.
+pub fn letters(letters: u16, (width, height): (u32, u32)) -> u16 {
+    match letters {
+        AUTO if width >= ROOMY.0 && height >= ROOMY.1 => 150,
+        AUTO => 100,
+        chosen => chosen,
+    }
+}
 
 impl Default for Setup {
     fn default() -> Self {
@@ -119,7 +133,7 @@ impl Default for Setup {
 }
 
 impl Setup {
-    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: 100, ease: Ease::PLAIN };
+    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, ease: Ease::PLAIN };
 
     /// The primary among the screens that are on, and where each one that
     /// shows desktop of its own is, given how large a canvas each shows.
@@ -184,7 +198,7 @@ impl Setup {
             out(&number(self.letters));
             out(b"\n");
         }
-        for (on, line) in [(self.ease.contrast, &b"contrast=1\n"[..]), (self.ease.sticky, b"sticky=1\n")] {
+        for (on, line) in [(self.ease.contrast, &b"contrast=1\n"[..]), (self.ease.sticky, b"sticky=1\n"), (self.ease.reader, b"reader=1\n"), (self.ease.keys, b"mousekeys=1\n")] {
             if on {
                 out(line);
             }
@@ -193,6 +207,28 @@ impl Setup {
             out(b"pointer=");
             out(&number(self.ease.pointer));
             out(b"\n");
+        }
+        if self.ease.zoom != ZOOMS[0] {
+            out(b"magnify=");
+            out(&number(self.ease.zoom));
+            out(b"\n");
+        }
+        for (value, own, name) in [(self.ease.rate, 100, &b"voicespeed="[..]), (self.ease.loud.into(), 100, b"voicevolume=")] {
+            if value != own {
+                out(name);
+                out(&number(value));
+                out(b"\n");
+            }
+        }
+        for (own, value, name) in [
+            (self.ease.language == Language::English, self.ease.language.code(), &b"voice="[..]),
+            (self.ease.look == Look::Screen, self.ease.look.name(), b"magnifier="),
+        ] {
+            if !own {
+                out(name);
+                out(value.as_bytes());
+                out(b"\n");
+            }
         }
     }
 
@@ -215,7 +251,14 @@ impl Setup {
             b"text" => number().filter(|v| LETTERS.contains(v)).map(|v| self.letters = v),
             b"contrast" => switch(value).map(|on| self.ease.contrast = on),
             b"sticky" => switch(value).map(|on| self.ease.sticky = on),
+            b"reader" => switch(value).map(|on| self.ease.reader = on),
+            b"mousekeys" => switch(value).map(|on| self.ease.keys = on),
+            b"magnify" => number().filter(|v| ZOOMS.contains(v)).map(|v| self.ease.zoom = v),
             b"pointer" => number().filter(|v| POINTERS.contains(v)).map(|v| self.ease.pointer = v),
+            b"magnifier" => Look::find(value).map(|look| self.ease.look = look),
+            b"voice" => Language::find(value).map(|language| self.ease.language = language),
+            b"voicespeed" => number().filter(|v| RATES.contains(v)).map(|v| self.ease.rate = v),
+            b"voicevolume" => number().filter(|&v| v <= 100).map(|v| self.ease.loud = v as u8),
             b"turn" => Turn::find(value).map(|turn| self.turns[0] = turn),
             b"turn2" => Turn::find(value).map(|turn| self.turns[1] = turn),
             b"second" => Place::find(value).map(|place| self.place = place),
@@ -283,6 +326,14 @@ mod tests {
     }
 
     #[test]
+    fn a_large_canvas_has_larger_text_unless_one_was_chosen() {
+        for (canvas, want) in [((640, 480), 100), ((1280, 720), 100), ((1600, 800), 100), ((1920, 1080), 150), ((3840, 2160), 150)] {
+            assert_eq!(letters(AUTO, canvas), want, "{canvas:?}");
+            assert_eq!([100, 150, 200].map(|size| letters(size, canvas)), [100, 150, 200]);
+        }
+    }
+
+    #[test]
     fn choices_are_kept_and_nonsense_is_not() {
         let text = |setup: Setup| {
             let mut text = Vec::new();
@@ -301,16 +352,16 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150 } };
+                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, ease: Ease { contrast: true, sticky: true, pointer: 200 } };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\npointer=200\n");
+        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, ease: Ease { contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\n");
         let mut setup = all;
-        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("colour", "1")] {
+        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("colour", "1")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");
         }
         assert_eq!(setup, all);

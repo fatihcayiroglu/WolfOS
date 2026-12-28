@@ -6,13 +6,15 @@
 //!
 //! - BIOS boot: Limine's second stage, for machines that start through a BIOS.
 //! - EFI system, 64 MiB of FAT32: Limine for UEFI, its configuration, and two
-//!   slots, each of 16 MiB for a kernel and 14 MiB for the fonts that came
-//!   with it (ADR-0449).
+//!   slots, each of 10 MiB for a kernel and 20 MiB for the fonts, words and
+//!   voice that came with it (ADR-0449, ADR-0460).
 //! - WolfOS data, the rest of the disk: the person's WolfFS volume.
 //!
 //! The FAT32 volume is a function of a few numbers (`State`), so there is no
 //! general FAT writer to get wrong. Every file starts at a fixed cluster and
-//! lies in one piece, and no two slots share a sector of the FAT.
+//! lies in one piece, but for fonts over 14 MiB: they go on in the last 6 MiB
+//! of the place that was their kernel's alone on disks from before. So those
+//! disks take them too. No two slots share a sector of the FAT.
 //!
 //! Limine starts WolfStart (ADR-0459), named with its BLAKE2b digest, and
 //! loads both kernels for it. Which of them starts is written in a record
@@ -79,8 +81,20 @@ const SLOTS: [Place; 2] = [Place { cluster: 4096, most: 32_768 }, Place { cluste
 /// The fonts beside each kernel. A slot need not have any: disks installed
 /// before there were fonts have none, and show what the kernel can draw.
 const FONTS: [Place; 2] = [Place { cluster: 69_632, most: 28_672 }, Place { cluster: 98_304, most: 28_672 }];
-/// The largest kernel a slot holds.
-pub const KERNEL_BYTES: usize = 32_768 * SECTOR;
+/// The clusters of a kernel's place that are its own; the fonts beside it may
+/// go on in the others.
+const KERNEL_OWN: u32 = 20_480;
+/// Where the fonts of each slot go on.
+const FONTS_ON: [Place; 2] = [
+    Place { cluster: SLOTS[0].cluster + KERNEL_OWN, most: SLOTS[0].most - KERNEL_OWN },
+    Place { cluster: SLOTS[1].cluster + KERNEL_OWN, most: SLOTS[1].most - KERNEL_OWN },
+];
+/// The largest kernel put in a slot.
+pub const KERNEL_BYTES: usize = KERNEL_OWN as usize * SECTOR;
+/// The largest one a slot from before may hold.
+const KERNEL_HELD: usize = SLOTS[0].most as usize * SECTOR;
+/// The most fonts put in a slot.
+pub const FONT_BYTES: usize = (FONTS[0].most + FONTS_ON[0].most) as usize * SECTOR;
 
 /// WolfStart, in the place not in use when it is replaced.
 const STARTS: [Place; 2] = [Place { cluster: 3328, most: 384 }, Place { cluster: 3712, most: 384 }];
@@ -229,12 +243,12 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         return Err(Error::NotBlank);
     }
     let fits = |file: &[u8], place: Place| !file.is_empty() && file.len() <= place.most as usize * SECTOR;
-    if !fits(files.kernel, SLOTS[0]) || !files.kernel.starts_with(b"\x7fELF")
+    if !fits(files.kernel, Place { most: KERNEL_OWN, ..SLOTS[0] }) || !files.kernel.starts_with(b"\x7fELF")
         || !fits(files.bios_sys, BIOS_SYS)
         || !fits(files.uefi, UEFI) || !files.uefi.starts_with(b"MZ")
         || !fits(files.bios_stages, BIOS_STAGES) || files.bios_stages.len() <= SECTOR
         || files.bios_stages[510..SECTOR] != [0x55, 0xaa]
-        || files.fonts.len() > FONTS[0].most as usize * SECTOR
+        || files.fonts.len() > FONT_BYTES
         || !fits(files.start, STARTS[0]) || !files.start.starts_with(b"\x7fELF")
         || !signature_fits(files.signature)
     {
@@ -270,7 +284,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
     write_file(dev, RECORD, &records)?;
     write_file(dev, STARTS[0], files.start)?;
     write_file(dev, SLOTS[0], files.kernel)?;
-    write_file(dev, FONTS[0], files.fonts)?;
+    write_fonts(dev, Slot::A, files.fonts)?;
     write_file(dev, BIOS_SYS, files.bios_sys)?;
     write_file(dev, UEFI, files.uefi)?;
     write_file(dev, BIOS_STAGES, files.bios_stages)?;
@@ -284,7 +298,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
     check_file(dev, RECORD, &records)?;
     check_file(dev, STARTS[0], files.start)?;
     check_file(dev, SLOTS[0], files.kernel)?;
-    check_file(dev, FONTS[0], files.fonts)?;
+    check_fonts(dev, Slot::A, files.fonts)?;
     check_file(dev, BIOS_SYS, files.bios_sys)?;
     check_file(dev, UEFI, files.uefi)?;
     check_file(dev, BIOS_STAGES, files.bios_stages)?;
@@ -422,7 +436,7 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
                     Some(digest) => state.digests[slot.index()] = digest,
                     None => whole = false,
                 }
-                whole &= sizes[slot.index()] != 0 && sizes[slot.index()] as usize <= KERNEL_BYTES;
+                whole &= sizes[slot.index()] != 0 && sizes[slot.index()] as usize <= KERNEL_HELD;
             }
             if whole && Config::new(&state).text == text {
                 return Ok(state);
@@ -442,7 +456,7 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
             let Some(digest) = unhex(&text[from..from + 2 * DIGEST]) else { continue };
             start.digest = digest;
             state.start = Some(start);
-            let held = |slot: Slot| !listed[slot.index()] || (1..=KERNEL_BYTES).contains(&(sizes[slot.index()] as usize));
+            let held = |slot: Slot| !listed[slot.index()] || (1..=KERNEL_HELD).contains(&(sizes[slot.index()] as usize));
             if starts[place] != 0 && held(Slot::A) && held(Slot::B) && Config::new(&state).text == text {
                 state.follow();
                 return Ok(state);
@@ -461,7 +475,7 @@ pub fn update(dev: &mut impl BlockDevice, new: &Files<'_>) -> Result<State, Erro
     open(dev)?;
     let mut state = state(dev)?;
     if new.kernel.is_empty() || new.kernel.len() > KERNEL_BYTES || !new.kernel.starts_with(b"\x7fELF")
-        || new.fonts.len() > FONTS[0].most as usize * SECTOR
+        || new.fonts.len() > FONT_BYTES
         || !signature_fits(new.signature)
     {
         return Err(Error::Files);
@@ -506,7 +520,7 @@ pub fn update(dev: &mut impl BlockDevice, new: &Files<'_>) -> Result<State, Erro
     state.fonts[target.index()] = 0;
     write_directory(dev, &state)?;
     put_file(dev, SLOTS[target.index()], new.kernel)?;
-    put_file(dev, FONTS[target.index()], new.fonts)?;
+    put_fonts(dev, target, new.fonts)?;
     state.sizes[target.index()] = new.kernel.len() as u32;
     state.fonts[target.index()] = new.fonts.len() as u32;
     let mut signature = [0; SECTOR];
@@ -712,17 +726,52 @@ fn save_record(dev: &mut impl BlockDevice, state: &mut State, record: &Record) -
 
 /// A file's chain and its bytes, checked. No directory names it meanwhile.
 fn put_file(dev: &mut impl BlockDevice, place: Place, bytes: &[u8]) -> Result<(), Error> {
+    put_chain(dev, place, |cluster| chained(cluster, place, bytes.len() as u32))?;
+    write_file(dev, place, bytes)?;
+    dev.flush()?;
+    check_file(dev, place, bytes)
+}
+
+/// The same for the fonts beside the kernel in `slot`, put there after it.
+fn put_fonts(dev: &mut impl BlockDevice, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
+    let next = |cluster| fonts_chained(cluster, slot, bytes.len() as u32);
+    put_chain(dev, FONTS[slot.index()], next)?;
+    if !fonts_split(bytes).1.is_empty() {
+        put_chain(dev, FONTS_ON[slot.index()], next)?;
+    }
+    write_fonts(dev, slot, bytes)?;
+    dev.flush()?;
+    check_fonts(dev, slot, bytes)
+}
+
+/// Every entry of a place, in both FATs.
+fn put_chain(dev: &mut impl BlockDevice, place: Place, entry: impl Fn(u32) -> u32) -> Result<(), Error> {
     let mut sector = [0; SECTOR];
     for fat in 0..FATS {
         for index in 0..place.most / PER_FAT_SECTOR {
             let from = place.cluster + index * PER_FAT_SECTOR;
-            fat_sector(from, &mut sector, |cluster| chained(cluster, place, bytes.len() as u32));
+            fat_sector(from, &mut sector, &entry);
             put(dev, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS + from / PER_FAT_SECTOR), &sector)?;
         }
     }
-    write_file(dev, place, bytes)?;
-    dev.flush()?;
-    check_file(dev, place, bytes)
+    Ok(())
+}
+
+/// What of the fonts lies in their own place, and what goes on.
+fn fonts_split(bytes: &[u8]) -> (&[u8], &[u8]) {
+    bytes.split_at(bytes.len().min(FONTS[0].most as usize * SECTOR))
+}
+
+fn write_fonts(dev: &mut impl BlockDevice, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
+    let (own, on) = fonts_split(bytes);
+    write_file(dev, FONTS[slot.index()], own)?;
+    write_file(dev, FONTS_ON[slot.index()], on)
+}
+
+fn check_fonts(dev: &mut impl BlockDevice, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
+    let (own, on) = fonts_split(bytes);
+    check_file(dev, FONTS[slot.index()], own)?;
+    check_file(dev, FONTS_ON[slot.index()], on)
 }
 
 /// Feed the kernel in `slot` to a hash.
@@ -1024,6 +1073,23 @@ fn chained(cluster: u32, place: Place, bytes: u32) -> u32 {
     }
 }
 
+/// The FAT entry of `cluster` in the fonts of `slot`, in either part.
+fn fonts_chained(cluster: u32, slot: Slot, bytes: u32) -> u32 {
+    let (own, on) = (FONTS[slot.index()], FONTS_ON[slot.index()]);
+    let place = |nth: u32| if nth < own.most { own.cluster + nth } else { on.cluster + nth - own.most };
+    let nth = if holds(own, cluster) { cluster - own.cluster } else { own.most + cluster - on.cluster };
+    let count = bytes.div_ceil(SECTOR as u32);
+    match nth + 1 {
+        next if next < count => place(next),
+        next if next == count => END,
+        _ => 0,
+    }
+}
+
+fn holds(place: Place, cluster: u32) -> bool {
+    (place.cluster..place.cluster + place.most).contains(&cluster)
+}
+
 /// The sector of a FAT whose first entry is `from`.
 fn fat_sector(from: u32, out: &mut Sector, entry: impl Fn(u32) -> u32) {
     for (cluster, raw) in (from..).zip(out.chunks_exact_mut(4)) {
@@ -1066,18 +1132,24 @@ impl Volume {
             (BIOS_STAGES, self.lengths[2]),
             (SLOTS[0], self.state.sizes[0]),
             (SLOTS[1], self.state.sizes[1]),
-            (FONTS[0], self.state.fonts[0]),
-            (FONTS[1], self.state.fonts[1]),
         ];
+        let fonts = |slot: Slot| {
+            let bytes = self.state.fonts[slot.index()];
+            let on = bytes > FONTS[0].most * SECTOR as u32;
+            (holds(FONTS[slot.index()], cluster) || on && holds(FONTS_ON[slot.index()], cluster))
+                .then(|| fonts_chained(cluster, slot, bytes))
+        };
         match cluster {
             0 => 0x0fff_fff8,
             1 | ROOT..=EFI_BOOT => END,
             _ if CONFIGS.contains(&cluster) => cluster + 1,
             _ if CONFIGS.contains(&(cluster - 1)) => END,
-            _ => files
-                .iter()
-                .find(|(place, _)| (place.cluster..place.cluster + place.most).contains(&cluster))
-                .map_or(0, |(place, bytes)| chained(cluster, *place, *bytes)),
+            _ => fonts(Slot::A).or_else(|| fonts(Slot::B)).unwrap_or_else(|| {
+                files
+                    .iter()
+                    .find(|(place, _)| holds(*place, cluster))
+                    .map_or(0, |(place, bytes)| chained(cluster, *place, *bytes))
+            }),
         }
     }
 
@@ -1850,8 +1922,76 @@ mod tests {
         assert_eq!(Reader::open(&mut disk).file("boot/WOLFFN-B.TTC").unwrap(), fonts(&kernel(2)));
         // And back: the older kernel starts without any, as before.
         assert_eq!(rollback(&mut disk).unwrap().active, Slot::A);
-        assert_eq!(update_with(&mut disk, &kernel(3), &vec![0; FONTS[0].most as usize * SECTOR + 1]), Err(Error::Files));
+        assert_eq!(update_with(&mut disk, &kernel(3), &vec![0; FONT_BYTES + 1]), Err(Error::Files));
         assert!(FONTS[1].cluster + FONTS[1].most <= FAT_SECTORS * PER_FAT_SECTOR - 2 * PER_FAT_SECTOR);
         assert!(u64::from(at(FONTS[1].cluster + FONTS[1].most)) <= ESP.blocks());
+    }
+
+    /// Fonts, words and voice over the 14 MiB once set aside for them.
+    #[test]
+    fn large_fonts_go_on_behind_their_kernel() {
+        let own = FONTS[0].most as usize * SECTOR;
+        for length in [own - 1, own, own + 1, own + 3 * SECTOR, FONT_BYTES] {
+            // The largest kernel ends where they go on.
+            let medium = Medium { kernel: file(b"\x7fELF", KERNEL_BYTES, 5), fonts: file(b"ttcf", length, 9), ..Medium::new() };
+            let mut disk = installed(&medium);
+            assert_eq!(state(&mut disk).unwrap().fonts, [length as u32, 0]);
+            assert!(Reader::open(&mut disk).file("boot/WOLFOS-A").unwrap() == medium.kernel);
+            assert!(Reader::open(&mut disk).file("boot/WOLFFN-A.TTC").unwrap() == medium.fonts, "{length}");
+            // An update beside them, with as large ones, and one over them.
+            let next = file(b"ttcf", length, 4);
+            update_with(&mut disk, &kernel(2), &next).unwrap();
+            assert!(Reader::open(&mut disk).file("boot/WOLFFN-A.TTC").unwrap() == medium.fonts);
+            assert!(Reader::open(&mut disk).file("boot/WOLFFN-B.TTC").unwrap() == next);
+            confirm(&mut disk, Slot::B).unwrap();
+            update_to(&mut disk, 3).unwrap();
+            assert_eq!(Reader::open(&mut disk).file("boot/WOLFFN-A.TTC").unwrap(), fonts(&kernel(3)));
+            assert!(Reader::open(&mut disk).file("boot/WOLFFN-B.TTC").unwrap() == next);
+            // Nothing is left of the chain that went on.
+            assert_eq!(Reader::open(&mut disk).next(FONTS_ON[0].cluster), 0);
+        }
+        let medium = Medium { kernel: file(b"\x7fELF", KERNEL_BYTES + 1, 5), ..Medium::new() };
+        assert_eq!(prepare(&mut Disk::new(MIN_BLOCKS), &medium.files()).err(), Some(Error::Files));
+        assert_eq!(update(&mut installed(&Medium::new()), &medium.files()), Err(Error::Files));
+    }
+
+    /// A kernel of 16 MiB, as a slot could hold before, stays usable.
+    #[test]
+    fn a_kernel_larger_than_new_ones_may_be_is_still_offered() {
+        let large = file(b"\x7fELF", KERNEL_HELD, 6);
+        let mut disk = installed_before(&Medium::new());
+        let mut old = state(&mut disk).unwrap();
+        put_file(&mut disk, SLOTS[0], &large).unwrap();
+        (old.sizes[0], old.digests[0]) = (large.len() as u32, digest(&large));
+        write_directory(&mut disk, &old).unwrap();
+        switch(&mut disk, &mut old).unwrap();
+        update_with(&mut disk, &kernel(2), &file(b"ttcf", FONT_BYTES, 4)).unwrap();
+        assert!(Reader::open(&mut disk).file("boot/WOLFOS-A").unwrap() == large);
+        let now = state(&mut disk).unwrap();
+        assert_eq!((now.previous, intact(&mut disk, &now, Slot::A)), (true, Ok(true)));
+    }
+
+    /// Each power cut while such fonts are written leaves what started before.
+    #[test]
+    fn a_power_cut_while_large_fonts_are_written_changes_nothing() {
+        let before = installed(&Medium::new());
+        let next = file(b"ttcf", FONTS[0].most as usize * SECTOR + 700, 4);
+        let mut whole = before.clone();
+        whole.writes = 0;
+        update_with(&mut whole, &kernel(2), &next).unwrap();
+        let writes = whole.writes;
+        for cut in (1..writes).step_by(writes / 12).chain(writes - 12..writes) {
+            for seed in 0..4 {
+                let mut disk = before.clone();
+                disk.left = Some(cut);
+                let _ = update_with(&mut disk, &kernel(2), &next);
+                let mut disk = disk.after_cut(seed);
+                let starts = offered(&mut disk);
+                assert_eq!(starts[0].1, if starts[0].0 == "a" { kernel(1) } else { kernel(2) }, "{cut} {seed}");
+                if state(&mut disk).unwrap().active == Slot::B {
+                    assert!(Reader::open(&mut disk).file("boot/WOLFFN-B.TTC").unwrap() == next);
+                }
+            }
+        }
     }
 }

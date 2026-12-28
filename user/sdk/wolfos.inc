@@ -25,6 +25,7 @@
 .equ SYS_RENAME, 78        # (name, length | new length << 16, new name) -> 0
 .equ SYS_MAKE_FOLDER, 79   # (name, length) -> 0
 .equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0
+.equ SYS_WIN_ACCESS, 81    # (window, list of its parts, length) -> 0
 
 // Processes and time (ADR-0341).
 .equ SYS_YIELD, 20         # () -> 0; the rest of the slice goes

@@ -10,8 +10,15 @@ pub const SYS_AUDIO_READ: u64 = 66;
 pub const SYS_AUDIO_CLOSE: u64 = 67;
 pub const FORMAT_PCM16_STEREO_48K: u64 = 1;
 pub const MAX_BYTES: usize = 1024;
-/// Streams of all programs and both directions together.
-pub const STREAMS: usize = 12;
+/// Streams of all programs and both directions together, and after them the
+/// desktop's own voice (ADR-0460), which no program can take the place of.
+pub const STREAMS: usize = PROGRAM_STREAMS + 1;
+const PROGRAM_STREAMS: usize = 12;
+const VOICE: usize = PROGRAM_STREAMS;
+/// Bytes of its sound it is asked for at once, 5 ms, and how much of it waits
+/// for the device at most: little, so that it stops when it is told to.
+pub const VOICE_BLOCK: usize = 960;
+const VOICE_AHEAD: usize = 8 * VOICE_BLOCK;
 /// Streams one program may hold in each direction.
 pub const STREAMS_PER_APP: usize = 2;
 /// What `SYS_AUDIO_STATUS` reports, in its first argument: the device and
@@ -57,6 +64,7 @@ impl Controls {
     pub const fn new() -> Self { Self { volume: 100, muted: false } }
     pub const fn volume(self) -> u8 { self.volume }
     pub const fn muted(self) -> bool { self.muted }
+    pub const fn at(self, volume: u8) -> Self { Self { volume: if volume > 100 { 100 } else { volume }, ..self } }
     pub fn set_volume(&mut self, volume: u8) { self.volume = volume.min(100); }
     pub fn set_muted(&mut self, muted: bool) { self.muted = muted; }
     pub fn apply(self, pcm: &mut [u8]) {
@@ -138,15 +146,17 @@ pub struct Service<const SLOTS: usize> {
     permissions: AppPermissions<SLOTS>,
     /// A live process's own volume; none is full volume.
     volumes: [Option<(u64, Controls)>; SLOTS],
-    streams: [Option<Stream>; STREAMS],
+    streams: [Option<Stream>; PROGRAM_STREAMS],
     generation: u64,
     next: u64,
+    /// The desktop's voice has its stream open.
+    voice: bool,
 }
 
 impl<const SLOTS: usize> Service<SLOTS> {
     pub const fn new() -> Self {
         Self { permissions: AppPermissions::new(), volumes: [None; SLOTS],
-            streams: [None; STREAMS], generation: 0, next: 1 }
+            streams: [None; PROGRAM_STREAMS], generation: 0, next: 1, voice: false }
     }
 
     /// The process was admitted, not merely named by an untrusted caller.
@@ -216,13 +226,41 @@ impl<const SLOTS: usize> Service<SLOTS> {
     pub fn end_all(&mut self, backend: &mut (impl Backend + ?Sized)) {
         self.sync(backend);
         self.end(backend, |_| true);
+        if core::mem::take(&mut self.voice) { backend.close(VOICE, Direction::Output); }
+    }
+
+    /// Go on with the desktop's own voice. `source` puts its next block of
+    /// PCM into the buffer or has no more; `cut` drops what is not heard yet.
+    /// Blocks taken, or none without a device: then nothing is asked for.
+    pub fn speak(&mut self, volumes: [Controls; 2], cut: bool, backend: &mut (impl Backend + ?Sized), source: &mut dyn FnMut(&mut [u8; VOICE_BLOCK]) -> bool) -> Option<usize> {
+        self.sync(backend);
+        if cut && core::mem::take(&mut self.voice) { backend.close(VOICE, Direction::Output); }
+        if self.generation == 0 || !backend.available(Direction::Output) { return None; }
+        let mut blocks = 0;
+        loop {
+            let queued = if self.voice { backend.stats(VOICE, Direction::Output).queued } else { 0 };
+            if queued + VOICE_BLOCK > VOICE_AHEAD { return Some(blocks); }
+            let mut pcm = [0; VOICE_BLOCK];
+            if !source(&mut pcm) {
+                if queued == 0 && core::mem::take(&mut self.voice) { backend.close(VOICE, Direction::Output); }
+                return Some(blocks);
+            }
+            volumes.iter().for_each(|volume| volume.apply(&mut pcm));
+            if !self.voice {
+                if backend.open(VOICE, Direction::Output).is_err() { return Some(blocks); }
+                self.voice = true;
+            }
+            if backend.write(VOICE, &pcm).is_err() { return Some(blocks); }
+            blocks += 1;
+        }
     }
 
     fn sync(&mut self, backend: &(impl Backend + ?Sized)) {
         if self.generation != backend.generation() {
             // The backend has already torn down the old device; never
             // issue an old close against a new device.
-            self.streams = [None; STREAMS];
+            self.streams = [None; PROGRAM_STREAMS];
+            self.voice = false;
             self.generation = backend.generation();
         }
     }

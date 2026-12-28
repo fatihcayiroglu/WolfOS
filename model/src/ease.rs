@@ -1,6 +1,9 @@
 //! What makes the desktop easier to see and to use (ADR-0458): colours far
 //! apart, a larger pointer, and modifier keys that wait for the next key.
 
+use crate::lens::Look;
+use crate::speech::Language;
+
 /// The pointer's sizes, in percent.
 pub const POINTERS: [u16; 3] = [100, 150, 200];
 
@@ -16,10 +19,24 @@ pub struct Ease {
     pub sticky: bool,
     /// The pointer's size: one of `POINTERS`.
     pub pointer: u16,
+    /// The magnifier: one of `lens::ZOOMS`; 100 is off (ADR-0460).
+    pub zoom: u16,
+    /// Where the magnifier shows it.
+    pub look: Look,
+    /// The screen reader says what has the keyboard.
+    pub reader: bool,
+    /// Its voice: the language where the words don't tell, the speed, one of
+    /// `speech::RATES`, and how loud, in percent.
+    pub language: Language,
+    pub rate: u16,
+    pub loud: u8,
+    /// The number pad moves the pointer.
+    pub keys: bool,
 }
 
 impl Ease {
-    pub const PLAIN: Self = Self { contrast: false, sticky: false, pointer: 100 };
+    pub const PLAIN: Self = Self { contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
+        language: Language::English, rate: 100, loud: 100, keys: false };
 }
 
 /// A colour channel's light, of 65535: sRGB's curve.

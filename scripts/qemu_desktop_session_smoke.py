@@ -171,6 +171,8 @@ def launcher_entries(source: str) -> int:
 
 
 # A heading row, then one row per entry.
+# Its frame, around the menu itself.
+LAUNCHER_MARGIN = 4
 LAUNCHER_SIZE = (22 * 6, (1 + launcher_entries(LAUNCHER_SOURCE.read_text())) * 10)
 SELECTED = (0xAA, 0xAA, 0xAA)
 
@@ -674,8 +676,8 @@ def start_point(r: "Ready") -> tuple[int, int]:
 
 def launcher_corner(r: "Ready") -> tuple[int, int]:
     """The launcher menu's top-left corner, in desktop coordinates."""
-    right = r.width - TASKBAR_BUTTON[0]
-    return right - LAUNCHER_SIZE[0], r.height - TASKBAR_H - LAUNCHER_SIZE[1]
+    right = r.width - TASKBAR_BUTTON[0] - LAUNCHER_MARGIN
+    return right - LAUNCHER_SIZE[0], r.height - TASKBAR_H - LAUNCHER_MARGIN - LAUNCHER_SIZE[1]
 
 
 def maximized_grid(r: "Ready") -> tuple[int, int]:
@@ -721,8 +723,9 @@ def check_settings(image: bytes, r: "Ready", colours: dict, focused: tuple[int, 
     if at(fx + 2, fy + 2) != colours["ACTIVE"]:
         raise ValueError(f"WolfSettings' title bar is {at(fx + 2, fy + 2)}, not active")
     bx, by = taskbar_point(r, 2)
-    if at(r.x0 + bx + 80, r.y0 + by) != focused:
-        raise ValueError(f"WolfSettings' taskbar button is {at(r.x0 + bx + 80, r.y0 + by)}, not focused")
+    # Right of the label.
+    if at(r.x0 + bx + 88, r.y0 + by) != focused:
+        raise ValueError(f"WolfSettings' taskbar button is {at(r.x0 + bx + 88, r.y0 + by)}, not focused")
     return "screendump: WolfSettings launched from the taskbar, active, its button focused"
 
 
@@ -1193,7 +1196,7 @@ class Qmp:
     def keys(self, *names: str) -> None:
         for name in names:
             # "shift-7" is one chord: the modifier held with the key.
-            parts = name.split("-") if name.startswith(("shift-", "ctrl-", "alt-")) else [name]
+            parts = name.split("-") if name.startswith(("shift-", "ctrl-", "alt-", "meta_l-")) else [name]
             self.execute("send-key", keys=[{"type": "qcode", "data": part} for part in parts])
 
     def send(self, *events: dict) -> None:

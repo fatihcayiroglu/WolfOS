@@ -19,6 +19,7 @@ pub use wolffs::Error;
 use wolffs::{Entry, IoError, NAME_BYTES};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
+use wolfos_model::file_kinds::{KIND, kind, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
 use wolfos_model::system_disk::{self, Slot};
@@ -46,7 +47,7 @@ pub const SEED: [(&str, Option<&[u8]>); 6] = [
     ),
     (
         "docs/keys.txt",
-        Some(b"Alt-Tab      switch windows\nLeft GUI     open the launcher\nUp/Down      move in a list\nEnter        open a folder or file\nBackspace    up one folder, or close a file\n"),
+        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it; with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
     ),
     ("notes/today.txt", Some(b"Try WolfFiles from the taskbar or the launcher.\n")),
     ("hello.txt", Some(b"Hello from WolfFS.\n")),
@@ -260,14 +261,11 @@ pub enum Event {
     Show(&'static str),
 }
 
-/// The built-in program that shows files with this name (ADR-0444).
-fn shows(name: &str) -> Option<&'static str> {
-    let (_, ending) = name.rsplit_once('.')?;
-    [("bmp", "view"), ("png", "view"), ("jpg", "view"), ("jpeg", "view"), ("wav", "play")].into_iter()
-        .find_map(|(known, program)| ending.eq_ignore_ascii_case(known).then_some(program))
-}
-
 const UP: u16 = 0x52;
+const HOME: u16 = 0x4a;
+const PAGE_UP: u16 = 0x4b;
+const END: u16 = 0x4d;
+const PAGE_DOWN: u16 = 0x4e;
 const DOWN: u16 = 0x51;
 const ENTER: u16 = 0x28;
 const KEYPAD_ENTER: u16 = 0x58;
@@ -434,6 +432,9 @@ pub struct Files<'a> {
     view: [u8; VIEW_BYTES],
     /// The length of the file shown, if one is.
     viewing: Option<usize>,
+    /// The first row of it shown, and the window's grid.
+    top: usize,
+    pub grid: (usize, usize),
     /// The entry Delete was pressed on once, awaiting a second press.
     confirm: Option<Held>,
     /// The entry X cut (or C copied, with `copying`), for V.
@@ -481,6 +482,8 @@ impl<'a> Files<'a> {
             selected: 0,
             view: [0; VIEW_BYTES],
             viewing: None,
+            top: 0,
+            grid: (50, 16),
             confirm: None,
             cut: None,
             copying: false,
@@ -818,6 +821,18 @@ impl<'a> Files<'a> {
     /// The entry at `path`; the root has none.
     pub fn entry(&self, path: &str) -> Option<Entry> {
         self.volume.as_ref()?.find(path)
+    }
+
+    /// Show the folder at `path`, if there is one: from the root, `""` the
+    /// root itself.
+    pub fn go_to(&mut self, path: &str) {
+        let archive = [ArchiveDir::System, ArchiveDir::Apps].into_iter().find(|dir| dir.path() == path && self.archive_mounted());
+        let dir = if path.is_empty() || archive.is_some() { Some(0) } else { self.entry(path).and_then(|entry| entry.id()) };
+        if let Some(dir) = dir {
+            self.home();
+            self.dir = dir;
+            self.archive_dir = archive.unwrap_or(ArchiveDir::Primary);
+        }
     }
 
     /// Give `each` what is in the folder at `path` (the root is `""`),
@@ -1262,6 +1277,30 @@ impl<'a> Files<'a> {
                 };
                 Event::Changed
             }
+            HOME | END | PAGE_UP | PAGE_DOWN if self.viewing.is_none() && count > 0 => {
+                let page = self.grid.1.saturating_sub(4).max(1);
+                self.selected = match usage {
+                    HOME => 0,
+                    END => count - 1,
+                    PAGE_UP => self.selected.saturating_sub(page),
+                    _ => (self.selected + page).min(count - 1),
+                };
+                Event::Changed
+            }
+            UP | DOWN | HOME | END | PAGE_UP | PAGE_DOWN if self.viewing.is_some() => {
+                let (cols, rows) = self.grid;
+                let room = rows.saturating_sub(3).max(1);
+                let last = self.viewed().map_or(0, |text| rows_of(text, cols.saturating_sub(1)).count()).saturating_sub(room);
+                let top = match usage {
+                    UP => self.top.saturating_sub(1),
+                    DOWN => self.top + 1,
+                    HOME => 0,
+                    END => last,
+                    PAGE_UP => self.top.saturating_sub(room - 1),
+                    _ => self.top + room - 1,
+                }.min(last);
+                if core::mem::replace(&mut self.top, top) == top { Event::None } else { Event::Changed }
+            }
             ENTER | KEYPAD_ENTER if self.viewing.is_none() => match self.selected_entry() {
                 Some(entry) if entry.is_dir() => {
                     if entry.read_only() {
@@ -1316,7 +1355,7 @@ impl<'a> Files<'a> {
     /// file larger than the viewer is refused (`BufferTooSmall`), never cut.
     fn open(&mut self, entry: BrowserEntry) -> Event {
         let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
-        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, shows(entry.name())) {
+        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, shown_by(entry.name())) {
             return Event::Show(program);
         }
         let result = match entry {
@@ -1332,7 +1371,7 @@ impl<'a> Files<'a> {
                 .and_then(|volume| volume.read(&mut self.disk, &mut self.scratch, path.as_str(), &mut self.view)),
         };
         match result {
-            Ok(len) => { self.viewing = Some(len); self.note = Note::None; Event::Opened(len) }
+            Ok(len) => { self.viewing = Some(len); self.top = 0; self.note = Note::None; Event::Opened(len) }
             Err(error) => self.refused(error),
         }
     }
@@ -1346,7 +1385,15 @@ impl<'a> Files<'a> {
         w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m /")?;
         let mut path = [0u8; PATH_BYTES];
         let shown = self.path(&mut path);
-        w.fit(shown.as_bytes(), cols.saturating_sub(24))?;
+        // Of a long one its end, which tells folders apart.
+        let mut from = 0;
+        while unicode_text::text_width(&shown[from..]) + 3 + usize::from(from > 0) > cols && from < shown.len() {
+            from = unicode_text::next_cluster(shown, from);
+        }
+        if from > 0 {
+            w.put("…".as_bytes())?;
+        }
+        w.fit(shown[from..].as_bytes(), cols.saturating_sub(3))?;
         w.put(b"\x1b[m")?;
         let Some((generation, files, free)) = self.summary() else {
             w.put(b"\r\n no volume: ")?;
@@ -1356,23 +1403,63 @@ impl<'a> Files<'a> {
         if self.archive_dir != ArchiveDir::Primary {
             w.put(b"\r\n Boot archive (read-only)")?;
         } else {
-        w.put(b"\r\n WolfFS gen ")?;
-        w.number(generation)?;
-        w.put(b", ")?;
-        w.number(files as u64)?;
-        w.put(b" files, ")?;
-        w.number(free * BLOCK as u64 / 1024)?;
-        w.put(b" of ")?;
-        w.number(self.capacity_kib())?;
-        w.put(if self.on_disk() { b" KiB free, Disk" } else { b" KiB free, RAM" })?;
+            // In MiB where the numbers would be long, and without the count of
+            // transactions where the row has no room for it.
+            let (mut unit, mut name) = (1024, &b" KiB free, "[..]);
+            if self.capacity_kib() >= 100_000 {
+                (unit, name) = (1 << 20, b" MiB free, ");
+            }
+            let place: &[u8] = if self.on_disk() { b"Disk" } else { b"RAM" };
+            let (free, all) = (free * BLOCK as u64 / unit, self.capacity_kib() * 1024 / unit);
+            let digits = |n: u64| n.checked_ilog10().unwrap_or(0) as usize + 1;
+            let long = digits(generation) + digits(files as u64) + digits(free) + digits(all) + place.len() + name.len() + b" WolfFS gen ,  files,  of ".len();
+            let counted = b" gen ".len() + digits(generation);
+            w.put(b"\r\n ")?;
+            if long - counted <= cols {
+                w.put(b"WolfFS")?;
+                if long <= cols {
+                    w.put(b" gen ")?;
+                    w.number(generation)?;
+                }
+                w.put(b", ")?;
+                w.number(files as u64)?;
+                w.put(b" files, ")?;
+                w.number(free)?;
+                w.put(b" of ")?;
+                w.number(all)?;
+                w.put(name)?;
+                w.put(place)?;
+            } else {
+                // A narrow window: how many, and what is left, as it fits.
+                let name = name.strip_suffix(b", ").unwrap_or(name);
+                if digits(files as u64) + digits(free) + name.len() + b"  files, ".len() <= cols {
+                    w.number(files as u64)?;
+                    w.put(b" files, ")?;
+                }
+                w.number(free)?;
+                w.put(name)?;
+            }
         }
         // The last row is kept for the note.
         let room = rows.saturating_sub(3);
         if let Some(text) = self.viewed() {
-            // The file's lines, each cut to the window, as many as fit.
-            for line in text.split(|&b| b == b'\n').take(room) {
+            // The file's lines, a long one going on in the next row.
+            let wide = cols.saturating_sub(1);
+            for line in rows_of(text, wide).skip(self.top).take(room) {
                 w.put(b"\r\n ")?;
-                w.fit(line, cols.saturating_sub(1))?;
+                w.fit(line, wide)?;
+            }
+            let all = rows_of(text, wide).count();
+            if all > room {
+                w.put(b"\x1b[")?;
+                w.number(rows as u64)?;
+                w.put(b";1H\x1b[7m ")?;
+                w.number(self.top as u64 + 1)?;
+                w.put(b"-")?;
+                w.number((self.top + room).min(all) as u64)?;
+                w.put(b" of ")?;
+                w.number(all as u64)?;
+                w.put(b" \x1b[m")?;
             }
             return Some(());
         }
@@ -1387,21 +1474,25 @@ impl<'a> Files<'a> {
             w.put(b"\r\n")?;
             let selected = index == self.selected;
             w.put(if selected { b"\x1b[7m > " } else { b"   " })?;
-            let name = entry.name().as_bytes();
-            let width = cols.saturating_sub(14).min(NAME_BYTES + 1);
-            let shown = w.fit(name, width)?;
-            if entry.is_dir() {
-                w.put(b"/")?;
+            // The name, what it is where there is room for that, its size.
+            let (dir, kind) = (entry.is_dir(), if entry.is_dir() { "folder" } else { kind(entry.name()) });
+            let kinds = if cols >= WITH_KINDS { KIND + 2 } else { 0 };
+            let width = cols.saturating_sub(3 + SIZE + kinds + 1);
+            let used = w.shorten(entry.name(), width - usize::from(dir))?;
+            w.put(if dir { b"/" } else { b"" })?;
+            w.spaces(width + 1 - used - usize::from(dir))?;
+            if kinds > 0 {
+                w.put(kind.as_bytes())?;
+                w.spaces(kinds - kind.len())?;
             }
-            let used = 3 + shown + usize::from(entry.is_dir());
-            for _ in used..cols.saturating_sub(10) {
-                w.put(b" ")?;
-            }
-            if entry.is_dir() {
-                w.put(b"   folder")?;
-            } else {
-                w.number_right(entry.size(), 7)?;
-                w.put(b" B")?;
+            match entry.size() {
+                _ if dir && kinds > 0 => w.spaces(SIZE)?,
+                _ if dir => w.put(b"   folder")?,
+                size => {
+                    let (size, unit) = if size < 10_000_000 { (size, &b" B"[..]) } else { (size.div_ceil(1 << 20), &b" MiB"[..]) };
+                    w.number_right(size, SIZE - unit.len())?;
+                    w.put(unit)?;
+                }
             }
             if selected {
                 w.put(b"\x1b[m")?;
@@ -1504,6 +1595,26 @@ impl<'a> Files<'a> {
         }
         w.put(b"\x1b[m")
     }
+}
+
+/// Cells of the size column, and from how many of the window on there is one
+/// for the kind too.
+const SIZE: usize = 9;
+const WITH_KINDS: usize = 44;
+
+/// The rows `text` takes in a window `cols` cells wide. What is no text goes
+/// on in no next one.
+fn rows_of(text: &[u8], cols: usize) -> impl Iterator<Item = &[u8]> {
+    text.split(|&b| b == b'\n').flat_map(move |line| {
+        let mut rest = Some(line);
+        core::iter::from_fn(move || {
+            let line = rest?;
+            let to = core::str::from_utf8(line).map_or(line.len(), |line| unicode_text::fit(line, cols.max(2)).0.max(1));
+            let (row, more) = line.split_at(to.min(line.len()));
+            rest = (!more.is_empty()).then_some(more);
+            Some(row)
+        })
+    })
 }
 
 fn join(folder: &str, name: &str) -> Option<Held> {
@@ -1627,6 +1738,32 @@ impl Writer<'_> {
         Some(())
     }
 
+    fn spaces(&mut self, count: usize) -> Option<()> {
+        (0..count).try_for_each(|_| self.put(b" "))
+    }
+
+    /// `name` in `width` cells: of a longer one the beginning and the end,
+    /// where its kind is, whole characters and a mark between. Its cells.
+    fn shorten(&mut self, name: &str, width: usize) -> Option<usize> {
+        let cells = |text: &str| unicode_text::text_width(text);
+        if cells(name) <= width || width < 4 {
+            return self.fit(name.as_bytes(), width);
+        }
+        let mut tail = name.len();
+        let mut at = 0;
+        while at < name.len() {
+            if cells(&name[at..]) <= width / 3 {
+                tail = at;
+                break;
+            }
+            at = unicode_text::next_cluster(name, at);
+        }
+        let end = cells(&name[tail..]);
+        let used = self.fit(name.as_bytes(), width - end - 1)?;
+        self.put("…".as_bytes())?;
+        Some(used + 1 + self.fit(name[tail..].as_bytes(), end)?)
+    }
+
     fn number_right(&mut self, value: u64, width: usize) -> Option<()> {
         let digits = if value == 0 { 1 } else { value.ilog10() as usize + 1 };
         for _ in digits..width {
@@ -1687,6 +1824,92 @@ mod tests {
         let mut out = vec![0u8; 4096];
         let n = written(files, &mut out).unwrap();
         String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    /// The window's rows as they look, without what only acts.
+    fn rows(files: &Files<'_>, cols: usize, rows: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        files.text_to(cols, rows, &mut |bytes| { out.extend_from_slice(bytes); Some(()) }).unwrap();
+        let mut text = String::from_utf8(out).unwrap().replace("\x1b[?25l\x1b[H\x1b[2J", "").replace(&format!("\x1b[{rows};1H"), "\r\n");
+        for act in ["\x1b[1m", "\x1b[7m", "\x1b[m", "\x1b[2K"] {
+            text = text.replace(act, "");
+        }
+        assert!(!text.contains('\x1b'), "{text:?}");
+        text.split("\r\n").map(str::to_string).collect()
+    }
+
+    #[test]
+    fn names_kinds_and_sizes_stand_in_columns_at_every_width() {
+        let mut files = started();
+        let names = ["kısa.txt", "a-name-as-long-as-they-can-b.png", "漢字の名前はここで.wav", "שלום-עולם.txt", "क्षत्रिय.elf", "no kind at all"];
+        for (n, name) in names.iter().enumerate() {
+            files.write_file(name, &vec![b'x'; 10usize.pow(n as u32 % 4)]).unwrap();
+        }
+        for cols in 20..=140 {
+            let rows = rows(&files, cols, 16);
+            assert!(rows.iter().all(|row| unicode_text::text_width(row) <= cols), "{cols}: {rows:?}");
+            let list = &rows[2..2 + 9];
+            assert!(list.iter().all(|row| unicode_text::text_width(row) == cols), "{cols}: {list:#?}");
+            assert!(list.iter().filter(|row| row.contains(" B")).count() == 7, "{list:#?}");
+            assert_eq!(list.iter().any(|row| row.contains(" picture ")), cols >= WITH_KINDS, "{list:#?}");
+            assert_eq!(list.iter().filter(|row| row.contains("folder")).count(), 2);
+            let long = list.iter().find(|row| row.contains("a-na")).unwrap();
+            // Shortened, its end is still there.
+            assert!(long.contains(names[1]) || long.contains('…') && long.contains("g "), "{long}");
+            for (n, row) in list.iter().enumerate() {
+                assert!(row.starts_with(if n == 0 { " > " } else { "   " }));
+            }
+        }
+        assert!(rows(&files, 120, 16).iter().any(|row| row.contains(names[1])));
+    }
+
+    #[test]
+    fn a_long_path_shows_its_end() {
+        let mut files = started();
+        let mut path = String::new();
+        for part in ["first-folder-of-them", "second-folder", "third-ğüş"] {
+            path = if path.is_empty() { part.into() } else { format!("{path}/{part}") };
+            files.make_folder(&path).unwrap();
+        }
+        files.go_to(&path);
+        assert_eq!(rows(&files, 60, 16)[0], format!(" /{path}"));
+        let short = &rows(&files, 24, 16)[0];
+        assert!(short.starts_with(" /…") && short.ends_with("/third-ğüş") && unicode_text::text_width(short) <= 24, "{short}");
+    }
+
+    #[test]
+    fn a_long_file_is_gone_through_and_long_lines_go_on() {
+        let mut files = started();
+        let text: String = (0..40).map(|n| format!("line {n} {}\n", "ağaç ".repeat(if n % 10 == 3 { 9 } else { 0 }))).collect();
+        files.write_file("a.txt", text.as_bytes()).unwrap();
+        files.select(|entry| entry.name() == "a.txt");
+        assert!(matches!(files.key(ENTER, true, b""), Event::Opened(_)));
+        files.grid = (40, 12);
+        let mut seen = String::new();
+        let mut last = String::new();
+        for _ in 0..200 {
+            let rows = rows(&files, 40, 12);
+            assert!(rows.iter().all(|row| unicode_text::text_width(row) <= 40), "{rows:#?}");
+            assert!(rows.last().unwrap().contains(" of "), "{rows:?}");
+            if rows[2] == last && files.top > 0 { break; }
+            if files.top == 0 || rows[2] != last { seen.push_str(&rows[2][1..]); }
+            last = rows[2].clone();
+            files.key(DOWN, true, b"");
+        }
+        assert!(text.replace('\n', "").starts_with(&seen) && seen.len() > text.len() / 2);
+        files.key(END, true, b"");
+        assert!(rows(&files, 40, 12)[..11].iter().any(|row| row.contains("line 39")));
+        files.key(PAGE_UP, true, b"");
+        files.key(PAGE_DOWN, true, b"");
+        assert!(rows(&files, 40, 12)[..11].iter().any(|row| row.contains("line 39")));
+        files.key(HOME, true, b"");
+        assert_eq!(files.top, 0);
+        // In the listing they go by pages too.
+        files.key(ESCAPE, true, b"");
+        files.key(END, true, b"");
+        assert_eq!(files.selected, files.listing().len - 1);
+        files.key(HOME, true, b"");
+        assert_eq!(files.selected, 0);
     }
 
     #[test]
@@ -1841,9 +2064,9 @@ mod tests {
 
     #[test]
     fn files_with_a_program_of_their_own_are_shown_by_it() {
-        assert_eq!([shows("a.bmp"), shows("A.BMP"), shows(".wav"), shows("bmp"), shows("a.bmp.txt"), shows("ağ.x"), shows("")],
+        assert_eq!([shown_by("a.bmp"), shown_by("A.BMP"), shown_by(".wav"), shown_by("bmp"), shown_by("a.bmp.txt"), shown_by("ağ.x"), shown_by("")],
             [Some("view"), Some("view"), Some("play"), None, None, None, None]);
-        assert_eq!([shows("a.png"), shows("a.b.JPG"), shows("ğ.jpeg"), shows("a.jpgs")], [Some("view"), Some("view"), Some("view"), None]);
+        assert_eq!([shown_by("a.png"), shown_by("a.b.JPG"), shown_by("ğ.jpeg"), shown_by("a.jpgs")], [Some("view"), Some("view"), Some("view"), None]);
     }
 
     #[test]
@@ -2115,10 +2338,11 @@ mod tests {
         files.key(KEY_I, true, b"i");
         assert_eq!(note_row(&files), " docs: folder");
         // By size: folders still first, then the largest file.
+        files.write_file("docs/zoo.txt", &[b'z'; 3000]).unwrap();
         files.key(ENTER, true, b"\r");
-        assert_eq!(names(&files), ["keys.txt", "readme.txt"]);
+        assert_eq!(names(&files), ["keys.txt", "readme.txt", "zoo.txt"]);
         assert_eq!(files.key(KEY_S, true, b"s"), Event::Changed);
-        assert_eq!(names(&files), ["readme.txt", "keys.txt"]);
+        assert_eq!(names(&files), ["zoo.txt", "keys.txt", "readme.txt"]);
         files.key(KEY_S, true, b"s");
         // Search filters the folder shown, in any case; Escape clears it.
         files.key(F3, true, b"");
@@ -2126,8 +2350,16 @@ mod tests {
         assert_eq!(names(&files), ["readme.txt"]);
         assert!(note_row(&files).starts_with(" Search: READ"));
         assert_eq!(files.key(ESCAPE, true, b"\x1b"), Event::Changed);
-        assert_eq!(names(&files), ["keys.txt", "readme.txt"]);
+        assert_eq!(names(&files), ["keys.txt", "readme.txt", "zoo.txt"]);
         assert!(text(&files).contains(&format!(" of {} KiB free, RAM", RAM_BYTES / 1024)), "{}", text(&files));
+        // Its row never runs into the next, however long the disk's life.
+        for cols in [47, 48, 50, 80] {
+            let mut shown = Vec::new();
+            files.text_to(cols, 12, &mut |bytes| { shown.extend_from_slice(bytes); Some(()) }).unwrap();
+            let shown = String::from_utf8(shown).unwrap();
+            let line = shown.lines().nth(1).unwrap();
+            assert!(line.chars().count() <= cols && line.ends_with("KiB free, RAM"), "{cols}: {line}");
+        }
     }
 
     #[test]
@@ -2156,6 +2388,20 @@ mod tests {
         files.key(UP, true, b"");
         assert_eq!(files.key(ENTER, true, b""), Event::Failed(Error::Corrupt));
         assert_eq!(files.viewed(), None);
+    }
+
+    #[test]
+    fn a_named_folder_is_shown_and_another_name_changes_nothing() {
+        let mut files = started();
+        let shown = |files: &Files<'_>| { let mut out = [0; PATH_BYTES]; files.path(&mut out).to_string() };
+        files.go_to("docs");
+        assert_eq!((shown(&files).trim_end_matches('/'), names(&files)), ("docs", vec!["keys.txt".to_string(), "readme.txt".to_string()]));
+        for wrong in ["docs/readme.txt", "nowhere", "docs/nowhere"] {
+            files.go_to(wrong);
+            assert_eq!(shown(&files).trim_end_matches('/'), "docs");
+        }
+        files.go_to("");
+        assert_eq!(shown(&files), "");
     }
 
     #[test]

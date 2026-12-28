@@ -500,6 +500,9 @@ desktop-session-smoke:
 	# Pictures of the desktop, large windows and the calculator (ADR-0444).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_pictures_smoke.py
 	python3 scripts/qemu_desktop_pictures_smoke.py $(OUT)/wolfos-normal.iso
+	# Commands, the magnifier, the screen reader and the keyboard (ADR-0460).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_access_smoke.py
+	python3 scripts/qemu_desktop_access_smoke.py $(OUT)/wolfos-normal.iso
 	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_limine_bios_stages.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py
@@ -603,6 +606,10 @@ wolfaudio-desktop-smoke:
 	$(MAKE) iso FLAVOR=wolfaudio-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_wolfaudio_play_smoke.py
 	python3 scripts/qemu_wolfaudio_play_smoke.py $(OUT)/wolfos-wolfaudio-desktop.iso
+	rustc --edition=2024 -O --crate-type lib --crate-name wolfos_model model/src/lib.rs -o $(OUT)/libwolfos_model.rlib
+	rustc --edition=2024 -O --extern wolfos_model=$(OUT)/libwolfos_model.rlib scripts/speech_pcm.rs -o $(OUT)/speech_pcm
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_speech_smoke.py
+	python3 scripts/qemu_desktop_speech_smoke.py $(OUT)/wolfos-wolfaudio-desktop.iso $(OUT)/speech_pcm
 
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke acpi-s3-smoke
 acpi-poweroff-smoke:
@@ -1568,7 +1575,7 @@ test:
 	$(OUT)/taskbar_tests --skip window_frame::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_settings.rs -o $(OUT)/wolf_settings_tests
 	$(OUT)/wolf_settings_tests
-	rustc --edition=2024 --test kernel/src/launcher.rs -o $(OUT)/launcher_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/launcher.rs -o $(OUT)/launcher_tests
 	$(OUT)/launcher_tests
 	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
 	$(OUT)/wolf_files_tests --skip wolffs::
@@ -1854,6 +1861,8 @@ test:
 	$(OUT)/shared_memory_tests --skip user_heap::
 	rustc --edition=2024 --test kernel/src/wolfir.rs -o $(OUT)/wolfir_tests
 	$(OUT)/wolfir_tests
+	rustc --edition=2024 --test user/sdk/rust/access.rs -o $(OUT)/sdk_access_tests
+	$(OUT)/sdk_access_tests
 	rustc --edition=2024 --test user/sdk/rust/date.rs -o $(OUT)/sdk_date_tests
 	$(OUT)/sdk_date_tests
 	rustc --edition=2024 --test user/sdk/rust/heap.rs -o $(OUT)/sdk_heap_tests
