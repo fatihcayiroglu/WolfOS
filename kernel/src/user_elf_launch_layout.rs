@@ -8,14 +8,27 @@
 //! actual independently linked ELF LOAD pages; two-PT gates lease eight or
 //! nine. The nonallocating frame budget is checked before PMM allocation.
 
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
+use crate::elf64_preflight::LoadSegment;
 use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_END};
 
 /// The fixed three-page plans are for the smokes that still use them.
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub const MAX_LOAD_PAGES: usize = 3;
-/// The bounded launch's own limit (ADR-0355): LOAD pages for the desktop's
-/// programs, still within two page tables of one page directory.
-pub const MAX_BOUNDED_LOAD_PAGES: usize = 62;
+/// The bounded launch's own limit (ADR-0355, ADR-0462): LOAD pages for the
+/// desktop's programs, 2 MiB less two pages, still within two page tables of
+/// one page directory.
+pub const MAX_BOUNDED_LOAD_PAGES: usize = 510;
 pub const MAX_LEAVES: usize = MAX_BOUNDED_LOAD_PAGES + 1;
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(
@@ -50,9 +63,7 @@ pub enum LaunchError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunchLeaf {
     pub virtual_address: u64,
-    /// None is the fresh RW+NX stack; Some(n) indexes the ELF plan PT_LOAD.
-    /// Which of the image's (at most 16) LOAD segments, `None` for the
-    /// stack. A byte, as 63 of these are kept on the kernel's stack.
+    /// Which of the image's LOAD segments, `None` for the fresh RW+NX stack.
     pub source_segment: Option<u8>,
     pub writable: bool,
     pub executable: bool,
@@ -61,12 +72,85 @@ pub struct LaunchLeaf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticLaunchLayout {
     pub image: ImagePlan,
-    pub leaves: [Option<LaunchLeaf>; MAX_LEAVES],
+    /// How many leaves: every LOAD page and the stack.
     pub len: usize,
     pub stack_page: u64,
 }
 
 impl StaticLaunchLayout {
+    /// Leaf `at`: the LOAD pages in the program headers' order, each
+    /// segment's upwards, and the stack last. Worked out from the checked
+    /// segments each time, so that no list of up to `MAX_LEAVES` of them is
+    /// on the kernel's stack (ADR-0462).
+    pub fn leaf(&self, at: usize) -> Option<LaunchLeaf> {
+        let mut before = 0;
+        for (index, segment) in self.image.segments.iter().take(self.image.len).enumerate() {
+            let segment = segment.as_ref()?;
+            let pages = usize::try_from((segment.page_end - segment.page_start) / PAGE_BYTES).ok()?;
+            if at - before < pages {
+                return Some(LaunchLeaf {
+                    virtual_address: segment.page_start + (at - before) as u64 * PAGE_BYTES,
+                    source_segment: Some(u8::try_from(index).ok()?),
+                    writable: segment.writable,
+                    executable: segment.executable,
+                });
+            }
+            before += pages;
+        }
+        (at == before).then_some(LaunchLeaf {
+            virtual_address: self.stack_page,
+            source_segment: None,
+            writable: true,
+            executable: false,
+        })
+    }
+
+    pub fn leaves(&self) -> impl Iterator<Item = LaunchLeaf> + '_ {
+        (0..self.len).map_while(|at| self.leaf(at))
+    }
+
+    /// The leaf that holds `address`, and its place in the order.
+    #[cfg(any(
+        test,
+        wolfos_contract,
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
+    pub fn leaf_at(&self, address: u64) -> Option<(usize, LaunchLeaf)> {
+        let page = address & !(PAGE_BYTES - 1);
+        let mut before = 0;
+        for segment in self.image.segments.iter().take(self.image.len).flatten() {
+            if (segment.page_start..segment.page_end).contains(&page) {
+                let at = before + usize::try_from((page - segment.page_start) / PAGE_BYTES).ok()?;
+                return Some((at, self.leaf(at)?));
+            }
+            before += usize::try_from((segment.page_end - segment.page_start) / PAGE_BYTES).ok()?;
+        }
+        (page == self.stack_page).then_some((before, self.leaf(before)?))
+    }
+
+    /// The segment LOAD page `at` comes from, and the page's address.
+    #[cfg(any(
+        test,
+        wolfos_contract,
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
+    pub fn load(&self, at: usize) -> Option<(&LoadSegment, u64)> {
+        let leaf = self.leaf(at)?;
+        Some((self.image.segments[usize::from(leaf.source_segment?)].as_ref()?, leaf.virtual_address))
+    }
+
     #[cfg(any(
         test,
         wolfos_contract,
@@ -262,7 +346,7 @@ pub fn plan_bounded_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchEr
     let layout = plan_with_table_limit(input, 2, MAX_BOUNDED_LOAD_PAGES)?;
     let mut regions = [None; 2];
     let mut used = 0;
-    for leaf in layout.leaves[..layout.len].iter().flatten() {
+    for leaf in layout.leaves() {
         let region = Some(leaf.virtual_address >> 21);
         if !regions[..used].contains(&region) {
             regions[used] = region;
@@ -314,28 +398,16 @@ fn plan_with_table_limit(input: &[u8], table_limit: usize, page_limit: usize)
     -> Result<StaticLaunchLayout, LaunchError>
 {
     let image = preflight(input).map_err(LaunchError::Elf)?;
-    let mut leaves = [None; MAX_LEAVES];
     let mut count = 0usize;
     let mut highest_end = 0u64;
-
-    for segment_index in 0..image.len {
-        let segment = image.segments[segment_index]
-            .ok_or(LaunchError::TooManyLoadPages)?;
+    for segment in image.segments.iter().take(image.len) {
+        let segment = segment.as_ref().ok_or(LaunchError::TooManyLoadPages)?;
         highest_end = highest_end.max(segment.page_end);
-        let mut va = segment.page_start;
-        while va < segment.page_end {
-            if count == page_limit {
-                return Err(LaunchError::TooManyLoadPages);
-            }
-            leaves[count] = Some(LaunchLeaf {
-                virtual_address: va,
-                source_segment: u8::try_from(segment_index).ok(),
-                writable: segment.writable,
-                executable: segment.executable,
-            });
-            count += 1;
-            va = va.checked_add(PAGE_BYTES).ok_or(LaunchError::TooManyLoadPages)?;
-        }
+        let pages = segment.page_end.checked_sub(segment.page_start)
+            .and_then(|bytes| usize::try_from(bytes / PAGE_BYTES).ok())
+            .ok_or(LaunchError::TooManyLoadPages)?;
+        count = count.checked_add(pages).filter(|&count| count <= page_limit)
+            .ok_or(LaunchError::TooManyLoadPages)?;
     }
     if count == 0 { return Err(LaunchError::TooManyLoadPages); }
     let stack_page = highest_end;
@@ -344,22 +416,15 @@ fn plan_with_table_limit(input: &[u8], table_limit: usize, page_limit: usize)
     if stack_end > USER_END {
         return Err(LaunchError::StackOutOfRange);
     }
-
-    leaves[count] = Some(LaunchLeaf {
-        virtual_address: stack_page,
-        source_segment: None,
-        writable: true,
-        executable: false,
-    });
-    let len = count + 1;
+    let layout = StaticLaunchLayout { image, len: count + 1, stack_page };
     // Both paths must fit one PDPT entry (1 GiB); they differ only in the
     // permitted number of distinct 2-MiB PT regions. The legacy contract
     // preserves its original CrossesPageTable rejection.
-    let first = leaves[0]
+    let first = layout.leaf(0)
         .ok_or(LaunchError::TooManyLoadPages)?.virtual_address;
     let mut regions = [0u64; 2];
     let mut used = 0usize;
-    for leaf in leaves[..len].iter().flatten() {
+    for leaf in layout.leaves() {
         if leaf.virtual_address >> 30 != first >> 30 {
             return Err(if table_limit == 1 {
                 LaunchError::CrossesPageTable
@@ -380,5 +445,5 @@ fn plan_with_table_limit(input: &[u8], table_limit: usize, page_limit: usize)
             used += 1;
         }
     }
-    Ok(StaticLaunchLayout { image, leaves, len, stack_page })
+    Ok(layout)
 }

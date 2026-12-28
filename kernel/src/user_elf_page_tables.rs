@@ -5,15 +5,20 @@
 //! payload bytes and kernel grafts separately before publishing a CR3.
 
 use crate::{
-    elf64_page_image::{materialize_bounded, MaterializeError, PageBacking, PageContents, PAGE_SIZE},
-    elf64_preflight::{LoadSegment, PAGE_BYTES, USER_END},
+    elf64_page_image::{materialize_pages, Backings, MaterializeError, PageBacking, PageContents, PAGE_SIZE},
+    elf64_preflight::{PAGE_BYTES, USER_END},
     user_elf_launch_layout::{
-        BudgetedLaunch, LaunchError, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES, plan_bounded_with_budget,
+        BudgetedLaunch, LaunchError, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES,
+        plan_bounded_with_budget,
     },
 };
 
 pub const ENTRIES: usize = 512;
 const MAX_FRAMES: usize = TWO_PT_TABLE_FRAMES + MAX_LEAVES;
+/// How many LOAD pages a staging report tells of: the first ones. Every byte
+/// of every page is audited against the image afterwards.
+pub const REPORTED: usize = 8;
+pub type StagingReport = [Option<PageContents>; REPORTED];
 const P: u64 = 1;
 const W: u64 = 2;
 const U: u64 = 4;
@@ -55,6 +60,14 @@ impl PageBacking for OwnedLeafPage<'_> {
     fn page_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] { &mut *self.bytes }
 }
 
+/// LOAD pages with the frame each claims to be, found by their place.
+pub trait LeafPages: Backings {
+    fn frame(&self, at: usize) -> u64;
+}
+
+impl LeafPages for [OwnedLeafPage<'_>] {
+    fn frame(&self, at: usize) -> u64 { self[at].physical_frame }
+}
 
 /// Actual distinct caller-owned table buffers, rather than a fictitious
 /// fifth table borrowed from a data page in a six/seven-frame launch.
@@ -68,20 +81,21 @@ pub struct TableBuffers<'a> {
 
 /// Immutable metadata, not an address-space owner or execution authorization.
 /// Private fields prevent callers from changing the ELF-derived leaf recipe.
-pub struct ElfPageTables {
+/// It borrows the lease, so the frames cannot change under it.
+pub struct ElfPageTables<'f> {
     launch: BudgetedLaunch,
     slot: usize,
     base: u64,
     regions: [u64; 2],
     region_count: usize,
-    frames: [u64; MAX_FRAMES],
+    frames: &'f [u64],
 }
 
-impl ElfPageTables {
+impl<'f> ElfPageTables<'f> {
     /// Reparse the immutable ELF and bind its ordered leaves to an exact
     /// physical lease. No caller-chosen VA, flags, table count or padding is
     /// trusted. All unsupported input is rejected before table access.
-    pub fn bind(image: &[u8], slot: usize, frames: &[u64]) -> Result<Self, MappingError> {
+    pub fn bind(image: &[u8], slot: usize, frames: &'f [u64]) -> Result<Self, MappingError> {
         if !(1..256).contains(&slot) {
             return Err(MappingError::InvalidUserSlot);
         }
@@ -113,25 +127,21 @@ impl ElfPageTables {
                 return Err(MappingError::AliasedFrame);
             }
         }
+        Ok(Self::bound(launch, slot, frames))
+    }
+
+    /// The recipe again, of a launch, a slot and a lease `bind` accepted.
+    pub(crate) fn bound(launch: BudgetedLaunch, slot: usize, frames: &'f [u64]) -> Self {
         let mut regions = [0; 2];
         let mut region_count = 0;
-        for leaf in launch.layout.leaves[..launch.layout.len].iter().flatten() {
+        for leaf in launch.layout.leaves() {
             let region = leaf.virtual_address >> 21;
             if !regions[..region_count].contains(&region) {
                 regions[region_count] = region;
                 region_count += 1;
             }
         }
-        let mut owned = [0; MAX_FRAMES];
-        owned[..frames.len()].copy_from_slice(frames);
-        Ok(Self {
-            launch,
-            slot,
-            base,
-            regions,
-            region_count,
-            frames: owned,
-        })
+        Self { launch, slot, base: (slot as u64) << 39, regions, region_count, frames }
     }
 
     pub fn launch(&self) -> &BudgetedLaunch {
@@ -155,47 +165,45 @@ impl ElfPageTables {
     pub fn stage_load_and_stack(
         &self,
         image: &[u8],
-        loads: &mut [OwnedLeafPage<'_>],
+        loads: &mut (impl LeafPages + ?Sized),
         stack: &mut OwnedLeafPage<'_>,
-    ) -> Result<[Option<PageContents>; MAX_BOUNDED_LOAD_PAGES], StageError> {
+    ) -> Result<StagingReport, StageError> {
         let again = plan_bounded_with_budget(image).map_err(StageError::Image)?;
         if again != self.launch {
             return Err(StageError::ChangedImageLayout);
         }
         let count = self.launch.layout.load_pages();
-        if count == 0 || count > MAX_BOUNDED_LOAD_PAGES || loads.len() != count {
+        if count == 0 || count > MAX_BOUNDED_LOAD_PAGES || loads.count() != count {
             return Err(StageError::BackingCount);
         }
         let tables = self.launch.frames.table_frames;
-        for (i, page) in loads.iter().enumerate() {
-            if page.physical_frame != self.frames[tables + i] {
+        for i in 0..count {
+            if loads.frame(i) != self.frames[tables + i] {
                 return Err(StageError::BackingFrameMismatch { index: i });
             }
         }
         if stack.physical_frame != self.frames[tables + count] {
             return Err(StageError::BackingFrameMismatch { index: count });
         }
-        for (i, page) in loads.iter().enumerate() {
-            if page.bytes.iter().any(|byte| *byte != 0) {
+        for i in 0..count {
+            if loads.page_mut(i).iter().any(|byte| *byte != 0) {
                 return Err(StageError::DirtyOwnedPage { index: i });
             }
         }
         if stack.bytes.iter().any(|byte| *byte != 0) {
             return Err(StageError::DirtyOwnedPage { index: count });
         }
-        let first = self.launch.layout.image.segments[0]
-            .as_ref().ok_or(StageError::MissingSource)?;
-        let mut requests: [(&LoadSegment, u64); MAX_BOUNDED_LOAD_PAGES] =
-            [(first, 0); MAX_BOUNDED_LOAD_PAGES];
-        for (i, request) in requests[..count].iter_mut().enumerate() {
-            let leaf = self.launch.layout.leaves[i].ok_or(StageError::MissingSource)?;
-            let source = leaf.source_segment.ok_or(StageError::MissingSource)?;
-            let segment = self.launch.layout.image.segments[usize::from(source)]
-                .as_ref().ok_or(StageError::MissingSource)?;
-            *request = (segment, leaf.virtual_address);
+        if (0..count).any(|at| self.launch.layout.load(at).is_none()) {
+            return Err(StageError::MissingSource);
         }
-        materialize_bounded::<MAX_BOUNDED_LOAD_PAGES>(image, &requests[..count], loads)
-            .map_err(StageError::Materialize)
+        let mut report = [None; REPORTED];
+        materialize_pages(image, count, |at| self.launch.layout.load(at), loads, |at, contents| {
+            if let Some(place) = report.get_mut(at) {
+                *place = Some(contents);
+            }
+        })
+        .map_err(StageError::Materialize)?;
+        Ok(report)
     }
 
     fn check_buffers(&self, tables: &TableBuffers<'_>) -> Result<(), MappingError> {
@@ -219,7 +227,7 @@ impl ElfPageTables {
                 }
             }
             1 => {
-                let first = self.launch.layout.leaves[0].expect("validated nonempty layout");
+                let first = self.launch.layout.leaf(0).expect("validated nonempty layout");
                 if index == ((first.virtual_address >> 30) & 511) as usize {
                     self.frames[2] | parent
                 } else {
@@ -232,14 +240,9 @@ impl ElfPageTables {
                 .map_or(0, |pt| self.frames[3 + pt] | parent),
             _ => {
                 let pt = level - 3;
-                self.launch.layout.leaves[..self.launch.layout.len]
-                    .iter()
+                (pt < self.region_count)
+                    .then(|| self.launch.layout.leaf_at(self.regions[pt] << 21 | (index as u64) << 12))
                     .flatten()
-                    .enumerate()
-                    .find(|(_, leaf)| {
-                        leaf.virtual_address >> 21 == self.regions[pt]
-                            && ((leaf.virtual_address >> 12) & 511) as usize == index
-                    })
                     .map_or(0, |(i, leaf)| {
                         self.frames[self.launch.frames.table_frames + i]
                             | P

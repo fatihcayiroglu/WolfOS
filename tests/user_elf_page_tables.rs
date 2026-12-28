@@ -90,11 +90,7 @@ fn one_recipe_drives_exact_six_seven_eight_and_nine_frame_images() {
             .populate(&mut buffers(&mut bank, tables == 5))
             .unwrap();
         mapper.audit(&buffers(&mut bank, tables == 5)).unwrap();
-        for (i, leaf) in mapper.launch().layout.leaves[..loads + 1]
-            .iter()
-            .flatten()
-            .enumerate()
-        {
+        for (i, leaf) in mapper.launch().layout.leaves().enumerate() {
             let actual = walk(&bank, &owned, (7 << 39) + leaf.virtual_address).unwrap();
             let flags = 1
                 | 4
@@ -118,7 +114,8 @@ fn stack_alone_can_require_the_second_pt() {
     let plan = plan_bounded_with_budget(&elf).unwrap();
     assert_eq!(plan.frames.total_frames, 7);
     assert_eq!(plan.frames.table_frames, 5);
-    let mapper = ElfPageTables::bind(&elf, 1, &frames(7)).unwrap();
+    let owned = frames(7);
+    let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
     let mut bank = [[0; 512]; 5];
     mapper.populate(&mut buffers(&mut bank, true)).unwrap();
     assert_eq!(bank[3][511] & (2 | (1 << 63)), 0); // RX
@@ -186,7 +183,8 @@ fn every_table_leaf_and_cross_leaf_physical_alias_is_rejected() {
 fn wrong_table_bank_shape_never_writes_any_entry() {
     for two in [false, true] {
         let elf = image(0x401000, 1, Some(if two { 0x600000 } else { 0x403000 }));
-        let mapper = ElfPageTables::bind(&elf, 1, &frames(if two { 8 } else { 7 })).unwrap();
+        let owned = frames(if two { 8 } else { 7 });
+        let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
         let mut bank = [[0; 512]; 5];
         assert_eq!(
             mapper.populate(&mut buffers(&mut bank, !two)),
@@ -199,7 +197,8 @@ fn wrong_table_bank_shape_never_writes_any_entry() {
 #[test]
 fn dirty_last_entry_of_any_destination_is_transactionally_rejected() {
     let elf = image(0x401000, 2, Some(0x600000));
-    let mapper = ElfPageTables::bind(&elf, 1, &frames(9)).unwrap();
+    let owned = frames(9);
+    let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
     for table in 0..5 {
         let mut bank = [[0; 512]; 5];
         bank[table][511] = 0x1234005;
@@ -215,7 +214,8 @@ fn dirty_last_entry_of_any_destination_is_transactionally_rejected() {
 #[test]
 fn audit_rejects_permission_escalation_missing_mappings_and_extra_aliases() {
     let elf = image(0x401000, 2, Some(0x600000));
-    let mapper = ElfPageTables::bind(&elf, 1, &frames(9)).unwrap();
+    let owned = frames(9);
+    let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
     let mut good = [[0; 512]; 5];
     mapper.populate(&mut buffers(&mut good, true)).unwrap();
     // RX made writable; stack made executable; parent U removed; extra
@@ -316,7 +316,7 @@ fn the_exact_six_seven_eight_and_nine_frame_recipes_stage_real_elf_bytes() {
                 physical_frame: owned[total - 1],
                 bytes: &mut stack_page,
             };
-            let result = mapper.stage_load_and_stack(&elf, &mut buffers, &mut stack)
+            let result = mapper.stage_load_and_stack(&elf, &mut buffers[..], &mut stack)
                 .expect("the shared page-table budget also drives safe payload staging");
             assert_eq!(result[0].unwrap().copied, 8);
             assert!(result[0].unwrap().executable);
@@ -356,14 +356,14 @@ fn stage_rejects_late_wrong_frame_and_dirty_stack_before_any_payload_write() {
 
         buffers[2].physical_frame = owned[1];
         assert_eq!(
-            mapper.stage_load_and_stack(&elf, &mut buffers, &mut stack),
+            mapper.stage_load_and_stack(&elf, &mut buffers[..], &mut stack),
             Err(StageError::BackingFrameMismatch { index: 2 }),
         );
         buffers[2].physical_frame = owned[7];
 
         stack.bytes[PAGE_SIZE - 1] = 0xa5;
         assert_eq!(
-            mapper.stage_load_and_stack(&elf, &mut buffers, &mut stack),
+            mapper.stage_load_and_stack(&elf, &mut buffers[..], &mut stack),
             Err(StageError::DirtyOwnedPage { index: 3 }),
         );
         assert!(buffers.iter().all(|p| p.bytes.iter().all(|b| *b == 0)));
@@ -372,11 +372,11 @@ fn stage_rejects_late_wrong_frame_and_dirty_stack_before_any_payload_write() {
 
         let changed = image(0x401000, 1, Some(0x600000));
         assert_eq!(
-            mapper.stage_load_and_stack(&changed, &mut buffers, &mut stack),
+            mapper.stage_load_and_stack(&changed, &mut buffers[..], &mut stack),
             Err(StageError::ChangedImageLayout),
         );
         assert_eq!(
-            mapper.stage_load_and_stack(&[0u8; 8], &mut buffers, &mut stack),
+            mapper.stage_load_and_stack(&[0u8; 8], &mut buffers[..], &mut stack),
             Err(StageError::Image(LaunchError::Elf(
                 elf64_preflight::ElfError::Truncated
             ))),
@@ -394,6 +394,7 @@ struct FakePmm {
     released: Vec<u64>,
 }
 impl pmm_frame_batch::FrameSource for FakePmm {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         if self.next == self.fail_after { return None }
         let frame = 0x10000 + 4096 * self.next as u64;
@@ -437,7 +438,7 @@ fn elf_counted_pmm_staging_rolls_back_after_rejected_payload() {
                 bytes: &mut stack_page,
             };
             assert_eq!(
-                mapper.stage_load_and_stack(&elf, &mut buffers, &mut stack),
+                mapper.stage_load_and_stack(&elf, &mut buffers[..], &mut stack),
                 Err(StageError::DirtyOwnedPage { index: count }),
             );
             assert!(buffers.iter().all(|page| page.bytes.iter().all(|b| *b == 0)));

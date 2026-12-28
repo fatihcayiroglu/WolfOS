@@ -87,9 +87,9 @@ fn exact_elf_byte_derived_mapping_includes_separate_stack() {
     let layout = user_vm_two_pt::validate_elf_bindings(&bytes, FRAMES, &PAGES).unwrap();
     assert_eq!(layout.len, 3);
     assert_eq!(layout.stack_page, 0x601000);
-    assert_eq!(layout.leaves[0].unwrap().source_segment, Some(0));
-    assert_eq!(layout.leaves[1].unwrap().source_segment, Some(1));
-    assert_eq!(layout.leaves[2].unwrap().source_segment, None);
+    assert_eq!(layout.leaf(0).unwrap().source_segment, Some(0));
+    assert_eq!(layout.leaf(1).unwrap().source_segment, Some(1));
+    assert_eq!(layout.leaf(2).unwrap().source_segment, None);
     let mut t = bank();
     populate(&mut t, &PAGES).unwrap();
     let [root, pdpt, pd, pt0, pt1] = &t;
@@ -647,7 +647,7 @@ fn common_two_pt_payloads_match_legacy_control_and_pass_independent_admission() 
                 bytes: &mut common_stack,
             };
             mapper
-                .stage_load_and_stack(&elf, &mut buffers, &mut stack)
+                .stage_load_and_stack(&elf, &mut buffers[..], &mut stack)
                 .unwrap()
         };
         let reference_staged = {
@@ -663,7 +663,7 @@ fn common_two_pt_payloads_match_legacy_control_and_pass_independent_admission() 
                 physical_frame: owned[5 + loads],
                 bytes: &mut reference_stack,
             };
-            stage_relocated_two_pt_elf(&elf, 7, FRAMES, &owned[5..], &mut buffers, &mut stack)
+            stage_relocated_two_pt_elf(&elf, 7, FRAMES, &owned[5..], &mut buffers[..], &mut stack)
                 .unwrap()
         };
         // The bounded recipe reports up to MAX_BOUNDED_LOAD_PAGES pages

@@ -29,6 +29,7 @@ impl Source {
     }
 }
 impl FrameSource for Source {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         let mut t = self.trace.borrow_mut();
         t.attempts += 1;
@@ -121,7 +122,7 @@ fn staged<'s, 'i>(tx: Tx<'s, 'i, Reserved>) -> Tx<'s, 'i, PayloadReady> {
         bytes: &mut stack,
     };
     let (tx, report) = tx
-        .stage_payload(&mut loads, &mut stack)
+        .stage_payload(&mut loads[..], &mut stack)
         .unwrap_or_else(|(_, error)| panic!("stage: {error:?}"));
     assert_eq!(loads[0].bytes[0x200], 0xc3);
     assert_eq!(report[0].unwrap().copied, 8);
@@ -347,13 +348,13 @@ fn stage_and_table_errors_return_the_owner_for_retry_without_early_release() {
         bytes: &mut stack_page,
     };
     loads[2].physical_frame = lease[0];
-    let (tx, error) = tx.stage_payload(&mut loads, &mut stack).err().unwrap();
+    let (tx, error) = tx.stage_payload(&mut loads[..], &mut stack).err().unwrap();
     assert_eq!(error, StageError::BackingFrameMismatch { index: 2 });
     assert!(loads.iter().all(|p| p.bytes.iter().all(|b| *b == 0)));
     assert!(trace.borrow().released.is_empty());
     loads[2].physical_frame = lease[7];
     let (tx, _) = tx
-        .stage_payload(&mut loads, &mut stack)
+        .stage_payload(&mut loads[..], &mut stack)
         .unwrap_or_else(|(_, e)| panic!("{e:?}"));
     let mut bank = [[0u64; 512]; 5];
     bank[4][511] = 1;

@@ -51,6 +51,7 @@ static LEFT: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 
 struct PmmFrames;
 impl FrameSource for PmmFrames {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         let first = pmm::allocate_frame()?;
         if first != 0 {

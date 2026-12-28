@@ -10,7 +10,10 @@ use crate::user_vm_layout::{indices, ENTRY_COUNT, NX, PRESENT, USER, WRITABLE};
 use crate::user_vm_multi::UserPage;
 use crate::user_elf_launch_layout::{plan_two_pt_image, LaunchError, StaticLaunchLayout, TWO_PT_TABLE_FRAMES};
 #[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
-use crate::user_elf_launch_layout::MAX_LEAVES;
+use crate::user_elf_launch_layout::MAX_LOAD_PAGES;
+
+/// Every LOAD page `plan_two_pt_image` allows, and the stack.
+const MAX_LEAVES: usize = MAX_LOAD_PAGES + 1;
 
 pub const TABLE_FRAMES: usize = TWO_PT_TABLE_FRAMES;
 pub const MAX_PAGES: usize = 8;
@@ -216,7 +219,7 @@ pub fn validate_elf_bindings(
     if pages.len() != layout.len {
         return Err(TwoPtElfError::MissingOrExtraPage);
     }
-    for leaf in layout.leaves[..layout.len].iter().flatten() {
+    for leaf in layout.leaves() {
         let Some(page) = pages.iter().find(|page|
             page.virtual_address == leaf.virtual_address)
         else { return Err(TwoPtElfError::MissingOrExtraPage) };
@@ -270,7 +273,7 @@ pub fn validate_relocated_elf_bindings(
     if pages.len() != source.len {
         return Err(TwoPtElfError::MissingOrExtraPage);
     }
-    for leaf in source.leaves[..source.len].iter().flatten() {
+    for leaf in source.leaves() {
         let va = base.checked_add(leaf.virtual_address)
             .ok_or(TwoPtElfError::AddressOverflow)?;
         let Some(page) = pages.iter().find(|p| p.virtual_address == va)
@@ -328,8 +331,8 @@ pub fn derive_relocated_elf_pages(
         virtual_address: 0, physical_frame: 0,
         writable: false, executable: false,
     }; MAX_LEAVES];
-    for (i, leaf) in source.leaves[..source.len].iter().enumerate() {
-        let leaf = leaf.ok_or(TwoPtElfError::MissingOrExtraPage)?;
+    for i in 0..source.len {
+        let leaf = source.leaf(i).ok_or(TwoPtElfError::MissingOrExtraPage)?;
         pages[i] = UserPage {
             virtual_address: base.checked_add(leaf.virtual_address)
                 .ok_or(TwoPtElfError::AddressOverflow)?,
