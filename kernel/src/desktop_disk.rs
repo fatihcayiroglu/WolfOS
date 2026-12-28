@@ -313,8 +313,8 @@ pub(crate) fn run(
     }
     let counts = state.queue.counts();
     serial::write_fmt(format_args!(
-        "WOLFOS_DISK_DESKTOP_OK reads={} writes={} flushes={} refused={} cancelled={}\n",
-        counts.reads, counts.writes, counts.flushes, counts.refused, counts.cancelled
+        "WOLFOS_DISK_DESKTOP_OK reads={} writes={} through={} flushes={} refused={} cancelled={}\n",
+        counts.reads, counts.writes, counts.through, counts.flushes, counts.refused, counts.cancelled
     ));
     Ok(())
 }
