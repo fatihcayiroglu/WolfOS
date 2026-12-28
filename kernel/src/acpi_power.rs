@@ -16,6 +16,9 @@ pub const SDT_HEADER_LEN: usize = 36;
 
 /// FADT field offsets (ACPI 6.5 table 5.9).
 const DSDT: usize = 40;
+/// What kind of machine the maker had in mind, one byte.
+#[cfg(any(test, wolfos_desktop))]
+const POWER_PROFILE: usize = 45;
 const SMI_CMD: usize = 48;
 const ACPI_ENABLE: usize = 52;
 const PM1A_CNT_BLK: usize = 64;
@@ -133,6 +136,9 @@ pub enum ResetTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fadt {
     pub revision: u8,
+    /// Preferred_PM_Profile, which chooses the device profile (ADR-0469).
+    #[cfg(any(test, wolfos_desktop))]
+    pub power_profile: u8,
     /// PM1a and PM1b control blocks as I/O ports; PM1b is optional.
     pub pm1a_cnt: u16,
     pub pm1b_cnt: Option<u16>,
@@ -203,6 +209,8 @@ pub fn parse_fadt(table: &[u8]) -> Result<Fadt, PowerError> {
         .filter(|(gas, _)| gas.address != 0);
     Ok(Fadt {
         revision: table[8],
+        #[cfg(any(test, wolfos_desktop))]
+        power_profile: table[POWER_PROFILE],
         pm1a_cnt,
         pm1b_cnt,
         smi_cmd: u32_at(table, SMI_CMD).unwrap(),

@@ -60,6 +60,8 @@ pub struct Boot {
     pub cpus: usize,
     pub pci: crate::pci::PciSummary,
     pub power: Option<acpi_walk::PowerPlan>,
+    /// What kind of machine it is (ADR-0469).
+    pub device: wolfos_model::device_profile::Seen,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
     /// The fonts file the start-up medium brings (ADR-0449).
@@ -1289,6 +1291,7 @@ fn facts(boot: &Boot) -> Facts {
         unix: user_app::wall(),
         // And this.
         zone: 0,
+        device: boot.device,
         power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
     }
 }

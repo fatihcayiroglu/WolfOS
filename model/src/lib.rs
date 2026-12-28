@@ -15,6 +15,7 @@
 // and the event wait gate built on them.
 pub mod access_tree;
 pub mod ati_2d;
+pub mod device_profile;
 pub mod display_features;
 pub mod bmp;
 pub mod deflate;

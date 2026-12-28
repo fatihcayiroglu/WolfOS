@@ -1100,6 +1100,8 @@ mod aml;
 mod pci_osc;
 mod acpi_pm_timer;
 mod acpi_walk;
+#[cfg(wolfos_desktop)]
+mod machine_profile;
 mod ecam_window;
 mod bar_window;
 #[cfg(feature = "qemu-tpm-crb-smoke")]
@@ -1392,6 +1394,12 @@ static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP_REQUEST: MpRequest = MpRequest::new(0);
+
+/// Its entry points are physical addresses in this base revision.
+#[cfg(wolfos_desktop)]
+#[used]
+#[unsafe(link_section = ".requests")]
+static SMBIOS_REQUEST: limine::request::SmbiosRequest = limine::request::SmbiosRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
@@ -2478,7 +2486,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
                 None
             }
         };
+        let points = SMBIOS_REQUEST.response().map_or([0; 2], |found| [found.entry_64 as u64, found.entry_32 as u64]);
+        let device = machine_profile::find(entries, hhdm.offset, points, power.as_ref(), acpi_info);
         let boot = desktop_session::Boot {
+            device,
             entries,
             framebuffer: fb.address().cast::<u8>(),
             width: fb.width,

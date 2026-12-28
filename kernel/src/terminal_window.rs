@@ -764,6 +764,7 @@ pub mod desk {
     use wolfos_model::boot_slots::SlotState;
     use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
+    use wolfos_model::device_profile::Profile;
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
@@ -2225,7 +2226,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2889,6 +2890,7 @@ pub mod desk {
                             let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
                             self.change_setup(Setup { letters: LETTERS[next], ..self.setup })?;
                         }
+                        Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
                         Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
                         Change::Screen(screen, step) => {
                             if let Some(size) = self.infos()[screen].next(step, screen > 0) {
@@ -5543,6 +5545,7 @@ pub mod desk {
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
             self.settings.net = self.network_now();
+            self.settings.device = self.facts.device.decision;
             let window = &mut *self.settings_window;
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
@@ -5746,6 +5749,7 @@ pub mod desk {
                 unix: None,
                 zone: 0,
                 power_plan: true,
+                device: Default::default(),
             }
         }
 

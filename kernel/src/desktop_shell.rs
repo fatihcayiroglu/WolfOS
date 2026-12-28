@@ -25,6 +25,7 @@ use wolfos_model::screen_modes::{self, SCREENS};
 use wolfos_model::screenshot::Shot;
 use wolfos_model::display_features::Features;
 use wolfos_model::wolfgpu_backend::Report;
+use wolfos_model::device_profile::{Profile, Seen};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
@@ -48,7 +49,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
     b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
@@ -106,6 +107,8 @@ pub struct Facts {
     pub sound: bool,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
+    /// What kind of machine the firmware describes (ADR-0469).
+    pub device: Seen,
 }
 
 /// One PCI function, as `devices` shows it.
@@ -371,6 +374,55 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
 fn percent(text: &[u8], sizes: &[u16]) -> Option<u16> {
     let text = core::str::from_utf8(text.strip_suffix(b"%").unwrap_or(text)).ok()?;
     sizes.iter().copied().find(|size| text.parse() == Ok(*size))
+}
+
+/// `device`: what kind of machine this is, and why (ADR-0469); `device
+/// laptop` chooses, and `device auto` leaves it to the firmware again.
+fn device_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("device");
+    let Seen { decision, smbios, acpi } = facts.device;
+    let chosen = match wanted {
+        b"" => facts.setup.device,
+        b"auto" => None,
+        code => match Profile::find(code) {
+            Some(profile) => Some(profile),
+            None => {
+                reply.put(b"device auto");
+                for profile in Profile::all() {
+                    reply.put(b" | ");
+                    reply.put(profile.code().as_bytes());
+                }
+                return reply.put(b"\r\n");
+            }
+        },
+    };
+    if !wanted.is_empty() {
+        reply.action = Action::Setup(Setup { device: chosen, ..facts.setup });
+    }
+    reply.put(b"device: ");
+    reply.put(chosen.unwrap_or(decision.profile).name().as_bytes());
+    reply.put(if chosen.is_some() { b", chosen\r\nfound: " } else { b", found: " });
+    if chosen.is_some() {
+        reply.put(decision.profile.name().as_bytes());
+        reply.put(b", ");
+    }
+    reply.put(decision.source.reason().as_bytes());
+    for (name, value) in [(&b"\r\nmaker: "[..], smbios.maker), (b"\r\nmodel: ", smbios.product)] {
+        if let Some(value) = value {
+            reply.put(name);
+            reply.put(value.as_bytes());
+        }
+    }
+    let said = |found| match found {
+        Some(true) => &b"yes"[..],
+        Some(false) => b"no",
+        None => b"not known",
+    };
+    reply.put(b"\r\nbattery: ");
+    reply.put(said(facts.device.battery()));
+    reply.put(b", lid: ");
+    reply.put(said(acpi.lid));
+    reply.put(b"\r\n");
 }
 
 /// `access`: what makes the desktop easier to see and to use (ADR-0458);
@@ -2773,6 +2825,11 @@ impl Shell {
             {
                 return screens_command(trim(rest), facts, reply);
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"device")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return device_command(trim(rest), facts, reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"access")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
@@ -2840,7 +2897,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (cat docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3020,6 +3077,7 @@ mod tests {
             unix: Some(1_798_398_309),
             zone: 180,
             power_plan: true,
+            device: Seen::default(),
         }
     }
 
@@ -3488,6 +3546,32 @@ mod tests {
             assert_eq!(tab(line).0, line.trim_end_matches('\t'));
         }
         assert_eq!(tab("sett\t").0, "settings");
+    }
+
+    #[test]
+    fn the_kind_of_machine_is_told_and_chosen() {
+        use wolfos_model::device_profile::{Acpi, Decision, Smbios, Source};
+        let mut shell = Shell::new();
+        let device = Seen {
+            decision: Decision { profile: Profile::Laptop, source: Source::Chassis },
+            smbios: Smbios { chassis: 10, maker: Some("Wolf Works"), product: Some("Howl 14"), ..Smbios::default() },
+            acpi: Acpi { power_profile: 2, battery: Some(true), lid: None },
+        };
+        let mut ask = |line: &[u8], setup| {
+            let reply = shell.input(line, || Facts { device, setup, ..facts() });
+            (reply.action, text(&reply).to_string())
+        };
+        let (action, shown) = ask(b"device\r", Setup::PLAIN);
+        assert!(action == Action::None && shown.contains("device: Laptop, found: the SMBIOS chassis type\r\nmaker: Wolf Works\r\nmodel: Howl 14\r\nbattery: yes, lid: not known\r\n"), "{shown}");
+        let tablet = Setup { device: Some(Profile::Tablet), ..Setup::PLAIN };
+        let (action, shown) = ask(b" device tablet \r", Setup::PLAIN);
+        assert!(action == Action::Setup(tablet) && shown.contains("device: Tablet, chosen\r\nfound: Laptop, the SMBIOS chassis type\r\n"), "{shown}");
+        assert_eq!(ask(b"device auto\r", tablet).0, Action::Setup(Setup::PLAIN));
+        let (action, shown) = ask(b"device toaster\r", tablet);
+        assert!(action == Action::None && shown.contains("device auto | desktop | laptop | tablet | 2in1 | minipc | workstation | server | virtual\r\n"), "{shown}");
+        let mut none = Reply::new();
+        device_command(b"", facts(), &mut none);
+        assert_eq!(text(&none), "device: Desktop, found: the firmware does not say\r\nbattery: not known, lid: not known\r\n");
     }
 
     #[test]
