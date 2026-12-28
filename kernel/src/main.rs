@@ -541,6 +541,13 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     nvme_translated
 ))]
 mod nvme_driver_smoke;
+// How long the NVMe and AHCI drivers wait for a disk.
+#[cfg(any(
+    feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke",
+    feature = "nvme-wolffs-smoke", feature = "nvme-fault-smoke", nvme_translated,
+    feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated, feature = "ahci-fault-smoke"
+))]
+mod patience;
 #[cfg(any(
     feature = "nvme-driver-smoke",
     feature = "nvme-msix-ap-smoke",

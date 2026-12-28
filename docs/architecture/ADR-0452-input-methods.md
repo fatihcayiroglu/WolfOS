@@ -28,7 +28,8 @@ Chinese, Japanese and Korean have more characters than keys.
 Host tests write words and sentences of each language, 18,000 random keys
 keep the method whole, and a desk with the real word file is driven by keys
 and pointer. In QEMU 你好, 日本語を話す and 한글 were written in WolfTerminal
-from the CD. A damaged word file gives wrong words at worst, never a panic.
+from the CD; `qemu_desktop_writing_smoke.py` writes them, привет and مرحبا as
+file names and in WolfEditor, and reads the disk. A damaged word file gives wrong words at worst, never a panic.
 
 ## Limits
 

@@ -53,6 +53,7 @@ use crate::nvme_layout::{
 };
 #[cfg(any(test, feature = "nvme-driver-smoke", all(nvme_translated, not(nvme_desktop))))]
 use crate::nvme_layout::ControllerIdentity;
+use crate::patience::Patience;
 use crate::pci::{PciAddress, config_read_u32};
 #[cfg(any(
     test,
@@ -197,7 +198,8 @@ impl Regs {
 /// Wait for `done` on CSTS; None if the controller reports a fatal status
 /// first or the wait runs out.
 pub(crate) fn wait_status(done: impl Fn(u32) -> bool) -> Option<u32> {
-    for _ in 0..WAIT_SPINS / 64 {
+    let mut patience = Patience::new(WAIT_SPINS / 64);
+    while patience.more() {
         let csts = Regs::csts();
         if done(csts) {
             return Some(csts);
@@ -316,7 +318,8 @@ impl Queue {
     /// Wait for the next completion and hand its slot back.
     pub(crate) fn reap(&mut self, regs: Regs) -> Result<Completion, &'static str> {
         let entry = self.cq + u64::from(self.pair.cq_head) * layout::CQ_ENTRY_BYTES as u64;
-        for spin in 0..WAIT_SPINS {
+        let (mut patience, mut spin) = (Patience::new(WAIT_SPINS), 0u64);
+        while patience.more() {
             // SAFETY: the entry is inside the completion frame.
             let dw3 = unsafe { ((entry + 12) as *const u32).read_volatile() };
             if self.pair.is_new(dw3 & (1 << 16) != 0) {
@@ -342,6 +345,7 @@ impl Queue {
             if spin % FATAL_CHECK_EVERY == 0 && layout::fatal(Regs::csts()) {
                 return Err("controller_fatal_status");
             }
+            spin += 1;
             core::hint::spin_loop();
         }
         Err("command_timeout")

@@ -212,6 +212,11 @@ pub fn may_join(ch: char) -> bool {
     ch >= '\u{300}' && run(&tables::GRAPHEME, ch) != 0
 }
 
+/// Whether Unicode has a character there, and not for private use.
+pub fn assigned(ch: char) -> bool {
+    run(&tables::ASSIGNED, ch) != 0
+}
+
 /// Whether a character is a mark, which belongs to the one before it.
 pub fn is_mark(ch: char) -> bool {
     ch >= '\u{300}' && run(&tables::MARK, ch) != 0
@@ -363,7 +368,7 @@ pub fn may_name(name: &str) -> bool {
     let mut room = [0; 4 * SEGMENT];
     !name.contains('/')
         && !name.chars().next().is_none_or(|ch| is_mark(ch) || matches!(ch, '\u{200c}' | '\u{200d}'))
-        && name.chars().all(|ch| ch != '\u{fffd}' && !acts(ch) && run(&tables::ASSIGNED, ch) != 0)
+        && name.chars().all(|ch| ch != '\u{fffd}' && !acts(ch) && assigned(ch))
         && nfc(name, &mut room) == Some(name)
 }
 

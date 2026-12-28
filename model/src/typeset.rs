@@ -649,6 +649,55 @@ mod tests {
     }
 
     #[test]
+    fn whole_blocks_of_letters_have_a_glyph() {
+        use crate::unicode_text::{acts, assigned};
+        let setter = setter();
+        // As the fonts have them, whatever else they lack.
+        for (first, last) in [
+            (0x21, 0x36f), (0x391, 0x3e1), (0x400, 0x52f), (0x530, 0x58f), (0x900, 0xaff), (0xb80, 0xbff), (0xd00, 0xd7f), (0xe00, 0xe7f), (0x10a0, 0x139f),
+            (0x1c80, 0x1cbf), (0x1d00, 0x1dbf), (0x1e00, 0x1fff), (0x2100, 0x22ff), (0x2460, 0x24ff), (0x25a0, 0x26ff), (0x27c0, 0x2bff),
+            (0x2e80, 0x2fdf), (0x3041, 0x312f), (0x3131, 0x31bb), (0x31f0, 0x32ff), (0xab30, 0xab6f), (0xac00, 0xd7a3), (0xfe10, 0xfe19),
+            (0xfe20, 0xfe6f), (0xff01, 0xffee),
+        ] {
+            for ch in (first..=last).filter_map(char::from_u32).filter(|&ch| assigned(ch) && !acts(ch) && ch != '\u{a0}' && ch != '\u{ad}') {
+                assert!(setter.has(ch), "U+{:04X}", ch as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn text_in_damaged_fonts_is_drawn_somehow_in_little_time() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as usize % n };
+        let mut setter = Box::new(Typesetter::new());
+        // The fonts before the large ones, with their layout tables.
+        let end = 700_000;
+        let (mut loaded, mut slowest) = (0, std::time::Duration::ZERO);
+        for round in 0..60 {
+            let mut file = FILE[..end].to_vec();
+            for _ in 0..[20, 400, 4000][round % 3] {
+                let at = random(end);
+                file[at] = random(256) as u8;
+            }
+            loaded += setter.load(file.leak());
+            let texts: Vec<String> = SAMPLE.iter().map(|text| {
+                let mut chars: Vec<char> = text.chars().collect();
+                for _ in 0..6 {
+                    let (at, block) = (random(chars.len()), [0x300, 0x5d0, 0x620, 0x900, 0xb80, 0xe00][random(6)]);
+                    chars.insert(at, char::from_u32((block + random(0x80)) as u32).unwrap());
+                }
+                chars.into_iter().collect()
+            }).collect();
+            let began = std::time::Instant::now();
+            lines(&mut setter, &texts.iter().map(String::as_str).collect::<Vec<_>>(), [75, 100, 200, 400][round % 4], 80, (1024, 64));
+            slowest = slowest.max(began.elapsed());
+        }
+        assert!(loaded > 200, "{loaded}");
+        println!("slowest: {slowest:?}");
+        assert!(slowest < std::time::Duration::from_secs(5), "{slowest:?}");
+    }
+
+    #[test]
     fn without_fonts_and_past_the_end_nothing_breaks() {
         let mut bare = Box::new(Typesetter::new());
         assert!(!bare.has('漢') && !bare.has('a'));

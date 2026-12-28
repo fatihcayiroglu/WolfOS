@@ -480,6 +480,9 @@ desktop-session-smoke:
 	# A 4 MiB file and more than 128 entries on a disk (ADR-0440).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_storage_smoke.py
 	python3 scripts/qemu_desktop_storage_smoke.py $(OUT)/wolfos-normal.iso
+	# Input methods and layouts, read back from the disk (ADR-0452).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_writing_smoke.py
+	python3 scripts/qemu_desktop_writing_smoke.py $(OUT)/wolfos-normal.iso
 	# Pictures of the desktop, large windows and the calculator (ADR-0444).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_pictures_smoke.py
 	python3 scripts/qemu_desktop_pictures_smoke.py $(OUT)/wolfos-normal.iso
@@ -1564,6 +1567,8 @@ test:
 	$(OUT)/smp_balance_tests
 	rustc --edition=2024 --test kernel/src/ata_pio.rs -o $(OUT)/ata_pio_tests
 	$(OUT)/ata_pio_tests
+	rustc --edition=2024 --test kernel/src/patience.rs -o $(OUT)/patience_tests
+	$(OUT)/patience_tests
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_cursor.rs -o $(OUT)/desktop_cursor_tests
 	$(OUT)/desktop_cursor_tests
 	rustc --edition=2024 --test kernel/src/ps2_mouse.rs -o $(OUT)/ps2_mouse_tests

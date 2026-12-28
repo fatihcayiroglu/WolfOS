@@ -38,6 +38,7 @@ use limine::memmap::Entry;
 use crate::ahci_layout::{self as layout, Capabilities, Identity};
 #[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
+use crate::patience::Patience;
 use crate::pci::{PciAddress, config_read_u32};
 #[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 use crate::pci::{self, config_snapshot};
@@ -105,7 +106,8 @@ fn write32(offset: usize, value: u32) {
 /// Wait until `done` holds for the register at `offset`; its last value.
 fn wait(offset: usize, done: impl Fn(u32) -> bool) -> Result<u32, u32> {
     let mut value = read32(offset);
-    for _ in 0..WAIT_SPINS / 64 {
+    let mut patience = Patience::new(WAIT_SPINS / 64);
+    while patience.more() {
         if done(value) {
             return Ok(value);
         }
@@ -219,7 +221,8 @@ impl Port<'_> {
         let ci = self.register(layout::PX_CI);
         let is = self.register(layout::PX_IS);
         let mut done = false;
-        for _ in 0..WAIT_SPINS / 64 {
+        let mut patience = Patience::new(WAIT_SPINS / 64);
+        while patience.more() {
             if read32(is) & layout::IS_FATAL != 0 {
                 break;
             }
