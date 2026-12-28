@@ -943,6 +943,22 @@ impl<'a> Files<'a> {
         self.prompt.is_some()
     }
 
+    /// Go `lines` on in the file shown or the list, back with less than none.
+    /// Unlike the arrow keys it stops at a list's ends.
+    pub fn scroll(&mut self, lines: i32) {
+        if self.asking() {
+            return;
+        }
+        if self.viewing.is_some() {
+            for _ in 0..lines.unsigned_abs() {
+                let _ = self.key(if lines < 0 { UP } else { DOWN }, true, b"");
+            }
+        } else if self.volume.is_some() {
+            let last = self.listing().len.saturating_sub(1);
+            self.selected = self.selected.saturating_add_signed(lines as isize).min(last);
+        }
+    }
+
     /// What was copied from the prompt since this was asked last, for the
     /// clipboard.
     pub fn take_copied(&mut self) -> Option<Line<NAME_BYTES>> {

@@ -92,6 +92,21 @@ def windows(guest):
     return data[STATUS * width * 3:]
 
 
+def changed(guest, before):
+    """What the screen shows once it is no longer `before`, all of it: a
+    large picture appears strip by strip, and is there when three captures
+    in a row are the same."""
+    deadline = time.monotonic() + 60
+    last, same = before, 0
+    while same < 2:
+        if time.monotonic() > deadline:
+            raise ValueError("the picture didn't change, or never came to rest")
+        now = windows(guest)
+        same = same + 1 if now == last and now != before else 0
+        last = now
+    return last
+
+
 def corner(guest):
     for _ in range(20):
         guest.move(-100, -100)
@@ -209,6 +224,22 @@ def run(iso, work):
         shown(guest, canvas, [crop(big, (LARGE[0] - ROOM[0]) // 2 + 64, (LARGE[1] - ROOM[1]) // 2, *ROOM)], 0, top=0)
         guest.press("0")
         shown(guest, canvas, [small, middle], 0, top=0)
+        # The wheel over the picture does what its keys do. The pointer, which
+        # is in the pictures compared, waits over it.
+        for _ in range(8):
+            guest.move(100, 50)
+        fits = windows(guest)
+        guest.press("equal")
+        larger = changed(guest, fits)
+        guest.press("0")
+        changed(guest, larger)
+        guest.wheel(-1)
+        if changed(guest, fits) != larger:
+            raise ValueError("the wheel should show the picture as large as the key does")
+        guest.wheel(1)
+        if changed(guest, larger) != fits:
+            raise ValueError("the wheel should show the picture whole again")
+        print("PASS: the wheel makes the picture under the pointer larger, and smaller again")
         start = guest.mark()
         guest.press("q")
         ended(guest, "view", 0, start)

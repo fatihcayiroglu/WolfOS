@@ -1301,7 +1301,7 @@ fn unavailable(reason: &str) -> ! {
 
 /// Whether to look for the mouse: the firmware's word on the 8042 when its
 /// FADT carries the flag, else a bounded probe.
-fn mouse(boot: &Boot) -> Result<(), &'static str> {
+fn mouse(boot: &Boot) -> Result<bool, &'static str> {
     if boot.power.as_ref().and_then(|plan| plan.fadt.i8042()) == Some(false) {
         return Err("no_8042");
     }
@@ -1713,7 +1713,8 @@ fn desktop(
     x86_64::instructions::interrupts::disable();
     let found = mouse(&boot);
     match found {
-        Ok(()) => {
+        Ok(wheel) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_DEVICE wheel={}\n", u8::from(wheel)));
             user_app::start_clock();
             ps2_irq::start_with_aux();
         }
@@ -1765,7 +1766,7 @@ fn desktop(
     // From when on this kernel has shown that it works.
     let proven = user_app::ticks() + PROVEN_TICKS;
     let mut set1 = Set1::new();
-    let mut packets = ps2_mouse::Packets::new();
+    let mut packets = if found == Ok(true) { ps2_mouse::Packets::with_wheel() } else { ps2_mouse::Packets::new() };
     let mut held = 0u8;
     let mut keyboard = true;
     let mut pointer = shown.arrow;
@@ -1848,6 +1849,9 @@ fn desktop(
             }
             Input::Mouse(byte) => {
                 let Some(motion) = packets.feed(byte) else { continue };
+                if let Err(error) = desk.wheel(motion.wheel) {
+                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=wheel reason={error}\n"));
+                }
                 match desk.pointer(motion.dx, motion.dy, motion.buttons, &mut held, &mut shown) {
                     Ok(_) => {
                         // Restart or Power off chosen in the launcher.

@@ -52,6 +52,7 @@ pub const CLOSE: u8 = 4;
 pub const RESIZE: u8 = 5;
 pub const FOCUS: u8 = 6;
 pub const SCALE: u8 = 7;
+pub const WHEEL: u8 = 8;
 
 /// One input event as a program reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,6 +78,13 @@ impl Event {
 
     pub fn button(x: i32, y: i32, button: u8, down: bool, buttons: u8) -> Self {
         Self::at(BUTTON, x, y, buttons, button, down)
+    }
+
+    /// `dy` steps of the wheel over the window, positive towards the user.
+    pub fn wheel(x: i32, y: i32, dy: i32, buttons: u8) -> Self {
+        let mut event = Self::at(WHEEL, x, y, buttons, 0, false);
+        event.bytes[2..4].copy_from_slice(&(dy.clamp(-127, 127) as i16).to_le_bytes());
+        event
     }
 
     fn at(kind: u8, x: i32, y: i32, buttons: u8, button: u8, down: bool) -> Self {

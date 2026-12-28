@@ -1150,6 +1150,9 @@ pub mod desk {
 
     /// Ticks for which a program's answer to a key or a click is waited for.
     const LISTEN_TICKS: u64 = 200;
+    /// Lines a step of the wheel goes on, and the steps taken from one report.
+    const WHEEL_LINES: u32 = 3;
+    const WHEEL_MOST: u32 = 8;
 
     /// The row of a window's grid with a part in inverse video, its chosen
     /// entry, if there is one.
@@ -2681,6 +2684,9 @@ pub mod desk {
             if usage == LEFT_ALT || usage == RIGHT_ALT {
                 self.alt = down;
             }
+            if usage >= u16::from(FIRST_MODIFIER) && !down {
+                self.let_go(usage);
+            }
             if usage == LEFT_SHIFT || usage == RIGHT_SHIFT {
                 self.shift = down;
             }
@@ -3196,8 +3202,7 @@ pub mod desk {
         }
 
         /// Alt-Tab: focus and raise the shown application after the
-        /// focused one, with Shift the one before it. The window left behind
-        /// hears Alt go up, so it doesn't stay held.
+        /// focused one, with Shift the one before it.
         fn switch(&mut self, back: bool) -> Result<(), DeskError> {
             let current = self.focused().and_then(app_of);
             let start = current.map_or(APPS.len() - 1, slot);
@@ -3207,20 +3212,21 @@ pub mod desk {
             let Some(next) = next else {
                 return Ok(());
             };
-            if let Some(app) = current {
-                for alt in [LEFT_ALT, RIGHT_ALT] {
-                    let up = Delivery::Key { id: app, code: u32::from(alt), down: false };
-                    match app {
-                        MONITOR_ID => drop(self.monitor.deliver(up)),
-                        SETTINGS_ID => drop(self.settings_window.deliver(up)),
-                        FILES_ID => drop(self.files_window.deliver(up)),
-                        EDITOR_ID => drop(self.editor_window.deliver(up)),
-                        _ if program(app).is_some() => drop(self.program_keys.key(alt, false)),
-                        _ => drop(self.term.deliver(up)),
-                    }
-                }
-            }
             self.focus_app(next)
+        }
+
+        /// A modifier went up. The window that saw it go down may have lost
+        /// the focus since, to a key or to the mouse, so every one hears it:
+        /// in none does it stay held.
+        fn let_go(&mut self, modifier: u16) {
+            let up = |id| Delivery::Key { id, code: u32::from(modifier), down: false };
+            let _ = self.term.deliver(up(TERMINAL_ID));
+            let _ = self.monitor.deliver(up(MONITOR_ID));
+            let _ = self.settings_window.deliver(up(SETTINGS_ID));
+            let _ = self.files_window.deliver(up(FILES_ID));
+            let _ = self.editor_window.deliver(up(EDITOR_ID));
+            let _ = self.launcher_window.deliver(up(LAUNCHER_ID));
+            let _ = self.program_keys.key(modifier, false);
         }
 
         fn focus_app(&mut self, app: u32) -> Result<(), DeskError> {
@@ -4560,6 +4566,46 @@ pub mod desk {
             }
             self.after()?;
             self.compose(screen)
+        }
+
+        /// Steps of the wheel, positive towards the user, for the window
+        /// under the pointer; the focus stays where it is. The desktop's own
+        /// windows go on as with the arrow keys, and a program is told. What
+        /// changed is shown with the pointer movement that comes with it.
+        pub fn wheel(&mut self, dy: i32) -> Result<(), DeskError> {
+            if self.trying.is_some() || self.drag.is_some() {
+                return Ok(());
+            }
+            let Some(Delivery::Wheel { id, x, y, dy }) = self.router.handle(&mut self.desktop, Event::Wheel { dy })? else {
+                return Ok(());
+            };
+            self.gui_tap = false;
+            if let Some(slot) = program(id) {
+                self.windows.push(slot, app_windows::Event::wheel(x, y, dy, 0));
+                return Ok(());
+            }
+            let usage = if dy < 0 { UP } else { DOWN };
+            let steps = dy.unsigned_abs().min(WHEEL_MOST);
+            match id {
+                FILES_ID => {
+                    self.files.scroll((steps * WHEEL_LINES) as i32 * dy.signum());
+                    self.show_files()?;
+                }
+                EDITOR_ID => {
+                    for _ in 0..steps * WHEEL_LINES {
+                        let _ = self.editor.input(if dy < 0 { b"\x1b[A" } else { b"\x1b[B" });
+                    }
+                    self.show_editor()?;
+                }
+                SETTINGS_ID => {
+                    for _ in 0..steps {
+                        let _ = self.settings.key(usage, true, self.speed, self.audio, self.setup.ease);
+                    }
+                    self.show_settings()?;
+                }
+                _ => {}
+            }
+            Ok(())
         }
 
         /// The menu's entry under the pointer is the chosen one.
@@ -6153,6 +6199,79 @@ pub mod desk {
                 let (x, y, w, h) = desk.window(id).unwrap();
                 assert!(x >= 0 && y >= 0 && x as u32 + w <= 640 && y as u32 + h <= 480, "{id}");
             }
+        }
+
+        #[test]
+        fn a_modifier_let_go_elsewhere_is_held_nowhere() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            // Alt+Shift+Tab away, both let go there, and back.
+            for (usage, down) in [(LEFT_ALT, true), (LEFT_SHIFT, true), (TAB, true), (TAB, false), (LEFT_SHIFT, false), (LEFT_ALT, false)] {
+                desk.key(usage, down, facts, &mut b.screen).unwrap();
+            }
+            assert_ne!(desk.focused(), Some(TERMINAL_ID));
+            desk.focus_app(TERMINAL_ID).unwrap();
+            say(&mut desk, b"ab", &mut b.screen);
+            // Another window is chosen with the mouse while Ctrl is down.
+            desk.open_app(App::Settings).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            desk.key(LEFT_CTRL, true, facts, &mut b.screen).unwrap();
+            desk.focus_app(SETTINGS_ID).unwrap();
+            desk.key(LEFT_CTRL, false, facts, &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            say(&mut desk, b"c", &mut b.screen);
+            let (row, _) = desk.term.terminal().cursor();
+            let line = latin5(&desk.term.terminal().row_text(row));
+            assert!(line.ends_with("$ abc"), "{line}");
+        }
+
+        #[test]
+        fn the_wheel_moves_what_is_under_the_pointer_and_not_the_focus() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for app in [App::Settings, App::Files, App::Editor] {
+                desk.open_app(app).unwrap();
+            }
+            for _ in 0..9 {
+                let _ = desk.editor.input(b"\r");
+            }
+            let mut held = 0;
+            for app in [SETTINGS_ID, FILES_ID, EDITOR_ID] {
+                desk.focus_app(app).unwrap();
+                // The keyboard is with another window, which may cover a part.
+                desk.focus_app(MONITOR_ID).unwrap();
+                let (x, y, w, h) = desk.window(app).unwrap();
+                let (px, py) = desk.pointer_at();
+                let mut seen = (0..w as i32 * h as i32).map(|n| (x + n % w as i32, y + n / w as i32));
+                let at = seen.find(|&(x, y)| desk.desktop.hit(x, y) == Some(app)).unwrap();
+                let to = (at.0 - px, at.1 - py);
+                desk.speed = 1;
+                desk.pointer(to.0, to.1, 0, &mut held, &mut b.screen).unwrap();
+                let text = |desk: &Desk<'_>| -> Vec<String> {
+                    let (settings, files, editor) = (desk.settings_window.terminal(), desk.files_window.terminal(), desk.editor_window.terminal());
+                    match app {
+                        SETTINGS_ID => (0..settings.size().1).map(|row| latin5(&settings.row_text(row))).collect(),
+                        FILES_ID => (0..files.size().1).map(|row| latin5(&files.row_text(row))).collect(),
+                        _ => (0..editor.size().1).map(|row| latin5(&editor.row_text(row))).collect(),
+                    }
+                };
+                let before = text(&desk);
+                desk.wheel(-1).unwrap();
+                desk.wheel(1).unwrap();
+                desk.wheel(1).unwrap();
+                assert_eq!(desk.focused(), Some(MONITOR_ID));
+                if app != EDITOR_ID {
+                    assert_ne!(text(&desk), before, "{app}");
+                }
+                desk.wheel(0).unwrap();
+            }
+            // Three lines up from the last of ten.
+            desk.wheel(-1).unwrap();
+            let _ = desk.editor.input(b"x");
+            assert_eq!(desk.editor.text(), b"\n\n\n\n\n\nx\n\n\n");
         }
 
         #[test]
