@@ -3,6 +3,9 @@
 //! restarts it. It opens from the Wolf button or a tap of Left GUI. Pure:
 //! no devices, no allocation; the desk draws `text` into a terminal window.
 
+use wolfos_model::icons::Icon;
+use wolfos_model::paint::Painter;
+
 /// What an entry does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -27,6 +30,27 @@ pub const ENTRIES: [(&[u8], Entry); 7] = [
 pub const ROWS: usize = 1 + ENTRIES.len();
 /// Columns the menu takes.
 pub const COLS: usize = 22;
+
+/// Columns before a label: the mark of the chosen one, and its sign.
+const INDENT: usize = 5;
+
+/// Draw the entries' signs over the menu's text, in the window and at the
+/// zoom that was painted with; `chosen` is the entry in inverse video.
+pub fn paint_icons(painter: &mut Painter<'_, '_>, chosen: usize) {
+    for (index, (_, entry)) in ENTRIES.iter().enumerate() {
+        let icon = match entry {
+            Entry::App(0) => Icon::Terminal,
+            Entry::App(1) => Icon::Monitor,
+            Entry::App(2) => Icon::Settings,
+            Entry::App(3) => Icon::Files,
+            Entry::App(4) => Icon::Editor,
+            Entry::App(_) => Icon::Program,
+            Entry::Restart => Icon::Restart,
+            Entry::PowerOff => Icon::Power,
+        };
+        icon.paint(painter, 3 * 6, (1 + index as i32) * 10 + 1, if index == chosen { 0xff00_0000 } else { 0xffaa_aaaa });
+    }
+}
 
 /// What a key did to the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,9 +81,18 @@ impl Menu {
         Self { selected: 0 }
     }
 
-    #[cfg(test)]
-    pub const fn selected(&self) -> usize {
+    /// The chosen entry's place.
+    pub const fn chosen(&self) -> usize {
         self.selected
+    }
+
+    /// The pointer is on row `row`: the entry there is the chosen one.
+    /// Whether it was not before.
+    pub fn point(&mut self, row: usize) -> bool {
+        match row.checked_sub(1).filter(|&entry| entry < ENTRIES.len()) {
+            Some(entry) => core::mem::replace(&mut self.selected, entry) != entry,
+            None => false,
+        }
     }
 
     /// One press or release of a HID usage. Up and Down move the selection
@@ -105,16 +138,16 @@ impl Menu {
             n += bytes.len();
             Some(())
         };
-        put(b"\x1b[H\x1b[2J\x1b[1m Wolf\x1b[m")?;
+        put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m Wolf\x1b[m")?;
         for (index, (label, _)) in ENTRIES.iter().enumerate() {
             put(b"\r\n")?;
             if index == self.selected {
-                put(b"\x1b[7m > ")?;
+                put(b"\x1b[7m >   ")?;
             } else {
-                put(b"   ")?;
+                put(b"     ")?;
             }
             put(label)?;
-            for _ in label.len() + 3..COLS {
+            for _ in label.len() + INDENT..COLS {
                 put(b" ")?;
             }
             put(b"\x1b[m")?;
@@ -132,16 +165,16 @@ mod tests {
         let mut menu = Menu::new();
         assert_eq!(menu.key(DOWN, false), Choice::None);
         assert_eq!(menu.key(UP, true), Choice::Moved);
-        assert_eq!(menu.selected(), ENTRIES.len() - 1);
+        assert_eq!(menu.chosen(), ENTRIES.len() - 1);
         assert_eq!(menu.key(ENTER, true), Choice::Chosen(Entry::PowerOff));
         assert_eq!(menu.key(DOWN, true), Choice::Moved);
-        assert_eq!(menu.selected(), 0);
+        assert_eq!(menu.chosen(), 0);
         menu.key(DOWN, true);
         menu.key(DOWN, true);
         assert_eq!(menu.key(KEYPAD_ENTER, true), Choice::Chosen(Entry::App(2)));
         assert_eq!(menu.key(ESCAPE, true), Choice::Dismissed);
         assert_eq!(menu.key(0x04, true), Choice::None);
-        assert_eq!(menu.selected(), 2);
+        assert_eq!(menu.chosen(), 2);
     }
 
     #[test]
@@ -151,10 +184,13 @@ mod tests {
         assert_eq!(menu.click(4), Choice::Chosen(Entry::App(3)));
         assert_eq!(menu.click(5), Choice::Chosen(Entry::App(4)));
         assert_eq!(menu.click(6), Choice::Chosen(Entry::Restart));
-        assert_eq!(menu.selected(), 5);
+        assert_eq!(menu.chosen(), 5);
         assert_eq!(menu.click(ROWS), Choice::None);
-        assert_eq!(menu.selected(), 5);
+        assert_eq!(menu.chosen(), 5);
         assert_eq!(menu.click(1), Choice::Chosen(Entry::App(0)));
+        // The pointer alone only marks an entry.
+        assert!(menu.point(3) && !menu.point(3) && !menu.point(0) && !menu.point(ROWS));
+        assert_eq!(menu.chosen(), 2);
     }
 
     #[test]
@@ -164,11 +200,11 @@ mod tests {
         let mut out = [0u8; 256];
         let n = menu.text(&mut out).unwrap();
         let text = core::str::from_utf8(&out[..n]).unwrap();
-        assert!(text.starts_with("\x1b[H\x1b[2J"));
-        assert!(text.contains("\x1b[7m > WolfMonitor"));
-        assert!(text.contains("   WolfTerminal"));
+        assert!(text.starts_with("\x1b[?25l\x1b[H\x1b[2J"));
+        assert!(text.contains("\x1b[7m >   WolfMonitor"));
+        assert!(text.contains("     WolfTerminal"));
         assert_eq!(text.matches("\r\n").count(), ENTRIES.len());
-        assert!(ENTRIES.iter().all(|(label, _)| label.len() + 3 <= COLS));
+        assert!(ENTRIES.iter().all(|(label, _)| label.len() + INDENT <= COLS));
         // Too small a buffer is refused, not cut.
         assert_eq!(menu.text(&mut out[..n - 1]), None);
         // Every entry is reachable and distinct.

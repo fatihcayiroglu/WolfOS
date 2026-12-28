@@ -370,6 +370,62 @@ mod tests {
     fn pcm(value: i16, frames: usize) -> Vec<u8> { value.to_le_bytes().repeat(frames * 2) }
     macro_rules! mixer { ($q:ident, $d:ident) => { Mixer { queues: &mut $q, device: &mut $d } } }
 
+    /// The desktop's voice (ADR-0460) through the same queues as programs.
+    #[test]
+    fn the_voice_is_heard_whole_waits_little_and_stops_at_once() {
+        use crate::audio_service::{Controls, Service, VOICE_BLOCK};
+        let (mut q, mut d) = (Queues::new(), device());
+        let mut service = Service::<4>::new();
+        let plain = [Controls::new(); 2];
+        let mut told = 0i16;
+        let mut source = |pcm: &mut [u8; VOICE_BLOCK]| {
+            told += 1;
+            pcm.copy_from_slice(&super::tests::pcm(told, VOICE_BLOCK / 4));
+            told <= 20
+        };
+        // Every program's stream is in use: it has its own.
+        for s in 0..audio_service_programs() {
+            mixer!(q, d).open(s, Output).unwrap();
+        }
+        assert_eq!(service.speak(plain, false, &mut mixer!(q, d), &mut source), Some(8), "40 ms ahead and no more");
+        assert_eq!(service.speak(plain, false, &mut mixer!(q, d), &mut source), Some(0));
+        d.wants = 3 * VOICE_BLOCK;
+        mixer!(q, d).pump();
+        assert_eq!(service.speak(plain, false, &mut mixer!(q, d), &mut source), Some(3));
+        for _ in 0..20 {
+            d.wants = 4 * VOICE_BLOCK;
+            mixer!(q, d).pump();
+            service.speak(plain, false, &mut mixer!(q, d), &mut source);
+        }
+        let want: Vec<i16> = (1..=20).flat_map(|n| [n; VOICE_BLOCK / 2]).collect();
+        assert_eq!(d.heard[..want.len()], want[..]);
+        assert!(d.heard[want.len()..].iter().all(|&v| v == 0));
+        // Hushed: what waited is not heard.
+        let mut loud = |pcm: &mut [u8; VOICE_BLOCK]| { pcm.copy_from_slice(&super::tests::pcm(1000, VOICE_BLOCK / 4)); true };
+        d.heard.clear();
+        assert_eq!(service.speak([Controls::new().at(50), Controls::new().at(10)], false, &mut mixer!(q, d), &mut loud), Some(8));
+        d.wants = VOICE_BLOCK;
+        mixer!(q, d).pump();
+        assert_eq!(service.speak(plain, true, &mut mixer!(q, d), &mut |_| false), Some(0));
+        d.wants = 4 * VOICE_BLOCK;
+        mixer!(q, d).pump();
+        assert!(d.heard[..VOICE_BLOCK / 2].iter().all(|&v| v == 50), "both volumes count");
+        assert!(d.heard[VOICE_BLOCK / 2..].iter().all(|&v| v == 0));
+        // A new device: it goes on there, and the end closes it.
+        d.epoch += 1;
+        d.open = [false; 2];
+        assert_eq!(service.speak(plain, false, &mut mixer!(q, d), &mut loud), Some(8));
+        service.end_all(&mut mixer!(q, d));
+        d.heard.clear();
+        d.wants = 4 * VOICE_BLOCK;
+        mixer!(q, d).pump();
+        assert!(d.heard.iter().all(|&v| v == 0));
+        // Without a device nothing is made.
+        assert_eq!(service.speak(plain, false, &mut crate::audio_service::NoDevice, &mut |_| unreachable!()), None);
+    }
+
+    fn audio_service_programs() -> usize { STREAMS - 1 }
+
     #[test]
     fn streams_sum_saturate_and_wait_for_the_device() {
         let (mut q, mut d) = (Queues::new(), device());

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Make boot/wolf-fonts.ttc, the fonts WolfOS starts with (ADR-0447).
 
-    python3 scripts/build_font_resource.py NOTO_CORE_DIR NOTO_CJK_DIR OUT
+    python3 scripts/build_font_resource.py NOTO_CORE_DIR NOTO_CJK_DIR NOTO_EMOJI OUT
 
 The directories hold the files of Ubuntu's fonts-noto-core 20201225-2 and
-fonts-noto-cjk 20230817+repack1-3. Needs fontTools and cu2qu (both in the
-`fonttools` package). The result is a TrueType collection: outlines, `cmap`,
+fonts-noto-cjk 20230817+repack1-3; NOTO_EMOJI is the file
+files/noto-emoji-emoji-400-normal.woff2 of the npm package
+@fontsource/noto-emoji 6.0.0. Needs fontTools, with cu2qu, and brotli. The result is a TrueType collection: outlines, `cmap`,
 metrics and layout tables only, in 256 units to an em, without hints, names
 apart from the licence's, or variations. It is checked in, so that building
 WolfOS needs neither this script nor the network."""
@@ -46,13 +47,22 @@ CORE = [
     ("NotoSansGeorgian-Regular.ttf", [(0x10a0, 0x10ff), (0x1c90, 0x1cbf), (0x2d00, 0x2d2f)]),
     ("NotoSansEthiopic-Regular.ttf", [(0x1200, 0x139f), (0x2d80, 0x2ddf)]),
     ("NotoSansCherokee-Regular.ttf", [(0x13a0, 0x13ff), (0xab70, 0xabbf)]),
-    ("NotoSansMath-Regular.ttf", [(0x2190, 0x23ff), (0x27c0, 0x27ff), (0x2900, 0x2bff)]),
-    ("NotoSansSymbols-Regular.ttf", [(0x20d0, 0x20ff), (0x2150, 0x23ff), (0x2460, 0x24ff), (0x2600, 0x27bf), (0x1f100, 0x1f1ff)]),
-    ("NotoSansSymbols2-Regular.ttf", [(0x2150, 0x23ff), (0x2400, 0x243f), (0x2500, 0x25ff), (0x2600, 0x27bf), (0x2800, 0x28ff), (0x2b00, 0x2bff), (0x1f000, 0x1faff)]),
+    ("NotoSansSinhala-Regular.ttf", [(0xd80, 0xdff), (0x200c, 0x200d), (0x25cc, 0x25cc), (0x111e0, 0x111ff)]),
+    ("NotoSansKhmer-Regular.ttf", [(0x1780, 0x17ff), (0x19e0, 0x19ff), (0x200c, 0x200d), (0x25cc, 0x25cc)]),
+    ("NotoSansMyanmar-Regular.ttf", [(0x1000, 0x109f), (0xa9e0, 0xa9ff), (0xaa60, 0xaa7f), (0x200c, 0x200d), (0x25cc, 0x25cc), (0xfe00, 0xfe00)]),
+    ("NotoSerifTibetan-Regular.ttf", [(0xf00, 0xfff), (0x200c, 0x200d), (0x25cc, 0x25cc)]),
+    ("NotoSansSyriac-Regular.ttf", [(0x700, 0x74f), (0x200c, 0x200d), (0x25cc, 0x25cc)]),
+    ("NotoSansMongolian-Regular.ttf", [(0x1800, 0x18af), (0x200c, 0x200d), (0x25cc, 0x25cc)]),
+    ("NotoSansMath-Regular.ttf", [(0x20d0, 0x20ff), (0x1d400, 0x1d7ff), (0x2190, 0x23ff), (0x27c0, 0x27ff), (0x2900, 0x2bff)]),
+    ("NotoSansSymbols-Regular.ttf", [(0x20d0, 0x20ff), (0x2150, 0x23ff), (0x2460, 0x24ff), (0x2600, 0x27bf), (0x1f100, 0x1f1ff), (0x1f540, 0x1f54f), (0x1f700, 0x1f77f)]),
+    ("NotoSansSymbols2-Regular.ttf", [(0x2150, 0x23ff), (0x2400, 0x245f), (0x2500, 0x25ff), (0x2600, 0x27bf), (0x2800, 0x28ff), (0x2b00, 0x2bff), (0x1f000, 0x1fbff)]),
+    ("NotoMusic-Regular.ttf", [(0x1d100, 0x1d1ff)]),
 ]
+# These have older pictures of some emoji: theirs are left out.
+SYMBOLS = {"NotoSansSymbols-Regular.ttf", "NotoSansSymbols2-Regular.ttf"}
 CJK = ("NotoSansCJK-Regular.ttc", 2, [
     (0x1100, 0x11ff), (0x2e80, 0x2fff), (0x2460, 0x24ff), (0x3000, 0x30ff), (0x3100, 0x33ff),
-    (0x4e00, 0x9fff), (0xac00, 0xd7a3), (0xf900, 0xfaff), (0xfe10, 0xfe1f), (0xfe30, 0xfe6f), (0xff00, 0xffef),
+    (0x4e00, 0x9fff), (0xac00, 0xd7a3), (0xf900, 0xfaff), (0xfe10, 0xfe1f), (0xfe30, 0xfe6f), (0xff00, 0xffef), (0x1f200, 0x1f2ff),
 ])
 TABLES = {"head", "hhea", "maxp", "hmtx", "cmap", "loca", "glyf", "GDEF", "GSUB", "GPOS", "name"}
 # OS/2 and post are absent: nothing here reads them.
@@ -62,7 +72,7 @@ def characters(ranges):
     return [c for first, last in ranges for c in range(first, last + 1)]
 
 
-def cut(font, ranges, layout):
+def cut(font, ranges, layout, without=frozenset()):
     options = subset.Options()
     options.hinting = False
     options.notdef_outline = True
@@ -71,7 +81,7 @@ def cut(font, ranges, layout):
     options.name_IDs = [0, 13, 14]
     options.drop_tables += ["DSIG", "STAT", "fvar", "gvar", "avar", "HVAR", "MVAR", "vhea", "vmtx", "VORG", "BASE", "JSTF", "MATH"]
     maker = subset.Subsetter(options)
-    maker.populate(unicodes=characters(ranges))
+    maker.populate(unicodes=[c for c in characters(ranges) if c not in without])
     maker.subset(font)
 
 
@@ -113,14 +123,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
     parser.add_argument("cjk", type=Path)
+    parser.add_argument("emoji", type=Path)
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
-    fonts, taken = [], set()
+    fonts = []
+    emoji = TTFont(args.emoji)
+    pictures = {c for c in emoji.getBestCmap() if c >= 0x1f000}
     for name, ranges in CORE:
         font = TTFont(args.core / name)
-        cut(font, ranges, True)
+        cut(font, ranges, True, pictures if name in SYMBOLS else frozenset())
         fonts.append(finish(font))
         print(name, len(font.getGlyphOrder()))
+    # Pictures made of several, such as families, flags and keys, are ligatures.
+    cut(emoji, [(0x23, 0x23), (0x2a, 0x2a), (0x30, 0x39), (0x200d, 0x200d), (0x20e3, 0x20e3), (0x2100, 0x3300), (0xfe0f, 0xfe0f), (0x1f000, 0x1faff), (0xe0020, 0xe007f)], True)
+    emoji.flavor = None
+    fonts.append(finish(emoji))
+    print("NotoEmoji", len(emoji.getGlyphOrder()))
     name, index, ranges = CJK
     font = TTFont(args.cjk / name, fontNumber=index)
     cut(font, ranges, False)

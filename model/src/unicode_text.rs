@@ -120,7 +120,11 @@ fn zero(ch: char) -> bool {
     let stands = match indic(ch) {
         // Vowels that stand beside their consonant take room.
         (_, 1 | 2 | 3 | 4 | 8..=14) => true,
-        _ => false,
+        _ => {
+            use crate::syllables::class;
+            matches!(script(ch), Script::Sinhala | Script::Khmer | Script::Myanmar | Script::Tibetan)
+                && (matches!(in_syllable(ch), class::V_PRE | class::SM) || in_syllable(ch) == class::V[3])
+        }
     };
     crate::ot_layout::ignorable(ch as u32)
         || matches!(ch as u32, 0x1160..=0x11ff | 0xd7b0..=0xd7fb)
@@ -429,21 +433,29 @@ pub fn joining(ch: char) -> Joining {
     }
 }
 
+/// What a character is in a syllable of the scripts of [`crate::syllables`].
+pub fn in_syllable(ch: char) -> u8 {
+    run(&tables::SYLLABLE, ch)
+}
+
+/// Scripts there are.
+pub const SCRIPTS: usize = 32;
+
 /// Scripts with a font here; the rest are `Unknown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Script {
     Common, Inherited, Unknown, Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, Bengali, Gurmukhi, Gujarati,
     Oriya, Tamil, Telugu, Kannada, Malayalam, Thai, Lao, Armenian, Georgian, Han, Hiragana, Katakana, Hangul,
-    Bopomofo,
+    Bopomofo, Sinhala, Khmer, Myanmar, Tibetan, Syriac, Mongolian,
 }
 
 pub fn script(ch: char) -> Script {
     use Script::*;
-    const ALL: [Script; 26] = [
+    const ALL: [Script; SCRIPTS] = [
         Common, Inherited, Unknown, Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, Bengali, Gurmukhi, Gujarati,
         Oriya, Tamil, Telugu, Kannada, Malayalam, Thai, Lao, Armenian, Georgian, Han, Hiragana, Katakana, Hangul,
-        Bopomofo,
+        Bopomofo, Sinhala, Khmer, Myanmar, Tibetan, Syriac, Mongolian,
     ];
     ALL.get(usize::from(run(&tables::SCRIPT, ch))).copied().unwrap_or(Unknown)
 }

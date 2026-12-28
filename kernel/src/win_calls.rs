@@ -38,10 +38,13 @@ pub const SYS_IMAGE_CREATE: u64 = 34;
 pub const SYS_IMAGE_WRITE: u64 = 35;
 /// `IMAGE_DESTROY(handle)`.
 pub const SYS_IMAGE_DESTROY: u64 = 36;
+/// `WIN_ACCESS(handle, list, len)`: what the window is made of, for those
+/// who hear it (ADR-0460), in place of what it said before. 0.
+pub const SYS_WIN_ACCESS: u64 = 81;
 
 /// Whether `number` is one of these calls.
 pub const fn is_window_call(number: u64) -> bool {
-    matches!(number, SYS_WIN_CREATE..=SYS_IMAGE_DESTROY)
+    matches!(number, SYS_WIN_CREATE..=SYS_IMAGE_DESTROY | SYS_WIN_ACCESS)
 }
 
 /// The longest wait one `WIN_EVENT` may ask for, in ticks.
@@ -84,6 +87,8 @@ pub trait Windows {
     fn create(&mut self, pid: u64, width: u32, height: u32, title: &[u8]) -> Result<u64, Refused>;
     /// Run a checked command list; the number of commands drawn.
     fn draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<u64, Refused>;
+    /// What the window is made of, not yet checked.
+    fn access(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<(), Refused>;
     /// The next waiting event, if any.
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused>;
     fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
@@ -117,6 +122,7 @@ pub fn call(
     let result = match number {
         SYS_WIN_CREATE => create(pid, args, memory, windows),
         SYS_WIN_DRAW => draw(pid, args, memory, windows, list),
+        SYS_WIN_ACCESS => access(pid, args, memory, windows, list),
         SYS_WIN_EVENT => return event(pid, args, since, now, memory, windows),
         SYS_WIN_DESTROY if args[1] == 0 && args[2] == 0 => windows.destroy(pid, args[0]).map(|()| 0),
         SYS_IMAGE_CREATE if args[0] >> 32 == 0 && args[1] == 0 && args[2] == 0 => {
@@ -150,19 +156,45 @@ fn draw(
     windows: &mut dyn Windows,
     list: &mut [u8],
 ) -> Result<u64, Refused> {
-    let [handle, at, len] = args;
-    if len > LIST_BYTES as u64 || list.len() < len as usize {
+    match copied(args, LIST_BYTES, memory, list)? {
+        Some(list) => windows.draw(pid, args[0], list),
+        None => Ok(EFAULT),
+    }
+}
+
+fn access(
+    pid: u64,
+    args: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Result<u64, Refused> {
+    match copied(args, wolfos_model::access_tree::BYTES, memory, list)? {
+        Some(list) => windows.access(pid, args[0], list).map(|()| 0),
+        None => Ok(EFAULT),
+    }
+}
+
+/// The list `args` name, of at most `most` bytes, copied from the program;
+/// None if it can't be read.
+fn copied<'l>(
+    [_, at, len]: [u64; 3],
+    most: usize,
+    memory: &mut dyn UserMemory,
+    list: &'l mut [u8],
+) -> Result<Option<&'l [u8]>, Refused> {
+    if len > most as u64 || list.len() < len as usize {
         return Err(Refused::Invalid);
     }
     let list = &mut list[..len as usize];
     // A copy from a program moves at most `COPY` bytes at a time.
     for (n, part) in list.chunks_mut(COPY).enumerate() {
-        let Some(from) = at.checked_add((n * COPY) as u64) else { return Ok(EFAULT) };
+        let Some(from) = at.checked_add((n * COPY) as u64) else { return Ok(None) };
         if !memory.read(from, part) {
-            return Ok(EFAULT);
+            return Ok(None);
         }
     }
-    windows.draw(pid, handle, list)
+    Ok(Some(list))
 }
 
 fn image_write(
@@ -273,6 +305,14 @@ mod tests {
             self.drawn.push(list.to_vec());
             Ok(1)
         }
+        fn access(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<(), Refused> {
+            self.mine(pid, handle)?;
+            if !list.is_empty() {
+                wolfos_model::access_tree::Tree::check(list).map_err(|_| Refused::Invalid)?;
+            }
+            self.drawn.push(list.to_vec());
+            Ok(())
+        }
         fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused> {
             self.mine(pid, handle)?;
             Ok((!self.queue.is_empty()).then(|| self.queue.remove(0)))
@@ -371,6 +411,31 @@ mod tests {
         assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(0));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(EBADF));
         assert!(is_window_call(SYS_IMAGE_CREATE) && is_window_call(SYS_IMAGE_DESTROY) && !is_window_call(37));
+    }
+
+    #[test]
+    fn a_window_says_what_it_is_made_of() {
+        let (mut desk, mut page) = (Desk::default(), Page([0; 4096]));
+        page.0[..1].copy_from_slice(b"W");
+        let Answer::Now(handle) = run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [(64 << 16) | 48, 0x1000, 1], (0, 0)) else {
+            panic!("answered now")
+        };
+        // One button, "OK".
+        let list = [1, 0, 0, 0, 3, 0, 0xff, 2, 0, 0, 0, 0, 0, 0, 9, 0, 9, 0, 0, 0, b'O', b'K'];
+        page.0[..list.len()].copy_from_slice(&list);
+        let len = list.len() as u64;
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, 0x1000, len], (0, 0)), Answer::Now(0));
+        assert_eq!(desk.drawn, [list.to_vec()]);
+        // Another's window, a list cut short, one too long and one that is
+        // not there.
+        assert_eq!(run(&mut desk, &mut page, 6, SYS_WIN_ACCESS, [handle, 0x1000, len], (0, 0)), Answer::Now(EBADF));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, 0x1000, len - 1], (0, 0)), Answer::Now(EINVAL));
+        let most = wolfos_model::access_tree::BYTES as u64;
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, 0x1000, most + 1], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, 0x9000, len], (0, 0)), Answer::Now(EFAULT));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, u64::MAX - 8, 300], (0, 0)), Answer::Now(EFAULT));
+        assert_eq!(desk.drawn.len(), 1);
+        assert!(is_window_call(SYS_WIN_ACCESS) && !is_window_call(SYS_WIN_ACCESS + 1));
     }
 
     #[test]

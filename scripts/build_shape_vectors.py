@@ -31,10 +31,40 @@ WORDS = {
     "Malayalam": "മലയാളം നമസ്കാരം ലോകം ക്ഷ ജ്ഞാനം ശ്രീ കൃഷ്ണ രാഷ്ട്രം സ്ത്രീ കൊ കോ കൗ പ്രാർത്ഥന വിദ്യാർത്ഥി ന്റെ ൎക അവൻ ക്ര ക്വ ഇൗ ഉൗ എെ ഒാ ഒൗ",
     "Thai": "สวัสดี ชาวโลก น้ำ ภาษาไทย ที่นี่ ปู่ ญี่ปุ่น ฐานะ กำลัง ทำ ซ้ำ ผู้ใหญ่ เก่ง ๑๒๓",
     "Lao": "ສະບາຍດີ ຊາວໂລກ ນ້ຳ ພາສາລາວ ຂ້ອຍ ຢູ່ ທີ່ ກຳ ໑໒໓",
+    "Sinhala": "සිංහල ආයුබෝවන් ශ්‍රී ලංකා ක්‍ය ක්‍ෂ ක්ෂ ර්‍ම ද්‍ව ප්‍රශ්නය කෝ කො කෞ කෛ කේ කෙළ විද්‍යාව න්‍ද ට්‍ඨ අැ අා එ් ෆේස්බුක් ඥාණය",
+    "Khmer": "ខ្មែរ សួស្តី ភាសាខ្មែរ កម្ពុជា ព្រះ ស្រី ក្រុម ស្ត្រី គ្រោះ ឱ្យ កៅអី កោះ កើត កឿ កៀ ញ្ញុំ ប៊ី ប៉ាន់ ម៉ៅ សំបុត្រ ធ្វើ ច្បាប់ ១២៣ ង្គ្រ ង្រ្គ ដើម្បី ្ក ៌",
+    "Myanmar": "မြန်မာ မင်္ဂလာပါ ကျေးဇူး ကြောင့် ပြည်ထောင်စု သင်္ဘော ကျွန်ုပ် ဗုဒ္ဓ သတ္တ အင်္ဂလိပ် ရွှေ လှူ ကြွ မြွှေ ဥပဒေ ဩဇာ ၁၂၃ ႁႃႇ လိၵ်ႈ တႆး ဂ္ၚ ၜိုန် ေက ်",
+    "Tibetan": "བོད་སྐད་ བཀྲ་ཤིས་བདེ་ལེགས། རྒྱལ་ སྒྲུབས་ བསྒྲུབས་ རྫོང་ཁ་ ཀྱི་ ཧཱུྃ་ ༄༅།། ༡༢༣ དྲྭ་ གྲྭ་ ཀཱི་ ཨོཾ་ ཙྭ ཚ༹ ཏྟྭ ཱུ ྐ རླུང་ ལྷ་ས",
+    "Syriac": "ܣܘܪܝܝܐ ܫܠܡܐ ܐܠܗܐ ܐܪܐ ܕܐ ܪܐܐ ܒܐ ܒܐܐ ܡܠܟܘܬܐ ܫܠܳܡܳܐ ܐܰܒܘܢ ܒܫܡܝܐ ܠܚܡܐ ܝܘܡܢܐ ܐ ܐܐ ܕܝܠܢ ܘܐ ܪ̈ܐ",
+    "Mongolian": "ᠮᠣᠩᠭᠣᠯ ᠪᠢᠴᠢᠭ ᠰᠠᠶᠢᠨ ᠪᠠᠢᠨ᠎ᠠ ᠤᠯᠤᠰ ᠬᠦᠮᠦᠨ ᠠ᠋ ᠨ᠋ᠠ ᠭ᠋ᠠ ᠭ᠌ᠠ ᠰᠢᠨ᠎ᠡ ᠮᠠᠨᠵᡠ ᡤᡳᠰᡠᠨ ᠊ᠠ ᠐᠑᠒ ᠲᠡᠷᠢᠭᠦᠨ",
     "Hangul": "안녕하세요 세계 한국어 \u1112\u1161\u11ab\u1100\u116e\u11a8 \u1100\u1161 값",
 }
 RANGES = {"Devanagari": 0x900, "Bengali": 0x980, "Gurmukhi": 0xa00, "Gujarati": 0xa80, "Tamil": 0xb80, "Oriya": 0xb00,
           "Telugu": 0xc00, "Kannada": 0xc80, "Malayalam": 0xd00}
+
+
+# How a syllable of the other scripts is made up: characters, and how likely
+# one of them comes there.
+SYLLABLES = {
+    "Sinhala": [([*range(0xd9a, 0xdc7)], 1), ([(0xdca, 0x200d), (0xdca,), (0xdca, 0x200d, 0xdba), (0xdca, 0x200d, 0xdbb), (0xdca, 0x200c)], .3),
+                ([*range(0xd9a, 0xdc7)], .3), ([*range(0xdca, 0xde0)], .7), ([0xd82, 0xd83, 0xd81], .2), ([*range(0xd80, 0xe00)], .05),
+                ([*range(0xd85, 0xd97)], .05), ([*range(0xdca, 0xde0)], .1)],
+    "Khmer": [([*range(0x1780, 0x17a3)], 1), ([0x17c9, 0x17ca, 0x17cc], .15), ([(0x17d2, c) for c in range(0x1780, 0x17a3)] + [(0x17d2, 0x179a)] * 9, .5),
+              ([(0x17d2, c) for c in range(0x1780, 0x17a3)] + [(0x17d2, 0x179a)] * 9, .15), ([*range(0x17b6, 0x17c6)], .7),
+              ([0x200c, 0x200d], .03), ([*range(0x17c6, 0x17d2), 0x17dd], .3), ([*range(0x1780, 0x17de)], .05)],
+    "Myanmar": [([(0x1004, 0x103a, 0x1039), (0x101b, 0x103a, 0x1039)], .07), ([*range(0x1000, 0x102a), 0x103f, *range(0x1075, 0x1082)], 1),
+                ([(0x1039, c) for c in range(0x1000, 0x1021)], .2), ([0x103a], .1), ([0x103b, 0x105e, 0x105f], .25), ([0x103c], .3),
+                ([0x103d, 0x1082], .2), ([0x103e, 0x1060], .2), ([0x1031, 0x1084], .3), ([0x102d, 0x102e, 0x1032, 0x1033, 0x1034, 0x1085], .3),
+                ([0x102f, 0x1030], .3), ([0x1036], .15), ([0x1037], .15), ([0x102b, 0x102c, 0x1062, 0x1083], .3), ([0x103a], .1),
+                ([0x1063, 0x1069], .03), ([0x1038, 0x1087, 0x109a], .2), ([*range(0x1000, 0x109e)], .05), ([0x200c, 0x200d, 0xfe00], .02)],
+    "Tibetan": [([*range(0xf40, 0xf6d)], 1), ([*range(0xf90, 0xfbd)], .5), ([*range(0xf90, 0xfbd)], .2), ([0xf39], .05), ([0xf71], .1),
+                ([*range(0xf71, 0xf82)], .6), ([0xf7e, 0xf7f, 0xf82, 0xf83, 0xf84, 0xf86, 0xf35, 0xf37, 0xfc6], .15), ([0xf0b, 0xf0d], .2),
+                ([*range(0xf00, 0xfd5)], .05), ([*range(0xf90, 0xfbd)], .03)],
+    "Syriac": [([*range(0x710, 0x711), *range(0x712, 0x730), 0x74d, 0x74e, 0x74f, 0x710, 0x715, 0x72a], 1), ([*range(0x730, 0x74b), 0x308, 0x711], .3),
+               ([0x710], .2), ([0x200c, 0x200d, 0x20], .03)],
+    "Mongolian": [([*range(0x1820, 0x1843), *range(0x1843, 0x1878)], 1), ([0x180b, 0x180c, 0x180d], .15), ([(0x180e, 0x1820), (0x180e, 0x1821)], .05),
+                  ([*range(0x1880, 0x18ab), 0x1807, 0x180a], .1), ([0x1885, 0x1886, 0x18a9], .03), ([0x200c, 0x200d], .02)],
+}
 
 
 def made_up(script, rng, has):
@@ -44,7 +74,14 @@ def made_up(script, rng, has):
             if has(c):
                 return c
     word = []
-    if script in RANGES:
+    if script in SYLLABLES:
+        for _ in range(rng.randint(1, 4)):
+            for what, likely in SYLLABLES[script]:
+                if rng.random() < likely:
+                    one = rng.choice(what)
+                    one = one if isinstance(one, tuple) else (one,)
+                    word += [c for c in one if has(c) or c in range(0x200c, 0x200e)]
+    elif script in RANGES:
         b = RANGES[script]
         for _ in range(rng.randint(1, 3)):
             if rng.random() < .1:
@@ -114,18 +151,20 @@ def main():
     faces = [hb.Face(blob, n) for n in range(hb.Face(blob, 0).count if hasattr(hb.Face, "count") else 19)]
     lines = [f"# Made by scripts/build_shape_vectors.py with HarfBuzz {hb.version_string()}: script; font; text; glyph, advance, dx, dy."]
     for script, words in WORDS.items():
-        probe = {"Latin": 0x41, "Hebrew": 0x5d0, "Arabic": 0x628, "Thai": 0xe01, "Lao": 0xe81, "Hangul": 0xac00}.get(script) or RANGES[script] + 0x15
+        probe = {"Latin": 0x41, "Hebrew": 0x5d0, "Arabic": 0x628, "Thai": 0xe01, "Lao": 0xe81, "Hangul": 0xac00, "Sinhala": 0xd9a, "Khmer": 0x1780, "Myanmar": 0x1000,
+                 "Tibetan": 0xf40, "Syriac": 0x710, "Mongolian": 0x1820}.get(script) or RANGES[script] + 0x15
         index = next(n for n, face in enumerate(faces) if hb.Font(face).get_nominal_glyph(probe))
         font = hb.Font(faces[index])
         has = lambda c: bool(font.get_nominal_glyph(c))
         texts = words.split(" ") + [made_up(script, rng, has) for _ in range(count)]
-        for text in dict.fromkeys(texts):
+        for text in dict.fromkeys(filter(None, texts)):
             buffer = hb.Buffer()
             buffer.add_str(text)
-            buffer.direction = "rtl" if script in ("Hebrew", "Arabic") else "ltr"
+            buffer.direction = "rtl" if script in ("Hebrew", "Arabic", "Syriac") else "ltr"
             buffer.script = {"Hebrew": "Hebr", "Arabic": "Arab", "Devanagari": "Deva", "Bengali": "Beng", "Gurmukhi": "Guru",
                              "Gujarati": "Gujr", "Tamil": "Taml", "Oriya": "Orya", "Telugu": "Telu", "Kannada": "Knda", "Malayalam": "Mlym",
-                             "Thai": "Thai", "Lao": "Laoo", "Hangul": "Hang", "Latin": "Latn"}[script]
+                             "Thai": "Thai", "Lao": "Laoo", "Hangul": "Hang", "Latin": "Latn", "Sinhala": "Sinh", "Khmer": "Khmr",
+                             "Myanmar": "Mymr", "Tibetan": "Tibt", "Syriac": "Syrc", "Mongolian": "Mong"}[script]
             hb.shape(font, buffer)
             glyphs = " ".join(f"{i.codepoint},{p.x_advance},{p.x_offset},{p.y_offset}" for i, p in zip(buffer.glyph_infos, buffer.glyph_positions)
                               # What shows nothing became a blank without width.

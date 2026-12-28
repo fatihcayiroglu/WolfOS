@@ -1,6 +1,6 @@
 //! From characters to glyphs and their places (ADR-0448), for a run of one
 //! script and direction in one font: composition, joined Arabic letters,
-//! Indic syllables put in order, Thai and Lao vowels, and the font's own
+//! Indic, Khmer, Myanmar and Tibetan syllables put in order, Thai and Lao vowels, and the font's own
 //! substitutions and positions.
 //!
 //! What it gives is what HarfBuzz gives, which made the vectors the tests
@@ -8,6 +8,7 @@
 
 use crate::font::Font;
 use crate::ot_layout::{BASE, Features, Glyph, Layout, MARK, Rules, Run, ignorable, settle};
+use crate::syllables::{self, BROKEN, Matcher, OTHER, WHOLE, Way, longest};
 use crate::unicode_text::{Joining, Script, combining_class, compose, decompose, indic, is_mark, joining, mirrored};
 
 /// Bits of glyph masks.
@@ -22,6 +23,13 @@ const INIT: u32 = 1 << 7;
 const ISOL: u32 = 1 << 8;
 const FINA: u32 = 1 << 9;
 const MEDI: u32 = 1 << 10;
+// Forms of the Syriac alaph.
+const FIN2: u32 = 1 << 11;
+const FIN3: u32 = 1 << 12;
+const MED2: u32 = 1 << 13;
+const FORMS: u32 = ISOL | FINA | MEDI | INIT | FIN2 | FIN3 | MED2;
+/// What follows a Khmer subscript ro.
+const CFAR: u32 = 1 << 14;
 
 const PLAIN: Rules = Rules { manual_zwnj: false, manual_zwj: false, syllables: false };
 const MANUAL_ZWJ: Rules = Rules { manual_zwnj: false, manual_zwj: true, syllables: false };
@@ -32,7 +40,8 @@ const MANUAL: Rules = Rules { manual_zwnj: true, manual_zwj: true, syllables: tr
 /// Whether a script's letters need more than their own glyphs side by side.
 pub fn complex(script: Script) -> bool {
     use Script::*;
-    matches!(script, Hebrew | Arabic | Devanagari | Bengali | Gurmukhi | Gujarati | Oriya | Tamil | Telugu | Kannada | Malayalam | Thai | Lao)
+    matches!(script, Hebrew | Arabic | Devanagari | Bengali | Gurmukhi | Gujarati | Oriya | Tamil | Telugu | Kannada | Malayalam | Thai | Lao
+        | Sinhala | Khmer | Myanmar | Tibetan | Syriac | Mongolian)
 }
 
 /// Shape `text`, in the order it is read, into `run`: its glyphs from left to
@@ -40,7 +49,8 @@ pub fn complex(script: Script) -> bool {
 pub fn shape(font: &Font<'_>, text: &[char], script: Script, right: bool, run: &mut Run) -> bool {
     run.clear();
     let indic = Config::of(script);
-    if !characters(font, text, script, indic.is_some(), right, run) {
+    let way = Way::of(script);
+    if !characters(font, text, script, indic.is_some() || way.is_some(), right, run) {
         run.clear();
         return false;
     }
@@ -52,18 +62,25 @@ pub fn shape(font: &Font<'_>, text: &[char], script: Script, right: bool, run: &
         glyph.class = if is_mark(ch) && !ignorable(glyph.ch) { MARK } else { BASE };
         gsub.classify(glyph);
     }
-    if script == Script::Arabic {
+    if matches!(script, Script::Arabic | Script::Syriac | Script::Mongolian) {
         join(run);
+    }
+    if let Some(way) = way {
+        syllables::divide(way, run);
     }
     if let Some(config) = &indic {
         categories(config, script, run);
         syllables(run);
     }
     if let Some((features, tag)) = gsub.features(tags(script)) {
-        substitute(font, &gsub, features, tag, script, indic.as_ref(), right, run);
+        match way {
+            Some(way) => by_syllables(font, &gsub, features, way, script, run),
+            None => substitute(font, &gsub, features, tag, script, indic.as_ref(), right, run),
+        }
     }
     for glyph in run.iter_mut() {
-        glyph.advance = font.advance(glyph.glyph) as i16;
+        let stands = glyph.class != MARK || matches!(way, None | Some(Way::Khmer));
+        glyph.advance = if stands { font.advance(glyph.glyph) as i16 } else { 0 };
     }
     let gpos = Layout::positions(font);
     if let Some((features, _)) = gpos.features(tags(script)) {
@@ -74,7 +91,7 @@ pub fn shape(font: &Font<'_>, text: &[char], script: Script, right: bool, run: &
         gpos.apply(features, ALL, right, run);
     }
     for glyph in run.iter_mut() {
-        if glyph.class == MARK && indic.is_none() || ignorable(glyph.ch) && !glyph.substituted {
+        if glyph.class == MARK && indic.is_none() && way.is_none() || ignorable(glyph.ch) && !glyph.substituted {
             glyph.advance = 0;
         }
     }
@@ -115,6 +132,12 @@ fn tags(script: Script) -> &'static [&'static [u8; 4]] {
         Hiragana | Katakana => &[b"kana"],
         Hangul => &[b"hang"],
         Bopomofo => &[b"bopo"],
+        Sinhala => &[b"sinh"],
+        Khmer => &[b"khmr"],
+        Myanmar => &[b"mym2"],
+        Tibetan => &[b"tibt"],
+        Syriac => &[b"syrc"],
+        Mongolian => &[b"mong"],
         Common | Inherited | Unknown => &[],
     }
 }
@@ -122,6 +145,12 @@ fn tags(script: Script) -> &'static [&'static [u8; 4]] {
 /// The combining class marks are ordered by: Hebrew and Arabic ones as their
 /// fonts expect them, not as the canonical order has them.
 fn order(ch: u32) -> u8 {
+    // The Tibetan tsa-phru comes before what is below, the padma gdan last.
+    match ch {
+        0xf39 => return 127,
+        0xfc6 => return 254,
+        _ => {}
+    }
     const HEBREW: [u8; 17] = [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26];
     match char::from_u32(ch).map_or(0, combining_class) {
         class @ 10..=26 => HEBREW[usize::from(class) - 10],
@@ -130,6 +159,8 @@ fn order(ch: u32) -> u8 {
         84 => 4,
         91 => 5,
         103 => 3,
+        130 => 132,
+        132 => 131,
         class => class,
     }
 }
@@ -165,6 +196,10 @@ fn alike(before: &[char], next: char) -> bool {
         '\u{c3f}' | '\u{c46}' | '\u{c4a}' => next == '\u{c55}',
         '\u{c89}' | '\u{c8b}' => next == '\u{cbe}',
         '\u{c92}' => next == '\u{ccc}',
+        '\u{d85}' => matches!(next, '\u{dcf}'..='\u{dd1}'),
+        '\u{d8b}' | '\u{d8f}' | '\u{d94}' => next == '\u{ddf}',
+        '\u{d8d}' => next == '\u{dd8}',
+        '\u{d91}' => matches!(next, '\u{dca}' | '\u{dd9}' | '\u{dda}' | '\u{ddc}'..='\u{dde}'),
         '\u{d07}' | '\u{d09}' => next == '\u{d57}',
         '\u{d0e}' => next == '\u{d46}',
         '\u{d12}' => matches!(next, '\u{d3e}' | '\u{d57}'),
@@ -210,7 +245,13 @@ fn characters(font: &Font<'_>, text: &[char], script: Script, indic: bool, right
             if indic && matches!(parts[0], '\u{931}' | '\u{9dc}' | '\u{9dd}' | '\u{b94}') {
                 break;
             }
-            let Some((first, second)) = decompose(parts[0]) else { break };
+            let split = match parts[0] {
+                // Khmer vowels around their consonant, which only its font
+                // takes apart.
+                '\u{17be}' | '\u{17bf}' | '\u{17c0}' | '\u{17c4}' | '\u{17c5}' if script == Script::Khmer => Some(('\u{17c1}', Some(parts[0]))),
+                ch => decompose(ch),
+            };
+            let Some((first, second)) = split else { break };
             if !has(first) && decompose(first).is_none() || second.is_some_and(|second| !has(second)) {
                 break;
             }
@@ -293,29 +334,135 @@ fn arabic_marks(marks: &mut [Glyph]) {
     }
 }
 
-/// Which form each Arabic letter has, by what it joins.
+/// Which form each letter of a joined script has, by what is beside it: the
+/// Syriac alaph has some of its own after letters that don't join, and after
+/// a dalath or rish.
 fn join(run: &mut Run) {
-    let mut before: Option<usize> = None;
+    // The form the letter before gets, this one's, and the state after it;
+    // by the state before it and by what this one is.
+    const STATES: [[(u32, u32, usize); 6]; 7] = [
+        [(0, 0, 0), (0, ISOL, 2), (0, ISOL, 1), (0, ISOL, 2), (0, ISOL, 1), (0, ISOL, 6)],
+        [(0, 0, 0), (0, ISOL, 2), (0, ISOL, 1), (0, ISOL, 2), (0, FIN2, 5), (0, ISOL, 6)],
+        [(0, 0, 0), (0, ISOL, 2), (INIT, FINA, 1), (INIT, FINA, 3), (INIT, FINA, 4), (INIT, FINA, 6)],
+        [(0, 0, 0), (0, ISOL, 2), (MEDI, FINA, 1), (MEDI, FINA, 3), (MEDI, FINA, 4), (MEDI, FINA, 6)],
+        [(0, 0, 0), (0, ISOL, 2), (MED2, ISOL, 1), (MED2, ISOL, 2), (MED2, FIN2, 5), (MED2, ISOL, 6)],
+        [(0, 0, 0), (0, ISOL, 2), (ISOL, ISOL, 1), (ISOL, ISOL, 2), (ISOL, FIN2, 5), (ISOL, ISOL, 6)],
+        [(0, 0, 0), (0, ISOL, 2), (0, ISOL, 1), (0, ISOL, 2), (0, FIN3, 5), (0, ISOL, 6)],
+    ];
+    let (mut before, mut state) = (0, 0);
     for at in 0..run.len() {
-        let kind = joining(char::from_u32(run[at].ch).unwrap_or(' '));
-        if kind == Joining::Transparent {
-            continue;
+        let what = match (run[at].ch, joining(char::from_u32(run[at].ch).unwrap_or(' '))) {
+            (_, Joining::Transparent) => continue,
+            (0x710, _) => 4,
+            (0x715 | 0x716 | 0x72a | 0x72f, _) => 5,
+            (_, Joining::None) => 0,
+            (_, Joining::Left) => 1,
+            (_, Joining::Right) => 2,
+            (_, Joining::Dual | Joining::Causing) => 3,
+        };
+        let (earlier, this, next) = STATES[state][what];
+        if earlier != 0 {
+            run[before].mask = run[before].mask & !FORMS | earlier;
         }
-        let from_before = matches!(kind, Joining::Right | Joining::Dual | Joining::Causing);
-        let joins = from_before && before.is_some_and(|b| {
-            matches!(joining(char::from_u32(run[b].ch).unwrap_or(' ')), Joining::Dual | Joining::Causing | Joining::Left)
-        });
-        if joins && let Some(b) = before {
-            let form = if run[b].mask & FINA != 0 { MEDI } else { INIT };
-            if run[b].mask & (ISOL | FINA) != 0 {
-                run[b].mask = GLOBAL | form;
-            }
-        }
-        if matches!(kind, Joining::Right | Joining::Dual | Joining::Left) {
-            run[at].mask = GLOBAL | if joins { FINA } else { ISOL };
-        }
-        before = Some(at);
+        run[at].mask |= this;
+        (before, state) = (at, next);
     }
+    // What chooses another look of a Mongolian letter has the letter's form.
+    for at in 1..run.len() {
+        if matches!(run[at].ch, 0x180b..=0x180d | 0x180f) {
+            run[at].mask |= run[at - 1].mask & FORMS;
+        }
+    }
+}
+
+/// The substitutions of the scripts of `crate::syllables`.
+fn by_syllables(font: &Font<'_>, gsub: &Layout<'_>, features: Features<'_>, way: Way, script: Script, run: &mut Run) {
+    const ORDERED: Rules = Rules { manual_zwnj: false, manual_zwj: true, syllables: true };
+    const BEFORE: [(&[u8; 4], u32, Rules); 2] = [(b"locl", GLOBAL, SYLLABLE), (b"ccmp", GLOBAL, SYLLABLE)];
+    const LAST: [(&[u8; 4], u32, Rules); 5] =
+        [(b"rlig", GLOBAL, PLAIN), (b"calt", GLOBAL, PLAIN), (b"clig", GLOBAL, PLAIN), (b"liga", GLOBAL, PLAIN), (b"rclt", GLOBAL, PLAIN)];
+    let stage = |run: &mut Run, asked: &[(&[u8; 4], u32, Rules)]| gsub.apply(features, asked, false, run);
+    let whole = |kind| matches!(kind, WHOLE | BROKEN);
+    match way {
+        Way::Khmer => {
+            circles(font, gsub, way.circle(), None, run);
+            each_syllable(run, |run, start, end, kind| {
+                if whole(kind) {
+                    run[start + 1..end].iter_mut().for_each(|glyph| glyph.mask |= BLWF);
+                    syllables::khmer_order(&mut run[start..end], PREF, CFAR);
+                }
+            });
+            stage(run, &[
+                BEFORE[0], BEFORE[1], (b"pref", PREF, MANUAL), (b"blwf", BLWF, MANUAL), (b"abvf", BLWF, MANUAL),
+                (b"pstf", BLWF, MANUAL), (b"cfar", CFAR, MANUAL),
+            ]);
+            stage(run, &[
+                (b"pres", GLOBAL, JOINERS), (b"abvs", GLOBAL, JOINERS), (b"blws", GLOBAL, JOINERS), (b"psts", GLOBAL, JOINERS),
+                LAST[0], LAST[1], LAST[2], LAST[4],
+            ]);
+        }
+        Way::Myanmar => {
+            stage(run, &BEFORE);
+            circles(font, gsub, way.circle(), None, run);
+            each_syllable(run, |run, start, end, kind| if whole(kind) { syllables::myanmar_order(&mut run[start..end]) });
+            for tag in [b"rphf", b"pref", b"blwf", b"pstf"] {
+                stage(run, &[(tag, GLOBAL, ORDERED)]);
+            }
+            stage(run, &[
+                (b"pres", GLOBAL, MANUAL_ZWJ), (b"abvs", GLOBAL, MANUAL_ZWJ), (b"blws", GLOBAL, MANUAL_ZWJ), (b"psts", GLOBAL, MANUAL_ZWJ),
+                LAST[0], LAST[1], LAST[2], LAST[3], LAST[4],
+            ]);
+        }
+        Way::Universal => {
+            use syllables::class::{R, V_PRE};
+            let forget = |run: &mut Run| run.iter_mut().for_each(|glyph| glyph.substituted = false);
+            each_syllable(run, |run, start, end, _| {
+                let most = if run[start].kind == R { 1 } else { 3 };
+                run[start..end].iter_mut().take(most).for_each(|glyph| glyph.mask |= RPHF);
+            });
+            if script != Script::Mongolian {
+                syllable_forms(run);
+            }
+            stage(run, &[BEFORE[0], BEFORE[1], (b"nukt", GLOBAL, SYLLABLE), (b"akhn", GLOBAL, ORDERED)]);
+            forget(run);
+            stage(run, &[(b"rphf", RPHF, ORDERED)]);
+            each_syllable(run, |run, start, end, _| {
+                let first = run[start..end].iter_mut().take_while(|glyph| glyph.mask & RPHF != 0).find(|glyph| glyph.substituted);
+                first.into_iter().for_each(|glyph| glyph.kind = R);
+            });
+            forget(run);
+            stage(run, &[(b"pref", GLOBAL, ORDERED)]);
+            each_syllable(run, |run, start, end, _| {
+                run[start..end].iter_mut().find(|glyph| glyph.substituted).into_iter().for_each(|glyph| glyph.kind = V_PRE);
+            });
+            stage(run, &[
+                (b"rkrf", GLOBAL, ORDERED), (b"abvf", GLOBAL, ORDERED), (b"blwf", GLOBAL, ORDERED), (b"half", GLOBAL, ORDERED),
+                (b"pstf", GLOBAL, ORDERED), (b"vatu", GLOBAL, ORDERED), (b"cjct", GLOBAL, ORDERED),
+            ]);
+            circles(font, gsub, way.circle(), Some(R), run);
+            each_syllable(run, |run, start, end, kind| if whole(kind) { syllables::universal_order(&mut run[start..end]) });
+            stage(run, &[(b"isol", ISOL, PLAIN), (b"init", INIT, PLAIN), (b"medi", MEDI, PLAIN), (b"fina", FINA, PLAIN)]);
+            stage(run, &[
+                (b"abvs", GLOBAL, MANUAL_ZWJ), (b"blws", GLOBAL, MANUAL_ZWJ), (b"haln", GLOBAL, MANUAL_ZWJ),
+                (b"pres", GLOBAL, MANUAL_ZWJ), (b"psts", GLOBAL, MANUAL_ZWJ), LAST[0], LAST[1], LAST[2], LAST[3], LAST[4],
+            ]);
+        }
+    }
+}
+
+/// Which form each syllable has by its place in the word.
+fn syllable_forms(run: &mut Run) {
+    let (mut before, mut last) = (0..0, 0);
+    each_syllable(run, |run, start, end, kind| {
+        let joins = last != 0 && kind != OTHER;
+        if joins {
+            let form = if last == FINA { MEDI } else { INIT };
+            run[before.clone()].iter_mut().for_each(|glyph| glyph.mask = glyph.mask & !FORMS | form);
+        }
+        last = if kind == OTHER { 0 } else if joins { FINA } else { ISOL };
+        run[start..end].iter_mut().for_each(|glyph| glyph.mask |= last);
+        before = start..end;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,10 +471,10 @@ fn substitute(
     indic: Option<&Config>, right: bool, run: &mut Run,
 ) {
     let mut stage = |asked: &[(&[u8; 4], u32, Rules)]| gsub.apply(features, asked, right, run);
-    if script == Script::Arabic {
+    if matches!(script, Script::Arabic | Script::Syriac) {
         stage(&[(b"rtla", GLOBAL, PLAIN)]);
         stage(&[(b"ccmp", GLOBAL, MANUAL_ZWJ), (b"locl", GLOBAL, MANUAL_ZWJ)]);
-        for (tag, mask) in [(b"isol", ISOL), (b"fina", FINA), (b"medi", MEDI), (b"init", INIT)] {
+        for (tag, mask) in [(b"isol", ISOL), (b"fina", FINA), (b"fin2", FIN2), (b"fin3", FIN3), (b"medi", MEDI), (b"med2", MED2), (b"init", INIT)] {
             stage(&[(tag, mask, MANUAL_ZWJ)]);
         }
         stage(&[(b"rlig", GLOBAL, MANUAL_ZWJ)]);
@@ -353,7 +500,7 @@ fn substitute(
     };
     stage(&[(b"locl", GLOBAL, SYLLABLE), (b"ccmp", GLOBAL, SYLLABLE)]);
     let plan = Plan { gsub, features, config, script, old: tag[3] != b'2' && tag[3] != b'3', virama: font.glyph(config.virama) };
-    circles(font, gsub, run);
+    circles(font, gsub, kind::CIRCLE, Some(kind::REPHA), run);
     plan.positions(run);
     each_syllable(run, |run, start, end, kind| plan.initial(run, start, end, kind));
     let mut stage = |asked: &[(&[u8; 4], u32, Rules)]| gsub.apply(features, asked, right, run);
@@ -523,37 +670,14 @@ fn categories(_: &Config, script: Script, run: &mut Run) {
     }
 }
 
-/// Kinds of syllable, in the low bits of `Glyph::syllable`.
-const CONSONANT: u8 = 0;
+/// Another kind of syllable, beside those of `crate::syllables`.
 const SYMBOL_ONLY: u8 = 1;
-const BROKEN: u8 = 2;
-const OTHER: u8 = 3;
+const CONSONANT: u8 = WHOLE;
 
-/// Sets of places in a text a pattern may have come to, a bit each.
-struct Matcher {
-    at: [u128; kind::ALL],
-}
+type Kinds = Matcher<{ kind::ALL }>;
 
-impl Matcher {
-    fn one(&self, from: u128, kinds: &[u8]) -> u128 {
-        kinds.iter().fold(0, |to, &kind| to | (from & self.at[usize::from(kind)]) << 1)
-    }
-
-    fn maybe(&self, from: u128, kinds: &[u8]) -> u128 {
-        from | self.one(from, kinds)
-    }
-
-    fn many(from: u128, step: impl Fn(u128) -> u128) -> u128 {
-        let mut all = from;
-        loop {
-            let next = all | step(all);
-            if next == all {
-                return all;
-            }
-            all = next;
-        }
-    }
-
+/// The parts of the patterns.
+impl Kinds {
     /// `n`: a register shifter, and up to two nuktas.
     fn nukta(&self, from: u128) -> u128 {
         use kind::*;
@@ -593,10 +717,7 @@ fn syllables(run: &mut Run) {
     use kind::*;
     let (mut start, mut serial) = (0, 0u8);
     while start < run.len() {
-        let mut all = Matcher { at: [0; ALL] };
-        for (n, glyph) in run[start..].iter().take(126).enumerate() {
-            all.at[usize::from(glyph.kind)] |= 1 << n;
-        }
+        let all = Kinds::new(run[start..].iter().map(|glyph| glyph.kind));
         let reph = 1 | all.one(all.one(1, &[RA]), &[H]) | all.one(1, &[REPHA]);
         let repha = all.maybe(1, &[REPHA, CS]);
         let consonant = all.tail(all.nukta(all.maybe(all.one(repha, &[C, RA]), &[ZWJ])));
@@ -605,18 +726,12 @@ fn syllables(run: &mut Run) {
         let alone = all.tail(all.nukta(all.one(repha, &[PLACEHOLDER]) | all.one(reph, &[CIRCLE])));
         let symbol = all.syllable_tail(all.maybe(all.one(1, &[SYMBOL]), &[N]));
         let broken = all.tail(all.nukta(reph));
-        let length = |set: u128| 127 - (set | 1).leading_zeros();
-        // The longest; of those as long, the first.
-        let mut best = (0, OTHER);
-        for (set, kind) in [(consonant | vowel | alone, CONSONANT), (symbol, SYMBOL_ONLY), (broken, BROKEN)] {
-            if length(set) > best.0 {
-                best = (length(set), kind);
-            }
-        }
-        let end = (start + best.0.max(1) as usize).min(run.len());
+        let found = longest(&[(consonant | vowel | alone, CONSONANT), (symbol, SYMBOL_ONLY), (broken, BROKEN)]);
+        let (count, kind) = found.unwrap_or((1, OTHER));
+        let end = start + count;
         serial = serial % 63 + 1;
         for glyph in &mut run[start..end] {
-            glyph.syllable = serial << 2 | best.1;
+            glyph.syllable = serial << 2 | kind;
         }
         start = end;
     }
@@ -633,18 +748,20 @@ fn each_syllable(run: &mut Run, mut with: impl FnMut(&mut Run, usize, usize, u8)
 }
 
 /// Give syllables without a base a dotted circle to stand on.
-fn circles(font: &Font<'_>, gsub: &Layout<'_>, run: &mut Run) {
+fn circles(font: &Font<'_>, gsub: &Layout<'_>, kind: u8, repha: Option<u8>, run: &mut Run) {
     let Some(circle) = font.glyph('\u{25cc}') else { return };
     let (mut at, mut last) = (0, 0);
     while at < run.len() {
         let here = run[at];
         if here.syllable != last && here.syllable & 3 == BROKEN {
             let mut to = at;
-            while to < run.len() && run[to].syllable == here.syllable && run[to].kind == kind::REPHA {
+            while to < run.len() && run[to].syllable == here.syllable && Some(run[to].kind) == repha {
                 to += 1;
             }
-            let mut glyph = Glyph { glyph: circle, ch: 0x25cc, kind: kind::CIRCLE, place: place::BASE_C, class: BASE, mask: GLOBAL, ..here };
-            glyph.substituted = false;
+            let mut glyph = Glyph {
+                glyph: circle, ch: 0x25cc, kind, place: place::BASE_C, class: BASE, cluster: here.cluster, mask: here.mask,
+                syllable: here.syllable, ..Glyph::default()
+            };
             gsub.classify(&mut glyph);
             run.insert(to, glyph);
         }
@@ -1008,11 +1125,13 @@ mod tests {
     use super::*;
     use crate::font::tests::FONTS;
 
-    const SCRIPTS: [(&str, Script); 15] = [
+    const SCRIPTS: [(&str, Script); 21] = [
         ("Latin", Script::Latin), ("Hebrew", Script::Hebrew), ("Arabic", Script::Arabic), ("Devanagari", Script::Devanagari),
         ("Bengali", Script::Bengali), ("Gurmukhi", Script::Gurmukhi), ("Gujarati", Script::Gujarati), ("Tamil", Script::Tamil),
         ("Telugu", Script::Telugu), ("Kannada", Script::Kannada), ("Malayalam", Script::Malayalam), ("Thai", Script::Thai),
         ("Lao", Script::Lao), ("Hangul", Script::Hangul), ("Oriya", Script::Oriya),
+        ("Sinhala", Script::Sinhala), ("Khmer", Script::Khmer), ("Myanmar", Script::Myanmar), ("Tibetan", Script::Tibetan),
+        ("Syriac", Script::Syriac), ("Mongolian", Script::Mongolian),
     ];
 
     /// What HarfBuzz makes of the same text with the same fonts.
@@ -1027,7 +1146,7 @@ mod tests {
             let script = SCRIPTS.iter().find(|(name, _)| *name == fields[0]).unwrap().1;
             let font = Font::new(FONTS, fields[1].parse().unwrap()).unwrap();
             let text: Vec<char> = fields[2].split(' ').map(|c| char::from_u32(u32::from_str_radix(c, 16).unwrap()).unwrap()).collect();
-            let right = matches!(script, Script::Arabic | Script::Hebrew);
+            let right = matches!(script, Script::Arabic | Script::Hebrew | Script::Syriac);
             assert!(shape(&font, &text, script, right, &mut run));
             let got: Vec<String> = run.iter().map(|g| format!("{},{},{},{}", g.glyph, g.advance, g.dx, g.dy)).collect();
             let entry = wrong.entry(fields[0]).or_default();
@@ -1053,12 +1172,13 @@ mod tests {
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut random = |n: u32| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % u64::from(n)) as u32 };
         for round in 0..20_000 {
-            let (_, script) = SCRIPTS[random(15) as usize];
-            let font = Font::new(FONTS, (round % 22) as usize).unwrap();
+            let (_, script) = SCRIPTS[random(SCRIPTS.len() as u32) as usize];
+            let font = Font::new(FONTS, round % 30).unwrap();
             let text: Vec<char> = (0..random(30)).filter_map(|_| match random(8) {
                 0 => char::from_u32(0x200b + random(5)),
                 1 => char::from_u32(random(0x3000)),
-                _ => char::from_u32(0x580 + random(0x980)),
+                7 => char::from_u32(0x1780 + random(0x130)),
+                _ => char::from_u32(0x580 + random(0xb20)),
             }).collect();
             assert!(shape(&font, &text, script, round % 2 == 0, &mut run));
         }

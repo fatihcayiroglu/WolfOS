@@ -24,6 +24,9 @@ use shell_command::Command;
 use wolfos_model::screen_modes::{self, SCREENS};
 use wolfos_model::screenshot::Shot;
 use wolfos_model::ease::POINTERS;
+use wolfos_model::file_kinds::shown_by;
+use wolfos_model::lens::{Look, ZOOMS};
+use wolfos_model::speech::{Language, RATES};
 use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
@@ -39,12 +42,38 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font", b"access", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
+    b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny",
+    b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
+/// The commands whose last word Tab completes with the volume's names.
+const NAMING: &[&[u8]] = &[b"ls", b"cd", b"cat", b"rm", b"mv", b"cp", b"edit", b"touch", b"mkdir", b"run", b"open", b"files", b"editor", b"install"];
+/// The most names a second Tab shows.
+const CHOICES: usize = 48;
+
+/// The desktop's applications a command opens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum App {
+    Terminal,
+    Monitor,
+    Settings,
+    /// On the folder `Shell::edit_path` names.
+    Files,
+    Editor,
+}
+
+impl App {
+    fn find(name: &[u8]) -> Option<Self> {
+        let short = if name.len() > 4 && name[..4].eq_ignore_ascii_case(b"wolf") { &name[4..] } else { name };
+        [(&b"terminal"[..], Self::Terminal), (b"monitor", Self::Monitor), (b"settings", Self::Settings), (b"files", Self::Files), (b"editor", Self::Editor)]
+            .into_iter().find(|(own, _)| short.eq_ignore_ascii_case(own)).map(|(_, app)| app)
+    }
+}
+
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
 pub const BANNER: &[u8] = b"\x1b[1mWolfOS\x1b[m desktop terminal. Type \x1b[1mhelp\x1b[m for commands.\r\n";
@@ -70,6 +99,8 @@ pub struct Facts {
     pub unix: Option<u64>,
     /// The user's time zone, in minutes east of UTC.
     pub zone: i16,
+    /// Whether there is a sound device the screen reader is heard on.
+    pub sound: bool,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
 }
@@ -98,6 +129,10 @@ pub enum Action {
     Reboot,
     /// Open `Shell::edit_path` in WolfEditor.
     Edit,
+    /// Open an application, or show it if it is open.
+    Open(App),
+    /// Show the file `Shell::edit_path` with this program.
+    Show(&'static str),
     /// Switch the terminal's keyboard layout.
     Layout(KeyLayout),
     /// Show the interface at this scale, in percent; 0 follows the screen.
@@ -108,6 +143,8 @@ pub enum Action {
     Resolution(usize, Option<(u32, u32)>),
     /// Show times this many minutes east of UTC.
     Zone(i16),
+    /// Say what the windows are made of, for those who hear them.
+    Tree,
     /// Save a picture of the desktop on WolfFiles' volume.
     Screenshot(Shot),
     /// A foreground process runs; the prompt waits for
@@ -190,9 +227,8 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             (Some(screen), b"") => Some(setup.primary = screen as u8),
             _ => None,
         },
-        b"text" => LETTERS.into_iter()
-            .find(|size| core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).is_ok_and(|text| text.parse() == Ok(*size)))
-            .map(|size| setup.letters = size),
+        b"text" if rest == b"auto" => Some(setup.letters = display_viewport::AUTO),
+        b"text" => percent(rest, &LETTERS[1..]).map(|size| setup.letters = size),
         _ => None,
     };
     if changed.is_some() {
@@ -225,8 +261,19 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.put(b", primary: ");
     reply.number(u64::from(facts.setup.primary) + 1);
     reply.put(b", text ");
-    reply.number(facts.setup.letters.into());
-    reply.put(b"%\r\nscreens turn [1|2] 0|90|180|270\r\nscreens second right|left|above|below|mirror\r\nscreens primary 1|2, screens text 100|150|200\r\n");
+    if facts.setup.letters == display_viewport::AUTO {
+        reply.put(b"auto");
+    } else {
+        reply.number(facts.setup.letters.into());
+        reply.put(b"%");
+    }
+    reply.put(b"\r\nscreens turn [1|2] 0|90|180|270\r\nscreens second right|left|above|below|mirror\r\nscreens primary 1|2, screens text auto|100|150|200\r\n");
+}
+
+/// The one of `sizes` that `text` names, with or without a percent sign.
+fn percent(text: &[u8], sizes: &[u16]) -> Option<u16> {
+    let text = core::str::from_utf8(text.strip_suffix(b"%").unwrap_or(text)).ok()?;
+    sizes.iter().copied().find(|size| text.parse() == Ok(*size))
 }
 
 /// `access`: what makes the desktop easier to see and to use (ADR-0458);
@@ -235,6 +282,11 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
 fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.ran = Some("access");
     let (word, rest) = wanted.iter().position(|&b| b == b' ').map_or((wanted, &b""[..]), |at| (&wanted[..at], trim(&wanted[at..])));
+    if wanted == b"tree" {
+        // The desktop writes it before the prompt.
+        reply.action = Action::Tree;
+        return;
+    }
     let mut ease = facts.setup.ease;
     let switch = || match rest {
         b"on" => Some(true),
@@ -244,9 +296,16 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     let changed = match word {
         b"contrast" => switch().map(|on| ease.contrast = on),
         b"sticky" => switch().map(|on| ease.sticky = on),
-        b"pointer" => POINTERS.into_iter()
-            .find(|size| core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).is_ok_and(|text| text.parse() == Ok(*size)))
-            .map(|size| ease.pointer = size),
+        b"reader" => switch().map(|on| ease.reader = on),
+        b"keys" => switch().map(|on| ease.keys = on),
+        b"voice" => Language::find(rest).map(|language| ease.language = language),
+        b"speed" => percent(rest, &RATES).map(|rate| ease.rate = rate),
+        b"volume" => core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).ok().and_then(|text| text.parse().ok())
+            .filter(|&loud: &u8| loud <= 100).map(|loud| ease.loud = loud),
+        b"magnify" if Look::find(rest).is_some() => Look::find(rest).map(|look| ease.look = look),
+        b"magnify" if rest == b"off" => Some(ease.zoom = ZOOMS[0]),
+        b"magnify" => percent(rest, &ZOOMS).map(|size| ease.zoom = size),
+        b"pointer" => percent(rest, &POINTERS).map(|size| ease.pointer = size),
         _ => None,
     };
     if changed.is_some() {
@@ -259,9 +318,27 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.put(on(ease.sticky));
     reply.put(b", pointer ");
     reply.number(ease.pointer.into());
-    reply.put(b"%\r\n");
+    reply.put(b"%\r\nmagnifier ");
+    reply.number(ease.zoom.into());
+    reply.put(b"% on the ");
+    reply.put(ease.look.name().as_bytes());
+    reply.put(b", mouse keys ");
+    reply.put(on(ease.keys));
+    reply.put(b"\r\nreader ");
+    reply.put(on(ease.reader));
+    reply.put(b", voice ");
+    reply.put(ease.language.code().as_bytes());
+    reply.put(b", speed ");
+    reply.number(ease.rate.into());
+    reply.put(b"%, volume ");
+    reply.number(ease.loud.into());
+    reply.put(b"%");
+    if !facts.sound {
+        reply.put(b" (no sound device: it only writes)");
+    }
+    reply.put(b"\r\n");
     if changed.is_none() {
-        reply.put(b"access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\n");
+        reply.put(b"access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
     }
 }
 
@@ -1020,6 +1097,8 @@ pub struct Shell {
     programs: Programs,
     /// The process the prompt waits for.
     foreground: Option<u64>,
+    /// The last key was Tab.
+    tabbed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1043,7 +1122,7 @@ impl Shell {
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
             history: [Line::EMPTY; HISTORY], history_count: 0,
             history_next: 0, history_pos: 0, draft: Line::EMPTY,
-            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None,
+            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None, tabbed: false,
         }
     }
 
@@ -1784,6 +1863,7 @@ impl Shell {
                 self.reset_line();
                 continue;
             }
+            self.tabbed &= byte == b'\t';
             match self.escape {
                 Escape::Started => {
                     self.escape = match byte {
@@ -1881,7 +1961,10 @@ impl Shell {
                     self.line.remove();
                     self.redraw(&mut reply, true);
                 }
-                b'\t' => self.complete(&mut reply),
+                b'\t' => {
+                    let again = core::mem::replace(&mut self.tabbed, true);
+                    self.complete(again, &mut reply, volume);
+                }
                 0x20..=0x7e => self.insert(&[byte], &mut reply),
                 0xc2..=0xf4 => {
                     self.pending[0] = byte;
@@ -2049,7 +2132,7 @@ impl Shell {
         }
     }
 
-    fn complete(&mut self, reply: &mut Reply) {
+    fn complete(&mut self, again: bool, reply: &mut Reply, volume: &mut dyn Volume) {
         let len = self.typed().len();
         if self.line.cursor() != len || len == 0 {
             return;
@@ -2057,10 +2140,144 @@ impl Shell {
         // Only unique matches extend the line. Tab never runs a command.
         let mut matches = COMPLETIONS.iter().copied()
             .filter(|candidate| candidate.starts_with(self.typed().as_bytes()));
-        let Some(candidate) = matches.next() else { return };
+        let Some(candidate) = matches.next() else { return self.complete_name(again, reply, volume) };
         if matches.next().is_none() {
+            // A whole command may take a name.
+            if candidate.len() == len {
+                return self.complete_name(again, reply, volume);
+            }
             self.insert(&candidate[len..], reply);
+        } else if again {
+            reply.put(b"\r\n");
+            let typed = self.line;
+            for candidate in COMPLETIONS.iter().filter(|candidate| candidate.starts_with(typed.as_str().as_bytes())) {
+                reply.put(trim(candidate));
+                reply.put(b"  ");
+            }
+            self.again(reply);
         }
+    }
+
+    /// The prompt and the line once more, below what was shown.
+    fn again(&mut self, reply: &mut Reply) {
+        reply.put(b"\r\n");
+        reply.put(PROMPT);
+        reply.put(self.typed().as_bytes());
+    }
+
+    /// Tab in the last word of a command that takes names: what all names
+    /// that begin so have in common, and a second time the names.
+    fn complete_name(&mut self, again: bool, reply: &mut Reply, volume: &mut dyn Volume) {
+        let line = self.line;
+        let typed = line.as_str();
+        let Some((before, word)) = typed.rsplit_once(' ') else { return };
+        let command = before.split(' ').next().unwrap_or("");
+        if !NAMING.contains(&command.as_bytes()) || word.contains('"') {
+            return;
+        }
+        let (folder, start) = word.rfind('/').map_or(("", word), |at| (&word[..at + 1], &word[at + 1..]));
+        let Some(folder) = self.resolve(folder.as_bytes()) else { return };
+        let mut common = Line::<LINE>::EMPTY;
+        let (mut found, mut ends) = (0usize, false);
+        let listed = volume.list(folder.as_str(), &mut |name, is_folder, _| {
+            // A name with spaces has to be quoted from its beginning on.
+            if !name.starts_with(start) || name.contains(' ') || name.len() > LINE {
+                return;
+            }
+            found += 1;
+            ends = is_folder;
+            if found == 1 {
+                common = Line::of(name);
+            } else {
+                let same: usize = common.as_str().chars().zip(name.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+                common = Line::of(&name[..same]);
+            }
+        });
+        if listed.is_err() || found == 0 {
+            return;
+        }
+        let rest = &common.as_str().as_bytes()[start.len()..];
+        if !rest.is_empty() || found == 1 {
+            self.insert(rest, reply);
+            if found == 1 && ends && !self.overflow {
+                self.insert(b"/", reply);
+            }
+        } else if again {
+            reply.put(b"\r\n");
+            let mut shown = 0;
+            let _ = volume.list(folder.as_str(), &mut |name, is_folder, _| {
+                if name.starts_with(start) && !name.contains(' ') {
+                    shown += 1;
+                    if shown <= CHOICES {
+                        reply.put(name.as_bytes());
+                        reply.put(if is_folder { b"/  " } else { b"  " });
+                    }
+                }
+            });
+            if shown > CHOICES {
+                reply.put(b"...");
+            }
+            self.again(reply);
+        }
+    }
+
+    /// A command that opens an application, if `line` is one: say so and
+    /// say true. `open NAME` takes an application, a folder or a file.
+    fn app_command(&mut self, line: &[u8], reply: &mut Reply, volume: &mut dyn Volume) -> bool {
+        let mut words = words(line);
+        let Some(word) = words.next() else { return false };
+        let (argument, more) = (words.next().map(|word| unquote(word).0), words.next().is_some());
+        let opens = word == b"open";
+        let Some(app) = (if opens { argument.and_then(App::find) } else { App::find(word) }) else {
+            if !opens {
+                return false;
+            }
+            reply.ran = Some("open");
+            if argument.is_none() || more {
+                reply.put(b"open settings | files | monitor | editor | terminal\r\nopen FOLDER shows it in WolfFiles, open FILE in the program for it\r\n");
+                return true;
+            }
+            return self.open_path(argument.unwrap_or(b""), None, reply, volume);
+        };
+        reply.ran = Some("open");
+        let path = if opens { None } else { argument };
+        match (app, path) {
+            _ if more => reply.put(b"takes one name\r\n"),
+            (App::Files | App::Editor, Some(path)) => return self.open_path(path, Some(app), reply, volume),
+            (_, Some(_)) => reply.put(b"takes no name\r\n"),
+            _ => {
+                self.edit = self.cwd;
+                reply.action = Action::Open(app);
+            }
+        }
+        true
+    }
+
+    /// Open the folder or file `name` in `app`, or in what fits it.
+    fn open_path(&mut self, name: &[u8], app: Option<App>, reply: &mut Reply, volume: &mut dyn Volume) -> bool {
+        reply.ran = Some("open");
+        let refused = |reply: &mut Reply, why: &[u8]| {
+            reply.put(b"open: ");
+            reply.put(why);
+            reply.put(b"\r\n");
+        };
+        let Some(path) = self.resolve(name) else {
+            refused(reply, b"path too long");
+            return true;
+        };
+        let kind = if path.len == 0 { Some(true) } else { volume.kind(path.as_str()) };
+        self.edit = path;
+        match (kind, app) {
+            (Some(true), None | Some(App::Files)) => reply.action = Action::Open(App::Files),
+            (Some(true), _) => refused(reply, b"is_a_folder"),
+            (Some(false), Some(App::Files)) => refused(reply, b"not_a_folder"),
+            (None, Some(App::Editor)) if volume.writable(path.as_str()) => reply.action = Action::Edit,
+            (None, _) => refused(reply, b"not_found"),
+            (Some(false), None) if let Some(program) = shown_by(path.name()) => reply.action = Action::Show(program),
+            (Some(false), _) if !volume.writable(path.as_str()) => refused(reply, b"read_only; cat shows it"),
+            (Some(false), _) => reply.action = Action::Edit,
+        }
+        true
     }
 
     /// `arg` from the working folder, or from the root when it starts with
@@ -2270,7 +2487,8 @@ impl Shell {
             if spelled.is_none() {
                 copy[..n].copy_from_slice(line);
             }
-            if self.file_command(&copy[..n], reply, volume)
+            if self.app_command(&copy[..n], reply, volume)
+                || self.file_command(&copy[..n], reply, volume)
                 || self.process_command(&copy[..n], reply, procs, volume)
             {
                 return;
@@ -2367,7 +2585,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (all: cat docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2542,6 +2760,7 @@ mod tests {
             metadata_frames: 4,
             allocated_frames: 1_020,
             setup: Setup::PLAIN,
+            sound: false,
             screens: Default::default(),
             unix: Some(1_798_398_309),
             zone: 180,
@@ -2945,6 +3164,105 @@ mod tests {
     }
 
     #[test]
+    fn applications_folders_and_files_open_from_the_prompt() {
+        let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
+        let mut opens = |line: &str| {
+            let (text, ran, action) = run_on(&mut shell, &mut mem, line);
+            (text, ran, action, shell.edit_path().to_string())
+        };
+        for (line, app) in [
+            ("settings", App::Settings), ("wolfsettings", App::Settings), ("WolfSettings", App::Settings), ("open settings", App::Settings),
+            ("monitor", App::Monitor), ("open WolfMonitor", App::Monitor), ("editor", App::Editor), ("open editor", App::Editor),
+            ("open terminal", App::Terminal), ("files", App::Files), ("wolffiles", App::Files),
+        ] {
+            let (text, ran, action, _) = opens(line);
+            assert_eq!((text.as_str(), ran, action), ("", Some("open"), Action::Open(app)), "{line}");
+        }
+        // A folder in WolfFiles, a file in what is made for it.
+        assert_eq!((opens("files docs").2, opens("files docs").3.as_str()), (Action::Open(App::Files), "docs"));
+        assert_eq!((opens("open docs").2, opens("open /").3.as_str()), (Action::Open(App::Files), ""));
+        let (_, _, action, path) = opens("open docs/readme.txt");
+        assert_eq!((action, path.as_str()), (Action::Edit, "docs/readme.txt"));
+        opens("mkdir notes");
+        opens("touch notes/a.png");
+        let (_, _, action, path) = opens("open notes/a.png");
+        assert_eq!((action, path.as_str()), (Action::Show("view"), "notes/a.png"));
+        assert_eq!(opens("editor notes/a.png").2, Action::Edit, "asked for by name");
+        assert_eq!(opens("editor new.txt").2, Action::Edit);
+        // What cannot be opened says why and does nothing.
+        for (line, why) in [
+            ("open nowhere", "open: not_found"), ("files docs/readme.txt", "open: not_a_folder"), ("editor docs", "open: is_a_folder"),
+            ("settings now", "takes no name"), ("files a b", "takes one name"), ("open", "open settings | files"), ("open a b", "open settings | files"),
+        ] {
+            let (text, ran, action, _) = opens(line);
+            assert!(text.contains(why), "{line}: {text}");
+            assert_eq!((ran, action), (Some("open"), Action::None), "{line}");
+        }
+        assert_eq!(opens("settingsx").1, Some("unknown"));
+        assert!(opens("help").0.contains("open: settings, files [FOLDER], monitor, editor [FILE]"));
+    }
+
+    #[test]
+    fn tab_completes_names_and_twice_shows_the_choices() {
+        let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
+        for line in ["mkdir notes", "touch notes/alpha.txt", "touch notes/alps.txt", "touch notes/ışık.txt", "touch notes/ışın.txt", "touch \"notes/a b.txt\""] {
+            run_on(&mut shell, &mut mem, line);
+        }
+        let mut tab = |typed: &str| {
+            let reply = shell.input_on(format!("\x03{typed}").as_bytes(), facts, &mut mem);
+            let shown = text(&reply).to_string();
+            (std::str::from_utf8(shell.line()).unwrap().to_string(), shown)
+        };
+        assert_eq!(tab("cat do\t").0, "cat docs/");
+        assert_eq!(tab("cat docs/r\t").0, "cat docs/readme.txt");
+        assert_eq!(tab("open no\t").0, "open notes/");
+        assert_eq!(tab("mv docs/readme.txt no\t").0, "mv docs/readme.txt notes/");
+        // As far as all agree, never through half a letter.
+        assert_eq!(tab("cat notes/al\t").0, "cat notes/alp");
+        assert_eq!(tab("cat notes/ı\t").0, "cat notes/ışı");
+        // The second Tab shows what there is, and the line again.
+        let (line, shown) = tab("cat notes/alp\t\t");
+        assert_eq!(line, "cat notes/alp");
+        assert!(shown.contains("alpha.txt  alps.txt  ") && shown.ends_with("cat notes/alp"), "{shown}");
+        assert!(!tab("cat notes/alp\t").1.contains("alpha"), "one Tab shows nothing");
+        // Commands too, without running any.
+        let (line, shown) = tab("p\t\t");
+        assert!(line == "p" && shown.contains("poweroff  ") && shown.contains("pwd  "), "{shown}");
+        // Nothing to complete, or not a name's place.
+        for line in ["cat nowhere/x\t", "cat zz\t\t", "echo do\t", "cat \"no\t"] {
+            assert_eq!(tab(line).0, line.trim_end_matches('\t'));
+        }
+        assert_eq!(tab("sett\t").0, "settings");
+    }
+
+    #[test]
+    fn what_helps_to_see_is_asked_for_by_name() {
+        let ask = |line: &[u8]| {
+            let mut reply = Reply::new();
+            access_command(line, facts(), &mut reply);
+            (reply.action, text(&reply).to_string())
+        };
+        use wolfos_model::ease::Ease;
+        let plain = Ease::PLAIN;
+        for (line, ease) in [
+            (&b"reader on"[..], Ease { reader: true, ..plain }), (b"keys on", Ease { keys: true, ..plain }),
+            (b"magnify 300", Ease { zoom: 300, ..plain }), (b"magnify 800%", Ease { zoom: 800, ..plain }), (b"magnify off", plain),
+            (b"magnify lens", Ease { look: Look::Glass, ..plain }), (b"magnify strip", Ease { look: Look::Strip, ..plain }),
+            (b"voice tr", Ease { language: Language::Turkish, ..plain }), (b"speed 200%", Ease { rate: 200, ..plain }), (b"volume 35", Ease { loud: 35, ..plain }),
+        ] {
+            assert_eq!(ask(line).0, Action::Setup(Setup { ease, ..Setup::PLAIN }), "{line:?}");
+        }
+        for wrong in [&b"magnify 250"[..], b"magnify", b"magnify 99999999", b"reader", b"keys maybe", b"voice xx", b"speed 210", b"volume 101", b"volume -1", b"volume"] {
+            let (action, shown) = ask(wrong);
+            assert!(action == Action::None && shown.contains("access magnify off|150"), "{shown}");
+        }
+        assert!(ask(b"").1.contains("magnifier 100% on the screen, mouse keys off\r\nreader off, voice en, speed 100%, volume 100% (no sound device: it only writes)\r\n"), "{}", ask(b"").1);
+        let mut reply = Reply::new();
+        access_command(b"", Facts { sound: true, ..facts() }, &mut reply);
+        assert!(!text(&reply).contains("no sound device"));
+    }
+
+    #[test]
     fn help_and_halt_prefix_is_ambiguous_and_never_executes() {
         let mut shell = Shell::new();
         shell.input(b"h", facts);
@@ -3245,7 +3563,7 @@ mod tests {
         };
         let (action, shown) = ask(b"");
         assert_eq!(action, Action::None);
-        assert!(shown.starts_with("screen 1  1280x800  300x190 mm  turn 0\r\nscreen 2  1280x800  turn 0\r\nsecond screen: right, primary: 1, text 100%\r\n"), "{shown}");
+        assert!(shown.starts_with("screen 1  1280x800  300x190 mm  turn 0\r\nscreen 2  1280x800  turn 0\r\nsecond screen: right, primary: 1, text auto\r\n"), "{shown}");
         for (line, want) in [
             (&b"turn 90"[..], Setup { turns: [Turn::Quarter, Turn::None], ..Setup::PLAIN }),
             (b"turn 2 270", Setup { turns: [Turn::None, Turn::ThreeQuarters], ..Setup::PLAIN }),

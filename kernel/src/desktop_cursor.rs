@@ -58,6 +58,12 @@ pub fn area(x: u32, y: u32, width: u32, height: u32, size: u16) -> Option<Area> 
     Some((x, y, length(WIDTH).min(width - x), length(HEIGHT).min(height - y)))
 }
 
+/// The units whose pixels it may touch: where units and pixels don't line up,
+/// it ends in part of one more than `area` has.
+pub fn reach((x, y, w, h): Area, width: u32, height: u32) -> Area {
+    (x, y, (w + 1).min(width - x), (h + 1).min(height - y))
+}
+
 /// The smallest area holding both, for one repaint when they overlap.
 pub fn union(a: Area, b: Area) -> Area {
     let x = a.0.min(b.0);
@@ -95,9 +101,10 @@ impl Arrow {
         Self { width: 0, height: 0, cover: [[0; 2]; PIXELS] }
     }
 
-    /// Work it out for `percent`: the screen's scale times the pointer's size.
-    pub fn shape(&mut self, percent: u16) {
-        let percent = u32::from(percent).clamp(1, MOST);
+    /// Work it out for the screen's `scale` and the pointer's own `size`, both
+    /// in percent. Together they can be more than either's type holds.
+    pub fn shape(&mut self, scale: u16, size: u16) {
+        let percent = (u32::from(scale) * u32::from(size) / 100).clamp(1, MOST);
         let length = |units: u32| (units * percent).div_ceil(100);
         (self.width, self.height) = (length(WIDTH), length(HEIGHT));
         for row in 0..self.height {
@@ -194,7 +201,7 @@ mod tests {
 
     fn drawn(percent: u16, corner: (i32, i32), size: (u32, u32), tip: (i32, i32), under: u32) -> Vec<u32> {
         let mut arrow = Box::new(Arrow::new());
-        arrow.shape(percent);
+        arrow.shape(percent, 100);
         let mut tile = vec![under; (size.0 * size.1) as usize];
         arrow.draw(&mut tile, corner, size.0, tip);
         tile
@@ -242,6 +249,37 @@ mod tests {
             assert_ne!(at(0, below), under);
             assert_eq!(at(-1, below), under);
         }
+    }
+
+    #[test]
+    fn a_large_pointer_on_a_fine_screen_is_as_large_as_asked() {
+        let mut arrow = Box::new(Arrow::new());
+        for (scale, size, percent) in [(100, 100, 100), (75, 150, 112), (400, 150, 600), (400, 200, 800), (800, 200, MOST)] {
+            arrow.shape(scale, size);
+            assert_eq!((arrow.width, arrow.height), ((WIDTH * percent).div_ceil(100), (HEIGHT * percent).div_ceil(100)), "{scale} {size}");
+        }
+    }
+
+    #[test]
+    fn nothing_of_it_is_left_where_it_was_at_any_scale() {
+        use wolfos_model::display_viewport::Viewport;
+        for percent in [75, 100, 125, 150, 175, 200, 250, 300, 400] {
+            for size in [100, 150, 200] {
+                let view = Viewport::scaled(3840, 2160, percent).unwrap();
+                let (width, height) = view.logical_size();
+                let mut arrow = Box::new(Arrow::new());
+                arrow.shape(percent, size);
+                for at in 0..8 {
+                    let own = area(100 + at, 90 + at, width, height, size).unwrap();
+                    let (x, y, w, h) = reach(own, width, height);
+                    let painted = |from: u32, length: u32| view.pixel(from as i32)..view.pixel((from + length) as i32);
+                    let end = |from: u32, length: u32| view.pixel(from as i32) + length as i32;
+                    assert!(end(x, arrow.width) <= painted(x, w).end, "{percent}% {size}% at {x}");
+                    assert!(end(y, arrow.height) <= painted(y, h).end, "{percent}% {size}% at {y}");
+                }
+            }
+        }
+        assert_eq!(reach((630, 470, 10, 10), 640, 480), (630, 470, 10, 10));
     }
 
     #[test]

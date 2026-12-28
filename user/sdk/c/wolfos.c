@@ -552,3 +552,144 @@ int wolf_date_at(i64 seconds, struct wolf_date *out) {
     out->weekday = (int)((days + 3) % 7);
     return 0;
 }
+
+/* What a window is made of (ADR-0460); the list's form is in the SDK's
+ * README. */
+static unsigned char *part_of(const struct wolf_access *a, int n) {
+    return n >= 0 && n < a->count ? (unsigned char *)a->bytes + 4 + 16 * n : 0;
+}
+
+static void two(unsigned char *at, int value) {
+    at[0] = (unsigned char)value;
+    at[1] = (unsigned char)(value >> 8);
+}
+
+static int within(int value, int least, int most) { return value < least ? least : value > most ? most : value; }
+
+/* The bytes of the beginning of text that fit in 255, whole characters. */
+static int beginning(const char *text) {
+    size_t n = strlen(text);
+    if (n > 255) {
+        n = 255;
+        while (n && ((unsigned char)text[n] & 0xc0) == 0x80) n--;
+    }
+    return (int)n;
+}
+
+void wolf_access_reset(struct wolf_access *a) { a->count = a->text = 0; }
+
+int wolf_access_add(struct wolf_access *a, enum wolf_role role, int state, int parent, const char *name, const char *value,
+                    int x, int y, int w, int h) {
+    int names = beginning(name), values = role == ROLE_PASSWORD ? 0 : beginning(value);
+    if (a->count == ACCESS_PARTS || a->text + names + values > ACCESS_BYTES - ACCESS_TEXTS) return -1;
+    unsigned char *part = a->bytes + 4 + 16 * a->count;
+    part[0] = (unsigned char)role;
+    part[1] = (unsigned char)(state & (PART_CHECKED | PART_DISABLED | PART_SELECTED | PART_LIVE));
+    part[2] = parent >= 0 && parent < a->count ? (unsigned char)parent : ACCESS_NONE;
+    part[3] = (unsigned char)names;
+    part[4] = (unsigned char)values;
+    part[5] = 0;
+    two(part + 6, within(x, -32768, 32767));
+    two(part + 8, within(y, -32768, 32767));
+    two(part + 10, within(w, 0, 65535));
+    two(part + 12, within(h, 0, 65535));
+    two(part + 14, values);
+    memcpy(a->bytes + ACCESS_TEXTS + a->text, name, (size_t)names);
+    memcpy(a->bytes + ACCESS_TEXTS + a->text + names, value, (size_t)values);
+    a->text += names + values;
+    return a->count++;
+}
+
+void wolf_access_cursor(struct wolf_access *a, int n, int at) {
+    unsigned char *part = part_of(a, n);
+    if (part && at >= 0 && at <= part[4]) two(part + 14, at);
+}
+
+static int takes_focus(const struct wolf_access *a, int n) {
+    const unsigned char *part = part_of(a, n);
+    return part && !(part[1] & PART_DISABLED) &&
+           (part[0] == ROLE_BUTTON || part[0] == ROLE_EDIT || part[0] == ROLE_PASSWORD || part[0] == ROLE_CHECK ||
+            part[0] == ROLE_ITEM || part[0] == ROLE_SLIDER);
+}
+
+i64 wolf_access_send(i64 win, struct wolf_access *a) {
+    unsigned char *list = a->bytes;
+    int parts = 4 + 16 * a->count;
+    /* The texts go right behind the parts there are, and back again. */
+    memmove(list + parts, list + ACCESS_TEXTS, (size_t)a->text);
+    list[0] = (unsigned char)a->count;
+    list[1] = takes_focus(a, a->focus) ? (unsigned char)a->focus : ACCESS_NONE;
+    list[2] = list[3] = 0;
+    i64 done = wolf_call(SYS_WIN_ACCESS, (u64)win, (u64)list, (u64)(parts + a->text));
+    memmove(list + ACCESS_TEXTS, list + parts, (size_t)a->text);
+    return done;
+}
+
+static void place_of(const struct wolf_access *a, int n, int *x, int *y, int *w, int *h) {
+    const unsigned char *part = part_of(a, n);
+    *x = (short)(part[6] | part[7] << 8);
+    *y = (short)(part[8] | part[9] << 8);
+    *w = part[10] | part[11] << 8;
+    *h = part[12] | part[13] << 8;
+}
+
+int wolf_access_at(const struct wolf_access *a, int x, int y) {
+    for (int n = a->count - 1; n >= 0; n--) {
+        int left, top, w, h;
+        place_of(a, n, &left, &top, &w, &h);
+        if (takes_focus(a, n) && x >= left && x < left + w && y >= top && y < top + h) return n;
+    }
+    return -1;
+}
+
+static int far(int value) { return value < 0 ? -value : value; }
+
+/* The nearest part in a direction; one straight ahead before others. */
+static int beside(const struct wolf_access *a, int dx, int dy) {
+    int x, y, w, h, best = -1, least = 0;
+    if (!part_of(a, a->focus)) return -1;
+    place_of(a, a->focus, &x, &y, &w, &h);
+    int mx = 2 * x + w, my = 2 * y + h;
+    for (int n = 0; n < a->count; n++) {
+        if (n == a->focus || !takes_focus(a, n)) continue;
+        place_of(a, n, &x, &y, &w, &h);
+        int tx = 2 * x + w - mx, ty = 2 * y + h - my;
+        int ahead = tx * dx + ty * dy, aside = far(tx * dy) + far(ty * dx);
+        if (ahead > 0 && aside <= 4 * ahead && (best < 0 || ahead + 3 * aside < least)) {
+            best = n;
+            least = ahead + 3 * aside;
+        }
+    }
+    return best;
+}
+
+int wolf_access_key(struct wolf_access *a, u32 usage, int down) {
+    unsigned char held = usage == 0xe1 ? 1 : usage == 0xe5 ? 2 : 0;
+    if (held) {
+        a->shift = down ? a->shift | held : (unsigned char)(a->shift & ~held);
+        return ACCESS_NOTHING;
+    }
+    if (!down || !a->count) return ACCESS_NOTHING;
+    const unsigned char *part = part_of(a, a->focus);
+    int writes = part && (part[0] == ROLE_EDIT || part[0] == ROLE_PASSWORD), to = -1;
+    switch (usage) {
+    case 0x2b: {
+        int next = part ? a->focus : 0;
+        for (int n = 0; n < a->count && to < 0; n++) {
+            next = (next + (a->shift ? a->count - 1 : 1)) % a->count;
+            if (takes_focus(a, next)) to = next;
+        }
+        break;
+    }
+    case 0x4f: to = writes ? -1 : beside(a, 1, 0); break;
+    case 0x50: to = writes ? -1 : beside(a, -1, 0); break;
+    case 0x51: to = beside(a, 0, 1); break;
+    case 0x52: to = beside(a, 0, -1); break;
+    case 0x28: case 0x58: case 0x2c:
+        return !writes && takes_focus(a, a->focus) ? a->focus : ACCESS_NOTHING;
+    default: break;
+    }
+    if (to < 0 || to == a->focus) return ACCESS_NOTHING;
+    a->focus = to;
+    return ACCESS_MOVED;
+}

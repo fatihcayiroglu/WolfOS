@@ -54,7 +54,7 @@ pub struct Glyph {
 impl Glyph {
     /// Which part of a ligature it is or is on; 0 for none, and for one
     /// itself.
-    fn component(&self) -> u8 {
+    pub fn component(&self) -> u8 {
         if self.whole { 0 } else { self.part }
     }
 }
@@ -191,13 +191,13 @@ pub struct Rules {
 }
 
 /// Lookups a table has at most here.
-const LOOKUPS: usize = 512;
+const LOOKUPS: usize = 1536;
 /// The most subtables of a lookup, rules for one glyph and lookups of a
-/// feature that are looked at. The fonts here have 12, 96 and 14: a table that
-/// claims more is damaged, or made to keep the machine busy.
-const SUBTABLES: usize = 512;
+/// feature that are looked at. The fonts here have 736, 96 and 1143, the
+/// Tibetan one: a table that claims more is damaged, or made to keep the machine busy.
+const SUBTABLES: usize = 1024;
 const RULES: usize = 1024;
-const PER_FEATURE: usize = 256;
+const PER_FEATURE: usize = 1280;
 
 /// How many of something there are to look at.
 fn up_to(count: u16, most: usize) -> core::ops::Range<usize> {
@@ -462,7 +462,13 @@ const ZWJ: u32 = 0x200d;
 
 /// Characters that show nothing by themselves.
 pub fn ignorable(ch: u32) -> bool {
-    matches!(ch, 0xad | 0x34f | 0x61c | 0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfe00..=0xfe0f | 0xfeff)
+    matches!(ch, 0xad | 0x34f | 0x61c | 0x17b4 | 0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfe00..=0xfe0f | 0xfeff | 0xe0000..=0xe0fff)
+}
+
+/// Those of them that fonts have glyphs for, which matching doesn't pass over:
+/// the ones that choose a Mongolian letter's look, and the letters of flags.
+fn chooses(ch: u32) -> bool {
+    matches!(ch, 0x180b..=0x180d | 0x180f | 0xe0020..=0xe007f)
 }
 
 impl<'a> Pass<'a, '_> {
@@ -489,7 +495,7 @@ impl<'a> Pass<'a, '_> {
     /// Whether matching passes over a glyph that isn't what is wanted.
     fn skips(&self, glyph: &Glyph, context: bool) -> bool {
         let position = self.layout.positions;
-        ignorable(glyph.ch) && !glyph.ligated
+        ignorable(glyph.ch) && !glyph.ligated && !chooses(glyph.ch)
             && (position || context && !self.rules.manual_zwnj || glyph.ch != ZWNJ)
             && (context || !self.rules.manual_zwj || glyph.ch != ZWJ)
     }
@@ -628,15 +634,6 @@ impl<'a> Pass<'a, '_> {
         let mut places = [0; SEQUENCE];
         let first = self.run[at];
         self.input(at, count, Wanted::Glyphs(ligature.from(4)?), false, &mut places)?;
-        // Parts on different ligatures do not come together.
-        for &n in &places[1..count] {
-            let glyph = self.run[n];
-            let same = glyph.lig == first.lig && glyph.component() == first.component();
-            if first.lig != 0 && first.component() != 0 && !same || glyph.lig != 0 && glyph.component() != 0 && first.lig != glyph.lig
-            {
-                return None;
-            }
-        }
         let parts = |glyph: &Glyph| if glyph.whole && glyph.class == LIGATURE { glyph.part.max(1) } else { 1 };
         let marks = places[..count].iter().all(|&n| self.run[n].class == MARK);
         let based = !marks && first.class == BASE && places[1..count].iter().all(|&n| self.run[n].class == MARK);
@@ -693,6 +690,17 @@ impl<'a> Pass<'a, '_> {
         let syllable = Some(self.run[at].syllable);
         for n in 1..count {
             places[n] = self.find(places[n - 1], true, false, syllable, Some(&|glyph| wanted.is(n - usize::from(!from_first), glyph.glyph)))?;
+        }
+        // Glyphs on different ligatures, or parts of one, don't go together,
+        // unless the ligature the first is on is passed over.
+        let first = self.run[at];
+        let on = |glyph: &Glyph| glyph.lig != 0 && glyph.component() != 0;
+        let apart = places[1..count].iter().map(|&n| self.run[n]).any(|glyph| {
+            if on(&first) { (glyph.lig, glyph.component()) != (first.lig, first.component()) } else { on(&glyph) && glyph.lig != first.lig }
+        });
+        if apart {
+            let base = self.run[..at].iter().rev().take_while(|glyph| glyph.lig == first.lig).find(|glyph| glyph.component() == 0);
+            (on(&first) && base.is_some_and(|base| self.ignores(base) || self.skips(base, false))).then_some(())?;
         }
         Some(())
     }
@@ -976,9 +984,10 @@ impl<'a> Pass<'a, '_> {
             bases.table(2 + 2 * (classes * base + class))?
         };
         let base_anchor = anchor(base_anchor)?;
+        let height = self.run[to].dy;
         let glyph = &mut self.run[at];
         glyph.dx = base_anchor.0.wrapping_sub(mark_anchor.0);
-        glyph.dy = base_anchor.1.wrapping_sub(mark_anchor.1);
+        glyph.dy = base_anchor.1.wrapping_sub(mark_anchor.1).wrapping_add(height);
         (glyph.on, glyph.cursive) = ((to as isize - at as isize) as i16, false);
         Some(at + 1)
     }
@@ -988,8 +997,16 @@ fn anchor(table: Data<'_>) -> Option<(i16, i16)> {
     Some((table.i16(2)?, table.i16(4)?))
 }
 
-/// Turn what glyphs stand on into where they are.
+/// Turn what glyphs stand on into where they are. A mark is at the height
+/// what it stands on had when the font put it there; only a cursive join
+/// moves both.
 pub fn settle(run: &mut Run, right: bool) {
+    for at in (0..run.count).rev() {
+        let base = at.checked_add_signed(run[at].on.into()).filter(|&to| to < at && !run[at].cursive);
+        if let Some(base) = base {
+            run[at].dy = run[at].dy.wrapping_sub(run[base].dy);
+        }
+    }
     for at in 0..run.count {
         settle_one(run, at, right, 0);
     }

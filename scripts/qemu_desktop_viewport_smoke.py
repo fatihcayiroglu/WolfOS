@@ -40,6 +40,12 @@ def canvas_of(screen, percent):
     return tuple((pixels - 1) * 100 // percent + 1 for pixels in screen)
 
 
+def letters_on(canvas):
+    """How large WolfTerminal's text is on a canvas until someone chooses, as
+    `letters` in model/src/screen_setup.rs."""
+    return 150 if canvas[0] >= 1600 and canvas[1] >= 900 else 100
+
+
 def right_of_text(width, at):
     """The first pixel right of the status bar's text, 100 cells wide."""
     return at(min(6 + GRID[0], width))
@@ -69,7 +75,9 @@ def validate_capture(shot, physical, percent, terminal):
         raise ValueError("taskbar does not start on its pixel")
 
     tx, ty = terminal
-    if not (LEFT <= tx <= lw - GRID[0] - RIGHT and TOP <= ty <= lh - GRID[1] - BOTTOM):
+    letters = letters_on((lw, lh))
+    grid = tuple(side * letters // 100 for side in GRID)
+    if not (LEFT <= tx <= lw - grid[0] - RIGHT and TOP <= ty <= lh - grid[1] - BOTTOM):
         raise ValueError("terminal is outside the logical desktop")
     # The status bar fills the top edge from one side to the other, with a
     # line below it and room left of its text.
@@ -87,8 +95,8 @@ def validate_capture(shot, physical, percent, terminal):
         if span(y, 0, clear) != BG * clear:
             raise ValueError(f"desktop background is incorrect in row {y}")
     # The frame of the focused terminal, on all sides.
-    x0, x1 = at(tx - LEFT), at(tx + GRID[0] + RIGHT)
-    y0, y1 = at(ty - TOP), at(ty + GRID[1] + BOTTOM)
+    x0, x1 = at(tx - LEFT), at(tx + grid[0] + RIGHT)
+    y0, y1 = at(ty - TOP), at(ty + grid[1] + BOTTOM)
     if span(y0, x0, x1) != FRAME * (x1 - x0) or span(y0 - 1, x0, x1) == FRAME * (x1 - x0):
         raise ValueError("WolfTerminal's top edge is not on its pixels")
     for y in range(y0, y1):
@@ -96,8 +104,8 @@ def validate_capture(shot, physical, percent, terminal):
             raise ValueError(f"WolfTerminal's sides are not on their pixels in row {y}")
         if x1 < width and span(y, x1, x1 + 1) == FRAME:
             raise ValueError(f"WolfTerminal is too wide in row {y}")
-    left, right = at(tx), at(tx + GRID[0])
-    for y in (at(ty + GRID[1]) - 2, at(ty + GRID[1]) - 1):
+    left, right = at(tx), at(tx + grid[0])
+    for y in (at(ty + grid[1]) - 2, at(ty + grid[1]) - 1):
         if span(y, right - 60, right) != bytes(60 * 3):
             raise ValueError("WolfTerminal is not drawn")
 
@@ -108,9 +116,10 @@ def validate_capture(shot, physical, percent, terminal):
     if GREY not in colours:
         raise ValueError("WolfTerminal text is missing")
     between = [c for c in colours if c[0] == c[1] == c[2] and c not in (bytes(3), GREY, b"\xff\xff\xff")]
-    if percent == 100 and between:
+    drawn = percent * letters // 100
+    if drawn == 100 and between:
         raise ValueError("text at its own size is not drawn point by point")
-    if percent != 100 and not between:
+    if drawn != 100 and not between:
         raise ValueError("text is not drawn at the screen's resolution")
 
 

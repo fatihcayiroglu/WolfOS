@@ -14,6 +14,7 @@
 
 use core::arch::asm;
 
+pub mod access;
 mod date;
 pub use date::Date;
 
@@ -95,6 +96,7 @@ pub mod sys {
     pub const RENAME: u64 = 78;
     pub const MAKE_FOLDER: u64 = 79;
     pub const FILE_INFO: u64 = 80;
+    pub const WIN_ACCESS: u64 = 81;
     pub const AUDIO_STATUS: u64 = 63;
     pub const AUDIO_OPEN: u64 = 64;
     pub const AUDIO_WRITE: u64 = 65;
@@ -550,6 +552,14 @@ impl Window {
     }
     pub fn draw(&self, list: &Gfx) -> Result<u64, u64> {
         check(call(sys::WIN_DRAW, self.0, list.bytes.as_ptr() as u64, list.len as u64))
+    }
+    /// Tell the screen reader and the magnifier what the window is made of
+    /// and which part the keyboard is on (ADR-0460).
+    pub fn describe(&self, access: &mut access::Access, focus: Option<usize>) -> Result<(), u64> {
+        let list = access.list(focus);
+        let done = check(call(sys::WIN_ACCESS, self.0, list.as_ptr() as u64, list.len() as u64)).map(|_| ());
+        access.listed();
+        done
     }
     /// The next event, waiting up to `timeout` ticks; None if none came.
     pub fn event(&self, timeout: u64) -> Result<Option<Event>, u64> {
