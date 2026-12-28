@@ -5,7 +5,7 @@ import protected_desktop_smoke as smoke
 
 WHOLE = """\
 WOLFOS_DEVICES_BEGIN unit=0xfed90000 version=0x10 cap=0xd2008c222f0686 ecap=0xf00f4a mgaw=48 fault_records=1 bus_masters_stopped=2 attached=0 te=1 ir=1
-WOLFOS_DEVICE_ATTACHED name=nvme bdf=00:02.0 sid=0x0010 domain=1 iova_base=0x4000000000 mapped=8 read_only=2 write_only=5 read_write=1 isolation=111111 permits=1
+WOLFOS_DEVICE_ATTACHED name=nvme bdf=00:02.0 sid=0x0010 domain=1 iova_base=0x4000000000 mapped=14 read_only=5 write_only=8 read_write=1 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=e1000e bdf=00:03.0 sid=0x0018 domain=2 iova_base=0x4040000000 mapped=14 read_only=2 write_only=10 read_write=2 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=hda bdf=00:04.0 sid=0x0020 domain=3 iova_base=0x4080000000 mapped=15 read_only=8 write_only=7 read_write=0 isolation=111111 permits=1
 WOLFOS_DESKTOP_READY width=800 height=600 at=240,100 terminal=100,111 monitor=587,56 settings=320,185 keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal
@@ -15,19 +15,19 @@ WOLFOS_APP_EXIT name=play pid=1 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=13
 WOLFOS_DESKTOP_HALT
 WOLFOS_DEVICE_OK name=hda domain=3 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=15 detached=1 bus_master_left=0
 WOLFOS_DEVICE_OK name=e1000e domain=2 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=14 detached=1 bus_master_left=0
-WOLFOS_DEVICE_OK name=nvme domain=1 unmapped_denied=1 neighbour_denied=0 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=8 detached=1 bus_master_left=0
-WOLFOS_DEVICES_OK served=3 iotlb_queued=74 iotlb_register=0 iec_queued=1 iqa_latched=1 canary_intact=1 te=0 ir=0
+WOLFOS_DEVICE_OK name=nvme domain=1 unmapped_denied=1 neighbour_denied=0 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=14 detached=1 bus_master_left=0
+WOLFOS_DEVICES_OK served=3 iotlb_queued=86 iotlb_register=0 iec_queued=1 iqa_latched=1 canary_intact=1 te=0 ir=0
 WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """
 LEFT_OUT = """\
 WOLFOS_DEVICES_BEGIN unit=0xfed90000 version=0x10 cap=0xd2008c222f0686 ecap=0xf00f4a mgaw=48 fault_records=1 bus_masters_stopped=1 attached=0 te=1 ir=1
-WOLFOS_DEVICE_ATTACHED name=ahci bdf=00:1f.2 sid=0x00fa domain=1 iova_base=0x4000000000 mapped=6 read_only=1 write_only=3 read_write=2 isolation=111111 permits=1
+WOLFOS_DEVICE_ATTACHED name=ahci bdf=00:1f.2 sid=0x00fa domain=1 iova_base=0x4000000000 mapped=12 read_only=4 write_only=6 read_write=2 isolation=111111 permits=1
 WOLFOS_DEVICE_LEFT_OUT name=ahci reason=no_sata_disk
 WOLFOS_DEVICE_ATTACHED name=hda bdf=00:02.0 sid=0x0010 domain=1 iova_base=0x4000000000 mapped=15 read_only=8 write_only=7 read_write=0 isolation=111111 permits=1
 WOLFOS_DEVICE_LEFT_OUT name=hda reason=not_synthetic_capture_codec
 WOLFOS_DESKTOP_READY width=800 height=600 at=240,100 terminal=100,111 monitor=587,56 settings=320,185 keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal
 WOLFOS_DESKTOP_HALT
-WOLFOS_DEVICES_OK served=0 iotlb_queued=42 iotlb_register=0 iec_queued=1 iqa_latched=1 canary_intact=1 te=0 ir=0
+WOLFOS_DEVICES_OK served=0 iotlb_queued=54 iotlb_register=0 iec_queued=1 iqa_latched=1 canary_intact=1 te=0 ir=0
 WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """
 UNPROTECTED = """\
@@ -62,7 +62,7 @@ class OutputTests(unittest.TestCase):
             ("read_only=8 write_only=7", "read_only=7 write_only=8"), ("unmapped_denied=1", "unmapped_denied=0"),
             ("neighbour_denied=1", "neighbour_denied=0"), ("revoked_denied=1", "revoked_denied=0"),
             ("mappings_revoked=14", "mappings_revoked=13"), ("detached=1", "detached=0"),
-            ("bus_master_left=0", "bus_master_left=1"), ("served=3", "served=2"), ("iotlb_queued=74", "iotlb_queued=73"),
+            ("bus_master_left=0", "bus_master_left=1"), ("served=3", "served=2"), ("iotlb_queued=86", "iotlb_queued=73"),
             ("te=0 ir=0", "te=1 ir=0"), ("frames=1", "frames=0"), ("attached=0 te=1 ir=1", "attached=0 te=1 ir=0"),
             ("WOLFOS_DESKTOP_HALT\n", ""), ("pmm_no_leak=1", "pmm_no_leak=0"),
         ))
@@ -81,7 +81,7 @@ class OutputTests(unittest.TestCase):
     def test_a_device_left_out_says_why(self):
         self.assertIsNotNone(smoke.check_left_out(LEFT_OUT, {**REASONS, "ahci": "no_link"}))
         self.changed(lambda log: smoke.check_left_out(log, REASONS), LEFT_OUT, (
-            ("served=0", "served=1"), ("iotlb_queued=42", "iotlb_queued=40"), ("WOLFOS_DESKTOP_HALT\n", ""),
+            ("served=0", "served=1"), ("iotlb_queued=54", "iotlb_queued=52"), ("WOLFOS_DESKTOP_HALT\n", ""),
             ("WOLFOS_DEVICE_LEFT_OUT name=hda", "WOLFOS_DEVICE_LEFT_OUT name=nvme"),
         ))
         self.assertIsNotNone(smoke.check_output(LEFT_OUT, ("ahci", "hda")))

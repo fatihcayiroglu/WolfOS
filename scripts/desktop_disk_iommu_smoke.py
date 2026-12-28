@@ -28,7 +28,7 @@ from qemu_desktop_session_smoke import Qmp, wait_for
 DISK_BYTES = 8 << 20
 SECTORS = DISK_BYTES // 512
 SERIAL = "WOLFDESK"
-COUNTS = re.compile(r"(?m)^WOLFOS_DISK_DESKTOP_OK reads=(\d+) writes=(\d+) flushes=(\d+) refused=(\d+)\r?$")
+COUNTS = re.compile(r"(?m)^WOLFOS_DISK_DESKTOP_OK reads=(\d+) writes=(\d+) flushes=(\d+) refused=(\d+) cancelled=(\d+)\r?$")
 FILES = re.compile(r"(?m)^WOLFOS_DESKTOP_FILES volume=wolffs storage=(ram|disk) generation=(\d+) files=(\d+) free_kib=\d+\r?$")
 MAPPED = r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) faults_during_io=0\r?$"
 CHECK = "WOLFOS_DESKTOP_COMMAND name=disk_check"
@@ -40,23 +40,23 @@ KEYS = {" ": "spc", ".": "dot", "/": "slash", ">": "shift-dot"}
 def check_nvme(line: re.Match) -> str | None:
     if int(line[1]) != SECTORS:
         return f"namespace of {line[1]} blocks, want {SECTORS}"
-    if tuple(map(int, line.groups()[-4:])) != (8, 2, 5, 1):
-        return "want 8 frames: two submission queues read-only, five write-only, one both"
+    if tuple(map(int, line.groups()[-4:])) != (14, 5, 8, 1):
+        return "want 14 frames: two submission queues and three pages written from read-only, eight write-only, one both"
     return None
 
 
 def check_ahci(line: re.Match) -> str | None:
     if line[1] != SERIAL or int(line[2]) != SECTORS:
         return f"disk {line[1]!r} of {line[2]} sectors, want {SERIAL!r} of {SECTORS}"
-    if tuple(map(int, line.groups()[-4:])) != (6, 1, 3, 2):
-        return "want 6 frames: the tables read-only, three write-only, two both"
+    if tuple(map(int, line.groups()[-4:])) != (12, 4, 6, 2):
+        return "want 12 frames: the tables and three pages written from read-only, six write-only, two both"
     return None
 
 
-NVME = Driver("NVME", "nvme", 8, 6, re.compile(
+NVME = Driver("NVME", "nvme", 14, 6, re.compile(
     r"(?m)^WOLFOS_NVME_IOMMU_DESKTOP_OK blocks=(\d+) admin_commands=\d+ io_commands=(\d+) shutdown=1 "
     r"controller_was_enabled=[01] " + MAPPED), check_nvme)
-AHCI = Driver("AHCI", "ahci", 6, 4, re.compile(
+AHCI = Driver("AHCI", "ahci", 12, 4, re.compile(
     r'(?m)^WOLFOS_AHCI_IOMMU_DESKTOP_OK version=0x[0-9a-f]{8} serial="([^"]*)" s64a=1 implemented=0x[0-9a-f]+ '
     r"atapi_ports=\d+ blocks=(\d+) disk_port=\d+ io_commands=(\d+) stopped=1 ahci_mode_was_on=[01] " + MAPPED), check_ahci)
 KINDS = {"nvme": NVME, "ahci": AHCI}
@@ -93,18 +93,20 @@ def check_halted(kind: str, output: str, refused: int) -> str | None:
     counts = COUNTS.findall(output)
     if len(counts) != 1:
         return f"{len(counts)} disk summaries, want one"
-    reads, writes, flushes, said = map(int, counts[0])
+    reads, writes, flushes, said, cancelled = map(int, counts[0])
     if not reads or not writes or not flushes or said != refused:
         return f"disk summary {counts[0]}, want {refused} refused"
     problem = vtd.check_evidence(KINDS[kind], output)
     if problem:
         return problem
     # The desktop's commands, the reference read and three probe reads are
-    # all the driver sent, but for AHCI's one IDENTIFY DEVICE.
+    # all the driver sent, but for AHCI's IDENTIFY DEVICE, one at the start
+    # and one after each reset of the controller.
     line = KINDS[kind].line.search(output)
-    commands = int(line[2] if kind == "nvme" else line[3]) - (kind == "ahci")
-    if commands != reads + writes + flushes + refused + 4:
-        return f"{commands} commands for {reads + writes + flushes + refused} asked for and 4 of the proof"
+    commands = int(line[2] if kind == "nvme" else line[3]) - (kind == "ahci") * (1 + output.count("WOLFOS_DISK_RESTARTED"))
+    asked = reads + writes + flushes + refused + cancelled
+    if commands != asked + 4:
+        return f"{commands} commands for {asked} asked for and 4 of the proof"
     return None
 
 
@@ -233,8 +235,15 @@ def proof(kind: str, iso: Path) -> None:
 
         output = boot("third boot", faulty, third)
         require(check_mount(kind, output, 4))
-        require(check_halted(kind, output, 1))
-        print(f"PASS: {kind}: whole after the power cut; one refused write failed alone", flush=True)
+        # The write was refused beside others. NVMe says which it was, and that
+        # save fails. AHCI does not, so all are done once more, one by one, and
+        # nothing fails (ADR-0473).
+        told = output.count("WOLFOS_AHCI_COMMAND_REFUSED")
+        if told != (kind == "ahci"):
+            raise ValueError(f"the refusal was seen {told} times")
+        require(check_halted(kind, output, int(kind == "nvme")))
+        print(f"PASS: {kind}: whole after the power cut; one refused write "
+              + ("failed alone" if kind == "nvme" else "was made good"), flush=True)
 
         def fourth(desktop):
             desktop.check()
@@ -242,7 +251,7 @@ def proof(kind: str, iso: Path) -> None:
             desktop.halt()
 
         output = boot("fourth boot", plain, fourth)
-        require(check_mount(kind, output, 5))
+        require(check_mount(kind, output, 5 + (kind == "ahci")))
         require(check_halted(kind, output, 0))
         image = disk.read_bytes()
         for word in (b"wolfdiskfirst\n", b"wolfdisksecond\n", b"wolfdiskthird\n", b"wolfdiskfourth\n"):

@@ -25,7 +25,7 @@ import time
 from qemu_desktop_screens_smoke import KEYS, READY, Guest
 
 DISK_BYTES = 8 << 20
-RATE = 8
+RATE = 2
 SLOW = f",throttling.iops-write={RATE}"
 
 

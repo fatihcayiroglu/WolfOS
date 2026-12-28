@@ -1,9 +1,9 @@
-//! Writes that go to a disk after the file system has gone on (ADR-0471).
+//! Reads and writes a disk does while the desktop goes on (ADR-0471, ADR-0473).
 //!
-//! WolfFS writes blocks and flushes. Here they wait in one queue and reach
-//! the disk in the order they came, so that whenever the power goes the disk
-//! holds what it would have held had WolfFS waited: no write passes a flush,
-//! in either direction.
+//! WolfFS writes blocks and flushes. Here they wait in one queue. Between two
+//! flushes writes may pass each other, as they may in any disk's own cache;
+//! no write passes a flush, in either direction. So whenever the power goes
+//! the disk holds what it could have held had WolfFS waited.
 //!
 //! A flush is waited for while its caller has patience. On a disk that is
 //! quick enough everything is as if there were no queue, refusals too. When
@@ -12,44 +12,80 @@
 //! a refused write is then tried again, and one that stays refused ends all
 //! writing: what follows it would name blocks that are not there.
 //!
-//! What was read is kept, a page of neighbours at a time (ADR-0472), since
-//! WolfFS asks for one block after the other.
+//! Written blocks stay in the queue until a flush has made them last. A
+//! refused flush, or a controller that had to be started again, may have cost
+//! any of them, so all are then written once more.
+//!
+//! What was read is kept, a page of neighbours at a time (ADR-0472). `fetch`
+//! asks for pages and never waits; `read` waits for the one it needs.
 
 /// The size of a block.
 pub const BLOCK: usize = 512;
-/// The most blocks a command writes: a page.
+/// The most blocks a command moves: a page.
 pub const RUN: usize = 8;
+/// The most commands a disk has in each direction.
+pub const LANES: usize = 4;
 /// How often a write that was promised is tried.
 const TRIES: u8 = 4;
+/// How often a controller is started again before it is given up.
+const RESTARTS: u64 = 8;
 /// The address that stands for a flush.
 const FLUSH: u64 = u64::MAX;
+/// Pages asked for and not yet started, at most.
+const WISHES: usize = 32;
+/// Reads that go before a waiting write on a disk that does one at a time.
+const AHEAD: u8 = 8;
+/// Calls a fetch may be missing before another takes its turn.
+const ABSENT: u16 = 64;
+/// Counters of waiting blocks, by page.
+const BUCKETS: usize = 1024;
 
 /// Why a command did not do what was asked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
     /// The disk refused this one; the next may work.
     Refused,
+    /// Another command's failure ended it. Nothing is wrong with it.
+    Cancelled,
     /// The driver no longer knows what the controller does. Its buffers
-    /// may still be written, so nothing may be asked of it again.
+    /// may still be written, so nothing may be asked of it before `restart`.
     Broken(&'static str),
 }
 
-/// One disk through its driver, a command at a time.
+/// A command and the lane, below `lanes`, whose buffer it uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    Read(usize),
+    Write(usize),
+    Flush,
+}
+
+/// One disk through its driver. Nothing here waits but `restart`.
 pub trait Drive {
     fn blocks(&self) -> u64;
-    /// Read 1 to `most` whole blocks and wait for them. No command is under way.
-    fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure>;
-    /// Start writing 1 to `RUN` whole blocks at `lba`, which are on the disk.
-    /// Their bytes are the driver's own once this returns.
-    fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure>;
+    /// How many reads, and beside them how many writes, it has at once: 1 to
+    /// `LANES`. 0 if it does one command at a time, whatever it is.
+    fn lanes(&self) -> usize {
+        0
+    }
+    /// Start reading 1 to `RUN` blocks, which are on the disk.
+    fn start_read(&mut self, lane: usize, lba: u64, count: usize) -> Result<(), Failure>;
+    /// What the read of `lane` that has just finished brought.
+    fn take(&mut self, lane: usize, blocks: &mut [u8]);
+    /// Start writing 1 to `RUN` blocks, which are on the disk. The bytes are
+    /// the driver's own once this returns. With `through` they are to stay
+    /// when the power goes, as after a flush.
+    fn start_write(&mut self, lane: usize, lba: u64, blocks: &[u8], through: bool) -> Result<(), Failure>;
+    /// Whether it can write `through`.
+    fn writes_through(&self) -> bool {
+        false
+    }
     /// Start making what was written stay when the power goes.
     fn start_flush(&mut self) -> Result<(), Failure>;
-    /// How the command under way ended, or `None` while it has not.
-    fn finished(&mut self) -> Option<Result<(), Failure>>;
-    /// The most blocks it moves in one command.
-    fn most(&self) -> usize {
-        RUN
-    }
+    /// A command that has ended and how, or `None` if none has.
+    fn finished(&mut self) -> Option<(Command, Result<(), Failure>)>;
+    /// Drop every command and start the controller again after it broke.
+    fn restart(&mut self) -> Result<(), &'static str>;
     /// Called over and over while a caller waits for the disk.
     fn waiting(&mut self) {
         core::hint::spin_loop();
@@ -61,45 +97,123 @@ pub trait Drive {
 pub struct Counts {
     pub reads: u64,
     pub writes: u64,
+    /// Those of the writes that needed no flush after them.
+    pub through: u64,
     pub flushes: u64,
     pub refused: u64,
+    /// Commands another's failure ended, which were given again.
+    pub cancelled: u64,
     pub promised: u64,
+    pub restarts: u64,
     /// The most blocks and flushes that waited at once.
     pub deepest: usize,
+    /// The most commands the disk had at once.
+    pub at_once: usize,
 }
 
-/// Blocks as the disk has them, or will once the queue is carried out.
+/// What is known of a kept page.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+enum Has {
+    /// On its way.
+    Loading = 0,
+    /// Every block as the disk has it, or will once the queue is carried out.
+    Whole,
+    /// Refused: its blocks are read one by one.
+    Bad,
+    /// The controller did not come back from reading it.
+    Hung,
+}
+
+/// Pages kept of what was read, the one not used for longest given up first.
 struct Kept<const PAGES: usize> {
-    /// Which page of the disk each holds, and which of its blocks.
+    /// Which page of the disk each holds, plus one; 0 if none.
     page: [u64; PAGES],
-    whole: [u8; PAGES],
+    has: [Has; PAGES],
+    used: [u32; PAGES],
+    clock: u32,
+    /// Where the next page of a file is likely to be.
+    hint: usize,
     data: [[u8; RUN * BLOCK]; PAGES],
 }
 
 impl<const PAGES: usize> Kept<PAGES> {
-    /// Where `lba` is kept if it is: the slot of its page, and its place there.
-    const fn place(lba: u64) -> (u64, usize, usize) {
-        let page = lba / RUN as u64;
-        (page, (page % PAGES as u64) as usize, (lba % RUN as u64) as usize)
+    fn find(&mut self, page: u64) -> Option<usize> {
+        let slot = [self.hint, (self.hint + 1) % PAGES]
+            .into_iter()
+            .find(|&slot| self.page[slot] == page + 1)
+            .or_else(|| self.page.iter().position(|&kept| kept == page + 1))?;
+        self.hint = slot;
+        self.clock = self.clock.wrapping_add(1);
+        self.used[slot] = self.clock;
+        Some(slot)
     }
 
-    fn has(&self, lba: u64) -> Option<&[u8]> {
-        let (page, slot, at) = Self::place(lba);
-        (self.page[slot] == page && self.whole[slot] & 1 << at != 0).then(|| &self.data[slot][at * BLOCK..][..BLOCK])
+    /// A slot for `page`, which is on its way now. Fewer are on their way
+    /// than there are.
+    fn give(&mut self, page: u64) -> usize {
+        let slot = (0..PAGES)
+            .filter(|&slot| self.page[slot] == 0 || self.has[slot] != Has::Loading)
+            .max_by_key(|&slot| if self.page[slot] == 0 { u32::MAX } else { self.clock.wrapping_sub(self.used[slot]) })
+            .unwrap_or(0);
+        self.clock = self.clock.wrapping_add(1);
+        (self.page[slot], self.has[slot], self.used[slot]) = (page + 1, Has::Loading, self.clock);
+        self.hint = slot;
+        slot
     }
 
     /// Follow a write to a block that is kept.
     fn follow(&mut self, lba: u64, block: &[u8]) {
-        let (page, slot, at) = Self::place(lba);
-        if self.page[slot] == page && self.whole[slot] & 1 << at != 0 {
+        let (page, at) = place(lba);
+        if let Some(slot) = self.find(page) && self.has[slot] == Has::Whole {
             self.data[slot][at * BLOCK..][..BLOCK].copy_from_slice(block);
         }
     }
 
     fn forget(&mut self) {
-        self.whole = [0; PAGES];
+        self.page = [0; PAGES];
     }
 }
+
+/// The page `lba` is in, and its place there.
+const fn place(lba: u64) -> (u64, usize) {
+    (lba / RUN as u64, (lba % RUN as u64) as usize)
+}
+
+/// What a lane reads. All zeros is `Nothing`, so the queue takes no room in
+/// the kernel's image.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+enum Reads {
+    Nothing = 0,
+    /// A page, for this slot. It is of no use if a newer block went to the
+    /// disk meanwhile.
+    Page { page: u64, slot: usize, stale: bool },
+    /// One block, for a caller that waits.
+    Single,
+    /// The same, and how it ended.
+    Ended(bool),
+}
+
+/// The flush under way.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+enum Flushing {
+    No = 0,
+    Asked,
+    /// One nobody asked for, to make room.
+    Extra,
+}
+
+/// The blocks a lane writes; none if `count` is 0.
+#[derive(Clone, Copy)]
+struct Writes {
+    lba: u64,
+    count: usize,
+    through: bool,
+}
+
+const IDLE: Writes = Writes { lba: 0, count: 0, through: false };
 
 /// The queue of `N` in front of one disk, and `PAGES` kept of what was read.
 /// All zeros when new.
@@ -109,34 +223,61 @@ pub struct Behind<const N: usize, const PAGES: usize> {
     data: [[u8; BLOCK]; N],
     first: usize,
     len: usize,
-    /// How many of the first are in the command under way.
-    under_way: usize,
-    /// Flushes the caller was told are done and are not.
+    /// How many of the first were given to the disk since the last flush.
+    given: usize,
+    /// How many blocks wait, by page.
+    waits: [u16; BUCKETS],
+    writes: [Writes; LANES],
+    flushing: Flushing,
+    /// What was given has to be given again once nothing is under way.
+    again: bool,
+    reads: [Reads; LANES],
+    wishes: [u64; WISHES],
+    wished: usize,
+    /// Reads that went ahead of a waiting write.
+    ahead: u8,
+    /// Whose turn it is to fetch, and how long it has not called.
+    turn: u64,
+    absent: u16,
+    /// Flushes the caller was told are done, and how many of those are not.
+    accepted: u64,
     promised: usize,
     tries: u8,
     /// Something not promised was refused and dropped, and nobody told yet.
     dropped: bool,
     /// Why nothing is written any more.
     ended: Option<&'static str>,
-    /// Nor read: the driver lost the controller.
+    /// Nor read: the driver lost the controller for good.
     lost: bool,
     counts: Counts,
 }
 
 impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
+    const ROOM: () = assert!(PAGES > 2 * LANES);
     pub const NEW: Self = Self {
-        kept: Kept { page: [0; PAGES], whole: [0; PAGES], data: [[0; RUN * BLOCK]; PAGES] },
+        kept: Kept { page: [0; PAGES], has: [Has::Loading; PAGES], used: [0; PAGES], clock: 0, hint: 0, data: [[0; RUN * BLOCK]; PAGES] },
         lba: [0; N],
         data: [[0; BLOCK]; N],
         first: 0,
         len: 0,
-        under_way: 0,
+        given: 0,
+        waits: [0; BUCKETS],
+        writes: [IDLE; LANES],
+        flushing: Flushing::No,
+        again: false,
+        reads: [Reads::Nothing; LANES],
+        wishes: [0; WISHES],
+        wished: 0,
+        ahead: 0,
+        turn: 0,
+        absent: 0,
+        accepted: 0,
         promised: 0,
         tries: 0,
         dropped: false,
         ended: None,
         lost: false,
-        counts: Counts { reads: 0, writes: 0, flushes: 0, refused: 0, promised: 0, deepest: 0 },
+        counts: Counts { reads: 0, writes: 0, through: 0, flushes: 0, refused: 0, cancelled: 0, promised: 0, restarts: 0, deepest: 0, at_once: 0 },
     };
 
     pub const fn counts(&self) -> Counts {
@@ -153,13 +294,45 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
         self.lost
     }
 
+    /// Flushes that were accepted, and how many of them are on the disk.
+    pub const fn flushes(&self) -> (u64, u64) {
+        (self.accepted, self.accepted - self.promised as u64)
+    }
+
+    /// Blocks and flushes that are not on the disk yet.
+    pub const fn waiting(&self) -> usize {
+        self.len
+    }
+
+    /// Whether something waits to be written.
+    const fn owes(&self) -> bool {
+        self.len > 0 && self.ended.is_none()
+    }
+
     /// Whether `step` has something to do.
-    pub const fn busy(&self) -> bool {
-        self.under_way > 0 || self.len > 0 && self.ended.is_none()
+    pub fn busy(&self) -> bool {
+        self.owes() || self.wished > 0 && !self.lost || self.commands() > 0
+    }
+
+    fn reading(&self) -> usize {
+        self.reads.iter().filter(|reads| matches!(reads, Reads::Page { .. } | Reads::Single)).count()
+    }
+
+    fn writing(&self) -> usize {
+        self.writes.iter().filter(|writes| writes.count > 0).count() + usize::from(self.flushing != Flushing::No)
+    }
+
+    /// How many commands the disk has.
+    fn commands(&self) -> usize {
+        self.reading() + self.writing()
     }
 
     fn at(&self, index: usize) -> usize {
         (self.first + index) % N
+    }
+
+    const fn bucket(lba: u64) -> usize {
+        (lba / RUN as u64 % BUCKETS as u64) as usize
     }
 
     fn add(&mut self, lba: u64, block: Option<&[u8]>) {
@@ -167,94 +340,288 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
         self.lba[at] = lba;
         if let Some(block) = block {
             self.data[at].copy_from_slice(block);
+            self.waits[Self::bucket(lba)] += 1;
         }
         self.len += 1;
         self.counts.deepest = self.counts.deepest.max(self.len);
     }
 
-    fn end(&mut self, failure: Failure) {
-        self.ended = self.ended.or(Some(match failure {
-            Failure::Refused => "write_refused",
-            Failure::Broken(why) => why,
-        }));
-        self.lost |= failure != Failure::Refused;
-    }
-
-    /// Put what the command under way came to into the books.
-    fn outcome(&mut self, outcome: Result<(), Failure>) {
-        let taken = core::mem::take(&mut self.under_way);
-        match outcome {
-            Ok(()) => {
-                self.tries = 0;
-                if self.lba[self.first] == FLUSH {
-                    self.counts.flushes += 1;
-                    // The oldest flush is the one promised first.
-                    self.promised = self.promised.saturating_sub(1);
-                } else {
-                    self.counts.writes += 1;
-                }
-                self.first = self.at(taken);
-                self.len -= taken;
+    /// The first `count` are on the disk for good.
+    fn done(&mut self, count: usize) {
+        for index in 0..count {
+            let lba = self.lba[self.at(index)];
+            if lba == FLUSH {
+                // The oldest flush is the one promised first.
+                self.promised = self.promised.saturating_sub(1);
+                continue;
             }
-            Err(Failure::Refused) => {
-                self.counts.refused += 1;
-                self.tries += 1;
-                if self.promised == 0 {
-                    // All there is belongs to who is about to be told.
-                    (self.len, self.tries, self.dropped) = (0, 0, true);
-                    self.kept.forget();
-                } else if self.tries >= TRIES {
-                    self.end(Failure::Refused);
+            self.waits[Self::bucket(lba)] -= 1;
+            for reads in &mut self.reads {
+                if let Reads::Page { page, stale, .. } = reads {
+                    *stale |= *page == place(lba).0;
                 }
             }
-            Err(broken) => self.end(broken),
+        }
+        self.first = self.at(count);
+        self.len -= count;
+        (self.given, self.tries) = (0, 0);
+    }
+
+    fn end(&mut self, why: &'static str) {
+        self.ended = self.ended.or(Some(why));
+    }
+
+    /// A write or flush failed: the save is dropped if it can be, and is
+    /// tried again otherwise.
+    fn failed(&mut self) {
+        if core::mem::replace(&mut self.again, true) {
+            return;
+        }
+        self.tries += 1;
+        if self.promised == 0 {
+            // All there is belongs to who is about to be told.
+            (self.len, self.tries, self.dropped, self.waits) = (0, 0, true, [0; BUCKETS]);
+            self.forget();
+        } else if self.tries >= TRIES {
+            self.end("write_refused");
         }
     }
 
-    /// See to the command under way.
-    fn look(&mut self, drive: &mut dyn Drive) {
-        if self.under_way > 0 && let Some(outcome) = drive.finished() {
-            self.outcome(outcome);
+    /// Put what a command came to into the books.
+    fn outcome(&mut self, drive: &mut dyn Drive, command: Command, outcome: Result<(), Failure>) {
+        if let Err(Failure::Broken(why)) = outcome {
+            return self.broke(drive, why);
+        }
+        self.counts.refused += u64::from(outcome == Err(Failure::Refused));
+        self.counts.cancelled += u64::from(outcome == Err(Failure::Cancelled));
+        match command {
+            Command::Read(lane) => {
+                self.counts.reads += u64::from(outcome.is_ok());
+                match self.reads[lane] {
+                    Reads::Page { page, slot, stale } => {
+                        self.reads[lane] = Reads::Nothing;
+                        if stale || outcome == Err(Failure::Cancelled) {
+                            self.kept.page[slot] = 0;
+                        } else if outcome.is_ok() {
+                            drive.take(lane, &mut self.kept.data[slot]);
+                            self.newest(page, slot);
+                            self.kept.has[slot] = Has::Whole;
+                        } else {
+                            self.kept.has[slot] = Has::Bad;
+                        }
+                    }
+                    Reads::Single => self.reads[lane] = Reads::Ended(outcome.is_ok()),
+                    Reads::Nothing | Reads::Ended(_) => {}
+                }
+            }
+            Command::Write(lane) => {
+                let writes = core::mem::replace(&mut self.writes[lane], IDLE);
+                if writes.count == 0 {
+                    return;
+                }
+                match outcome {
+                    Ok(()) => {
+                        self.counts.writes += 1;
+                        if writes.through {
+                            self.counts.through += 1;
+                            self.done(writes.count + 1);
+                        }
+                    }
+                    Err(Failure::Refused) => self.failed(),
+                    Err(_) => self.again = true,
+                }
+            }
+            Command::Flush => {
+                let flushing = core::mem::replace(&mut self.flushing, Flushing::No);
+                if flushing == Flushing::No {
+                    return;
+                }
+                match outcome {
+                    Ok(()) => {
+                        self.counts.flushes += 1;
+                        self.done(self.given + usize::from(flushing == Flushing::Asked));
+                    }
+                    Err(Failure::Refused) => self.failed(),
+                    Err(_) => self.again = true,
+                }
+            }
         }
     }
 
-    /// Carry on: take what has finished and start what is next. Never waits.
-    /// True if a command ended, so that it is worth calling again.
-    pub fn step(&mut self, drive: &mut dyn Drive) -> bool {
-        let before = self.under_way;
-        self.look(drive);
-        if self.under_way > 0 || self.len == 0 || self.ended.is_some() {
-            return before > 0 && self.under_way == 0;
+    /// Lay the blocks of `page` that wait over what the disk has.
+    fn newest(&mut self, page: u64, slot: usize) {
+        if self.waits[(page % BUCKETS as u64) as usize] == 0 {
+            return;
         }
-        let lba = self.lba[self.first];
-        let started = if lba == FLUSH {
-            self.under_way = 1;
-            drive.start_flush()
+        for index in 0..self.len {
+            let from = self.at(index);
+            if self.lba[from] != FLUSH && place(self.lba[from]).0 == page {
+                let at = place(self.lba[from]).1;
+                self.kept.data[slot][at * BLOCK..][..BLOCK].copy_from_slice(&self.data[from]);
+            }
+        }
+    }
+
+    /// Start the controller again, unless that has not helped too often.
+    fn broke(&mut self, drive: &mut dyn Drive, why: &'static str) {
+        let (reading, writing) = (self.reading(), self.writing());
+        for lane in 0..LANES {
+            match self.reads[lane] {
+                // Alone, so it is the one that hung. Otherwise each is tried
+                // again, alone from now on.
+                Reads::Page { slot, .. } if reading == 1 && writing == 0 => self.kept.has[slot] = Has::Hung,
+                Reads::Page { slot, .. } => self.kept.page[slot] = 0,
+                Reads::Single => {
+                    self.reads[lane] = Reads::Ended(false);
+                    continue;
+                }
+                Reads::Nothing | Reads::Ended(_) => continue,
+            }
+            self.reads[lane] = Reads::Nothing;
+        }
+        (self.writes, self.flushing) = ([IDLE; LANES], Flushing::No);
+        if self.counts.restarts == RESTARTS || drive.restart().is_err() {
+            self.end(why);
+            (self.lost, self.wished) = (true, 0);
+            return;
+        }
+        self.counts.restarts += 1;
+        if writing > 0 && reading == 0 { self.failed() } else { self.again = true }
+    }
+
+    /// See to every command that has ended. True if one has.
+    fn look(&mut self, drive: &mut dyn Drive) -> bool {
+        let mut any = false;
+        while self.commands() > 0 && let Some((command, outcome)) = drive.finished() {
+            self.outcome(drive, command, outcome);
+            any = true;
+        }
+        any
+    }
+
+    /// The lane for one more read or write, if there is one.
+    fn lane(&self, drive: &dyn Drive, read: bool) -> Option<usize> {
+        // After a restart one read at a time, to know which one hangs.
+        let lanes = if read && self.counts.restarts > 0 { drive.lanes().min(1) } else { drive.lanes().min(LANES) };
+        if lanes == 0 {
+            return (self.commands() == 0 && !matches!(self.reads[0], Reads::Ended(_)) && !self.lost).then_some(0);
+        }
+        let free = |&lane: &usize| if read { self.reads[lane] == Reads::Nothing } else { self.writes[lane].count == 0 };
+        (0..lanes).find(free).filter(|_| !self.lost)
+    }
+
+    fn started(&mut self, drive: &mut dyn Drive, command: Command, started: Result<(), Failure>) {
+        self.counts.at_once = self.counts.at_once.max(self.commands());
+        if started.is_err() {
+            self.outcome(drive, command, started);
+        }
+    }
+
+    /// Start reading `page` in `lane`.
+    fn load(&mut self, drive: &mut dyn Drive, lane: usize, page: u64) {
+        let (slot, first) = (self.kept.give(page), page * RUN as u64);
+        self.reads[lane] = Reads::Page { page, slot, stale: false };
+        let count = (drive.blocks() - first).min(RUN as u64) as usize;
+        let started = drive.start_read(lane, first, count);
+        self.started(drive, Command::Read(lane), started);
+    }
+
+    /// Start one of the pages asked for.
+    fn read_next(&mut self, drive: &mut dyn Drive) -> bool {
+        while self.wished > 0 {
+            let page = self.wishes[0];
+            if self.kept.find(page).is_none() {
+                let Some(lane) = self.lane(drive, true) else { return false };
+                self.load(drive, lane, page);
+                self.ahead = self.ahead.saturating_add(1);
+                // Broken and lost, perhaps.
+                self.wished = self.wished.saturating_sub(1);
+                self.wishes.copy_within(1.., 0);
+                return true;
+            }
+            self.wished -= 1;
+            self.wishes.copy_within(1.., 0);
+        }
+        false
+    }
+
+    /// Start the write or flush that is next.
+    fn write_next(&mut self, drive: &mut dyn Drive) -> bool {
+        if !self.owes() && !self.again || self.ended.is_some() || self.flushing != Flushing::No {
+            return false;
+        }
+        if self.again {
+            if self.writing() > 0 {
+                return false;
+            }
+            (self.again, self.given) = (false, 0);
+        }
+        if self.given == self.len && self.len < N {
+            return false;
+        }
+        let Some(lane) = self.lane(drive, false) else { return false };
+        let lba = if self.given == self.len { FLUSH } else { self.lba[self.at(self.given)] };
+        if lba == FLUSH {
+            if self.writing() > 0 {
+                return false;
+            }
+            self.flushing = if self.given == self.len { Flushing::Extra } else { Flushing::Asked };
+            let started = drive.start_flush();
+            self.started(drive, Command::Flush, started);
         } else {
-            let mut run = [0; RUN * BLOCK];
-            while self.under_way < self.len.min(RUN).min(drive.most()) {
-                let (at, count) = (self.at(self.under_way), self.under_way);
+            let (mut run, mut count) = ([0; RUN * BLOCK], 0);
+            while count < RUN && self.given + count < self.len {
+                let at = self.at(self.given + count);
                 if self.lba[at] == FLUSH || self.lba[at] != lba + count as u64 {
                     break;
                 }
                 run[count * BLOCK..][..BLOCK].copy_from_slice(&self.data[at]);
-                self.under_way += 1;
+                count += 1;
             }
-            drive.start_write(lba, &run[..self.under_way * BLOCK])
-        };
-        if started.is_err() {
-            self.outcome(started);
+            // Two writes of one block never race.
+            if self.writes.iter().any(|other| other.lba < lba + count as u64 && lba < other.lba + other.count as u64) {
+                return false;
+            }
+            // The last write before a flush, and the only one since the last.
+            let last = self.given == 0 && count < self.len && self.lba[self.at(count)] == FLUSH;
+            let through = last && drive.writes_through();
+            self.given += count;
+            self.writes[lane] = Writes { lba, count, through };
+            let started = drive.start_write(lane, lba, &run[..count * BLOCK], through);
+            self.started(drive, Command::Write(lane), started);
         }
-        before > 0
+        self.ahead = 0;
+        true
+    }
+
+    /// Carry on: take what has finished and start what is next. Never waits,
+    /// but to start a broken controller again. True if a command ended, so
+    /// that it is worth calling again.
+    pub fn step(&mut self, drive: &mut dyn Drive) -> bool {
+        let () = Self::ROOM;
+        let ended = self.look(drive);
+        if self.ahead >= AHEAD {
+            self.write_next(drive);
+        }
+        while self.read_next(drive) {}
+        while self.write_next(drive) {}
+        ended
     }
 
     /// Read from the disk itself from now on.
     pub fn forget(&mut self) {
         self.kept.forget();
+        for reads in &mut self.reads {
+            if let Reads::Page { stale, .. } = reads {
+                *stale = true;
+            }
+        }
     }
 
-    /// Everything still waiting is carried out, or writing has ended.
+    /// Everything still waiting is carried out, or writing has ended, and the
+    /// disk has no command.
     pub fn settle(&mut self, drive: &mut dyn Drive) -> Result<(), &'static str> {
+        self.wished = 0;
         while self.busy() {
             self.step(drive);
             drive.waiting();
@@ -262,61 +629,105 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
         self.ended.map_or(Ok(()), Err)
     }
 
+    /// Whether `read` answers for all of `spans`, each a first block and how
+    /// many, without waiting for the disk. If not, they are asked for: call
+    /// again, with the same `who`, until it does. One is served at a time.
+    /// True too if there is nothing to gain by waiting.
+    pub fn fetch(&mut self, drive: &mut dyn Drive, who: u64, spans: impl Iterator<Item = (u64, u64)>) -> bool {
+        self.look(drive);
+        if self.lost {
+            return true;
+        }
+        let (mut pages, mut here, mut wishes, mut wished) = (0, true, [0; WISHES], 0);
+        for (lba, count) in spans {
+            let end = lba.saturating_add(count).min(drive.blocks());
+            if lba >= end {
+                continue;
+            }
+            for page in place(lba).0..=place(end - 1).0 {
+                pages += 1;
+                match self.kept.find(page) {
+                    Some(slot) => here &= self.kept.has[slot] != Has::Loading,
+                    None => {
+                        here = false;
+                        if wished < WISHES {
+                            wishes[wished] = page;
+                            wished += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // More than is kept would never all be here.
+        if here || pages > PAGES - 2 * LANES {
+            if self.turn == who {
+                (self.turn, self.wished) = (0, 0);
+            }
+            return true;
+        }
+        if self.turn != who {
+            self.absent += 1;
+            if self.turn != 0 && self.absent < ABSENT {
+                return false;
+            }
+            self.turn = who;
+        }
+        (self.absent, self.wishes, self.wished) = (0, wishes, wished);
+        while self.read_next(drive) {}
+        false
+    }
+
     /// The newest contents of the block at `lba`.
     pub fn read(&mut self, drive: &mut dyn Drive, lba: u64, block: &mut [u8]) -> Result<(), ()> {
         if self.lost || lba >= drive.blocks() || block.len() != BLOCK {
             return Err(());
         }
-        if let Some(index) = (0..self.len).rev().find(|&index| self.lba[self.at(index)] == lba) {
-            block.copy_from_slice(&self.data[self.at(index)]);
-            return Ok(());
+        let (page, at) = place(lba);
+        // As long as pages go missing again, as when the disk changes hands.
+        loop {
+            let slot = self.kept.find(page);
+            if let Some(slot) = slot.filter(|&slot| self.kept.has[slot] == Has::Whole) {
+                block.copy_from_slice(&self.kept.data[slot][at * BLOCK..][..BLOCK]);
+                return Ok(());
+            }
+            if self.waits[Self::bucket(lba)] > 0
+                && let Some(index) = (0..self.len).rev().find(|&index| self.lba[self.at(index)] == lba)
+            {
+                block.copy_from_slice(&self.data[self.at(index)]);
+                return Ok(());
+            }
+            match (slot.map(|slot| self.kept.has[slot]), self.lane(drive, true)) {
+                (Some(Has::Hung), _) => return Err(()),
+                (Some(Has::Bad), Some(lane)) => return self.single(drive, lane, lba, block),
+                (None, Some(lane)) => self.load(drive, lane, page),
+                // It is on its way, or a lane has to come free: what the disk
+                // has goes first, not the queue.
+                _ => {
+                    self.look(drive);
+                    drive.waiting();
+                }
+            }
+            if self.lost {
+                return Err(());
+            }
         }
-        if let Some(kept) = self.kept.has(lba) {
-            block.copy_from_slice(kept);
-            return Ok(());
-        }
-        // One command at a time: the one under way goes first, not the queue.
-        while self.under_way > 0 {
+    }
+
+    /// The block alone: a bad neighbour may not cost it its reading.
+    fn single(&mut self, drive: &mut dyn Drive, lane: usize, lba: u64, block: &mut [u8]) -> Result<(), ()> {
+        self.reads[lane] = Reads::Single;
+        let started = drive.start_read(lane, lba, 1);
+        self.started(drive, Command::Read(lane), started);
+        loop {
+            if let Reads::Ended(well) = self.reads[lane] {
+                self.reads[lane] = Reads::Nothing;
+                if well {
+                    drive.take(lane, block);
+                }
+                return if well { Ok(()) } else { Err(()) };
+            }
             self.look(drive);
             drive.waiting();
-        }
-        if self.lost {
-            return Err(());
-        }
-        // Its whole page, unless blocks of it wait to be written: the disk has
-        // older ones. Neither may a bad neighbour cost the block its reading.
-        let (page, slot, at) = Kept::<PAGES>::place(lba);
-        let first = page * RUN as u64;
-        let waits = |lba: u64| (first..first + RUN as u64).contains(&lba);
-        if drive.most() >= RUN && first + RUN as u64 <= drive.blocks() && !(0..self.len).any(|index| waits(self.lba[self.at(index)])) {
-            self.kept.whole[slot] = 0;
-            match drive.read(first, &mut self.kept.data[slot]) {
-                Ok(()) => {
-                    self.counts.reads += 1;
-                    (self.kept.page[slot], self.kept.whole[slot]) = (page, u8::MAX);
-                    block.copy_from_slice(&self.kept.data[slot][at * BLOCK..][..BLOCK]);
-                    return Ok(());
-                }
-                Err(Failure::Refused) => self.counts.refused += 1,
-                Err(broken) => {
-                    self.end(broken);
-                    return Err(());
-                }
-            }
-        }
-        match drive.read(lba, block) {
-            Ok(()) => {
-                self.counts.reads += 1;
-                Ok(())
-            }
-            Err(Failure::Refused) => {
-                self.counts.refused += 1;
-                Err(())
-            }
-            Err(broken) => {
-                self.end(broken);
-                Err(())
-            }
         }
     }
 
@@ -325,7 +736,7 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
         if core::mem::take(&mut self.dropped) || self.ended.is_some() { Err(()) } else { Ok(()) }
     }
 
-    /// Room for one more, which may take as long as a command does.
+    /// Room for one more, which may take as long as commands do.
     fn room(&mut self, drive: &mut dyn Drive) -> Result<(), ()> {
         while self.len == N && self.ended.is_none() {
             self.step(drive);
@@ -348,11 +759,12 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     pub fn flush(&mut self, drive: &mut dyn Drive, mut patient: impl FnMut() -> bool) -> Result<(), ()> {
         self.room(drive)?;
         self.add(FLUSH, None);
-        while self.busy() && patient() {
+        while self.owes() && patient() {
             self.step(drive);
             drive.waiting();
         }
         self.told()?;
+        self.accepted += 1;
         if self.len > 0 {
             self.promised += 1;
             self.counts.promised += 1;
@@ -371,24 +783,39 @@ mod tests {
     struct Disk {
         blocks: Vec<[u8; BLOCK]>,
         said: Vec<(u64, usize)>,
-        under_way: Option<(u64, Vec<u8>)>,
+        /// What it has: the command, where, what is written or read, and the
+        /// looks left.
+        under_way: Vec<(Command, u64, Vec<u8>, bool, usize)>,
+        out: [Vec<u8>; LANES],
+        lanes: usize,
+        through: bool,
         slow: usize,
-        left: usize,
         bad: u64,
         refusals: usize,
-        broken: bool,
+        /// How many commands it breaks on, and restarts that work.
+        breaks: usize,
+        restarts: usize,
         read: usize,
         unreadable: u64,
+        hangs: u64,
     }
 
     impl Disk {
         fn new(slow: usize) -> Self {
-            Self { blocks: std::vec![[0; BLOCK]; 64], said: Vec::new(), under_way: None, slow, left: 0, bad: FLUSH - 1, refusals: 0, broken: false, read: 0, unreadable: FLUSH }
+            Self {
+                blocks: std::vec![[0; BLOCK]; 64], said: Vec::new(), under_way: Vec::new(), out: Default::default(), lanes: 0,
+                through: false, slow, bad: FLUSH - 1, refusals: 0, breaks: 0, restarts: 0, read: 0, unreadable: FLUSH, hangs: FLUSH,
+            }
         }
-        fn start(&mut self, lba: u64, data: &[u8]) -> Result<(), Failure> {
-            assert!(self.under_way.is_none(), "one command at a time");
-            self.under_way = Some((lba, data.to_vec()));
-            self.left = self.slow;
+        fn start(&mut self, command: Command, lba: u64, data: &[u8], through: bool) -> Result<(), Failure> {
+            assert!(self.lanes > 0 || self.under_way.is_empty(), "one command at a time");
+            assert!(self.under_way.iter().all(|other| other.0 != command), "a lane twice");
+            if command == Command::Flush {
+                assert!(!self.under_way.iter().any(|other| matches!(other.0, Command::Write(_))), "a flush beside a write");
+            } else {
+                assert!((1..=RUN * BLOCK).contains(&data.len()) && lba as usize + data.len() / BLOCK <= self.blocks.len());
+            }
+            self.under_way.push((command, lba, data.to_vec(), through, self.slow));
             Ok(())
         }
     }
@@ -397,44 +824,66 @@ mod tests {
         fn blocks(&self) -> u64 {
             self.blocks.len() as u64
         }
-        fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
-            assert!(self.under_way.is_none(), "one command at a time");
-            self.read += 1;
-            for (block, own) in block.chunks_mut(BLOCK).zip(&self.blocks[lba as usize..]) {
-                block.copy_from_slice(own);
-            }
-            let count = (block.len() / BLOCK) as u64;
-            if (lba..lba + count).contains(&self.unreadable) { Err(Failure::Refused) } else { Ok(()) }
+        fn lanes(&self) -> usize {
+            self.lanes
         }
-        fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
-            self.start(lba, blocks)
+        fn start_read(&mut self, lane: usize, lba: u64, count: usize) -> Result<(), Failure> {
+            self.read += 1;
+            // As it is now: what is written meanwhile may well be missed.
+            let data = self.blocks[lba as usize..][..count].concat();
+            self.start(Command::Read(lane), lba, &data, false)
+        }
+        fn take(&mut self, lane: usize, blocks: &mut [u8]) {
+            let out = core::mem::take(&mut self.out[lane]);
+            blocks[..out.len()].copy_from_slice(&out);
+        }
+        fn start_write(&mut self, lane: usize, lba: u64, blocks: &[u8], through: bool) -> Result<(), Failure> {
+            assert!(self.through || !through);
+            self.start(Command::Write(lane), lba, blocks, through)
+        }
+        fn writes_through(&self) -> bool {
+            self.through
         }
         fn start_flush(&mut self) -> Result<(), Failure> {
-            self.start(FLUSH, &[])
+            self.start(Command::Flush, FLUSH, &[], false)
         }
-        fn finished(&mut self) -> Option<Result<(), Failure>> {
-            if self.left > 0 {
-                self.left -= 1;
-                return None;
+        fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
+            for command in &mut self.under_way {
+                command.4 = command.4.saturating_sub(1);
             }
-            let (lba, data) = self.under_way.take().expect("nothing under way");
-            if self.broken {
-                return Some(Err(Failure::Broken("gone")));
-            }
+            let at = self.under_way.iter().position(|command| command.4 == 0)?;
+            let (command, lba, data, ..) = self.under_way.remove(at);
             let count = data.len() / BLOCK;
-            if lba != FLUSH && (lba..lba + count as u64).contains(&self.bad) && self.refusals > 0 {
+            let covers = |bad: u64| lba != FLUSH && (lba..lba + count as u64).contains(&bad);
+            if self.breaks > 0 || covers(self.hangs) {
+                self.breaks = self.breaks.saturating_sub(1);
+                return Some((command, Err(Failure::Broken("gone"))));
+            }
+            if let Command::Read(lane) = command {
+                if covers(self.unreadable) {
+                    return Some((command, Err(Failure::Refused)));
+                }
+                self.out[lane] = data;
+                return Some((command, Ok(())));
+            }
+            if covers(self.bad) && self.refusals > 0 {
                 self.refusals -= 1;
-                return Some(Err(Failure::Refused));
+                return Some((command, Err(Failure::Refused)));
             }
             self.said.push((lba, count));
             for (block, data) in self.blocks[(lba.min(63)) as usize..].iter_mut().zip(data.chunks(BLOCK)) {
                 block.copy_from_slice(data);
             }
-            Some(Ok(()))
+            Some((command, Ok(())))
+        }
+        fn restart(&mut self) -> Result<(), &'static str> {
+            self.under_way.clear();
+            self.restarts = self.restarts.checked_sub(1).ok_or("still gone")?;
+            Ok(())
         }
     }
 
-    fn save(queue: &mut Behind<16, 4>, disk: &mut Disk, lbas: &[u64], with: u8, looks: usize) -> Result<(), ()> {
+    fn save(queue: &mut Behind<16, 12>, disk: &mut Disk, lbas: &[u64], with: u8, looks: usize) -> Result<(), ()> {
         for &lba in lbas {
             queue.write(disk, lba, &[with; BLOCK])?;
         }
@@ -447,12 +896,12 @@ mod tests {
 
     #[test]
     fn a_quick_disk_is_waited_for_and_its_blocks_go_together() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(1));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(1));
         assert_eq!(save(&mut queue, &mut disk, &[4, 5, 6, 9, 10], 7, 100), Ok(()));
         assert!(!queue.busy());
         assert_eq!(disk.said, [(4, 3), (9, 2), (FLUSH, 0)]);
         assert_eq!(disk.blocks[10], [7; BLOCK]);
-        assert_eq!(queue.counts(), Counts { writes: 2, flushes: 1, deepest: 6, ..Counts::default() });
+        assert_eq!(queue.counts(), Counts { writes: 2, flushes: 1, deepest: 6, at_once: 1, ..Counts::default() });
         // Never more than a page, and never past the end of the ring.
         assert_eq!(save(&mut queue, &mut disk, &[20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31], 8, 100), Ok(()));
         assert_eq!(disk.said[3..], [(20, 8), (28, 4), (FLUSH, 0)]);
@@ -461,7 +910,7 @@ mod tests {
 
     #[test]
     fn a_slow_disk_gets_everything_later_in_order_and_reads_see_the_newest() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(50));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(50));
         assert_eq!(save(&mut queue, &mut disk, &[4, 5], 1, 3), Ok(()));
         assert_eq!(save(&mut queue, &mut disk, &[5, 4], 2, 3), Ok(()));
         assert!(queue.busy() && disk.said.is_empty());
@@ -479,7 +928,7 @@ mod tests {
 
     #[test]
     fn a_full_queue_waits_for_room_only() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(5));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(5));
         for round in 0..5 {
             assert_eq!(save(&mut queue, &mut disk, &[1, 3, 5, 7, 9, 11, 13], round, 0), Ok(()));
         }
@@ -492,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_refusal_before_a_promise_fails_that_save_alone() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(1));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(1));
         (disk.bad, disk.refusals) = (5, 1);
         assert_eq!(save(&mut queue, &mut disk, &[4, 5, 20], 1, 100), Err(()));
         assert!(!queue.busy() && disk.said.is_empty());
@@ -509,7 +958,7 @@ mod tests {
 
     #[test]
     fn a_refusal_after_a_promise_is_tried_again_and_then_ends_writing() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(9));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(9));
         (disk.bad, disk.refusals) = (5, 3);
         assert_eq!(save(&mut queue, &mut disk, &[5], 1, 2), Ok(()));
         assert_eq!(queue.settle(&mut disk), Ok(()));
@@ -530,8 +979,8 @@ mod tests {
 
     #[test]
     fn a_lost_controller_is_asked_nothing_again() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(2));
-        disk.broken = true;
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(2));
+        disk.breaks = usize::MAX;
         assert_eq!(save(&mut queue, &mut disk, &[5], 1, 1), Ok(()));
         assert_eq!(queue.settle(&mut disk), Err("gone"));
         let mut block = [0; BLOCK];
@@ -542,12 +991,12 @@ mod tests {
 
     #[test]
     fn neighbours_are_read_together_and_follow_every_write() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(50));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(50));
         for (lba, block) in disk.blocks.iter_mut().enumerate() {
             block.fill(lba as u8);
         }
         let mut block = [0; BLOCK];
-        let mut read = |queue: &mut Behind<16, 4>, disk: &mut Disk, lba| queue.read(disk, lba, &mut block).map(|()| block[0]);
+        let mut read = |queue: &mut Behind<16, 12>, disk: &mut Disk, lba| queue.read(disk, lba, &mut block).map(|()| block[0]);
         for lba in 8..24 {
             assert_eq!(read(&mut queue, &mut disk, lba), Ok(lba as u8));
         }
@@ -555,7 +1004,7 @@ mod tests {
         // A kept block follows its write, while it waits and after.
         assert_eq!(save(&mut queue, &mut disk, &[9, 33], 99, 2), Ok(()));
         assert_eq!((read(&mut queue, &mut disk, 9), read(&mut queue, &mut disk, 10)), (Ok(99), Ok(10)));
-        // A page with blocks that wait is not kept as the disk still has it.
+        // A page with blocks that wait is kept as it will be.
         assert_eq!(read(&mut queue, &mut disk, 34), Ok(34));
         assert_eq!(queue.settle(&mut disk), Ok(()));
         assert_eq!((read(&mut queue, &mut disk, 33), read(&mut queue, &mut disk, 9)), (Ok(99), Ok(99)));
@@ -572,7 +1021,7 @@ mod tests {
 
     #[test]
     fn what_was_refused_is_not_read_back() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(1));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(1));
         let mut block = [9; BLOCK];
         assert_eq!(queue.read(&mut disk, 5, &mut block), Ok(()));
         (disk.bad, disk.refusals) = (5, 1);
@@ -583,12 +1032,229 @@ mod tests {
 
     #[test]
     fn what_is_not_on_the_disk_is_refused_without_asking() {
-        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(0));
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(0));
         let mut block = [0; BLOCK];
         assert_eq!(queue.read(&mut disk, 64, &mut block), Err(()));
         assert_eq!(queue.write(&mut disk, 64, &block), Err(()));
         assert_eq!(queue.write(&mut disk, FLUSH, &block), Err(()));
         assert_eq!(queue.write(&mut disk, 0, &block[..100]), Err(()));
         assert!(!queue.busy());
+    }
+
+    /// Look until `done`, at most as often as any test needs.
+    fn until(queue: &mut Behind<16, 12>, disk: &mut Disk, mut done: impl FnMut(&mut Behind<16, 12>, &mut Disk) -> bool) -> usize {
+        (0..1000).find(|_| done(queue, disk) || { queue.step(disk); false }).expect("never")
+    }
+
+    #[test]
+    fn commands_go_together_where_the_disk_takes_them_but_never_round_a_flush() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(10));
+        disk.lanes = 4;
+        assert_eq!(save(&mut queue, &mut disk, &[1, 3, 5, 7, 5], 1, 2), Ok(()));
+        assert_eq!(save(&mut queue, &mut disk, &[1], 2, 1), Ok(()));
+        // Four at once; the second write of 5 waits for the first.
+        assert_eq!(disk.under_way.len(), 4);
+        assert_eq!(queue.flushes(), (2, 0));
+        until(&mut queue, &mut disk, |queue, _| queue.flushes().1 == 1);
+        assert_eq!(disk.said, [(1, 1), (3, 1), (5, 1), (7, 1), (5, 1), (FLUSH, 0)]);
+        assert_eq!(queue.settle(&mut disk), Ok(()));
+        assert_eq!(disk.said[6..], [(1, 1), (FLUSH, 0)]);
+        assert_eq!((queue.counts().at_once, queue.flushes(), queue.waiting()), (4, (2, 2), 0));
+    }
+
+    #[test]
+    fn a_lone_write_needs_no_flush_on_a_disk_that_writes_through() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(1));
+        (disk.lanes, disk.through) = (4, true);
+        assert_eq!(save(&mut queue, &mut disk, &[4, 5, 9], 1, 100), Ok(()));
+        assert_eq!(save(&mut queue, &mut disk, &[1], 1, 100), Ok(()));
+        assert_eq!(disk.said, [(4, 2), (9, 1), (FLUSH, 0), (1, 1)]);
+        assert_eq!((queue.counts().through, queue.counts().flushes, queue.flushes()), (1, 1, (2, 2)));
+        // Refused, it is tried again like any other.
+        (disk.bad, disk.refusals, disk.slow) = (1, 2, 9);
+        assert_eq!(save(&mut queue, &mut disk, &[1], 3, 1), Ok(()));
+        assert_eq!(queue.settle(&mut disk), Ok(()));
+        assert_eq!((disk.blocks[1], queue.flushes()), ([3; BLOCK], (3, 3)));
+    }
+
+    #[test]
+    fn a_refused_flush_has_everything_since_the_last_written_again() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(5));
+        assert_eq!(save(&mut queue, &mut disk, &[4, 9], 1, 1), Ok(()));
+        until(&mut queue, &mut disk, |_, disk| disk.under_way.iter().any(|command| command.0 == Command::Flush));
+        // The disk lost what it had cached.
+        disk.blocks[4] = [0; BLOCK];
+        queue.outcome(&mut disk, Command::Flush, Err(Failure::Refused));
+        disk.under_way.clear();
+        assert_eq!(queue.settle(&mut disk), Ok(()));
+        assert_eq!((disk.blocks[4], queue.flushes()), ([1; BLOCK], (1, 1)));
+    }
+
+    #[test]
+    fn a_save_larger_than_the_queue_is_flushed_on_its_way() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(3));
+        let lbas: Vec<u64> = (0..40).collect();
+        assert_eq!(save(&mut queue, &mut disk, &lbas, 6, 1000), Ok(()));
+        assert!((0..40).all(|lba| disk.blocks[lba] == [6; BLOCK]));
+        assert_eq!((queue.flushes(), queue.counts().flushes > 1, queue.waiting()), ((1, 1), true, 0));
+    }
+
+    #[test]
+    fn a_fetch_never_waits_and_what_it_brought_is_read_at_once() {
+        for lanes in [0, 4] {
+            let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(20));
+            disk.lanes = lanes;
+            for (lba, block) in disk.blocks.iter_mut().enumerate() {
+                block.fill(lba as u8);
+            }
+            let spans = [(3, 10), (40, 1)];
+            let polls = until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, spans.into_iter()));
+            assert!(polls > 5);
+            assert_eq!((disk.read, disk.said.len()), (3, 0));
+            // The rest is in memory.
+            let mut block = [0; BLOCK];
+            for lba in (3..13).chain([40]) {
+                assert_eq!(queue.read(&mut disk, lba, &mut block), Ok(()));
+                assert_eq!(block[0], lba as u8);
+            }
+            assert_eq!((disk.read, queue.busy()), (3, false));
+            // More than is kept, nothing at all, and past the end: no use waiting.
+            assert!(queue.fetch(&mut disk, 1, [(0, 64)].into_iter()));
+            assert!(queue.fetch(&mut disk, 1, [(5, 0), (900, 3)].into_iter()));
+        }
+    }
+
+    #[test]
+    fn a_fetch_goes_before_waiting_writes_and_does_not_starve_them() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(5));
+        assert_eq!(save(&mut queue, &mut disk, &[1, 3, 5, 7, 9], 1, 2), Ok(()));
+        assert!(!queue.fetch(&mut disk, 1, [(40, 1)].into_iter()));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, [(40, 1)].into_iter()));
+        assert_eq!(disk.said, [(1, 1)]);
+        // Page after page is asked for, and the writes still end.
+        let mut round = 0;
+        until(&mut queue, &mut disk, |queue, disk| {
+            round += 1;
+            queue.forget();
+            queue.fetch(disk, 1, [(round % 8 * 8, 1)].into_iter());
+            queue.flushes().1 == 1
+        });
+    }
+
+    #[test]
+    fn two_fetches_take_turns_and_one_that_is_gone_is_passed_over() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(3));
+        let (one, two) = ([(0, 32)], [(32, 32)]);
+        assert!(!queue.fetch(&mut disk, 1, one.into_iter()));
+        let read = disk.read;
+        assert!(!queue.fetch(&mut disk, 2, two.into_iter()));
+        assert_eq!(disk.read, read);
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, one.into_iter()));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 2, two.into_iter()));
+        queue.forget();
+        assert!(!queue.fetch(&mut disk, 1, one.into_iter()));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 2, two.into_iter()));
+    }
+
+    #[test]
+    fn a_page_read_while_its_blocks_are_written_is_the_newest() {
+        for lanes in [0, 4] {
+            for slow in 1..12 {
+                let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(12));
+                disk.lanes = lanes;
+                assert!(!queue.fetch(&mut disk, 1, [(8, 8)].into_iter()));
+                disk.slow = slow;
+                assert_eq!(save(&mut queue, &mut disk, &[9], 5, 30), Ok(()));
+                until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, [(8, 8)].into_iter()));
+                let mut block = [0; BLOCK];
+                assert_eq!(queue.read(&mut disk, 9, &mut block), Ok(()));
+                assert_eq!(block, [5; BLOCK], "lanes {lanes} slow {slow}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_controller_that_broke_is_started_again_and_nothing_is_lost() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(4));
+        (disk.lanes, disk.restarts) = (4, 100);
+        assert_eq!(save(&mut queue, &mut disk, &[4, 9, 20], 1, 1), Ok(()));
+        assert!(!queue.fetch(&mut disk, 1, [(48, 1)].into_iter()));
+        disk.breaks = 1;
+        assert_eq!(queue.settle(&mut disk), Ok(()));
+        assert!([4, 9, 20].iter().all(|&lba| disk.blocks[lba] == [1; BLOCK]));
+        assert_eq!((queue.counts().restarts, queue.flushes(), queue.lost()), (1, (1, 1), false));
+        // A page it hangs on is found out and left alone; its neighbours are read.
+        disk.hangs = 50;
+        let mut block = [0; BLOCK];
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, [(40, 24)].into_iter()));
+        assert_eq!([41, 50, 57].map(|lba| queue.read(&mut disk, lba, &mut block)), [Ok(()), Err(()), Ok(())]);
+        assert_eq!((queue.counts().restarts, queue.lost()), (2, false));
+        // One it breaks on every time is given up.
+        disk.breaks = usize::MAX;
+        assert_eq!(save(&mut queue, &mut disk, &[5], 1, 1), Ok(()));
+        assert_eq!(queue.settle(&mut disk), Err("write_refused"));
+        assert!(disk.restarts > 80);
+    }
+
+    /// Numbers that look random, the same every time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (self.0 >> 33) % sides
+        }
+    }
+
+    /// Whatever commands end in what order, are refused or hang: when the
+    /// power goes, what a flush covered is there, and nothing of a save is
+    /// before all earlier ones are.
+    #[test]
+    fn at_any_moment_the_disk_holds_whole_saves_and_part_of_the_next() {
+        for seed in 0..300 {
+            let mut dice = Dice(seed);
+            let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(3));
+            (disk.lanes, disk.through, disk.restarts) = ([0, 1, 4][seed as usize % 3], seed % 2 == 0, 8);
+            // What every block may hold: by the saves the disk has whole, and
+            // by the one it is at.
+            let mut saves: Vec<Vec<u64>> = Vec::new();
+            for number in 1..=20u8 {
+                let lbas: Vec<u64> = (0..1 + dice.roll(20)).map(|_| dice.roll(64)).collect();
+                for &lba in &lbas {
+                    disk.slow = 1 + dice.roll(6) as usize;
+                    assert_eq!(queue.write(&mut disk, lba, &[number; BLOCK]), Ok(()));
+                }
+                assert_eq!(queue.flush(&mut disk, || false), Ok(()));
+                saves.push(lbas);
+                for _ in 0..dice.roll(40) {
+                    (disk.slow, disk.bad) = (1 + dice.roll(6) as usize, dice.roll(64));
+                    disk.refusals = usize::from(dice.roll(60) == 0);
+                    disk.breaks = usize::from(dice.roll(400) == 0);
+                    queue.step(&mut disk);
+                    if dice.roll(4) == 0 {
+                        queue.fetch(&mut disk, 1, [(dice.roll(64), 9)].into_iter());
+                    }
+                    if dice.roll(4) == 0 {
+                        // Reads give the newest, whatever the disk has.
+                        let (lba, mut block) = (dice.roll(64), [0; BLOCK]);
+                        disk.breaks = 0;
+                        assert_eq!(queue.read(&mut disk, lba, &mut block), Ok(()));
+                        let newest = saves.iter().rposition(|save| save.contains(&lba)).map_or(0, |at| at + 1);
+                        assert_eq!(usize::from(block[0]), newest, "seed {seed} block {lba}");
+                    }
+                    let kept = queue.flushes().1 as usize;
+                    for (lba, block) in disk.blocks.iter().enumerate() {
+                        let lba = lba as u64;
+                        let has = usize::from(block[0]);
+                        let whole = saves[..kept].iter().rposition(|save| save.contains(&lba)).map_or(0, |at| at + 1);
+                        let next = saves.get(kept).is_some_and(|save| save.contains(&lba));
+                        assert!(has == whole || next && has == kept + 1, "seed {seed} block {lba} has {has}, {kept} saves are kept");
+                    }
+                }
+                (disk.refusals, disk.breaks) = (0, 0);
+            }
+            assert_eq!(queue.settle(&mut disk), Ok(()), "seed {seed}");
+            assert_eq!(queue.flushes(), (20, 20));
+        }
     }
 }

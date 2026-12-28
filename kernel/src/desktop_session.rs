@@ -37,7 +37,7 @@ use wolfos_model::speech::Speaker;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
-use wolfos_model::write_behind::Failure;
+use wolfos_model::write_behind::{Command, Drive, Failure};
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -86,28 +86,41 @@ impl Boot {
 }
 
 /// The persistent disk, when a legacy IDE channel has one (ADR-0342).
-struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>);
+struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>, Command);
 
-/// The driver finds its way back after any error, so none is `Broken`.
-impl crate::desktop_disk::Drive for AtaDisk {
+fn ata_failure(error: ata_pio::AtaError) -> Failure {
+    match error {
+        ata_pio::AtaError::Timeout => Failure::Broken("command_timeout"),
+        _ => Failure::Refused,
+    }
+}
+
+/// One command at a time, moved by the processor itself.
+impl Drive for AtaDisk {
     fn blocks(&self) -> u64 {
         self.0.sectors()
     }
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
-        self.0.read_sector(lba, block).map_err(|_| Failure::Refused)
+    fn start_read(&mut self, _: usize, lba: u64, count: usize) -> Result<(), Failure> {
+        self.1 = Command::Read(0);
+        self.0.start_read(lba, count).map_err(ata_failure)
     }
-    fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
-        self.0.start_write(lba, blocks).map_err(|_| Failure::Refused)
+    fn take(&mut self, _: usize, blocks: &mut [u8]) {
+        self.0.take(blocks);
+    }
+    fn start_write(&mut self, _: usize, lba: u64, blocks: &[u8], _: bool) -> Result<(), Failure> {
+        self.1 = Command::Write(0);
+        self.0.start_write(lba, blocks).map_err(ata_failure)
     }
     fn start_flush(&mut self) -> Result<(), Failure> {
-        self.0.start_flush().map_err(|_| Failure::Refused)
+        self.1 = Command::Flush;
+        self.0.start_flush().map_err(ata_failure)
     }
-    fn finished(&mut self) -> Option<Result<(), Failure>> {
-        Some(self.0.finished()?.map_err(|_| Failure::Refused))
+    fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
+        Some((self.1, self.0.finished()?.map_err(ata_failure)))
     }
-    /// The processor hands over every sector itself.
-    fn most(&self) -> usize {
-        1
+    fn restart(&mut self) -> Result<(), &'static str> {
+        self.0.restart();
+        Ok(())
     }
 }
 
@@ -134,7 +147,7 @@ fn find_disk() -> Option<&'static mut dyn wolf_files::Disk> {
             crate::device_watch::claim(controller, "ATA PIO", false);
             // SAFETY: boot CPU only, once, before the desk exists.
             let slot = unsafe { &mut *(&raw mut ATA_DISK) };
-            Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata))))
+            Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata, Command::Flush))))
         }
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
