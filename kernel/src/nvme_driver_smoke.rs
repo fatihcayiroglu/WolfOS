@@ -346,6 +346,8 @@ impl Queue {
                 return Err("controller_fatal_status");
             }
             spin += 1;
+            #[cfg(protected_desktop)]
+            crate::desktop_session::keep_sounding();
             core::hint::spin_loop();
         }
         Err("command_timeout")

@@ -230,6 +230,8 @@ impl Port<'_> {
                 done = true;
                 break;
             }
+            #[cfg(protected_desktop)]
+            crate::desktop_session::keep_sounding();
             core::hint::spin_loop();
         }
         fence(Ordering::SeqCst);
