@@ -1076,6 +1076,7 @@ e1000e-desktop-smoke:
 	$(MAKE) iso FLAVOR=e1000e-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_e1000e_desktop_smoke.py
 	python3 scripts/e1000e_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
+	python3 scripts/https_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
 
 .PHONY: e1000e-smoke
 e1000e-smoke:
@@ -1490,9 +1491,13 @@ test:
 	$(OUT)/tcp_tests
 	rustc --edition=2024 --test kernel/src/dhcp.rs -o $(OUT)/dhcp_tests
 	$(OUT)/dhcp_tests
+	rustc --edition=2024 --test kernel/src/dhcp6.rs -o $(OUT)/dhcp6_tests
+	$(OUT)/dhcp6_tests
+	rustc --edition=2024 --test kernel/src/net6.rs -o $(OUT)/net6_tests
+	$(OUT)/net6_tests
 	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests
 	$(OUT)/dns_tests
-	rustc --edition=2024 --test kernel/src/net_stack.rs -o $(OUT)/net_stack_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/net_stack.rs -o $(OUT)/net_stack_tests
 	$(OUT)/net_stack_tests
 	rustc --edition=2024 --test kernel/src/dns_udp.rs -o $(OUT)/dns_udp_tests
 	$(OUT)/dns_udp_tests
@@ -1536,6 +1541,7 @@ test:
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-web --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')

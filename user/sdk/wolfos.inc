@@ -46,6 +46,9 @@
 # The time of day (ADR-0433).
 .equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970
 
+# Random numbers fit for keys (ADR-0462).
+.equ SYS_RANDOM, 82        # (buffer, length 1..256) -> length, or -ENODEV
+
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
 // bit 11 = caller has volatile microphone consent.
@@ -74,6 +77,14 @@
 .equ SYS_NET_SEND, 70      # (handle, buffer, bytes 1..1024) -> bytes taken
 .equ SYS_NET_RECEIVE, 71   # same -> bytes, or 0 at the end of the stream
 .equ SYS_NET_CLOSE, 72     # (handle) -> 0; what was taken is still sent
+# Datagrams and callers (ADR-0463). An address is 24 bytes: 4 or 6, 0, the
+# port as a little endian word, a zero long, and 4 or 16 bytes.
+.equ SYS_NET_DATAGRAM, 83  # as CONNECT -> handle; SEND and RECEIVE move one
+                           # datagram of up to 1232 bytes, never a part
+.equ SYS_NET_LISTEN, 84    # (0 stream, 1 datagrams, port) -> handle
+.equ SYS_NET_ACCEPT, 85    # (handle, address or 0) -> the caller's handle
+.equ SYS_NET_SEND_TO, 86   # (handle, address and data, 25..1256) -> bytes
+.equ SYS_NET_RECEIVE_FROM, 87 # (handle, buffer, 1256 or more) -> bytes
 # SYS_NET_STATUS selectors, in RDI: the NET_ bits below; a connection's
 # state; its bytes the other side has not acknowledged.
 .equ NET_OF_NETWORK, 0
@@ -83,6 +94,8 @@
 .equ NET_LINK, 2
 .equ NET_ONLINE, 4
 .equ NET_ALLOWED, 8
+.equ NET_SERVE, 16           # it may be called by this network
+.equ NET_SERVE_ALL, 32       # and by everybody
 .equ NET_CONNECTING, 0
 .equ NET_OPEN, 1
 .equ NET_FINISHED, 2

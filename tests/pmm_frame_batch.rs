@@ -19,6 +19,7 @@ impl MockFrames {
 }
 
 impl FrameSource for MockFrames {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         if self.issued >= self.ceiling { return None; }
         self.issued += 1;

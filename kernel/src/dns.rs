@@ -1,6 +1,7 @@
-//! DNS stub resolver messages: one A query and its answer (ADR-0217).
+//! DNS stub resolver messages: one query for a name's addresses, and its
+//! answer (ADR-0217, ADR-0463).
 //!
-//! `query` writes a recursive query for one name's IPv4 addresses, and
+//! `query` writes a recursive query for one name's IPv4 or IPv6 addresses, and
 //! `Answer::parse` reads the server's response to it. Like `net`, this
 //! module reads and writes caller-owned buffers, touches no hardware and
 //! allocates nothing; sending the query over UDP is the caller's job.
@@ -19,16 +20,18 @@
 //! must point before every place the name has already been read from, so
 //! a name is read in a bounded number of steps whatever the message holds.
 //! An answer section is followed from the name asked through at most
-//! `MAX_ALIASES` CNAME records; A records for any other name are ignored.
-//! The authority and additional sections are not read. Caching, retries,
-//! TCP fallback, IPv6 and DNSSEC are left to later work.
+//! `MAX_ALIASES` CNAME records; addresses of any other name are ignored.
+//! The authority and additional sections are not read. Asking again, asking
+//! over TCP and remembering answers are `net_stack`'s; DNSSEC is not checked.
 
 
 #[cfg(test)]
 #[path = "net.rs"]
 mod net;
 
-use crate::net::Ipv4Addr;
+#[cfg(any(test, net_stack))]
+use crate::net::Ipv6Addr;
+use crate::net::{IpAddr, Ipv4Addr};
 
 /// The fixed header (`NS_HFIXEDSZ`).
 pub const HEADER: usize = 12;
@@ -41,6 +44,8 @@ pub const MAX_LABEL: usize = 63;
 pub const PORT: u16 = 53;
 pub const TYPE_A: u16 = 1;
 pub const TYPE_CNAME: u16 = 5;
+#[cfg(any(test, net_stack))]
+pub const TYPE_AAAA: u16 = 28;
 pub const CLASS_IN: u16 = 1;
 /// Addresses an answer keeps.
 pub const MAX_ADDRESSES: usize = 4;
@@ -80,14 +85,14 @@ pub enum Error {
     /// name was read from, a label type other than plain or pointer, or a
     /// name longer than `MAX_NAME`.
     BadPointer,
-    /// An A record whose data is not four bytes, a CNAME whose data is not
+    /// An address of the wrong length, a CNAME whose data is not
     /// exactly one name, or more than `MAX_ALIASES` CNAMEs.
     BadRecord,
     /// The name does not exist (NXDOMAIN).
     NoSuchName,
     /// Any other response code from the server.
     ServerFailure(u8),
-    /// A good response with no A record for the name asked.
+    /// A good response with no such address for the name asked.
     NoAddress,
 }
 
@@ -190,9 +195,10 @@ impl Name {
     }
 }
 
-/// Writes a recursive query with id `id` for the A records of `name`.
+/// Writes a recursive query with id `id` for the addresses of `name`, whose
+/// record type is `kind`.
 /// Returns its length.
-pub fn query(id: u16, name: &str, out: &mut [u8]) -> Result<usize, Error> {
+pub fn query(id: u16, name: &str, kind: u16, out: &mut [u8]) -> Result<usize, Error> {
     let name = Name::from_text(name)?;
     let length = HEADER + name.len + QUESTION_FIXED;
     if out.len() < length {
@@ -204,7 +210,7 @@ pub fn query(id: u16, name: &str, out: &mut [u8]) -> Result<usize, Error> {
     put16(out, 4, 1);
     out[HEADER..HEADER + name.len].copy_from_slice(&name.bytes[..name.len]);
     let at = HEADER + name.len;
-    put16(out, at, TYPE_A);
+    put16(out, at, kind);
     put16(out, at + 2, CLASS_IN);
     Ok(length)
 }
@@ -212,9 +218,9 @@ pub fn query(id: u16, name: &str, out: &mut [u8]) -> Result<usize, Error> {
 /// The addresses a response gives for the name asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
-    pub addresses: [Ipv4Addr; MAX_ADDRESSES],
+    pub addresses: [IpAddr; MAX_ADDRESSES],
     pub count: usize,
-    /// More A records than `MAX_ADDRESSES` matched; the rest were dropped.
+    /// More addresses than `MAX_ADDRESSES` matched; the rest were dropped.
     pub more: bool,
     /// CNAME records followed.
     pub aliases: usize,
@@ -223,8 +229,8 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// Reads the response to the query `id` for `name`.
-    pub fn parse(id: u16, name: &str, message: &[u8]) -> Result<Self, Error> {
+    /// Reads the response to the query `id` for `name` and `asked_kind`.
+    pub fn parse(id: u16, name: &str, asked_kind: u16, message: &[u8]) -> Result<Self, Error> {
         let asked = Name::from_text(name)?;
         if message.len() < HEADER {
             return Err(Error::Truncated);
@@ -250,13 +256,13 @@ impl Answer {
         let records = be16(message, 6);
         let (question, mut at) = Name::read(message, HEADER)?;
         let fixed = message.get(at..at + QUESTION_FIXED).ok_or(Error::Truncated)?;
-        if question != asked || be16(fixed, 0) != TYPE_A || be16(fixed, 2) != CLASS_IN {
+        if question != asked || be16(fixed, 0) != asked_kind || be16(fixed, 2) != CLASS_IN {
             return Err(Error::NotAnswer);
         }
         at += QUESTION_FIXED;
 
         let mut answer =
-            Answer { addresses: [Ipv4Addr::UNSPECIFIED; MAX_ADDRESSES], count: 0, more: false, aliases: 0, ttl: u32::MAX };
+            Answer { addresses: [IpAddr::V4(Ipv4Addr::UNSPECIFIED); MAX_ADDRESSES], count: 0, more: false, aliases: 0, ttl: u32::MAX };
         let mut current = asked;
         for _ in 0..records {
             let (owner, after) = Name::read(message, at)?;
@@ -284,13 +290,17 @@ impl Answer {
                     answer.ttl = answer.ttl.min(ttl);
                     current = target;
                 }
-                TYPE_A => {
-                    let [a, b, c, d] = <[u8; 4]>::try_from(data).map_err(|_| Error::BadRecord)?;
+                _ if kind == asked_kind => {
+                    let address = match kind {
+                        #[cfg(any(test, net_stack))]
+                        TYPE_AAAA => IpAddr::V6(Ipv6Addr(data.try_into().map_err(|_| Error::BadRecord)?)),
+                        _ => IpAddr::V4(Ipv4Addr(data.try_into().map_err(|_| Error::BadRecord)?)),
+                    };
                     if answer.count == MAX_ADDRESSES {
                         answer.more = true;
                         continue;
                     }
-                    answer.addresses[answer.count] = Ipv4Addr([a, b, c, d]);
+                    answer.addresses[answer.count] = address;
                     answer.count += 1;
                     answer.ttl = answer.ttl.min(ttl);
                 }
@@ -352,14 +362,14 @@ mod tests {
     #[test]
     fn query_is_one_recursive_question_for_a() {
         let mut out = [0xaau8; 64];
-        let length = query(ID, "WolfOS.Test.", &mut out).unwrap();
+        let length = query(ID, "WolfOS.Test.", TYPE_A, &mut out).unwrap();
         let mut want = vec![0x57, 0x4f, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         want.extend_from_slice(b"\x06wolfos\x04test\x00");
         want.extend_from_slice(&[0, 1, 0, 1]);
         assert_eq!(&out[..length], &want[..]);
         let mut short = [0u8; 28];
-        assert_eq!(query(ID, "wolfos.test", &mut short), Err(Error::NoRoom));
-        assert_eq!(query(ID, "wolfos.test", &mut out[..29]), Ok(29));
+        assert_eq!(query(ID, "wolfos.test", TYPE_A, &mut short), Err(Error::NoRoom));
+        assert_eq!(query(ID, "wolfos.test", TYPE_A, &mut out[..29]), Ok(29));
     }
 
     #[test]
@@ -373,22 +383,39 @@ mod tests {
         let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
         let one_over = format!("{label}.{label}.{label}.{}", "b".repeat(62));
         for bad in ["", ".", "a..b", ".a", "a b", "a_b", "-a", "a-", "é.test", &long_label, &too_long, &one_over] {
-            assert_eq!(query(ID, bad, &mut out), Err(Error::BadName), "{bad:?}");
+            assert_eq!(query(ID, bad, TYPE_A, &mut out), Err(Error::BadName), "{bad:?}");
         }
-        assert_eq!(query(ID, &longest, &mut out), Ok(HEADER + MAX_NAME + 4));
-        assert_eq!(query(ID, &label, &mut out), Ok(HEADER + 65 + 4));
-        assert!(query(ID, "a-1.b2", &mut out).is_ok());
+        assert_eq!(query(ID, &longest, TYPE_A, &mut out), Ok(HEADER + MAX_NAME + 4));
+        assert_eq!(query(ID, &label, TYPE_A, &mut out), Ok(HEADER + 65 + 4));
+        assert!(query(ID, "a-1.b2", TYPE_A, &mut out).is_ok());
     }
 
     #[test]
     fn a_plain_answer() {
         let message = response(1, &[record(&QNAME, TYPE_A, 300, &[192, 0, 2, 1])]);
-        let answer = Answer::parse(ID, "wolfos.test", &message).unwrap();
+        let answer = Answer::parse(ID, "wolfos.test", TYPE_A, &message).unwrap();
         assert_eq!(answer.count, 1);
-        assert_eq!(answer.addresses[0], Ipv4Addr([192, 0, 2, 1]));
+        assert_eq!(answer.addresses[0], Ipv4Addr([192, 0, 2, 1]).into());
         assert_eq!((answer.more, answer.aliases, answer.ttl), (false, 0, 300));
         // Case does not matter on either side.
-        assert!(Answer::parse(ID, "WOLFOS.test.", &message).is_ok());
+        assert!(Answer::parse(ID, "WOLFOS.test.", TYPE_A, &message).is_ok());
+    }
+
+    #[test]
+    fn ipv6_addresses_are_asked_for_and_read() {
+        let mut out = [0; 64];
+        let length = query(ID, "wolfos.test", TYPE_AAAA, &mut out).unwrap();
+        assert_eq!(out[length - 4..length], [0, 28, 0, 1]);
+        let ip: [u8; 16] = core::array::from_fn(|n| n as u8 + 1);
+        let mut message = response(2, &[record(&QNAME, TYPE_A, 300, &[192, 0, 2, 1]), record(&QNAME, TYPE_AAAA, 60, &ip)]);
+        assert_eq!(Answer::parse(ID, "wolfos.test", TYPE_AAAA, &message), Err(Error::NotAnswer), "to another question");
+        let kind = HEADER + wire("wolfos.test").len();
+        put16(&mut message, kind, TYPE_AAAA);
+        let answer = Answer::parse(ID, "wolfos.test", TYPE_AAAA, &message).unwrap();
+        assert_eq!((answer.count, answer.addresses[0], answer.ttl), (1, Ipv6Addr(ip).into(), 60));
+        let mut short = response(1, &[record(&QNAME, TYPE_AAAA, 60, &ip[..15])]);
+        put16(&mut short, kind, TYPE_AAAA);
+        assert_eq!(Answer::parse(ID, "wolfos.test", TYPE_AAAA, &short), Err(Error::BadRecord));
     }
 
     #[test]
@@ -409,9 +436,9 @@ mod tests {
                 record(&to_alias, TYPE_A, 400, &[192, 0, 2, 11]),
             ],
         );
-        let answer = Answer::parse(ID, "wolfos.test", &message).unwrap();
+        let answer = Answer::parse(ID, "wolfos.test", TYPE_A, &message).unwrap();
         assert_eq!(answer.count, 2);
-        assert_eq!(&answer.addresses[..2], &[Ipv4Addr([192, 0, 2, 10]), Ipv4Addr([192, 0, 2, 11])]);
+        assert_eq!(&answer.addresses[..2], &[Ipv4Addr([192, 0, 2, 10]).into(), Ipv4Addr([192, 0, 2, 11]).into()]);
         assert_eq!((answer.aliases, answer.ttl), (1, 100));
         // An A for the name asked, after it was found to be an alias, is
         // not the canonical name's.
@@ -419,22 +446,22 @@ mod tests {
             2,
             &[record(&QNAME, TYPE_CNAME, 600, &target), record(&QNAME, TYPE_A, 300, &[192, 0, 2, 1])],
         );
-        assert_eq!(Answer::parse(ID, "wolfos.test", &message), Err(Error::NoAddress));
+        assert_eq!(Answer::parse(ID, "wolfos.test", TYPE_A, &message), Err(Error::NoAddress));
     }
 
     #[test]
     fn extra_addresses_are_counted_not_kept() {
         let records: Vec<_> = (1..=6).map(|n| record(&QNAME, TYPE_A, 60, &[192, 0, 2, n])).collect();
-        let answer = Answer::parse(ID, "wolfos.test", &response(6, &records)).unwrap();
+        let answer = Answer::parse(ID, "wolfos.test", TYPE_A, &response(6, &records)).unwrap();
         assert_eq!(answer.count, MAX_ADDRESSES);
         assert!(answer.more);
-        assert_eq!(answer.addresses[3], Ipv4Addr([192, 0, 2, 4]));
+        assert_eq!(answer.addresses[3], Ipv4Addr([192, 0, 2, 4]).into());
     }
 
     #[test]
     fn header_and_question_must_match_the_query() {
         let good = response(1, &[record(&QNAME, TYPE_A, 300, &[192, 0, 2, 1])]);
-        let parse = |message: &[u8]| Answer::parse(ID, "wolfos.test", message);
+        let parse = |message: &[u8]| Answer::parse(ID, "wolfos.test", TYPE_A, message);
         let with = |at: usize, value: u16| {
             let mut message = good.clone();
             put16(&mut message, at, value);
@@ -452,9 +479,9 @@ mod tests {
         let question_end = HEADER + wire("wolfos.test").len();
         assert_eq!(parse(&with(question_end, TYPE_CNAME)), Err(Error::NotAnswer));
         assert_eq!(parse(&with(question_end + 2, 3)), Err(Error::NotAnswer));
-        assert_eq!(Answer::parse(ID, "wolfos.tesu", &good), Err(Error::NotAnswer));
-        assert_eq!(Answer::parse(ID, "olfos.test", &good), Err(Error::NotAnswer));
-        assert_eq!(Answer::parse(ID, "", &good), Err(Error::BadName));
+        assert_eq!(Answer::parse(ID, "wolfos.tesu", TYPE_A, &good), Err(Error::NotAnswer));
+        assert_eq!(Answer::parse(ID, "olfos.test", TYPE_A, &good), Err(Error::NotAnswer));
+        assert_eq!(Answer::parse(ID, "", TYPE_A, &good), Err(Error::BadName));
         // No answer records at all.
         assert_eq!(parse(&response(0, &[])), Err(Error::NoAddress));
     }
@@ -467,15 +494,15 @@ mod tests {
             2,
             &[record(&QNAME, TYPE_CNAME, 600, &target), record(&target, TYPE_A, 300, &[192, 0, 2, 10])],
         );
-        assert!(Answer::parse(ID, "wolfos.test", &message).is_ok());
+        assert!(Answer::parse(ID, "wolfos.test", TYPE_A, &message).is_ok());
         for cut in 0..message.len() {
-            assert_eq!(Answer::parse(ID, "wolfos.test", &message[..cut]), Err(Error::Truncated), "cut {cut}");
+            assert_eq!(Answer::parse(ID, "wolfos.test", TYPE_A, &message[..cut]), Err(Error::Truncated), "cut {cut}");
         }
     }
 
     #[test]
     fn pointers_must_point_backwards_past_everything_read() {
-        let parse = |message: &[u8]| Answer::parse(ID, "wolfos.test", message);
+        let parse = |message: &[u8]| Answer::parse(ID, "wolfos.test", TYPE_A, message);
         // A pointer to itself, forwards, and out of the message.
         for pointer in [[0xc0, 29], [0xc0, 40], [0xc0, 0xff], [0xff, 0xff]] {
             let message = response(1, &[record(&pointer, TYPE_A, 1, &[1, 2, 3, 4])]);
@@ -545,7 +572,7 @@ mod tests {
 
     #[test]
     fn bad_records_are_refused() {
-        let parse = |message: &[u8]| Answer::parse(ID, "wolfos.test", message);
+        let parse = |message: &[u8]| Answer::parse(ID, "wolfos.test", TYPE_A, message);
         let short_a = response(1, &[record(&QNAME, TYPE_A, 1, &[1, 2, 3])]);
         assert_eq!(parse(&short_a), Err(Error::BadRecord));
         let long_a = response(1, &[record(&QNAME, TYPE_A, 1, &[1, 2, 3, 4, 5])]);
@@ -568,7 +595,7 @@ mod tests {
             &[other_class, record(&QNAME, 16, 1, b"\x02hi"), record(&QNAME, TYPE_A, 7, &[1, 2, 3, 4])],
         );
         let answer = parse(&skipped).unwrap();
-        assert_eq!((answer.count, answer.addresses[0], answer.ttl), (1, Ipv4Addr([1, 2, 3, 4]), 7));
+        assert_eq!((answer.count, answer.addresses[0], answer.ttl), (1, Ipv4Addr([1, 2, 3, 4]).into(), 7));
     }
 
     #[test]
@@ -585,9 +612,9 @@ mod tests {
             out.extend_from_slice(&record(&wire(&format!("a{links}.test")), TYPE_A, 1, &[1, 2, 3, 4]));
             out
         };
-        let answer = Answer::parse(ID, "a0.test", &chain(MAX_ALIASES)).unwrap();
+        let answer = Answer::parse(ID, "a0.test", TYPE_A, &chain(MAX_ALIASES)).unwrap();
         assert_eq!(answer.aliases, MAX_ALIASES);
-        assert_eq!(Answer::parse(ID, "a0.test", &chain(MAX_ALIASES + 1)), Err(Error::BadRecord));
+        assert_eq!(Answer::parse(ID, "a0.test", TYPE_A, &chain(MAX_ALIASES + 1)), Err(Error::BadRecord));
     }
 
     #[test]
@@ -604,9 +631,9 @@ mod tests {
                 let at = next() % message.len();
                 message[at] = next() as u8;
             }
-            let _ = Answer::parse(ID, "wolfos.test", &message);
+            let _ = Answer::parse(ID, "wolfos.test", TYPE_A, &message);
             let cut = next() % (message.len() + 1);
-            let _ = Answer::parse(ID, "wolfos.test", &message[..cut]);
+            let _ = Answer::parse(ID, "wolfos.test", TYPE_A, &message[..cut]);
         }
     }
 }

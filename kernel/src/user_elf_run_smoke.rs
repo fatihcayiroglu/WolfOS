@@ -145,6 +145,7 @@ fn hhdm_ptr(hhdm: u64, phys: u64) -> Option<*mut u8> {
 /// The provider borrow remains pinned in the active owner until reclamation.
 struct PmmSource;
 impl crate::pmm_frame_batch::FrameSource for PmmSource {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         pmm::allocate_frame()
     }
@@ -313,7 +314,7 @@ fn probe_launch_rollback(elf: &[u8], slot: usize, hhdm: u64, before: usize) {
             bytes: &mut *ptrs[FRAMES - 1].cast::<[u8; PAGE_SIZE]>(),
         };
         loads[LOAD_LEAVES - 1].physical_frame = tx.leased_frames()[0];
-        let tx = match tx.stage_payload(&mut loads, &mut stack) {
+        let tx = match tx.stage_payload(&mut loads[..], &mut stack) {
             Err((tx, crate::user_elf_page_tables::StageError::BackingFrameMismatch { index }))
                 if index == LOAD_LEAVES - 1 =>
             {
@@ -449,17 +450,17 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
     { fail("elf_prelease_frame_budget") }
     let plan = launch.image;
     let right_elf_leaf_owners = if ONE_LOAD {
-        launch.leaves[0].and_then(|page| page.source_segment) == Some(0)
-            && launch.leaves[1].and_then(|page| page.source_segment).is_none()
+        launch.leaf(0).and_then(|page| page.source_segment) == Some(0)
+            && launch.leaf(1).and_then(|page| page.source_segment).is_none()
     } else if cfg!(feature = "user-elf-three-load-run-smoke") {
-        launch.leaves[0].and_then(|page| page.source_segment) == Some(0)
-            && launch.leaves[1].and_then(|page| page.source_segment) == Some(0)
-            && launch.leaves[2].and_then(|page| page.source_segment) == Some(1)
-            && launch.leaves[3].and_then(|page| page.source_segment).is_none()
+        launch.leaf(0).and_then(|page| page.source_segment) == Some(0)
+            && launch.leaf(1).and_then(|page| page.source_segment) == Some(0)
+            && launch.leaf(2).and_then(|page| page.source_segment) == Some(1)
+            && launch.leaf(3).and_then(|page| page.source_segment).is_none()
     } else {
-        launch.leaves[0].and_then(|page| page.source_segment) == Some(0)
-            && launch.leaves[1].and_then(|page| page.source_segment) == Some(1)
-            && launch.leaves[2].and_then(|page| page.source_segment).is_none()
+        launch.leaf(0).and_then(|page| page.source_segment) == Some(0)
+            && launch.leaf(1).and_then(|page| page.source_segment) == Some(1)
+            && launch.leaf(2).and_then(|page| page.source_segment).is_none()
     };
     if plan.len != (if ONE_LOAD { 1 } else { 2 }) || plan.entry != symbols::ENTRY
         || launch.load_pages() != LOAD_LEAVES || launch.stack_page != STACK_VA
@@ -610,7 +611,7 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
                 // The private root is NOT active and no frame is released.
                 let last = LOAD_LEAVES - 1;
                 destinations[last].physical_frame = frames[0];
-                tx = match tx.stage_payload(&mut destinations, &mut stack) {
+                tx = match tx.stage_payload(&mut destinations[..], &mut stack) {
                     Err((tx, crate::user_elf_page_tables::StageError::BackingFrameMismatch { index }))
                         if index == last => tx,
                     _ => fail("two_pt_transaction_probe_not_refused"),
@@ -626,7 +627,7 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
                     "WOLFOS_ELF_TWO_PT_STAGE_REJECT_OK wrong_last_frame=1 tables_unchanged=1 loads_unchanged=1 stack_unchanged=1 pmm_unchanged=1",
                 );
             }
-            tx.stage_payload(&mut destinations, &mut stack)
+            tx.stage_payload(&mut destinations[..], &mut stack)
                 .unwrap_or_else(|_| fail("common_bound_elf_payload_stage"))
         };
         let Some(t) = copied[0] else { fail("no_text_page") };
@@ -683,7 +684,7 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
         // Independent final read-only admission covers every LOAD byte,
         // BSS/padding byte and the entire separate stack for ALL layouts.
         let requests = core::array::from_fn(|i| {
-            let leaf = launch.leaves[i].unwrap_or_else(|| fail("final_missing_leaf"));
+            let leaf = launch.leaf(i).unwrap_or_else(|| fail("final_missing_leaf"));
             let segment = leaf.source_segment.unwrap_or_else(|| fail("final_missing_segment"));
             (plan.segments[usize::from(segment)].as_ref().unwrap_or_else(|| fail("final_missing_load")),
              leaf.virtual_address)

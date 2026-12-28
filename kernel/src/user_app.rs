@@ -32,7 +32,6 @@
 use wolfos_model::civil_time::{self, Wall};
 use core::arch::global_asm;
 use core::cell::{Cell, UnsafeCell};
-use core::mem::MaybeUninit;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use x86_64::{
     instructions::segmentation::{Segment, DS, ES, SS},
@@ -50,17 +49,17 @@ use crate::{
     elf64_page_image::{self, PAGE_SIZE},
     elf_launch_transaction::{ElfLaunch, PayloadReady, Reserved, TablesReady},
     interrupts, kernel_half_shadow, legacy_pit, pmm,
-    pmm_frame_batch::FrameSource,
+    pmm_frame_batch::{FrameList, FrameSource},
     saved_context_retirement::ContextTicket,
     user_elf_launch_layout::{plan_bounded_with_budget, StaticLaunchLayout, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES},
-    user_elf_page_tables::{OwnedLeafPage, TableBuffers},
+    user_elf_page_tables::{LeafPages, OwnedLeafPage, TableBuffers},
     user_args, user_copy,
     user_ring_entry::{self, Ring3Entry},
     user_syscall_abi::{self, InterruptReturn, Outcome, SavedGprs, UserSyscallFrame},
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 29] = [
+pub static PROGRAMS: [(&str, &str); 31] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -84,7 +83,9 @@ pub static PROGRAMS: [(&str, &str); 29] = [
     ("play", "plays a sound: play tone [HZ [MS]] | FILE.wav (C)"),
     ("record", "records from the microphone: record [MS] (C)"),
     ("fetch", "gets a page by HTTP: fetch HOST[:PORT][/PATH] (C)"),
-    ("ask", "sends a line and prints the answer: ask HOST PORT WORDS (Rust)"),
+    ("get", "gets a page by HTTPS or HTTP: get ADDRESS (Rust)"),
+    ("ask", "sends a line and prints the answer: ask [-u] HOST PORT WORDS (Rust)"),
+    ("serve", "is called by others: serve PORT FILE | serve -u PORT (Rust)"),
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
     ("disktest", "writes files, reads them back and checks them (C)"),
@@ -93,7 +94,7 @@ pub static PROGRAMS: [(&str, &str); 29] = [
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 29] = [
+static IMAGES: [&[u8]; 31] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -117,7 +118,9 @@ static IMAGES: [&[u8]; 29] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-play.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-get.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-serve.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
@@ -587,8 +590,64 @@ pub fn irq0_address() -> x86_64::VirtAddr {
     x86_64::VirtAddr::new(wolfos_app_irq0_entry as *const () as usize as u64)
 }
 
+/// How many leases can hold frames at once: one a slot of the table, and
+/// the one a launch prepares.
+const LISTS: usize = MAX + 1;
+/// Each lease's frames (ADR-0462), outside the stack the launch runs on.
+struct Lists(core::cell::UnsafeCell<[[u64; FRAMES]; LISTS]>);
+// SAFETY: list `at` is reached only through the one `LeaseList` that took
+// bit `at` of `LISTS_TAKEN`.
+unsafe impl Sync for Lists {}
+static LEASES: Lists = Lists(core::cell::UnsafeCell::new([[0; FRAMES]; LISTS]));
+static LISTS_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// One list of `LEASES`, of which this uses `N`.
+pub struct LeaseList<const N: usize>(usize);
+
+impl<const N: usize> LeaseList<N> {
+    const FITS: () = assert!(N <= FRAMES && LISTS <= 64);
+    fn at(&self) -> *mut [u64; N] {
+        // `N <= FRAMES`, checked when this is compiled.
+        let () = Self::FITS;
+        // SAFETY: `new` gives only places in the array.
+        unsafe { (&raw mut (*LEASES.0.get())[self.0]).cast() }
+    }
+}
+
+impl<const N: usize> FrameList<N> for LeaseList<N> {
+    fn new() -> Option<Self> {
+        let mut taken = LISTS_TAKEN.load(Ordering::Relaxed);
+        loop {
+            let at = (0..LISTS).find(|at| taken & 1 << at == 0)?;
+            match LISTS_TAKEN.compare_exchange_weak(taken, taken | 1 << at, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => {
+                    let mut list = Self(at);
+                    list.get_mut().fill(0);
+                    return Some(list);
+                }
+                Err(now) => taken = now,
+            }
+        }
+    }
+    fn get(&self) -> &[u64; N] {
+        // SAFETY: this is the list's only owner, and it is borrowed.
+        unsafe { &*self.at() }
+    }
+    fn get_mut(&mut self) -> &mut [u64; N] {
+        // SAFETY: this is the list's only owner, and it is borrowed alone.
+        unsafe { &mut *self.at() }
+    }
+}
+
+impl<const N: usize> Drop for LeaseList<N> {
+    fn drop(&mut self) {
+        LISTS_TAKEN.fetch_and(!(1 << self.0), Ordering::Release);
+    }
+}
+
 pub struct PmmSource;
 impl FrameSource for PmmSource {
+    type List<const N: usize> = LeaseList<N>;
     fn allocate(&mut self) -> Option<u64> {
         pmm::allocate_frame()
     }
@@ -892,14 +951,13 @@ fn prepare(image: &[u8], hhdm: u64, slot: usize, table_count: usize, total: usiz
     if tx.leased_frames().len() != total {
         return Err(rolled_back(tx.abort(), total, Error::Memory));
     }
-    let mut frames = [0u64; FRAMES];
-    frames[..total].copy_from_slice(tx.leased_frames());
-    let frames = &frames[..total];
-    for &frame in frames {
+    for &frame in tx.leased_frames() {
         page::<[u8; PAGE_SIZE]>(hhdm, frame).fill(0);
     }
+    let mut frames = [0u64; TWO_PT_TABLE_FRAMES];
+    frames[..table_count].copy_from_slice(&tx.leased_frames()[..table_count]);
 
-    let tx = match stage(tx, hhdm, frames, table_count) {
+    let tx = match stage(tx, hhdm, table_count) {
         Ok(tx) => tx,
         Err(tx) => return Err(rolled_back(tx.abort(), total, Error::Stage)),
     };
@@ -913,22 +971,37 @@ fn prepare(image: &[u8], hhdm: u64, slot: usize, table_count: usize, total: usiz
     tx.build_tables(&mut tables).map_err(|(tx, _)| rolled_back(tx.abort(), total, Error::Tables))
 }
 
+/// A launch's LOAD pages in its lease's frames, through the HHDM.
+struct LoadFrames<'a> {
+    frames: &'a [u64],
+    hhdm: u64,
+}
+
+impl elf64_page_image::Backings for LoadFrames<'_> {
+    fn count(&self) -> usize {
+        self.frames.len()
+    }
+    fn page_mut(&mut self, at: usize) -> &mut [u8; PAGE_SIZE] {
+        page(self.hhdm, self.frames[at])
+    }
+}
+
+impl LeafPages for LoadFrames<'_> {
+    fn frame(&self, at: usize) -> u64 {
+        self.frames[at]
+    }
+}
+
 /// Each LOAD page, in the recipe's order, then the stack, last.
 #[inline(never)]
-fn stage<'a>(tx: Launch<'a, Reserved>, hhdm: u64, frames: &[u64], tables: usize) -> Result<Launch<'a, PayloadReady>, Launch<'a, Reserved>> {
+fn stage<'a>(tx: Launch<'a, Reserved>, hhdm: u64, tables: usize) -> Result<Launch<'a, PayloadReady>, Launch<'a, Reserved>> {
+    let mut frames = [0u64; FRAMES];
+    let count = tx.leased_frames().len();
+    frames[..count].copy_from_slice(tx.leased_frames());
+    let frames = &frames[..count];
     let Some((&last, loads)) = frames.get(tables..).and_then(<[u64]>::split_last) else { return Err(tx) };
-    let mut owned = [const { MaybeUninit::<OwnedLeafPage<'_>>::uninit() }; MAX_BOUNDED_LOAD_PAGES];
-    if loads.len() > owned.len() {
-        return Err(tx);
-    }
-    for (place, &frame) in owned.iter_mut().zip(loads) {
-        place.write(OwnedLeafPage { physical_frame: frame, bytes: page(hhdm, frame) });
-    }
-    // SAFETY: the loop above wrote the first `loads.len()` of them, which
-    // `owned` has room for; the slice ends before `owned` does.
-    let owned = unsafe { core::slice::from_raw_parts_mut(owned.as_mut_ptr().cast::<OwnedLeafPage<'_>>(), loads.len()) };
     let mut stack = OwnedLeafPage { physical_frame: last, bytes: page(hhdm, last) };
-    match tx.stage_payload(owned, &mut stack) {
+    match tx.stage_payload(&mut LoadFrames { frames: loads, hhdm }, &mut stack) {
         Ok((tx, _)) => Ok(tx),
         Err((tx, _)) => Err(tx),
     }
@@ -938,22 +1011,12 @@ fn stage<'a>(tx: Launch<'a, Reserved>, hhdm: u64, frames: &[u64], tables: usize)
 /// and nothing else.
 #[inline(never)]
 fn loads_admitted(layout: &StaticLaunchLayout, image: &[u8], hhdm: u64, frames: &[u64]) -> bool {
-    let Some(first) = layout.image.segments[0].as_ref() else { return false };
-    let mut requests = [(first, 0u64); MAX_BOUNDED_LOAD_PAGES];
-    for (request, leaf) in requests.iter_mut().zip(&layout.leaves).take(frames.len()) {
-        let Some((segment, leaf)) = leaf.as_ref().and_then(|leaf| {
-            Some((layout.image.segments[usize::from(leaf.source_segment?)].as_ref()?, leaf))
-        }) else {
-            return false;
-        };
-        *request = (segment, leaf.virtual_address);
-    }
-    let Some(&any) = frames.first() else { return false };
-    let backings: [&[u8; PAGE_SIZE]; MAX_BOUNDED_LOAD_PAGES] =
-        core::array::from_fn(|i| &*page::<[u8; PAGE_SIZE]>(hhdm, frames.get(i).copied().unwrap_or(any)));
-    frames.len() <= MAX_BOUNDED_LOAD_PAGES
-        && elf64_page_image::audit_materialized_bounded::<MAX_BOUNDED_LOAD_PAGES>(
-            image, &requests[..frames.len()], &backings[..frames.len()],
+    layout.load_pages() == frames.len()
+        && elf64_page_image::audit_pages(
+            image,
+            frames.len(),
+            |at| layout.load(at),
+            |at| frames.get(at).map(|&frame| &*page::<[u8; PAGE_SIZE]>(hhdm, frame)),
         ) == Ok(frames.len())
 }
 
@@ -1984,18 +2047,14 @@ pub fn user_memory(pid: u64, f: impl FnOnce(&mut dyn app_files::UserMemory) -> u
         if leased.len() != proc.info.leased || leased.len() > FRAMES || leased[0] != proc.root || hhdm == 0 {
             return app_files::EFAULT;
         }
-        let mut frames = [0u64; FRAMES];
-        frames[..leased.len()].copy_from_slice(leased);
-        let (count, tables) = (leased.len(), proc.tables);
-        f(&mut UserPages { root: proc.root, frames, count, tables, hhdm, heap: &proc.heap, heap_frame: Cell::new(0) })
+        f(&mut UserPages { root: proc.root, frames: leased, tables: proc.tables, hhdm, heap: &proc.heap, heap_frame: Cell::new(0) })
     })
 }
 
 struct UserPages<'h> {
     root: u64,
-    frames: [u64; FRAMES],
-    /// The lease's length, and how many of it are page tables.
-    count: usize,
+    /// The lease, and how many of it are page tables.
+    frames: &'h [u64],
     tables: usize,
     hhdm: u64,
     /// The heap's tables and pages are the process's own too.
@@ -2183,7 +2242,7 @@ impl UserPages<'_> {
 
     fn data(&self, physical: u64) -> Option<*mut u8> {
         let frame = physical & !(PAGE - 1);
-        (self.frames[self.tables..self.count].contains(&frame) || (frame != 0 && self.heap_frame.get() == frame))
+        (self.frames[self.tables..].contains(&frame) || (frame != 0 && self.heap_frame.get() == frame))
             .then_some((self.hhdm + physical) as *mut u8)
     }
 
@@ -2360,7 +2419,9 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
+        | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
+        | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM
         | wolfos_model::process_calls::SYS_SPAWN..=wolfos_model::process_calls::SYS_KILL => {
             let request = Request {
                 pid: proc.info.pid,

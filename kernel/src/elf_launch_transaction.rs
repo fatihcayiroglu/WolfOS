@@ -10,10 +10,9 @@ use core::marker::PhantomData;
 
 use crate::{
     active_address_space::{ActiveAddressSpace, PublishError},
-    elf64_page_image::PageContents,
     pmm_frame_batch::{AcquireError, FrameBatch, FrameSource, ReleaseReport},
-    user_elf_launch_layout::{LaunchError, MAX_BOUNDED_LOAD_PAGES, plan_bounded_with_budget},
-    user_elf_page_tables::{ElfPageTables, MappingError, OwnedLeafPage, StageError, TableBuffers},
+    user_elf_launch_layout::{BudgetedLaunch, LaunchError, plan_bounded_with_budget},
+    user_elf_page_tables::{ElfPageTables, LeafPages, MappingError, OwnedLeafPage, StageError, StagingReport, TableBuffers},
 };
 
 pub struct Reserved;
@@ -31,15 +30,15 @@ pub enum ReserveError {
     },
 }
 
-pub type StagingReport = [Option<PageContents>; MAX_BOUNDED_LOAD_PAGES];
-
 /// CAP is storage capacity, never an allocation request. The validated ELF
 /// determines the leased prefix. Private fields and consuming stages prevent
 /// this API from publishing before both payload and table preparation.
 #[must_use = "dropping this unpublished owner rolls back its exact frame lease"]
 pub struct ElfLaunch<'frames, 'image, S: FrameSource, const CAP: usize, Stage> {
     batch: FrameBatch<'frames, S, CAP>,
-    recipe: ElfPageTables,
+    /// What `ElfPageTables::bind` accepted together with this lease and image.
+    launch: BudgetedLaunch,
+    slot: usize,
     image: &'image [u8],
     stage: PhantomData<Stage>,
 }
@@ -61,8 +60,8 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize>
         let plan = plan_bounded_with_budget(image).map_err(ReserveError::Image)?;
         let batch = FrameBatch::acquire_count(source, plan.frames.total_frames)
             .map_err(ReserveError::Allocation)?;
-        let recipe = match ElfPageTables::bind(image, slot, batch.leased_frames()) {
-            Ok(recipe) => recipe,
+        let launch = match ElfPageTables::bind(image, slot, batch.leased_frames()).map(|recipe| *recipe.launch()) {
+            Ok(launch) => launch,
             Err(error) => {
                 let rollback = batch.close();
                 return Err(ReserveError::Binding { error, rollback });
@@ -70,7 +69,8 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize>
         };
         Ok(Self {
             batch,
-            recipe,
+            launch,
+            slot,
             image,
             stage: PhantomData,
         })
@@ -80,7 +80,7 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize>
     /// state or any backing bytes. Correct buffers and retry, or abort.
     pub fn stage_payload(
         self,
-        loads: &mut [OwnedLeafPage<'_>],
+        loads: &mut (impl LeafPages + ?Sized),
         stack: &mut OwnedLeafPage<'_>,
     ) -> Result<
         (
@@ -89,7 +89,7 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize>
         ),
         (Self, StageError),
     > {
-        let report = match self.recipe.stage_load_and_stack(self.image, loads, stack) {
+        let report = match self.recipe().stage_load_and_stack(self.image, loads, stack) {
             Ok(report) => report,
             Err(error) => return Err((self, error)),
         };
@@ -106,11 +106,8 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize>
         self,
         tables: &mut TableBuffers<'_>,
     ) -> Result<ElfLaunch<'frames, 'image, S, CAP, TablesReady>, (Self, MappingError)> {
-        if let Err(error) = self
-            .recipe
-            .populate(tables)
-            .and_then(|_| self.recipe.audit(tables))
-        {
+        let recipe = self.recipe();
+        if let Err(error) = recipe.populate(tables).and_then(|_| recipe.audit(tables)) {
             return Err((self, error));
         }
         Ok(self.into_stage())
@@ -138,7 +135,8 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize>
     ) -> Result<ActiveAddressSpace<'frames, S, CAP, CPUS>, (Self, PublishError)> {
         let Self {
             batch,
-            recipe,
+            launch,
+            slot,
             image,
             ..
         } = self;
@@ -148,7 +146,8 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize>
             Err((batch, error)) => Err((
                 Self {
                     batch,
-                    recipe,
+                    launch,
+                    slot,
                     image,
                     stage: PhantomData,
                 },
@@ -166,8 +165,8 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize, Stage>
         self.batch.leased_frames()
     }
 
-    pub fn recipe(&self) -> &ElfPageTables {
-        &self.recipe
+    pub fn recipe(&self) -> ElfPageTables<'_> {
+        ElfPageTables::bound(self.launch, self.slot, self.batch.leased_frames())
     }
 
     /// Explicit rollback evidence. The caller must end all physical-buffer
@@ -179,7 +178,8 @@ impl<'frames, 'image, S: FrameSource, const CAP: usize, Stage>
     fn into_stage<Next>(self) -> ElfLaunch<'frames, 'image, S, CAP, Next> {
         ElfLaunch {
             batch: self.batch,
-            recipe: self.recipe,
+            launch: self.launch,
+            slot: self.slot,
             image: self.image,
             stage: PhantomData,
         }

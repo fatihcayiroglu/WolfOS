@@ -116,6 +116,7 @@ unsafe impl FrameAllocator<Size4KiB> for PmmFrames {
 }
 
 impl FrameSource for PmmFrames {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         pmm::allocate_frame()
     }

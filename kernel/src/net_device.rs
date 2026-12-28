@@ -2,11 +2,12 @@
 //! from the driver's rings, polled by the desktop's loop on the boot CPU.
 //! No interrupt is used; the clock wakes that loop 100 times a second.
 
-use wolfos_model::net_service::{Backend, Error, Network, Phase};
+use wolfos_model::net_policy::{Mask, Policy};
+use wolfos_model::net_service::{Address, Backend, Error, Kind, Network, Phase};
 
 use crate::entropy::Generator;
-use crate::net::{self, Ipv4Addr, Mac};
-use crate::net_stack::{self, Failure, Stack};
+use crate::net::{self, IpAddr, Ipv4Addr, Ipv6Addr, Mac};
+use crate::net_stack::{self, Buffers, Failure, Stack};
 use crate::nic::{Nic, TX_BUFFERS};
 use crate::{hpet_clock, serial};
 
@@ -19,6 +20,7 @@ const RESET_MS: u64 = 100;
 
 /// Too large for a kernel stack.
 static mut STACK: Stack = Stack::new();
+static mut BUFFERS: Buffers = Buffers::new();
 
 struct Online<'a, N: Nic> {
     nic: &'a mut N,
@@ -27,6 +29,8 @@ struct Online<'a, N: Nic> {
     /// The clock at the last poll, and the number drawn for its second.
     now: u64,
     spread: u32,
+    /// The user switched the network off: for the stack, no cable.
+    off: bool,
     /// Why the device is no longer used.
     fault: Option<&'static str>,
 }
@@ -39,10 +43,35 @@ fn error(failure: Failure) -> Error {
         Failure::Unreachable => Error::Unreachable,
         Failure::Reset => Error::Reset,
         Failure::Busy => Error::Busy,
+        Failure::Blocked => Error::Denied,
+    }
+}
+
+fn kind(kind: Kind) -> net_stack::Kind {
+    match kind {
+        Kind::Stream => net_stack::Kind::Stream,
+        Kind::Datagram => net_stack::Kind::Datagram,
+    }
+}
+
+fn address((ip, port): net_stack::End) -> Address {
+    match ip {
+        IpAddr::V4(ip) => Address::V4(ip.0, port),
+        IpAddr::V6(ip) => Address::V6(ip.0, port),
     }
 }
 
 impl<N: Nic> Online<'_, N> {
+    /// New random numbers for those used.
+    fn fill(&mut self) -> Result<(), &'static str> {
+        for _ in 0..self.stack.wants_random() {
+            let mut half = || self.random.u32().map(u64::from).map_err(|_| "entropy_failed");
+            let random = half()? << 32 | half()?;
+            self.stack.give_random(random);
+        }
+        Ok(())
+    }
+
     fn send(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         self.nic.send(|out| {
             out.get_mut(..frame.len()).ok_or(net::Error::NoRoom)?.copy_from_slice(frame);
@@ -56,9 +85,11 @@ impl<N: Nic> Online<'_, N> {
             self.spread = self.random.u32().map_err(|_| "entropy_failed")?;
         }
         self.now = now;
+        self.fill()?;
         let (link, address) = (self.stack.link(), self.stack.lease().map(|lease| lease.address));
+        let global = self.stack.six().global();
         if let Some(up) = self.nic.link_up() {
-            self.stack.set_link(up);
+            self.stack.set_link(now, up && !self.off);
         }
         let (mut frame, mut out) = ([0; net::ETH_MAX_FRAME], [0; net::ETH_MAX_FRAME]);
         self.nic.reclaim()?;
@@ -82,9 +113,15 @@ impl<N: Nic> Online<'_, N> {
         if lease.map(|lease| lease.address) != address {
             match lease {
                 Some(lease) => serial::write_fmt(format_args!(
-                    "WOLFOS_NET_ONLINE address={} seconds={}\n", Dotted(lease.address), lease.seconds
+                    "WOLFOS_NET_ONLINE address={} seconds={}\n", lease.address, lease.seconds
                 )),
                 None => serial::write_line("WOLFOS_NET_OFFLINE"),
+            }
+        }
+        if self.stack.six().global() != global {
+            match self.stack.six().global() {
+                Some(ip) => serial::write_fmt(format_args!("WOLFOS_NET_ONLINE6 address={ip}\n")),
+                None => serial::write_line("WOLFOS_NET_OFFLINE6"),
             }
         }
         Ok(())
@@ -95,14 +132,6 @@ impl<N: Nic> Online<'_, N> {
     }
 }
 
-struct Dotted(Ipv4Addr);
-impl core::fmt::Display for Dotted {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let [a, b, c, d] = self.0.0;
-        write!(f, "{a}.{b}.{c}.{d}")
-    }
-}
-
 impl<N: Nic> Backend for Online<'_, N> {
     fn network(&self) -> Network {
         if self.fault.is_some() {
@@ -110,12 +139,18 @@ impl<N: Nic> Backend for Online<'_, N> {
         }
         let link = self.stack.link();
         let lease = self.stack.lease().filter(|_| link);
+        let six = self.stack.six();
+        let address6 = six.global().filter(|_| link);
+        let dns6 = self.stack.servers().find_map(|ip| if let IpAddr::V6(ip) = ip { Some(ip.0) } else { None });
         Network {
             device: true,
             link,
             address: lease.map(|lease| lease.address.0),
             gateway: lease.and_then(|lease| lease.router).map(|ip| ip.0),
             dns: lease.and_then(|lease| lease.dns).map(|ip| ip.0),
+            address6: address6.map(|ip| ip.0),
+            gateway6: address6.and_then(|_| six.router()).map(|ip| ip.0),
+            dns6: dns6.filter(|_| address6.is_some()),
         }
     }
 
@@ -128,11 +163,47 @@ impl<N: Nic> Backend for Online<'_, N> {
         }
     }
 
-    fn connect(&mut self, host: &str, port: u16) -> Result<usize, Error> {
+    fn decide(&mut self, policy: &Policy, mask: &dyn Fn(usize) -> Option<Mask>) {
+        self.stack.set_filters(policy.filters(), mask);
+        if !self.off && policy.off {
+            // The last words of what was open; then silence.
+            self.stack.hush();
+            self.poll();
+        }
+        self.off = policy.off;
+    }
+
+    fn connect(&mut self, mask: Mask, to: Kind, host: &str, port: u16) -> Result<usize, Error> {
         self.working()?;
-        let mut draw = || self.random.u32().map_err(|_| Error::Io);
-        let random = [draw()?, draw()?];
-        self.stack.connect(self.now, host, port, random).map_err(error)
+        self.fill().map_err(|_| Error::Io)?;
+        self.stack.connect(self.now, mask, kind(to), host, port).map_err(error)
+    }
+
+    fn listen(&mut self, mask: Mask, of: Kind, port: u16, all: bool) -> Result<usize, Error> {
+        self.working()?;
+        self.stack.listen(mask, kind(of), port, all).map_err(error)
+    }
+
+    fn accept(&mut self, listener: usize) -> Result<Option<(usize, Address)>, Error> {
+        self.working()?;
+        let caller = self.stack.accept(listener).map_err(error)?;
+        Ok(caller.and_then(|at| Some((at, address(self.stack.partner(at)?)))))
+    }
+
+    fn send_to(&mut self, socket: usize, to: Address, data: &[u8]) -> Result<usize, Error> {
+        self.working()?;
+        let to = match to {
+            Address::V4(ip, port) => (IpAddr::V4(Ipv4Addr(ip)), port),
+            Address::V6(ip, port) => (IpAddr::V6(Ipv6Addr(ip)), port),
+        };
+        self.stack.send_to(socket, to, data).map_err(error)
+    }
+
+    fn peek_from(&self, socket: usize, data: &mut [u8]) -> Result<Option<(Address, usize)>, Error> {
+        self.working()?;
+        let Some((from, letter)) = self.stack.letter(socket) else { return Ok(None) };
+        data.get_mut(..letter.len()).ok_or(Error::Invalid)?.copy_from_slice(letter);
+        Ok(Some((address(from), letter.len())))
     }
 
     fn phase(&self, connection: usize) -> Result<Phase, Error> {
@@ -198,11 +269,11 @@ pub(crate) fn run<N: Nic>(
     random: &mut Generator,
     desktop: impl FnOnce(&mut dyn Backend) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    // SAFETY: boot CPU only, called once; nothing else names STACK.
-    let stack = unsafe { &mut *(&raw mut STACK) };
-    stack.start(mac, random.u32().map_err(|_| "entropy_failed")?);
+    // SAFETY: boot CPU only, called once; nothing else names these.
+    let (stack, buffers) = unsafe { (&mut *(&raw mut STACK), &mut *(&raw mut BUFFERS)) };
+    stack.start(mac, random.u32().map_err(|_| "entropy_failed")?, buffers);
     let now = hpet_clock::now_ms().ok_or("network_clock_stopped")?;
-    let mut online = Online { nic, stack, random, now, spread: 0, fault: None };
+    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None };
     desktop(&mut online)?;
     if let Some(why) = online.fault {
         return Err(why);

@@ -34,6 +34,7 @@ impl Source {
 }
 
 impl FrameSource for Source {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         let frame = self.next.next()?;
         self.trace.borrow_mut().owned.insert(frame);

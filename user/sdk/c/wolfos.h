@@ -34,6 +34,8 @@ enum {
     SYS_TIME = 73,
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
     SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_WIN_ACCESS = 81,
+    SYS_RANDOM = 82,
+    SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
 
 enum {
@@ -95,10 +97,10 @@ i64 wolf_audio_play(i64 handle, const void *pcm, size_t bytes);
 i64 wolf_audio_record(i64 handle, void *pcm, size_t bytes);
 i64 wolf_audio_drain(i64 handle);
 
-/* Network (ADR-0431): byte streams to a host's TCP port, by name or IPv4
- * address, once the user typed `net allow PID`. At most two at a time, 1024
+/* Network (ADR-0431): byte streams to a host's TCP port, by name or
+ * address, once the user typed `net allow PID`. At most six at a time, 1024
  * bytes a call. These never wait: -EAGAIN means no data or no room now. */
-enum { NET_DEVICE = 1, NET_LINK = 2, NET_ONLINE = 4, NET_ALLOWED = 8 };
+enum { NET_DEVICE = 1, NET_LINK = 2, NET_ONLINE = 4, NET_ALLOWED = 8, NET_SERVE = 16, NET_SERVE_ALL = 32 };
 enum { NET_CONNECTING = 0, NET_OPEN = 1, NET_FINISHED = 2 };
 static inline i64 wolf_net_status(void) { return wolf_call(SYS_NET_STATUS, 0, 0, 0); }
 static inline i64 wolf_net_connect(const char *host, size_t len, u32 port) { return wolf_call(SYS_NET_CONNECT, (u64)host, len, port); }
@@ -119,6 +121,21 @@ i64 wolf_net_write(i64 net, const void *buf, size_t n);
 i64 wolf_net_read(i64 net, void *buf, size_t n);
 /* A short reason for a negative errno of these calls. */
 const char *wolf_net_error(i64 error);
+/* Datagrams, and being called (ADR-0463), without waiting. A datagram handle
+ * speaks to one host only; wolf_net_send and wolf_net_receive move one whole
+ * datagram, and a buffer to receive one has room for NET_DATAGRAM bytes.
+ * To be called the user must have typed `net serve PID`, for this network,
+ * or `net serve PID all`. */
+enum { NET_STREAM = 0, NET_DATAGRAMS = 1, NET_DATAGRAM = 1232 };
+struct wolf_address { u8 family /* 4 or 6 */, zero; u16 port; u32 zeros; u8 ip[16]; };
+struct wolf_letter { struct wolf_address peer; u8 data[NET_DATAGRAM]; };
+static inline i64 wolf_net_datagram(const char *host, size_t len, u32 port) { return wolf_call(SYS_NET_DATAGRAM, (u64)host, len, port); }
+static inline i64 wolf_net_listen(int kind, u32 port) { return wolf_call(SYS_NET_LISTEN, (u64)kind, port, 0); }
+/* The next caller's handle, and who it is unless `who` is 0. */
+static inline i64 wolf_net_accept(i64 net, struct wolf_address *who) { return wolf_call(SYS_NET_ACCEPT, (u64)net, (u64)who, 0); }
+/* For a listener of datagrams: n bytes of `letter->data`; how many came. */
+static inline i64 wolf_net_send_to(i64 net, const struct wolf_letter *letter, size_t n) { return wolf_call(SYS_NET_SEND_TO, (u64)net, (u64)letter, sizeof letter->peer + n); }
+static inline i64 wolf_net_receive_from(i64 net, struct wolf_letter *letter) { return wolf_call(SYS_NET_RECEIVE_FROM, (u64)net, (u64)letter, sizeof *letter); }
 
 /* Files of up to 4 MiB: read anywhere, write only in data/PROGRAM/. A read
  * or write moves up to 4096 bytes and returns how many (ADR-0440). */
@@ -270,6 +287,9 @@ static inline i64 wolf_kill(i64 pid) { return wolf_call(SYS_KILL, (u64)pid, 0, 0
  * the zone at any time, so measure how long something took with wolf_ticks. */
 static inline i64 wolf_time(void) { return wolf_call(SYS_TIME, 0, 0, 0); }
 static inline i64 wolf_local_time(void) { return wolf_call(SYS_TIME, 1, 0, 0); }
+/* Fill 1 to 256 bytes with random numbers fit for keys: how many, or
+ * -ENODEV on a processor without a source of them. */
+static inline i64 wolf_random(void *out, size_t length) { return wolf_call(SYS_RANDOM, (u64)out, length, 0); }
 struct wolf_date {
     int year, month, day;      /* 2026, 1 to 12, 1 to 31 */
     int hour, minute, second;

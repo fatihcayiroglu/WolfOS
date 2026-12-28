@@ -30,7 +30,7 @@ name = "wolfpkg-tests"
 path = "kernel/src/wolfpkg.rs"
 
 [workspace]
-members = ["image", "model", "start"]
+members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get"]
 
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }

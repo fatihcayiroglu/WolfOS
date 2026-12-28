@@ -205,11 +205,8 @@ impl PageBacking for &mut [u8; PAGE_SIZE] {
     fn page_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] { &mut **self }
 }
 
-/// Runtime-length variant of the prevalidated batch, capped by a compile-time
-/// maximum. Every request is inspected (including duplicates and file bounds)
-/// before the FIRST backing page is mutated. Unused capacity is inaccessible;
-/// callers may admit one, two or three ELF LOAD leaves without heap allocation.
-/// This does not own frames, map PTEs, or activate a CR3.
+/// Pages found by their place, so that a caller with many needs no list of
+/// them (ADR-0462).
 #[cfg(any(
     test,
     wolfos_contract,
@@ -221,28 +218,105 @@ impl PageBacking for &mut [u8; PAGE_SIZE] {
     feature = "user-vfs-smoke",
     wolfos_desktop,
 ))]
+pub trait Backings {
+    fn count(&self) -> usize;
+    fn page_mut(&mut self, at: usize) -> &mut [u8; PAGE_SIZE];
+}
+
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
+impl<P: PageBacking> Backings for [P] {
+    fn count(&self) -> usize { self.len() }
+    fn page_mut(&mut self, at: usize) -> &mut [u8; PAGE_SIZE] { self[at].page_bytes_mut() }
+}
+
+/// Inspect request `at` and refuse a page asked for before.
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
+fn inspect_distinct<'s>(
+    input: &[u8],
+    request: &impl Fn(usize) -> Option<(&'s LoadSegment, u64)>,
+    at: usize,
+) -> Result<CheckedPage, MaterializeError> {
+    let (segment, va) = request(at).ok_or(MaterializeError::InvalidSegment)?;
+    if (0..at).any(|earlier| request(earlier).is_none_or(|(_, old)| old == va)) {
+        return Err(MaterializeError::DuplicateVirtualPage);
+    }
+    inspect(input, segment, va)
+}
+
+/// Fill `count` pages, page `at` from `request(at)`. Every request is
+/// inspected (including duplicates and file bounds) before the FIRST page is
+/// changed. This does not own frames, map PTEs, or activate a CR3.
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
+pub fn materialize_pages<'s>(
+    input: &[u8],
+    count: usize,
+    request: impl Fn(usize) -> Option<(&'s LoadSegment, u64)>,
+    destinations: &mut (impl Backings + ?Sized),
+    mut done: impl FnMut(usize, PageContents),
+) -> Result<(), MaterializeError> {
+    if count == 0 || count != destinations.count() {
+        return Err(MaterializeError::InvalidSegment);
+    }
+    for at in 0..count {
+        inspect_distinct(input, &request, at)?;
+    }
+    // Every page passed. The inputs are borrowed unchanged, so inspecting
+    // them again gives the same answer and needs no list on the stack.
+    for at in 0..count {
+        let (segment, va) = request(at).ok_or(MaterializeError::InvalidSegment)?;
+        let page = inspect(input, segment, va)?;
+        commit(input, destinations.page_mut(at), page);
+        done(at, page.contents);
+    }
+    Ok(())
+}
+
+/// Runtime-length variant of the prevalidated batch, capped by a compile-time
+/// maximum. Every request is inspected (including duplicates and file bounds)
+/// before the FIRST backing page is mutated. Unused capacity is inaccessible;
+/// callers may admit one, two or three ELF LOAD leaves without heap allocation.
+/// This does not own frames, map PTEs, or activate a CR3.
+/// Only the host's checks of the two-page-table stager use a list.
+#[cfg(test)]
 pub fn materialize_bounded<const MAX: usize>(
     input: &[u8],
     requests: &[(&LoadSegment, u64)],
     destinations: &mut [impl PageBacking],
 ) -> Result<[Option<PageContents>; MAX], MaterializeError> {
-    if requests.is_empty() || requests.len() > MAX
-        || requests.len() != destinations.len()
-    { return Err(MaterializeError::InvalidSegment) }
-    for (i, (segment, va)) in requests.iter().copied().enumerate() {
-        if requests[..i].iter().any(|(_, old_va)| *old_va == va) {
-            return Err(MaterializeError::DuplicateVirtualPage);
-        }
-        inspect(input, segment, va)?;
-    }
-    // Every page passed. The inputs are borrowed unchanged, so inspecting
-    // them again gives the same answer and needs no list on the stack.
+    if requests.len() > MAX { return Err(MaterializeError::InvalidSegment) }
     let mut copied = [None; MAX];
-    for (i, dest) in destinations.iter_mut().enumerate() {
-        let page = inspect(input, requests[i].0, requests[i].1)?;
-        commit(input, dest.page_bytes_mut(), page);
-        copied[i] = Some(page.contents);
-    }
+    materialize_pages(input, requests.len(), |at| requests.get(at).copied(), destinations,
+        |at, contents| copied[at] = Some(contents))?;
     Ok(copied)
 }
 
@@ -329,40 +403,56 @@ pub fn audit_materialized_batch<const N: usize>(
     Ok(summaries)
 }
 
-/// Runtime-length variant of `audit_materialized_batch`, capped by a
-/// compile-time maximum, for launches whose page count comes from the ELF
-/// (ADR-0355). Same rules: every request is revalidated before any page is
-/// read, and every byte of every page is compared with its source.
+/// Runtime-length variant of `audit_materialized_batch`, for launches whose
+/// page count comes from the ELF (ADR-0355). Same rules: every request is
+/// revalidated before any page is read, and every byte of every page is
+/// compared with its source.
 #[cfg(any(test, wolfos_desktop))]
+pub fn audit_pages<'s, 'p>(
+    input: &[u8],
+    count: usize,
+    request: impl Fn(usize) -> Option<(&'s LoadSegment, u64)>,
+    page: impl Fn(usize) -> Option<&'p [u8; PAGE_SIZE]>,
+) -> Result<usize, PageAuditError> {
+    const NONE: PageAuditError = PageAuditError::InvalidRequest(MaterializeError::InvalidSegment);
+    if count == 0 {
+        return Err(NONE);
+    }
+    for at in 0..count {
+        inspect_distinct(input, &request, at).map_err(PageAuditError::InvalidRequest)?;
+    }
+    for index in 0..count {
+        let (segment, va) = request(index).ok_or(NONE)?;
+        let check = inspect(input, segment, va).map_err(PageAuditError::InvalidRequest)?;
+        let page = page(index).ok_or(NONE)?;
+        let end = check.into + check.copied;
+        let zero = |from: usize, to: usize| page[from..to].iter().position(|&byte| byte != 0).map(|at| from + at);
+        let source = &input[check.from..check.from + check.copied];
+        let wrong = zero(0, check.into)
+            .or_else(|| {
+                (page[check.into..end] != *source)
+                    .then(|| page[check.into..end].iter().zip(source).position(|(a, b)| a != b).map(|at| check.into + at))
+                    .flatten()
+            })
+            .or_else(|| zero(end, PAGE_SIZE));
+        if let Some(offset) = wrong {
+            return Err(PageAuditError::ContentMismatch { index, offset });
+        }
+    }
+    Ok(count)
+}
+
+/// `audit_pages` over lists of at most `MAX`.
+#[cfg(test)]
 pub fn audit_materialized_bounded<const MAX: usize>(
     input: &[u8],
     requests: &[(&LoadSegment, u64)],
     pages: &[&[u8; PAGE_SIZE]],
 ) -> Result<usize, PageAuditError> {
-    if requests.is_empty() || requests.len() > MAX || requests.len() != pages.len() {
+    if requests.len() > MAX || requests.len() != pages.len() {
         return Err(PageAuditError::InvalidRequest(MaterializeError::InvalidSegment));
     }
-    for (i, (segment, va)) in requests.iter().copied().enumerate() {
-        if requests[..i].iter().any(|(_, old_va)| *old_va == va) {
-            return Err(PageAuditError::InvalidRequest(MaterializeError::DuplicateVirtualPage));
-        }
-        inspect(input, segment, va).map_err(PageAuditError::InvalidRequest)?;
-    }
-    for (index, backing) in pages.iter().enumerate() {
-        let (segment, va) = requests[index];
-        let check = inspect(input, segment, va).map_err(PageAuditError::InvalidRequest)?;
-        for (offset, actual) in backing.iter().copied().enumerate() {
-            let expected = if offset >= check.into && offset - check.into < check.copied {
-                input[check.from + (offset - check.into)]
-            } else {
-                0
-            };
-            if actual != expected {
-                return Err(PageAuditError::ContentMismatch { index, offset });
-            }
-        }
-    }
-    Ok(requests.len())
+    audit_pages(input, requests.len(), |at| requests.get(at).copied(), |at| pages.get(at).copied())
 }
 
 /// A user stack is intentionally NOT an ELF PT_LOAD page. Check all 4 KiB,

@@ -46,19 +46,19 @@ fn disjoint_text_data_and_stack_are_derived_without_mutating_elf() {
     assert_eq!(layout.load_pages(), 2);
     assert_eq!(layout.len, 3);
     assert_eq!(layout.stack_page, 0x404000);
-    assert_eq!(layout.leaves[0], Some(LaunchLeaf {
+    assert_eq!(layout.leaf(0), Some(LaunchLeaf {
         virtual_address: 0x401000, source_segment: Some(0),
         writable: false, executable: true,
     }));
-    assert_eq!(layout.leaves[1], Some(LaunchLeaf {
+    assert_eq!(layout.leaf(1), Some(LaunchLeaf {
         virtual_address: 0x403000, source_segment: Some(1),
         writable: true, executable: false,
     }));
-    assert_eq!(layout.leaves[2], Some(LaunchLeaf {
+    assert_eq!(layout.leaf(2), Some(LaunchLeaf {
         virtual_address: 0x404000, source_segment: None,
         writable: true, executable: false,
     }));
-    assert!(layout.leaves[3].is_none());
+    assert!(layout.leaf(3).is_none());
     assert_eq!(elf, original);
 }
 
@@ -68,9 +68,9 @@ fn extra_bss_only_load_page_is_accounted_for() {
     let layout = plan_static_image(&elf).unwrap();
     assert_eq!(layout.load_pages(), 3);
     assert_eq!(layout.len, 4);
-    assert_eq!(layout.leaves[1].unwrap().virtual_address, 0x402000);
-    assert_eq!(layout.leaves[1].unwrap().source_segment, Some(0));
-    assert_eq!(layout.leaves[3].unwrap().source_segment, None);
+    assert_eq!(layout.leaf(1).unwrap().virtual_address, 0x402000);
+    assert_eq!(layout.leaf(1).unwrap().source_segment, Some(0));
+    assert_eq!(layout.leaf(3).unwrap().source_segment, None);
     assert_eq!(layout.stack_page, 0x404000);
 }
 
@@ -83,10 +83,10 @@ fn program_header_order_cannot_change_stack_high_water_mark() {
     elf[120..176].copy_from_slice(&first);
     let layout = plan_static_image(&elf).unwrap();
     assert_eq!(layout.stack_page, 0x404000);
-    assert_eq!(layout.leaves[0].unwrap().source_segment, Some(0));
-    assert_eq!(layout.leaves[0].unwrap().virtual_address, 0x403000);
-    assert_eq!(layout.leaves[1].unwrap().source_segment, Some(1));
-    assert_eq!(layout.leaves[1].unwrap().virtual_address, 0x401000);
+    assert_eq!(layout.leaf(0).unwrap().source_segment, Some(0));
+    assert_eq!(layout.leaf(0).unwrap().virtual_address, 0x403000);
+    assert_eq!(layout.leaf(1).unwrap().source_segment, Some(1));
+    assert_eq!(layout.leaf(1).unwrap().virtual_address, 0x401000);
 }
 
 #[test]
@@ -129,10 +129,10 @@ fn bounded_two_pt_plan_admits_real_boundary_crossing_without_weakening_one_pt() 
     let layout = plan_two_pt_image(&bytes).unwrap();
     assert_eq!(layout.load_pages(), 2);
     assert_eq!(layout.stack_page, 0x601000);
-    assert_eq!(layout.leaves[0].unwrap().virtual_address, 0x5ff000);
-    assert_eq!(layout.leaves[1].unwrap().virtual_address, 0x600000);
-    assert_eq!(layout.leaves[2].unwrap().virtual_address, 0x601000);
-    assert_eq!(layout.leaves[2].unwrap().executable, false);
+    assert_eq!(layout.leaf(0).unwrap().virtual_address, 0x5ff000);
+    assert_eq!(layout.leaf(1).unwrap().virtual_address, 0x600000);
+    assert_eq!(layout.leaf(2).unwrap().virtual_address, 0x601000);
+    assert_eq!(layout.leaf(2).unwrap().executable, false);
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn the_bounded_plan_takes_multi_page_segments_up_to_its_own_limit() {
     assert_eq!(plan.layout.load_pages(), 18);
     assert_eq!((plan.frames.table_frames, plan.frames.total_frames), (4, 4 + 18 + 1));
     assert_eq!(plan.layout.stack_page, 0x414000);
-    let leaves: Vec<_> = plan.layout.leaves[..plan.layout.len].iter().flatten().collect();
+    let leaves: Vec<_> = plan.layout.leaves().collect();
     assert!(leaves[..12].iter().all(|l| l.executable && !l.writable));
     assert!(leaves[12..18].iter().all(|l| l.writable && !l.executable));
     // The cap holds; the two-table rule too.

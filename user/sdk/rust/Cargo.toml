@@ -1,0 +1,12 @@
+[package]
+name = "wolfos"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfOS SDK for desktop programs in Rust (ADR-0356)"
+
+[lib]
+path = "wolfos.rs"
+test = false
+doctest = false

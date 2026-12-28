@@ -28,6 +28,7 @@ struct RealPmm {
 }
 
 impl FrameSource for RealPmm {
+    type List<const N: usize> = [u64; N];
     fn allocate(&mut self) -> Option<u64> {
         if self.remaining == 0 { return None; }
         let frame = pmm::allocate_frame()?;

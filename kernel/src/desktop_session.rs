@@ -15,7 +15,7 @@
 use crate::desktop_output::Shown;
 use crate::hid_keymap::Layout;
 use crate::desktop_screens::{Adapters, Frame, Shared};
-use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetInfo, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -24,10 +24,13 @@ use crate::wolf_files::{self, Files};
 use wolfos_model::words::{Reader, Words};
 use wolfos_model::audio_mixer::{Mixer, Queues};
 use wolfos_model::audio_service::{self, Backend, Controls};
+use wolfos_model::app_permissions::PermissionError;
+use wolfos_model::net_policy::Policy;
 use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
+use wolfos_model::random_service;
 use wolfos_model::screenshot::Shot;
 use wolfos_model::speech::Speaker;
 use wolfos_model::boot_slots::SlotState;
@@ -286,8 +289,8 @@ impl<'d> Services<'d> {
         }
     }
     /// The process was admitted: it may be given consent from now on.
-    fn enroll(&mut self, pid: u64, image: &[u8], approved: Option<&'static [u8]>) -> bool {
-        self.service.enroll(pid, image, approved).is_ok() && self.network.enroll(pid, image, approved).is_ok()
+    fn enroll(&mut self, pid: u64, name: &str, image: &[u8], approved: Option<&'static [u8]>) -> bool {
+        self.service.enroll(pid, image, approved).is_ok() && self.network.enroll(pid, name, image, approved).is_ok()
     }
     /// Consent, streams and connections end with the process.
     fn retire(&mut self, pid: u64) {
@@ -486,7 +489,7 @@ impl KernelProcs<'_, '_> {
             Ok(pid) => {
                 // Before any syscall can be served for this freshly
                 // admitted, monotonically minted PID.
-                if !self.services.borrow_mut().enroll(pid, image, approved) {
+                if !self.services.borrow_mut().enroll(pid, name, image, approved) {
                     let _ = user_app::kill(pid);
                     return Err("the permission ledgers could not enroll the process");
                 }
@@ -596,9 +599,12 @@ impl Processes for KernelProcs<'_, '_> {
             };
             each(&NetConnection { pid, state, unsent });
         });
-        now.device.then_some(NetInfo { link: now.link, address: now.address, gateway: now.gateway, dns: now.dns })
+        now.device.then_some(NetInfo {
+            link: now.link, address: now.address, gateway: now.gateway, dns: now.dns,
+            address6: now.address6, gateway6: now.gateway6, dns6: now.dns6,
+        })
     }
-    fn allow_network(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+    fn allow_network(&mut self, pid: u64, consent: NetConsent) -> Result<(), &'static str> {
         // Only this trusted desktop command can grant consent.
         let refused = |reason, said| {
             serial::write_fmt(format_args!("WOLFOS_NET_CONSENT_REFUSED pid={pid} reason={reason}\n"));
@@ -608,11 +614,34 @@ impl Processes for KernelProcs<'_, '_> {
             return refused("not_live", "no such live process");
         }
         let services = &mut *self.services.borrow_mut();
-        if services.network.allow(pid, allow, services.link).is_err() {
+        let done = match consent {
+            NetConsent::Deny | NetConsent::Allow => services.network.allow(pid, consent == NetConsent::Allow, services.link),
+            NetConsent::Serve | NetConsent::ServeAll => services.network.serve(pid, consent == NetConsent::ServeAll),
+        };
+        if done == Err(PermissionError::Blocked) {
+            return refused("blocked", "you blocked this program (net app NAME ask)");
+        }
+        if done.is_err() {
             return refused("unverified", "only a verified built-in process can receive consent");
         }
-        serial::write_fmt(format_args!("WOLFOS_NET_CONSENT pid={pid} allowed={}\n", u8::from(allow)));
+        match consent {
+            NetConsent::Serve | NetConsent::ServeAll => {
+                serial::write_fmt(format_args!("WOLFOS_NET_CONSENT pid={pid} serves={}\n", if consent == NetConsent::Serve { "network" } else { "all" }));
+            }
+            _ => serial::write_fmt(format_args!("WOLFOS_NET_CONSENT pid={pid} allowed={}\n", u8::from(consent == NetConsent::Allow))),
+        }
         Ok(())
+    }
+    fn net_policy(&mut self, change: &mut dyn FnMut(&mut Policy) -> bool) {
+        let services = &mut *self.services.borrow_mut();
+        let mut policy = *services.network.policy();
+        if change(&mut policy) {
+            services.network.decide(&policy, services.link);
+            serial::write_fmt(format_args!(
+                "WOLFOS_NET_POLICY network={} apps={} rules={} readable={}\n",
+                if policy.off { "off" } else { "on" }, policy.apps().count(), policy.rules().count(), u8::from(!policy.damaged),
+            ));
+        }
     }
     fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         let hardware = crate::pci::inventory();
@@ -765,6 +794,25 @@ fn log_smp() {
     }
 }
 
+/// Programs' random numbers (ADR-0462): the generator is seeded from the
+/// processor when one first asks. Without a source the answer is no.
+#[inline(never)]
+fn random(bytes: &mut [u8]) -> bool {
+    static mut GENERATOR: Option<crate::entropy::Generator> = None;
+    // SAFETY: boot CPU only; the desktop alone serves calls.
+    let generator = unsafe { &mut *(&raw mut GENERATOR) };
+    if generator.is_none() {
+        match crate::entropy_seed::seed() {
+            Ok(seeded) => *generator = Some(seeded),
+            Err(why) => {
+                crate::serial::write_fmt(format_args!("WOLFOS_RANDOM_UNAVAILABLE reason={why}\n"));
+                return false;
+            }
+        }
+    }
+    generator.as_mut().is_some_and(|generator| generator.fill(bytes).is_ok())
+}
+
 /// Show what processes wrote and how ended ones ended, and log the ends.
 /// True if anything changed on the desk.
 #[inline(never)]
@@ -820,6 +868,11 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let value = user_app::user_memory(request.pid, |memory| {
                 services.network.call(request.pid, request.number, request.args, services.link, memory)
             });
+            let _ = user_app::answer(request.pid, value);
+            continue;
+        }
+        if request.number == random_service::SYS_RANDOM {
+            let value = user_app::user_memory(request.pid, |memory| random_service::call(request.args, random, memory));
             let _ = user_app::answer(request.pid, value);
             continue;
         }
@@ -1303,7 +1356,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
         Action::Halt => {
             return true;
         }

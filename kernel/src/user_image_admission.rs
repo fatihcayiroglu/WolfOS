@@ -164,8 +164,7 @@ pub fn audit_two_pt_staged_image(
         if mapped_leaf.physical_frame != backing.physical_frame {
             return Err(TwoPtAdmissionError::BackingMismatch);
         }
-        let Some(source_index) = layout.leaves[..layout.len].iter()
-            .flatten()
+        let Some(source_index) = layout.leaves()
             .find(|leaf| leaf.virtual_address == backing.virtual_address)
             .and_then(|leaf| leaf.source_segment)
         else { return Err(TwoPtAdmissionError::BackingMismatch) };
@@ -227,8 +226,7 @@ pub fn audit_relocated_two_pt_staged_image(
         }
         let Some(source_va) = backing.virtual_address.checked_sub(layout.base)
         else { return Err(TwoPtAdmissionError::BackingMismatch) };
-        let Some(source_index) = layout.source.leaves[..layout.source.len].iter()
-            .flatten()
+        let Some(source_index) = layout.source.leaves()
             .find(|leaf| leaf.virtual_address == source_va)
             .and_then(|leaf| leaf.source_segment)
         else { return Err(TwoPtAdmissionError::BackingMismatch) };

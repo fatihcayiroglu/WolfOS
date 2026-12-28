@@ -1,7 +1,7 @@
 """Evidence tests for the persistent disk smoke (ADR-0342)."""
 import unittest
 
-from qemu_desktop_disk_smoke import DISK_BYTES, FOUND, check_first, check_image, check_second
+from qemu_desktop_disk_smoke import DISK_BYTES, FOUND, NETWORK_OFF, check_first, check_image, check_second
 
 HELLO = ("WOLFOS_APP_EXIT name=hello pid=1 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=35 ticks=0 "
          "frames_freed=7 pmm_no_leak=1")
@@ -14,18 +14,19 @@ def first():
         FOUND, "WOLFOS_DISK_NOT_MOUNTED reason=Fs(NotFormatted)",
         "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=4092",
         "WOLFOS_DESKTOP_COMMAND name=layout_us", "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=net", "WOLFOS_DESKTOP_FILES_CHANGED files=6 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=disk_format", "WOLFOS_DESKTOP_STORAGE storage=disk formatted=1",
-        "WOLFOS_DESKTOP_FILES_CHANGED files=0 generation_advanced=0",
-        "WOLFOS_DESKTOP_COMMAND name=layout_us", "WOLFOS_DESKTOP_FILES_CHANGED files=1 generation_advanced=1",
-        "WOLFOS_DESKTOP_COMMAND name=install", "WOLFOS_DESKTOP_FILES_CHANGED files=2 generation_advanced=1",
-        "WOLFOS_DESKTOP_COMMAND name=echo", "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=1 generation_advanced=0",
+        "WOLFOS_DESKTOP_COMMAND name=layout_us", "WOLFOS_DESKTOP_FILES_CHANGED files=2 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=install", "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=echo", "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
 
 
 def second():
     return [
-        FOUND, "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk generation=6 files=3 free_kib=8000", READY,
+        FOUND, NETWORK_OFF, "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk generation=7 files=4 free_kib=8000", READY,
         "WOLFOS_APP_FILE path=apps/hello.elf bytes=12560", "WOLFOS_APP_SPAWN name=hello pid=1 frames=7",
         "WOLFOS_DESKTOP_COMMAND name=run", HELLO, "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -35,7 +36,7 @@ class DiskSmokeEvidenceTests(unittest.TestCase):
     def test_first_boot(self):
         self.assertIn("formatted on request", check_first(first()))
         rows = first()
-        for n in (0, 1, 2, 3, 5, 6, 13):
+        for n in (0, 1, 2, 3, 5, 7, 8, 15):
             with self.assertRaises(ValueError, msg=rows[n]):
                 check_first(rows[:n] + rows[n + 1:])
         # Formatting before anyone asked fails.
@@ -63,7 +64,7 @@ class DiskSmokeEvidenceTests(unittest.TestCase):
 
     def test_second_boot(self):
         self.assertIn("ran to exit 0", check_second(second()))
-        for old, new in (("storage=disk", "storage=ram"), ("files=3", "files=4"), ("layout=us", "layout=tr-q"),
+        for old, new in (("storage=disk", "storage=ram"), ("files=4", "files=3"), ("network=off", "network=on"), ("layout=us", "layout=tr-q"),
                          ("exit=0", "exit=1"), ("pmm_no_leak=1", "pmm_no_leak=0"), ("apps/hello.elf", "hello.elf")):
             rows = [r.replace(old, new) for r in second()]
             with self.assertRaises(ValueError, msg=new):

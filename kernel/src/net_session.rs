@@ -52,8 +52,8 @@ const TCP_PORT: u16 = 47012;
 const TCP_BYTES: usize = 3000;
 /// Retransmission timing for a link inside one machine: short, so a lost
 /// segment costs little.
-const TCP_TIMING: tcp::Timing = tcp::Timing { rto_ms: 200, max_rto_ms: 1600, retries: 4, time_wait_ms: 1000 };
-type Tcp = Connection<4096, 4096>;
+const TCP_TIMING: tcp::Timing = tcp::Timing { rto_ms: 200, min_rto_ms: 200, max_rto_ms: 1600, retries: 4, time_wait_ms: 1000 };
+type Tcp = Connection<[u8; 4096], [u8; 4096]>;
 
 #[derive(Default)]
 pub struct Evidence {
@@ -263,7 +263,7 @@ impl<N: Nic> Session<N> {
                 if self.evidence.dns.is_some() {
                     return Err("dns_answered_twice");
                 }
-                let answer = dns::Answer::parse(self.evidence.dns_id, DNS_NAME, udp.data).map_err(|_| "dns_answer_refused")?;
+                let answer = dns::Answer::parse(self.evidence.dns_id, DNS_NAME, dns::TYPE_A, udp.data).map_err(|_| "dns_answer_refused")?;
                 self.evidence.dns = Some(answer);
             }
             Handled::Datagram { from, udp } => {
@@ -398,7 +398,7 @@ impl<N: Nic> Session<N> {
 
     fn send_dns_query(&mut self, gateway: Mac) -> Result<(), &'static str> {
         let mut buffer = [0u8; dns::HEADER + dns::MAX_NAME + 4];
-        let length = dns::query(self.evidence.dns_id, DNS_NAME, &mut buffer).map_err(|_| "dns_query")?;
+        let length = dns::query(self.evidence.dns_id, DNS_NAME, dns::TYPE_A, &mut buffer).map_err(|_| "dns_query")?;
         let query = &buffer[..length];
         let mac = self.host.mac;
         let ip = self.host.ip;
@@ -577,8 +577,10 @@ pub fn exchange<N: Nic>(session: &mut Session<N>) -> Result<(), &'static str> {
 
     // TCP to the validator's echo server: connect, send, read the echo,
     // close, and take the server's close.
-    let local = (GUEST_IP, session.evidence.tcp_port);
-    session.tcp = Some(Tcp::open(local, (GATEWAY_IP, TCP_PORT), session.evidence.tcp_iss, TCP_TIMING));
+    let local = (GUEST_IP.into(), session.evidence.tcp_port);
+    session.tcp = Some(Tcp::open(
+        local, (GATEWAY_IP.into(), TCP_PORT), session.evidence.tcp_iss, TCP_TIMING, [0; 4096], [0; 4096],
+    ));
     let state = |d: &Session<N>| d.tcp.as_ref().map(Tcp::state);
     session.tcp_until(gateway, |d| state(d) == Some(tcp::State::Established), "no_tcp_connection")?;
     let mut payload = [0u8; TCP_BYTES];
@@ -614,7 +616,7 @@ pub fn exchange<N: Nic>(session: &mut Session<N>) -> Result<(), &'static str> {
     session.send_dns_query(gateway)?;
     session.wait(|d| d.evidence.dns.is_some(), "no_dns_answer")?;
     let answer = session.evidence.dns.ok_or("no_dns_answer")?;
-    if answer.count != 1 || answer.more || answer.addresses[0] != DNS_ADDRESS || answer.aliases != DNS_ALIASES {
+    if answer.count != 1 || answer.more || answer.addresses[0] != DNS_ADDRESS.into() || answer.aliases != DNS_ALIASES {
         return Err("dns_answer_unexpected");
     }
     #[cfg(net_link)]
@@ -729,7 +731,7 @@ pub fn report<N: Nic>(evidence: &Evidence, tail: &str) -> Result<(), &'static st
         DNS_NAME,
         Dotted(Some(GATEWAY_IP)),
         DNS_PORT,
-        Dotted(Some(answer.addresses[0])),
+        answer.addresses[0],
         answer.count,
         answer.aliases,
         answer.ttl,

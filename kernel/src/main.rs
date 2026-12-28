@@ -450,12 +450,16 @@ mod dns;
 #[cfg(any(net_session, net_stack))]
 mod nic;
 #[cfg(net_stack)]
+mod net6;
+#[cfg(net_stack)]
+mod dhcp6;
+#[cfg(net_stack)]
 mod net_stack;
 #[cfg(net_stack)]
 mod net_device;
-#[cfg(any(net_session, net_stack, bluetooth))]
+#[cfg(any(wolfos_desktop, net_session, net_stack, bluetooth))]
 mod entropy;
-#[cfg(any(net_session, net_stack, bluetooth))]
+#[cfg(any(wolfos_desktop, net_session, net_stack, bluetooth))]
 mod entropy_seed;
 #[cfg(net_session)]
 mod dns_wire;

@@ -1,0 +1,14 @@
+# Other people's work in WolfOS programs
+
+`get`, the program that speaks HTTPS (ADR-0462), is linked with these
+crates, unchanged, at the versions `Cargo.lock` names. Their licenses are in
+this folder under each crate's name.
+
+| Crate | What it does | License |
+|---|---|---|
+| rustls | TLS 1.3 and 1.2 | MIT, Apache-2.0 or ISC |
+| ring | ciphers, signatures, key exchange | Apache-2.0 and ISC, with parts of BoringSSL |
+| rustls-webpki, untrusted | certificate chains and names | ISC |
+| webpki-roots | Mozilla's list of certificate authorities | CDLA-Permissive-2.0 |
+| subtle | comparisons that take the same time | BSD-3-Clause |
+| rustls-pki-types, zeroize, once_cell, cfg-if, getrandom | small helpers | MIT or Apache-2.0 |

@@ -13,8 +13,27 @@
 /// exactly one new frame to the caller's temporary ownership; release
 /// returns it exactly once. Release failure is explicitly reported by close.
 pub trait FrameSource {
+    /// Where a batch keeps its frames' addresses.
+    type List<const N: usize>: FrameList<N>;
     fn allocate(&mut self) -> Option<u64>;
     fn release(&mut self, frame: u64) -> bool;
+}
+
+/// Room for `N` addresses, all zero when it is made and used by one batch
+/// alone. A plain array lives inside its batch; the desktop's owners, whose
+/// lists take 4 KiB, keep them outside the kernel's stack (ADR-0462).
+pub trait FrameList<const N: usize>: Sized {
+    /// `None` if there is no room for another list.
+    fn new() -> Option<Self>;
+    fn get(&self) -> &[u64; N];
+    fn get_mut(&mut self) -> &mut [u64; N];
+}
+
+#[cfg(any(test, not(wolfos_desktop)))]
+impl<const N: usize> FrameList<N> for [u64; N] {
+    fn new() -> Option<Self> { Some([0; N]) }
+    fn get(&self) -> &[u64; N] { self }
+    fn get_mut(&mut self) -> &mut [u64; N] { self }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +49,8 @@ pub enum AcquireError {
         rollback: ReleaseReport,
     },
     InvalidCount { requested: usize, capacity: usize },
+    /// No room for the list of frames; none was allocated.
+    NoList,
 }
 
 /// Rejection of an external PMM ownership handoff. The complete input frame
@@ -42,6 +63,7 @@ pub enum AdoptError {
     InvalidFrame { index: usize, frame: u64 },
     DuplicateFrame { index: usize, first_index: usize },
     NonzeroTail { index: usize, frame: u64 },
+    NoList,
 }
 
 /// Retains exclusive staged-frame ownership. No copy/clone or implicit
@@ -50,7 +72,7 @@ pub enum AdoptError {
 #[must_use = "staged PMM frames are released when this owner is dropped"]
 pub struct FrameBatch<'a, S: FrameSource, const N: usize> {
     source: &'a mut S,
-    frames: [u64; N],
+    frames: S::List<N>,
     live: usize,
 }
 
@@ -126,13 +148,15 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
                 return Err((AdoptError::NonzeroTail { index, frame: frames[index] }, frames));
             }
         }
-        Ok(Self { source, frames, live: requested })
+        let Some(mut list) = S::List::<N>::new() else { return Err((AdoptError::NoList, frames)) };
+        *list.get_mut() = frames;
+        Ok(Self { source, frames: list, live: requested })
     }
 
     fn acquire_bounded(source: &'a mut S, requested: usize) -> Result<Self, AcquireError> {
         let mut batch = Self {
             source,
-            frames: [0; N],
+            frames: S::List::<N>::new().ok_or(AcquireError::NoList)?,
             live: 0,
         };
         while batch.live < requested {
@@ -141,7 +165,8 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
                 let rollback = batch.release_all();
                 return Err(AcquireError::Exhausted { acquired, rollback });
             };
-            batch.frames[batch.live] = frame;
+            let at = batch.live;
+            batch.frames.get_mut()[at] = frame;
             batch.live += 1;
         }
         Ok(batch)
@@ -158,7 +183,7 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
         feature = "user-vm-shadow-smoke",
     ))]
     pub fn frames(&self) -> &[u64; N] {
-        &self.frames
+        self.frames.get()
     }
 
     /// Only the currently leased frames, excluding the unused zero tail.
@@ -176,15 +201,14 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
         wolfos_desktop,
     ))]
     pub fn leased_frames(&self) -> &[u64] {
-        &self.frames[..self.live]
+        &self.frames.get()[..self.live]
     }
 
     fn release_all(&mut self) -> ReleaseReport {
         let mut report = ReleaseReport { released: 0, failed: 0 };
         while self.live != 0 {
             self.live -= 1;
-            let frame = self.frames[self.live];
-            self.frames[self.live] = 0;
+            let frame = core::mem::take(&mut self.frames.get_mut()[self.live]);
             if self.source.release(frame) {
                 report.released += 1;
             } else {

@@ -67,6 +67,11 @@ def dns_name(data: bytes, at: int = 12) -> str:
     return ".".join(labels)
 
 
+def wants_v4(query: bytes) -> bool:
+    """The guest asks for both kinds of address at once."""
+    return query[-4:-2] == b"\0\1"
+
+
 def dns_answer(query: bytes, address: bytes | None, identifier: bytes | None = None) -> bytes:
     """An answer to `query`: `address`, or that the name does not exist."""
     flags = 0x8180 if address else 0x8183
@@ -77,6 +82,7 @@ def dns_answer(query: bytes, address: bytes | None, identifier: bytes | None = N
 
 class Stream:
     """The HTTP server's end of one connection: go-back-N, nothing more."""
+    mss = MSS
 
     def __init__(self, lan, source, target, seq):
         self.lan, self.source, self.target = lan, source, target
@@ -120,7 +126,7 @@ class Stream:
             self.lan.resent += 1
         while self.next < self.end():
             at = self.next - self.start - 1
-            data = self.reply[at:at + MSS]
+            data = self.reply[at:at + self.mss]
             last = at + len(data) == len(self.reply)
             if self.next + len(data) - self.una > self.window:
                 break
@@ -164,6 +170,10 @@ class Lan:
                 self.problems.append(f"{type(error).__name__}: {error}")
             for stream in list(self.streams.values()):
                 stream.push()
+            self.tick()
+
+    def tick(self):
+        """What else is due by now: nothing here."""
 
     def send(self, frame: bytes):
         try:
@@ -192,6 +202,8 @@ class Lan:
             elif body[6:8] == b"\0\1":
                 self.problems.append(f"ARP for {target}, which is not on this network")
             return
+        if kind == 0x86dd:
+            return  # Nobody speaks IPv6 here (`wolfos_lan6.py` does).
         if kind != 0x0800 or ones_complement(body[:20]) != 0xFFFF:
             self.problems.append(f"a frame of type {kind:#x} or a bad IPv4 header")
             return
@@ -228,6 +240,11 @@ class Lan:
 
     def dns(self, server, client, query: bytes):
         name = dns_name(query)
+        if not wants_v4(query):
+            # The name has no such address, or does not exist.
+            flags = 0x8180 if name == "wolfos.test" else 0x8183
+            self.send(udp(server, client, query[:2] + struct.pack("!HHHHH", flags, 1, 0, 0, 0) + query[12:]))
+            return
         self.names.append((name, query[:2], client[1]))
         other = bytes([query[0] ^ 0x55, query[1]])
         # Off the path: another id, another port, another server.

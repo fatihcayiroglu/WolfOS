@@ -13,7 +13,8 @@ from qemu_desktop_session_smoke import Qmp, button, ready, rel, taskbar_point, w
 
 
 def command(qmp: Qmp, line: str) -> None:
-    names = {" ": "spc", "&": "shift-7", ".": "dot", "/": "slash", ":": "shift-semicolon"}
+    names = {" ": "spc", "&": "shift-7", ".": "dot", "/": "slash", ":": "shift-semicolon", "-": "minus",
+             "?": "shift-slash", "=": "equal", "_": "shift-minus"}
     qmp.keys(*(names.get(c, c) for c in line), "ret")
 
 

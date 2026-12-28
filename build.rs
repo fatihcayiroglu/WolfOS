@@ -34,6 +34,69 @@ fn desktop_apps() {
     c_apps(&path);
     packages(&path);
     rust_apps(&path);
+    web_app(&path);
+}
+
+/// `ring`'s assembly for x86-64 ELF: its build script assembles none for a
+/// target without an operating system. The files are the ones its authors
+/// generated and ship, unchanged, from the version Cargo.lock names.
+fn ring_objects(path: &std::path::Path, cargo: &str) -> Vec<PathBuf> {
+    let out = Command::new(cargo).args(["metadata", "--locked", "--format-version", "1"]).output().expect("run cargo metadata");
+    assert!(out.status.success(), "cargo metadata: {}", String::from_utf8_lossy(&out.stderr));
+    let metadata = String::from_utf8(out.stdout).expect("cargo metadata output");
+    let manifests: Vec<&str> = metadata.split("\"manifest_path\":\"").skip(1).filter_map(|rest| rest.split('"').next())
+        .filter(|at| at.contains("/ring-") && at.ends_with("/Cargo.toml")).collect();
+    assert_eq!(manifests.len(), 1, "one ring in Cargo.lock");
+    let ring = PathBuf::from(manifests[0]).parent().unwrap().to_path_buf();
+    let mut sources: Vec<PathBuf> = fs::read_dir(ring.join("pregenerated")).expect("ring's assembly")
+        .map(|entry| entry.expect("ring's assembly").path())
+        .filter(|file| {
+            let name = file.file_name().unwrap().to_string_lossy();
+            name.ends_with("-elf.S") && name.contains("x86_64")
+        }).collect();
+    sources.sort();
+    assert!(!sources.is_empty(), "ring's assembly for x86-64 ELF");
+    let include = |folder: &str| format!("-I{}", ring.join(folder).display());
+    sources.iter().map(|source| {
+        let object = path.join(source.file_name().unwrap()).with_extension("o");
+        checked("gcc", &["-c", &include("include"), &include("pregenerated"), "-o", object.to_str().unwrap(), source.to_str().unwrap()]);
+        object
+    }).collect()
+}
+
+/// `get`, the desktop's program that speaks HTTPS (ADR-0462). rustls and
+/// ring are ordinary crates, so Cargo builds them, for a target of ours:
+/// `x86_64-unknown-none` has no vector registers, which ring needs and the
+/// kernel keeps for each program (ADR-0369). The library is built once for
+/// all flavors, in a folder of its own, and linked like every program.
+fn web_app(path: &std::path::Path) {
+    for file in ["Cargo.lock", "user/x86_64-wolfos.json", "user/get", "user/web/src", "user/web/Cargo.toml", "user/sdk/rust"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    let cargo = env::var("CARGO").expect("Cargo names itself");
+    let target = env::current_dir().unwrap().join("target/programs");
+    let mut build = Command::new(&cargo);
+    build.args(["build", "--locked", "--release", "-p", "wolfos-get", "--target", "user/x86_64-wolfos.json",
+        "-Z", "json-target-spec", "-Z", "build-std=core,alloc,compiler_builtins", "-Z", "build-std-features=compiler-builtins-mem"])
+        .arg("--target-dir").arg(&target)
+        // The kernel's own flags and wrappers are not for a program.
+        .env_remove("CARGO_ENCODED_RUSTFLAGS").env_remove("RUSTFLAGS").env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER").env_remove("CARGO_BUILD_TARGET")
+        .env("TARGET_CFLAGS", "-ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -mno-red-zone -Os \
+-ffunction-sections -fdata-sections");
+    let status = build.status().expect("run cargo for wolfos-get");
+    assert!(status.success(), "cargo build wolfos-get returned {status}");
+    let library = target.join("x86_64-wolfos/release/libwolfos_get.a");
+    let objects = ring_objects(path, &cargo);
+    let elf = path.join("wolfos-app-get.elf");
+    link_movable(path, "get", &elf, &|script, table, out, emit| {
+        let mut args = vec!["-m", "elf_x86_64", "-nostdlib", "-static", "--gc-sections", "-T", script.to_str().unwrap(),
+            "-o", out.to_str().unwrap(), table.to_str().unwrap(), "--start-group", library.to_str().unwrap()];
+        args.extend(objects.iter().map(|object| object.to_str().unwrap()));
+        args.push("--end-group");
+        args.push(if emit { "--emit-relocs" } else { "--strip-all" });
+        checked("ld", &args);
+    });
 }
 
 /// The desktop's programs in Rust (ADR-0356): `no_std` on the
@@ -91,7 +154,7 @@ fn rust_apps(path: &std::path::Path) {
     for shared in ["bmp", "calculator", "deflate", "jpeg", "picture_view", "png"].map(|name| format!("model/src/{name}.rs")) {
         println!("cargo:rerun-if-changed={shared}");
     }
-    for name in ["rinfo", "peek", "cube", "gallery", "ask", "family", "calc", "view"] {
+    for name in ["rinfo", "peek", "cube", "gallery", "ask", "serve", "family", "calc", "view"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");
         let elf = path.join(format!("wolfos-app-{name}.elf"));
