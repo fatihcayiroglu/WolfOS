@@ -429,7 +429,7 @@ fn main() {
         println!("cargo::rustc-cfg=xhci_translated");
     }
     // The desktop with its files on a disk behind VT-d (ADR-0434), or with all of its devices, each in a domain of its own (ADR-0435).
-    // A normal boot is the latter too (ADR-0467); the feature adds the writes
+    // A normal boot is the latter too (ADR-0473); the feature adds the writes
     // each device is made to try and the unit has to refuse.
     let refused = env::var_os("CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE").is_some();
     let nvme_alone = env::var_os("CARGO_FEATURE_NVME_DESKTOP_SMOKE").is_some();
@@ -462,7 +462,7 @@ fn main() {
         }
     }
     // The AMD-Vi unit's producers: the EDU proof and those after it, and the
-    // desktop's devices behind either maker's unit (ADR-0470).
+    // desktop's devices behind either maker's unit (ADR-0475).
     println!("cargo::rustc-check-cfg=cfg(amdvi_unit)");
     if protected || env::var_os("CARGO_FEATURE_QEMU_AMDVI_SMOKE").is_some() {
         println!("cargo::rustc-cfg=amdvi_unit");

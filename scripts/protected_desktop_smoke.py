@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """WolfDesktop with its disk, network and sound at once, each device behind
-VT-d or AMD-Vi in a domain of its own (ADR-0435, ADR-0470).
+VT-d or AMD-Vi in a domain of its own (ADR-0435, ADR-0475).
 
 One 8 MiB image goes through five boots of the same ISO, typed at over QMP:
 

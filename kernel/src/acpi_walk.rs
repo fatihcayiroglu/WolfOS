@@ -660,7 +660,7 @@ fn discover_inner(
                     }
                 }
                 ivrs_specials = Some(specials);
-                // ADR-0470: as for a DMAR. An IVRS that names no I/O APIC is
+                // ADR-0475: as for a DMAR. An IVRS that names no I/O APIC is
                 // one of a unit that remaps no interrupts.
                 #[cfg(protected_desktop)]
                 if summary.hardware_blocks == 1

@@ -1,6 +1,6 @@
-# ADR-0470: The desktop's devices behind AMD-Vi
+# ADR-0475: The desktop's devices behind AMD-Vi
 
-Status: accepted. Extends ADR-0435 and ADR-0467.
+Status: accepted. Extends ADR-0435 and ADR-0473.
 
 ## Context
 
@@ -26,7 +26,7 @@ with that unit the desktop ran without any device.
 - **Evidence for the binding gate.** `amdvi_isolation` derives the same six
   properties as for VT-d from the unit's registers and the entry read back
   from the table it walks. Any bit this kernel does not write refuses.
-- **Which machines.** As ADR-0467: firmware tables of the maker the drivers
+- **Which machines.** As ADR-0473: firmware tables of the maker the drivers
   were tried on, one unit, no memory reserved for a device, no PCI bridge. An
   IVRS that names no I/O APIC is taken for a unit without interrupt remapping
   and is not used. Tables of both makers at once: neither is used.

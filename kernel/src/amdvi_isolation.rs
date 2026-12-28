@@ -1,4 +1,4 @@
-//! Live AMD-Vi isolation evidence for one PCI function (ADR-0470).
+//! Live AMD-Vi isolation evidence for one PCI function (ADR-0475).
 //!
 //! The counterpart of `vtd_isolation`: a child of `driver_security`, so that
 //! only it and that module can set `DmaIsolationEvidence` from hardware. It

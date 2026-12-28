@@ -4471,7 +4471,7 @@ impl<'a> AmdViCommandBuffer<'a> {
     /// one that stores nothing goes there first, so that a caller waiting for
     /// the head never waits for it to wrap to zero just then. QEMU 8.2.2
     /// publishes the head before it wraps it and would show the ring's size
-    /// until the next command (ADR-0470).
+    /// until the next command (ADR-0475).
     pub fn completion_wait(
         &mut self,
         completion_address: u64,
@@ -4878,7 +4878,7 @@ fn amdvi_flush_entry_and_domain<R: IommuUnitRegisters>(
 
 /// Have the owned, translating AMD-Vi unit drop what it may still hold of
 /// every device id its table covers, from before that table was this one
-/// (ADR-0470). Returns how many ids there are.
+/// (ADR-0475). Returns how many ids there are.
 #[allow(clippy::too_many_arguments)]
 #[cfg(any(test, protected_desktop))]
 pub fn forget_amdvi_devices<R: IommuUnitRegisters>(
@@ -4921,7 +4921,7 @@ pub fn forget_amdvi_devices<R: IommuUnitRegisters>(
 }
 
 /// Route a blocked device to `target`'s domain id and to its page tables at
-/// `root_address` on the owned, translating AMD-Vi unit (ADR-0470), and wait
+/// `root_address` on the owned, translating AMD-Vi unit (ADR-0475), and wait
 /// until the unit has dropped what it cached of the device and of the id.
 ///
 /// Refuses, without writing anything, everything [`detach_amdvi_domain`]

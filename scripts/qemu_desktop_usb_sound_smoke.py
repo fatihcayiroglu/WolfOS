@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""USB sound on a normal boot (ADR-0471): the ISO everybody starts, on a
+"""USB sound on a normal boot (ADR-0476): the ISO everybody starts, on a
 machine with a built-in sound device (HDA) and an xHCI controller behind VT-d.
 
 One tone plays from beginning to end while a USB speaker (QEMU's usb-audio,

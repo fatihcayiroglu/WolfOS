@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A touchpad's fingers on a normal boot (ADR-0472): the ISO everybody starts,
+"""A touchpad's fingers on a normal boot (ADR-0477): the ISO everybody starts,
 with an xHCI controller behind VT-d and `usbredir_touchpad_device.py` on it.
 
 1. The pad is made to tell of fingers. Taps, a tap and a drag, a press of the

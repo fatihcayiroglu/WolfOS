@@ -1,4 +1,4 @@
-//! What a touchpad's reports are like (ADR-0472): a HID touchpad (HID Usage
+//! What a touchpad's reports are like (ADR-0477): a HID touchpad (HID Usage
 //! Tables 1.5, chapter 16, as laptops' precision touchpads use it) tells
 //! where up to five fingers are, once it was told not to act as a mouse.
 //!

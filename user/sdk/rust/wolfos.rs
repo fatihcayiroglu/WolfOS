@@ -672,7 +672,7 @@ pub const EV_FOCUS: u8 = 6;
 /// The window has `x` pixels to a hundred units now (ADR-0457): 100 until
 /// told. What was drawn stays; drawn again, it has the new detail.
 pub const EV_SCALE: u8 = 7;
-/// The wheel was turned over the window (ADR-0469): [`Event::steps`].
+/// The wheel was turned over the window (ADR-0468): [`Event::steps`].
 pub const EV_WHEEL: u8 = 8;
 
 impl Event {

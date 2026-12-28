@@ -1,4 +1,4 @@
-# ADR-0468: USB keyboards, pointers and a disk on the desktop
+# ADR-0474: USB keyboards, pointers and a disk on the desktop
 
 Status: accepted.
 
@@ -15,7 +15,7 @@ that sit behind hubs.
   controller; what a device says is read by the host-tested `xhci_device`,
   `hid_report`, `usb_boot_hid` and `usb_storage`. `xhci_regs.rs` holds the
   registers and frames it shares with the proofs' driver.
-- **Behind the unit like the others (ADR-0467).** The controller is attached
+- **Behind the unit like the others (ADR-0473).** The controller is attached
   first and let go last, with 43 frames of least access: what devices send
   lands in frames the controller may only write.
 - **Polled from the desktop's loop**, a hundred times a second, by the
@@ -58,4 +58,4 @@ its own.
 - No SuperSpeed hubs, one interface a device (the first), keyboards by the
   boot protocol, one disk of 512-byte blocks.
 - No USB camera or Bluetooth on the desktop; Bluetooth has its own proof.
-  Sound came with ADR-0471.
+  Sound came with ADR-0476.

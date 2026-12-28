@@ -1,4 +1,4 @@
-//! What fingers on a touchpad mean (ADR-0472): moving the pointer, tapping,
+//! What fingers on a touchpad mean (ADR-0477): moving the pointer, tapping,
 //! dragging, scrolling, and the gestures of two and three fingers.
 //!
 //! Places are in hundredths of a millimetre, so that a gesture is as long on

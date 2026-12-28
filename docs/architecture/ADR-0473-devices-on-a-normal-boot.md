@@ -1,4 +1,4 @@
-# ADR-0467: A normal boot uses its disk, network and sound
+# ADR-0473: A normal boot uses its disk, network and sound
 
 ## Context
 
@@ -44,7 +44,7 @@ the refused writes.
 - QEMU only. No physical machine's devices are used: real ones have bridges,
   mostly several units, and drivers that were never tried there. Each of
   these is a refusal, not a guess.
-- AMD-Vi came with ADR-0470. USB came with
-  ADR-0468.
+- AMD-Vi came with ADR-0475. USB came with
+  ADR-0474.
 - One device of a kind on bus 0, attached before the desktop starts. The
   drivers poll, and a disk moves one 512-byte block a command.

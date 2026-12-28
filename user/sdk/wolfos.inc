@@ -156,7 +156,7 @@
 .equ EV_RESIZE, 5
 .equ EV_FOCUS, 6
 .equ EV_SCALE, 7            # EV_X: pixels to a hundred units (ADR-0457)
-.equ EV_WHEEL, 8            # EV_CODE: i16 steps, positive towards the user (ADR-0469)
+.equ EV_WHEEL, 8            # EV_CODE: i16 steps, positive towards the user (ADR-0468)
 
 // WolfGFX command lists (ADR-0348): one macro per command, for lists in
 // a data section. Colours are 0xAARRGGBB; alpha below 0xff blends.

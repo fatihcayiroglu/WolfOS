@@ -1,5 +1,5 @@
-//! The desktop's USB host (ADR-0468): keyboards, mice, tablets, one disk and
-//! one sound device (ADR-0471) on the xHCI controller's ports or behind USB 2 hubs, which may come and go at any time.
+//! The desktop's USB host (ADR-0474): keyboards, mice, tablets, one disk and
+//! one sound device (ADR-0476) on the xHCI controller's ports or behind USB 2 hubs, which may come and go at any time.
 //!
 //! Everything is polled from the desktop's own loop; no interrupt is used. A
 //! port's device is given time to settle, reset if it needs that, addressed,
@@ -13,7 +13,7 @@
 //! `hid_report` and `usb_storage`, which refuse what does not fit.
 //!
 //! A touchpad that tells of fingers is asked to, and `touchpad` in the model
-//! makes out what they mean (ADR-0472).
+//! makes out what they mean (ADR-0477).
 //!
 //! Not here: SuperSpeed hubs, and more than a device's first interface, but
 //! for sound, whose interfaces are one function.
@@ -181,7 +181,7 @@ enum Port {
 enum Kind {
     Keyboard { diff: BootDiff, repeat: Repeat },
     Pointer { layout: PointerLayout, buttons: u8 },
-    /// Fingers, followed (ADR-0472).
+    /// Fingers, followed (ADR-0477).
     Touchpad { layout: touchpad::Layout, touches: Touches, pad: Touchpad },
     Hub { number: usize },
     Disk { blocks: u64, input: Pipe, output: Pipe, tag: u32 },
@@ -1551,7 +1551,7 @@ pub(crate) fn points() -> bool {
 }
 
 /// The sound device that is plugged in, if one is, for the desktop's mixer
-/// (ADR-0471).
+/// (ADR-0476).
 pub(crate) struct Sound;
 
 impl audio_service::Backend for Sound {

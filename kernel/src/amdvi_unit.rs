@@ -1,4 +1,4 @@
-//! What every session behind an AMD-Vi unit shares (ADR-0399, ADR-0470): its
+//! What every session behind an AMD-Vi unit shares (ADR-0399, ADR-0475): its
 //! registers as they were found, and giving them back.
 
 use crate::iommu_backend::{

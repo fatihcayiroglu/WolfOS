@@ -1,4 +1,4 @@
-//! Several sound devices as one (ADR-0471).
+//! Several sound devices as one (ADR-0476).
 //!
 //! The mixer knows a single device. Behind it, the first one that is there
 //! plays and the first one with a microphone records: one plugged in takes

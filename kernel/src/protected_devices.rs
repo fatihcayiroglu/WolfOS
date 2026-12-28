@@ -1,7 +1,7 @@
-//! WolfDesktop with a USB controller (ADR-0468), a disk, an Ethernet
+//! WolfDesktop with a USB controller (ADR-0474), a disk, an Ethernet
 //! controller and a sound device at once, each behind Intel VT-d or AMD-Vi
-//! (ADR-0470) in a domain of its own (ADR-0435). This is how a normal boot
-//! ends (ADR-0467). A machine that is not one of those the drivers were tried
+//! (ADR-0475) in a domain of its own (ADR-0435). This is how a normal boot
+//! ends (ADR-0473). A machine that is not one of those the drivers were tried
 //! on, or has no such unit, keeps every device as the firmware left it.
 //!
 //! `vtd_driver_proof` runs one driver behind the unit. Here every bus master
@@ -626,7 +626,7 @@ impl Host<'_> {
     }
 
     /// `desktop` with the sound device behind its mixer, and with the USB one
-    /// before it for as long as one is plugged in (ADR-0471).
+    /// before it for as long as one is plugged in (ADR-0476).
     fn with_sound(&self, desktop: impl FnOnce(&mut dyn audio_service::Backend) -> Outcome) {
         let mut desktop = Some(desktop);
         let mut enabled = false;

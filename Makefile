@@ -517,7 +517,7 @@ wolfgpu-ati-smoke:
 	python3 scripts/qemu_wolfgpu_ati_smoke.py $(OUT)/wolfos-normal.iso
 
 # A normal boot's own disk, network and sound behind VT-d, and machines
-# whose devices it leaves alone (ADR-0467).
+# whose devices it leaves alone (ADR-0473).
 .PHONY: desktop-devices-smoke
 desktop-devices-smoke:
 	$(MAKE) iso FLAVOR=normal

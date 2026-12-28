@@ -4536,7 +4536,7 @@ pub mod desk {
         }
 
         /// Turn the wheel by `steps`, positive towards the user: the window
-        /// under the pointer moves, whichever the keyboard is on (ADR-0469).
+        /// under the pointer moves, whichever the keyboard is on (ADR-0468).
         #[inline(never)]
         pub fn wheel(&mut self, steps: i32, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             let turned = self.router.handle(&mut self.desktop, Event::Wheel { dy: steps })?;

@@ -771,10 +771,10 @@ mod input_event;
 mod xhci_device;
 #[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod usb_storage;
-// USB sound, for the proof's driver and the desktop's (ADR-0471).
+// USB sound, for the proof's driver and the desktop's (ADR-0476).
 #[cfg(any(feature = "usb-audio-smoke", protected_desktop))]
 mod usb_audio_stream;
-// The desktop's own USB host: keyboards, pointers and a disk (ADR-0468).
+// The desktop's own USB host: keyboards, pointers and a disk (ADR-0474).
 #[cfg(protected_desktop)]
 mod usb_host;
 #[cfg(feature = "xhci-smoke")]

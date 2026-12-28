@@ -1,6 +1,6 @@
-# ADR-0471: USB sound on the desktop
+# ADR-0476: USB sound on the desktop
 
-Status: accepted. Extends ADR-0426 and ADR-0468.
+Status: accepted. Extends ADR-0426 and ADR-0474.
 
 ## Context
 
@@ -29,7 +29,7 @@ chosen when it started.
 - **Consent is a program's, not a device's.** Moving to another microphone
   asks for nothing new, and nothing recorded stays in the old one's memory.
 - **A failure is the device's.** It is reset and tried again like any other
-  USB device (ADR-0468) while the sound goes on elsewhere.
+  USB device (ADR-0474) while the sound goes on elsewhere.
 - A control request that a device refuses in its status stage halts endpoint 0
   too; the host now lets it go on in that case as well.
 

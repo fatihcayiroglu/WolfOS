@@ -1,5 +1,5 @@
 //! The remapping units the desktop's devices can stand behind: Intel VT-d
-//! (ADR-0435) and AMD-Vi (ADR-0470). `protected_devices` attaches, probes and
+//! (ADR-0435) and AMD-Vi (ADR-0475). `protected_devices` attaches, probes and
 //! detaches devices through `Remapper` and never asks which one it is.
 //!
 //! Each unit starts with nothing attached: every DMA and, but for what the

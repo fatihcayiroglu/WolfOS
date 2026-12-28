@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A normal boot's own disk, network and sound (ADR-0467): the ISO everybody
+"""A normal boot's own disk, network and sound (ADR-0473): the ISO everybody
 starts, on machines whose devices it may use and on some where it may not.
 
 1. Behind VT-d with an NVMe disk, an 82574L and an HDA controller: the blank
@@ -7,7 +7,7 @@ starts, on machines whose devices it may use and on some where it may not.
    recorded onto it; then the machine is powered off.
 2. The same image on a SATA disk beside the network: the files are there; then
    the machine is restarted. Both times every device is let go first.
-3. The machine of boot 1 with an AMD-Vi unit (ADR-0470): the files are there
+3. The machine of boot 1 with an AMD-Vi unit (ADR-0475): the files are there
    again, the recording is played and the machine is powered off.
 4. The machine of boot 1 without a remapping unit, with firmware tables of
    another maker, and with a PCI bridge: no device is touched.

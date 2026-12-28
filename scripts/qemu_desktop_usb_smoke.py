@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""USB keyboards, pointers and a disk on a normal boot (ADR-0468): the ISO
+"""USB keyboards, pointers and a disk on a normal boot (ADR-0474): the ISO
 everybody starts, with an xHCI controller behind VT-d.
 
 1. A keyboard, a mouse and a blank stick: typed at, a key held, clicked and

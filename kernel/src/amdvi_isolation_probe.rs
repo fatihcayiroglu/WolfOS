@@ -1,5 +1,5 @@
 //! Read live AMD-Vi state for one PCI function and turn it into the driver
-//! binding gate's isolation evidence (ADR-0470), as `vtd_isolation_probe`
+//! binding gate's isolation evidence (ADR-0475), as `vtd_isolation_probe`
 //! does for VT-d: only the caller's own device-table pages are read, and an
 //! entry that cannot be read or that lets a device through in a way this
 //! kernel never writes counts as a possible sharer.

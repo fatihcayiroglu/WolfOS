@@ -23,7 +23,7 @@
 //! | 14 | events dropped so far, at most 255 (every kind) | | | | | |
 //! | 15 | events still waiting after this one, at most 255 (every kind) | | | | | |
 //!
-//! WHEEL (8, ADR-0469) has the pointer's place and the buttons held as
+//! WHEEL (8, ADR-0468) has the pointer's place and the buttons held as
 //! POINTER has them, and in bytes 2-3 how many steps the wheel was turned,
 //! i16, positive towards the user. It goes to the window under the pointer.
 //!

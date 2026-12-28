@@ -1,5 +1,5 @@
 //! What a USB Audio Class device plays and records, whichever xHCI driver
-//! serves it: the class proof (ADR-0426) or the desktop's host (ADR-0471).
+//! serves it: the class proof (ADR-0426) or the desktop's host (ADR-0476).
 //!
 //! Isochronous transfers run ahead of the bus: about 32 ms of playback
 //! packets are always queued, silence when nobody plays, and as many

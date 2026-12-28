@@ -1,4 +1,4 @@
-# ADR-0472: Touchpads and gestures
+# ADR-0477: Touchpads and gestures
 
 Status: accepted.
 
