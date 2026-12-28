@@ -17,6 +17,8 @@ const _: () = assert!(BLOCK == write_behind::BLOCK);
 
 /// What may wait for the disk: 4 MiB, the largest file.
 const WAITING: usize = 8192;
+/// Pages kept of what was read: 1 MiB.
+const KEPT: usize = 256;
 /// How long a flush is waited for, in ticks. Well within what a sound or the
 /// eye bridges, and longer than most disks take.
 const PATIENCE: u64 = 2;
@@ -26,7 +28,7 @@ const LOOKS: u32 = 2000;
 struct State {
     /// Set only while the driver is lent.
     drive: Option<*mut dyn Drive>,
-    queue: Behind<WAITING>,
+    queue: Behind<WAITING, KEPT>,
     said: bool,
     shown: bool,
 }
@@ -35,7 +37,7 @@ static mut STATE: State = State { drive: None, queue: Behind::NEW, said: false, 
 
 /// Boot CPU only, and never from inside a wait for the disk: `waiting` serves
 /// audio calls, none of which comes here.
-fn state<R>(what: impl FnOnce(&mut Behind<WAITING>, &mut dyn Drive) -> R) -> Option<R> {
+fn state<R>(what: impl FnOnce(&mut Behind<WAITING, KEPT>, &mut dyn Drive) -> R) -> Option<R> {
     // SAFETY: as above, so this is the only reference.
     let state = unsafe { &mut *(&raw mut STATE) };
     // SAFETY: whoever lent the driver does not use it while this is set.
@@ -70,7 +72,12 @@ impl Disk for Lent {
         state(|queue, drive| queue.flush(drive, || user_app::ticks() < until)).and_then(Result::ok).ok_or(IoError)
     }
     fn settle(&mut self) -> Result<(), IoError> {
-        state(|queue, drive| queue.settle(drive)).and_then(Result::ok).ok_or(IoError)
+        // Whoever asks wants to know what the disk itself has.
+        state(|queue, drive| {
+            let settled = queue.settle(drive);
+            queue.forget();
+            settled
+        }).and_then(Result::ok).ok_or(IoError)
     }
 }
 

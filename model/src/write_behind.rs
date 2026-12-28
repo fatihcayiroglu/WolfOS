@@ -11,6 +11,9 @@
 //! queue is carried out by `step`. What was promised can't be taken back, so
 //! a refused write is then tried again, and one that stays refused ends all
 //! writing: what follows it would name blocks that are not there.
+//!
+//! What was read is kept, a page of neighbours at a time (ADR-0472), since
+//! WolfFS asks for one block after the other.
 
 /// The size of a block.
 pub const BLOCK: usize = 512;
@@ -34,8 +37,8 @@ pub enum Failure {
 /// One disk through its driver, a command at a time.
 pub trait Drive {
     fn blocks(&self) -> u64;
-    /// Read one block and wait for it. No command is under way.
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure>;
+    /// Read 1 to `most` whole blocks and wait for them. No command is under way.
+    fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure>;
     /// Start writing 1 to `RUN` whole blocks at `lba`, which are on the disk.
     /// Their bytes are the driver's own once this returns.
     fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure>;
@@ -43,7 +46,7 @@ pub trait Drive {
     fn start_flush(&mut self) -> Result<(), Failure>;
     /// How the command under way ended, or `None` while it has not.
     fn finished(&mut self) -> Option<Result<(), Failure>>;
-    /// The most blocks it takes in one `start_write`.
+    /// The most blocks it moves in one command.
     fn most(&self) -> usize {
         RUN
     }
@@ -65,8 +68,43 @@ pub struct Counts {
     pub deepest: usize,
 }
 
-/// The queue in front of one disk. All zeros when new.
-pub struct Behind<const N: usize> {
+/// Blocks as the disk has them, or will once the queue is carried out.
+struct Kept<const PAGES: usize> {
+    /// Which page of the disk each holds, and which of its blocks.
+    page: [u64; PAGES],
+    whole: [u8; PAGES],
+    data: [[u8; RUN * BLOCK]; PAGES],
+}
+
+impl<const PAGES: usize> Kept<PAGES> {
+    /// Where `lba` is kept if it is: the slot of its page, and its place there.
+    const fn place(lba: u64) -> (u64, usize, usize) {
+        let page = lba / RUN as u64;
+        (page, (page % PAGES as u64) as usize, (lba % RUN as u64) as usize)
+    }
+
+    fn has(&self, lba: u64) -> Option<&[u8]> {
+        let (page, slot, at) = Self::place(lba);
+        (self.page[slot] == page && self.whole[slot] & 1 << at != 0).then(|| &self.data[slot][at * BLOCK..][..BLOCK])
+    }
+
+    /// Follow a write to a block that is kept.
+    fn follow(&mut self, lba: u64, block: &[u8]) {
+        let (page, slot, at) = Self::place(lba);
+        if self.page[slot] == page && self.whole[slot] & 1 << at != 0 {
+            self.data[slot][at * BLOCK..][..BLOCK].copy_from_slice(block);
+        }
+    }
+
+    fn forget(&mut self) {
+        self.whole = [0; PAGES];
+    }
+}
+
+/// The queue of `N` in front of one disk, and `PAGES` kept of what was read.
+/// All zeros when new.
+pub struct Behind<const N: usize, const PAGES: usize> {
+    kept: Kept<PAGES>,
     lba: [u64; N],
     data: [[u8; BLOCK]; N],
     first: usize,
@@ -85,8 +123,9 @@ pub struct Behind<const N: usize> {
     counts: Counts,
 }
 
-impl<const N: usize> Behind<N> {
+impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     pub const NEW: Self = Self {
+        kept: Kept { page: [0; PAGES], whole: [0; PAGES], data: [[0; RUN * BLOCK]; PAGES] },
         lba: [0; N],
         data: [[0; BLOCK]; N],
         first: 0,
@@ -163,6 +202,7 @@ impl<const N: usize> Behind<N> {
                 if self.promised == 0 {
                     // All there is belongs to who is about to be told.
                     (self.len, self.tries, self.dropped) = (0, 0, true);
+                    self.kept.forget();
                 } else if self.tries >= TRIES {
                     self.end(Failure::Refused);
                 }
@@ -208,6 +248,11 @@ impl<const N: usize> Behind<N> {
         before > 0
     }
 
+    /// Read from the disk itself from now on.
+    pub fn forget(&mut self) {
+        self.kept.forget();
+    }
+
     /// Everything still waiting is carried out, or writing has ended.
     pub fn settle(&mut self, drive: &mut dyn Drive) -> Result<(), &'static str> {
         while self.busy() {
@@ -226,6 +271,10 @@ impl<const N: usize> Behind<N> {
             block.copy_from_slice(&self.data[self.at(index)]);
             return Ok(());
         }
+        if let Some(kept) = self.kept.has(lba) {
+            block.copy_from_slice(kept);
+            return Ok(());
+        }
         // One command at a time: the one under way goes first, not the queue.
         while self.under_way > 0 {
             self.look(drive);
@@ -233,6 +282,27 @@ impl<const N: usize> Behind<N> {
         }
         if self.lost {
             return Err(());
+        }
+        // Its whole page, unless blocks of it wait to be written: the disk has
+        // older ones. Neither may a bad neighbour cost the block its reading.
+        let (page, slot, at) = Kept::<PAGES>::place(lba);
+        let first = page * RUN as u64;
+        let waits = |lba: u64| (first..first + RUN as u64).contains(&lba);
+        if drive.most() >= RUN && first + RUN as u64 <= drive.blocks() && !(0..self.len).any(|index| waits(self.lba[self.at(index)])) {
+            self.kept.whole[slot] = 0;
+            match drive.read(first, &mut self.kept.data[slot]) {
+                Ok(()) => {
+                    self.counts.reads += 1;
+                    (self.kept.page[slot], self.kept.whole[slot]) = (page, u8::MAX);
+                    block.copy_from_slice(&self.kept.data[slot][at * BLOCK..][..BLOCK]);
+                    return Ok(());
+                }
+                Err(Failure::Refused) => self.counts.refused += 1,
+                Err(broken) => {
+                    self.end(broken);
+                    return Err(());
+                }
+            }
         }
         match drive.read(lba, block) {
             Ok(()) => {
@@ -269,6 +339,7 @@ impl<const N: usize> Behind<N> {
             return Err(());
         }
         self.room(drive)?;
+        self.kept.follow(lba, block);
         self.add(lba, Some(block));
         Ok(())
     }
@@ -306,11 +377,13 @@ mod tests {
         bad: u64,
         refusals: usize,
         broken: bool,
+        read: usize,
+        unreadable: u64,
     }
 
     impl Disk {
         fn new(slow: usize) -> Self {
-            Self { blocks: std::vec![[0; BLOCK]; 64], said: Vec::new(), under_way: None, slow, left: 0, bad: FLUSH - 1, refusals: 0, broken: false }
+            Self { blocks: std::vec![[0; BLOCK]; 64], said: Vec::new(), under_way: None, slow, left: 0, bad: FLUSH - 1, refusals: 0, broken: false, read: 0, unreadable: FLUSH }
         }
         fn start(&mut self, lba: u64, data: &[u8]) -> Result<(), Failure> {
             assert!(self.under_way.is_none(), "one command at a time");
@@ -326,8 +399,12 @@ mod tests {
         }
         fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
             assert!(self.under_way.is_none(), "one command at a time");
-            block.copy_from_slice(&self.blocks[lba as usize]);
-            Ok(())
+            self.read += 1;
+            for (block, own) in block.chunks_mut(BLOCK).zip(&self.blocks[lba as usize..]) {
+                block.copy_from_slice(own);
+            }
+            let count = (block.len() / BLOCK) as u64;
+            if (lba..lba + count).contains(&self.unreadable) { Err(Failure::Refused) } else { Ok(()) }
         }
         fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
             self.start(lba, blocks)
@@ -357,7 +434,7 @@ mod tests {
         }
     }
 
-    fn save(queue: &mut Behind<16>, disk: &mut Disk, lbas: &[u64], with: u8, looks: usize) -> Result<(), ()> {
+    fn save(queue: &mut Behind<16, 4>, disk: &mut Disk, lbas: &[u64], with: u8, looks: usize) -> Result<(), ()> {
         for &lba in lbas {
             queue.write(disk, lba, &[with; BLOCK])?;
         }
@@ -370,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_quick_disk_is_waited_for_and_its_blocks_go_together() {
-        let (mut queue, mut disk) = (Behind::<16>::NEW, Disk::new(1));
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(1));
         assert_eq!(save(&mut queue, &mut disk, &[4, 5, 6, 9, 10], 7, 100), Ok(()));
         assert!(!queue.busy());
         assert_eq!(disk.said, [(4, 3), (9, 2), (FLUSH, 0)]);
@@ -384,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_slow_disk_gets_everything_later_in_order_and_reads_see_the_newest() {
-        let (mut queue, mut disk) = (Behind::<16>::NEW, Disk::new(50));
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(50));
         assert_eq!(save(&mut queue, &mut disk, &[4, 5], 1, 3), Ok(()));
         assert_eq!(save(&mut queue, &mut disk, &[5, 4], 2, 3), Ok(()));
         assert!(queue.busy() && disk.said.is_empty());
@@ -402,7 +479,7 @@ mod tests {
 
     #[test]
     fn a_full_queue_waits_for_room_only() {
-        let (mut queue, mut disk) = (Behind::<16>::NEW, Disk::new(5));
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(5));
         for round in 0..5 {
             assert_eq!(save(&mut queue, &mut disk, &[1, 3, 5, 7, 9, 11, 13], round, 0), Ok(()));
         }
@@ -415,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_refusal_before_a_promise_fails_that_save_alone() {
-        let (mut queue, mut disk) = (Behind::<16>::NEW, Disk::new(1));
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(1));
         (disk.bad, disk.refusals) = (5, 1);
         assert_eq!(save(&mut queue, &mut disk, &[4, 5, 20], 1, 100), Err(()));
         assert!(!queue.busy() && disk.said.is_empty());
@@ -432,7 +509,7 @@ mod tests {
 
     #[test]
     fn a_refusal_after_a_promise_is_tried_again_and_then_ends_writing() {
-        let (mut queue, mut disk) = (Behind::<16>::NEW, Disk::new(9));
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(9));
         (disk.bad, disk.refusals) = (5, 3);
         assert_eq!(save(&mut queue, &mut disk, &[5], 1, 2), Ok(()));
         assert_eq!(queue.settle(&mut disk), Ok(()));
@@ -453,7 +530,7 @@ mod tests {
 
     #[test]
     fn a_lost_controller_is_asked_nothing_again() {
-        let (mut queue, mut disk) = (Behind::<16>::NEW, Disk::new(2));
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(2));
         disk.broken = true;
         assert_eq!(save(&mut queue, &mut disk, &[5], 1, 1), Ok(()));
         assert_eq!(queue.settle(&mut disk), Err("gone"));
@@ -464,8 +541,49 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_are_read_together_and_follow_every_write() {
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(50));
+        for (lba, block) in disk.blocks.iter_mut().enumerate() {
+            block.fill(lba as u8);
+        }
+        let mut block = [0; BLOCK];
+        let mut read = |queue: &mut Behind<16, 4>, disk: &mut Disk, lba| queue.read(disk, lba, &mut block).map(|()| block[0]);
+        for lba in 8..24 {
+            assert_eq!(read(&mut queue, &mut disk, lba), Ok(lba as u8));
+        }
+        assert_eq!((disk.read, queue.counts().reads), (2, 2));
+        // A kept block follows its write, while it waits and after.
+        assert_eq!(save(&mut queue, &mut disk, &[9, 33], 99, 2), Ok(()));
+        assert_eq!((read(&mut queue, &mut disk, 9), read(&mut queue, &mut disk, 10)), (Ok(99), Ok(10)));
+        // A page with blocks that wait is not kept as the disk still has it.
+        assert_eq!(read(&mut queue, &mut disk, 34), Ok(34));
+        assert_eq!(queue.settle(&mut disk), Ok(()));
+        assert_eq!((read(&mut queue, &mut disk, 33), read(&mut queue, &mut disk, 9)), (Ok(99), Ok(99)));
+        // The medium itself, once asked for.
+        disk.blocks[10] = [77; BLOCK];
+        assert_eq!(read(&mut queue, &mut disk, 10), Ok(10));
+        queue.forget();
+        assert_eq!(read(&mut queue, &mut disk, 10), Ok(77));
+        // A block that can't be read is refused alone.
+        disk.unreadable = 41;
+        assert_eq!([40, 41, 42].map(|lba| read(&mut queue, &mut disk, lba)), [Ok(40), Err(()), Ok(42)]);
+        assert_eq!(queue.ended(), None);
+    }
+
+    #[test]
+    fn what_was_refused_is_not_read_back() {
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(1));
+        let mut block = [9; BLOCK];
+        assert_eq!(queue.read(&mut disk, 5, &mut block), Ok(()));
+        (disk.bad, disk.refusals) = (5, 1);
+        assert_eq!(save(&mut queue, &mut disk, &[5], 1, 100), Err(()));
+        assert_eq!(queue.read(&mut disk, 5, &mut block), Ok(()));
+        assert_eq!(block, [0; BLOCK]);
+    }
+
+    #[test]
     fn what_is_not_on_the_disk_is_refused_without_asking() {
-        let (mut queue, mut disk) = (Behind::<16>::NEW, Disk::new(0));
+        let (mut queue, mut disk) = (Behind::<16, 4>::NEW, Disk::new(0));
         let mut block = [0; BLOCK];
         assert_eq!(queue.read(&mut disk, 64, &mut block), Err(()));
         assert_eq!(queue.write(&mut disk, 64, &block), Err(()));

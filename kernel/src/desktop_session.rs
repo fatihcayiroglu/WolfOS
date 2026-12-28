@@ -901,8 +901,8 @@ mod sounding {
         }
     }
 
-    /// A disk's driver calls this as often as it likes while it waits. If a
-    /// sound is open, programs get a tick of every three, and only their
+    /// A disk's driver calls this as often as it likes while it waits. The
+    /// network's packets are taken and answered (ADR-0472). If a sound is open, programs get a tick of every three, and only their
     /// audio calls are answered: any other might need the disk that is busy,
     /// or the desk, which is waiting for it.
     pub(crate) fn keep() {
@@ -915,7 +915,11 @@ mod sounding {
             return;
         }
         // SAFETY: as above.
-        serve(unsafe { session.as_ref() }, now);
+        let session = unsafe { session.as_ref() };
+        if let Ok(mut services) = session.try_borrow_mut() {
+            services.link.poll();
+        }
+        serve(session, now);
         *served = user_app::ticks();
     }
 

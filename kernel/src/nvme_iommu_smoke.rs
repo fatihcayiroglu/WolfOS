@@ -188,10 +188,10 @@ mod desktop {
         fn blocks(&self) -> u64 {
             self.blocks
         }
-        fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
+        fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure> {
             let buffer = self.frames.dma[DATA_A];
-            self.command(|cid| layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1))?;
-            block.copy_from_slice(&self.frames.page(DATA_A)[..BLOCK]);
+            self.command(|cid| layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, (blocks.len() / BLOCK) as u32))?;
+            blocks.copy_from_slice(&self.frames.page(DATA_A)[..blocks.len()]);
             Ok(())
         }
         fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {

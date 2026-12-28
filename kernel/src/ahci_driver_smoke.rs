@@ -876,10 +876,10 @@ pub(crate) mod translated {
             fn blocks(&self) -> u64 {
                 self.sectors
             }
-            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
-                let outcome = self.port.one(0, layout::ATA_READ_DMA_EXT, lba, 1, Some((DATA_A, 0)));
+            fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure> {
+                let outcome = self.port.one(0, layout::ATA_READ_DMA_EXT, lba, (blocks.len() / BLOCK) as u16, Some((DATA_A, 0)));
                 self.settle(outcome)?;
-                block.copy_from_slice(&self.port.frames.page(DATA_A)[..BLOCK]);
+                blocks.copy_from_slice(&self.port.frames.page(DATA_A)[..blocks.len()]);
                 Ok(())
             }
             fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
