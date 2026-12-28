@@ -18,24 +18,29 @@ const QUEUE: usize = 128;
 const RELEASES: usize = 32;
 
 /// Events in order. Movement joins the movement before it, so it cannot fill
-/// the queue; a queue full all the same loses the newest and counts them.
+/// the queue, but not the one that pressed or let go a button, which happens
+/// where it did; a queue full all the same loses the newest and counts them.
 pub struct Queue {
     events: [Event; QUEUE],
     first: usize,
     len: usize,
     lost: u32,
+    /// The buttons after the last movement and the last place, and whether
+    /// the last event changed them.
+    buttons: [u8; 2],
+    pressed: bool,
 }
 
 impl Queue {
     pub const fn new() -> Self {
-        Self { events: [Event::Key { usage: 0, down: false }; QUEUE], first: 0, len: 0, lost: 0 }
+        Self { events: [Event::Key { usage: 0, down: false }; QUEUE], first: 0, len: 0, lost: 0, buttons: [0; 2], pressed: false }
     }
 
     pub fn push(&mut self, event: Event) {
         if let Some(last) = self.len.checked_sub(1) {
             let last = &mut self.events[(self.first + last) % QUEUE];
             match (last, event) {
-                (Event::Motion { dx, dy, buttons }, Event::Motion { dx: x, dy: y, buttons: now }) if *buttons == now => {
+                (Event::Motion { dx, dy, buttons }, Event::Motion { dx: x, dy: y, buttons: now }) if *buttons == now && !self.pressed => {
                     (*dx, *dy) = (dx.saturating_add(x), dy.saturating_add(y));
                     return;
                 }
@@ -43,7 +48,7 @@ impl Queue {
                     *steps = steps.saturating_add(more);
                     return;
                 }
-                (Event::Place { x, y, buttons }, Event::Place { x: to_x, y: to_y, buttons: now }) if *buttons == now => {
+                (Event::Place { x, y, buttons }, Event::Place { x: to_x, y: to_y, buttons: now }) if *buttons == now && !self.pressed => {
                     (*x, *y) = (to_x, to_y);
                     return;
                 }
@@ -58,6 +63,11 @@ impl Queue {
         }
         self.events[(self.first + self.len) % QUEUE] = event;
         self.len += 1;
+        self.pressed = match event {
+            Event::Motion { buttons, .. } => core::mem::replace(&mut self.buttons[0], buttons) != buttons,
+            Event::Place { buttons, .. } => core::mem::replace(&mut self.buttons[1], buttons) != buttons,
+            _ => false,
+        };
     }
 
     pub fn pop(&mut self) -> Option<Event> {
@@ -155,6 +165,25 @@ mod tests {
             assert_eq!(queue.pop(), Some(want));
         }
         assert_eq!((queue.pop(), queue.lost()), (None, 0));
+    }
+
+    #[test]
+    fn a_button_is_pressed_and_let_go_where_it_was() {
+        let mut queue = Queue::new();
+        let motions = [(5, 0), (5, 0), (0, 1), (3, 1), (4, 1), (0, 0), (2, 0)];
+        for (dx, buttons) in motions {
+            queue.push(Event::Motion { dx, dy: 0, buttons });
+        }
+        for (dx, buttons) in [(10, 0), (0, 1), (7, 1), (0, 0), (2, 0)] {
+            assert_eq!(queue.pop(), Some(Event::Motion { dx, dy: 0, buttons }));
+        }
+        for x in [1, 2, 3] {
+            queue.push(Event::Place { x, y: 0, buttons: 1 });
+        }
+        for x in [1, 3] {
+            assert_eq!(queue.pop(), Some(Event::Place { x, y: 0, buttons: 1 }));
+        }
+        assert_eq!(queue.pop(), None);
     }
 
     #[test]

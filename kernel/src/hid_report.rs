@@ -12,6 +12,10 @@
 //! driver reads under the boot protocol, and how to find and decode the
 //! buttons, X, Y and wheel of a pointer.
 
+#[cfg(any(test, protected_desktop))]
+#[path = "hid_touchpad.rs"]
+pub mod touchpad;
+
 /// The most Input fields one descriptor may describe.
 pub const MAX_FIELDS: usize = 32;
 /// The most usages one main item may list one by one.
@@ -24,6 +28,11 @@ pub const MAX_COLLECTIONS: usize = 8;
 pub const MAX_REPORT_SIZE: u32 = 32;
 /// The longest input report, in bits, the decoder accepts (64 bytes).
 pub const MAX_REPORT_BITS: u32 = 64 * 8;
+/// The longest feature report: a certificate some touchpads carry has 256
+/// bytes. It is only walked past.
+pub const MAX_FEATURE_BITS: u32 = 512 * 8;
+/// The most report IDs of one descriptor.
+pub const MAX_IDS: usize = 16;
 
 pub const PAGE_GENERIC_DESKTOP: u16 = 0x01;
 #[cfg(any(test, feature = "xhci-smoke"))]
@@ -232,6 +241,8 @@ struct Globals {
     report_size: Option<u32>,
     report_count: Option<u32>,
     report_id: u8,
+    #[cfg(any(test, protected_desktop))]
+    span: Span,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -271,21 +282,77 @@ fn usage_value(data: &[u8], page: u16) -> (u16, u16) {
 
 /// Walk `bytes` and return its Input layout.
 pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
-    let mut layout = ReportLayout {
-        fields: [None; MAX_FIELDS],
-        field_count: 0,
-        uses_report_ids: false,
-        input_bits: 0,
-        output_bits: 0,
-        feature_bits: 0,
-        collections: 0,
-        first_application_page: 0,
-        first_application: 0,
-    };
+    let mut fields = [None; MAX_FIELDS];
+    let mut field_count = 0;
+    let totals = walk(bytes, &mut |item| {
+        if item.kind == MainKind::Input {
+            *fields.get_mut(field_count).ok_or(ReportError::TooManyFields)? = Some(*item.field);
+            field_count += 1;
+        }
+        Ok(())
+    })?;
+    if field_count == 0 {
+        return Err(ReportError::NoInput);
+    }
+    Ok(ReportLayout {
+        fields,
+        field_count,
+        uses_report_ids: totals.uses_report_ids,
+        input_bits: totals.input_bits,
+        output_bits: totals.output_bits,
+        feature_bits: totals.feature_bits,
+        collections: totals.collections,
+        first_application_page: totals.first_application_page,
+        first_application: totals.first_application,
+    })
+}
+
+/// How large what a field tells is outside the device: its physical range
+/// in `unit`, times ten to the power of `exponent` (HID 1.11, 6.2.2.7).
+#[cfg(any(test, protected_desktop))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub min: i32,
+    pub max: i32,
+    pub unit: u32,
+    pub exponent: u32,
+}
+
+/// One main item with something in it, as `walk` finds it.
+pub struct Item<'a> {
+    pub kind: MainKind,
+    pub field: &'a Field,
+    #[cfg(any(test, protected_desktop))]
+    pub span: Span,
+    /// The innermost collection: its number, from 1, its page and usage.
+    #[cfg(any(test, protected_desktop))]
+    pub group: (u32, u16, u16),
+}
+
+/// What a descriptor says in all.
+#[derive(Default)]
+pub struct Totals {
+    uses_report_ids: bool,
+    input_bits: u32,
+    output_bits: u32,
+    feature_bits: u32,
+    collections: u32,
+    first_application_page: u16,
+    first_application: u16,
+}
+
+/// Go through all of `bytes`, telling `each` every field in its order.
+pub fn walk(
+    bytes: &[u8],
+    each: &mut dyn FnMut(&Item<'_>) -> Result<(), ReportError>,
+) -> Result<Totals, ReportError> {
+    let mut layout = Totals::default();
     let mut globals = Globals::default();
     let mut stack = [Globals::default(); MAX_STACK];
     let mut depth = 0usize;
     let mut locals = Locals::default();
+    #[cfg(any(test, protected_desktop))]
+    let mut numbers = [0u32; MAX_COLLECTIONS];
     // (page, usage, is_application) of each open collection.
     let mut open = [(0u16, 0u16, false); MAX_COLLECTIONS];
     let mut nesting = 0usize;
@@ -295,7 +362,7 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
     // for the first ID only, which is all the layout totals report.
     let mut cursor = [0u32; 3];
     let mut first_id: Option<u8> = None;
-    let mut cursors_by_id = [(0u8, [0u32; 3]); 8];
+    let mut cursors_by_id = [(0u8, [0u32; 3]); MAX_IDS];
     let mut ids = 0usize;
 
     let mut at = 0usize;
@@ -387,7 +454,7 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
                         .ok_or(ReportError::ReportTooLong)?;
                     let offset = cursors[slot];
                     let end = offset.checked_add(bits).ok_or(ReportError::ReportTooLong)?;
-                    if end > MAX_REPORT_BITS {
+                    if end > if main == MainKind::Feature { MAX_FEATURE_BITS } else { MAX_REPORT_BITS } {
                         return Err(ReportError::ReportTooLong);
                     }
                     cursors[slot] = end;
@@ -401,10 +468,7 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
                             MainKind::Feature => layout.feature_bits = end,
                         }
                     }
-                    if main == MainKind::Input && report_count > 0 {
-                        if layout.field_count == MAX_FIELDS {
-                            return Err(ReportError::TooManyFields);
-                        }
+                    if report_count > 0 {
                         let page = if locals.usages_len > 0 {
                             locals.usage_pages[0]
                         } else if let Some((page, _)) = locals.usage_min {
@@ -418,7 +482,7 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
                             .find(|c| c.2)
                             .map(|c| (c.0, c.1))
                             .unwrap_or((0, 0));
-                        layout.fields[layout.field_count] = Some(Field {
+                        let field = Field {
                             report_id: globals.report_id,
                             bit_offset: offset,
                             size: report_size,
@@ -433,8 +497,17 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
                             logical_max: globals.logical_max,
                             application_page,
                             application,
-                        });
-                        layout.field_count += 1;
+                        };
+                        each(&Item {
+                            kind: main,
+                            field: &field,
+                            #[cfg(any(test, protected_desktop))]
+                            span: globals.span,
+                            #[cfg(any(test, protected_desktop))]
+                            group: nesting.checked_sub(1).map_or((0, 0, 0), |last| {
+                                (numbers[last], open[last].0, open[last].1)
+                            }),
+                        })?;
                     }
                     locals = Locals::default();
                 }
@@ -453,8 +526,12 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
                         layout.first_application = usage;
                     }
                     open[nesting] = (page, usage, application);
-                    nesting += 1;
                     layout.collections += 1;
+                    #[cfg(any(test, protected_desktop))]
+                    {
+                        numbers[nesting] = layout.collections;
+                    }
+                    nesting += 1;
                     locals = Locals::default();
                 }
                 0xc => {
@@ -481,6 +558,15 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
                         value
                     };
                 }
+                #[cfg(any(test, protected_desktop))]
+                0x3 => globals.span.min = signed(data),
+                #[cfg(any(test, protected_desktop))]
+                0x4 => globals.span.max = signed(data),
+                #[cfg(any(test, protected_desktop))]
+                0x5 => globals.span.exponent = unsigned(data),
+                #[cfg(any(test, protected_desktop))]
+                0x6 => globals.span.unit = unsigned(data),
+                #[cfg(not(any(test, protected_desktop)))]
                 0x3 | 0x4 | 0x5 | 0x6 => {} // physical range, unit exponent, unit
                 0x7 => globals.report_size = Some(unsigned(data)),
                 0x8 => {
@@ -534,9 +620,6 @@ pub fn parse(bytes: &[u8]) -> Result<ReportLayout, ReportError> {
     if nesting != 0 {
         return Err(ReportError::UnclosedCollection);
     }
-    if layout.field_count == 0 {
-        return Err(ReportError::NoInput);
-    }
     Ok(layout)
 }
 
@@ -547,21 +630,25 @@ pub fn extract(body: &[u8], field: &Field, index: u32) -> Option<i32> {
     if index >= field.count {
         return None;
     }
-    let start = field.bit_offset + index * field.size;
-    let end = start + field.size;
+    bits(body, field.bit_offset + index * field.size, field.size, field.logical_min < 0)
+}
+
+/// `size` bits of `body` from bit `start` on, with a sign or not.
+pub fn bits(body: &[u8], start: u32, size: u32, sign: bool) -> Option<i32> {
+    let end = start + size;
     if end.div_ceil(8) as usize > body.len() {
         return None;
     }
     let mut value = 0u64;
-    for bit in 0..field.size {
+    for bit in 0..size {
         let at = start + bit;
         let byte = body[(at / 8) as usize];
         if (byte >> (at % 8)) & 1 != 0 {
             value |= 1 << bit;
         }
     }
-    if field.logical_min < 0 && field.size < 64 && value & (1 << (field.size - 1)) != 0 {
-        value |= !0u64 << field.size;
+    if sign && size < 64 && value & (1 << (size - 1)) != 0 {
+        value |= !0u64 << size;
     }
     Some(value as i64 as i32)
 }

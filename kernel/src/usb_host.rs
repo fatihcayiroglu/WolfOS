@@ -12,17 +12,21 @@
 //! unit (ADR-0200). What a device says is parsed by `xhci_device`,
 //! `hid_report` and `usb_storage`, which refuse what does not fit.
 //!
+//! A touchpad that tells of fingers is asked to, and `touchpad` in the model
+//! makes out what they mean (ADR-0472).
+//!
 //! Not here: SuperSpeed hubs, and more than a device's first interface, but
 //! for sound, whose interfaces are one function.
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 
 use wolfos_model::audio_service::{self, Direction, StreamStats};
+use wolfos_model::touchpad::{Frames as Touches, Touchpad};
 use wolfos_model::usb_audio;
 use wolfos_model::usb_input::{self, Queue, Repeat};
 
 use crate::desktop_disk::{BLOCK, Drive, Failure};
-use crate::hid_report::{self, PointerLayout};
+use crate::hid_report::{self, PointerLayout, touchpad};
 use crate::pci::PciAddress;
 use crate::usb_audio_stream::{self as sound, Driver as _, Engine, LANES, Place, Roles};
 use crate::usb_boot_hid::{BootDiff, Outcome};
@@ -177,6 +181,8 @@ enum Port {
 enum Kind {
     Keyboard { diff: BootDiff, repeat: Repeat },
     Pointer { layout: PointerLayout, buttons: u8 },
+    /// Fingers, followed (ADR-0472).
+    Touchpad { layout: touchpad::Layout, touches: Touches, pad: Touchpad },
     Hub { number: usize },
     Disk { blocks: u64, input: Pipe, output: Pipe, tag: u32 },
     /// What it plays and records is the host's `sound`.
@@ -189,6 +195,7 @@ impl Kind {
             Self::Keyboard { .. } => "keyboard",
             Self::Pointer { layout, .. } if layout.absolute => "tablet",
             Self::Pointer { .. } => "mouse",
+            Self::Touchpad { .. } => "touchpad",
             Self::Hub { .. } => "hub",
             Self::Disk { .. } => "disk",
             Self::Sound => "sound",
@@ -699,8 +706,9 @@ impl<'a> Host<'a> {
         self.set_up_reports(index, config, config.endpoint_max_packet, None)?;
         let interface = config.interface_number;
         let bytes = self.ask(index, device::get_report_descriptor(interface, config.report_descriptor_length))?;
-        let parsed = hid_report::parse(bytes).map_err(|error| Why::Device(error.reason()))?;
-        let kind = if (config.interface_subclass, config.interface_protocol)
+        let kind = if let Some(kind) = self.set_up_touchpad(index, config, bytes)? {
+            kind
+        } else if (config.interface_subclass, config.interface_protocol)
             == (device::HID_SUBCLASS_BOOT, device::HID_PROTOCOL_KEYBOARD)
         {
             if usize::from(config.endpoint_max_packet) < device::BOOT_KEYBOARD_REPORT_BYTES {
@@ -711,13 +719,48 @@ impl<'a> Host<'a> {
             self.tell(index, device::hid_set_protocol(interface, true))?;
             Kind::Keyboard { diff: BootDiff::new(), repeat: Repeat::new() }
         } else {
-            let layout = hid_report::pointer_layout(&parsed).ok_or(Why::Device(NO_DRIVER))?;
-            Kind::Pointer { layout, buttons: 0 }
+            Kind::Pointer { layout: pointer_layout(bytes)?, buttons: 0 }
         };
         // Reports only when something changed. A device may refuse it: a
         // mouse need not know the request (HID 1.11, 7.2.4).
         let _ = self.request(index, device::hid_set_idle(interface, 0), 0)?;
         Ok(kind)
+    }
+
+    /// A touchpad that can tell of fingers in reports that its endpoint
+    /// holds is made to. One that refuses stays the mouse it is as well.
+    #[inline(never)]
+    fn set_up_touchpad(&mut self, index: usize, config: &ConfigSummary, descriptor: &[u8]) -> Done<Option<Kind>> {
+        let layout = touchpad::layout(descriptor).map_err(|error| Why::Device(error.reason()))?;
+        let Some(layout) = layout.filter(|layout| layout.bytes() <= usize::from(config.endpoint_max_packet)) else {
+            return Ok(None);
+        };
+        if let Some((id, told, length)) = layout.mode()? {
+            let to = self.told(&told[..length])?;
+            let packet = device::hid_set_feature(config.interface_number, id, length as u16);
+            if self.request(index, packet, to)? != device::CC_SUCCESS {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Kind::Touchpad { layout, touches: Touches::new(), pad: Touchpad::new() }))
+    }
+
+    /// Put `bytes` where a request takes them from.
+    fn told(&self, bytes: &[u8]) -> Done<u64> {
+        let page = self.frames.page(INPUT);
+        page[TOLD_AT..].get_mut(..bytes.len()).ok_or(Why::Device("request_too_long"))?.copy_from_slice(bytes);
+        fence(Ordering::SeqCst);
+        Ok(self.caps.reachable(self.frames.dma[INPUT])? + TOLD_AT as u64)
+    }
+
+    /// Something was typed: what touches a pad now may be a palm.
+    fn typed(&mut self) {
+        let now = self.clock / 8;
+        for device in self.devices.iter_mut().flatten() {
+            if let Some(Kind::Touchpad { pad, .. }) = &mut device.kind {
+                pad.typed(now);
+            }
+        }
     }
 
     /// Put one transfer of `length` bytes on a ring that wraps.
@@ -792,11 +835,14 @@ impl<'a> Host<'a> {
         report[..usize::from(got)].copy_from_slice(&page[REPORT_AT..REPORT_AT + usize::from(got)]);
         let report = &report[..usize::from(got)];
         self.counts.reports += 1;
+        let mut typed = false;
         match &mut device.kind {
             Some(Kind::Keyboard { diff, repeat }) => {
                 let keys = device::parse_boot_keyboard(report)?;
                 if let Outcome::Changes(changes) = diff.feed(keys.modifiers, keys.keys) {
                     for key in changes.as_slice() {
+                        // With a modifier held one still points.
+                        typed |= key.down && key.usage < 0xe0;
                         repeat.key(key.usage, key.down, now);
                         self.input.push(usb_input::Event::Key { usage: key.usage, down: key.down });
                     }
@@ -820,6 +866,12 @@ impl<'a> Host<'a> {
                     self.input.push(usb_input::Event::Wheel { steps: state.wheel.saturating_neg() });
                 }
             }
+            Some(Kind::Touchpad { layout, touches, pad }) => {
+                let Some(report) = layout.read(report) else { return Ok(()) };
+                if let Some(contacts) = touches.report(report.said, report.slots.into_iter().take(report.len)) {
+                    pad.frame(now, contacts, report.pressed, &mut self.input);
+                }
+            }
             Some(Kind::Hub { number }) => {
                 // A bit for each port that changed, the first for the hub.
                 let bits = report.iter().rev().fold(0u64, |bits, &byte| bits << 8 | u64::from(byte));
@@ -829,6 +881,9 @@ impl<'a> Host<'a> {
                 self.look |= (bits >> 1 & ((1 << HUB_PORTS) - 1)) << (PORTS + *number * HUB_PORTS);
             }
             _ => {}
+        }
+        if typed {
+            self.typed();
         }
         Ok(())
     }
@@ -881,6 +936,7 @@ impl<'a> Host<'a> {
                         }
                     }
                 }
+                Some(Kind::Touchpad { mut pad, .. }) => pad.gone(&mut self.input),
                 Some(Kind::Pointer { buttons: 1.., .. }) => {
                     self.input.push(usb_input::Event::Motion { dx: 0, dy: 0, buttons: 0 });
                 }
@@ -1413,8 +1469,7 @@ impl<'a> sound::Driver<'a, FRAMES> for Host<'a> {
             self.caps.reachable(self.frames.dma[heard])?
         } else {
             let told = request.data.get(..length).ok_or(Why::Device("unsupported_control_transfer"))?;
-            self.frames.page(INPUT)[TOLD_AT..TOLD_AT + length].copy_from_slice(told);
-            self.caps.reachable(self.frames.dma[INPUT])? + TOLD_AT as u64
+            self.told(told)?
         };
         match self.request(index, packet, to)? {
             device::CC_SUCCESS if packet.device_to_host() => Ok(Some(&self.frames.page(heard)[..length])),
@@ -1445,6 +1500,14 @@ impl<'a> sound::Driver<'a, FRAMES> for Host<'a> {
 
 const NO_DRIVER: &str = "no_driver";
 
+/// A mouse's or a tablet's reports. In a frame of its own: what is read of a
+/// descriptor on the way is large.
+#[inline(never)]
+fn pointer_layout(descriptor: &[u8]) -> Done<PointerLayout> {
+    let parsed = hid_report::parse(descriptor).map_err(|error| Why::Device(error.reason()))?;
+    hid_report::pointer_layout(&parsed).ok_or(Why::Device(NO_DRIVER))
+}
+
 /// The host while the desktop runs inside `serve`, and whether it is in use
 /// now. Boot CPU only, and no interrupt handler comes here.
 static HOST: AtomicPtr<Host<'static>> = AtomicPtr::new(core::ptr::null_mut());
@@ -1474,10 +1537,15 @@ pub(crate) fn input() -> Option<usb_input::Event> {
     with(|host| host.input.pop()).flatten()
 }
 
+/// Something was typed on another keyboard, a laptop's own perhaps.
+pub(crate) fn typed() {
+    with(|host| host.typed());
+}
+
 /// Whether a USB pointer is there.
 pub(crate) fn points() -> bool {
     with(|host| {
-        host.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Pointer { .. })))
+        host.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Pointer { .. } | Kind::Touchpad { .. })))
     })
     .unwrap_or(false)
 }

@@ -1866,6 +1866,10 @@ fn desktop(
             }
             Input::Key(byte) => {
                 for event in set1.feed(byte).as_slice() {
+                    #[cfg(protected_desktop)]
+                    if event.down && event.usage < 0xe0 {
+                        crate::usb_host::typed();
+                    }
                     if typed((event.usage, event.down), &mut desk, &mut shown, &boot, &packets, &services) {
                         return halt(&mut desk, &services);
                     }

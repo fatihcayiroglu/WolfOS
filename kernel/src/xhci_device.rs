@@ -90,6 +90,8 @@ pub const DESCRIPTOR_HID_REPORT: u8 = 0x22;
 pub const REQUEST_GET_DESCRIPTOR: u8 = 6;
 pub const REQUEST_SET_CONFIGURATION: u8 = 9;
 /// HID class requests (HID 1.11, 7.2).
+#[cfg(any(test, protected_desktop))]
+const HID_SET_REPORT: u8 = 0x09;
 pub const HID_SET_IDLE: u8 = 0x0a;
 pub const HID_SET_PROTOCOL: u8 = 0x0b;
 /// Its control interface has no endpoint, and its streaming interfaces have
@@ -959,6 +961,19 @@ pub fn hid_set_protocol(interface: u8, boot: bool) -> SetupPacket {
         value: u16::from(!boot),
         index: u16::from(interface),
         length: 0,
+    }
+}
+
+/// HID SET_REPORT of feature report `id` (0 where reports have none), with
+/// `length` bytes, its ID the first of them (HID 1.11, 7.2.2).
+#[cfg(any(test, protected_desktop))]
+pub fn hid_set_feature(interface: u8, id: u8, length: u16) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x21,
+        request: HID_SET_REPORT,
+        value: 3 << 8 | u16::from(id),
+        index: u16::from(interface),
+        length,
     }
 }
 

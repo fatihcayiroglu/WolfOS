@@ -530,6 +530,12 @@ desktop-usb-sound-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_usb_sound_smoke.py
 	python3 scripts/qemu_desktop_usb_sound_smoke.py $(OUT)/wolfos-normal.iso
 
+.PHONY: desktop-touchpad-smoke
+desktop-touchpad-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_touchpad_smoke.py
+	python3 scripts/qemu_desktop_touchpad_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: desktop-usb-smoke
 desktop-usb-smoke:
 	$(MAKE) iso FLAVOR=normal
@@ -1795,7 +1801,7 @@ test:
 	$(OUT)/xhci_device_tests
 	rustc --edition=2024 --test kernel/src/usb_storage.rs -o $(OUT)/usb_storage_tests
 	$(OUT)/usb_storage_tests
-	rustc --edition=2024 --test kernel/src/hid_report.rs -o $(OUT)/hid_report_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/hid_report.rs -o $(OUT)/hid_report_tests
 	$(OUT)/hid_report_tests
 	rustc --edition=2024 --test kernel/src/usb_keyboard.rs -o $(OUT)/usb_keyboard_tests
 	$(OUT)/usb_keyboard_tests

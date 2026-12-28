@@ -3200,7 +3200,7 @@ pub mod desk {
 
         /// Alt-Tab: focus and raise the shown application after the
         /// focused one, with Shift the one before it. The window left behind
-        /// hears Alt go up, so it doesn't stay held.
+        /// hears Alt and Shift go up, so they don't stay held.
         fn switch(&mut self, back: bool) -> Result<(), DeskError> {
             let current = self.focused().and_then(app_of);
             let start = current.map_or(APPS.len() - 1, slot);
@@ -3211,14 +3211,14 @@ pub mod desk {
                 return Ok(());
             };
             if let Some(app) = current {
-                for alt in [LEFT_ALT, RIGHT_ALT] {
-                    let up = Delivery::Key { id: app, code: u32::from(alt), down: false };
+                for held in [LEFT_ALT, RIGHT_ALT, LEFT_SHIFT, RIGHT_SHIFT] {
+                    let up = Delivery::Key { id: app, code: u32::from(held), down: false };
                     match app {
                         MONITOR_ID => drop(self.monitor.deliver(up)),
                         SETTINGS_ID => drop(self.settings_window.deliver(up)),
                         FILES_ID => drop(self.files_window.deliver(up)),
                         EDITOR_ID => drop(self.editor_window.deliver(up)),
-                        _ if program(app).is_some() => drop(self.program_keys.key(alt, false)),
+                        _ if program(app).is_some() => drop(self.program_keys.key(held, false)),
                         _ => drop(self.term.deliver(up)),
                     }
                 }
@@ -6277,6 +6277,17 @@ pub mod desk {
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(true));
             desk.key(usage(b'x'), true, facts, &mut b.screen).unwrap();
             assert_eq!(row(&desk, 1), "wolf:~$ x");
+            desk.key(usage(b'x'), false, facts, &mut b.screen).unwrap();
+            // The other way, and Shift doesn't stay held either.
+            for (usage, down) in
+                [(LEFT_ALT, true), (LEFT_SHIFT, true), (TAB, true), (TAB, false), (LEFT_SHIFT, false), (LEFT_ALT, false)]
+            {
+                desk.key(usage, down, facts, &mut b.screen).unwrap();
+            }
+            assert_eq!(desk.focused(), Some(MONITOR_ID));
+            alt_tab(&mut desk, &mut b.screen);
+            desk.key(usage(b'y'), true, facts, &mut b.screen).unwrap();
+            assert_eq!(row(&desk, 1), "wolf:~$ xy");
             // Tab without Alt is the terminal's.
             desk.key(TAB, true, facts, &mut b.screen).unwrap();
             desk.key(TAB, false, facts, &mut b.screen).unwrap();
