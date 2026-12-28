@@ -1,5 +1,11 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-28 (3) — depolama paketi
+
+- PR #694 (`18e38e2`, ADR-0468..0472) P0'da. O bitene kadar yeni depolama commit'leri yalnızca bu yedekte; PR dalına GÖNDERME.
+- **ADR-0473 bitti**: beklemeyen NVMe/AHCI/IDE sürücüleri, 4+4 paralel komut, FUA, denetleyici yeniden başlatma. Model 19/19, QEMU nvme/ahci/slow/protected/install geçti. Tam `make test` paket sonunda.
+- Sıradaki: 0474 bekletmeyen okumalar (`fetch` dosya katmanına), 0475 dürüst kayıt durumu + sync çağrısı + kapatma/çıkarma, 0476 açılıştan sonra otomatik bütünlük denetimi + ölçümler. Sonra PR, P0, uyarı denetimi, merge, main CI.
+
 ## Güncelleme 2026-12-28 (2)
 
 - PR #693 merge edildi (`9b0e6485`); main P0 koşusu 52369567064 izleniyor.
