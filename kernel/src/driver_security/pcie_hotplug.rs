@@ -244,7 +244,7 @@ pub(crate) enum SlotReport {
     Stopped(Fault),
 }
 
-#[cfg(any(wolfos_desktop, feature = "pcie-hotplug-smoke"))]
+#[cfg(all(not(test), any(wolfos_desktop, feature = "pcie-hotplug-smoke")))]
 impl SlotReport {
     /// Its name on the serial line.
     pub(crate) fn label(self) -> &'static str {

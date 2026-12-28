@@ -96,9 +96,15 @@ pub trait Disk {
     /// the medium in any order with other unflushed writes, until `flush`.
     #[cfg(any(test, wolffs_writer))]
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError>;
-    /// Return only once every completed write is on the medium.
+    /// Return only once every completed write is on the medium, or is sure to
+    /// reach it before any later one unless the power goes (ADR-0471).
     #[cfg(any(test, wolffs_writer))]
     fn flush(&mut self) -> Result<(), IoError>;
+    /// Return only once all that was flushed is on the medium.
+    #[cfg(any(test, wolfos_desktop))]
+    fn settle(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2159,6 +2165,8 @@ mod tests {
         volume.write(&mut dev, &mut scratch, "a", &pattern(700, 2)).unwrap();
         // One flush before the superblock, one after it; nothing unflushed.
         assert_eq!(dev.flushes, 2);
+        // No queue between it and the medium: nothing to wait for.
+        assert_eq!((dev.settle(), dev.flushes), (Ok(()), 2));
         assert!(dev.pending.is_empty());
         assert!(dev.writes.iter().all(|lba| !committed.contains(lba)), "{:?}", dev.writes);
         // The superblock is written last, into the other slot.

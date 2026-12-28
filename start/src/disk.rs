@@ -10,6 +10,17 @@ use crate::port;
 
 struct Disk(Ata<LegacyPorts>);
 
+impl Disk {
+    /// Wait for the command under way to end, which the driver bounds.
+    fn ended(&mut self) -> Result<(), IoError> {
+        loop {
+            if let Some(result) = self.0.finished() {
+                return result.map_err(|_| IoError);
+            }
+        }
+    }
+}
+
 impl BlockDevice for Disk {
     fn block_size(&self) -> usize {
         SECTOR
@@ -21,10 +32,12 @@ impl BlockDevice for Disk {
         self.0.read_sector(lba, block).map_err(|_| IoError)
     }
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
-        self.0.write_sector(lba, block).map_err(|_| IoError)
+        self.0.start_write(lba, block).map_err(|_| IoError)?;
+        self.ended()
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        self.0.flush().map_err(|_| IoError)
+        self.0.start_flush().map_err(|_| IoError)?;
+        self.ended()
     }
 }
 

@@ -1583,6 +1583,9 @@ pub mod desk {
             }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
         }
+        fn settle(&mut self) -> Result<(), &'static [u8]> {
+            self.0.settle().map_err(wolf_files::error_name)
+        }
         fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
             let read = self.0.check(&mut |path, why| bad(path, wolf_files::error_name(why))).map_err(wolf_files::error_name)?;
             Ok((read.files, read.bytes, read.bad))

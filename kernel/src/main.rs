@@ -607,7 +607,7 @@ compile_error!("nvme-fault-smoke must be built without the other NVMe, PCI and I
 compile_error!("nvme-amdvi-smoke must be built without the other NVMe, PCI and IOMMU proofs: it owns the NVMe function, its bus mastering and the AMD-Vi unit");
 #[cfg(nvme_translated)]
 mod nvme_iommu_smoke;
-#[cfg(any(nvme_desktop, ahci_desktop))]
+#[cfg(wolfos_desktop)]
 mod desktop_disk;
 // The AHCI AMD-Vi proof owns the AHCI function, its bus mastering and the
 // AMD-Vi unit once the EDU proof has shut the unit down.

@@ -179,6 +179,12 @@ impl Disk for Store<'_> {
             Store::Disk(disk) | Store::System(disk, _) => disk.flush(),
         }
     }
+    fn settle(&mut self) -> Result<(), IoError> {
+        match self {
+            Store::Ram(_) => Ok(()),
+            Store::Disk(disk) | Store::System(disk, _) => disk.settle(),
+        }
+    }
 }
 
 /// Blocks at the start of a disk that must all read as zero before
@@ -806,6 +812,11 @@ impl<'a> Files<'a> {
         }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.copy(&mut self.disk, &mut self.scratch, from, to)
+    }
+
+    /// Wait until every change is on the disk.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        self.disk.settle().map_err(|_| Error::Io)
     }
 
     /// Read every file against its checksum (ADR-0207), giving `bad` the
