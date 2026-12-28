@@ -672,6 +672,12 @@ mod tests {
         let mut setter = Box::new(Typesetter::new());
         // The fonts before the large ones, with their layout tables.
         let end = 700_000;
+        // How long the whole fonts take at the largest size, on this machine
+        // and in this build.
+        assert!(setter.load(FILE) > 0);
+        let began = std::time::Instant::now();
+        lines(&mut setter, &SAMPLE, 400, 80, (1024, 64));
+        let whole = began.elapsed();
         let (mut loaded, mut slowest) = (0, std::time::Duration::ZERO);
         for round in 0..60 {
             let mut file = FILE[..end].to_vec();
@@ -693,8 +699,8 @@ mod tests {
             slowest = slowest.max(began.elapsed());
         }
         assert!(loaded > 200, "{loaded}");
-        println!("slowest: {slowest:?}");
-        assert!(slowest < std::time::Duration::from_secs(5), "{slowest:?}");
+        println!("slowest: {slowest:?}, whole: {whole:?}");
+        assert!(slowest < whole * 20, "{slowest:?} of {whole:?}");
     }
 
     #[test]

@@ -29,7 +29,8 @@ Latin with its supplement and Extended-A, B and E, IPA, Greek Extended, Cyrillic
 Armenian, Georgian, Devanagari, Bengali, Gurmukhi, Gujarati, Tamil, Malayalam,
 Thai, Ethiopic, kana, Bopomofo, Hangul, the CJK radicals, arrows,
 mathematics, Miscellaneous Symbols and others. Damaged fonts are also shaped
-and drawn whole: 60 of them, the slowest page in 0.22 s on the build host.
+and drawn whole: 60 of them, the slowest page in little more than the whole fonts take: a run
+has a budget of looks at its tables, and lists longer than any font has are cut.
 
 Partly covered, with glyphs of all assigned: Greek and Coptic 121 of 135 (no
 Coptic), Hebrew 87 of 88, Arabic 247 of 248, Arabic Extended-A 74 of 95, Oriya

@@ -58,11 +58,12 @@ const fn colours(state: State) -> Colours {
 /// The same in high contrast (ADR-0458): what is shown is also told by an
 /// outline, and the focused one by being the only light one.
 const fn strong(state: State) -> Colours {
-    match state {
-        State::Closed | State::Minimized => Colours { button: 0xff00_0000, text: 0xffaa_aaaa },
-        State::Open => Colours { button: 0xff00_0000, text: 0xffff_ffff },
-        State::Focused => Colours { button: 0xffff_ffff, text: 0xff00_0000 },
-    }
+    let (button, text) = match state {
+        State::Closed | State::Minimized => (0xff00_0000, 0xffaa_aaaa),
+        State::Open => (0xff00_0000, 0xffff_ffff),
+        State::Focused => (0xffff_ffff, 0xff00_0000),
+    };
+    Colours { button, text }
 }
 
 /// The bars' ground and the line along them.

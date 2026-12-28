@@ -5,6 +5,8 @@
 //! Tables come from a font file, so every read may fail; then the lookup does
 //! not apply. Nesting and work are bounded.
 
+use core::cell::Cell;
+
 use crate::font::{Data, Font};
 
 /// Glyphs one run has at most.
@@ -62,11 +64,14 @@ pub struct Run {
     glyphs: [Glyph; MOST],
     count: usize,
     next_lig: u8,
-    /// Glyphs looked at, against tables made to take forever.
+    /// Looks at glyphs and tables, against fonts made to take forever.
     work: u32,
 }
 
-const WORK: u32 = 400_000;
+/// Forty times what the longest word of the HarfBuzz comparison takes.
+const WORK: u32 = 100_000;
+/// The same for one question of what a feature would do.
+const LOOKS: u32 = 2_000;
 
 impl Run {
     pub const fn new() -> Self {
@@ -187,6 +192,17 @@ pub struct Rules {
 
 /// Lookups a table has at most here.
 const LOOKUPS: usize = 512;
+/// The most subtables of a lookup, rules for one glyph and lookups of a
+/// feature that are looked at. The fonts here have 12, 96 and 14: a table that
+/// claims more is damaged, or made to keep the machine busy.
+const SUBTABLES: usize = 512;
+const RULES: usize = 1024;
+const PER_FEATURE: usize = 256;
+
+/// How many of something there are to look at.
+fn up_to(count: u16, most: usize) -> core::ops::Range<usize> {
+    0..usize::from(count).min(most)
+}
 
 /// `GSUB` or `GPOS` of a font.
 #[derive(Clone, Copy)]
@@ -241,13 +257,13 @@ impl<'a> Layout<'a> {
         let list = self.table.table(6).unwrap_or(Data::NONE);
         let count = features.0.u16(4).unwrap_or(0);
         let tag = *tag;
-        (0..usize::from(count)).filter_map(move |n| {
+        up_to(count, PER_FEATURE).filter_map(move |n| {
             let record = 2 + 6 * usize::from(features.0.u16(6 + 2 * n)?);
             if list.0.get(record..record + 4)? != tag {
                 return None;
             }
             let feature = list.table(record + 4)?;
-            Some((0..usize::from(feature.u16(2)?)).filter_map(move |n| feature.u16(4 + 2 * n)))
+            Some(up_to(feature.u16(2)?, PER_FEATURE).filter_map(move |n| feature.u16(4 + 2 * n)))
         }).flatten()
     }
 
@@ -323,11 +339,12 @@ impl<'a> Layout<'a> {
 
     /// Whether a feature would change these glyphs, all of them together.
     pub fn would_change(&self, features: Features<'a>, tag: &[u8; 4], glyphs: &[u16]) -> bool {
+        let looks = &Cell::new(0);
         let one = |lookup: u16| {
             let lookup = self.lookup(lookup)?;
-            for table in subtables(lookup) {
+            for table in subtables(lookup).take_while(|_| spend(looks)) {
                 let (kind, table) = table?;
-                if self.would(kind, table, glyphs) == Some(true) {
+                if self.would(kind, table, glyphs, looks) == Some(true) {
                     return Some(true);
                 }
             }
@@ -336,13 +353,13 @@ impl<'a> Layout<'a> {
         self.lookups(features, tag).any(|lookup| one(lookup).is_some())
     }
 
-    fn would(&self, kind: u16, table: Data<'a>, glyphs: &[u16]) -> Option<bool> {
+    fn would(&self, kind: u16, table: Data<'a>, glyphs: &[u16], looks: &Cell<u32>) -> Option<bool> {
         let first = *glyphs.first()?;
         let rest = &glyphs[1..];
         // Sequences beginning at the glyph: any whose rest is the same.
         let sets = |at: usize, backtrack: bool, value: &dyn Fn(u16, u16) -> bool| {
             let set = table.table(at)?;
-            (0..usize::from(set.u16(0)?)).find(|&n| {
+            up_to(set.u16(0)?, RULES).take_while(|_| spend(looks)).find(|&n| {
                 let same = || {
                     let rule = set.table(2 + 2 * n)?;
                     let mut at = 0;
@@ -360,7 +377,7 @@ impl<'a> Layout<'a> {
             (1..=3, _) => glyphs.len() == 1 && covered(table.table(2)?, first).is_some(),
             (4, 1) => {
                 let set = table.table(6 + 2 * covered(table.table(2)?, first)?)?;
-                (0..usize::from(set.u16(0)?)).any(|n| {
+                up_to(set.u16(0)?, RULES).take_while(|_| spend(looks)).any(|n| {
                     set.table(2 + 2 * n).is_some_and(|lig| {
                         lig.u16(2) == Some(glyphs.len() as u16) && rest.iter().enumerate().all(|(n, &g)| lig.u16(4 + 2 * n) == Some(g))
                     })
@@ -388,6 +405,12 @@ impl<'a> Layout<'a> {
     }
 }
 
+/// Count one more of the looks a question is worth.
+fn spend(looks: &Cell<u32>) -> bool {
+    looks.set(looks.get() + 1);
+    looks.get() <= LOOKS
+}
+
 /// What a lookup does, through an extension if that is what it is.
 fn kind_of(lookup: Data<'_>) -> Option<u16> {
     subtables(lookup).next()?.map(|(kind, _)| kind)
@@ -395,7 +418,7 @@ fn kind_of(lookup: Data<'_>) -> Option<u16> {
 
 fn subtables<'a>(lookup: Data<'a>) -> impl Iterator<Item = Option<(u16, Data<'a>)>> {
     let kind = lookup.u16(0).unwrap_or(0);
-    (0..usize::from(lookup.u16(4).unwrap_or(0))).map(move |n| {
+    up_to(lookup.u16(4).unwrap_or(0), SUBTABLES).map(move |n| {
         let table = lookup.table(6 + 2 * n)?;
         // The two tables number extensions differently; format 1 with a type
         // below them is one.
@@ -478,10 +501,7 @@ impl<'a> Pass<'a, '_> {
         loop {
             at = if forward { at + 1 } else { at.checked_sub(1)? };
             let glyph = *self.run.get(at)?;
-            self.run.work += 1;
-            if self.run.work > WORK {
-                return None;
-            }
+            self.spend()?;
             if self.ignores(&glyph) {
                 continue;
             }
@@ -500,6 +520,7 @@ impl<'a> Pass<'a, '_> {
     /// Apply a lookup at one glyph: where to go on, if it did something.
     fn at(&mut self, lookup: Data<'a>, at: usize) -> Option<usize> {
         for table in subtables(lookup) {
+            self.spend()?;
             let Some((kind, table)) = table else { continue };
             let done = if self.layout.positions { self.position(kind, table, at) } else { self.substitute(kind, table, at) };
             if done.is_some() {
@@ -507,6 +528,12 @@ impl<'a> Pass<'a, '_> {
             }
         }
         None
+    }
+
+    /// Count one more look at a table; None once a run has had its share.
+    fn spend(&mut self) -> Option<()> {
+        self.run.work += 1;
+        (self.run.work <= WORK).then_some(())
     }
 
     fn replace(&mut self, at: usize, glyph: u16) {
@@ -537,7 +564,10 @@ impl<'a> Pass<'a, '_> {
             }
             4 => {
                 let set = table.table(6 + 2 * covered(table.table(2)?, glyph)?)?;
-                (0..usize::from(set.u16(0)?)).find_map(|n| self.ligate(set.table(2 + 2 * n)?, at))
+                up_to(set.u16(0)?, RULES).find_map(|n| {
+                    self.spend()?;
+                    self.ligate(set.table(2 + 2 * n)?, at)
+                })
             }
             5 | 6 => self.context(kind == 6, table, at),
             8 => {
@@ -695,7 +725,8 @@ impl<'a> Pass<'a, '_> {
                 }
                 let set = table.table(sets + 2 + 2 * n)?;
                 let wanted = |list, classes| if format == 1 { Wanted::Glyphs(list) } else { Wanted::Classes(list, classes) };
-                (0..usize::from(set.u16(0)?)).find_map(|n| {
+                up_to(set.u16(0)?, RULES).find_map(|n| {
+                    self.spend()?;
                     let rule = set.table(2 + 2 * n)?;
                     if !chained {
                         let (count, lookups) = (usize::from(rule.u16(0)?), rule.u16(2)?);
