@@ -215,7 +215,7 @@ pub struct Loaded {
 /// The names of `'t` tables, up to `NODES` of them, with `BYTES` and `CELLS`
 /// for what they hold.
 pub struct Vm<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> {
-    tables: [&'t [u8]; TABLES],
+    tables: [Option<&'t [u8]>; TABLES],
     table_count: usize,
     nodes: [Node; NODES],
     node_count: usize,
@@ -234,7 +234,11 @@ pub struct Vm<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> {
     depth: u16,
     steps: u32,
     waited: u64,
-    loaded: Loaded,
+    /// Names the tables gave, definitions left out, and why the first was;
+    /// that means nothing before there is one.
+    named: usize,
+    left_out: u32,
+    first: Error,
     notified: Option<(Id, u8)>,
 }
 
@@ -250,9 +254,9 @@ fn hex(byte: u8) -> Option<u64> {
 }
 
 impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODES, BYTES, CELLS> {
-    /// All zeros but for the tables, which are none. `start` comes next.
+    /// All zeros, so that it takes no room in a program. `start` comes next.
     pub const EMPTY: Self = Self {
-        tables: [&[]; TABLES],
+        tables: [None; TABLES],
         table_count: 0,
         nodes: [Node {
             name: [0; 4], parent: 0, child: 0, next: 0, passing: false, kind: Kind::Scope,
@@ -271,9 +275,16 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
         depth: 0,
         steps: 0,
         waited: 0,
-        loaded: Loaded { names: 0, left_out: 0, first: None },
+        named: 0,
+        left_out: 0,
+        first: Error::Truncated,
         notified: None,
     };
+
+    /// A table that was loaded; none of its bytes otherwise.
+    fn table(&self, table: u8) -> &'t [u8] {
+        self.tables[usize::from(table)].unwrap_or_default()
+    }
 
     // ---- The names every system has -----------------------------------------
 
@@ -300,13 +311,13 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
             return Err(Error::Memory);
         }
         let table = self.table_count;
-        self.tables[table] = code;
+        self.tables[table] = Some(code);
         self.table_count += 1;
         self.begin();
         self.ready = false;
         let done = self.block(host, At { table: table as u8, call: 0, scope: ROOT, at: 0, end: code.len() });
         self.ready = true;
-        self.loaded.names = self.node_count;
+        self.named = self.node_count;
         if let Err(why) = done {
             self.skipped(why);
         }
@@ -314,12 +325,14 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
     }
 
     pub const fn loaded(&self) -> Loaded {
-        self.loaded
+        Loaded { names: self.named, left_out: self.left_out, first: if self.left_out == 0 { None } else { Some(self.first) } }
     }
 
     fn skipped(&mut self, why: Error) {
-        self.loaded.left_out += 1;
-        self.loaded.first = self.loaded.first.or(Some(why));
+        if self.left_out == 0 {
+            self.first = why;
+        }
+        self.left_out = self.left_out.saturating_add(1);
     }
 
     fn begin(&mut self) {
@@ -585,7 +598,7 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
     fn seg(&self, table: u8, path: &Path, index: usize) -> Seg {
         let at = path.at + 4 * index;
         let mut seg = [0; 4];
-        seg.copy_from_slice(&self.tables[table as usize][at..at + 4]);
+        seg.copy_from_slice(&self.table(table)[at..at + 4]);
         seg
     }
 
@@ -623,7 +636,7 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
     }
 
     fn find_path(&self, table: u8, at: u32, scope: Id) -> Done<Id> {
-        let code = *self.tables.get(table as usize).ok_or(Error::NotFound)?;
+        let code = self.tables.get(usize::from(table)).copied().flatten().ok_or(Error::NotFound)?;
         let mut at = At { table, call: 0, scope, at: at as usize, end: code.len() };
         let path = self.path(&mut at)?;
         self.resolve(table, &path, scope)
@@ -652,7 +665,7 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
     // ---- Reading code -------------------------------------------------------------
 
     fn code(&self, at: &At) -> &'t [u8] {
-        self.tables[at.table as usize]
+        self.table(at.table)
     }
 
     fn peek(&self, at: &At) -> Done<u8> {
@@ -1841,7 +1854,7 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
     #[inline(never)]
     fn space(&mut self, host: &mut dyn Host, region: Id) -> Done<(Space, u64, u64)> {
         if let Kind::Later { space, table, at } = self.nodes[region as usize].kind {
-            let (scope, end) = (self.parent(region), self.tables[usize::from(table)].len());
+            let (scope, end) = (self.parent(region), self.table(table).len());
             let mut at = At { table, call: CALLS as u8 - 2, scope, at: at as usize, end };
             let (base, len) = (self.term_integer(host, &mut at)?, self.term_integer(host, &mut at)?);
             self.nodes[region as usize].kind = Kind::Region { space, base, len };

@@ -32,7 +32,6 @@ const REST: u64 = user_app::TICK_HZ as u64;
 const LOW: u8 = 10;
 
 struct State {
-    vm: Tables,
     sensors: Sensors,
     reach: Reach,
     /// The embedded controller in the tables, 0 for none.
@@ -49,8 +48,9 @@ struct State {
 /// What is worth a line of the log when it changes.
 type Told = (Option<(u8, Flow)>, Option<bool>, Option<bool>, Option<i32>, Option<u32>);
 
+/// Large, and by itself because it is all zeros: they are not in the image.
+static mut VM: Tables = Tables::EMPTY;
 static mut STATE: State = State {
-    vm: Tables::EMPTY,
     sensors: Sensors::NEW,
     reach: Reach { entries: &[], hhdm: 0, ports: Ports { power: [0; 4], smi: 0, controller: None }, controller: Controller::NEW, began: (0, 0) },
     controller: 0,
@@ -61,10 +61,10 @@ static mut STATE: State = State {
     any: false,
 };
 
-fn state() -> &'static mut State {
+fn state() -> (&'static mut State, &'static mut Tables) {
     // SAFETY: only the functions below call this, on the boot CPU, outside
     // any interrupt handler and never one from inside another.
-    unsafe { &mut *(&raw mut STATE) }
+    unsafe { (&mut *(&raw mut STATE), &mut *(&raw mut VM)) }
 }
 
 fn cycles() -> u64 {
@@ -265,7 +265,7 @@ impl embedded_controller::Ports for Wires {
 /// clock runs.
 #[inline(never)]
 pub fn start(entries: &'static [&'static Entry], hhdm: u64, info: crate::acpi_layout::RsdpInfo, plan: Option<&acpi_walk::PowerPlan>) {
-    let State { vm, sensors, reach, controller, button, next, any, .. } = state();
+    let (State { sensors, reach, controller, button, next, any, .. }, vm) = state();
     (reach.entries, reach.hhdm, reach.began) = (entries, hhdm, (user_app::ticks(), cycles()));
     // Without a FADT nobody knows which ports are the firmware's.
     let Some(plan) = plan else { return };
@@ -353,7 +353,7 @@ fn find_controller(vm: &mut Tables, reach: &mut Reach) -> u16 {
 /// pressed.
 #[inline(never)]
 pub fn step(now: u64, tell: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> bool {
-    let State { vm, sensors, reach, controller, button, next, told, warned, any } = state();
+    let (State { sensors, reach, controller, button, next, told, warned, any }, vm) = state();
     if now < *next {
         return false;
     }
@@ -420,5 +420,5 @@ fn say(readings: &Readings, charge: Option<Charge>, told: &mut Option<Told>) {
 
 /// What was read last.
 pub fn readings() -> Readings {
-    *state().sensors.readings()
+    *state().0.sensors.readings()
 }
