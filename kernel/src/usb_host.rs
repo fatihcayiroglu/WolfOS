@@ -1967,6 +1967,7 @@ pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static st
 
 /// `desktop` with the controller's devices behind `poll`, `input` and `stick`,
 /// then `probes`. What is plugged in now is there when the desktop starts.
+#[inline(never)]
 pub(crate) fn serve(
     frames: &Frames,
     desktop: impl FnOnce() -> Result<(), &'static str>,
