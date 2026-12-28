@@ -280,6 +280,8 @@ mod desktop_output;
 mod desktop_screens;
 // The first GPU driven for them (ADR-0466).
 #[cfg(wolfos_desktop)]
+mod pci_control;
+#[cfg(wolfos_desktop)]
 mod wolfgpu_ati;
 #[cfg(wolfos_desktop)]
 mod start_medium;

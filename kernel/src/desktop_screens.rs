@@ -30,7 +30,7 @@ use crate::iommu_detect::TableAllocator;
 use crate::pci::{self, PciAddress};
 use crate::terminal_window::desk;
 use crate::wolfgpu_ati::{self, Ati, Slid};
-use crate::{paging, serial};
+use crate::{paging, pci_control, serial};
 
 /// Each screen's pixels, then its registers, in a slot of their own.
 const PIXELS: u64 = 0x0000_4100_0000_0000;
@@ -361,7 +361,7 @@ fn map_ati(
     screen: usize, address: PciAddress, family: ati_2d::Family, (pixels, registers): (u64, u64),
     boot: Option<Frame>, hhdm: u64, entries: &[&Entry],
 ) -> Option<Ati> {
-    if !pci::silence(address) {
+    if !pci_control::silence(address) {
         serial::write_line("WOLFOS_GPU_LEFT reason=bus_master");
         return None;
     }
