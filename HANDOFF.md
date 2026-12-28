@@ -1,5 +1,13 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-28 (2)
+
+- PR #693 merge edildi (`9b0e6485`); main P0 koşusu 52369567064 izleniyor.
+- ADR-0470 WolfDeviceManager bitti (`ff356d5`): host testleri, üç makineli QEMU testi, protected-desktop ve pcie-hotplug testleri geçti; `make test` 0 hata.
+- `658e0905` (Codex, SMBIOS uzunluğu) `90c316e` olarak alındı; regresyon testi geçti.
+- protected-desktop testi işlemci aşırı yüklenince (3 meşgul döngü) hem 2fd75d2'de hem 0470'te `play exit=7` ile kalıyor: eskiden beri olan ana makine açlığı, 0470 kaynaklı değil. Boş makinede geçiyor.
+- **Sürüyor: ADR-0471, arkadan yazma kuyruğu** (WolfFS altında, flush bariyerleri sırasıyla): kayıtlar masaüstünü/ağı bekletmesin.
+
 Güncelleme: 2026-12-28. Bu dosya `backup/vigilant-curie` dalındadır; çalışma
 dalı `claude/vigilant-curie-djd7ef`, main'e giden yol PR'dır.
 
