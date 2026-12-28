@@ -1,4 +1,4 @@
-# ADR-0480: Bluetooth keyboards and mice on the desktop
+# ADR-0484: Bluetooth keyboards and mice on the desktop
 
 Status: accepted.
 

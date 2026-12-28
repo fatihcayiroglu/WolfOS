@@ -868,7 +868,7 @@ pub trait Processes {
     fn sensors(&mut self) -> Readings {
         Readings::default()
     }
-    /// Bluetooth's keyboards and mice (ADR-0480); what there is to say of
+    /// Bluetooth's keyboards and mice (ADR-0484); what there is to say of
     /// it goes to `out`, a line each.
     fn bluetooth(&mut self, _ask: BluetoothAsk, _out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
         Err("there is no Bluetooth adapter")

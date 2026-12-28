@@ -1,5 +1,5 @@
 //! A USB Bluetooth adapter on the desktop, and the keyboards and mice it
-//! reaches (ADR-0480).
+//! reaches (ADR-0484).
 //!
 //! `wolfos_model::bluetooth_devices` decides everything; this moves its
 //! packets and hands what is done with a device to the desktop's input.

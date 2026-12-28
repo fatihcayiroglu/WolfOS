@@ -1344,7 +1344,7 @@ fn facts(boot: &Boot) -> Facts {
     }
 }
 
-/// Do what the user asks of Bluetooth, and say how it is (ADR-0480).
+/// Do what the user asks of Bluetooth, and say how it is (ADR-0484).
 #[cfg(protected_desktop)]
 #[inline(never)]
 fn bluetooth(ask: BluetoothAsk, out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {

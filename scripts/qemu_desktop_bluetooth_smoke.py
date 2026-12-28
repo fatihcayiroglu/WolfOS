@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A Bluetooth keyboard and mouse on a normal boot (ADR-0480): the ISO
+"""A Bluetooth keyboard and mouse on a normal boot (ADR-0484): the ISO
 everybody starts, with an xHCI controller behind VT-d and
 `usbredir_bluetooth_input_device.py` on it.
 

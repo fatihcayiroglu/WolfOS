@@ -15,7 +15,7 @@
 //! A touchpad that tells of fingers is asked to, and `touchpad` in the model
 //! makes out what they mean (ADR-0477).
 //!
-//! A Bluetooth adapter's keyboards and mice are `bluetooth`'s (ADR-0480).
+//! A Bluetooth adapter's keyboards and mice are `bluetooth`'s (ADR-0484).
 //!
 //! Not here: SuperSpeed hubs, and more than a device's first interface, but
 //! for sound, whose interfaces are one function.

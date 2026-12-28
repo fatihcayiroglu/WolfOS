@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A USB Bluetooth controller with a keyboard and a mouse in reach, for the
-desktop (ADR-0480).
+desktop (ADR-0484).
 
 The controller is `usbredir_bluetooth_device`'s, but holds several links and
 encrypts. The devices are HID over GATT ones by the book: they pair by LE
