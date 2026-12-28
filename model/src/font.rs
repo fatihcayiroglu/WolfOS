@@ -590,17 +590,17 @@ pub mod tests {
 
     #[test]
     fn the_fonts_have_the_scripts_they_are_there_for() {
-        assert_eq!(count(FONTS), 22);
-        for n in 0..22 {
+        assert_eq!(count(FONTS), 30);
+        for n in 0..30 {
             let font = Font::new(FONTS, n).unwrap();
             assert_eq!(font.units, 256);
         }
-        for ch in "aéşİΩЖ漢字かな한글ابאבकিঅਅઅஅఅಅഅกລԱა→☺⠿ଅአᎠ∑ℵⅣ".chars() {
+        for ch in "aéşİΩЖ漢字かな한글ابאבकিঅਅઅஅఅಅഅกລԱა→☺⠿ଅአᎠ∑ℵⅣසកကཀܐᠠ😀🫠🇹🧑𝄞𝔸".chars() {
             let font = font_with(ch);
             assert_ne!(font.glyph(ch).unwrap(), 0, "{ch}");
         }
         assert!(Font::new(FONTS, 0).unwrap().glyph('漢').is_none());
-        assert!(Font::new(FONTS, 22).is_none() && Font::new(b"", 0).is_none() && count(b"OTTO0000") == 0);
+        assert!(Font::new(FONTS, 30).is_none() && Font::new(b"", 0).is_none() && count(b"OTTO0000") == 0);
     }
 
     #[test]

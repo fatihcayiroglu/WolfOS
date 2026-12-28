@@ -65,7 +65,7 @@ pub struct Pattern<'a> {
 const POINTS: usize = 120;
 /// Room for [`Glyphs`]: samples, for the most pixels one smoothed pattern
 /// takes; smoothed pixels; and places, for as many patterns.
-pub const SAMPLES: usize = 96 * 160;
+pub const SAMPLES: usize = 2 * 96 * 160;
 pub const POOL: usize = 2 << 20;
 pub const SLOTS: usize = 1024;
 

@@ -21,6 +21,8 @@ pub const SCALES: [u16; 10] = [AUTO, 75, 100, 125, 150, 175, 200, 250, 300, 400]
 /// A mirrored canvas is shown at any scale between these.
 const LEAST_PERCENT: u32 = 8;
 const MOST_PERCENT: u32 = 400;
+/// The largest scale under the magnifier, with text of twice the size.
+const MOST_MAGNIFIED: u32 = 800;
 
 /// Pixels per inch shown at 100%.
 const PLAIN_DENSITY: u32 = 96;
@@ -125,6 +127,18 @@ impl Viewport {
         let shown = |units: u32| (units * percent).div_ceil(100).min(most);
         (percent >= LEAST_PERCENT && canvas.0.min(canvas.1) > 0)
             .then(|| Self { width: shown(canvas.0), height: shown(canvas.1), percent })
+    }
+
+    /// The same screen with everything `zoom` percent as large, or as large
+    /// as it can be drawn: a part of the canvas then.
+    pub fn magnified(self, zoom: u16) -> Self {
+        let percent = (self.percent * u32::from(zoom) / 100).min(MOST_MAGNIFIED.max(self.percent));
+        Self { percent, ..self }
+    }
+
+    /// The same scale on a part of the screen of this many pixels.
+    pub fn part(self, width: u32, height: u32) -> Self {
+        Self { width, height, ..self }
     }
 
     /// The canvas.

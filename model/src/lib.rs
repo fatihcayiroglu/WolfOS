@@ -13,6 +13,7 @@
 
 // Ring-3 processes: ownership, the multi-resident table, the ready queue
 // and the event wait gate built on them.
+pub mod access_tree;
 pub mod bmp;
 pub mod deflate;
 pub mod jpeg;
@@ -58,14 +59,24 @@ pub mod input_method;
 pub mod line_edit;
 pub mod ot_layout;
 pub mod shape;
+pub mod syllables;
 pub mod typeset;
 pub mod unicode_tables;
 pub mod words;
 pub mod unicode_text;
 pub mod display_scale;
 pub mod ease;
+pub mod file_kinds;
+pub mod icons;
+pub mod lens;
+pub mod narrator;
 pub mod screen_modes;
 pub mod screen_setup;
+pub mod speech;
+pub mod speech_english;
+pub mod speech_sounds;
+pub mod speech_turkish;
+pub mod speech_voice;
 
 // VirtIO-GPU wire and completion contracts, and the desktop presentation
 // model with its damage, surface and scene parts.

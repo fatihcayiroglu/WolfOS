@@ -73,6 +73,7 @@ fn packages(path: &std::path::Path) {
 
 fn rust_apps(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfos.rs");
+    println!("cargo:rerun-if-changed=user/sdk/rust/access.rs");
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfshader.rs");
     println!("cargo:rerun-if-changed=user/sdk/rust/heap.rs");
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
