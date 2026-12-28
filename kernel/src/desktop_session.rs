@@ -206,6 +206,8 @@ unsafe fn open_files() -> &'static mut app_files::AppFiles<8, 2, 2048> {
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
 /// Which program started which (ADR-0439).
 static mut CHILDREN: process_calls::Children<{ user_app::MAX * process_calls::PER_PARENT }> = process_calls::Children::new();
+/// Programs that wait until what they saved is on the disk (ADR-0475).
+static mut SYNCS: app_files::Syncs<{ user_app::MAX }> = app_files::Syncs::new();
 /// Who may use audio, and the queues between programs and the device: too
 /// large for the stack. `run` alone borrows them, once.
 static mut AUDIO: audio_service::Service<32> = audio_service::Service::new();
@@ -1049,6 +1051,14 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             }
             continue;
         }
+        if request.number == app_files::SYS_SYNC {
+            // SAFETY: boot CPU only; the desktop alone serves calls.
+            let syncs = unsafe { &mut *(&raw mut SYNCS) };
+            if let Some(value) = syncs.call(request.pid, request.args, (request.since, now), desk.progress()) {
+                let _ = user_app::answer(request.pid, value);
+            }
+            continue;
+        }
         // SAFETY: as above, the boot CPU alone serves calls.
         let files = unsafe { open_files() };
         let mounted = !desk.primary_entry_exists("system");
@@ -1146,6 +1156,8 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                 // Its parent can wait for that now (ADR-0439).
                 // SAFETY: as above.
                 unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
+                // SAFETY: as above.
+                unsafe { (*(&raw mut SYNCS)).ended(p.pid) };
                 desk.process_ended(&info(p))
             }
         };
@@ -1564,12 +1576,16 @@ fn ran(
         if name == "gpu" {
             log_gpu();
         }
+        if desk.leaving() && matches!(name, "halt" | "poweroff" | "reboot") {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_STAYS until=saved\n"));
+        }
     }
     if let Action::Screenshot(shot) = action {
         screenshot(shot, desk, shown);
     }
     if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
         prove(desk);
+        desk.close_files();
     }
     act(action, boot, packets, services)
 }
@@ -1619,6 +1635,23 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
 /// check that gives up on an AP (ADR-0367).
 const HALT_TICKS: u64 = 1000;
 
+/// Say how the files are after WolfOS was cut off, once they have been read,
+/// and go on with that reading (ADR-0476).
+#[inline(never)]
+fn report_check(desk: &mut Desk<'_>) {
+    match desk.check_report() {
+        Some(Ok(read)) => serial::write_fmt(format_args!(
+            "WOLFOS_DISK_CHECK reason=not_closed files={} bytes={} damaged={}\n",
+            read.files, read.bytes, read.bad
+        )),
+        Some(Err(why)) => serial::write_fmt(format_args!("WOLFOS_DISK_CHECK_FAILED reason={why:?}\n")),
+        None => {}
+    }
+    if desk.checking() {
+        crate::desktop_disk::want();
+    }
+}
+
 /// End every program and report it, so nothing runs, and no frame stays
 /// leased, in a halted machine. A program stranded on a lost AP keeps its
 /// frames, as always. Interrupts are off on return.
@@ -1645,6 +1678,7 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     }
     // A call answered above may have opened the device again.
     services.borrow_mut().stop();
+    desk.close_files();
     crate::desktop_disk::settle();
     x86_64::instructions::interrupts::disable();
     serial::write_line("WOLFOS_DESKTOP_HALT");
@@ -1933,6 +1967,7 @@ fn desktop(
                 }
                 watch_devices(&mut watch, now, &mut desk);
                 let done = desk.go_on(|| facts(&boot), &mut shown);
+                report_check(&mut desk);
                 if ran(done, "disk", &boot, &packets, &services, &mut desk, &mut shown) {
                     return halt(&mut desk, &services);
                 }
@@ -1960,16 +1995,11 @@ fn desktop(
                     serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=wheel reason={error}\n"));
                 }
                 match desk.pointer(motion.dx, motion.dy, motion.buttons, &mut held, &mut shown) {
-                    Ok(_) => {
+                    Ok(repaint) => {
                         // Restart or Power off chosen in the launcher.
-                        let (ran, action) = desk.take_action();
-                        if let Some(name) = ran {
-                            serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
-                        }
-                        if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
-                            prove(&mut desk);
-                        }
-                        if act(action, &boot, &packets, &services) {
+                        let (chosen, action) = desk.take_action();
+                        let done = Ok(chosen.is_some().then_some(Outcome { repaint, ran: chosen, action }));
+                        if ran(done, "pointer", &boot, &packets, &services, &mut desk, &mut shown) {
                             return halt(&mut desk, &services);
                         }
                     }

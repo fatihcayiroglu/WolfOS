@@ -96,6 +96,7 @@ pub mod sys {
     pub const RENAME: u64 = 78;
     pub const MAKE_FOLDER: u64 = 79;
     pub const FILE_INFO: u64 = 80;
+    pub const SYNC: u64 = 88;
     pub const WIN_ACCESS: u64 = 81;
     pub const AUDIO_STATUS: u64 = 63;
     pub const AUDIO_OPEN: u64 = 64;
@@ -537,6 +538,13 @@ pub fn file_info(path: &str) -> Result<Info, u64> {
     let mut words = [0u64; 2];
     check(call(sys::FILE_INFO, path.as_ptr() as u64, path.len() as u64, words.as_mut_ptr() as u64))?;
     Ok(Info { size: words[0], folder: words[1] & 1 != 0, own: words[1] & 2 != 0 })
+}
+/// Wait at most `ticks` (0 to 1000, 100 a second) until every file saved before
+/// is on the disk and stays there if the power goes (ADR-0475); saving one only
+/// makes sure that a reader finds the old or the new one. `Err` 11 if it takes
+/// longer, 5 if the disk failed, 19 if files are only in memory.
+pub fn sync(ticks: u64) -> Result<(), u64> {
+    check(call(sys::SYNC, ticks, 0, 0)).map(|_| ())
 }
 
 /// Each entry of a folder: its name and whether it is a folder.

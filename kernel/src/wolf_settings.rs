@@ -269,8 +269,10 @@ pub fn load(text: &[u8]) -> Stored {
 
 /// The window's last row: where the values are kept, or that they could
 /// not be written. `network`: it was what the user decided about it.
-pub const fn stored_note(written: Option<bool>, network: bool) -> &'static [u8] {
+/// `waits`: the disk is still writing it (ADR-0475).
+pub const fn stored_note(written: Option<bool>, network: bool, waits: bool) -> &'static [u8] {
     match written {
+        Some(true) if waits => b" Saving: not on the disk yet.",
         Some(true) if network => b" Saved to WolfFS: network.conf",
         None => b" Kept in WolfFS: settings.conf",
         Some(true) => b" Saved to WolfFS: settings.conf",
@@ -672,9 +674,9 @@ mod tests {
         assert_eq!(load(b""), Stored::default());
         assert_eq!(load(b"layout=dvorak\nspeed=9\nspeed=22\nspeed\n=us\n\xff\xfe"), Stored::default());
         assert_eq!(load(b"speed=2"), Stored { layout: None, speed: Some(2), ..Stored::default() });
-        assert_ne!(stored_note(Some(true), false), stored_note(Some(false), false));
-        assert!(stored_note(Some(true), true).ends_with(wolfos_model::net_policy::FILE.as_bytes()));
-        assert!(stored_note(None, false).ends_with(FILE.as_bytes()));
+        assert_ne!(stored_note(Some(true), false, false), stored_note(Some(false), false, false));
+        assert!(stored_note(Some(true), true, false).ends_with(wolfos_model::net_policy::FILE.as_bytes()));
+        assert!(stored_note(None, false, false).ends_with(FILE.as_bytes()));
     }
 }
 

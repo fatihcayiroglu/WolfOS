@@ -105,6 +105,12 @@ pub trait Disk {
     fn settle(&mut self) -> Result<(), IoError> {
         Ok(())
     }
+    /// How far what was flushed has come (ADR-0475). Nothing ever waits
+    /// where a flush returns only once it is done.
+    #[cfg(any(test, wolfos_desktop))]
+    fn progress(&self) -> Progress {
+        Progress::default()
+    }
     /// Whether every block of `spans` can be read, and `room` blocks written,
     /// without waiting for the medium (ADR-0474). If not they are on their
     /// way: ask again, as the same `who`, until it is true.
@@ -115,7 +121,7 @@ pub trait Disk {
 }
 
 #[cfg(any(test, wolfos_desktop))]
-pub use wolfos_model::write_behind::Spans;
+pub use wolfos_model::write_behind::{Progress, Spans};
 /// Blocks and flushes a transaction writes beside a file's own: the largest
 /// directory, the superblock and a flush after each.
 #[cfg(any(test, wolfos_desktop))]
@@ -172,6 +178,9 @@ pub enum Error {
     /// only (ADR-0303); nothing may change through it.
     #[cfg(any(test, wolffs_writer))]
     ReadOnly,
+    /// The user let go of the disk (ADR-0475).
+    #[cfg(any(test, wolfos_desktop))]
+    Ejected,
 }
 
 /// Runs one extent record holds (ADR-0210).
@@ -587,7 +596,49 @@ struct Super {
     /// The slot is a seal against kernels from before ADR-0440, which read
     /// this bit as part of an impossible length too.
     long: bool,
+    /// The volume was closed after this commit (ADR-0476). Kernels from
+    /// before that skip such a slot by its length, and find the same contents
+    /// in the other one.
+    clean: bool,
 }
+
+/// A look at every file against its checksum, some blocks at a time.
+#[cfg(any(test, wolfos_desktop))]
+pub struct Check {
+    /// The file it is at, as it was when it began with it.
+    index: usize,
+    entry: Option<Entry>,
+    /// How many of its blocks are read, and their checksum.
+    at: usize,
+    crc: u32,
+    pub verified: Verified,
+    /// The first damaged files, and why.
+    pub bad: [Option<(Entry, Error)>; 8],
+}
+
+#[cfg(any(test, wolfos_desktop))]
+impl Check {
+    pub const fn new() -> Self {
+        Self { index: 0, entry: None, at: 0, crc: 0, verified: Verified { files: 0, bytes: 0, bad: 0 }, bad: [None; 8] }
+    }
+}
+
+/// How `VolumeOf::check` went on.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    /// The next blocks are on their way from the disk.
+    Waits,
+    Went,
+    Done,
+}
+
+/// Blocks one step of a check reads.
+#[cfg(any(test, wolfos_desktop))]
+pub const CHECK_BLOCKS: usize = 128;
+/// Who a check is to `Disk::ready`, which never makes the desktop wait for it.
+#[cfg(any(test, wolfos_desktop))]
+pub const BY_CHECK: u64 = u64::MAX - 2;
 
 /// The directory-length word's bit that marks a volume with directories.
 const TREE: u32 = 1 << 31;
@@ -596,6 +647,8 @@ const TREE: u32 = 1 << 31;
 const WIDE: u32 = 1 << 30;
 /// The bit that seals it against those that read at most `MIDDLE_FILES`.
 const LONG: u32 = 1 << 29;
+/// The bit of a volume that was closed.
+const CLEAN: u32 = 1 << 28;
 
 impl Super {
     #[cfg(any(test, wolffs_writer))]
@@ -607,7 +660,8 @@ impl Super {
         let extra = (self.directory_blocks - 1) as u32
             | if self.tree { TREE } else { 0 }
             | if self.wide { WIDE } else { 0 }
-            | if self.long { LONG } else { 0 };
+            | if self.long { LONG } else { 0 }
+            | if self.clean { CLEAN } else { 0 };
         out[20..24].copy_from_slice(&extra.to_le_bytes());
         out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
         out[32..40].copy_from_slice(&self.directory.to_le_bytes());
@@ -637,12 +691,13 @@ impl Super {
             block_size: u32_at(bytes, 16),
             blocks: u64_at(bytes, 24),
             directory: u64_at(bytes, 32),
-            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG)) + 1,
+            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN)) + 1,
             directory_crc: u32_at(bytes, 40),
             files: u32_at(bytes, 44),
             tree: u32_at(bytes, 20) & TREE != 0,
             wide: u32_at(bytes, 20) & WIDE != 0,
             long: u32_at(bytes, 20) & LONG != 0,
+            clean: u32_at(bytes, 20) & CLEAN != 0,
         };
         let fits = found.block_size as usize == block_size
             && found.blocks >= SLOTS + 1
@@ -698,6 +753,8 @@ pub struct VolumeOf<const FILES: usize> {
     /// The committed superblock carries `LONG`.
     #[cfg(any(test, wolffs_writer))]
     long: bool,
+    #[cfg(any(test, wolfos_desktop))]
+    clean: bool,
     stale: bool,
     /// Mounted from the older slot (ADR-0303): every change is refused.
     #[cfg(any(test, wolffs_writer))]
@@ -899,6 +956,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         tree: false,
         wide: false,
         long: false,
+        clean: false,
     }
     .encode(scratch);
     dev.write(0, scratch)?;
@@ -1009,6 +1067,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
             wide: sb.wide,
             #[cfg(any(test, wolffs_writer))]
             long: sb.long,
+            #[cfg(any(test, wolfos_desktop))]
+            clean: sb.clean,
             stale: false,
             #[cfg(any(test, wolffs_writer))]
             previous,
@@ -1347,7 +1407,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// would not read, and the check goes on to the next file: one damaged
     /// file must not hide the state of the rest. Nothing is written or
     /// repaired. Only a volume that cannot be checked at all is an `Err`.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
+    #[cfg(any(test, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
     pub fn verify(
         &self,
         dev: &mut impl Disk,
@@ -1379,8 +1439,59 @@ impl<const FILES: usize> VolumeOf<FILES> {
         Ok(verified)
     }
 
+    /// Go on with `check`: read at most `CHECK_BLOCKS` more, and none that
+    /// would have to be waited for (ADR-0476). Files that change meanwhile are
+    /// read again from their start.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn check(&self, dev: &mut impl Disk, scratch: &mut [u8], check: &mut Check) -> Result<Step, Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        let found = (check.index..FILES).find(|&index| self.entries.get(index).file());
+        let Some(index) = found else { return Ok(Step::Done) };
+        let entry = self.entries.get(index);
+        if index != check.index || check.entry != Some(entry) {
+            (check.index, check.entry, check.at, check.crc) = (index, Some(entry), 0, !0);
+        }
+        let blocks = || runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count).skip(check.at).take(CHECK_BLOCKS);
+        if !dev.ready(BY_CHECK, 0, &|each| blocks().for_each(|lba| each(lba, 1))) {
+            return Ok(Step::Waits);
+        }
+        let (mut crc, mut at, mut why) = (check.crc, check.at, None);
+        for lba in blocks() {
+            if dev.read(lba, scratch).is_err() {
+                why = Some(Error::Io);
+                break;
+            }
+            let left = entry.size.saturating_sub(at as u64 * self.block_size as u64);
+            crc = crc32_update(crc, &scratch[..left.min(self.block_size as u64) as usize]);
+            at += 1;
+        }
+        if why.is_none() && at as u64 != blocks_for(entry.size, self.block_size) {
+            if at != check.at {
+                (check.crc, check.at) = (crc, at);
+                return Ok(Step::Went);
+            }
+            // The directory has fewer blocks for it than its size takes.
+            why = Some(Error::Corrupt);
+        }
+        if let Some(why) = why.or((!crc != entry.crc).then_some(Error::Corrupt)) {
+            if let Some(place) = check.bad.get_mut(check.verified.bad as usize) {
+                *place = Some((entry, why));
+            }
+            check.verified.bad += 1;
+        }
+        check.verified.files += 1;
+        check.verified.bytes += entry.size;
+        (check.index, check.entry) = (index + 1, None);
+        Ok(Step::Went)
+    }
+
     /// The CRC-32 of a file's `size` bytes, read a block at a time.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
+    #[cfg(any(test, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
     fn file_crc(&self, dev: &mut impl Disk, scratch: &mut [u8], index: usize) -> Result<u32, Error> {
         let mut crc = !0u32;
         let mut left = self.entries.get(index).size;
@@ -1498,6 +1609,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         scratch: &mut [u8],
         block: u64,
         count: u64,
+        clean: bool,
     ) -> Result<(), Error> {
         if self.previous {
             return Err(Error::ReadOnly);
@@ -1545,6 +1657,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 tree: true,
                 wide,
                 long,
+                clean: false,
             }
             .encode(scratch);
             let other = 1 - self.slot;
@@ -1576,6 +1689,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             tree,
             wide: false,
             long: false,
+            clean,
         }
         .encode(scratch);
         if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
@@ -1591,6 +1705,10 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.tree = tree;
         self.wide = false;
         self.long = false;
+        #[cfg(any(test, wolfos_desktop))]
+        {
+            self.clean = clean;
+        }
         Ok(())
     }
 
@@ -1606,7 +1724,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         count: u64,
     ) -> Result<(), Error> {
         let committed = core::mem::replace(&mut self.entries, *entries);
-        let done = self.commit(dev, scratch, block, count);
+        let done = self.commit(dev, scratch, block, count, false);
         if done.is_err() {
             self.entries = committed;
         }
@@ -1671,6 +1789,35 @@ impl<const FILES: usize> VolumeOf<FILES> {
         scratch: &mut [u8],
         edit: impl FnOnce(&mut Self, &mut Before, &mut D, &mut [u8]) -> Result<Option<(u64, u64)>, Error>,
     ) -> Result<(), Error> {
+        self.change_to(dev, scratch, false, edit)
+    }
+
+    /// Say on the medium that the volume was closed: whoever mounts it next
+    /// knows that nothing was cut short (ADR-0476). The next change takes that
+    /// back. Nothing is written if it says so already.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn close(&mut self, dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
+        if self.clean {
+            return Ok(());
+        }
+        self.change_to(dev, scratch, true, |_, _, _, _| Ok(None))
+    }
+
+    /// Whether it was closed after its last change. A new volume is not.
+    #[cfg(any(test, wolfos_desktop))]
+    pub const fn closed(&self) -> bool {
+        self.clean
+    }
+
+    /// `change`, after which the volume is `clean`.
+    #[cfg(any(test, wolffs_writer))]
+    fn change_to<D: Disk>(
+        &mut self,
+        dev: &mut D,
+        scratch: &mut [u8],
+        clean: bool,
+        edit: impl FnOnce(&mut Self, &mut Before, &mut D, &mut [u8]) -> Result<Option<(u64, u64)>, Error>,
+    ) -> Result<(), Error> {
         self.usable(scratch)?;
         let mut before = Before::new();
         let done = edit(self, &mut before, dev, scratch).and_then(|place| {
@@ -1681,7 +1828,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                     (self.allocate_beside(count, &[], &before).ok_or(Error::NoSpace)?, count)
                 }
             };
-            self.commit(dev, scratch, block, count)
+            self.commit(dev, scratch, block, count, clean)
         });
         if done.is_err() {
             before.restore(&mut self.entries);
@@ -3018,6 +3165,96 @@ mod tests {
             empty.verify(&mut empty_dev, &mut scratch2, |_, _| panic!("no files")),
             Ok(Verified::default())
         );
+    }
+
+    #[test]
+    fn a_check_in_steps_finds_what_verify_does_and_follows_changes() {
+        let (mut dev, mut volume, mut scratch) = fresh(2000);
+        let long = (2 * CHECK_BLOCKS + 3) * BS - 5;
+        volume.write(&mut dev, &mut scratch, "empty", b"").unwrap();
+        volume.write(&mut dev, &mut scratch, "long", &pattern(long, 1)).unwrap();
+        volume.mkdir(&mut dev, &mut scratch, "dir").unwrap();
+        volume.write(&mut dev, &mut scratch, "dir/last", &pattern(3 * BS, 2)).unwrap();
+        let mut run = |volume: &mut Volume, dev: &mut Mem, change: Option<usize>| {
+            let (mut check, mut steps) = (Check::new(), 0);
+            loop {
+                if change == Some(steps) {
+                    volume.write(dev, &mut scratch, "long", &pattern(BS, 3)).unwrap();
+                }
+                steps += 1;
+                match volume.check(dev, &mut scratch, &mut check).unwrap() {
+                    Step::Went => {}
+                    Step::Done => break,
+                    Step::Waits => panic!("nothing to wait for"),
+                }
+            }
+            (steps, check.verified, check.bad.map(|bad| bad.map(|(entry, why)| (entry.name().to_string(), why))))
+        };
+        let none = [const { None }; 8];
+        let all = Verified { files: 3, bytes: (long + 3 * BS) as u64, bad: 0 };
+        assert_eq!(run(&mut volume, &mut dev, None), (6, all, none.clone()));
+        // A damaged one is named, and the rest is still read.
+        let first = volume.find("long").unwrap().first;
+        dev.block(first + 200)[7] ^= 1;
+        let mut bad = none.clone();
+        bad[0] = Some(("long".to_string(), Error::Corrupt));
+        assert_eq!(run(&mut volume, &mut dev, None), (6, Verified { bad: 1, ..all }, bad));
+        // Written anew while it is being read, it counts as it is now.
+        let now = Verified { files: 3, bytes: (4 * BS) as u64, bad: 0 };
+        assert_eq!(run(&mut volume, &mut dev, Some(2)), (5, now, none));
+    }
+
+    #[test]
+    fn power_cut_at_every_write_of_closing() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        volume.write(&mut dev, &mut scratch, "a", &pattern(1100, 3)).unwrap();
+        let before = snapshot(&mut dev);
+        for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage, Tear::Whole] {
+            // The directory, then the superblock.
+            for cut in 0..=2 {
+                let mut dev = dev.clone();
+                dev.tear = tear;
+                let mut volume = Volume::mount(&mut dev, &mut scratch).unwrap();
+                dev.writes_left = Some(cut);
+                let done = volume.close(&mut dev, &mut scratch);
+                assert_eq!(done.is_ok(), cut == 2, "{tear:?} cut at {cut}: {done:?}");
+                for mut back in dev.outcomes() {
+                    // The files stay, and only a commit that arrived says closed.
+                    assert_eq!(snapshot(&mut back), before, "{tear:?} cut at {cut}");
+                    let again = Volume::mount(&mut back, &mut scratch).unwrap();
+                    assert_eq!(again.closed(), again.generation() > 2);
+                    assert!(cut != 0 || !again.closed());
+                    assert!(cut != 2 || again.closed());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_says_whether_it_was_closed_after_its_last_change() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        assert!(!volume.closed());
+        volume.write(&mut dev, &mut scratch, "a", b"one").unwrap();
+        volume.close(&mut dev, &mut scratch).unwrap();
+        assert!(volume.closed());
+        // Once is enough.
+        dev.writes.clear();
+        volume.close(&mut dev, &mut scratch).unwrap();
+        assert!(dev.writes.is_empty());
+        let mut again = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert!(again.closed() && again.generation() == volume.generation());
+        // What a kernel from before the mark does: it skips that slot, and the
+        // other one has the same files.
+        let mut old = dev.clone();
+        old.block(again.slot).fill(0);
+        let mut before = Volume::mount(&mut old, &mut scratch).unwrap();
+        assert_eq!((before.closed(), before.generation()), (false, again.generation() - 1));
+        let mut out = [0; 3];
+        assert_eq!(before.read(&mut old, &mut scratch, "a", &mut out), Ok(3));
+        before.write(&mut old, &mut scratch, "b", b"two").unwrap();
+        // The next change takes the mark back.
+        again.write(&mut dev, &mut scratch, "a", b"two").unwrap();
+        assert!(!again.closed() && !Volume::mount(&mut dev, &mut scratch).unwrap().closed());
     }
 
     #[test]

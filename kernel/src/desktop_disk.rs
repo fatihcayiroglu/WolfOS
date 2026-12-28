@@ -5,7 +5,7 @@
 
 use crate::serial;
 use crate::user_app;
-use crate::wolffs::{Disk, IoError, Spans};
+use crate::wolffs::{Disk, IoError, Progress, Spans, BY_CHECK};
 use wolfos_model::write_behind::{self, Behind};
 pub(crate) use wolfos_model::write_behind::Drive;
 #[cfg(any(nvme_desktop, ahci_desktop))]
@@ -24,6 +24,9 @@ const KEPT: usize = 1152;
 /// How long a flush is waited for, in ticks. Well within what a sound or the
 /// eye bridges, and longer than most disks take.
 const PATIENCE: u64 = 2;
+/// After a wait nobody waits again for this many times as long: programs'
+/// calls, sound's above all, are answered between (ADR-0476).
+const REST: u64 = 4;
 /// Looks at a command before the desktop goes on without it.
 const LOOKS: u32 = 20_000;
 
@@ -35,11 +38,17 @@ struct State {
     shown: bool,
     /// Something was not ready, and whoever asked asks again.
     wanted: bool,
+    /// As `want` said.
+    more: bool,
+    /// How far it was when `wanted` was last asked.
+    progress: Progress,
     /// How many commands had ended when `wanted` was last asked.
     seen: u64,
     /// The disk took longer than `PATIENCE` last time: nobody waits for it
     /// again before it has brought something in time.
     slow: bool,
+    /// The cycle from which on somebody may wait again.
+    rest: u64,
     held: Held,
 }
 
@@ -82,7 +91,8 @@ fn cycles() -> u64 {
 }
 
 static mut STATE: State = State {
-    drive: None, queue: Behind::NEW, said: false, shown: false, wanted: false, seen: 0, slow: false,
+    drive: None, queue: Behind::NEW, said: false, shown: false, wanted: false, more: false,
+    progress: Progress { given: 0, kept: 0, failed: false }, seen: 0, slow: false, rest: 0,
     held: Held { round: 0, longest: 0, total: 0, from: None },
 };
 
@@ -109,6 +119,20 @@ fn held<R>(what: impl FnOnce(&mut Behind<WAITING, KEPT>, &mut dyn Drive) -> R) -
     result
 }
 
+/// `held` for what may wait `PATIENCE` ticks: `what` gets the tick until which
+/// it does. That is now where it is not its turn.
+fn patient<R>(what: impl FnOnce(&mut Behind<WAITING, KEPT>, &mut dyn Drive, u64) -> R) -> Option<R> {
+    let from = cycles();
+    // SAFETY: boot CPU only, as in `state`.
+    let (slow, rest) = unsafe { (STATE.slow, STATE.rest) };
+    let until = user_app::ticks() + if slow || from < rest { 0 } else { PATIENCE };
+    let result = held(|queue, drive| what(queue, drive, until));
+    let now = cycles();
+    // SAFETY: as above.
+    unsafe { STATE.rest = rest.max(now + REST * (now - from)) };
+    result
+}
+
 /// The disk as WolfFS sees it.
 struct Lent;
 
@@ -128,27 +152,40 @@ impl Disk for Lent {
         held(|queue, drive| queue.write(drive, lba, block)).and_then(Result::ok).ok_or(IoError)
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        let until = user_app::ticks() + PATIENCE;
-        held(|queue, drive| queue.flush(drive, || user_app::ticks() < until)).and_then(Result::ok).ok_or(IoError)
+        patient(|queue, drive, until| queue.flush(drive, || user_app::ticks() < until)).and_then(Result::ok).ok_or(IoError)
+    }
+    fn progress(&self) -> Progress {
+        // Where the driver is gone nothing more is kept.
+        state(|queue, _| queue.progress()).unwrap_or(Progress { given: 1, kept: 0, failed: true })
     }
     fn ready(&mut self, who: u64, room: usize, spans: &Spans<'_>) -> bool {
-        // SAFETY: boot CPU only, as in `state`.
-        let slow = unsafe { STATE.slow };
-        let until = user_app::ticks() + if slow { 0 } else { PATIENCE };
-        let ready = held(|queue, drive| loop {
+        if who == BY_CHECK {
+            // It has all the time there is.
+            let ready = held(|queue, drive| queue.fetch(drive, who, spans)).unwrap_or(true);
+            // SAFETY: boot CPU only, as in `state`.
+            unsafe { STATE.wanted |= !ready };
+            return ready;
+        }
+        let mut tried = false;
+        let ready = patient(|queue, drive, until| loop {
             if queue.fits(room) && queue.fetch(drive, who, spans) {
                 break true;
             }
             if user_app::ticks() >= until {
                 break false;
             }
+            tried = true;
             queue.step(drive);
             drive.waiting();
         });
         // Without a disk whoever reads is told.
         let ready = ready.unwrap_or(true);
-        // SAFETY: as above.
-        unsafe { (STATE.slow, STATE.wanted) = (!ready, STATE.wanted || !ready) };
+        // SAFETY: boot CPU only, as in `state`.
+        unsafe {
+            // Only one that was waited for tells how fast the disk is.
+            STATE.slow = !ready && (tried || STATE.slow);
+            STATE.wanted |= !ready;
+        }
         ready
     }
     fn settle(&mut self) -> Result<(), IoError> {
@@ -175,22 +212,43 @@ pub(crate) fn carry_on() {
     // SAFETY: boot CPU only, as in `state`.
     unsafe { (*(&raw mut STATE.held)).next() };
     let until = user_app::ticks() + 1;
-    state(|queue, drive| {
-        let mut looks = 0;
-        while queue.busy() && looks < LOOKS && user_app::ticks() < until {
-            looks = if queue.step(drive) { 0 } else { looks + 1 };
+    // SAFETY: as above.
+    let rest = unsafe { STATE.rest };
+    // One look, where it is not its turn to wait.
+    let most = if cycles() < rest { 1 } else { LOOKS };
+    let waited = held(|queue, drive| {
+        let (mut looks, mut last) = (0, cycles());
+        while queue.busy() && looks < most && user_app::ticks() < until {
+            looks += 1;
+            if queue.step(drive) {
+                (looks, last) = (0, cycles());
+            }
             core::hint::spin_loop();
         }
+        // Since the disk last did something.
+        if looks == 0 { 0 } else { cycles() - last }
     });
+    // SAFETY: as above.
+    unsafe { STATE.rest = rest.max(cycles() + REST * waited.unwrap_or(0)) };
 }
 
-/// Whether somebody waits for the disk, and it has done something since this
-/// was last asked: worth asking it again.
+/// Whether the disk has kept a change, or failed, or done something somebody
+/// waits for, since this was last asked: worth asking it again.
 pub(crate) fn wanted() -> bool {
     // SAFETY: boot CPU only, as in `state`.
     let state = unsafe { &mut *(&raw mut STATE) };
+    let progress = state.queue.progress();
+    if core::mem::take(&mut state.more) || progress != core::mem::replace(&mut state.progress, progress) {
+        return true;
+    }
     let ended = state.queue.counts().ended();
     state.wanted && ended != core::mem::replace(&mut state.seen, ended) && core::mem::take(&mut state.wanted)
+}
+
+/// Whoever waits for the disk has more to do at once.
+pub(crate) fn want() {
+    // SAFETY: boot CPU only, as in `state`.
+    unsafe { STATE.more = true };
 }
 
 /// Wait until nothing waits any more: the machine is about to stop.

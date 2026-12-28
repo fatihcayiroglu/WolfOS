@@ -40,6 +40,10 @@ pub enum Request {
 pub enum Note {
     None,
     Saved,
+    /// WolfFS took it, and the disk is still writing it (ADR-0475).
+    Saving,
+    /// It did, and the disk then failed.
+    Lost,
     SaveFailed,
     /// Escape with unsaved changes: Escape again closes without saving.
     ConfirmClose,
@@ -228,6 +232,26 @@ impl Editor {
     pub fn saved(&mut self) {
         self.dirty = false;
         self.note = Note::Saved;
+    }
+
+    /// The caller wrote the text, but it is not on the disk yet: `kept` or
+    /// `lost` follows.
+    pub fn saving(&mut self) {
+        self.dirty = false;
+        self.note = Note::Saving;
+    }
+
+    /// What was being saved is on the disk.
+    pub fn kept(&mut self) {
+        if self.note == Note::Saving {
+            self.note = Note::Saved;
+        }
+    }
+
+    /// What was being saved will never be on the disk.
+    pub fn lost(&mut self) {
+        self.dirty = true;
+        self.note = Note::Lost;
     }
 
     /// The caller could not write the text; it stays unsaved.
@@ -596,6 +620,8 @@ impl Editor {
         let note: &[u8] = match self.note {
             Note::None => b"",
             Note::Saved => b" Saved.",
+            Note::Saving => b" Saving: not on the disk yet.",
+            Note::Lost => b" NOT saved: the disk failed.",
             Note::SaveFailed => b" Not saved: WolfFS refused the write.",
             Note::ConfirmClose => b" Unsaved changes: Ctrl+S saves, Escape again closes.",
             Note::Full => b" Not done: the text is full.",

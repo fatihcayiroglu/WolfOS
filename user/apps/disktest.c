@@ -86,7 +86,9 @@ static int names(void) {
     if (wolf_remove("/settings.conf") != -EACCES || wolf_remove("../note/note.txt") != -EINVAL) return 10;
     if (wolf_rename("kept", "/system/kept") != -EACCES || wolf_make_folder("/x") != -EACCES) return 11;
     if (wolf_file_info("system/apps/ls.elf", &info) || info.bits || !info.size) return 12;
-    return wolf_remove("kept") ? 13 : 0;
+    if (wolf_remove("kept")) return 13;
+    /* All of it is on the disk, and nonsense is refused (ADR-0475). */
+    return wolf_sync(1000) || wolf_sync(1001) != -EINVAL ? 14 : 0;
 }
 
 int main(int argc, char **argv) {
