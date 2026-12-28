@@ -6,19 +6,22 @@ which the CPU alone paints.
 The 2D engine has to prove itself before it is used. Sizes are set and their
 pictures compared, pixel by pixel, with the standard VGA's. A window is dragged
 about, over other windows and partly off the screen, at 100% and at 150%, and
-what the engine moved is compared with what the CPU painted. The card may reach
-no memory of the machine: its bus mastering has to be off.
+the magnifier follows the pointer: what the engine moved, and what the CPU
+moved in the standard VGA's memory, is compared with a screen that stands upside
+down, which is only ever painted. The card may reach no memory of the machine: its
+bus mastering has to be off.
 
 QEMU's model of the cards does what they are told at once and shows any size;
 this says nothing of a real card's timing or signal."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import tempfile
 import time
 
 from qemu_desktop_access_smoke import corner, go
-from qemu_desktop_screens_smoke import ADAPTER, FIRST, READY, Guest, whole
+from qemu_desktop_screens_smoke import ADAPTER, FIRST, READY, Guest, upright, whole
 
 GPU = re.compile(r"WOLFOS_GPU screen=(\d) family=(\w+) memory=(\d+) engine=(\w+) beside=(\d) bus_master=0 dma=0\r?\n")
 MODELS = {"rage128": "rage128p", "rv100": "rv100"}
@@ -35,6 +38,14 @@ def started(guest):
     guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
     time.sleep(0.5)
     return ready
+
+
+def close_monitor(guest):
+    """WolfMonitor's numbers are each machine's own."""
+    start = guest.mark()
+    guest.press("alt", "tab")
+    guest.press("alt", "f4")
+    guest.wait("WOLFOS_DESKTOP_WINDOW app=3 state=closed", start)
 
 
 def size(guest, wanted):
@@ -100,7 +111,7 @@ def counts(guest):
     start = guest.mark()
     guest.type("gpu")
     guest.wait("WOLFOS_DESKTOP_COMMAND name=gpu", start)
-    row = guest.wait(r"WOLFOS_GPU_COUNTS screen=1 fills=(\d+) copies=(\d+) pixels=(\d+) resets=(\d+) shown=(\d+) untimed=(\d+)", start)
+    row = guest.wait(r"WOLFOS_GPU_COUNTS screen=1 fills=(\d+) copies=(\d+) pixels=(\d+) resets=(\d+) shown=(\d+) untimed=(\d+) moved=(\d+)", start)
     return tuple(map(int, row.groups()))
 
 
@@ -108,6 +119,7 @@ def card(family):
     def run(iso, work):
         guest = Guest(iso, [ati(family)], work)
         plain = Guest(iso, ["VGA,id=one,vgamem_mb=64"], work)
+        painted = Guest(iso, ["VGA,id=one,vgamem_mb=64"], work)
         try:
             started(guest)
             started(plain)
@@ -119,28 +131,35 @@ def card(family):
                 raise ValueError(f"the card may master the bus or interrupt: command {command:#x}")
             print(f"PASS: the {family}'s engine proved itself; its bus mastering and interrupt are off")
 
-            both = (guest, plain)
-            for one in both:
-                # WolfMonitor's numbers are each machine's own.
-                start = one.mark()
-                one.press("alt", "tab")
-                one.press("alt", "f4")
-                one.wait("WOLFOS_DESKTOP_WINDOW app=3 state=closed", start)
-            for wanted in ("1920x1080", "640x480", "3840x2160", "1024x768"):
-                rows = [size(one, wanted) for one in both]
-                shots = [whole(one.capture("one"), row) for one, row in zip(both, rows)]
-                # The status bar has the clock and the load.
-                wrong = differ(*shots, 14 * int(rows[0][5]) // 100 + 1)
-                if rows[0] != rows[1] or wrong:
-                    raise ValueError(f"{wanted} is not what a standard VGA shows: {wrong}")
-                print(f"PASS: {wanted} shows what the CPU paints on a standard VGA, pixel by pixel")
+            # QEMU's EDID: 75 Hz for this size, a range, and nothing more.
+            start = plain.mark()
+            plain.type("gpu")
+            can = plain.wait(r"WOLFOS_DESKTOP_SCREEN_CAN screen=1 millihertz=(\d+) range=(\d+)-(\d+) vrr=(\w+) hdr=(\d) used=0", start)
+            if can.groups() != ("74994", "50", "125", "none", "0"):
+                raise ValueError(f"the screen's EDID says otherwise: {can[0]}")
+            print("PASS: the refresh rate and its range are the screen's own, and no HDR or VRR is made up")
 
             before = counts(guest)
-            size(guest, "1920x1080")
-            size(plain, "1920x1080")
-            for scale in (100, 150):
-                shots = []
-                for one in both:
+            started(painted)
+            both, every = (guest, plain), (guest, plain, painted)
+            for one in every:
+                close_monitor(one)
+            start = painted.mark()
+            painted.type("screens turn 1 180")
+            painted.wait("turn=180", start)
+            painted.press("ret")
+            painted.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
+
+            def same(what, skip):
+                shots = [one.capture("one") for one in both] + [upright(painted.capture("one"), 180)]
+                for n, name in enumerate(("engine", "CPU")):
+                    wrong = differ(shots[n], shots[2], skip)
+                    if wrong:
+                        raise ValueError(f"{what}: what the {name} moved is not what is painted there: {wrong}")
+                print(f"PASS: {what}: what the engine moved, and what the CPU did, is what is painted there")
+
+            for scale in (150, 100):
+                for one in every:
                     # What only one of them was asked is gone from sight.
                     one.type("clear")
                     start = one.mark()
@@ -153,17 +172,36 @@ def card(family):
                     start = one.mark()
                     drag(one, [(-40, 0)] * 9 + [(0, 30)] * 8 + [(35, -25)] * 14 + [(3, 1)] * 5 + [(-30, -20)] * 6)
                     one.wait("WOLFOS_DESKTOP_MOVED ", start)
-                    shots.append(one.capture("one"))
-                wrong = differ(*shots, 14 * scale // 100 + 1)
-                if wrong:
-                    raise ValueError(f"at {scale}% what was moved is not what is painted there: {wrong}")
-                print(f"PASS: a window dragged at {scale}% over others and off the screen left what the CPU paints there")
+                same(f"a window dragged at {scale}% over others and off the screen", 14 * scale // 100 + 1)
+            for one in every:
+                one.type("access magnify 200")
+                corner(one, 2400)
+                go(one, 700, 500)
+                go(one, 100, 0)
+                for _ in range(9):
+                    one.move(-50, 20)
+            # Too far down for the status bar and its clock to be seen.
+            same("the magnifier following the pointer", 0)
+            for one in every:
+                one.type("access magnify 100")
             after = counts(guest)
             did = [b - a for a, b in zip(before, after)]
-            if did[1] < 60 or after[3] or did[4] < 20:
+            if did[6] < 60 or did[1] < did[6] or after[3] or did[4] < 20:
                 raise ValueError(f"the engine was hardly used, or reset: {did}")
             print(f"PASS: the engine copied {did[1]} times, {did[2] / 1e6:.0f} million pixels, "
-                  f"for {did[4]} pictures, {did[5]} without a refresh")
+                  f"{did[6]} times a whole window, for {did[4]} pictures, {did[5]} without a refresh")
+            for one in both:
+                one.type("scale auto")
+                one.type("clear")
+            for wanted in ("1920x1080", "640x480", "3840x2160", "1024x768"):
+                rows = [size(one, wanted) for one in both]
+                shots = [whole(one.capture("one"), row) for one, row in zip(both, rows)]
+                # The status bar has the clock and the load.
+                wrong = differ(*shots, 14 * int(rows[0][5]) // 100 + 1)
+                if rows[0] != rows[1] or wrong:
+                    raise ValueError(f"{wanted} is not what a standard VGA shows: {wrong}")
+                print(f"PASS: {wanted} shows what the CPU paints on a standard VGA, pixel by pixel")
+
             start = guest.mark()
             guest.type("halt")
             guest.wait("WOLFOS_DESKTOP_HALT", start)
@@ -173,6 +211,7 @@ def card(family):
         finally:
             guest.close()
             plain.close()
+            painted.close()
     return run
 
 
@@ -186,10 +225,12 @@ def main():
         parser.error("ISO missing")
     with tempfile.TemporaryDirectory(prefix="wolfos-ati-") as work:
         try:
-            for part in args.part or parts:
+            def run(part):
                 own = Path(work, part)
                 own.mkdir()
                 parts[part](args.iso, own)
+            with ThreadPoolExecutor() as pool:
+                list(pool.map(run, args.part or parts))
         except (OSError, ValueError, RuntimeError, TimeoutError) as error:
             print(f"FAIL: {error}")
             return 1

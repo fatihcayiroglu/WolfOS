@@ -59,6 +59,8 @@ pub struct Shows {
     pub shown: u64,
     /// Pictures shown without a refresh having been seen.
     pub untimed: u64,
+    /// Windows whose pixels were moved.
+    pub moved: u64,
 }
 
 pub struct Ati {
@@ -123,8 +125,8 @@ impl Ati {
     pub fn report(&self) -> Report {
         let (engine, beside) = self.works();
         let ati_2d::Counts { fills, copies, pixels, resets } = self.engine.as_ref().map(|engine| engine.counts).unwrap_or_default();
-        let Shows { shown, untimed } = self.shows;
-        Report { name: self.family.name(), memory: self.memory, engine, beside, fills, copies, pixels, resets, shown, untimed }
+        let Shows { shown, untimed, moved } = self.shows;
+        Report { name: self.family.name(), memory: self.memory, engine, beside, fills, copies, pixels, resets, shown, untimed, moved, ..Report::default() }
     }
 
     /// Whether the engine works, and whether the desktop is painted beside
@@ -240,7 +242,11 @@ impl Ati {
             }
             Ok(()) => {}
         }
-        if self.settle() { Ok(()) } else { Err(Slid::Broken) }
+        if !self.settle() {
+            return Err(Slid::Broken);
+        }
+        self.shows.moved += 1;
+        Ok(())
     }
 
     /// These pixels of the painted picture are to be shown.

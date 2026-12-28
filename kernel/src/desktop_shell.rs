@@ -23,6 +23,7 @@ use crate::shell_command;
 use shell_command::Command;
 use wolfos_model::screen_modes::{self, SCREENS};
 use wolfos_model::screenshot::Shot;
+use wolfos_model::display_features::Features;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
@@ -232,6 +233,7 @@ fn gpu_command(procs: &mut dyn Processes, reply: &mut Reply) {
         }
         if !report.engine {
             reply.put(b", pixels moved by the CPU\r\n");
+            screen_features(&report.screen, reply);
             continue;
         }
         reply.put(b", 2D engine without DMA\r\n  filled ");
@@ -247,12 +249,62 @@ fn gpu_command(procs: &mut dyn Processes, reply: &mut Reply) {
             reply.number(report.shown - report.untimed);
             reply.put(b", without one ");
             reply.number(report.untimed);
+            reply.put(b", windows moved ");
+            reply.number(report.moved);
         } else {
             reply.put(b"\r\n  no room to paint beside the picture");
         }
         reply.put(b"\r\n");
+        screen_features(&report.screen, reply);
+    }
+    let (changes, micros) = procs.painted();
+    if changes != 0 {
+        reply.put(b"the CPU painted ");
+        reply.number(changes);
+        reply.put(b" changes, ");
+        reply.number(micros / changes);
+        reply.put(b" us each\r\n");
     }
     reply.put(b"programs draw with the CPU (WolfGFX)\r\n");
+}
+
+/// What a screen says it can do, and that a varying refresh and HDR are not
+/// used: no card here is driven that sends them.
+fn screen_features(screen: &Features, reply: &mut Reply) {
+    if let Some(rate) = screen.refresh {
+        reply.put(b"  screen prefers ");
+        reply.number(u64::from(rate + 500) / 1000);
+        reply.put(b" Hz");
+        if let Some((least, most)) = screen.range {
+            reply.put(b", takes ");
+            reply.number(least.into());
+            reply.put(b"-");
+            reply.number(most.into());
+        }
+        reply.put(b"\r\n");
+    }
+    if let Some((kind, least, most)) = screen.vrr {
+        reply.put(b"  could vary ");
+        reply.number(least.into());
+        reply.put(b"-");
+        reply.number(most.into());
+        reply.put(b" Hz by ");
+        reply.put(kind.name().as_bytes());
+        reply.put(b" (not used)\r\n");
+    }
+    if let Some(hdr) = screen.hdr {
+        reply.put(match (hdr.pq, hdr.hlg) {
+            (true, true) => &b"  could show HDR by PQ and HLG"[..],
+            (true, false) => b"  could show HDR by PQ",
+            _ => b"  could show HDR by HLG",
+        });
+        if let Some(peak) = hdr.peak {
+            reply.put(b", ");
+            reply.number(u64::from(peak + 500) / 1000);
+            reply.put(b" cd/m2");
+        }
+        reply.put(b" (not used)\r\n");
+    }
 }
 
 /// `screens`: what the screens are and how they stand (ADR-0455);
@@ -599,6 +651,11 @@ pub trait Processes {
     /// What drives a screen, for `gpu`; without a name where there is none.
     fn gpu(&mut self, _screen: usize) -> Report {
         Report::default()
+    }
+    /// How often the desktop changed on the screens, and the microseconds
+    /// that took.
+    fn painted(&mut self) -> (u64, u64) {
+        (0, 0)
     }
     /// What each processor is doing, for `smp` and WolfMonitor's second
     /// page (ADR-0366). `None` where there is nothing to show.
@@ -4120,9 +4177,15 @@ mod tests {
             let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
             p.map(|p| p.affinity = mask).ok_or("no such process")
         }
+        fn painted(&mut self) -> (u64, u64) {
+            (40, 10_000)
+        }
         fn gpu(&mut self, screen: usize) -> Report {
-            let card = Report { name: "rage128", memory: 64 << 20, engine: true, beside: true, fills: 2, copies: 30, pixels: 5_400_000, resets: 1, shown: 28, untimed: 3 };
-            if screen == 0 { card } else { Report { name: "bochs", memory: 16 << 20, ..Report::default() } }
+            let card = Report { name: "rage128", memory: 64 << 20, engine: true, beside: true, fills: 2, copies: 30, pixels: 5_400_000, resets: 1, shown: 28, untimed: 3, moved: 7, ..Report::default() };
+            use wolfos_model::display_features::{Hdr, Vrr};
+            let hdr = Hdr { pq: true, hlg: true, peak: Some(993_046), ..Hdr::default() };
+            let screen_1 = Features { refresh: Some(143_998), range: Some((48, 144)), vrr: Some((Vrr::Adaptive, 48, 144)), hdr: Some(hdr) };
+            if screen == 0 { card } else { Report { name: "bochs", memory: 16 << 20, screen: screen_1, ..Report::default() } }
         }
         fn smp(&mut self) -> Option<SmpReport> {
             let mut report = SmpReport { moves: 3, recalls: 2, rounds: 1, acks: 2, tlb: "pcid", fpu: "fxsr", warm: 40, cold: 3, ..SmpReport::default() };
@@ -4162,14 +4225,15 @@ mod tests {
     }
 
     #[test]
-    fn gpu_tells_what_shows_each_screen() {
+    fn gpu_tells_what_shows_each_screen_and_what_it_could() {
         let mut shell = Shell::new();
         let reply = line(&mut shell, &mut Fake::new(), "gpu");
         assert_eq!(reply.ran, Some("gpu"));
         let said = text(&reply);
         for part in [
             "screen 1: rage128, 64 MiB, 2D engine without DMA\r\n  filled 2, copied 30, 5 million pixels, reset 1\r\n",
-            "  shown at refreshes 25, without one 3\r\n", "screen 2: bochs, 16 MiB, pixels moved by the CPU\r\n", "programs draw with the CPU",
+            "  shown at refreshes 25, without one 3, windows moved 7\r\n", "screen 2: bochs, 16 MiB, pixels moved by the CPU\r\n  screen prefers 144 Hz, takes 48-144\r\n  could vary 48-144 Hz by Adaptive-Sync (not used)\r\n  could show HDR by PQ and HLG, 993 cd/m2 (not used)\r\n",
+            "the CPU painted 40 changes, 250 us each\r\nprograms draw with the CPU",
         ] {
             assert!(said.contains(part), "{said}");
         }

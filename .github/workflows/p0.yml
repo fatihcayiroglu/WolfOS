@@ -169,6 +169,8 @@ jobs:
         run: make desktop-session-smoke
       - name: The same desktop session in a machine with no network adapter; boot and every program run offline
         run: make desktop-offline-smoke
+      - name: WolfGPU moves windows with the 2D engines of QEMU's Rage 128 Pro and RV100, without DMA, pixel for pixel what the CPU paints
+        run: make wolfgpu-ati-smoke
       - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
         run: make desktop-smp-smoke
       - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot

@@ -1021,7 +1021,9 @@ pub mod desk {
     pub trait Output {
         /// `changes` of the canvas look different now; [`Desk::paint`] draws
         /// them. A window that moved with its pixels need not be drawn where
-        /// they are moved to.
+        /// they are moved to. What a screen shows of the canvas may have
+        /// changed too, as [`Desk::seen_view`] says; the changes leave that
+        /// out while its scale is the same.
         fn show(&mut self, desk: &Desk<'_>, changes: &Changes);
     }
 
@@ -1799,7 +1801,7 @@ pub mod desk {
                 pending: (None, Action::None),
                 facts: Facts::default(),
                 irqs: (0, 0),
-                router: Router::new(MOVE_KEY),
+                router: Router::new(MOVE_KEY).framed(FRAME),
                 shell: Shell::new(),
                 width,
                 height,
@@ -4168,8 +4170,15 @@ pub mod desk {
                 (self.helper.glass, self.helper.turned) = (glasses, true);
             }
             if lenses != self.helper.lens {
+                // Where another part of the canvas is seen, at the same scale,
+                // the screen is told by `seen_view`; no other has changed.
+                let moved = |(a, b): (&Option<_>, &Option<_>)| a.is_some() == b.is_some();
+                if lenses.iter().zip(&self.helper.lens).all(moved) {
+                    self.helper.turned = true;
+                } else {
+                    self.desktop.damage_all();
+                }
                 self.helper.lens = lenses;
-                self.desktop.damage_all();
             }
             Ok(())
         }

@@ -11,6 +11,8 @@
 //! never be traded for speed. Vulkan, OpenGL and DirectX are not backends:
 //! they may only ever be layers above WolfGPU for outside programs.
 
+use crate::display_features::Features;
+
 /// What a backend is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -67,6 +69,10 @@ pub struct Report {
     /// Pictures shown at a refresh, and those shown without having seen one.
     pub shown: u64,
     pub untimed: u64,
+    /// Windows whose pixels it moved.
+    pub moved: u64,
+    /// What the screen on it says it can do.
+    pub screen: Features,
 }
 
 /// What a submission needs.

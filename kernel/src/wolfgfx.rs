@@ -461,15 +461,7 @@ impl Canvas<'_, '_> {
     /// one. Pixel centres are sampled; edges shared by two triangles may
     /// be drawn by both.
     fn triangle(&mut self, scene: &mut Scene<'_, '_>, v: [Vertex; 3]) {
-        // Twice the area, signed; doubled coordinates put pixel centres
-        // on whole numbers.
-        let edge = |a: Vertex, b: Vertex, px: i64, py: i64| {
-            (2 * (b.x - a.x) as i64) * (py - 2 * a.y as i64) - (2 * (b.y - a.y) as i64) * (px - 2 * a.x as i64)
-        };
-        let area = edge(v[0], v[1], 2 * v[2].x as i64, 2 * v[2].y as i64);
-        if area == 0 {
-            return;
-        }
+        let Some(walk) = Walk::of(&v, i64::from(self.pixels.2 - self.pixels.0)) else { return };
         let (cx0, cy0, cx1, cy1) = self.pixels;
         let x0 = v.iter().map(|p| p.x).min().unwrap_or(0).max(cx0);
         let y0 = v.iter().map(|p| p.y).min().unwrap_or(0).max(cy0);
@@ -490,27 +482,18 @@ impl Canvas<'_, '_> {
             wolfir::Texture { width, height, texels: &texels[slot][..width * height] }
         });
         let width = self.row;
+        let blending = scene.raster & RASTER_BLEND != 0;
+        let used = if !scene.shader.is_empty() { MIXED } else if blending { ALPHA + 1 } else { ALPHA };
         let mut touched = false;
         for y in y0..y1 {
-            for x in x0..x1 {
-                let (px, py) = (2 * x as i64 + 1, 2 * y as i64 + 1);
-                let mut w = [edge(v[1], v[2], px, py), edge(v[2], v[0], px, py), edge(v[0], v[1], px, py)];
-                if area < 0 {
-                    w = w.map(|e| -e);
+            let Some((from, to)) = walk.row(y, x0, x1) else { continue };
+            let mut mix = walk.begin(from, y, used);
+            for x in from..to {
+                if x != from {
+                    mix.next(&walk);
                 }
-                if w.iter().any(|&e| e < 0) {
-                    continue;
-                }
-                // Each vertex weighs its edge function times its q: with
-                // q = 1 the weights sum to the area, as before RASTER.
-                let p = [0, 1, 2].map(|i| i128::from(w[i]) * i128::from(v[i].q));
-                let total = p[0] + p[1] + p[2];
-                let mix = |a: [i64; 3]| {
-                    ((i128::from(a[0]) * p[0] + i128::from(a[1]) * p[1] + i128::from(a[2]) * p[2]) / total) as i32
-                };
-                let z = mix([v[0].z as i64, v[1].z as i64, v[2].z as i64]).clamp(0, 0xfffe);
+                let z = mix.get(&walk, Z).clamp(0, 0xfffe);
                 let at = y as usize * width + x as usize;
-                let blending = scene.raster & RASTER_BLEND != 0;
                 if scene.testing {
                     if let Some(depth) = scene.depth.as_deref_mut() {
                         if z as u16 >= depth[at] {
@@ -523,16 +506,15 @@ impl Canvas<'_, '_> {
                         }
                     }
                 }
-                let channel = |shift: u32| mix(v.map(|p| ((p.color >> shift) & 0xff) as i64));
-                let (r, g, b) = (channel(16), channel(8), channel(0));
+                let (r, g, b) = (mix.get(&walk, RED_AT), mix.get(&walk, GREEN_AT), mix.get(&walk, BLUE_AT));
                 let color = if scene.shader.is_empty() {
                     (r as u32) << 16 | (g as u32) << 8 | b as u32
                 } else {
-                    let (u, vv) = (mix(v.map(|p| p.u as i64)), mix(v.map(|p| p.v as i64)));
                     let mut inputs = [0; wolfir::INPUTS];
                     for (input, value) in [
                         (wolfir::IN_R, r), (wolfir::IN_G, g), (wolfir::IN_B, b), (wolfir::IN_A, 255),
-                        (wolfir::IN_U, u), (wolfir::IN_V, vv), (wolfir::IN_X, x), (wolfir::IN_Y, y), (wolfir::IN_Z, z),
+                        (wolfir::IN_U, mix.get(&walk, U)), (wolfir::IN_V, mix.get(&walk, V)),
+                        (wolfir::IN_X, x), (wolfir::IN_Y, y), (wolfir::IN_Z, z),
                     ] {
                         inputs[usize::from(input)] = value;
                     }
@@ -540,7 +522,7 @@ impl Canvas<'_, '_> {
                     wolfir::run(scene.shader, &fragment, &textures)
                 };
                 self.surface.pixels[at] = if blending {
-                    let alpha = channel(24).clamp(0, 255) as u32;
+                    let alpha = mix.get(&walk, ALPHA).clamp(0, 255) as u32;
                     blend(alpha << 24 | color, self.surface.pixels[at])
                 } else {
                     0xff00_0000 | color
@@ -551,6 +533,187 @@ impl Canvas<'_, '_> {
         if touched {
             self.touch(x0, y0, x1, y1);
         }
+    }
+}
+
+/// What a triangle's corners say, mixed for each of its pixels. The first
+/// four always are, the next only to blend, the last only for a program.
+const Z: usize = 0;
+const RED_AT: usize = 1;
+const GREEN_AT: usize = 2;
+const BLUE_AT: usize = 3;
+const ALPHA: usize = 4;
+const U: usize = 5;
+const V: usize = 6;
+const MIXED: usize = 7;
+
+/// Bits behind the point of an attribute carried along a row. Begun and
+/// gained rounded down, after n pixels it is less than n + 1 of them too
+/// small. `LONGEST_ROW` of them are added first, so it is never too small,
+/// and too large by less than the smallest part of one a quotient can be
+/// short of the next whole number: one over `twice`.
+const FRACTION: u32 = 46;
+const LONGEST_ROW: i64 = 1 << 13;
+
+/// A triangle, ready to be walked along its rows.
+///
+/// A corner's weight at a pixel is the edge function of the other two, and
+/// an attribute is the corners' own by those weights, over their sum. All of
+/// these change evenly along a row, so none is worked out anew: where the
+/// corners weigh the same a pixel takes an addition for each attribute, in
+/// perspective a division for all of them. Both give the quotient itself,
+/// rounded down, and not one near it.
+struct Walk {
+    v: [Vertex; 3],
+    /// Twice the area in doubled coordinates, which put pixel centres on
+    /// whole numbers. More than 0.
+    twice: i64,
+    /// 1, or -1 for corners the other way round.
+    turn: i64,
+    /// What each weight gains from one pixel to the next.
+    gain: [i64; 3],
+    attributes: [[i64; 3]; MIXED],
+    /// The corners weigh the same, and `FRACTION` is fine enough.
+    even: bool,
+    /// What each attribute gains then, rounded down.
+    steps: [i64; MIXED],
+    /// The same in perspective, times the sum of the weights, and what that
+    /// gains.
+    gains: ([i128; MIXED], i128),
+}
+
+fn edge(a: Vertex, b: Vertex, px: i64, py: i64) -> i64 {
+    (2 * (b.x - a.x) as i64) * (py - 2 * a.y as i64) - (2 * (b.y - a.y) as i64) * (px - 2 * a.x as i64)
+}
+
+/// The attributes at one pixel of a row, the first `used` of them.
+struct Mix {
+    used: usize,
+    /// Each attribute, with `FRACTION` bits behind the point.
+    even: [i64; MIXED],
+    /// In perspective, each attribute times the sum of the weights, and it.
+    sums: [i128; MIXED],
+    total: i128,
+    /// 2^63 over the sum's 32 highest bits, and how many are below them.
+    inverse: (u64, u32),
+}
+
+impl Walk {
+    /// None for a triangle without an inside. `row` pixels at most are
+    /// walked at once.
+    fn of(v: &[Vertex; 3], row: i64) -> Option<Self> {
+        let v = *v;
+        let signed = edge(v[0], v[1], 2 * v[2].x as i64, 2 * v[2].y as i64);
+        if signed == 0 {
+            return None;
+        }
+        let (twice, turn) = (signed.abs(), signed.signum());
+        let gain = [(1, 2), (2, 0), (0, 1)].map(|(a, b): (usize, usize)| -4 * turn * (v[b].y - v[a].y) as i64);
+        let channel = |shift: u32| v.map(|p| ((p.color >> shift) & 0xff) as i64);
+        let attributes = [
+            v.map(|p| p.z.into()), channel(16), channel(8), channel(0), channel(24), v.map(|p| p.u.into()), v.map(|p| p.v.into()),
+        ];
+        let even = v[0].q == v[1].q && v[1].q == v[2].q && twice < (1 << FRACTION) / LONGEST_ROW && row < LONGEST_ROW;
+        let mut walk = Self { v, twice, turn, gain, attributes, even, steps: [0; MIXED], gains: ([0; MIXED], 0) };
+        if even {
+            walk.steps = attributes.map(|a| walk.fraction(a, gain));
+        } else {
+            walk.gains = walk.weighed(gain);
+        }
+        Some(walk)
+    }
+
+    fn weights(&self, x: i32, y: i32) -> [i64; 3] {
+        let (v, px, py) = (&self.v, 2 * x as i64 + 1, 2 * y as i64 + 1);
+        [edge(v[1], v[2], px, py), edge(v[2], v[0], px, py), edge(v[0], v[1], px, py)].map(|e| e * self.turn)
+    }
+
+    /// The pixels from `x0` to before `x1` whose centres are inside, from
+    /// the first to behind the last: where no weight is below 0.
+    fn row(&self, y: i32, x0: i32, x1: i32) -> Option<(i32, i32)> {
+        let (mut from, mut to) = (0, i64::from(x1 - x0));
+        for (weight, gain) in self.weights(x0, y).into_iter().zip(self.gain) {
+            if gain > 0 {
+                from = from.max(-(weight.div_euclid(gain)));
+            } else if gain < 0 {
+                to = to.min(weight.div_euclid(-gain) + 1);
+            } else if weight < 0 {
+                return None;
+            }
+        }
+        (from < to).then(|| (x0 + from as i32, x0 + to as i32))
+    }
+
+    fn begin(&self, x: i32, y: i32, used: usize) -> Mix {
+        let w = self.weights(x, y);
+        let mut mix = Mix { used, even: [0; MIXED], sums: [0; MIXED], total: 0, inverse: (0, 0) };
+        if self.even {
+            for (at, a) in mix.even.iter_mut().zip(self.attributes).take(used) {
+                *at = self.fraction(a, w) + LONGEST_ROW;
+            }
+        } else {
+            (mix.sums, mix.total) = self.weighed(w);
+            mix.invert();
+        }
+        mix
+    }
+
+    /// An attribute by these weights, rounded down.
+    fn fraction(&self, a: [i64; 3], w: [i64; 3]) -> i64 {
+        let sum = a[0] * w[0] + a[1] * w[1] + a[2] * w[2];
+        let whole = sum.div_euclid(self.twice);
+        // Below 2^(33 + 46).
+        let rest = (u128::from(sum.rem_euclid(self.twice) as u64) << FRACTION) / u128::from(self.twice as u64);
+        (whole << FRACTION) + rest as i64
+    }
+
+    /// The attributes by these weights and the corners' own, and the sum of
+    /// those.
+    fn weighed(&self, w: [i64; 3]) -> ([i128; MIXED], i128) {
+        let p = [0, 1, 2].map(|n| i128::from(w[n]) * i128::from(self.v[n].q));
+        (self.attributes.map(|a| i128::from(a[0]) * p[0] + i128::from(a[1]) * p[1] + i128::from(a[2]) * p[2]), p[0] + p[1] + p[2])
+    }
+}
+
+impl Mix {
+    /// Go to the next pixel of the row.
+    #[inline(always)]
+    fn next(&mut self, walk: &Walk) {
+        if walk.even {
+            for (value, step) in self.even.iter_mut().zip(&walk.steps).take(self.used) {
+                *value += step;
+            }
+        } else {
+            for (sum, gained) in self.sums.iter_mut().zip(&walk.gains.0).take(self.used) {
+                *sum += gained;
+            }
+            self.total += walk.gains.1;
+            self.invert();
+        }
+    }
+
+    fn invert(&mut self) {
+        // More than 0 inside a triangle, where no weight is below it.
+        let below = (128 - self.total.leading_zeros()).saturating_sub(32);
+        self.inverse = ((1 << 63) / ((self.total >> below) as u64).max(1), below);
+    }
+
+    #[inline(always)]
+    fn get(&self, walk: &Walk, n: usize) -> i32 {
+        if walk.even {
+            return (self.even[n] >> FRACTION) as i32;
+        }
+        // An attribute has 16 bits and this 30 right ones, so it is less
+        // than 2^-13 from the quotient: whole numbers nearer than that are
+        // the only ones to be in doubt of.
+        let (inverse, below) = self.inverse;
+        let close = ((self.sums[n] >> below) as u64 as u128) * u128::from(inverse);
+        let near = (close >> 63) as i64;
+        if !matches!((close >> 50) as u32 & 0x1fff, 0 | 0x1fff) {
+            return near as i32;
+        }
+        let rest = self.sums[n] - i128::from(near) * self.total;
+        (near + i64::from(rest >= self.total) - i64::from(rest < 0)) as i32
     }
 }
 
@@ -1334,6 +1497,193 @@ mod tests {
         assert_eq!(check(&[CLEAR, 0, 0, 0, 0].repeat(MAX_COMMANDS + 1)), Err(Error::TooMany));
         assert_eq!(check(&vec![0u8; MAX_LIST + 1]), Err(Error::TooLong));
         assert_eq!(check(&[]), Ok(0));
+    }
+
+    impl Canvas<'_, '_> {
+        /// `triangle` as it is defined: every weight and every quotient
+        /// worked out for every pixel of the box around it.
+        fn triangle_by_definition(&mut self, scene: &mut Scene<'_, '_>, v: [Vertex; 3]) {
+            // Twice the area, signed; doubled coordinates put pixel centres
+            // on whole numbers.
+            let edge = |a: Vertex, b: Vertex, px: i64, py: i64| {
+                (2 * (b.x - a.x) as i64) * (py - 2 * a.y as i64) - (2 * (b.y - a.y) as i64) * (px - 2 * a.x as i64)
+            };
+            let area = edge(v[0], v[1], 2 * v[2].x as i64, 2 * v[2].y as i64);
+            if area == 0 {
+                return;
+            }
+            let (cx0, cy0, cx1, cy1) = self.pixels;
+            let x0 = v.iter().map(|p| p.x).min().unwrap_or(0).max(cx0);
+            let y0 = v.iter().map(|p| p.y).min().unwrap_or(0).max(cy0);
+            let x1 = (v.iter().map(|p| p.x).max().unwrap_or(0) + 1).min(cx1);
+            let y1 = (v.iter().map(|p| p.y).max().unwrap_or(0) + 1).min(cy1);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let cost = (x1 - x0) as u64 * (y1 - y0) as u64 * (scene.shader.len() as u64 / 4 + 1);
+            if cost > scene.budget {
+                scene.skipped += 1;
+                return;
+            }
+            scene.budget -= cost;
+            let (texels, sizes) = (&scene.textures, &scene.sizes);
+            let textures: [wolfir::Texture<'_>; wolfir::TEXTURES] = core::array::from_fn(|slot| {
+                let (width, height) = sizes[slot];
+                wolfir::Texture { width, height, texels: &texels[slot][..width * height] }
+            });
+            let width = self.row;
+            let mut touched = false;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (px, py) = (2 * x as i64 + 1, 2 * y as i64 + 1);
+                    let mut w = [edge(v[1], v[2], px, py), edge(v[2], v[0], px, py), edge(v[0], v[1], px, py)];
+                    if area < 0 {
+                        w = w.map(|e| -e);
+                    }
+                    if w.iter().any(|&e| e < 0) {
+                        continue;
+                    }
+                    // Each vertex weighs its edge function times its q: with
+                    // q = 1 the weights sum to the area, as before RASTER.
+                    let p = [0, 1, 2].map(|i| i128::from(w[i]) * i128::from(v[i].q));
+                    let total = p[0] + p[1] + p[2];
+                    let mix = |a: [i64; 3]| {
+                        ((i128::from(a[0]) * p[0] + i128::from(a[1]) * p[1] + i128::from(a[2]) * p[2]) / total) as i32
+                    };
+                    let z = mix([v[0].z as i64, v[1].z as i64, v[2].z as i64]).clamp(0, 0xfffe);
+                    let at = y as usize * width + x as usize;
+                    let blending = scene.raster & RASTER_BLEND != 0;
+                    if scene.testing {
+                        if let Some(depth) = scene.depth.as_deref_mut() {
+                            if z as u16 >= depth[at] {
+                                continue;
+                            }
+                            // A blended pixel shows what is behind it, so it
+                            // must not hide what is drawn there later.
+                            if !blending {
+                                depth[at] = z as u16;
+                            }
+                        }
+                    }
+                    let channel = |shift: u32| mix(v.map(|p| ((p.color >> shift) & 0xff) as i64));
+                    let (r, g, b) = (channel(16), channel(8), channel(0));
+                    let color = if scene.shader.is_empty() {
+                        (r as u32) << 16 | (g as u32) << 8 | b as u32
+                    } else {
+                        let (u, vv) = (mix(v.map(|p| p.u as i64)), mix(v.map(|p| p.v as i64)));
+                        let mut inputs = [0; wolfir::INPUTS];
+                        for (input, value) in [
+                            (wolfir::IN_R, r), (wolfir::IN_G, g), (wolfir::IN_B, b), (wolfir::IN_A, 255),
+                            (wolfir::IN_U, u), (wolfir::IN_V, vv), (wolfir::IN_X, x), (wolfir::IN_Y, y), (wolfir::IN_Z, z),
+                        ] {
+                            inputs[usize::from(input)] = value;
+                        }
+                        let fragment = wolfir::Fragment { inputs };
+                        wolfir::run(scene.shader, &fragment, &textures)
+                    };
+                    self.surface.pixels[at] = if blending {
+                        let alpha = channel(24).clamp(0, 255) as u32;
+                        blend(alpha << 24 | color, self.surface.pixels[at])
+                    } else {
+                        0xff00_0000 | color
+                    };
+                    touched = true;
+                }
+            }
+            if touched {
+                self.touch(x0, y0, x1, y1);
+            }
+        }
+    }
+
+    fn scene<'l, 'd>(shader: &'l [u8], depth: Option<&'d mut [u16]>, raster: u8) -> Scene<'l, 'd> {
+        let mut scene = Scene {
+            testing: depth.is_some(), depth, textures: [[0; MAX_TEXTURE * MAX_TEXTURE]; wolfir::TEXTURES], sizes: [(0, 0); wolfir::TEXTURES],
+            shader, matrix: [0; 12], view: (0, 0, 1), budget: 1 << 40, skipped: 0, raster, percent: 100,
+        };
+        scene.sizes[0] = (4, 4);
+        for (n, texel) in scene.textures[0].iter_mut().enumerate() {
+            *texel = (n as u32).wrapping_mul(0x9e37_79b9) & 0xff_ffff;
+        }
+        scene
+    }
+
+    fn filled(v: [Vertex; 3], shader: &[u8], raster: u8, by_definition: bool, clip: (i32, i32, i32, i32)) -> (Vec<u32>, Vec<u16>, Option<Rect>) {
+        let mut pixels = vec![0xff40_5060u32; (W * H) as usize];
+        let mut depth = vec![0x9000u16; (W * H) as usize];
+        let mut surface = Surface { pixels: &mut pixels, width: W, height: H, percent: 100 };
+        let mut canvas = Canvas { surface: &mut surface, row: W as usize, clip, pixels: clip, damage: None, left: 1 << 40, skipped: 0 };
+        let mut scene = scene(shader, Some(&mut depth), raster);
+        if by_definition { canvas.triangle_by_definition(&mut scene, v) } else { canvas.triangle(&mut scene, v) }
+        let damage = canvas.damage;
+        (pixels, depth, damage)
+    }
+
+    #[test]
+    fn walking_a_triangle_gives_what_its_definition_does() {
+        let mut seed = 7u64;
+        let mut some = |n: i64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as i64) % n
+        };
+        // r and g by u and v, b by z's low part, times the texture.
+        let shader = [
+            [wolfir::OP_IN, 0, wolfir::IN_U, 0], [wolfir::OP_IN, 1, wolfir::IN_V, 0], [wolfir::OP_TEX, 2, 0, 0],
+            [wolfir::OP_CHAN, 3, 2, 1], [wolfir::OP_IN, 4, wolfir::IN_R, 0], [wolfir::OP_ADD, 3, 3, 4], [wolfir::OP_OUT, 0, 1, 3],
+        ].concat();
+        assert!(wolfir::check(&shader).is_ok());
+        let (mut drawn, mut perspective) = (0, 0);
+        for round in 0..6000 {
+            // Small ones, ones over the edges, and slivers far out of sight.
+            let reach = [50, 200, 60_000][round % 3];
+            let q = round % 4;
+            let mut corner = || Vertex {
+                x: (some(reach) - reach / 4) as i32, y: (some(reach) - reach / 4) as i32, z: some(0xffff) as i32,
+                color: some(1 << 32) as u32, u: some(256) as i32, v: some(256) as i32,
+                // As `place` has it, for z from 1 to 4095; or the same for all.
+                q: match q { 0 => 1, 1 => 77, _ => PERSPECTIVE_ONE / (NEAR + some(4094 << 16)) },
+            };
+            let mut v = [corner(), corner(), corner()];
+            if round % 11 == 0 {
+                v[1].y = v[0].y;
+            }
+            if round % 7 == 0 {
+                // Quotients that are whole numbers everywhere.
+                for n in 1..3 {
+                    v[n] = Vertex { x: v[n].x, y: v[n].y, q: v[n].q, ..v[0] };
+                }
+            }
+            let clip = if round % 5 == 0 { (7, 3, 31, 22) } else { (0, 0, W as i32, H as i32) };
+            for (program, raster) in [(&[][..], 0), (&shader[..], 0), (&shader[..], RASTER_BLEND)] {
+                let (now, defined) = (filled(v, program, raster, false, clip), filled(v, program, raster, true, clip));
+                assert!(now == defined, "round {round}: {v:?}");
+                drawn += usize::from(now.2.is_some());
+                perspective += usize::from(now.2.is_some() && q > 1);
+            }
+        }
+        assert!(drawn > 5000 && perspective > 2000, "{drawn} {perspective}");
+    }
+
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn how_long_triangles_take() {
+        const S: u32 = 512;
+        let corner = |x, y, z, color, q| Vertex { x, y, z, color, u: x / 2, v: y / 2, q };
+        for (what, q) in [("even", [1, 1, 1]), ("perspective", [1 << 32, 1 << 30, 1 << 29])] {
+            let v = [corner(3, 5, 100, 0xffff_0000, q[0]), corner(500, 90, 9000, 0xff00_ff00, q[1]), corner(120, 505, 20_000, 0xff00_00ff, q[2])];
+            for by_definition in [true, false] {
+                let mut pixels = vec![0u32; (S * S) as usize];
+                let mut surface = Surface { pixels: &mut pixels, width: S, height: S, percent: 100 };
+                let all = (0, 0, S as i32, S as i32);
+                let mut canvas = Canvas { surface: &mut surface, row: S as usize, clip: all, pixels: all, damage: None, left: 1 << 40, skipped: 0 };
+                let mut scene = scene(&[], None, 0);
+                let from = std::time::Instant::now();
+                for _ in 0..50 {
+                    if by_definition { canvas.triangle_by_definition(&mut scene, v) } else { canvas.triangle(&mut scene, v) }
+                }
+                println!("{what} by_definition={by_definition}: {} us a triangle", from.elapsed().as_micros() / 50);
+            }
+        }
     }
 
     const RED: u32 = 0xffff_0000;

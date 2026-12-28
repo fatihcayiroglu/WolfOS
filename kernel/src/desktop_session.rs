@@ -572,6 +572,9 @@ impl Processes for KernelProcs<'_, '_> {
     fn gpu(&mut self, screen: usize) -> Report {
         crate::desktop_screens::report(screen)
     }
+    fn painted(&mut self) -> (u64, u64) {
+        crate::desktop_output::painted()
+    }
     fn smp(&mut self) -> Option<SmpReport> {
         Some(user_app::smp_report())
     }
@@ -784,13 +787,27 @@ impl crate::wolfpkg::Files for PackageFiles<'_> {
     }
 }
 
+/// What a screen says it can do, if it says anything.
+#[inline(never)]
+fn log_features(screen: usize, can: &wolfos_model::display_features::Features) {
+    let Some(refresh) = can.refresh else { return };
+    let (least, most) = can.range.unwrap_or((0, 0));
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_SCREEN_CAN screen={} millihertz={refresh} range={least}-{most} vrr={} hdr={} used=0\n",
+        screen + 1, can.vrr.map_or("none", |(kind, ..)| kind.name()), u8::from(can.hdr.is_some()),
+    ));
+}
+
 /// `gpu` on the serial line, for the QEMU acceptance step.
 #[inline(never)]
 fn log_gpu() {
+    let (changes, micros) = crate::desktop_output::painted();
+    serial::write_fmt(format_args!("WOLFOS_DESKTOP_PAINTED changes={changes} us={micros}\n"));
     for screen in 0..SCREENS {
-        let Report { fills, copies, pixels, resets, shown, untimed, engine: true, .. } = crate::desktop_screens::report(screen) else { continue };
+        log_features(screen, &crate::desktop_screens::report(screen).screen);
+        let Report { fills, copies, pixels, resets, shown, untimed, moved, engine: true, .. } = crate::desktop_screens::report(screen) else { continue };
         serial::write_fmt(format_args!(
-            "WOLFOS_GPU_COUNTS screen={} fills={fills} copies={copies} pixels={pixels} resets={resets} shown={shown} untimed={untimed}\n", screen + 1,
+            "WOLFOS_GPU_COUNTS screen={} fills={fills} copies={copies} pixels={pixels} resets={resets} shown={shown} untimed={untimed} moved={moved}\n", screen + 1,
         ));
     }
 }
@@ -1480,14 +1497,19 @@ pub fn run(
     link: &mut dyn net_service::Backend,
     disk: Option<&'static mut dyn wolf_files::Disk>,
 ) {
+    // SAFETY: boot CPU only, called once; only shared from here on.
+    let adapters = unsafe { (*(&raw mut ADAPTERS)).write(RefCell::new(adapters)) };
     desktop(boot, adapters, device, link, disk);
     free_program_memory();
 }
 
+/// The screens' adapters, out of the session's own frame.
+static mut ADAPTERS: MaybeUninit<RefCell<Adapters>> = MaybeUninit::uninit();
+
 #[inline(never)]
 fn desktop(
     boot: Boot,
-    adapters: Adapters,
+    adapters: &'static RefCell<Adapters>,
     device: &mut dyn Backend,
     link: &mut dyn net_service::Backend,
     disk: Option<&'static mut dyn wolf_files::Disk>,
@@ -1594,8 +1616,7 @@ fn desktop(
         words,
     };
     let mut kernel = KernelProcs { services: &services };
-    let adapters = RefCell::new(adapters);
-    let mut screens = Shared(&adapters);
+    let mut screens = Shared(adapters);
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
         Err(error) => {
@@ -1610,7 +1631,7 @@ fn desktop(
     let mut on_disk = desk.files_on_disk();
     desk.set_programs(&user_app::PROGRAMS, &mut kernel);
     desk.set_screens(&mut screens);
-    let mut shown = Shown::new(&adapters, boot.fonts);
+    let mut shown = Shown::new(adapters, boot.fonts);
     desk.set_glyphs(shown.glyphs());
     // The mouse is set up while every PS/2 IRQ is still masked.
     x86_64::instructions::interrupts::disable();

@@ -23,6 +23,7 @@ use x86_64::structures::paging::{Mapper, Page, PageSize, PageTableFlags, PhysFra
 use x86_64::{PhysAddr, VirtAddr};
 
 use wolfos_model::ati_2d;
+use wolfos_model::display_features::{self, Features};
 use wolfos_model::display_scale::{self, EDID_BYTES};
 use wolfos_model::display_viewport::Area;
 use crate::iommu_detect::TableAllocator;
@@ -89,6 +90,8 @@ struct Bochs {
     registers: Registers,
     pixels: *mut u32,
     memory: u64,
+    /// Windows whose pixels were moved.
+    moved: u64,
     offered: u16,
     /// Shown now, as last read back.
     size: Option<(u32, u32)>,
@@ -186,8 +189,24 @@ impl Adapters {
 
 /// What drives each screen, as `report` tells.
 static mut REPORTS: [Report; SCREENS] = [Report {
-    name: "", memory: 0, engine: false, beside: false, fills: 0, copies: 0, pixels: 0, resets: 0, shown: 0, untimed: 0,
+    name: "", memory: 0, engine: false, beside: false, fills: 0, copies: 0, pixels: 0, resets: 0, shown: 0, untimed: 0, moved: 0,
+    screen: NOTHING_SAID,
 }; SCREENS];
+
+const NOTHING_SAID: Features = Features { refresh: None, range: None, vrr: None, hdr: None };
+
+/// What each screen's EDID says it can do.
+static mut FEATURES: [Features; SCREENS] = [NOTHING_SAID; SCREENS];
+
+/// Keep what a screen's EDID says; one that is missing or damaged leaves
+/// what was known. How large it says it is.
+fn learn(screen: usize, edid: &[u8]) -> Option<(u32, u32)> {
+    if let Some(features) = display_features::read(edid) {
+        // SAFETY: boot CPU only, and `tell`, its reader, keeps no reference.
+        unsafe { (&raw mut FEATURES[screen]).write(features) };
+    }
+    millimetres(edid)
+}
 
 /// What drives a screen and what it has done, for `gpu` in WolfTerminal.
 pub fn report(screen: usize) -> Report {
@@ -206,7 +225,14 @@ impl Adapters {
 
     /// Move painted pixels of a screen.
     pub fn slide(&mut self, screen: usize, from: Area, to: (u32, u32)) -> Result<(), Slid> {
-        self.ati(screen).map_or(Err(Slid::Not), |ati| ati.slide(from, to))
+        match self.cards.get_mut(screen) {
+            Some(Some(Card::Ati(ati))) => ati.slide(from, to),
+            Some(Some(Card::Bochs(card))) if card.slide(from, to) => {
+                card.moved += 1;
+                Ok(())
+            }
+            _ => Err(Slid::Not),
+        }
     }
 
     /// These pixels of a screen were painted.
@@ -232,9 +258,11 @@ impl Adapters {
     fn tell(&self, screen: usize) {
         let now = match &self.cards[screen] {
             None => Report { name: if screen == 0 { "framebuffer" } else { "" }, ..Report::default() },
-            Some(Card::Bochs(card)) => Report { name: "bochs", memory: card.memory, ..Report::default() },
+            Some(Card::Bochs(card)) => Report { name: "bochs", memory: card.memory, moved: card.moved, ..Report::default() },
             Some(Card::Ati(card)) => card.report(),
         };
+        // SAFETY: boot CPU only, copied whole.
+        let now = Report { screen: unsafe { (&raw const FEATURES[screen]).read() }, ..now };
         // SAFETY: boot CPU only, and `report` keeps no reference.
         unsafe { (&raw mut REPORTS[screen]).write(now) };
     }
@@ -348,6 +376,26 @@ fn map_ati(
 }
 
 impl Bochs {
+    /// Move painted pixels, by the CPU: the adapter's memory is an
+    /// emulator's, read as fast as it is written. A real card's is not, and
+    /// a framebuffer that may be one is only ever written.
+    fn slide(&self, from: Area, (x, y): (u32, u32)) -> bool {
+        let Some((width, height)) = self.size else { return false };
+        let inside = |x: u32, y: u32| from.width.checked_add(x).is_some_and(|end| end <= width) && from.height.checked_add(y).is_some_and(|end| end <= height);
+        if !inside(from.x, from.y) || !inside(x, y) {
+            return false;
+        }
+        let at = |x: u32, y: u32| y as usize * width as usize + x as usize;
+        for n in 0..from.height {
+            // Rows from the side they move towards, so that none is lost.
+            let row = if y > from.y { from.height - 1 - n } else { n };
+            // SAFETY: both lie in the picture, which `set` and `map` checked
+            // to lie in the mapped memory; `copy` takes ones that overlap.
+            unsafe { core::ptr::copy(self.pixels.add(at(from.x, from.y + row)), self.pixels.add(at(x, y + row)), from.width as usize) };
+        }
+        true
+    }
+
     fn map(screen: usize, pixels: u64, registers: u64, hhdm: u64, entries: &[&Entry]) -> Option<Self> {
         let mut registers = Registers(map_registers(screen, registers, Size4KiB::SIZE, hhdm, entries)?);
         let memory = screen_modes::memory(&mut registers)?;
@@ -356,8 +404,8 @@ impl Bochs {
         let size = screen_modes::shown(&mut registers);
         // The BAR begins with the screen's EDID, or zeros without one.
         // SAFETY: bytes of the register page mapped above.
-        let edid: [u8; EDID_BYTES] = core::array::from_fn(|n| unsafe { registers.0.add(n).read_volatile() });
-        Some(Self { registers, pixels, memory, offered: screen_modes::fitting(bytes), size, millimetres: millimetres(&edid) })
+        let edid: [u8; 2 * EDID_BYTES] = core::array::from_fn(|n| unsafe { registers.0.add(n).read_volatile() });
+        Some(Self { registers, pixels, memory, moved: 0, offered: screen_modes::fitting(bytes), size, millimetres: learn(screen, &edid) })
     }
 
     fn set(&mut self, size: Option<(u32, u32)>) -> bool {
@@ -381,7 +429,7 @@ impl Bochs {
 }
 
 /// How large the screen of this EDID says it is; a damaged one says nothing.
-pub fn millimetres(edid: &[u8]) -> Option<(u32, u32)> {
+fn millimetres(edid: &[u8]) -> Option<(u32, u32)> {
     display_scale::physical_size(edid).ok()?.map(|size| (size.width_mm, size.height_mm))
 }
 
@@ -398,8 +446,8 @@ pub fn boot_millimetres(frame: &limine::framebuffer::Framebuffer) -> Option<(u32
         return None;
     }
     // SAFETY: Limine says that many bytes are there, in memory it mapped.
-    let edid = unsafe { (edid as *const [u8; EDID_BYTES]).read_unaligned() };
-    millimetres(&edid)
+    let edid = unsafe { core::slice::from_raw_parts(edid as *const u8, length.min(display_features::BYTES as u64) as usize) };
+    learn(0, edid)
 }
 
 /// A 32-bit memory BAR's address, if the firmware gave it one.

@@ -735,7 +735,9 @@ mod tests {
         let mib = |n: u64| n << 20;
         assert!(holds(Rage128, mib(16), (1280, 800), true));
         assert!(holds(Rage128, mib(16), (2560, 1440), false) && !holds(Rage128, mib(16), (2560, 1440), true));
-        assert!(holds(Rage128, mib(64), (3840, 2160), true) && !holds(Rage128, mib(32), (3840, 2160), false));
+        // 31.6 MiB: once in 32, twice in 64, and not in less.
+        assert!(holds(Rage128, mib(64), (3840, 2160), true) && !holds(Rage128, mib(63), (3840, 2160), true));
+        assert!(holds(Rage128, mib(32), (3840, 2160), false) && !holds(Rage128, mib(31), (3840, 2160), false));
         assert!(holds(Rage128, mib(128), (5120, 2880), true) && !holds(Rv100, mib(128), (5120, 2880), true));
         // 4320 rows are more than its counter holds.
         assert!(!holds(Rage128, mib(1024), (7680, 4320), false));
