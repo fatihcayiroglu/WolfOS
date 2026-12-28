@@ -7,13 +7,15 @@ whose primary master is one raw disk image, all zeros at first:
 1. First boot: the kernel finds the disk through PCI (IDE in
    compatibility mode) and ATA IDENTIFY, finds no WolfFS volume and leaves
    it alone, on the RAM disk. Typed in WolfTerminal: `layout us`,
+   `net off` (network.conf, which the disk takes along, ADR-0464),
    `disk format` (the blank disk becomes the volume), `layout us` again
    (settings.conf is written to the disk), `install hello` (apps/hello.elf)
    and `echo kept > keep.txt`, then `poweroff`.
 2. On the host, the image now holds the WolfFS superblock and the bytes
    of keep.txt.
-3. Second boot: the kernel mounts that volume at once (storage=disk, three
-   files), shows the desktop with the US layout it saved, and
+3. Second boot: the kernel mounts that volume at once (storage=disk, four
+   files), shows the desktop with the US layout it saved, keeps the network
+   switched off, and
    `run apps/hello.elf` loads the program from the disk, checks it with
    the ELF loader's audits, and runs it at CPL3 to exit 0.
 
@@ -43,6 +45,7 @@ APP_EXIT = re.compile(
 )
 FIRST = (
     ("l", "a", "y", "o", "u", "t", "spc", "u", "s", "ret"),
+    ("n", "e", "t", "spc", "o", "f", "f", "ret"),
     ("d", "i", "s", "k", "spc", "f", "o", "r", "m", "a", "t", "ret"),
     ("l", "a", "y", "o", "u", "t", "spc", "u", "s", "ret"),
     ("i", "n", "s", "t", "a", "l", "l", "spc", "h", "e", "l", "l", "o", "ret"),
@@ -52,6 +55,7 @@ FIRST = (
 SECOND = (
     ("r", "u", "n", "spc", "a", "p", "p", "s", "slash", "h", "e", "l", "l", "o", "dot", "e", "l", "f", "ret"),
 )
+NETWORK_OFF = "WOLFOS_NET_POLICY network=off apps=0 rules=0 readable=1"
 POWEROFF = ("p", "o", "w", "e", "r", "o", "f", "f", "ret")
 
 
@@ -70,7 +74,7 @@ def check_first(rows: list[str]) -> str:
         raise ValueError("a blank disk must be reported as not mounted")
     commands = [row for row in rows if row.startswith("WOLFOS_DESKTOP_COMMAND ")]
     want = [f"WOLFOS_DESKTOP_COMMAND name={name}"
-            for name in ("layout_us", "disk_format", "layout_us", "install", "echo", "poweroff")]
+            for name in ("layout_us", "net", "disk_format", "layout_us", "install", "echo", "poweroff")]
     if commands != want:
         raise ValueError(f"first boot commands {commands} != {want}")
     storage = [i for i, row in enumerate(rows) if row == "WOLFOS_DESKTOP_STORAGE storage=disk formatted=1"]
@@ -78,11 +82,11 @@ def check_first(rows: list[str]) -> str:
     if len(storage) != 1 or storage[0] < formatted:
         raise ValueError("the switch to the disk must follow disk format, once")
     changes = [row for row in rows[storage[0]:] if row.startswith("WOLFOS_DESKTOP_FILES_CHANGED ")]
-    # Files only, as WolfFS counts them: settings.conf, apps/hello.elf and
-    # keep.txt (the apps folder is not one).
-    if not changes or changes[-1] != "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1":
-        raise ValueError(f"the disk volume must end with three files: {changes}")
-    return "blank disk found, left alone, formatted on request, three files written"
+    # Files only, as WolfFS counts them: network.conf, settings.conf,
+    # apps/hello.elf and keep.txt (the apps folder is not one).
+    if not changes or changes[-1] != "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1":
+        raise ValueError(f"the disk volume must end with four files: {changes}")
+    return "blank disk found, left alone, formatted on request, four files written"
 
 
 def check_image(image: bytes) -> str:
@@ -106,17 +110,19 @@ def check_second(rows: list[str]) -> str:
     if any(row.startswith("WOLFOS_DISK_NOT_MOUNTED") for row in rows):
         raise ValueError("the formatted disk did not mount")
     files = [FILES.fullmatch(row) for row in rows if row.startswith("WOLFOS_DESKTOP_FILES ")]
-    if len(files) != 1 or not files[0] or files[0].group(1) != "disk" or files[0].group(3) != "3":
-        raise ValueError(f"second boot must mount the disk with its three files: {files}")
+    if len(files) != 1 or not files[0] or files[0].group(1) != "disk" or files[0].group(3) != "4":
+        raise ValueError(f"second boot must mount the disk with its four files: {files}")
     ready = [READY_LAYOUT.fullmatch(row) for row in rows if row.startswith("WOLFOS_DESKTOP_READY ")]
     if len(ready) != 1 or not ready[0] or ready[0].group(1) != "us":
         raise ValueError(f"the saved US layout was not restored: {ready}")
+    if rows.count(NETWORK_OFF) != 1:
+        raise ValueError("the network the user switched off came back on")
     loaded = [row for row in rows if row.startswith("WOLFOS_APP_FILE ")]
     if len(loaded) != 1 or not re.fullmatch(r"WOLFOS_APP_FILE path=apps/hello\.elf bytes=\d+", loaded[0]):
         raise ValueError(f"hello.elf was not loaded from the disk: {loaded}")
     if sum(1 for row in rows if APP_EXIT.fullmatch(row)) != 1:
         raise ValueError("hello from the disk did not exit 0 with its frames freed")
-    return "mounted from disk, layout us restored, apps/hello.elf ran to exit 0"
+    return "mounted from disk, layout us restored, network still off, apps/hello.elf ran to exit 0"
 
 
 def boot(iso: Path, disk: Path, keys: tuple, until: bytes, label: str) -> bytes:

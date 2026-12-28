@@ -24,7 +24,8 @@ program may connect.
   of a name's addresses the ones refused are passed over. A caller is judged
   before anything is answered but a refusal, and each datagram by itself.
 - **A change holds at once.** What it refuses ends, with a reset to the other
-  side, and what it does not concern goes on.
+  side, and what it does not concern goes on. A blank disk that becomes the
+  volume takes the decisions along.
 - **Off** is a pulled cable for the stack: connections are ended, then nothing
   is sent, no lease renewed, no neighbour answered.
 - **A file that cannot be read keeps the network off** and says so. A rule
@@ -39,6 +40,8 @@ Host tests: `net_policy`, `net_service`, `net_stack`, `desktop_shell`,
 allowed for good; a new rule ends its open connection and leaves another
 program's; switched off, the host's server hears nothing; a blocked program
 is refused consent. The host's servers decide, not only the kernel's word.
+`scripts/qemu_desktop_disk_smoke.py` switches the network off, makes a blank
+disk the volume, and finds it still off at the next start.
 
 ## Limits
 

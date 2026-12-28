@@ -2910,7 +2910,7 @@ pub mod desk {
         fn terminal_input(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
                         let mut seen = None;
                         let own = self.complete(Facts::default());
-                        let before = self.files.summary();
+                        let (before, on_disk) = (self.files.summary(), self.files.on_disk());
                         let mut none = NoProcesses;
                         let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
                             Some(procs) => procs,
@@ -2979,7 +2979,10 @@ pub mod desk {
                             self.show_status()?;
                             self.store_settings()?;
                         }
-                        if matches!(action, Action::Network) {
+                        // A disk that became the volume takes what was decided
+                        // before it along.
+                        let moved = self.files.on_disk() != on_disk && self.network_decided();
+                        if matches!(action, Action::Network) || moved {
                             self.store_network()?;
                         }
                         // A file command changed the volume: WolfFiles shows it.
@@ -5313,6 +5316,19 @@ pub mod desk {
                 });
             }
             if changed { self.store_network() } else { Ok(()) }
+        }
+
+        /// Whether the user decided anything about the network.
+        #[inline(never)]
+        fn network_decided(&mut self) -> bool {
+            let mut decided = false;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.net_policy(&mut |policy| {
+                    decided = !policy.damaged && *policy != Policy::new();
+                    false
+                });
+            }
+            decided
         }
 
         /// Write what the user decided about the network to WolfFS.
