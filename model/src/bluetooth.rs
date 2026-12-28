@@ -1,18 +1,21 @@
 //! A Bluetooth Low Energy host: HCI, the fixed L2CAP channels and an ATT
-//! client. It finds devices, connects to one, lists its services and reads
-//! what it lets anyone read.
+//! client. It finds devices, connects to a few, lists their services, reads
+//! what they let anyone read, and hears what is typed on them.
 //!
 //! Pure logic: packets in, packets out. The caller moves them over its
 //! transport and keeps the clock. Neither side is trusted. A controller that
 //! breaks HCI's rules is an `Error`, after which it must be reset; a peer that
 //! breaks L2CAP's or ATT's is disconnected and leaves its reason in `fault`.
 //!
-//! There is no pairing and so no encryption. Pairing is refused, a value that
-//! needs it stays unread, and nothing received here may be taken as input:
-//! a keyboard is only usable once its link can be encrypted.
+//! Input comes only over an encrypted link, from devices the user paired
+//! (`pairing`, `gatt_input`). A device nobody pairs is refused when it asks,
+//! and a value that needs encryption stays unread.
 //!
 //! Numbers are from the Bluetooth Core Specification 5.4: volume 4 part E
 //! (HCI), volume 3 parts A (L2CAP), F (ATT), G (GATT) and H (SMP).
+
+use crate::gatt_input;
+use crate::pairing::{self, Bond, Cipher, Failure, Pairing, Step};
 
 /// The longest event: its two header bytes and 255 parameters.
 pub const EVENT_MAX: usize = 257;
@@ -43,8 +46,18 @@ const LE_SCAN_PARAMETERS: u16 = opcode(8, 0x0b);
 const LE_SCAN_ENABLE: u16 = opcode(8, 0x0c);
 const LE_CONNECT: u16 = opcode(8, 0x0d);
 const LE_CONNECT_CANCEL: u16 = opcode(8, 0x0e);
+const LE_ENCRYPT: u16 = opcode(8, 0x19);
+const LE_READ_PUBLIC_KEY: u16 = opcode(8, 0x25);
+const LE_SHARE_SECRET: u16 = opcode(8, 0x26);
+
+/// Scan parameters: active, so names come too, half of every 60 ms, from our
+/// random address, everyone welcome.
+const SCAN_ACTIVE: [u8; 7] = [1, 0x60, 0, 0x30, 0, 1, 0];
+/// Only listening, 30 of every 160 ms.
+const SCAN_QUIET: [u8; 7] = [0, 0, 1, 0x30, 0, 1, 0];
 
 const EVENT_DISCONNECTED: u8 = 0x05;
+const EVENT_ENCRYPTION: u8 = 0x08;
 const EVENT_COMPLETE: u8 = 0x0e;
 const EVENT_STATUS: u8 = 0x0f;
 const EVENT_HARDWARE: u8 = 0x10;
@@ -52,9 +65,13 @@ const EVENT_SENT: u8 = 0x13;
 const EVENT_LE: u8 = 0x3e;
 const LE_CONNECTED: u8 = 0x01;
 const LE_REPORT: u8 = 0x02;
-/// Disconnection Complete, Hardware Error and LE Meta; the answers to
-/// commands and Number Of Completed Packets cannot be masked.
-const EVENTS: u64 = 1 << 4 | 1 << 15 | 1 << 61;
+const LE_PUBLIC_KEY: u8 = 0x08;
+const LE_SECRET: u8 = 0x09;
+/// Disconnection Complete, Encryption Change, Hardware Error and LE Meta; the
+/// answers to commands and Number Of Completed Packets cannot be masked.
+const EVENTS: u64 = 1 << 4 | 1 << 7 | 1 << 15 | 1 << 61;
+/// Connections, advertising, and the two about keys.
+const LE_EVENTS: u64 = 1 << 0 | 1 << 1 | 1 << 7 | 1 << 8;
 const REMOTE_USER_TERMINATED: u8 = 0x13;
 /// The LE Supported (Controller) feature: byte 4, bit 6.
 const FEATURE_LE: u64 = 1 << 38;
@@ -67,6 +84,7 @@ const ATT_ERROR: u8 = 0x01;
 const ATT_MTU: u8 = 0x02;
 const ATT_READ_BY_TYPE: u8 = 0x08;
 const ATT_READ_BY_GROUP: u8 = 0x10;
+const ATT_NOTIFICATION: u8 = 0x1b;
 const ATT_INDICATION: u8 = 0x1d;
 const ATT_CONFIRM: u8 = 0x1e;
 const ATT_NOT_SUPPORTED: u8 = 0x06;
@@ -175,16 +193,19 @@ pub enum Kind {
     Acl,
 }
 
+/// The longest packet given to it: a device's public key in a command.
+pub const PACKET_MAX: usize = 3 + 64;
+
 /// One packet for the controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Packet {
     pub kind: Kind,
-    bytes: [u8; 32],
+    bytes: [u8; PACKET_MAX],
     len: usize,
 }
 
 impl Packet {
-    const EMPTY: Self = Self { kind: Kind::Command, bytes: [0; 32], len: 0 };
+    const EMPTY: Self = Self { kind: Kind::Command, bytes: [0; PACKET_MAX], len: 0 };
 
     fn new(kind: Kind, parts: &[&[u8]]) -> Self {
         let mut packet = Self { kind, ..Self::EMPTY };
@@ -248,6 +269,13 @@ pub struct Found {
     pub input: bool,
 }
 
+impl Found {
+    const EMPTY: Self = Self {
+        address: Address { bytes: [0; 6], random: false }, name: Name { bytes: [0; NAME_MAX], len: 0 },
+        connectable: false, rssi: 0, input: false,
+    };
+}
+
 /// What the controller said about itself.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Controller {
@@ -267,7 +295,8 @@ pub enum Unread {
     Other(u8),
 }
 
-/// What a packet changed, for the caller.
+/// What a packet changed, for the caller. All but the first three are about
+/// the device `Host::at` names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum News {
     /// The controller can scan and connect.
@@ -275,6 +304,8 @@ pub enum News {
     /// `found` has a new device, or more about one.
     Found,
     ScanEnded,
+    /// While watching: `heard` has who can be connected to.
+    Heard,
     Connected,
     /// No connection was made: HCI's error code.
     NotConnected(u8),
@@ -284,18 +315,38 @@ pub enum News {
     Read(Result<(), Unread>),
     /// The link is gone: HCI's reason.
     Disconnected(u8),
+    /// `secure` has something to work out.
+    Security,
+    /// Show it, for the device to be typed on.
+    Passkey(u32),
+    Paired(Bond),
+    NotPaired(Failure),
+    /// The link is encrypted with the key of a device that was paired.
+    Encrypted,
+    /// It would not be: HCI's error code. The device may have forgotten us.
+    NotEncrypted(u8),
+    /// `input_map` explains what is going to come.
+    InputReady,
+    InputFailed(&'static str),
+    /// `value` holds one report, its number first where the map has them.
+    Input,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
-    /// The next command of `SETUP` to be answered.
-    Setup(usize),
-    Idle,
-    Scanning,
+    Free,
     Connecting,
     Linked,
     /// Disconnect was asked for.
     Leaving,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scan {
+    Off,
+    /// The first answer says it has begun, the second that it has ended.
+    Asked { watch: bool },
+    On { watch: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -305,6 +356,7 @@ enum Asked {
     /// Services from this handle on.
     Services(u16),
     Value,
+    Input,
 }
 
 const SETUP: [u16; 10] = [
@@ -312,152 +364,357 @@ const SETUP: [u16; 10] = [
     READ_BUFFERS, LE_SET_RANDOM_ADDRESS, LE_SCAN_PARAMETERS,
 ];
 
-pub struct Host {
+/// Devices connected to at once.
+pub const LINKS: usize = 3;
+/// Commands waiting: one of the caller's with what it needs first, and for
+/// each link one to encrypt and one to end it.
+const COMMANDS: usize = 3 + 2 * LINKS;
+
+/// One L2CAP message on its way out.
+#[derive(Clone, Copy)]
+struct Outgoing {
+    bytes: [u8; 4 + pairing::MESSAGE_MAX],
+    len: usize,
+}
+
+impl Outgoing {
+    const EMPTY: Self = Self { bytes: [0; 4 + pairing::MESSAGE_MAX], len: 0 };
+}
+
+/// One device, connected to or being connected to.
+struct Link {
     state: State,
-    /// Our address on air: random, so the controller's own is never sent.
+    handle: u16,
+    peer: Address,
+    answers: [Outgoing; 8],
+    queued: usize,
+    /// How much of the first of them has gone out.
+    gone: usize,
+    /// ACL packets with the controller.
+    sent: u16,
+    asked: Asked,
+    message: [u8; 4 + MTU],
+    have: usize,
+    /// The longest attribute message both sides take.
+    mtu: usize,
+    services: [u16; SERVICES_MAX],
+    /// The first and last handle of each.
+    ranges: [(u16, u16); SERVICES_MAX],
+    service_count: usize,
+    value: [u8; MTU],
+    value_len: usize,
+    /// Encrypted, with a key from Secure Connections.
+    secure: bool,
+    input: Option<gatt_input::Client>,
+    /// The rule it broke.
+    fault: Option<&'static str>,
+}
+
+impl Link {
+    const FREE: Self = Self {
+        state: State::Free, handle: 0, peer: Address { bytes: [0; 6], random: false },
+        answers: [Outgoing::EMPTY; 8], queued: 0, gone: 0, sent: 0, asked: Asked::Nothing,
+        message: [0; 4 + MTU], have: 0, mtu: DEFAULT_MTU, services: [0; SERVICES_MAX],
+        ranges: [(0, 0); SERVICES_MAX], service_count: 0, value: [0; MTU], value_len: 0, secure: false,
+        input: None, fault: None,
+    };
+
+    fn there(&self) -> bool {
+        matches!(self.state, State::Linked | State::Leaving)
+    }
+}
+
+/// Where the one pairing at a time is.
+enum Bonding {
+    None,
+    /// For the controller's new key.
+    Key { link: usize, passkey: u32 },
+    On { link: usize, pairing: Pairing },
+}
+
+/// What waits for `secure`.
+#[derive(Clone, Copy)]
+enum Pending {
+    Nothing,
+    /// The message of the link that is paired with, this long.
+    Message(usize),
+    Secret(Option<[u8; 32]>),
+}
+
+pub struct Host {
+    /// The next command of `SETUP` to be answered, until all were.
+    setup: Option<usize>,
+    /// Our address on air while looking for devices: random, so the
+    /// controller's own is never sent.
     own: [u8; 6],
+    /// The one devices that were paired know us by, and which is set now.
+    lasting: Option<[u8; 6]>,
+    uses_lasting: bool,
     pub controller: Controller,
-    command: Option<Packet>,
+    commands: [Packet; COMMANDS],
+    ordered: usize,
     /// The command sent and not answered yet.
     waiting: Option<u16>,
     /// Whether the controller takes another command.
     ready: bool,
-    answers: [Packet; 8],
-    queued: usize,
-    /// ACL packets with the controller.
-    sent: u16,
+    scan: Scan,
+    /// The scan parameters the controller has are those of `watch`.
+    watchful: bool,
     found: [Found; FOUND_MAX],
     count: usize,
     /// Devices the list had no room for.
     pub overlooked: u32,
-    handle: u16,
-    peer: Address,
-    asked: Asked,
-    message: [u8; 4 + MTU],
-    have: usize,
-    services: [u16; SERVICES_MAX],
-    service_count: usize,
-    value: [u8; MTU],
-    value_len: usize,
-    /// The rule the last peer broke.
-    pub fault: Option<&'static str>,
+    heard: [Address; 4],
+    heard_count: usize,
+    links: [Link; LINKS],
+    /// The link that news, questions and answers are about.
+    pub at: usize,
+    bonding: Bonding,
+    pending: Pending,
 }
 
 impl Host {
     /// A host for a controller just plugged in. `random` makes the address it
     /// uses on air: a non-resolvable private one, new each time.
     pub fn new(random: [u8; 6]) -> Self {
-        let mut own = random;
-        own[5] &= 0x3f;
-        // Neither all zeros nor all ones is allowed.
-        if own[..5].iter().all(|&b| b == own[0]) {
-            own[0] ^= 0x5a;
-        }
-        let mut host = Self {
-            state: State::Setup(0),
-            own,
-            controller: Controller::default(),
-            command: None,
-            waiting: None,
-            ready: true,
-            answers: [Packet::EMPTY; 8],
-            queued: 0,
-            sent: 0,
-            found: [Found::default(); FOUND_MAX],
-            count: 0,
-            overlooked: 0,
-            handle: 0,
-            peer: Address::default(),
-            asked: Asked::Nothing,
-            message: [0; 4 + MTU],
-            have: 0,
-            services: [0; SERVICES_MAX],
-            service_count: 0,
-            value: [0; MTU],
-            value_len: 0,
-            fault: None,
-        };
-        host.order(RESET, &[]);
+        let mut host = Self::OFF;
+        host.begin(random);
         host
+    }
+
+    /// One without a controller, for a static; `begin` starts it.
+    pub const OFF: Self = Self {
+        setup: Some(0),
+        own: [0; 6],
+        lasting: None,
+        uses_lasting: false,
+        controller: Controller { address: [0; 6], hci_version: 0, manufacturer: 0, acl_length: 0, acl_packets: 0 },
+        commands: [Packet::EMPTY; COMMANDS],
+        ordered: 0,
+        waiting: None,
+        ready: true,
+        scan: Scan::Off,
+        watchful: false,
+        found: [Found::EMPTY; FOUND_MAX],
+        count: 0,
+        overlooked: 0,
+        heard: [Address { bytes: [0; 6], random: false }; 4],
+        heard_count: 0,
+        links: [Link::FREE; LINKS],
+        at: 0,
+        bonding: Bonding::None,
+        pending: Pending::Nothing,
+    };
+
+    /// Begin on one that is `OFF`.
+    pub fn begin(&mut self, random: [u8; 6]) {
+        self.own = random;
+        self.own[5] &= 0x3f;
+        // Neither all zeros nor all ones is allowed.
+        if self.own[..5].iter().all(|&b| b == self.own[0]) {
+            self.own[0] ^= 0x5a;
+        }
+        self.order(RESET, &[]);
+    }
+
+    /// Connect from this address, which devices that are paired know us by,
+    /// from now on. It is a static random one: its two highest bits are set.
+    pub fn known_as(&mut self, mut address: [u8; 6]) {
+        address[5] |= 0xc0;
+        self.lasting = Some(address);
+        self.uses_lasting = false;
     }
 
     pub fn found(&self) -> &[Found] {
         &self.found[..self.count]
     }
 
+    /// Who can be connected to, by the last `News::Heard`.
+    pub fn heard(&self) -> &[Address] {
+        &self.heard[..self.heard_count]
+    }
+
+    fn link(&self) -> &Link {
+        &self.links[self.at]
+    }
+
+    fn link_mut(&mut self) -> &mut Link {
+        &mut self.links[self.at]
+    }
+
     /// The device connected to, or being connected to.
     pub fn peer(&self) -> Address {
-        self.peer
+        self.link().peer
     }
 
     /// The primary services with 16-bit names.
     pub fn services(&self) -> &[u16] {
-        &self.services[..self.service_count]
+        &self.link().services[..self.link().service_count]
     }
 
     pub fn value(&self) -> &[u8] {
-        &self.value[..self.value_len]
+        &self.link().value[..self.link().value_len]
+    }
+
+    /// The rule the device broke that was left for it.
+    pub fn fault(&self) -> Option<&'static str> {
+        self.link().fault
+    }
+
+    /// The report descriptor of its input service.
+    pub fn input_map(&self) -> &[u8] {
+        self.link().input.as_ref().map_or(&[], gatt_input::Client::map)
+    }
+
+    /// The link with this device, if there is one.
+    pub fn link_to(&self, peer: Address) -> Option<usize> {
+        self.links.iter().position(|link| link.state != State::Free && link.peer == peer)
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.links.iter().any(|link| link.state == State::Free)
+    }
+
+    /// Whether nothing is under way that a scan or a connection would have
+    /// to wait for.
+    pub fn is_idle(&self) -> bool {
+        self.setup.is_none() && self.scan == Scan::Off && self.connecting().is_none() && self.quiet()
+    }
+
+    pub fn is_pairing(&self) -> bool {
+        !matches!(self.bonding, Bonding::None)
+    }
+
+    fn connecting(&self) -> Option<usize> {
+        self.links.iter().position(|link| link.state == State::Connecting)
+    }
+
+    fn quiet(&self) -> bool {
+        self.ordered == 0 && self.waiting.is_none()
     }
 
     /// The next packet to give to the controller.
     pub fn next(&mut self) -> Option<Packet> {
-        if self.ready && self.waiting.is_none()
-            && let Some(command) = self.command.take()
-        {
+        if self.ready && self.waiting.is_none() && self.ordered != 0 {
+            let command = self.commands[0];
+            self.commands.copy_within(1.., 0);
+            self.commands[COMMANDS - 1] = Packet::EMPTY;
+            self.ordered -= 1;
             self.waiting = Some(le16(&command.bytes, 0));
             return Some(command);
         }
-        if self.queued == 0 || self.sent >= self.controller.acl_packets {
+        if self.links.iter().map(|link| link.sent).sum::<u16>() >= self.controller.acl_packets {
             return None;
         }
-        let packet = self.answers[0];
-        self.answers.copy_within(1.., 0);
-        self.queued -= 1;
-        self.sent += 1;
+        // The one with the fewest on their way comes first.
+        let link = self.links.iter_mut().filter(|link| link.queued != 0).min_by_key(|link| link.sent)?;
+        let whole = &link.answers[0];
+        let room = usize::from(self.controller.acl_length).min(PACKET_MAX - 4);
+        let end = whole.len.min(link.gone + room);
+        // The rest of a message that was begun is marked as such.
+        let handle = link.handle | if link.gone == 0 { 0 } else { 1 << 12 };
+        let piece = &whole.bytes[link.gone..end];
+        let packet = Packet::new(Kind::Acl, &[&handle.to_le_bytes(), &(piece.len() as u16).to_le_bytes(), piece]);
+        link.gone = end;
+        if end == whole.len {
+            link.answers.copy_within(1.., 0);
+            (link.queued, link.gone) = (link.queued - 1, 0);
+        }
+        link.sent += 1;
         Some(packet)
     }
 
     pub fn scan(&mut self) -> Result<(), Error> {
-        self.free_in(State::Idle)?;
+        self.free_to_scan()?;
         self.count = 0;
         self.overlooked = 0;
-        self.state = State::Scanning;
+        self.come_from(false);
+        if core::mem::take(&mut self.watchful) {
+            self.order(LE_SCAN_PARAMETERS, &[&SCAN_ACTIVE]);
+        }
+        self.scan = Scan::Asked { watch: false };
         // Report each device once.
         self.order(LE_SCAN_ENABLE, &[&[1, 1]]);
         Ok(())
     }
 
+    /// Listen now and then for devices that want to be connected to, and say
+    /// nothing. It ends like a scan.
+    pub fn watch(&mut self) -> Result<(), Error> {
+        self.free_to_scan()?;
+        self.come_from(false);
+        if !core::mem::replace(&mut self.watchful, true) {
+            self.order(LE_SCAN_PARAMETERS, &[&SCAN_QUIET]);
+        }
+        self.scan = Scan::Asked { watch: true };
+        self.order(LE_SCAN_ENABLE, &[&[1, 0]]);
+        Ok(())
+    }
+
     pub fn stop_scan(&mut self) -> Result<(), Error> {
-        self.free_in(State::Scanning)?;
+        if !matches!(self.scan, Scan::On { .. }) || !self.quiet() {
+            return Err(Error::Busy);
+        }
         self.order(LE_SCAN_ENABLE, &[&[0, 0]]);
         Ok(())
     }
 
+    fn free_to_scan(&self) -> Result<(), Error> {
+        if self.is_idle() { Ok(()) } else { Err(Error::Busy) }
+    }
+
+    /// The address used on air: the lasting one towards a device to be
+    /// connected to, if there is one.
+    fn come_from(&mut self, lasting: bool) {
+        let Some(known) = self.lasting else { return };
+        if self.uses_lasting != lasting {
+            self.uses_lasting = lasting;
+            let address = if lasting { known } else { self.own };
+            self.order(LE_SET_RANDOM_ADDRESS, &[&address]);
+        }
+    }
+
     pub fn connect(&mut self, to: Address) -> Result<(), Error> {
-        self.free_in(State::Idle)?;
-        self.state = State::Connecting;
-        self.peer = to;
-        self.fault = None;
-        (self.sent, self.queued, self.have) = (0, 0, 0);
-        (self.asked, self.service_count, self.value_len) = (Asked::Nothing, 0, 0);
+        // 30 to 50 ms between exchanges, none skipped.
+        self.connect_at(to, 24, 40, 0)
+    }
+
+    /// Connect to a keyboard or a mouse, which needs to be heard sooner:
+    /// every 11 to 15 ms. It need not answer while nothing is done with it.
+    pub fn connect_input(&mut self, to: Address) -> Result<(), Error> {
+        self.connect_at(to, 9, 12, 20)
+    }
+
+    fn connect_at(&mut self, to: Address, least: u16, most: u16, skipped: u16) -> Result<(), Error> {
+        self.free_to_scan()?;
+        if self.link_to(to).is_some() {
+            return Err(Error::Busy);
+        }
+        self.at = self.links.iter().position(|link| link.state == State::Free).ok_or(Error::Busy)?;
+        *self.link_mut() = Link { state: State::Connecting, peer: to, ..Link::FREE };
+        self.come_from(true);
         self.order(LE_CONNECT, &[
             // Listen 30 of every 60 ms for this one address.
             &0x60u16.to_le_bytes(), &0x30u16.to_le_bytes(), &[0, to.random.into()], &to.bytes, &[1],
-            // 30 to 50 ms between exchanges, none skipped, lost after 4 s.
-            &24u16.to_le_bytes(), &40u16.to_le_bytes(), &0u16.to_le_bytes(), &400u16.to_le_bytes(), &[0; 4],
+            // Lost after 4 s.
+            &least.to_le_bytes(), &most.to_le_bytes(), &skipped.to_le_bytes(), &400u16.to_le_bytes(), &[0; 4],
         ]);
         Ok(())
     }
 
     /// Stop trying; `NotConnected` or, if it was too late, `Connected` follows.
     pub fn cancel(&mut self) -> Result<(), Error> {
-        self.free_in(State::Connecting)?;
+        if self.connecting().is_none() || !self.quiet() {
+            return Err(Error::Busy);
+        }
         self.order(LE_CONNECT_CANCEL, &[]);
         Ok(())
     }
 
     pub fn disconnect(&mut self) -> Result<(), Error> {
-        self.free_in(State::Linked)?;
+        if self.link().state != State::Linked {
+            return Err(Error::Busy);
+        }
         self.leave();
         Ok(())
     }
@@ -465,7 +722,7 @@ impl Host {
     /// Ask for the connected device's services.
     pub fn discover(&mut self) -> Result<(), Error> {
         self.free_to_ask()?;
-        self.service_count = 0;
+        self.link_mut().service_count = 0;
         self.ask_services(1);
         Ok(())
     }
@@ -473,18 +730,53 @@ impl Host {
     /// Ask for the first characteristic named `uuid`.
     pub fn read(&mut self, uuid: u16) -> Result<(), Error> {
         self.free_to_ask()?;
-        self.value_len = 0;
-        self.asked = Asked::Value;
+        let link = self.link_mut();
+        (link.value_len, link.asked) = (0, Asked::Value);
         self.att(&[&[ATT_READ_BY_TYPE, 1, 0, 0xff, 0xff], &uuid.to_le_bytes()]);
         Ok(())
     }
 
-    fn free_in(&self, state: State) -> Result<(), Error> {
-        if self.state == state && self.command.is_none() && self.waiting.is_none() { Ok(()) } else { Err(Error::Busy) }
+    /// Have the device send what is done with it. Only over a link that is
+    /// encrypted, and after its services are known.
+    pub fn open_input(&mut self) -> Result<(), Error> {
+        self.free_to_ask()?;
+        let link = self.link_mut();
+        let service = link.services[..link.service_count].iter().position(|&uuid| uuid == SERVICE_HID);
+        let (true, Some(service)) = (link.secure, service) else { return Err(Error::Busy) };
+        let (start, end) = link.ranges[service];
+        (link.input, link.asked) = (Some(gatt_input::Client::new(start, end)), Asked::Input);
+        self.ask_input();
+        Ok(())
+    }
+
+    /// Pair with the connected device, one at a time. `passkey` is random.
+    pub fn pair(&mut self, passkey: u32) -> Result<(), Error> {
+        self.free_to_ask()?;
+        if self.is_pairing() || self.link().secure || !self.quiet() || self.lasting.is_none() {
+            return Err(Error::Busy);
+        }
+        self.bonding = Bonding::Key { link: self.at, passkey };
+        self.order(LE_READ_PUBLIC_KEY, &[]);
+        Ok(())
+    }
+
+    /// Encrypt the link with the key of a device that was paired.
+    pub fn encrypt(&mut self, key: &[u8; 16]) -> Result<(), Error> {
+        if self.link().state != State::Linked || self.link().secure || self.is_pairing() {
+            return Err(Error::Busy);
+        }
+        self.order_encryption(key);
+        Ok(())
+    }
+
+    fn order_encryption(&mut self, key: &[u8; 16]) {
+        // No random number nor diversifier with Secure Connections.
+        let handle = self.link().handle.to_le_bytes();
+        self.order(LE_ENCRYPT, &[&handle, &[0; 10], key]);
     }
 
     fn free_to_ask(&self) -> Result<(), Error> {
-        if self.state == State::Linked && self.asked == Asked::Nothing { Ok(()) } else { Err(Error::Busy) }
+        if self.link().state == State::Linked && self.link().asked == Asked::Nothing { Ok(()) } else { Err(Error::Busy) }
     }
 
     fn order(&mut self, opcode: u16, parameters: &[&[u8]]) {
@@ -494,41 +786,60 @@ impl Host {
             packet.bytes[packet.len..packet.len + part.len()].copy_from_slice(part);
             packet.len += part.len();
         }
-        self.command = Some(packet);
+        // There is room: see `COMMANDS`.
+        if let Some(place) = self.commands.get_mut(self.ordered) {
+            *place = packet;
+            self.ordered += 1;
+        }
+    }
+
+    /// Commands about a link that is gone are not sent any more.
+    fn withdraw(&mut self, handle: u16) {
+        let mut kept = 0;
+        for index in 0..self.ordered {
+            let command = self.commands[index];
+            let about = matches!(le16(&command.bytes, 0), DISCONNECT | LE_ENCRYPT) && le16(&command.bytes, 3) == handle;
+            if !about {
+                self.commands[kept] = command;
+                kept += 1;
+            }
+        }
+        self.commands[kept..self.ordered].fill(Packet::EMPTY);
+        self.ordered = kept;
     }
 
     fn leave(&mut self) {
-        self.state = State::Leaving;
-        self.queued = 0;
-        self.asked = Asked::Nothing;
-        let handle = self.handle.to_le_bytes();
-        self.order(DISCONNECT, &[&handle, &[REMOTE_USER_TERMINATED]]);
+        let link = self.link_mut();
+        if link.state != State::Linked {
+            return;
+        }
+        (link.state, link.queued, link.gone, link.asked) = (State::Leaving, 0, 0, Asked::Nothing);
+        let handle = link.handle;
+        self.withdraw(handle);
+        self.order(DISCONNECT, &[&handle.to_le_bytes(), &[REMOTE_USER_TERMINATED]]);
     }
 
     /// The peer broke `rule`.
     fn refuse(&mut self, rule: &'static str) {
-        self.fault = Some(rule);
+        self.link_mut().fault = Some(rule);
         self.leave();
     }
 
-    /// Queue one L2CAP message. Every one here fits the 27 bytes any
-    /// controller takes. A peer that makes us queue more than eight does not
-    /// wait for what we send, and is left.
+    /// Queue one L2CAP message. A peer that makes us queue more than eight
+    /// does not wait for what we send, and is left.
     fn send(&mut self, channel: u16, parts: &[&[u8]]) {
-        if self.queued == self.answers.len() {
+        let link = self.link_mut();
+        if link.queued == link.answers.len() {
             return self.refuse("peer_floods");
         }
         let length: usize = parts.iter().map(|part| part.len()).sum();
-        let mut packet = Packet::new(Kind::Acl, &[
-            &self.handle.to_le_bytes(), &(length as u16 + 4).to_le_bytes(),
-            &(length as u16).to_le_bytes(), &channel.to_le_bytes(),
-        ]);
-        for part in parts {
-            packet.bytes[packet.len..packet.len + part.len()].copy_from_slice(part);
-            packet.len += part.len();
+        let whole = &mut link.answers[link.queued];
+        whole.len = 0;
+        for part in [&(length as u16).to_le_bytes()[..], &channel.to_le_bytes()].iter().chain(parts) {
+            whole.bytes[whole.len..whole.len + part.len()].copy_from_slice(part);
+            whole.len += part.len();
         }
-        self.answers[self.queued] = packet;
-        self.queued += 1;
+        link.queued += 1;
     }
 
     fn att(&mut self, parts: &[&[u8]]) {
@@ -536,8 +847,21 @@ impl Host {
     }
 
     fn ask_services(&mut self, from: u16) {
-        self.asked = Asked::Services(from);
+        self.link_mut().asked = Asked::Services(from);
         self.att(&[&[ATT_READ_BY_GROUP], &from.to_le_bytes(), &[0xff, 0xff], &PRIMARY_SERVICE.to_le_bytes()]);
+    }
+
+    fn ask_input(&mut self) {
+        if let Some(question) = self.link().input.as_ref().and_then(gatt_input::Client::question) {
+            self.att(&[question.bytes()]);
+        }
+    }
+
+    /// Turn to the link with this handle, if there is one.
+    fn turn_to(&mut self, handle: u16) -> bool {
+        let at = self.links.iter().position(|link| link.there() && link.handle == handle & 0xfff);
+        self.at = at.unwrap_or(self.at);
+        at.is_some()
     }
 
     /// One whole event from the controller.
@@ -571,13 +895,11 @@ impl Host {
                     return Err(Error::UnexpectedAnswer);
                 }
                 match (opcode, status) {
-                    (LE_CONNECT | DISCONNECT, 0) => Ok(None),
-                    (LE_CONNECT, status) => {
-                        self.state = State::Idle;
-                        Ok(Some(News::NotConnected(status)))
-                    }
+                    (LE_CONNECT | DISCONNECT | LE_READ_PUBLIC_KEY | LE_SHARE_SECRET | LE_ENCRYPT, 0) => Ok(None),
+                    (LE_CONNECT, status) => Ok(self.not_connected(status)),
                     // The link ended by itself first; its event says so.
-                    (DISCONNECT, 0x02) => Ok(None),
+                    (DISCONNECT | LE_ENCRYPT, 0x02) => Ok(None),
+                    (LE_READ_PUBLIC_KEY | LE_SHARE_SECRET, _) => Ok(self.cannot_pair()),
                     (_, 0) => Err(Error::UnexpectedAnswer),
                     (_, status) => Err(Error::Refused(status)),
                 }
@@ -587,15 +909,23 @@ impl Host {
                 if status != 0 {
                     return Err(Error::Refused(status));
                 }
-                let linked = matches!(self.state, State::Linked | State::Leaving);
-                if !linked || u16::from_le_bytes([low, high]) & 0xfff != self.handle {
+                if !self.turn_to(u16::from_le_bytes([low, high])) {
                     return Err(Error::WrongConnection);
                 }
-                self.state = State::Idle;
                 // A Disconnect not sent yet has nothing left to end.
-                self.command = None;
-                (self.queued, self.sent, self.have, self.asked) = (0, 0, 0, Asked::Nothing);
+                self.withdraw(self.link().handle);
+                let link = self.link_mut();
+                (link.state, link.queued, link.gone, link.sent) = (State::Free, 0, 0, 0);
+                (link.have, link.asked, link.secure, link.input) = (0, Asked::Nothing, false, None);
+                self.end_pairing();
                 Ok(Some(News::Disconnected(reason)))
+            }
+            EVENT_ENCRYPTION => {
+                let &[status, low, high, on] = body else { return Err(Error::Malformed) };
+                if !self.turn_to(u16::from_le_bytes([low, high])) {
+                    return Err(Error::WrongConnection);
+                }
+                Ok(self.encryption(status, on != 0))
             }
             EVENT_SENT => {
                 let (&count, pairs) = body.split_first().ok_or(Error::Malformed)?;
@@ -603,10 +933,10 @@ impl Host {
                     return Err(Error::Malformed);
                 }
                 for pair in pairs.chunks_exact(4) {
-                    if !matches!(self.state, State::Linked | State::Leaving) || le16(pair, 0) & 0xfff != self.handle {
-                        return Err(Error::WrongConnection);
-                    }
-                    self.sent = self.sent.checked_sub(le16(pair, 2)).ok_or(Error::WrongCredits)?;
+                    let handle = le16(pair, 0) & 0xfff;
+                    let link = self.links.iter_mut().find(|link| link.there() && link.handle == handle);
+                    let link = link.ok_or(Error::WrongConnection)?;
+                    link.sent = link.sent.checked_sub(le16(pair, 2)).ok_or(Error::WrongCredits)?;
                 }
                 Ok(None)
             }
@@ -614,11 +944,26 @@ impl Host {
             EVENT_LE => match body.split_first() {
                 Some((&LE_CONNECTED, rest)) => self.linked(rest),
                 Some((&LE_REPORT, rest)) => self.reports(rest),
+                Some((&LE_PUBLIC_KEY, rest)) => self.public_key(rest),
+                Some((&LE_SECRET, rest)) => {
+                    let (&status, secret) = rest.split_first().ok_or(Error::Malformed)?;
+                    let secret: [u8; 32] = secret.try_into().map_err(|_| Error::Malformed)?;
+                    let Bonding::On { link, .. } = self.bonding else { return Ok(None) };
+                    self.at = link;
+                    self.pending = Pending::Secret((status == 0).then_some(secret));
+                    Ok(Some(News::Security))
+                }
                 Some(_) => Ok(None),
                 None => Err(Error::Malformed),
             },
             _ => Ok(None),
         }
+    }
+
+    fn not_connected(&mut self, status: u8) -> Option<News> {
+        self.at = self.connecting()?;
+        self.link_mut().state = State::Free;
+        Some(News::NotConnected(status))
     }
 
     /// Command Complete's return parameters.
@@ -628,6 +973,8 @@ impl Host {
             return match opcode {
                 // It connected, or failed to, just before: that event tells.
                 LE_CONNECT_CANCEL => Ok(None),
+                // One that does not know these answers so.
+                LE_READ_PUBLIC_KEY | LE_SHARE_SECRET => Ok(self.cannot_pair()),
                 _ => Err(Error::Refused(status)),
             };
         }
@@ -661,30 +1008,27 @@ impl Host {
             }
             // Turned on it answers here too; only the end is news.
             LE_SCAN_ENABLE => {
-                if self.state == State::Scanning && core::mem::replace(&mut self.have, 0) == 0 {
-                    // `have` marks the first answer; a scan holds no message.
-                    self.have = 1;
+                if let Scan::Asked { watch } = self.scan {
+                    self.scan = Scan::On { watch };
                     return Ok(None);
                 }
-                self.state = State::Idle;
+                self.scan = Scan::Off;
                 return Ok(Some(News::ScanEnded));
             }
             _ => {}
         }
-        let State::Setup(done) = self.state else { return Ok(None) };
+        let Some(done) = self.setup else { return Ok(None) };
         let Some(&next) = SETUP.get(done + 1) else {
-            self.state = State::Idle;
+            self.setup = None;
             return Ok(Some(News::Ready));
         };
-        self.state = State::Setup(done + 1);
+        self.setup = Some(done + 1);
         let own = self.own;
         match next {
             SET_EVENT_MASK => self.order(next, &[&EVENTS.to_le_bytes()]),
-            LE_SET_EVENT_MASK => self.order(next, &[&0b11u64.to_le_bytes()]),
+            LE_SET_EVENT_MASK => self.order(next, &[&LE_EVENTS.to_le_bytes()]),
             LE_SET_RANDOM_ADDRESS => self.order(next, &[&own]),
-            // Active, so names come too, half of every 60 ms, from our
-            // random address, everyone welcome.
-            LE_SCAN_PARAMETERS => self.order(next, &[&[1, 0x60, 0, 0x30, 0, 1, 0]]),
+            LE_SCAN_PARAMETERS => self.order(next, &[&SCAN_ACTIVE]),
             _ => self.order(next, &[]),
         }
         Ok(None)
@@ -694,19 +1038,17 @@ impl Host {
         if body.len() != 18 {
             return Err(Error::Malformed);
         }
-        if self.state != State::Connecting {
-            return Err(Error::WrongConnection);
-        }
+        self.at = self.connecting().ok_or(Error::WrongConnection)?;
         if body[0] != 0 {
-            self.state = State::Idle;
-            return Ok(Some(News::NotConnected(body[0])));
+            return Ok(self.not_connected(body[0]));
         }
-        if body[3] != 0 || (body[4] & 1 != 0, &body[5..11]) != (self.peer.random, &self.peer.bytes[..]) {
+        let (handle, peer) = (le16(body, 1) & 0xfff, self.link().peer);
+        let taken = self.links.iter().any(|link| link.there() && link.handle == handle);
+        if taken || body[3] != 0 || (body[4] & 1 != 0, &body[5..11]) != (peer.random, &peer.bytes[..]) {
             return Err(Error::WrongConnection);
         }
-        self.handle = le16(body, 1) & 0xfff;
-        self.state = State::Linked;
-        self.asked = Asked::Mtu;
+        let link = self.link_mut();
+        (link.handle, link.state, link.asked) = (handle, State::Linked, Asked::Mtu);
         self.att(&[&[ATT_MTU], &(MTU as u16).to_le_bytes()]);
         Ok(None)
     }
@@ -720,11 +1062,26 @@ impl Host {
             let (&rssi, tail) = tail.split_first().ok_or(Error::Malformed)?;
             rest = tail;
             // Late ones may follow the end of a scan.
-            if self.state != State::Scanning || data.len() > 31 {
+            let (Scan::Asked { watch } | Scan::On { watch }) = self.scan else { continue };
+            if data.len() > 31 {
                 continue;
             }
             let mut address = Address { bytes: [0; 6], random: head[1] & 1 != 0 };
             address.bytes.copy_from_slice(&head[2..8]);
+            if watch {
+                // For anyone, or for us alone.
+                if matches!(head[0], 0 | 1) {
+                    if news.is_none() {
+                        self.heard_count = 0;
+                    }
+                    if let Some(place) = self.heard.get_mut(self.heard_count) {
+                        *place = address;
+                        self.heard_count += 1;
+                    }
+                    news = Some(News::Heard);
+                }
+                continue;
+            }
             let known = self.found[..self.count].iter().position(|f| f.address == address);
             let at = known.unwrap_or(self.count);
             let Some(entry) = self.found.get_mut(at) else {
@@ -752,7 +1109,14 @@ impl Host {
     /// a device's first words can overtake the event that says it is there;
     /// the caller keeps them until then.
     pub fn takes_data(&self) -> bool {
-        self.state != State::Connecting
+        self.connecting().is_none()
+    }
+
+    /// The same for one packet that begins with `start`: those of the
+    /// devices that are there need not wait for the one that is not.
+    pub fn takes(&self, start: &[u8]) -> bool {
+        self.takes_data()
+            || start.len() >= 2 && self.links.iter().any(|link| link.there() && link.handle == le16(start, 0) & 0xfff)
     }
 
     /// One whole ACL packet from the controller.
@@ -761,47 +1125,43 @@ impl Host {
         if body.len() != usize::from(le16(head, 2)) {
             return Err(Error::Malformed);
         }
-        match self.state {
-            State::Linked if le16(head, 0) & 0xfff == self.handle => {}
-            // What was on its way when the link was given up.
-            State::Leaving | State::Idle => return Ok(None),
-            _ => return Err(Error::WrongConnection),
+        if !self.turn_to(le16(head, 0)) {
+            // What was on its way when a link ended. Of one that is only
+            // about to be there the caller has kept it: see `takes`.
+            return Ok(None);
+        }
+        let link = self.link_mut();
+        if link.state == State::Leaving {
+            return Ok(None);
         }
         match le16(head, 0) >> 12 & 0b11 {
-            0b10 if self.have != 0 => return Ok(self.broken("message_cut_short")),
+            0b10 if link.have != 0 => return Ok(self.broken("message_cut_short")),
             0b10 => {}
-            0b01 if self.have == 0 => return Ok(self.broken("message_without_start")),
+            0b01 if link.have == 0 => return Ok(self.broken("message_without_start")),
             0b01 => {}
             _ => return Err(Error::Malformed),
         }
-        let end = self.have + body.len();
-        let Some(room) = self.message.get_mut(self.have..end) else { return Ok(self.broken("message_too_long")) };
+        let end = link.have + body.len();
+        let Some(room) = link.message.get_mut(link.have..end) else { return Ok(self.broken("message_too_long")) };
         room.copy_from_slice(body);
-        self.have = end;
+        link.have = end;
         if end < 4 {
             return Ok(if end == 0 { self.broken("empty_message") } else { None });
         }
-        let length = usize::from(le16(&self.message, 0));
+        let length = usize::from(le16(&link.message, 0));
         if length > MTU || end > 4 + length {
             return Ok(self.broken("message_too_long"));
         }
         if end < 4 + length {
             return Ok(None);
         }
-        self.have = 0;
-        let (channel, message) = (le16(&self.message, 2), self.message);
+        link.have = 0;
+        let (channel, message) = (le16(&link.message, 2), link.message);
         let message = &message[4..4 + length];
         Ok(match channel {
             CID_ATT => self.attribute(message),
             CID_SIGNAL => self.signal(message),
-            // Security Request and the rest: pairing is not supported. Its
-            // own Pairing Failed is not answered.
-            CID_SECURITY => {
-                if message.first() != Some(&0x05) {
-                    self.send(CID_SECURITY, &[&[0x05, 0x05]]);
-                }
-                None
-            }
+            CID_SECURITY => self.security(message),
             _ => None,
         })
     }
@@ -826,21 +1186,158 @@ impl Host {
         None
     }
 
+    /// Only who the user pairs is paired with. All others are told so, but
+    /// for their own Pairing Failed, which is not answered.
+    fn security(&mut self, message: &[u8]) -> Option<News> {
+        match self.bonding {
+            Bonding::On { link, .. } if link == self.at => {
+                self.pending = Pending::Message(message.len());
+                Some(News::Security)
+            }
+            // It asks for what is about to come.
+            Bonding::Key { link, .. } if link == self.at && message.first() == Some(&0x0b) => None,
+            // It asks for the encryption it is to get, or has.
+            _ if message.first() == Some(&0x0b) && (self.link().secure || self.is_encrypting()) => None,
+            _ => {
+                if message.first() != Some(&0x05) {
+                    self.send(CID_SECURITY, &[&[0x05, 0x05]]);
+                }
+                None
+            }
+        }
+    }
+
+    fn is_encrypting(&self) -> bool {
+        self.waiting == Some(LE_ENCRYPT) || self.commands[..self.ordered].iter().any(|command| le16(&command.bytes, 0) == LE_ENCRYPT)
+    }
+
+    fn public_key(&mut self, body: &[u8]) -> Result<Option<News>, Error> {
+        let (&status, key) = body.split_first().ok_or(Error::Malformed)?;
+        let key: [u8; 64] = key.try_into().map_err(|_| Error::Malformed)?;
+        let Bonding::Key { link, passkey } = self.bonding else { return Ok(None) };
+        self.at = link;
+        let (0, Some(own)) = (status, self.lasting) else { return Ok(self.cannot_pair()) };
+        let us = Address { bytes: own, random: true };
+        self.bonding = Bonding::On { link, pairing: Pairing::new(us, self.peer(), key, passkey) };
+        self.send_pairing();
+        Ok(None)
+    }
+
+    /// The controller has no part in Secure Connections.
+    fn cannot_pair(&mut self) -> Option<News> {
+        let (Bonding::Key { link, .. } | Bonding::On { link, .. }) = self.bonding else { return None };
+        self.at = link;
+        self.end_pairing();
+        Some(News::NotPaired(Failure::Controller))
+    }
+
+    /// The pairing with the present link is over.
+    fn end_pairing(&mut self) {
+        if let Bonding::Key { link, .. } | Bonding::On { link, .. } = self.bonding
+            && link == self.at
+        {
+            (self.bonding, self.pending) = (Bonding::None, Pending::Nothing);
+        }
+    }
+
+    fn send_pairing(&mut self) {
+        while let Bonding::On { pairing, .. } = &mut self.bonding
+            && let Some(message) = pairing.next()
+        {
+            self.send(CID_SECURITY, &[message.bytes()]);
+        }
+    }
+
+    /// Work out what `News::Security` told of. `random` is new each time.
+    pub fn secure(&mut self, cipher: &dyn Cipher, random: [u8; 16]) -> Option<News> {
+        let pending = core::mem::replace(&mut self.pending, Pending::Nothing);
+        let Bonding::On { link, pairing } = &mut self.bonding else { return None };
+        self.at = *link;
+        let step = match pending {
+            Pending::Nothing => return None,
+            Pending::Message(length) => pairing.message(cipher, random, &self.links[*link].message[4..4 + length]),
+            Pending::Secret(secret) => pairing.secret(cipher, secret),
+        };
+        self.paired(step)
+    }
+
+    fn paired(&mut self, step: Step) -> Option<News> {
+        self.send_pairing();
+        match step {
+            Step::Wait => None,
+            Step::Show(passkey) => Some(News::Passkey(passkey)),
+            Step::Secret(key) => {
+                self.order(LE_SHARE_SECRET, &[&key]);
+                None
+            }
+            Step::Encrypt(key) => {
+                self.order_encryption(&key);
+                None
+            }
+            Step::Done(bond) => {
+                self.end_pairing();
+                Some(News::Paired(bond))
+            }
+            Step::Failed(why) => {
+                self.end_pairing();
+                Some(News::NotPaired(why))
+            }
+        }
+    }
+
+    fn encryption(&mut self, status: u8, on: bool) -> Option<News> {
+        let was = self.link().secure;
+        self.link_mut().secure = status == 0 && on;
+        if !self.link().secure {
+            // Nothing may go on in the clear.
+            self.end_pairing();
+            self.refuse("not_encrypted");
+            return if was { None } else { Some(News::NotEncrypted(status)) };
+        }
+        match &mut self.bonding {
+            Bonding::On { link, pairing } if *link == self.at => {
+                let step = pairing.encrypted();
+                self.paired(step)
+            }
+            _ if was => None,
+            _ => Some(News::Encrypted),
+        }
+    }
+
     fn attribute(&mut self, message: &[u8]) -> Option<News> {
         let Some((&code, body)) = message.split_first() else { return self.broken("empty_attribute_message") };
-        match (code, self.asked) {
+        match (code, self.link().asked) {
+            // An error, or a response.
+            (ATT_ERROR | 0x05 | 0x09 | 0x0b | 0x0d | 0x13, Asked::Input) => {
+                let link = self.link_mut();
+                let (mtu, Some(input)) = (link.mtu, &mut link.input) else { return None };
+                match input.answer(message, mtu) {
+                    Ok(gatt_input::Progress::Ask) => {
+                        self.ask_input();
+                        None
+                    }
+                    Ok(gatt_input::Progress::Ready) => {
+                        link.asked = Asked::Nothing;
+                        Some(News::InputReady)
+                    }
+                    Err(why) => {
+                        (link.asked, link.input) = (Asked::Nothing, None);
+                        Some(News::InputFailed(why))
+                    }
+                }
+            }
             (ATT_ERROR, asked) => {
                 let &[request, _, _, why] = body else { return self.broken("bad_attribute_error") };
                 let expected = match asked {
                     Asked::Mtu => ATT_MTU,
                     Asked::Services(_) => ATT_READ_BY_GROUP,
                     Asked::Value => ATT_READ_BY_TYPE,
-                    Asked::Nothing => return self.broken("answer_without_question"),
+                    Asked::Nothing | Asked::Input => return self.broken("answer_without_question"),
                 };
                 if request != expected {
                     return self.broken("answer_to_other_question");
                 }
-                self.asked = Asked::Nothing;
+                self.link_mut().asked = Asked::Nothing;
                 match (asked, why) {
                     (Asked::Mtu, ATT_NOT_SUPPORTED) => Some(News::Connected),
                     (Asked::Services(_), ATT_NOT_FOUND) => Some(News::Services),
@@ -855,7 +1352,9 @@ impl Host {
             }
             (0x03, Asked::Mtu) => match body {
                 &[low, high] if usize::from(u16::from_le_bytes([low, high])) >= DEFAULT_MTU => {
-                    self.asked = Asked::Nothing;
+                    let link = self.link_mut();
+                    link.mtu = MTU.min(u16::from_le_bytes([low, high]).into());
+                    link.asked = Asked::Nothing;
                     Some(News::Connected)
                 }
                 _ => self.broken("bad_mtu"),
@@ -872,12 +1371,14 @@ impl Host {
                     if start < next || end < start {
                         return self.broken("services_out_of_order");
                     }
-                    if each == 6 && let Some(slot) = self.services.get_mut(self.service_count) {
+                    let link = self.link_mut();
+                    if each == 6 && let Some(slot) = link.services.get_mut(link.service_count) {
                         *slot = le16(service, 4);
-                        self.service_count += 1;
+                        link.ranges[link.service_count] = (start, end);
+                        link.service_count += 1;
                     }
                     if end == 0xffff {
-                        self.asked = Asked::Nothing;
+                        link.asked = Asked::Nothing;
                         return Some(News::Services);
                     }
                     next = end + 1;
@@ -891,9 +1392,10 @@ impl Host {
                 if each < 2 || list.is_empty() || list.len() % each != 0 {
                     return self.broken("bad_value_list");
                 }
-                self.value_len = each - 2;
-                self.value[..each - 2].copy_from_slice(&list[2..each]);
-                self.asked = Asked::Nothing;
+                let link = self.link_mut();
+                link.value_len = each - 2;
+                link.value[..each - 2].copy_from_slice(&list[2..each]);
+                link.asked = Asked::Nothing;
                 Some(News::Read(Ok(())))
             }
             (ATT_INDICATION, _) => {
@@ -911,11 +1413,26 @@ impl Host {
                 self.att(&[&[ATT_ERROR, request, 0, 0, ATT_NOT_SUPPORTED]]);
                 None
             }
-            // Notifications, commands and a confirmation nobody waits for.
-            (0x1b | 0x23 | ATT_CONFIRM, _) => None,
+            (ATT_NOTIFICATION, _) => self.notified(body),
+            // Commands and a confirmation nobody waits for.
+            (0x23 | ATT_CONFIRM, _) => None,
             (command, _) if command & 0x40 != 0 => None,
             _ => self.broken("answer_without_question"),
         }
+    }
+
+    /// Something was done with a device whose input was opened, which only an
+    /// encrypted link allows. Any other notification is of no interest.
+    fn notified(&mut self, body: &[u8]) -> Option<News> {
+        let link = self.link_mut();
+        let (handle, report) = body.split_first_chunk::<2>()?;
+        let id = link.input.as_ref().filter(|_| link.secure)?.report(u16::from_le_bytes(*handle))?;
+        // A number the map does not use is not there.
+        let numbered = usize::from(id != 0);
+        link.value[0] = id;
+        link.value.get_mut(numbered..numbered + report.len())?.copy_from_slice(report);
+        link.value_len = numbered + report.len();
+        Some(News::Input)
     }
 }
 
@@ -1178,7 +1695,7 @@ mod tests {
         // A peer that keeps asking while nothing gets out is left.
         let mut host = connected();
         for _ in 0..9 { host.acl(&acl(true, &message(CID_ATT, &[ATT_INDICATION, 1, 0, 5]))).unwrap(); }
-        assert_eq!((host.fault, host.queued), (Some("peer_floods"), 0));
+        assert_eq!((host.fault(), host.link().queued), (Some("peer_floods"), 0));
     }
 
     #[test]
@@ -1197,14 +1714,14 @@ mod tests {
             let mut host = connected();
             assert_eq!(host.acl(&acl(true, &message(channel, asks))), Ok(None));
             assert_eq!(host.next().map(|p| p.bytes().to_vec()), answer.map(|a| acl_out(&message(channel, a))), "{asks:x?}");
-            assert_eq!((host.state, host.fault), (State::Linked, None));
+            assert_eq!((host.link().state, host.fault()), (State::Linked, None));
         }
     }
 
     #[test]
     fn a_peer_that_breaks_a_rule_is_disconnected() {
         let left = |host: &mut Host, rule: &str| {
-            assert_eq!(host.fault, Some(rule));
+            assert_eq!(host.fault(), Some(rule));
             assert_eq!(host.next().unwrap().bytes(), [0x06, 0x04, 3, 0x40, 0, 0x13]);
             assert_eq!(host.event(&status(DISCONNECT, 0)), Ok(None));
             assert_eq!(host.acl(&acl(true, &[1])), Ok(None), "nothing more is taken from it");
@@ -1258,6 +1775,193 @@ mod tests {
         assert_eq!(host.acl(&acl(true, &message(4, &[0x11, 6, 41, 0, 0xff, 0xff, 1, 0x18]))), Ok(Some(News::Services)));
     }
 
+    /// Everything the host sends goes to `heard`; its commands are answered
+    /// as a controller would, and its data told to be gone.
+    fn serve(host: &mut Host, handle: u16, mut heard: impl FnMut(u16, &[u8]) -> Vec<(u16, Vec<u8>)>) -> Vec<News> {
+        let (mut news, mut whole) = (vec![], vec![]);
+        let mut random = 0;
+        while let Some(packet) = host.next() {
+            let bytes = packet.bytes();
+            let mut events = vec![];
+            if packet.kind == Kind::Acl {
+                assert!(bytes.len() <= 4 + 27 && le16(bytes, 0) & 0xfff == handle);
+                assert_eq!(le16(bytes, 0) >> 12 == 0, whole.is_empty(), "only a message's first piece begins one");
+                whole.extend_from_slice(&bytes[4..]);
+                events.push((false, event(EVENT_SENT, &[&[1], &handle.to_le_bytes()[..], &[1, 0]].concat())));
+                if whole.len() == 4 + usize::from(le16(&whole, 0)) {
+                    let message = std::mem::take(&mut whole);
+                    for (channel, answer) in heard(le16(&message, 2), &message[4..]) {
+                        for (at, piece) in self::message(channel, &answer).chunks(27).enumerate() {
+                            let mark = handle | if at == 0 { 2 } else { 1 } << 12;
+                            events.push((true, [&mark.to_le_bytes()[..], &(piece.len() as u16).to_le_bytes(), piece].concat()));
+                        }
+                    }
+                }
+            } else {
+                match le16(bytes, 0) {
+                    opcode @ LE_READ_PUBLIC_KEY => {
+                        events.push((false, status(opcode, 0)));
+                        events.push((false, event(EVENT_LE, &[&[LE_PUBLIC_KEY, 0][..], &[0x22; 64]].concat())));
+                    }
+                    opcode @ LE_SHARE_SECRET => {
+                        events.push((false, status(opcode, 0)));
+                        events.push((false, event(EVENT_LE, &[&[LE_SECRET, 0][..], &pairing::tests::SECRET].concat())));
+                    }
+                    opcode @ LE_ENCRYPT => {
+                        events.push((false, status(opcode, 0)));
+                        events.push((false, event(EVENT_ENCRYPTION, &[0, handle as u8, 0, 1])));
+                    }
+                    opcode => panic!("{opcode:#x}"),
+                }
+            }
+            for (data, packet) in events {
+                let mut said = if data { host.acl(&packet) } else { host.event(&packet) }.unwrap();
+                if said == Some(News::Security) {
+                    random += 1;
+                    said = host.secure(&pairing::tests::Plain, [random; 16]);
+                }
+                news.extend(said);
+            }
+        }
+        news
+    }
+
+    fn linked_as(host: &mut Host, peer: Address, handle: u16) {
+        host.connect_input(peer).unwrap();
+        loop {
+            let packet = host.next().unwrap();
+            if le16(packet.bytes(), 0) == LE_CONNECT { break; }
+            host.event(&answer(le16(packet.bytes(), 0))).unwrap();
+        }
+        host.event(&status(LE_CONNECT, 0)).unwrap();
+        let body = [&[1, 0], &handle.to_le_bytes()[..], &[0, u8::from(peer.random)], &peer.bytes, &[12, 0, 0, 0, 0x90, 1, 0]].concat();
+        host.event(&event(EVENT_LE, &body)).unwrap();
+        assert_eq!(serve(host, handle, |_, _| vec![(CID_ATT, vec![3, 185, 0])]), [News::Connected]);
+    }
+
+    fn services(_: u16, asked: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        assert_eq!(asked[0], ATT_READ_BY_GROUP);
+        vec![(CID_ATT, vec![0x11, 6, 9, 0, 0xff, 0xff, 0x12, 0x18])]
+    }
+
+    /// The input service of a keyboard with one report, its map 100 bytes.
+    fn input(_: u16, asked: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let answer: &[u8] = match asked {
+            [8, 9, ..] => &[9, 7, 9, 0, 2, 10, 0, 0x4b, 0x2a, 11, 0, 0x12, 12, 0, 0x4d, 0x2a],
+            [8, 13, ..] => &[1, 8, 13, 0, 10],
+            [4, 13, ..] => &[5, 1, 13, 0, 0x02, 0x29, 14, 0, 0x08, 0x29],
+            [4, 15, ..] => &[1, 4, 15, 0, 10],
+            [10, 14, 0] => &[11, 1, 1],
+            [10, 10, 0] => &[&[11][..], &[5; 100]].concat(),
+            [18, 13, 0, 1, 0] => &[19],
+            _ => panic!("{asked:x?}"),
+        };
+        vec![(CID_ATT, answer.to_vec())]
+    }
+
+    #[test]
+    fn a_keyboard_is_paired_and_heard_beside_a_mouse_that_is_known() {
+        let mouse = Address { bytes: [7, 7, 7, 7, 7, 7], random: false };
+        let mut host = ready();
+        host.known_as([1, 2, 3, 4, 5, 6]);
+        linked_as(&mut host, PEER, 0x40);
+        assert_eq!(host.open_input(), Err(Error::Busy), "not before it is known and encrypted");
+        host.discover().unwrap();
+        assert_eq!(serve(&mut host, 0x40, services), [News::Services]);
+        assert_eq!(host.open_input(), Err(Error::Busy));
+        host.pair(481_516).unwrap();
+        assert_eq!(host.pair(1), Err(Error::Busy));
+        let mut device = pairing::tests::Device::between(Address { bytes: [1, 2, 3, 4, 5, 0xc6], random: true }, PEER, 2);
+        // It has one address, always.
+        (device.typed, device.gives) = (481_516, 0);
+        let news = serve(&mut host, 0x40, |channel, said| {
+            assert_eq!(channel, CID_SECURITY);
+            device.hears(said).into_iter().map(|answer| (CID_SECURITY, answer)).collect()
+        });
+        let [News::Passkey(481_516), News::Paired(bond)] = news[..] else { panic!("{news:?}") };
+        assert!(bond.proven && !host.is_pairing());
+        host.open_input().unwrap();
+        assert_eq!(serve(&mut host, 0x40, input), [News::InputReady]);
+        assert_eq!(host.input_map(), [5; 100]);
+
+        // The mouse was paired before: its key is enough.
+        linked_as(&mut host, mouse, 0x41);
+        assert_eq!((host.at, host.peer(), host.link_to(PEER)), (1, mouse, Some(0)));
+        host.encrypt(&[9; 16]).unwrap();
+        assert_eq!(serve(&mut host, 0x41, |_, _| vec![]), [News::Encrypted]);
+        // What it says before its input was opened is not taken as any.
+        let says = |handle: u16, body: &[u8]| {
+            let mut packet = acl(true, &message(CID_ATT, body));
+            packet[0] = handle as u8;
+            packet
+        };
+        assert_eq!(host.acl(&says(0x41, &[0x1b, 12, 0, 1, 2])), Ok(None));
+        assert_eq!(host.acl(&says(0x40, &[0x1b, 12, 0, 0, 0, 4])), Ok(Some(News::Input)));
+        assert_eq!((host.at, host.value()), (0, &[1, 0, 0, 4][..]));
+        assert_eq!(host.acl(&says(0x40, &[0x1b, 13, 0, 0])), Ok(None), "no report");
+
+        // One that ends its encryption is left, the other stays.
+        assert_eq!(host.event(&event(EVENT_ENCRYPTION, &[0, 0x40, 0, 0])), Ok(None));
+        assert_eq!((host.fault(), host.link().state), (Some("not_encrypted"), State::Leaving));
+        assert_eq!(host.acl(&says(0x40, &[0x1b, 12, 0, 0, 0, 4])), Ok(None));
+        host.event(&event(EVENT_DISCONNECTED, &[0, 0x40, 0, 0x13])).unwrap();
+        assert_eq!((host.link_to(PEER), host.link_to(mouse), host.ordered), (None, Some(1), 0));
+    }
+
+    #[test]
+    fn a_device_that_forgot_us_is_left() {
+        let mut host = ready();
+        host.known_as([1; 6]);
+        linked_as(&mut host, PEER, HANDLE);
+        host.encrypt(&[9; 16]).unwrap();
+        host.next().unwrap();
+        host.event(&status(LE_ENCRYPT, 0)).unwrap();
+        assert_eq!(host.event(&event(EVENT_ENCRYPTION, &[6, 0x40, 0, 0])), Ok(Some(News::NotEncrypted(6))));
+        assert_eq!(host.next().unwrap().bytes(), [0x06, 0x04, 3, 0x40, 0, 0x13]);
+    }
+
+    #[test]
+    fn a_controller_without_safe_keys_pairs_nothing() {
+        for answer in [complete(LE_READ_PUBLIC_KEY, &[1]), status(LE_READ_PUBLIC_KEY, 1)] {
+            let mut host = ready();
+            host.known_as([1; 6]);
+            linked_as(&mut host, PEER, HANDLE);
+            host.pair(5).unwrap();
+            host.next().unwrap();
+            assert_eq!(host.event(&answer), Ok(Some(News::NotPaired(Failure::Controller))));
+            assert!(!host.is_pairing());
+        }
+    }
+
+    #[test]
+    fn known_devices_are_waited_for_quietly() {
+        let mut host = ready();
+        host.known_as([1; 6]);
+        let orders = |host: &mut Host| {
+            let mut orders = vec![];
+            while let Some(packet) = host.next() {
+                orders.push(packet.bytes().to_vec());
+                assert_eq!(host.event(&answer(le16(packet.bytes(), 0))).map(|news| news.is_none_or(|n| n == News::ScanEnded)), Ok(true));
+            }
+            orders
+        };
+        host.watch().unwrap();
+        assert_eq!(orders(&mut host), [[&[0x0b, 0x20, 7][..], &SCAN_QUIET].concat(), vec![0x0c, 0x20, 2, 1, 0]]);
+        assert_eq!(host.event(&report(3, 1, &[])), Ok(None), "it takes no connection");
+        assert_eq!(host.event(&report(0, 2, &[])), Ok(Some(News::Heard)));
+        assert_eq!(host.heard(), [Address { bytes: [2, 0, 0, 0, 0, 0xc0], random: true }]);
+        assert!(host.found().is_empty());
+        host.stop_scan().unwrap();
+        orders(&mut host);
+        host.scan().unwrap();
+        assert_eq!(orders(&mut host), [[&[0x0b, 0x20, 7][..], &SCAN_ACTIVE].concat(), vec![0x0c, 0x20, 2, 1, 1]]);
+        // A device to connect to sees the address it knows, others do not.
+        host.stop_scan().unwrap();
+        orders(&mut host);
+        host.connect(PEER).unwrap();
+        assert_eq!(host.next().unwrap().bytes(), [5, 0x20, 6, 1, 1, 1, 1, 1, 0xc1]);
+    }
+
     #[test]
     fn no_packet_panics() {
         // Every host state against pseudo-random packets.
@@ -1265,16 +1969,26 @@ mod tests {
         let mut byte = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 32) as u8 };
         for round in 0..60_000 {
             let mut host = match round % 4 { 0 => ready(), 1 => scanning(), _ => connected() };
-            if round % 4 == 2 { host.discover().unwrap(); }
+            if round % 8 == 6 {
+                host = ready();
+                host.known_as([1; 6]);
+                linked_as(&mut host, PEER, HANDLE);
+                host.pair(5).unwrap();
+                host.next().unwrap();
+                host.event(&status(LE_READ_PUBLIC_KEY, 0)).unwrap();
+                host.event(&event(EVENT_LE, &[&[LE_PUBLIC_KEY, 0][..], &[0x22; 64]].concat())).unwrap();
+            }
+            if round % 8 == 2 { host.discover().unwrap(); }
             if round % 4 == 3 { host.read(DEVICE_NAME).unwrap(); }
             for _ in 0..4 {
                 let body: Vec<u8> = (0..byte() % 40).map(|_| byte()).collect();
                 let result = if byte() & 1 == 0 {
-                    let code = [EVENT_COMPLETE, EVENT_STATUS, EVENT_DISCONNECTED, EVENT_SENT, EVENT_LE][usize::from(byte()) % 5];
+                    let code = [EVENT_COMPLETE, EVENT_STATUS, EVENT_DISCONNECTED, EVENT_SENT, EVENT_LE, EVENT_ENCRYPTION][usize::from(byte()) % 6];
                     host.event(&event(code, &body))
                 } else {
                     host.acl(&acl(byte() & 3 != 0, &if byte() & 3 == 0 { body } else { message(4 + u16::from(byte() % 3), &body) }))
                 };
+                if result == Ok(Some(News::Security)) { host.secure(&pairing::tests::Plain, [7; 16]); }
                 if result.is_err() { break; }
                 while host.next().is_some() {}
             }

@@ -13,16 +13,27 @@
 //! Values are kept as they are on air, the lowest byte first. The functions
 //! f4, f5 and f6 are written with the highest first.
 
-/// AES-CMAC (RFC 4493), from an audited library.
-pub trait Mac {
+use crate::bluetooth::Address;
+
+/// From an audited library.
+pub trait Cipher {
+    /// AES-128 of one block.
+    fn aes(&self, key: &[u8; 16], block: [u8; 16]) -> [u8; 16];
+    /// AES-CMAC (RFC 4493).
     fn cmac(&self, key: &[u8; 16], message: &[u8]) -> [u8; 16];
 }
 
-/// A device's address, with whether it is a random one.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Party {
-    pub address: [u8; 6],
-    pub random: bool,
+/// Whether `address` is a passing one of the device with this identity key.
+pub fn resolves(cipher: &dyn Cipher, identity: &[u8; 16], address: Address) -> bool {
+    let [h0, h1, h2, random @ ..] = address.bytes;
+    if !address.random || random[2] >> 6 != 0b01 {
+        return false;
+    }
+    let mut key = *identity;
+    key.reverse();
+    let mut block = [0; 16];
+    block[13..].copy_from_slice(&[random[2], random[1], random[0]]);
+    cipher.aes(&key, block)[13..] == [h2, h1, h0]
 }
 
 /// What `f4` to `f6` take, put together highest byte first.
@@ -51,37 +62,37 @@ impl<const N: usize> Text<N> {
         self
     }
 
-    fn party(self, party: &Party) -> Self {
-        self.plain(&[party.random.into()]).number(&party.address)
+    fn party(self, party: &Address) -> Self {
+        self.plain(&[party.random.into()]).number(&party.bytes)
     }
 
     /// The code of it all, lowest byte first again.
-    fn code(&self, mac: &dyn Mac, key: &[u8; 16]) -> [u8; 16] {
+    fn code(&self, cipher: &dyn Cipher, key: &[u8; 16]) -> [u8; 16] {
         let mut key = *key;
         key.reverse();
-        let mut code = mac.cmac(&key, &self.bytes[..self.len]);
+        let mut code = cipher.cmac(&key, &self.bytes[..self.len]);
         code.reverse();
         code
     }
 }
 
-fn f4(mac: &dyn Mac, u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
-    Text::<65>::new().number(u).number(v).plain(&[z]).code(mac, x)
+fn f4(cipher: &dyn Cipher, u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
+    Text::<65>::new().number(u).number(v).plain(&[z]).code(cipher, x)
 }
 
 /// The key the checks are made with, and the one the link is encrypted with.
-fn f5(mac: &dyn Mac, secret: &[u8; 32], n: [&[u8; 16]; 2], a: [&Party; 2]) -> ([u8; 16], [u8; 16]) {
+fn f5(cipher: &dyn Cipher, secret: &[u8; 32], n: [&[u8; 16]; 2], a: [&Address; 2]) -> ([u8; 16], [u8; 16]) {
     /// Highest byte first as the specification has it, so turned round.
     const SALT: [u8; 16] = [0xbe, 0x83, 0x60, 0x5a, 0xdb, 0x0b, 0x37, 0x60, 0x38, 0xa5, 0xf5, 0xaa, 0x91, 0x83, 0x88, 0x6c];
-    let t = Text::<32>::new().number(secret).code(mac, &SALT);
+    let t = Text::<32>::new().number(secret).code(cipher, &SALT);
     let key = |counter: u8| {
-        Text::<53>::new().plain(&[counter]).plain(b"btle").number(n[0]).number(n[1]).party(a[0]).party(a[1]).plain(&[1, 0]).code(mac, &t)
+        Text::<53>::new().plain(&[counter]).plain(b"btle").number(n[0]).number(n[1]).party(a[0]).party(a[1]).plain(&[1, 0]).code(cipher, &t)
     };
     (key(0), key(1))
 }
 
-fn f6(mac: &dyn Mac, key: &[u8; 16], n: [&[u8; 16]; 2], r: &[u8; 16], io: &[u8; 3], a: [&Party; 2]) -> [u8; 16] {
-    Text::<65>::new().number(n[0]).number(n[1]).number(r).number(io).party(a[0]).party(a[1]).code(mac, key)
+fn f6(cipher: &dyn Cipher, key: &[u8; 16], n: [&[u8; 16]; 2], r: &[u8; 16], io: &[u8; 3], a: [&Address; 2]) -> [u8; 16] {
+    Text::<65>::new().number(n[0]).number(n[1]).number(r).number(io).party(a[0]).party(a[1]).code(cipher, key)
 }
 
 /// Equal, told in a time that does not depend on where they differ.
@@ -135,13 +146,15 @@ pub enum Failure {
     Wrong,
     /// It broke the protocol's order or form.
     Malformed,
+    /// The Bluetooth controller in this computer cannot make the keys.
+    Controller,
 }
 
 impl Failure {
     /// The reason the device is told, if it is to be told any.
     const fn code(self) -> Option<u8> {
         Some(match self {
-            Self::Peer(_) => return None,
+            Self::Peer(_) | Self::Controller => return None,
             Self::TooOld | Self::Unproven => 0x03,
             Self::Wrong => 0x04,
             Self::Malformed => 0x0a,
@@ -157,6 +170,7 @@ impl Failure {
             Self::Unproven => "it would not take a passkey",
             Self::Wrong => "it could not prove who it is",
             Self::Malformed => "it does not keep to the rules",
+            Self::Controller => "this Bluetooth adapter is too old to be safe",
         }
     }
 }
@@ -168,7 +182,7 @@ pub struct Bond {
     /// Its passkey was proven: it may be a keyboard.
     pub proven: bool,
     /// Its lasting address, and the key to its passing ones.
-    pub identity: Option<([u8; 16], Party)>,
+    pub identity: Option<([u8; 16], Address)>,
 }
 
 /// Never the key.
@@ -224,8 +238,8 @@ impl Message {
 }
 
 pub struct Pairing {
-    us: Party,
-    peer: Party,
+    us: Address,
+    peer: Address,
     state: State,
     /// Our public key, and theirs.
     own_key: [u8; 64],
@@ -251,7 +265,7 @@ fn first(key: &[u8; 64]) -> &[u8; 32] {
 impl Pairing {
     /// Begin. `own_key` is the controller's public key, made for this one
     /// pairing; `passkey` below a million and random.
-    pub fn new(us: Party, peer: Party, own_key: [u8; 64], passkey: u32) -> Self {
+    pub fn new(us: Address, peer: Address, own_key: [u8; 64], passkey: u32) -> Self {
         let mut new = Self {
             us, peer, state: State::Asked, own_key, peer_key: [0; 64], answer: [0; 7], passkey: Some(passkey % 1_000_000),
             promise: [0; 16], ours: [0; 16], theirs: [0; 16], keys: None, irk: None,
@@ -304,7 +318,7 @@ impl Pairing {
 
     /// A message of the security channel. `random` is used once at the most
     /// and must be new for every call.
-    pub fn message(&mut self, mac: &dyn Mac, random: [u8; 16], message: &[u8]) -> Step {
+    pub fn message(&mut self, cipher: &dyn Cipher, random: [u8; 16], message: &[u8]) -> Step {
         let Some((&code, body)) = message.split_first() else { return self.fail(Failure::Malformed) };
         match (self.state, code) {
             (State::Over, _) => Step::Wait,
@@ -325,7 +339,7 @@ impl Pairing {
                 self.state = State::Promise(0);
                 match self.passkey {
                     Some(passkey) => {
-                        self.promise_ours(mac, 0, random);
+                        self.promise_ours(cipher, 0, random);
                         Step::Show(passkey)
                     }
                     None => {
@@ -345,13 +359,13 @@ impl Pairing {
             (State::Number(round), RANDOM) => {
                 let Ok(theirs) = body.try_into() else { return self.fail(Failure::Malformed) };
                 self.theirs = theirs;
-                let kept = f4(mac, first(&self.peer_key), first(&self.own_key), &self.theirs, self.bit(round));
+                let kept = f4(cipher, first(&self.peer_key), first(&self.own_key), &self.theirs, self.bit(round));
                 if !same(&kept, &self.promise) {
                     return self.fail(Failure::Wrong);
                 }
                 if round + 1 < self.rounds() {
                     self.state = State::Promise(round + 1);
-                    self.promise_ours(mac, round + 1, random);
+                    self.promise_ours(cipher, round + 1, random);
                     return Step::Wait;
                 }
                 self.state = State::Checking;
@@ -363,7 +377,7 @@ impl Pairing {
                 };
                 let [_, io, oob, wants, ..] = self.answer;
                 let passkey = self.passkey_number();
-                if !same(&check, &f6(mac, &check_key, [&self.theirs, &self.ours], &passkey, &[io, oob, wants], [&self.peer, &self.us])) {
+                if !same(&check, &f6(cipher, &check_key, [&self.theirs, &self.ours], &passkey, &[io, oob, wants], [&self.peer, &self.us])) {
                     return self.fail(Failure::Wrong);
                 }
                 self.state = State::Agreed;
@@ -376,7 +390,7 @@ impl Pairing {
             (State::Identity, IDENTITY_ADDRESS) => {
                 let (&[random @ (0 | 1), ref address @ ..], Some(irk)) = (body, self.irk) else { return self.fail(Failure::Malformed) };
                 let Ok(address) = address.try_into() else { return self.fail(Failure::Malformed) };
-                self.done(Some((irk, Party { address, random: random == 1 })))
+                self.done(Some((irk, Address { bytes: address, random: random == 1 })))
             }
             _ => self.fail(Failure::Malformed),
         }
@@ -406,9 +420,9 @@ impl Pairing {
         Step::Wait
     }
 
-    fn promise_ours(&mut self, mac: &dyn Mac, round: u8, random: [u8; 16]) {
+    fn promise_ours(&mut self, cipher: &dyn Cipher, round: u8, random: [u8; 16]) {
         self.ours = random;
-        let promise = f4(mac, first(&self.own_key), first(&self.peer_key), &random, self.bit(round));
+        let promise = f4(cipher, first(&self.own_key), first(&self.peer_key), &random, self.bit(round));
         self.send(&[CONFIRM], &promise);
     }
 
@@ -419,15 +433,15 @@ impl Pairing {
 
     /// The controller's shared secret, or `None` where it refused the
     /// device's key.
-    pub fn secret(&mut self, mac: &dyn Mac, secret: Option<[u8; 32]>) -> Step {
+    pub fn secret(&mut self, cipher: &dyn Cipher, secret: Option<[u8; 32]>) -> Step {
         if self.state != State::Checking || self.keys.is_some() {
             return Step::Wait;
         }
         let Some(secret) = secret else { return self.fail(Failure::Wrong) };
-        let keys = f5(mac, &secret, [&self.ours, &self.theirs], [&self.us, &self.peer]);
+        let keys = f5(cipher, &secret, [&self.ours, &self.theirs], [&self.us, &self.peer]);
         self.keys = Some(keys);
         let [_, io, oob, wants, ..] = OURS;
-        let check = f6(mac, &keys.0, [&self.ours, &self.theirs], &self.passkey_number(), &[io, oob, wants], [&self.us, &self.peer]);
+        let check = f6(cipher, &keys.0, [&self.ours, &self.theirs], &self.passkey_number(), &[io, oob, wants], [&self.us, &self.peer]);
         self.send(&[CHECK], &check);
         Step::Wait
     }
@@ -444,7 +458,7 @@ impl Pairing {
         Step::Wait
     }
 
-    fn done(&mut self, identity: Option<([u8; 16], Party)>) -> Step {
+    fn done(&mut self, identity: Option<([u8; 16], Address)>) -> Step {
         let Some((_, key)) = self.keys else { return self.fail(Failure::Malformed) };
         let bond = Bond { key, proven: self.passkey.is_some(), identity };
         self.forget();
@@ -453,12 +467,14 @@ impl Pairing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{vec, vec::Vec};
 
+    static SBOX: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| (0..=255).map(sub).collect());
+
     /// AES-128 by its definition (FIPS 197), for these tests alone.
-    struct Plain;
+    pub(crate) struct Plain;
 
     fn times(mut a: u8, mut b: u8) -> u8 {
         let mut product = 0;
@@ -494,9 +510,12 @@ mod tests {
         s
     }
 
-    impl Mac for Plain {
+    impl Cipher for Plain {
+        fn aes(&self, key: &[u8; 16], block: [u8; 16]) -> [u8; 16] {
+            aes(&SBOX, key, block)
+        }
+
         fn cmac(&self, key: &[u8; 16], message: &[u8]) -> [u8; 16] {
-            static SBOX: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| (0..=255).map(sub).collect());
             let double = |x: u128| x << 1 ^ if x >> 127 != 0 { 0x87 } else { 0 };
             let one = double(u128::from_be_bytes(aes(&SBOX, key, [0; 16])));
             let blocks = message.len().div_ceil(16).max(1);
@@ -536,7 +555,7 @@ mod tests {
         let u = hex("20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6");
         let v = hex("55188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fd");
         assert_eq!(f4(&Plain, &u, &v, &hex(N1), 0), hex("f2c916f107a9bd1cf1eda1bea974872d"));
-        let a = [&Party { address: hex("56123737bfce"), random: false }, &Party { address: hex("a713702dcfc1"), random: false }];
+        let a = [&Address { bytes: hex("56123737bfce"), random: false }, &Address { bytes: hex("a713702dcfc1"), random: false }];
         let (n1, n2) = (hex(N1), hex(N2));
         let secret = hex("ec0234a357c8ad05341010a60a397d9b99796b13b4f866f1868d34f373bfa698");
         let (check, link) = f5(&Plain, &secret, [&n1, &n2], a);
@@ -546,18 +565,30 @@ mod tests {
         assert_eq!(f6(&Plain, &check, [&n1, &n2], &r, &hex("010102"), a), hex("e3c473989cd0e8c5d26c0b09da958f61"));
     }
 
-    const US: Party = Party { address: [1, 2, 3, 4, 5, 6], random: true };
-    const PEER: Party = Party { address: [9, 8, 7, 6, 5, 0xc4], random: true };
-    const SECRET: [u8; 32] = [0x5e; 32];
+    #[test]
+    fn a_passing_address_is_known_by_its_key() {
+        let key = hex("ec0234a357c8ad05341010a60a397d9b");
+        let address = Address { bytes: hex("7081940dfbaa"), random: true };
+        assert!(resolves(&Plain, &key, address));
+        assert!(!resolves(&Plain, &[1; 16], address));
+        assert!(!resolves(&Plain, &key, Address { random: false, ..address }));
+        assert!(!resolves(&Plain, &key, Address { bytes: hex("7081940dfbab"), random: true }));
+        assert!(!resolves(&Plain, &key, Address { bytes: hex("f081940dfbaa"), random: true }));
+    }
+
+    const US: Address = Address { bytes: [1, 2, 3, 4, 5, 6], random: true };
+    const PEER: Address = Address { bytes: [9, 8, 7, 6, 5, 0xc4], random: true };
+    pub(crate) const SECRET: [u8; 32] = [0x5e; 32];
 
     /// The device's side, by the book, with what it does wrong.
-    struct Device {
+    pub(crate) struct Device {
+        between: [Address; 2],
         io: u8,
         wants: u8,
         longest: u8,
-        gives: u8,
+        pub(crate) gives: u8,
         /// What is typed on it.
-        typed: u32,
+        pub(crate) typed: u32,
         /// Turns bits of the message with this code, sent for this time.
         spoil: Option<(u8, u8)>,
         sent: [u8; 256],
@@ -571,8 +602,12 @@ mod tests {
 
     impl Device {
         fn new(io: u8) -> Self {
+            Self::between(US, PEER, io)
+        }
+
+        pub(crate) fn between(us: Address, peer: Address, io: u8) -> Self {
             Self {
-                io, wants: BOND | PROVEN | SECURE, longest: 16, gives: GIVE_IDENTITY, typed: 0, spoil: None, sent: [0; 256],
+                between: [us, peer], io, wants: BOND | PROVEN | SECURE, longest: 16, gives: GIVE_IDENTITY, typed: 0, spoil: None, sent: [0; 256],
                 key: core::array::from_fn(|n| n as u8 ^ 0x77), their_key: [0; 64], number: [0; 16], promise: [0; 16], round: 0, calls: 0,
             }
         }
@@ -591,7 +626,8 @@ mod tests {
             [&[CONFIRM][..], &f4(&Plain, first(&self.key), first(&self.their_key), &self.number, self.z())].concat()
         }
 
-        fn hears(&mut self, message: &[u8]) -> Vec<Vec<u8>> {
+        pub(crate) fn hears(&mut self, message: &[u8]) -> Vec<Vec<u8>> {
+            let [us, peer] = &self.between;
             let mut answers = match message[0] {
                 REQUEST => vec![vec![RESPONSE, self.io, 0, self.wants, self.longest, 0, self.gives]],
                 PUBLIC_KEY => {
@@ -617,9 +653,9 @@ mod tests {
                 }
                 CHECK => {
                     let r = u128::from(if self.keyed() { self.typed } else { 0 }).to_le_bytes();
-                    let (key, _) = f5(&Plain, &SECRET, [&self.promise, &self.number], [&US, &PEER]);
-                    assert_eq!(message[1..], f6(&Plain, &key, [&self.promise, &self.number], &r, &[DISPLAY_YES_NO, 0, 0x0d], [&US, &PEER]));
-                    vec![[&[CHECK][..], &f6(&Plain, &key, [&self.number, &self.promise], &r, &[self.io, 0, self.wants], [&PEER, &US])].concat()]
+                    let (key, _) = f5(&Plain, &SECRET, [&self.promise, &self.number], [us, peer]);
+                    assert_eq!(message[1..], f6(&Plain, &key, [&self.promise, &self.number], &r, &[DISPLAY_YES_NO, 0, 0x0d], [us, peer]));
+                    vec![[&[CHECK][..], &f6(&Plain, &key, [&self.number, &self.promise], &r, &[self.io, 0, self.wants], [peer, us])].concat()]
                 }
                 FAILED => vec![],
                 other => panic!("{other}"),
@@ -687,7 +723,7 @@ mod tests {
             let mut device = Device::new(io);
             let bond = pair(&mut device, |shown| shown).0.unwrap();
             assert!(bond.proven && device.round == 20);
-            assert_eq!(bond.identity, Some(([7; 16], Party { address: [1, 1, 1, 1, 1, 0xc1], random: true })));
+            assert_eq!(bond.identity, Some(([7; 16], Address { bytes: [1, 1, 1, 1, 1, 0xc1], random: true })));
             assert!(!std::format!("{bond:?}").contains("key"));
         }
         let mut device = Device::new(NOTHING);
