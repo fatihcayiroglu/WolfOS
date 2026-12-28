@@ -6,6 +6,9 @@
 use core::cell::UnsafeCell;
 
 use wolfos_model::device_manager::{At, BUS_MASTER, Event, IO_SPACE, Look, MEMORY_SPACE, Manager, stopped_command};
+use wolfos_model::usb_ledger::{Log, What};
+#[cfg(protected_desktop)]
+use wolfos_model::usb_ledger;
 
 use crate::driver_security::pcie_hotplug::{Slot, SlotCaps, SlotPort, SlotProbe, SlotReport};
 use crate::pci::{self, PciAddress};
@@ -26,6 +29,75 @@ fn with<R>(what: impl FnOnce(&mut Manager<64>) -> R) -> R {
 /// A copy: it is read while other things go on.
 pub fn ledger() -> Manager<64> {
     with(|manager| *manager)
+}
+
+/// What USB devices there are, what the user is to hear of them, and what
+/// went wrong with devices of any kind (ADR-0479).
+struct Others {
+    #[cfg(protected_desktop)]
+    usb: usb_ledger::Ledger<{ USB }>,
+    #[cfg(protected_desktop)]
+    news: usb_ledger::News,
+    log: Log<LINES>,
+}
+
+#[cfg(protected_desktop)]
+const USB: usize = 16;
+const LINES: usize = 12;
+
+struct Shared(UnsafeCell<Others>);
+// SAFETY: as `Ledger`: boot CPU only, never from an interrupt handler, and
+// what is passed to `others` asks for nothing here again.
+unsafe impl Sync for Shared {}
+static OTHERS: Shared = Shared(UnsafeCell::new(Others {
+    #[cfg(protected_desktop)]
+    usb: usb_ledger::Ledger::NEW,
+    #[cfg(protected_desktop)]
+    news: usb_ledger::News::NEW,
+    log: Log::NEW,
+}));
+
+fn others<R>(what: impl FnOnce(&mut Others) -> R) -> R {
+    // SAFETY: see `Shared`.
+    what(unsafe { &mut *OTHERS.0.get() })
+}
+
+#[cfg(protected_desktop)]
+pub fn usb<R>(what: impl FnOnce(&mut usb_ledger::Ledger<USB>) -> R) -> R {
+    others(|others| what(&mut others.usb))
+}
+
+/// It was pulled out.
+#[cfg(protected_desktop)]
+pub fn usb_gone(port: usb_ledger::Port) {
+    others(|others| {
+        if let Some(entry) = others.usb.find(port).copied() {
+            others.usb.gone(port);
+            others.news.push(entry, false);
+        }
+    });
+}
+
+#[cfg(protected_desktop)]
+pub fn news(entry: usb_ledger::Entry, came: bool) {
+    others(|others| others.news.push(entry, came));
+}
+
+/// The next thing to tell the user.
+#[cfg(protected_desktop)]
+pub fn heard() -> Option<(usb_ledger::Entry, bool)> {
+    others(|others| others.news.pop())
+}
+
+/// Something went wrong with a device.
+pub fn note(what: What, why: &'static str) {
+    let second = (user_app::ticks() / u64::from(user_app::TICK_HZ)) as u32;
+    others(|others| others.log.note(second, what, why));
+}
+
+/// A copy, as `ledger`.
+pub fn log() -> Log<LINES> {
+    others(|others| others.log)
 }
 
 const COMMAND: u8 = 0x04;

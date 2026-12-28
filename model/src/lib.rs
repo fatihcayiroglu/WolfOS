@@ -21,6 +21,7 @@ pub mod device_manager;
 pub mod embedded_controller;
 pub mod device_profile;
 pub mod power_sensors;
+pub mod usb_ledger;
 pub mod display_features;
 pub mod bmp;
 pub mod deflate;

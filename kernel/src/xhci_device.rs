@@ -82,6 +82,8 @@ pub const SLOT_STATE_CONFIGURED: u32 = 3;
 pub const EP_STATE_RUNNING: u32 = 1;
 
 pub const DESCRIPTOR_DEVICE: u8 = 1;
+#[cfg(any(test, protected_desktop))]
+pub const DESCRIPTOR_STRING: u8 = 3;
 pub const DESCRIPTOR_CONFIGURATION: u8 = 2;
 pub const DESCRIPTOR_INTERFACE: u8 = 4;
 pub const DESCRIPTOR_ENDPOINT: u8 = 5;
@@ -324,6 +326,13 @@ pub fn get_descriptor(kind: u8, index: u8, length: u16) -> SetupPacket {
         index: 0,
         length,
     }
+}
+
+/// GET_DESCRIPTOR of string `index` in US English, which every device that
+/// has strings has.
+#[cfg(any(test, protected_desktop))]
+pub fn get_string(index: u8, length: u16) -> SetupPacket {
+    SetupPacket { index: 0x0409, ..get_descriptor(DESCRIPTOR_STRING, index, length) }
 }
 
 /// GET_DESCRIPTOR of the hub descriptor, a class request to the device.

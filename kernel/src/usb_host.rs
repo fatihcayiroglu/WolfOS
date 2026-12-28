@@ -24,9 +24,11 @@ use wolfos_model::audio_service::{self, Direction, StreamStats};
 use wolfos_model::touchpad::{Frames as Touches, Touchpad};
 use wolfos_model::usb_audio;
 use wolfos_model::usb_input::{self, Queue, Repeat};
+use wolfos_model::usb_ledger::{self, Entry, Name, State, What, class_name};
 
 use crate::desktop_disk::{BLOCK, Drive, Failure};
 use crate::hid_report::{self, PointerLayout, touchpad};
+use crate::device_watch;
 use crate::pci::PciAddress;
 use crate::usb_audio_stream::{self as sound, Driver as _, Engine, LANES, Place, Roles};
 use crate::usb_boot_hid::{BootDiff, Outcome};
@@ -280,6 +282,11 @@ struct Way {
 }
 
 impl Way {
+    /// The same as WolfDeviceManager names it.
+    const fn port(&self) -> usb_ledger::Port {
+        usb_ledger::Port { root: self.root, route: self.route }
+    }
+
     /// These in an input context's slot context.
     fn mark(&self, context: &mut [u32]) -> Done<()> {
         device::route_context(context, self.route)?;
@@ -301,6 +308,12 @@ impl core::fmt::Display for Way {
         }
         Ok(())
     }
+}
+
+/// Something is in a port, used or not.
+fn came(entry: Entry) {
+    device_watch::usb(|ledger| ledger.put(entry));
+    device_watch::news(entry, true);
 }
 
 /// What a port says of itself now.
@@ -346,6 +359,10 @@ pub(crate) struct Host<'a> {
     counts: Counts,
     /// Why it was given up.
     stopped: Option<&'static str>,
+    /// What the device being introduced said so far: its numbers and class.
+    seen: Option<((u16, u16), u8)>,
+    /// The port of the disk the desktop's files are on.
+    lent: Option<usize>,
 }
 
 fn opened() -> Result<(Regs, Capabilities), &'static str> {
@@ -424,6 +441,8 @@ impl<'a> Host<'a> {
             started: None,
             counts: Counts::default(),
             stopped: None,
+            seen: None,
+            lent: None,
         })
     }
 
@@ -639,6 +658,7 @@ impl<'a> Host<'a> {
     /// The device on `port`, new in `index`: addressed, read and set up.
     fn introduce(&mut self, index: usize, way: Way) -> Done<()> {
         let speed = way.speed;
+        self.seen = None;
         // The slot these frames had is gone: no old TRB may be taken as new.
         for frame in 0..DEVICE_FRAMES {
             self.frames.page(role(index, frame)).fill(0);
@@ -666,11 +686,13 @@ impl<'a> Host<'a> {
         }
         let whole = self.ask(index, device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, device::DEVICE_DESCRIPTOR_BYTES))?;
         let about = device::parse_device_descriptor(whole)?;
+        self.seen = Some(((about.vendor, about.product), about.class));
         let header =
             self.ask(index, device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, device::CONFIG_HEADER_BYTES))?;
         let total = device::config_total_length(header)?;
         let whole = self.ask(index, device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, total))?;
         let config = device::parse_configuration(whole)?;
+        self.seen = Some(((about.vendor, about.product), config.interface_class));
         let kind = match (config.interface_class, config.interface_subclass, config.interface_protocol) {
             (device::HID_CLASS, ..) => self.set_up_hid(index, &config)?,
             (device::HUB_CLASS, ..) if speed != layout::SPEED_SUPER => self.set_up_hub(index, &config)?,
@@ -689,10 +711,30 @@ impl<'a> Host<'a> {
             layout::speed_name(speed), about.vendor, about.product, kind.name(),
         ));
         self.counts.plugged += 1;
+        let ids = Some((about.vendor, about.product));
+        let entry = Entry { port: way.port(), ids, kind: kind.name(), name: Name::default(), state: State::InUse };
         if let Some(device) = &mut self.devices[index] {
             device.kind = Some(kind);
         }
+        let name = self.name(index, about.product_string)?;
+        if !name.as_str().is_empty() {
+            serial::write_fmt(format_args!("WOLFOS_USB_NAME port={way} name={}\n", name.as_str()));
+        }
+        came(Entry { name, ..entry });
         self.listen(index)
+    }
+
+    /// What the device calls itself. It works without telling.
+    fn name(&mut self, index: usize, string: u8) -> Done<Name> {
+        if string == 0 {
+            return Ok(Name::default());
+        }
+        let mut read = |length| match self.ask(index, device::get_string(string, length)) {
+            Err(Why::Device(_)) => Ok(None),
+            read => read.map(Some),
+        };
+        let Some(&[length @ (4..), 3]) = read(2)? else { return Ok(Name::default()) };
+        Ok(read(length.into())?.map_or(Name::default(), Name::from_descriptor))
     }
 
     fn context(&self, words: &[u32]) -> Done<u64> {
@@ -952,6 +994,7 @@ impl<'a> Host<'a> {
     fn trouble(&mut self, index: usize, why: &'static str) {
         let Some(way) = self.devices[index].as_ref().map(|device| device.way) else { return };
         serial::write_fmt(format_args!("WOLFOS_USB_TROUBLE port={way} reason={why}\n"));
+        device_watch::note(What::Usb(way.port()), why);
         self.mute(index);
         self.started.take_if(|started| started.spot == way.spot);
         // Its slot goes with the next look, never from inside a transfer.
@@ -961,7 +1004,12 @@ impl<'a> Host<'a> {
         self.look |= 1 << way.spot;
         self.spots[way.spot] = match self.spots[way.spot] {
             Port::InUse { tries, .. } if tries + 1 < TRIES => Port::Settling { until: 0, tries: tries + 1 },
-            _ => Port::LeftAlone,
+            _ => {
+                device_watch::usb(|ledger| if let Some(entry) = ledger.find(way.port()).copied() {
+                    ledger.put(Entry { state: State::Failed(why), ..entry });
+                });
+                Port::LeftAlone
+            }
         };
     }
 
@@ -977,6 +1025,7 @@ impl<'a> Host<'a> {
             match device.kind {
                 // What is behind a hub went with it.
                 Some(Kind::Hub { number }) => {
+                    device_watch::usb(|ledger| ledger.behind_gone(device.way.port()));
                     for spot in PORTS + number * HUB_PORTS..PORTS + (number + 1) * HUB_PORTS {
                         self.emptied(spot);
                         self.look &= !(1 << spot);
@@ -1086,6 +1135,9 @@ impl<'a> Host<'a> {
             serial::write_fmt(format_args!("WOLFOS_USB_UNPLUGGED port={}\n", device.way));
             self.counts.unplugged += 1;
         }
+        if let Ok(way) = self.way(spot, 0) {
+            device_watch::usb_gone(way.port());
+        }
     }
 
     /// Follow one port a step further. A hub that does not answer for its
@@ -1161,8 +1213,14 @@ impl<'a> Host<'a> {
             Port::Settling { until: self.clock / 8 + SETTLE, tries: tries + 1 }
         } else {
             self.counts.refused += 1;
+            let (ids, class) = self.seen.take().map_or((None, 0), |(ids, class)| (Some(ids), class));
+            let state = if why == NO_DRIVER { State::NoDriver } else { State::Failed(why) };
+            came(Entry { port: port.port(), ids, kind: class_name(class), name: Name::default(), state });
             Port::LeftAlone
         };
+        if why != NO_DRIVER {
+            device_watch::note(What::Usb(port.port()), why);
+        }
     }
 
     fn use_port(&mut self, spot: usize, speed: u32, tries: u8) -> Done<()> {
@@ -1173,7 +1231,10 @@ impl<'a> Host<'a> {
         };
         self.spots[spot] = Port::InUse { device: index, tries };
         match self.introduce(index, way) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.seen = None;
+                Ok(())
+            }
             Err(Why::Device(why)) => {
                 // Unplugged meanwhile, the port's next look says so.
                 self.forget(spot)?;
@@ -1228,6 +1289,8 @@ impl<'a> Host<'a> {
     /// after a reset, if that helps.
     fn restart(&mut self, why: &'static str) {
         self.counts.restarts += 1;
+        device_watch::note(What::UsbController, why);
+        device_watch::usb(|ledger| ledger.clear());
         self.started = None;
         let again = self.counts.restarts <= RESTARTS;
         serial::write_fmt(format_args!("WOLFOS_USB_CONTROLLER_FAILED reason={why} again={}\n", u8::from(again)));
@@ -1257,6 +1320,39 @@ impl<'a> Host<'a> {
             self.stopped = Some(why);
             serial::write_fmt(format_args!("WOLFOS_USB_STOPPED reason={why}\n"));
         }
+    }
+
+    /// The port the user means, with something in it that may be let go: not
+    /// the disk of the desktop's files, nor the hub before it.
+    fn spot_at(&mut self, port: usb_ledger::Port) -> Result<usize, &'static str> {
+        let at = |host: &Self, spot| host.way(spot, 0).map(|way| way.port()).ok();
+        let spot = (0..SPOTS).find(|&spot| at(self, spot) == Some(port) && self.spots[spot] != Port::Empty).ok_or("nothing is in that port")?;
+        match self.lent.and_then(|lent| at(self, lent)) {
+            Some(lent) if lent == port || lent.behind(port) => Err("the desktop's files are on it"),
+            _ => Ok(spot),
+        }
+    }
+
+    /// Let go of what is in a port. With `again` it is looked at as if it had
+    /// just been plugged in; without, not before it was pulled out.
+    fn let_go(&mut self, port: usb_ledger::Port, again: bool) -> Result<(), &'static str> {
+        if self.stopped.is_some() {
+            return Err("the USB controller failed");
+        }
+        let spot = self.spot_at(port)?;
+        if let Err(Why::Controller(why) | Why::Device(why)) = self.forget(spot) {
+            self.restart(why);
+            return Err(why);
+        }
+        self.look &= !(1 << spot);
+        self.spots[spot] = if again { Port::Settling { until: self.now() + SETTLE, tries: 0 } } else { Port::LeftAlone };
+        device_watch::usb(|ledger| if again {
+            ledger.gone(port);
+        } else if let Some(entry) = ledger.find(port).copied() {
+            ledger.put(Entry { state: State::LetGo, ..entry });
+        });
+        serial::write_fmt(format_args!("WOLFOS_USB_LET_GO port={port} again={}\n", u8::from(again)));
+        Ok(())
     }
 
     /// Whether some port still has a device on its way.
@@ -1693,6 +1789,11 @@ pub(crate) fn typed() {
     with(|host| host.typed());
 }
 
+/// Let go of a device, or look at it anew.
+pub(crate) fn let_go(port: usb_ledger::Port, again: bool) -> Result<(), &'static str> {
+    with(|host| host.let_go(port, again)).unwrap_or(Err("no USB controller is used"))
+}
+
 /// Whether a USB pointer is there.
 pub(crate) fn points() -> bool {
     with(|host| {
@@ -1755,7 +1856,9 @@ pub(crate) struct Stick {
 pub(crate) fn stick() -> Option<Stick> {
     with(|host| {
         let (index, blocks) = host.disk()?;
-        Some(Stick { spot: host.devices[index].as_ref()?.way.spot, blocks })
+        let spot = host.devices[index].as_ref()?.way.spot;
+        host.lent = Some(spot);
+        Some(Stick { spot, blocks })
     })
     .flatten()
 }

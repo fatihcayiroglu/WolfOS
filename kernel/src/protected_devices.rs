@@ -122,6 +122,7 @@ pub(crate) fn record_endpoints(resolve: impl Fn(PciAddress) -> Option<Translated
         let Some(function) = pci::qemu_single_class_on_bus0(class) else { continue };
         let endpoint = resolve(function);
         if endpoint.is_none() {
+            crate::device_watch::note(wolfos_model::usb_ledger::What::Driver(name), "not_behind_the_unit");
             serial::write_fmt(format_args!("WOLFOS_DEVICE_LEFT_OUT name={name} reason=not_behind_the_unit\n"));
         }
         // SAFETY: as in `record_unit`.
@@ -537,8 +538,9 @@ impl Host<'_> {
 
     /// One device's end: said, and no more than that. What ran inside it has
     /// long ended.
-    fn said(&self, name: &str, outcome: Outcome) {
+    fn said(&self, name: &'static str, outcome: Outcome) {
         if let Err(why) = outcome {
+            crate::device_watch::note(wolfos_model::usb_ledger::What::Driver(name), why);
             serial::write_fmt(format_args!("WOLFOS_DEVICE_LEFT_OUT name={name} reason={why}\n"));
         }
     }

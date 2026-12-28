@@ -15,7 +15,7 @@
 use crate::desktop_output::Shown;
 use crate::hid_keymap::Layout;
 use crate::desktop_screens::{Adapters, Frame, Shared};
-use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, DevicePlace, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -671,18 +671,35 @@ impl Processes for KernelProcs<'_, '_> {
         let ledger = crate::device_watch::ledger();
         for entry in ledger.entries() {
             each(&DeviceInfo {
-                at: entry.at(),
-                ids: (entry.found.vendor_id, entry.found.device_id),
+                at: DevicePlace::Pci(entry.at()),
+                ids: Some((entry.found.vendor_id, entry.found.device_id)),
                 kind: entry.found.kind(),
+                name: Default::default(),
                 support: entry.state().label(),
                 word: entry.state().word(),
-                dma: entry.dma(),
+                dma: Some(entry.dma()),
                 system: entry.system(),
             });
         }
-        ledger.total()
+        let mut others = 0;
+        #[cfg(protected_desktop)]
+        for entry in crate::device_watch::usb(|ledger| *ledger).entries() {
+            each(&DeviceInfo::usb(entry));
+            others += 1;
+        }
+        ledger.total() + others
     }
-    fn stop_device(&mut self, at: wolfos_model::device_manager::At, reset: bool) -> Result<(), &'static str> {
+    fn troubles(&mut self, each: &mut dyn FnMut(&wolfos_model::usb_ledger::Trouble)) {
+        crate::device_watch::log().lines().for_each(each);
+    }
+    fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
+        let at = match at {
+            DevicePlace::Pci(at) => at,
+            #[cfg(protected_desktop)]
+            DevicePlace::Usb(port) => return crate::usb_host::let_go(port, reset),
+            #[cfg(not(protected_desktop))]
+            DevicePlace::Usb(_) => return Err("no USB controller is used"),
+        };
         if reset {
             return crate::device_watch::reset(at);
         }
@@ -1336,6 +1353,23 @@ fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut De
     if crate::desktop_disk::ended() {
         told("The disk refuses writes: the last changes are not on it");
     }
+    #[cfg(protected_desktop)]
+    while let Some((entry, came)) = crate::device_watch::heard() {
+        use wolfos_model::usb_ledger::State;
+        let what = match (came, entry.state) {
+            (true, State::InUse) => "is ready",
+            (true, State::NoDriver) => "has no driver",
+            (true, _) => "does not work",
+            // It was said that it can be.
+            (false, State::LetGo) => continue,
+            (false, _) => "was unplugged",
+        };
+        let text = match entry.name.as_str() {
+            "" => Text::<80>::of(format_args!("USB {} {what}", entry.kind)),
+            name => Text::of(format_args!("{name} {what}")),
+        };
+        told(text.as_str());
+    }
     watch.step(now, |event| {
         let (found, what) = match event {
             Event::Added(found) => (found, "was added"),
@@ -1975,6 +2009,9 @@ fn desktop(
     // And when it next looks at the clock chip, which counts better.
     let mut look = CLOCK_TICKS;
     let mut watch = crate::device_watch::Watch::new();
+    // What was there from the start is no news.
+    #[cfg(protected_desktop)]
+    while crate::device_watch::heard().is_some() {}
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     loop {
         match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {

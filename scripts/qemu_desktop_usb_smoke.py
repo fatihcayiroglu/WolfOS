@@ -7,7 +7,10 @@ everybody starts, with an xHCI controller behind VT-d.
    key and a button held, PS/2 takes over, and both are plugged in again;
    then a tablet; then the stick is pulled out and the desktop goes on.
 2. The same stick again: its files are there. A keyboard and a tablet behind
-   hubs, unplugged with them; a sound device, and devices nothing here can use. The machine is powered off with everything plugged in.
+   hubs, unplugged with them; a sound device, and devices nothing here can
+   use. A mouse and a hub are let go and looked at anew by command, the
+   disk of the desktop's files is not (ADR-0479). The machine is powered
+   off with everything plugged in.
 3. The stick held to 8 writes a second: a program is copied and the desktop
    takes the next command long before the stick has it (ADR-0471).
 4. A disk controller too: its disk is the desktop's, not the stick.
@@ -187,7 +190,20 @@ def proof(iso: Path) -> None:
             qmp.execute("device_add", driver="usb-hub", bus="usb.0", port="4", id="hub")
             desktop.wait("WOLFOS_USB_PLUGGED port=12 ", start)
             qmp.execute("device_add", driver="usb-kbd", bus="usb.0", port="4.8")
-            desktop.wait("WOLFOS_USB_PLUGGED port=12.8 ", start)
+            desktop.wait("WOLFOS_USB_NAME port=12.8 name=QEMU USB Keyboard\r\n", start)
+            qmp.execute("device_add", driver="usb-mouse", bus="usb.0", port="4.7")
+            desktop.wait("WOLFOS_USB_NAME port=12.7 name=QEMU USB Mouse\r\n", start)
+            # A mouse is let go and looked at anew, and so is the hub with
+            # all behind it, which counts as unplugged. The disk of the desktop's files stays.
+            for port, again, back in (("12.7", 0, ()), ("12.7", 1, ("12.7",)), ("12", 1, ("12.7", "12.8"))):
+                start = len(desktop.output)
+                desktop.enter(f"devices {'reset' if again else 'stop'} usb{port}", f"WOLFOS_USB_LET_GO port=usb{port} again={again}\r\n")
+                for port in back:
+                    desktop.wait(f"WOLFOS_USB_NAME port={port} ", start)
+            stick = re.search(rb"PLUGGED port=(\d+) .* kind=disk", desktop.output)[1].decode()
+            desktop.enter(f"devices reset usb{stick}", "WOLFOS_DESKTOP_COMMAND name=devices\r\n")
+            if f"WOLFOS_USB_LET_GO port=usb{stick} ".encode() in desktop.output:
+                raise ValueError("the disk of the desktop's files was let go")
             desktop.enter("mkdir behindahub", "WOLFOS_DESKTOP_FILES_CHANGED ")
             desktop.enter("disk check", "WOLFOS_DESKTOP_COMMAND name=disk_check\r\n")
             return leave(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF ")
@@ -199,7 +215,7 @@ def proof(iso: Path) -> None:
         hubs = [word for device in ("usb-hub,id=hub,port=4", "usb-kbd,port=4.1", "usb-hub,port=4.2", "usb-tablet,port=4.2.1")
                 for word in ("-device", f"{device},bus=usb.0")]
         output = boot(again, [*stick(image), *strange, *hubs])
-        require(check(output, ("xhci",), ["disk", "sound", "hub", "keyboard", "hub", "tablet", "hub", "keyboard"], 4, 2))
+        require(check(output, ("xhci",), ["disk", "sound", "hub", "keyboard", "hub", "tablet", "hub", "keyboard", "mouse", "mouse", "hub", "keyboard", "mouse"], 6, 2))
         if output.count("reason=no_driver again=0") != 2 or "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk " not in output or "layout=us " not in output:
             raise ValueError("the volume of the first boot was not mounted beside unknown devices")
         print("PASS: the stick's files are there again; devices without a driver were left alone", flush=True)
