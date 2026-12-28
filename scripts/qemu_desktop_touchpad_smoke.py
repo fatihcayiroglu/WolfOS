@@ -46,6 +46,8 @@ def fingers(desktop: Desktop, pad: Pad, root: Path) -> str:
         act()
         for line in lines:
             desktop.wait(line, start)
+            # All of that line: the serial port may be in the middle of it.
+            desktop.wait("\n", desktop.output.find(line.encode(), start))
         return desktop.output[start:].decode(errors="replace")
 
     def picture():
