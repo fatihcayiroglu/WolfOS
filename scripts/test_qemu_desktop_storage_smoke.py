@@ -21,7 +21,7 @@ def log_first():
 
 
 def log_second():
-    return (["WOLFOS_SYSTEM_DISK active=a previous=0 started_from=a", files("disk", ON_DISK)]
+    return (["WOLFOS_SYSTEM_DISK active=a previous=0 started_from=a trial=0 gave_up=0", files("disk", ON_DISK)]
             + commands("run") + [END] + commands("run")
             + [f"WOLFOS_APP_CHANGED pid=2 did={did} path=data/disktest/{path}" for did, path in CHANGES]
             + [END] + commands("disk_check", "poweroff"))
@@ -44,6 +44,10 @@ class StorageSmokeTest(unittest.TestCase):
             first([row.replace("bytes=4194304", "bytes=32768") for row in log_first()])
         with self.assertRaises(ValueError):
             second([row.replace(f"files={ON_DISK}", "files=128") for row in log_second()])
+        # A disk that is still on trial, or gave its other kernel up.
+        for field in ("trial", "gave_up"):
+            with self.assertRaises(ValueError, msg=field):
+                second([row.replace(f"{field}=0", f"{field}=1") for row in log_second()])
 
 
 if __name__ == "__main__":

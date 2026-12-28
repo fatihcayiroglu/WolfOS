@@ -237,12 +237,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
 
 [[package]]
+name = "wolfos-image"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "sha2",
+ "wolfos-model",
+]
+
+[[package]]
 name = "wolfos-kernel"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "limine",
  "sha2",
+ "wolfos-image",
  "wolfos-model",
  "x86_64",
 ]
@@ -250,6 +260,15 @@ dependencies = [
 [[package]]
 name = "wolfos-model"
 version = "0.1.0"
+
+[[package]]
+name = "wolfos-start"
+version = "0.1.0"
+dependencies = [
+ "limine",
+ "wolfos-image",
+ "wolfos-model",
+]
 
 [[package]]
 name = "x86_64"

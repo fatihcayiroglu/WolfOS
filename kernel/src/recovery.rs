@@ -19,18 +19,12 @@
 //! No allocation; output goes to any `core::fmt::Write`.
 
 #[cfg(test)]
-#[path = "boot_image_check.rs"]
-mod boot_image_check;
-#[cfg(test)]
-#[path = "boot_slots.rs"]
-mod boot_slots;
-#[cfg(test)]
 #[path = "boot_volume.rs"]
 mod boot_volume;
 
 use core::fmt::{self, Write};
 
-use crate::boot_slots::{Decision, Refusal};
+use wolfos_model::boot_slots::{Decision, Refusal};
 use crate::boot_volume::{GptError, Prepared, SlotReadError, VolumeError};
 
 /// Why Recovery was entered.
@@ -87,6 +81,7 @@ const fn read_error(error: SlotReadError) -> &'static str {
 
 const fn refusal(refusal: Refusal) -> &'static str {
     match refusal {
+        Refusal::NotSaved => "cannot be tried because the disk takes no writes",
         Refusal::Empty => "holds no system",
         Refusal::Bad => "was marked bad after it failed to start or verify",
         Refusal::OutOfTries => "is an update that did not confirm within its tries",
@@ -932,7 +927,7 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boot_slots::{Decision, Slot};
+    use wolfos_model::boot_slots::{Decision, Slot};
     use crate::boot_volume::{Extent, Layout};
 
     struct Text(String);

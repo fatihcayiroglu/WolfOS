@@ -38,26 +38,19 @@
 //!
 //! No allocation: the caller supplies one scratch block.
 
-#[cfg(test)]
-#[path = "boot_image_check.rs"]
-mod boot_image_check;
-#[cfg(test)]
-#[path = "boot_slots.rs"]
-mod boot_slots;
-
 use wolfos_model::gpt::{self, Header, guid, read_header, u64_at};
 pub use wolfos_model::gpt::{BlockDevice, DATA_TYPE, Extent, GptError, IoError};
 
-use crate::boot_image_check::{
+use wolfos_image::{
     ImageKey, MANIFEST_BYTES, Measure, SignatureCheck, SignedImage, SlotEvidence,
     TRUSTED_IMAGE_KEYS,
 };
-use crate::boot_slots::{self as slots, Decision, RECORD_BYTES, Record};
+use wolfos_model::boot_slots::{self as slots, Decision, RECORD_BYTES, Record};
 // Only the host and isolated NVMe update installer use these.
 #[cfg(any(test, feature = "nvme-update-smoke"))]
-use crate::boot_image_check::{self as image_check, ImageRefusal, Measurement, SystemImageManifest};
+use wolfos_image::{self as image_check, ImageRefusal, Measurement, SystemImageManifest};
 #[cfg(any(test, feature = "nvme-update-smoke"))]
-use crate::boot_slots::{Manifest, PolicyError, Slot, SlotState};
+use wolfos_model::boot_slots::{Manifest, PolicyError, Slot, SlotState};
 
 /// 5a3c1e70-9b2d-4f61-8e47-1d0c6a2b9f30
 pub const RECORD_TYPE: [u8; 16] = guid(
@@ -632,8 +625,8 @@ pub(crate) fn confirm_started_with_keys(
 mod tests {
     use super::*;
     use wolfos_model::gpt::{Crc32, GPT_REVISION, GPT_SIGNATURE};
-    use crate::boot_image_check::SystemImageManifest;
-    use crate::boot_slots::{Manifest, Refusal, Slot, SlotState};
+    use wolfos_image::SystemImageManifest;
+    use wolfos_model::boot_slots::{Manifest, Refusal, Slot, SlotState};
     use ed25519_dalek::{Signer, SigningKey};
 
     const BS: usize = 512;

@@ -46,7 +46,7 @@ def first(rows: list[str]) -> None:
 
 
 def second(rows: list[str]) -> None:
-    check(rows, ["run", "run", "disk_check", "poweroff"], ("a", "0", "a"), ON_DISK)
+    check(rows, ["run", "run", "disk_check", "poweroff"], ("a", "0", "a", "0", "0"), ON_DISK)
     program(rows, 2)
     changes = [match.groups() for row in rows if (match := CHANGED.fullmatch(row))]
     if changes != CHANGES:

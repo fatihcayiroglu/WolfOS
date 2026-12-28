@@ -8,7 +8,9 @@
 use limine::file::File;
 use limine::module::InternalModule;
 use limine::request::{ExecutableFileRequest, ModulesRequest};
-use wolfos_model::system_disk::{Files, Slot};
+use wolfos_image::{Keys, Measurement};
+use wolfos_model::boot_slots::Manifest;
+use wolfos_model::system_disk::{Files, SIGNATURE, Slot};
 
 #[used]
 #[unsafe(link_section = ".requests")]
@@ -21,6 +23,8 @@ static MODULES_REQUEST: ModulesRequest = ModulesRequest::new_rev1(&[
     &InternalModule::new(c"/boot/limine/limine-bios-hdd.bin", c"", 0),
     &InternalModule::new(c"/EFI/BOOT/BOOTX64.EFI", c"", 0),
     &InternalModule::new(c"/boot/wolf-fonts.ttc", c"", 0),
+    &InternalModule::new(c"/boot/wolfos-start", c"", 0),
+    &InternalModule::new(c"/boot/wolfos-kernel.sig", c"", 0),
 ]);
 
 /// The fonts, if the medium has any (ADR-0449): the CD's own file, or on an
@@ -34,8 +38,8 @@ fn modules() -> &'static [&'static File] {
 }
 
 /// The files, if all of them came, and the slot of an installed disk this
-/// kernel was started from.
-pub fn find() -> (Option<Files<'static>>, Option<Slot>) {
+/// kernel was started from, with whether it is on trial there.
+pub fn find() -> (Option<Files<'static>>, Option<(Slot, bool)>) {
     let Some(kernel) = EXECUTABLE_FILE_REQUEST.response().map(|response| response.executable_file()) else {
         return (None, None);
     };
@@ -50,7 +54,17 @@ pub fn find() -> (Option<Files<'static>>, Option<Slot>) {
             bios_stages: named("/limine-bios-hdd.bin")?,
             uefi: named("/BOOTX64.EFI")?,
             fonts: fonts().unwrap_or(&[]),
+            start: named("/wolfos-start")?,
+            signature: named("/wolfos-kernel.sig").unwrap_or(&[]),
         })
     })();
     (files, slot)
+}
+
+/// Whether a WolfStart with the keys in `keys`, a sector of its file, would
+/// start this kernel. It decides again itself at every start: this only says
+/// so before anything is written.
+pub fn accepts(keys: &[u8], kernel: &Manifest, bytes: u64, signature: &[u8; SIGNATURE]) -> bool {
+    let measured = Measurement { sha256: kernel.digest, len: bytes };
+    Keys::parse(keys).is_some_and(|keys| wolfos_image::accept(keys.list(), kernel, signature, measured).is_ok())
 }

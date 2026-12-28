@@ -1,0 +1,6 @@
+# Public keys that may sign the kernels an installed WolfOS starts (ADR-0459).
+# One a line: its number, 1 or more, then the key's 64 hexadecimal digits, as
+# `scripts/wolfos_sign.py key` prints them. At most 13.
+#
+# None is provisioned: WolfStart then checks kernels for damage only. Never put
+# a key here whose private half was made on a build machine or is published.

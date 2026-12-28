@@ -25,18 +25,18 @@
 //! No allocation and no I/O: the caller reads the image and feeds it to
 //! `Measure` in whatever chunks it reads.
 
-#[cfg(test)]
-#[path = "boot_slots.rs"]
-mod boot_slots;
+#![no_std]
 
-use crate::boot_slots::{ImageCheck, Manifest, Slot};
+use wolfos_model::boot_slots::{ImageCheck, Manifest, Slot};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
+use wolfos_model::system_disk::{KEYS_MAGIC, SIGNATURE};
 
 pub const DOMAIN: &[u8] = b"WolfOS system image v1\0";
 const MAGIC: [u8; 4] = *b"WSIM";
 const FORMAT: u8 = 1;
 pub const MANIFEST_BYTES: usize = 4 + 1 + 8 + 8 + 32 + 4;
+const _: () = assert!(SIGNATURE == MANIFEST_BYTES + 64);
 pub const SIGNED_MESSAGE_BYTES: usize = DOMAIN.len() + MANIFEST_BYTES;
 
 /// Reviewed public keys allowed to sign system images. Empty until keys
@@ -128,6 +128,12 @@ pub struct Measurement {
     pub len: u64,
 }
 
+impl Default for Measure {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Measure {
     pub fn new() -> Self {
         Self {
@@ -213,6 +219,55 @@ pub fn verify(
     Ok(manifest)
 }
 
+/// The most keys a WolfStart carries: they fill one sector of its file.
+pub const MAX_KEYS: usize = 13;
+const KEYS_AT: usize = 20;
+
+/// The keys in the sector of a WolfStart that lists them (ADR-0459): the
+/// magic, how many, then each key's number and its 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keys {
+    keys: [ImageKey; MAX_KEYS],
+    count: usize,
+}
+
+impl Keys {
+    pub fn parse(sector: &[u8]) -> Option<Self> {
+        let body = sector.strip_prefix(KEYS_MAGIC)?;
+        let word = |at: usize| Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?));
+        let mut keys = Self { keys: [ImageKey { key_id: 0, public_key: [0; 32] }; MAX_KEYS], count: word(0)? as usize };
+        for (index, key) in keys.keys.get_mut(..keys.count)?.iter_mut().enumerate() {
+            let at = KEYS_AT - KEYS_MAGIC.len() + index * 36;
+            *key = ImageKey { key_id: word(at)?, public_key: body.get(at + 4..at + 36)?.try_into().ok()? };
+        }
+        Some(keys)
+    }
+
+    pub fn list(&self) -> &[ImageKey] {
+        &self.keys[..self.count]
+    }
+}
+
+/// Whether WolfStart may start a kernel: it is the one the record names and,
+/// if any key is trusted, one of them signed it. Without a key the digest
+/// finds damage and nothing says who made the kernel.
+pub fn accept(
+    keys: &[ImageKey],
+    record: &Manifest,
+    signature: &[u8; SIGNATURE],
+    measured: Measurement,
+) -> Result<(), ImageRefusal> {
+    if keys.is_empty() {
+        return if measured.sha256 == record.digest { Ok(()) } else { Err(ImageRefusal::DigestMismatch) };
+    }
+    let (manifest, signature) = signature.split_at(MANIFEST_BYTES);
+    let signed = SignedImage {
+        manifest: manifest.try_into().map_err(|_| ImageRefusal::NotMeasured)?,
+        signature: signature.try_into().map_err(|_| ImageRefusal::NotMeasured)?,
+    };
+    verify(keys, record, Some(&SlotEvidence { signed, measured })).map(|_| ())
+}
+
 /// The `ImageCheck` handed to `boot_slots::decide`: per-slot evidence
 /// checked against a key list.
 pub struct SignatureCheck<'a> {
@@ -222,7 +277,6 @@ pub struct SignatureCheck<'a> {
 
 impl<'a> SignatureCheck<'a> {
     /// The production check: only provisioned keys.
-    #[cfg(test)]
     pub fn trusted(a: Option<SlotEvidence>, b: Option<SlotEvidence>) -> SignatureCheck<'static> {
         SignatureCheck {
             keys: &TRUSTED_IMAGE_KEYS,
@@ -232,7 +286,7 @@ impl<'a> SignatureCheck<'a> {
 
     /// A check against an explicit key list. Boot code passes
     /// `TRUSTED_IMAGE_KEYS`; host tests pass fixed-seed test keys.
-    pub(crate) fn with_keys(
+    pub fn with_keys(
         keys: &'a [ImageKey],
         a: Option<SlotEvidence>,
         b: Option<SlotEvidence>,
@@ -265,7 +319,7 @@ impl ImageCheck for SignatureCheck<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boot_slots::{self, Decision, Record, Refusal, SlotState};
+    use wolfos_model::boot_slots::{self, Decision, Record, Refusal, SlotState};
     use ed25519_dalek::{Signer, SigningKey};
 
     // Test-only keys from fixed seeds. Never provisioned.
@@ -540,4 +594,51 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    /// What `scripts/wolfos_sign.py` made with openssl, and the key list
+    /// `start/build.rs` writes, read here.
+    #[test]
+    fn the_signing_tool_and_the_key_list_are_understood() {
+        let hex = |text: &str, out: &mut [u8]| {
+            assert_eq!(text.len(), 2 * out.len());
+            for (at, byte) in out.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).unwrap();
+            }
+        };
+        let mut signature = [0; SIGNATURE];
+        hex(TOOL_SIGNATURE, &mut signature);
+        let mut sector = [0; 512];
+        sector[..16].copy_from_slice(KEYS_MAGIC);
+        sector[16] = 1;
+        sector[20] = 9;
+        hex(TOOL_KEY, &mut sector[24..56]);
+        let keys = Keys::parse(&sector).unwrap();
+        let measured = measure(b"\x7fELF of the signing tool's test");
+        let record = Manifest { version: 3, digest: measured.sha256 };
+        let accept = |keys: &[ImageKey], signature: &[u8; SIGNATURE]| accept(keys, &record, signature, measured);
+        assert_eq!(accept(keys.list(), &signature), Ok(()));
+        // Any changed bit, another key, and no signature at all.
+        for bit in 0..SIGNATURE * 8 {
+            let mut changed = signature;
+            changed[bit / 8] ^= 1 << (bit % 8);
+            assert!(accept(keys.list(), &changed).is_err(), "bit {bit}");
+        }
+        assert_eq!(accept(&[key(9, 1)], &signature), Err(ImageRefusal::BadSignature));
+        assert_eq!(accept(&[key(8, 1)], &signature), Err(ImageRefusal::UnknownKey));
+        assert_eq!(accept(keys.list(), &[0; SIGNATURE]), Err(ImageRefusal::Manifest(ManifestError::Magic)));
+        // With no key trusted only the digest counts.
+        assert_eq!(accept(&[], &[0; SIGNATURE]), Ok(()));
+        let other = Manifest { digest: [1; 32], ..record };
+        assert_eq!(super::accept(&[], &other, &signature, measured), Err(ImageRefusal::DigestMismatch));
+        // A list with more keys than fit, or cut short, is none.
+        sector[16] = 14;
+        assert_eq!(Keys::parse(&sector), None);
+        assert_eq!(Keys::parse(&sector[..18]), None);
+        assert_eq!(Keys::parse(b"something else"), None);
+        sector[16] = 0;
+        assert!(Keys::parse(&sector).unwrap().list().is_empty());
+    }
+
+    const TOOL_KEY: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const TOOL_SIGNATURE: &str = "5753494d0103000000000000001f0000000000000018634f426c5a8f81e92511da1ac5160277b414b81219a92d81f90631cf32a27609000000a5153bc2fd5ce0af76ebbde912cc3239220d1e24f24e638d76cfb9e10f13357ffdb1a9d784ab348f1de9a9291a52e408fb556fd53a2afeff980a4e1eb5c6840d";
 }

@@ -99,6 +99,7 @@ const fn slot_error(error: SlotReadError) -> &'static str {
 
 const fn refusal(refusal: Refusal) -> &'static str {
     match refusal {
+        Refusal::NotSaved => "not_saved",
         Refusal::Empty => "empty",
         Refusal::Bad => "bad",
         Refusal::OutOfTries => "out_of_tries",

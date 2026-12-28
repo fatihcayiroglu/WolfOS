@@ -14,15 +14,23 @@
 //! general FAT writer to get wrong. Every file starts at a fixed cluster and
 //! lies in one piece, and no two slots share a sector of the FAT.
 //!
-//! Limine's configuration names the kernel to start, then the previous one,
-//! each with its BLAKE2b digest: Limine refuses a kernel that does not match
-//! and shows its menu again. The configuration has two copies and one
-//! directory sector says which is meant, so writing that sector is the one
-//! moment at which an update or a rollback takes effect.
+//! Limine starts WolfStart (ADR-0459), named with its BLAKE2b digest, and
+//! loads both kernels for it. Which of them starts is written in a record
+//! (`boot_slots`), kept twice: writing its next copy is the one moment at
+//! which an update or a rollback takes effect. Limine's configuration
+//! changes only when a kernel comes or goes or WolfStart is replaced. It has
+//! two copies too, and one directory sector says which is meant.
+//!
+//! A disk from before WolfStart names its kernels in the configuration
+//! itself, the one to start first. It starts as it did, and the next update
+//! gives it WolfStart.
 //!
 //! No allocation; blocks of 512 bytes only.
 
 use crate::blake2b::{Blake2b, DIGEST};
+use crate::boot_slots::{self, Manifest, PolicyError, RECORD_BYTES, Record, SlotState};
+pub use crate::boot_slots::Slot;
+use crate::sha256::{Sha256, sha256};
 use crate::gpt::{self, BIOS_BOOT_TYPE, BlockDevice, DATA_TYPE, ESP_TYPE, Extent, IoError, Partition, TABLE_BLOCKS, Table};
 
 pub const SECTOR: usize = 512;
@@ -74,41 +82,16 @@ const FONTS: [Place; 2] = [Place { cluster: 69_632, most: 28_672 }, Place { clus
 /// The largest kernel a slot holds.
 pub const KERNEL_BYTES: usize = 32_768 * SECTOR;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot {
-    A,
-    B,
-}
-
-impl Slot {
-    pub const fn other(self) -> Self {
-        match self {
-            Self::A => Self::B,
-            Self::B => Self::A,
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::A => "a",
-            Self::B => "b",
-        }
-    }
-
-    const fn index(self) -> usize {
-        self as usize
-    }
-
-    /// The slot a kernel's command line says it was started from. A kernel
-    /// started from anything but an installed disk has no such line.
-    pub fn from_command_line(line: &str) -> Option<Self> {
-        match line {
-            "slot=a" => Some(Self::A),
-            "slot=b" => Some(Self::B),
-            _ => None,
-        }
-    }
-}
+/// WolfStart, in the place not in use when it is replaced.
+const STARTS: [Place; 2] = [Place { cluster: 3328, most: 384 }, Place { cluster: 3712, most: 384 }];
+/// The record's two copies, then each slot's signature, a sector each.
+const RECORD: Place = Place { cluster: 12, most: 4 };
+pub const RECORD_FILE: usize = 4 * SECTOR;
+/// A signed manifest as `wolfos_image` reads it: the manifest, then the
+/// signature over it.
+pub const SIGNATURE: usize = 57 + 64;
+/// What the sector of WolfStart's file that lists its keys begins with.
+pub const KEYS_MAGIC: &[u8; 16] = b"WolfStart keys 1";
 
 /// What the start-up medium brings: the files of an installation.
 #[derive(Clone, Copy)]
@@ -123,6 +106,10 @@ pub struct Files<'a> {
     pub uefi: &'a [u8],
     /// `wolf-fonts.ttc`; empty if the medium has none.
     pub fonts: &'a [u8],
+    /// WolfStart, an ELF file.
+    pub start: &'a [u8],
+    /// The kernel's signed manifest; empty if nobody signed it.
+    pub signature: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +135,23 @@ pub enum Error {
     NoPrevious,
     /// The previous kernel does not match its digest.
     Damaged,
+    /// Its security version is below that of a kernel this disk confirmed.
+    TooOld,
+    /// The kernel in use has not proven itself yet, so the previous one is
+    /// still needed.
+    Unproven,
+}
+
+impl From<PolicyError> for Error {
+    fn from(why: PolicyError) -> Self {
+        match why {
+            PolicyError::Rollback => Self::TooOld,
+            PolicyError::ActiveUnconfirmed | PolicyError::NotPendingActive => Self::Unproven,
+            PolicyError::NoPrevious => Self::NoPrevious,
+            // After four billion changes.
+            PolicyError::GenerationExhausted => Self::Changed,
+        }
+    }
 }
 
 impl From<IoError> for Error {
@@ -167,9 +171,42 @@ pub struct State {
     pub sizes: [u32; 2],
     /// The size of the fonts beside each; 0 if there are none.
     pub fonts: [u32; 2],
+    /// Each kernel's digest, on a disk without WolfStart.
     digests: [[u8; DIGEST]; 2],
     /// The copy of the configuration in use.
     config: usize,
+    start: Option<Start>,
+}
+
+/// WolfStart on a disk, and what it goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Start {
+    /// Its place in use, the size of the file in each, and its digest.
+    place: usize,
+    sizes: [u32; 2],
+    digest: [u8; DIGEST],
+    /// The kernels Limine loads for it.
+    listed: [bool; 2],
+    record: Record,
+    /// The copy the record came from.
+    copy: usize,
+}
+
+impl State {
+    /// How the kernel in `slot` stands with WolfStart; `None` without it.
+    pub fn standing(&self, slot: Slot) -> Option<SlotState> {
+        self.start.map(|start| start.record.slot(slot).state)
+    }
+
+    /// The record decides which starts.
+    fn follow(&mut self) {
+        if let Some(start) = self.start {
+            self.active = start.record.active;
+            let other = self.active.other();
+            self.previous = start.listed[other.index()]
+                && matches!(start.record.slot(other).state, SlotState::Good | SlotState::Pending { tries: 1.. });
+        }
+    }
 }
 
 /// An installed disk.
@@ -198,17 +235,31 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         || !fits(files.bios_stages, BIOS_STAGES) || files.bios_stages.len() <= SECTOR
         || files.bios_stages[510..SECTOR] != [0x55, 0xaa]
         || files.fonts.len() > FONTS[0].most as usize * SECTOR
+        || !fits(files.start, STARTS[0]) || !files.start.starts_with(b"\x7fELF")
+        || !signature_fits(files.signature)
     {
         return Err(Error::Files);
     }
+    let record = Record::install(manifest(files));
     let state = State {
         active: Slot::A,
         previous: false,
         sizes: [files.kernel.len() as u32, 0],
         fonts: [files.fonts.len() as u32, 0],
-        digests: [digest(files.kernel), [0; DIGEST]],
+        digests: [[0; DIGEST]; 2],
         config: 0,
+        start: Some(Start {
+            place: 0,
+            sizes: [files.start.len() as u32, 0],
+            digest: digest(files.start),
+            listed: [true, false],
+            record,
+            copy: 0,
+        }),
     };
+    let mut records = [0; RECORD_FILE];
+    records[..RECORD_BYTES].copy_from_slice(&boot_slots::encode(&record));
+    records[2 * SECTOR..2 * SECTOR + files.signature.len()].copy_from_slice(files.signature);
     let lengths = [files.bios_sys.len(), files.uefi.len(), files.bios_stages.len()].map(|n| n as u32);
     let volume = Volume { state, lengths };
     let mut sector = [0; SECTOR];
@@ -216,6 +267,8 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         volume.sector(at, &mut sector);
         put(dev, ESP.first + u64::from(at), &sector)?;
     }
+    write_file(dev, RECORD, &records)?;
+    write_file(dev, STARTS[0], files.start)?;
     write_file(dev, SLOTS[0], files.kernel)?;
     write_file(dev, FONTS[0], files.fonts)?;
     write_file(dev, BIOS_SYS, files.bios_sys)?;
@@ -228,6 +281,8 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
         volume.sector(at, &mut sector);
         same(dev, ESP.first + u64::from(at), &sector)?;
     }
+    check_file(dev, RECORD, &records)?;
+    check_file(dev, STARTS[0], files.start)?;
     check_file(dev, SLOTS[0], files.kernel)?;
     check_file(dev, FONTS[0], files.fonts)?;
     check_file(dev, BIOS_SYS, files.bios_sys)?;
@@ -326,9 +381,14 @@ pub fn open(dev: &mut impl BlockDevice) -> Result<System, Error> {
 /// say. Anything WolfOS did not write there is `Changed`.
 pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
     let mut sector = [0; SECTOR];
-    let (mut sizes, mut fonts) = ([0; 2], [0; 2]);
+    let (mut sizes, mut fonts, mut starts) = ([0; 2], [0; 2], [0; 2]);
+    let mut kept = false;
     dev.read(cluster(BOOT), &mut sector)?;
     for entry in sector.chunks_exact(32) {
+        if let Some(which) = START_NAMES.iter().position(|name| entry[..11] == **name) {
+            starts[which] = u32_at(entry, 28);
+        }
+        kept |= entry[..11] == *RECORD_NAME && u32_at(entry, 28) as usize == RECORD_FILE;
         if let Some(slot) = [Slot::A, Slot::B].into_iter().find(|slot| entry[..11] == *slot_name(*slot)) {
             sizes[slot.index()] = u32_at(entry, 28);
         }
@@ -352,7 +412,7 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
     dev.read(cluster(first + 1), high)?;
     for active in [Slot::A, Slot::B] {
         for previous in [false, true] {
-            let mut state = State { active, previous, sizes, fonts, digests: [[0; DIGEST]; 2], config };
+            let mut state = State { active, previous, sizes, fonts, digests: [[0; DIGEST]; 2], config, start: None };
             // The digests are where they would be, if this is the text.
             let shape = Config::new(&state);
             let mut whole = true;
@@ -369,28 +429,75 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
             }
         }
     }
+    if !kept {
+        return Err(Error::Changed);
+    }
+    let (record, copy) = read_record(dev)?;
+    for place in 0..STARTS.len() {
+        for listed in [[true, true], [true, false], [false, true]] {
+            let mut start = Start { place, sizes: starts, digest: [0; DIGEST], listed, record, copy };
+            let mut state =
+                State { active: Slot::A, previous: false, sizes, fonts, digests: [[0; DIGEST]; 2], config, start: Some(start) };
+            let from = Config::new(&state).start;
+            let Some(digest) = unhex(&text[from..from + 2 * DIGEST]) else { continue };
+            start.digest = digest;
+            state.start = Some(start);
+            let held = |slot: Slot| !listed[slot.index()] || (1..=KERNEL_BYTES).contains(&(sizes[slot.index()] as usize));
+            if starts[place] != 0 && held(Slot::A) && held(Slot::B) && Config::new(&state).text == text {
+                state.follow();
+                return Ok(state);
+            }
+        }
+    }
     Err(Error::Changed)
 }
 
-/// Put `kernel` and the fonts that came with it in the slot that does not
-/// start, check them there, and only then make it the one that starts; the one in use until now stays as the
-/// previous version. Whatever fails, the disk goes on starting what it did.
-pub fn update(dev: &mut impl BlockDevice, kernel: &[u8], fonts: &[u8]) -> Result<State, Error> {
+/// Put the kernel of `new`, its fonts and its signature in the slot that does
+/// not start, check them there, and only then make it the one that starts,
+/// on trial; the one in use until now stays as the previous version. A disk
+/// without WolfStart gets it. Whatever fails, the disk goes on starting what
+/// it did.
+pub fn update(dev: &mut impl BlockDevice, new: &Files<'_>) -> Result<State, Error> {
     open(dev)?;
     let mut state = state(dev)?;
-    if kernel.is_empty() || kernel.len() > KERNEL_BYTES || !kernel.starts_with(b"\x7fELF")
-        || fonts.len() > FONTS[0].most as usize * SECTOR
+    if new.kernel.is_empty() || new.kernel.len() > KERNEL_BYTES || !new.kernel.starts_with(b"\x7fELF")
+        || new.fonts.len() > FONTS[0].most as usize * SECTOR
+        || !signature_fits(new.signature)
     {
         return Err(Error::Files);
     }
-    let new = digest(kernel);
-    if state.digests[state.active.index()] == new {
-        return Err(Error::Same);
-    }
+    let image = manifest(new);
     let target = state.active.other();
-    // From here on the target is not offered: not in the menu, then not
-    // even as a file, before its first byte changes.
-    if state.previous {
+    // From here on the target is not offered: not to WolfStart, not in the
+    // menu, then not even as a file, before its first byte changes.
+    let old = match state.start {
+        Some(start) => {
+            if start.record.slot(state.active).manifest == image {
+                return Err(Error::Same);
+            }
+            let cleared = boot_slots::clear_inactive(&start.record)?;
+            // Asked before anything is written.
+            boot_slots::stage(&cleared, image)?;
+            save_record(dev, &mut state, &cleared)?;
+            None
+        }
+        None => {
+            if state.digests[state.active.index()] == digest(new.kernel) {
+                return Err(Error::Same);
+            }
+            if new.start.is_empty() || new.start.len() > STARTS[0].most as usize * SECTOR || !new.start.starts_with(b"\x7fELF") {
+                return Err(Error::Files);
+            }
+            if !intact(dev, &state, state.active)? {
+                return Err(Error::Damaged);
+            }
+            Some(Manifest { version: 0, digest: hash_slot(dev, &state, state.active, Sha256::new(), Sha256::update)?.finish() })
+        }
+    };
+    if state.start.map_or(state.previous, |start| start.listed[target.index()]) {
+        if let Some(start) = &mut state.start {
+            start.listed[target.index()] = false;
+        }
         state.previous = false;
         state.digests[target.index()] = [0; DIGEST];
         switch(dev, &mut state)?;
@@ -398,29 +505,55 @@ pub fn update(dev: &mut impl BlockDevice, kernel: &[u8], fonts: &[u8]) -> Result
     state.sizes[target.index()] = 0;
     state.fonts[target.index()] = 0;
     write_directory(dev, &state)?;
-    let files = [(SLOTS[target.index()], kernel), (FONTS[target.index()], fonts)];
-    let mut sector = [0; SECTOR];
-    for (place, bytes) in files {
+    put_file(dev, SLOTS[target.index()], new.kernel)?;
+    put_file(dev, FONTS[target.index()], new.fonts)?;
+    state.sizes[target.index()] = new.kernel.len() as u32;
+    state.fonts[target.index()] = new.fonts.len() as u32;
+    let mut signature = [0; SECTOR];
+    signature[..new.signature.len()].copy_from_slice(new.signature);
+    if let Some(old) = old {
+        // WolfStart and its record are files nobody names yet.
+        let record = boot_slots::stage(&Record::installed(state.active, old), image)?;
+        let mut records = [0; RECORD_FILE];
+        records[..RECORD_BYTES].copy_from_slice(&boot_slots::encode(&record));
+        let at = (2 + target.index()) * SECTOR;
+        records[at..at + SECTOR].copy_from_slice(&signature);
+        put_file(dev, STARTS[0], new.start)?;
+        state.start = Some(Start {
+            place: 0,
+            sizes: [new.start.len() as u32, 0],
+            digest: digest(new.start),
+            listed: [true; 2],
+            record,
+            copy: 0,
+        });
+        // The record's chain shares its sector with the directories' own.
+        let mut sector = [0; SECTOR];
+        let volume = Volume { state, lengths: [0; 3] };
         for fat in 0..FATS {
-            for index in 0..place.most / PER_FAT_SECTOR {
-                let from = place.cluster + index * PER_FAT_SECTOR;
-                fat_sector(from, &mut sector, |cluster| chained(cluster, place, bytes.len() as u32));
-                put(dev, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS + from / PER_FAT_SECTOR), &sector)?;
-            }
+            volume.sector(RESERVED + fat * FAT_SECTORS, &mut sector);
+            put(dev, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS), &sector)?;
         }
-        write_file(dev, place, bytes)?;
+        write_file(dev, RECORD, &records)?;
+        dev.flush()?;
+        check_file(dev, RECORD, &records)?;
+        write_directory(dev, &state)?;
+        switch(dev, &mut state)?;
+    } else {
+        write_directory(dev, &state)?;
+        let at = record_at(2 + target.index());
+        put(dev, at, &signature)?;
+        dev.flush()?;
+        same(dev, at, &signature)?;
+        if let Some(start) = &mut state.start {
+            start.listed[target.index()] = true;
+        }
+        switch(dev, &mut state)?;
+        if let Some(start) = state.start {
+            save_record(dev, &mut state, &boot_slots::stage(&start.record, image)?)?;
+        }
     }
-    dev.flush()?;
-    for (place, bytes) in files {
-        check_file(dev, place, bytes)?;
-    }
-    state.sizes[target.index()] = kernel.len() as u32;
-    state.fonts[target.index()] = fonts.len() as u32;
-    write_directory(dev, &state)?;
-    state.digests[target.index()] = new;
-    state.active = target;
-    state.previous = true;
-    switch(dev, &mut state)?;
+    state.follow();
     Ok(state)
 }
 
@@ -431,28 +564,191 @@ pub fn rollback(dev: &mut impl BlockDevice) -> Result<State, Error> {
     if !state.previous {
         return Err(Error::NoPrevious);
     }
+    let back = state.start.map(|start| boot_slots::switch_back(&start.record)).transpose()?;
     if !intact(dev, &state, state.active.other())? {
         return Err(Error::Damaged);
     }
-    state.active = state.active.other();
+    if let Some(back) = back {
+        save_record(dev, &mut state, &back)?;
+    } else {
+        state.active = state.active.other();
+        switch(dev, &mut state)?;
+    }
+    Ok(state)
+}
+
+/// The kernel started from `slot` has proven itself: it is on trial no more.
+/// `false` if it was not.
+pub fn confirm(dev: &mut impl BlockDevice, slot: Slot) -> Result<bool, Error> {
+    open(dev)?;
+    let mut state = state(dev)?;
+    let Some(start) = state.start else { return Ok(false) };
+    match boot_slots::confirm(&start.record, slot) {
+        Ok(record) => save_record(dev, &mut state, &record).map(|()| true),
+        Err(PolicyError::NotPendingActive) => Ok(false),
+        Err(why) => Err(why.into()),
+    }
+}
+
+/// Start through `new` from now on, a WolfStart with other keys or fixes. The
+/// caller has seen that it takes the kernels on the disk.
+pub fn renew(dev: &mut impl BlockDevice, new: &[u8]) -> Result<State, Error> {
+    open(dev)?;
+    let mut state = state(dev)?;
+    let Some(mut start) = state.start else { return Err(Error::NotInstalled) };
+    if new.is_empty() || new.len() > STARTS[0].most as usize * SECTOR || !new.starts_with(b"\x7fELF") {
+        return Err(Error::Files);
+    }
+    let digest = digest(new);
+    if start.digest == digest {
+        return Err(Error::Same);
+    }
+    let place = 1 - start.place;
+    start.sizes[place] = 0;
+    state.start = Some(start);
+    write_directory(dev, &state)?;
+    put_file(dev, STARTS[place], new)?;
+    start.sizes[place] = new.len() as u32;
+    state.start = Some(start);
+    write_directory(dev, &state)?;
+    state.start = Some(Start { place, digest, ..start });
     switch(dev, &mut state)?;
     Ok(state)
 }
 
-/// Whether the kernel in `slot` matches the digest in the configuration.
+/// Whether the kernel in `slot` matches the digest it was put there with.
 pub fn intact(dev: &mut impl BlockDevice, state: &State, slot: Slot) -> Result<bool, Error> {
+    Ok(match &state.start {
+        Some(start) => {
+            hash_slot(dev, state, slot, Sha256::new(), Sha256::update)?.finish() == start.record.slot(slot).manifest.digest
+        }
+        None => hash_slot(dev, state, slot, Blake2b::new(), Blake2b::update)?.finish() == state.digests[slot.index()],
+    })
+}
+
+/// The signature kept for `slot`, and the size and digest its kernel was put
+/// there with.
+pub fn signature(dev: &mut impl BlockDevice, state: &State, slot: Slot) -> Result<Option<([u8; SIGNATURE], u64, Manifest)>, Error> {
+    let Some(start) = &state.start else { return Ok(None) };
+    let mut sector = [0; SECTOR];
+    dev.read(record_at(2 + slot.index()), &mut sector)?;
+    let mut signature = [0; SIGNATURE];
+    signature.copy_from_slice(&sector[..SIGNATURE]);
+    Ok(Some((signature, state.sizes[slot.index()].into(), start.record.slot(slot).manifest)))
+}
+
+/// The sector of the disk's WolfStart that lists its keys.
+pub fn start_keys(dev: &mut impl BlockDevice, state: &State) -> Result<Option<[u8; SECTOR]>, Error> {
+    let Some(start) = &state.start else { return Ok(None) };
+    let mut sector = [0; SECTOR];
+    for at in 0..start.sizes[start.place].div_ceil(SECTOR as u32) {
+        dev.read(cluster(STARTS[start.place].cluster + at), &mut sector)?;
+        if sector.starts_with(KEYS_MAGIC) {
+            return Ok(Some(sector));
+        }
+    }
+    Ok(None)
+}
+
+/// The same sector of a WolfStart in memory.
+pub fn keys_in(start: &[u8]) -> Option<&[u8]> {
+    start.chunks_exact(SECTOR).find(|sector| sector.starts_with(KEYS_MAGIC))
+}
+
+/// The newest record in the record file, and the copy it is.
+pub fn record_in(file: &[u8]) -> Option<(Record, usize)> {
+    let copy = |at: usize| file.get(at * SECTOR..at * SECTOR + RECORD_BYTES)?.try_into().ok();
+    boot_slots::load([copy(0)?, copy(1)?])
+}
+
+/// A slot's signature in the record file.
+pub fn signature_in(file: &[u8], slot: Slot) -> Option<&[u8; SIGNATURE]> {
+    let at = (2 + slot.index()) * SECTOR;
+    file.get(at..at + SIGNATURE)?.try_into().ok()
+}
+
+/// Write `next` after the record in `file`, which Limine read, if `dev` is
+/// the disk it read it from.
+pub fn follow_record(dev: &mut impl BlockDevice, file: &[u8], next: &Record) -> Result<(), Error> {
+    open(dev)?;
+    let (_, copy) = record_in(file).ok_or(Error::Changed)?;
+    if file.len() != RECORD_FILE {
+        return Err(Error::Changed);
+    }
+    check_file(dev, RECORD, file)?;
+    write_record(dev, copy, next).map(|_| ())
+}
+
+fn record_at(sector: usize) -> u64 {
+    cluster(RECORD.cluster + sector as u32)
+}
+
+fn read_record(dev: &mut impl BlockDevice) -> Result<(Record, usize), Error> {
+    let mut file = [0; RECORD_FILE];
+    for (at, sector) in file.chunks_exact_mut(SECTOR).enumerate() {
+        dev.read(record_at(at), sector)?;
+    }
+    record_in(&file).ok_or(Error::Changed)
+}
+
+/// Write `record` over the older copy: the newer one stays whole.
+fn write_record(dev: &mut impl BlockDevice, newest: usize, record: &Record) -> Result<usize, Error> {
+    let copy = boot_slots::write_target(newest);
+    let mut sector = [0; SECTOR];
+    sector[..RECORD_BYTES].copy_from_slice(&boot_slots::encode(record));
+    put(dev, record_at(copy), &sector)?;
+    dev.flush()?;
+    same(dev, record_at(copy), &sector)?;
+    Ok(copy)
+}
+
+fn save_record(dev: &mut impl BlockDevice, state: &mut State, record: &Record) -> Result<(), Error> {
+    let Some(start) = &mut state.start else { return Err(Error::NotInstalled) };
+    start.copy = write_record(dev, start.copy, record)?;
+    start.record = *record;
+    state.follow();
+    Ok(())
+}
+
+/// A file's chain and its bytes, checked. No directory names it meanwhile.
+fn put_file(dev: &mut impl BlockDevice, place: Place, bytes: &[u8]) -> Result<(), Error> {
+    let mut sector = [0; SECTOR];
+    for fat in 0..FATS {
+        for index in 0..place.most / PER_FAT_SECTOR {
+            let from = place.cluster + index * PER_FAT_SECTOR;
+            fat_sector(from, &mut sector, |cluster| chained(cluster, place, bytes.len() as u32));
+            put(dev, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS + from / PER_FAT_SECTOR), &sector)?;
+        }
+    }
+    write_file(dev, place, bytes)?;
+    dev.flush()?;
+    check_file(dev, place, bytes)
+}
+
+/// Feed the kernel in `slot` to a hash.
+fn hash_slot<H>(dev: &mut impl BlockDevice, state: &State, slot: Slot, mut hash: H, feed: fn(&mut H, &[u8])) -> Result<H, Error> {
     let mut left = state.sizes[slot.index()] as usize;
-    let mut hash = Blake2b::new();
     let mut sector = [0; SECTOR];
     let mut lba = cluster(SLOTS[slot.index()].cluster);
     while left > 0 {
         dev.read(lba, &mut sector)?;
         let take = left.min(SECTOR);
-        hash.update(&sector[..take]);
+        feed(&mut hash, &sector[..take]);
         left -= take;
         lba += 1;
     }
-    Ok(hash.finish() == state.digests[slot.index()])
+    Ok(hash)
+}
+
+fn signature_fits(signature: &[u8]) -> bool {
+    signature.is_empty() || signature.len() == SIGNATURE && signature.starts_with(b"WSIM")
+}
+
+/// What the record says of a new kernel. One nobody signed has the lowest
+/// security version. WolfStart compares the signature's own with this.
+pub fn manifest(files: &Files<'_>) -> Manifest {
+    let version = if files.signature.is_empty() { 0 } else { u64_at(files.signature, 5) };
+    Manifest { version, digest: sha256(files.kernel) }
 }
 
 /// Write `state`'s configuration to the copy not in use, check it, then
@@ -613,11 +909,21 @@ struct Config {
     length: usize,
     /// Where each slot's digest starts.
     digests: [usize; 2],
+    /// Where WolfStart's digest starts.
+    start: usize,
 }
 
 impl Config {
     fn new(state: &State) -> Self {
-        let mut config = Self { text: [b'\n'; CONFIG_BYTES], length: 0, digests: [0; 2] };
+        let mut config = Self { text: [b'\n'; CONFIG_BYTES], length: 0, digests: [0; 2], start: 0 };
+        if let Some(start) = &state.start {
+            config.put(b"# Written by WolfOS; WolfStart picks the kernel.\ntimeout: 3\n");
+            config.start(b"WolfOS", b"start", state, start);
+            if start.listed == [true; 2] {
+                config.start(b"WolfOS (previous version)", b"previous", state, start);
+            }
+            return config;
+        }
         config.put(b"# Written by WolfOS; disk update and disk rollback change it.\ntimeout: 3\n");
         config.kernel(b"WolfOS", state, state.active);
         if state.previous {
@@ -635,13 +941,44 @@ impl Config {
         self.put(&slot_name(slot)[..8]);
         self.put(b"#");
         self.digests[slot.index()] = self.length;
-        for byte in state.digests[slot.index()] {
+        self.hex(&state.digests[slot.index()]);
+        self.fonts(state, slot);
+    }
+
+    fn start(&mut self, title: &[u8], word: &[u8], state: &State, start: &Start) {
+        self.put(b"\n/");
+        self.put(title);
+        self.put(b"\n    protocol: limine\n    cmdline: ");
+        self.put(word);
+        self.put(b"\n    kernel_path: boot():/boot/");
+        self.put(&START_NAMES[start.place][..7]);
+        self.put(b"#");
+        self.start = self.length;
+        self.hex(&start.digest);
+        self.put(b"    module_path: boot():/boot/SLOTS.BIN\n");
+        for slot in [Slot::A, Slot::B] {
+            if start.listed[slot.index()] {
+                // Without a digest: Limine would stop at a damaged one, and
+                // WolfStart starts the other.
+                self.put(b"    module_path: boot():/boot/");
+                self.put(&slot_name(slot)[..8]);
+                self.put(b"\n");
+                self.fonts(state, slot);
+            }
+        }
+    }
+
+    fn hex(&mut self, digest: &[u8; DIGEST]) {
+        for byte in digest {
             let digit = |value: u8| b"0123456789abcdef"[usize::from(value)];
             self.put(&[digit(byte >> 4), digit(byte & 15)]);
         }
         self.put(b"\n");
-        // Without a digest: fonts that got damaged keep nothing from
-        // starting, and whatever reads them trusts none of it.
+    }
+
+    /// Without a digest: fonts that got damaged keep nothing from starting,
+    /// and whatever reads them trusts none of it.
+    fn fonts(&mut self, state: &State, slot: Slot) {
         if state.fonts[slot.index()] != 0 {
             self.put(b"    module_path: boot():/boot/");
             self.put(&fonts_name(slot)[..8]);
@@ -658,6 +995,9 @@ impl Config {
 const CONFIG_NAME: &[u8; 11] = b"LIMINE~1CON";
 const BIOS_SYS_NAME: &[u8; 11] = b"LIMINE~1SYS";
 const BIOS_STAGES_NAME: &[u8; 11] = b"LIMINE~1BIN";
+
+const START_NAMES: [&[u8; 11]; 2] = [b"START-A    ", b"START-B    "];
+const RECORD_NAME: &[u8; 11] = b"SLOTS   BIN";
 
 const fn slot_name(slot: Slot) -> &'static [u8; 11] {
     match slot {
@@ -716,7 +1056,11 @@ impl Volume {
     }
 
     fn entry(&self, cluster: u32) -> u32 {
+        let start = self.state.start.map_or([0; 2], |start| start.sizes);
         let files = [
+            (RECORD, if self.state.start.is_some() { RECORD_FILE as u32 } else { 0 }),
+            (STARTS[0], start[0]),
+            (STARTS[1], start[1]),
             (BIOS_SYS, self.lengths[0]),
             (UEFI, self.lengths[1]),
             (BIOS_STAGES, self.lengths[2]),
@@ -762,6 +1106,12 @@ impl Volume {
                     let size = self.state.fonts[slot.index()];
                     if size != 0 {
                         list.add(fonts_name(slot), FILE, FONTS[slot.index()].cluster, size);
+                    }
+                }
+                if let Some(start) = &self.state.start {
+                    list.add(RECORD_NAME, FILE, RECORD.cluster, RECORD_FILE as u32);
+                    for (which, name) in START_NAMES.iter().enumerate().filter(|(which, _)| start.sizes[*which] != 0) {
+                        list.add(name, FILE, STARTS[which].cluster, start.sizes[which]);
                     }
                 }
             }
@@ -960,16 +1310,18 @@ mod tests {
         bios_stages: Vec<u8>,
         uefi: Vec<u8>,
         fonts: Vec<u8>,
+        start: Vec<u8>,
+        signature: Vec<u8>,
     }
 
     impl Medium {
         fn new() -> Self {
             let mut bios_stages = file(b"\xeb\x3c", 22_000, 3);
             bios_stages[510..512].copy_from_slice(&[0x55, 0xaa]);
-            Self { kernel: kernel(1), bios_sys: file(b"", 250_001, 2), bios_stages, uefi: file(b"MZ", 300_000, 4), fonts: fonts(&kernel(1)) }
+            Self { kernel: kernel(1), bios_sys: file(b"", 250_001, 2), bios_stages, uefi: file(b"MZ", 300_000, 4), fonts: fonts(&kernel(1)), start: start(1), signature: Vec::new() }
         }
         fn files(&self) -> Files<'_> {
-            Files { kernel: &self.kernel, bios_sys: &self.bios_sys, bios_stages: &self.bios_stages, uefi: &self.uefi, fonts: &self.fonts }
+            Files { kernel: &self.kernel, bios_sys: &self.bios_sys, bios_stages: &self.bios_stages, uefi: &self.uefi, fonts: &self.fonts, start: &self.start, signature: &self.signature }
         }
     }
 
@@ -982,8 +1334,38 @@ mod tests {
         file(b"ttcf", 900 + kernel.len(), kernel.len())
     }
 
+    /// A WolfStart with its keys in a sector of their own.
+    fn start(version: usize) -> Vec<u8> {
+        let mut bytes = file(b"\x7fELF", 3000, 77 * version);
+        bytes[1024..1040].copy_from_slice(KEYS_MAGIC);
+        bytes
+    }
+
     fn update_to(disk: &mut Disk, version: usize) -> Result<State, Error> {
-        update(disk, &kernel(version), &fonts(&kernel(version)))
+        let kernel = kernel(version);
+        let medium = Medium { fonts: fonts(&kernel), kernel, ..Medium::new() };
+        update(disk, &medium.files())
+    }
+
+    fn update_with(disk: &mut Disk, kernel: &[u8], fonts: &[u8]) -> Result<State, Error> {
+        update(disk, &Files { kernel, fonts, ..Medium::new().files() })
+    }
+
+    /// A disk as installations made it before there was WolfStart.
+    fn installed_before(medium: &Medium) -> Disk {
+        let mut disk = installed(medium);
+        let mut state = state(&mut disk).unwrap();
+        state.start = None;
+        state.digests[0] = digest(&medium.kernel);
+        write_directory(&mut disk, &state).unwrap();
+        switch(&mut disk, &mut state).unwrap();
+        put_file(&mut disk, STARTS[0], b"").unwrap();
+        disk
+    }
+
+    fn standing(disk: &mut Disk) -> [SlotState; 2] {
+        let state = state(disk).unwrap();
+        [Slot::A, Slot::B].map(|slot| state.standing(slot).unwrap())
     }
 
     fn installed(medium: &Medium) -> Disk {
@@ -1085,8 +1467,8 @@ mod tests {
         }
     }
 
-    /// The kernels Limine offers, in order: slot, bytes, and whether they
-    /// match the digest beside the path.
+    /// The kernels that start, in the order they are offered: slot, bytes,
+    /// and whether they match their digest.
     fn offered(disk: &mut Disk) -> Vec<(String, Vec<u8>, bool)> {
         let mut sector = [0; SECTOR];
         disk.read(0, &mut sector).unwrap();
@@ -1094,6 +1476,9 @@ mod tests {
         let mut reader = Reader::open(disk);
         let config = String::from_utf8(reader.file("boot/limine/limine.conf").unwrap()).unwrap();
         let field = |name: &str| config.lines().filter_map(|line| line.trim().strip_prefix(name)).map(String::from).collect::<Vec<_>>();
+        if config.contains("cmdline: start\n") {
+            return offered_by_start(&mut reader, &field("kernel_path: boot():/"), &field("module_path: boot():/"));
+        }
         let slots = field("cmdline: slot=");
         let titles = config.lines().filter(|line| line.starts_with('/')).count();
         let kernels = field("kernel_path: boot():/");
@@ -1109,6 +1494,35 @@ mod tests {
                 assert!(reader.file(&modules.remove(0)).unwrap() == fonts(&bytes), "the fonts that came with it");
             }
             (slot, bytes, whole)
+        }).collect()
+    }
+
+    /// The same through WolfStart, which Limine starts with every file its
+    /// entries name: a missing one stops it.
+    fn offered_by_start(reader: &mut Reader, starts: &[String], modules: &[String]) -> Vec<(String, Vec<u8>, bool)> {
+        for path in starts {
+            let (path, want) = path.split_once('#').unwrap();
+            let hex: String = digest(&reader.file(path).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex, want);
+        }
+        let mut loaded: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        for path in modules {
+            loaded.insert(path, reader.file(path).unwrap_or_else(|| panic!("{path} is missing")));
+        }
+        assert_eq!(modules.len(), starts.len() * loaded.len(), "each entry brings the same");
+        let (record, _) = record_in(&loaded["boot/SLOTS.BIN"]).unwrap();
+        [record.active, record.active.other()].into_iter().filter_map(|slot| {
+            let held = record.slot(slot);
+            if !matches!(held.state, SlotState::Good | SlotState::Pending { tries: 1.. }) {
+                return None;
+            }
+            let name = slot.name().to_uppercase();
+            let bytes = loaded[format!("boot/WOLFOS-{name}").as_str()].clone();
+            let whole = sha256(&bytes) == held.manifest.digest;
+            if let (true, Some(found)) = (whole, loaded.get(format!("boot/WOLFFN-{name}.TTC").as_str())) {
+                assert!(*found == fonts(&bytes), "the fonts that came with it");
+            }
+            Some((slot.name().into(), bytes, whole))
         }).collect()
     }
 
@@ -1167,6 +1581,10 @@ mod tests {
             Files { bios_sys: b"", ..files },
             Files { bios_stages: &files.bios_stages[..512], ..files },
             Files { bios_stages: files.uefi, ..files },
+            Files { start: b"", ..files },
+            Files { start: b"not ELF", ..files },
+            Files { signature: b"WSIM", ..files },
+            Files { signature: &[0; SIGNATURE], ..files },
         ] {
             let mut disk = Disk::new(MIN_BLOCKS);
             assert_eq!(prepare(&mut disk, &files), Err(Error::Files));
@@ -1212,8 +1630,8 @@ mod tests {
     fn an_update_keeps_the_previous_kernel_and_a_rollback_returns_to_it() {
         let medium = Medium::new();
         let mut disk = installed(&medium);
-        assert_eq!(update(&mut disk, &medium.kernel, b""), Err(Error::Same));
-        assert_eq!(update(&mut disk, b"not ELF", b""), Err(Error::Files));
+        assert_eq!(update(&mut disk, &medium.files()), Err(Error::Same));
+        assert_eq!(update_with(&mut disk, b"not ELF", b""), Err(Error::Files));
         let after = update_to(&mut disk, 2).unwrap();
         assert_eq!((after.active, after.previous), (Slot::B, true));
         assert_eq!(state(&mut disk), Ok(after));
@@ -1223,7 +1641,12 @@ mod tests {
         assert_eq!(rollback(&mut disk).unwrap().active, Slot::A);
         assert_eq!(offered(&mut disk), [("a".into(), one.clone(), true), ("b".into(), two.clone(), true)]);
         assert_eq!(rollback(&mut disk).unwrap().active, Slot::B);
-        // The next one replaces the oldest.
+        let config = Config::new(&state(&mut disk).unwrap());
+        assert!(config.length <= CONFIG_BYTES && config.text[config.length..].iter().all(|byte| *byte == b'\n'));
+        // The next one replaces the oldest, once this one has proven itself.
+        assert_eq!(update_to(&mut disk, 3), Err(Error::Unproven));
+        assert_eq!(offered(&mut disk).len(), 2);
+        assert_eq!((confirm(&mut disk, Slot::A), confirm(&mut disk, Slot::B), confirm(&mut disk, Slot::B)), (Ok(false), Ok(true), Ok(false)));
         update_to(&mut disk, 3).unwrap();
         assert_eq!(offered(&mut disk), [("a".into(), three.clone(), true), ("b".into(), two.clone(), true)]);
         // A damaged kernel is not gone back to, and what starts is left alone.
@@ -1243,12 +1666,20 @@ mod tests {
     #[test]
     fn a_cut_during_an_update_or_a_rollback_leaves_a_whole_kernel() {
         let medium = Medium::new();
-        let mut before = installed(&medium);
-        update_to(&mut before, 2).unwrap();
-        before.writes = 0;
+        let mut updated = installed(&medium);
+        update_to(&mut updated, 2).unwrap();
+        confirm(&mut updated, Slot::B).unwrap();
+        // The disk of an earlier WolfOS, whose entries name the kernels.
+        let kernel_two = Medium { kernel: kernel(2), fonts: fonts(&kernel(2)), ..Medium::new() };
+        let earlier = installed_before(&kernel_two);
+        assert!(!offered(&mut earlier.clone()).is_empty() && state(&mut earlier.clone()).unwrap().start.is_none());
         type Change = fn(&mut Disk) -> Result<State, Error>;
-        let changes: [(Change, usize); 2] = [(|disk| update_to(disk, 3), 3), (rollback, 1)];
-        for (change, new) in changes {
+        let to_three: Change = |disk| update_to(disk, 3);
+        let changes: [(&Disk, Change, usize); 4] =
+            [(&updated, to_three, 3), (&updated, rollback, 1), (&earlier, to_three, 3), (&updated, |disk| renew(disk, &start(2)), 2)];
+        let cut_at_each_write = |before: &Disk, change: Change, new: usize| {
+            let mut before = before.clone();
+            before.writes = 0;
             let mut done = before.clone();
             change(&mut done).unwrap();
             assert!(done.cache.is_empty());
@@ -1264,6 +1695,7 @@ mod tests {
                     let is_new = kernels[0].1 == kernel(new);
                     assert!(is_new || kernels[0].1 == kernel(2));
                     assert!(is_new || !finished);
+                    assert!(state(&mut disk).is_ok(), "cut after {cut} writes, seed {seed}");
                     seen[usize::from(is_new)] = true;
                     // It is no dead end: the same update works from there.
                     if cut % 40 == seed * 10 && !is_new {
@@ -1272,7 +1704,114 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(seen, [true; 2]);
+            assert_eq!(seen, [new != 2, true]);
+        };
+        std::thread::scope(|scope| {
+            for (before, change, new) in changes {
+                scope.spawn(move || cut_at_each_write(before, change, new));
+            }
+        });
+    }
+
+    #[test]
+    fn a_kernel_is_on_trial_until_it_is_confirmed() {
+        let mut disk = installed(&Medium::new());
+        assert_eq!(standing(&mut disk), [SlotState::Good, SlotState::Empty]);
+        assert_eq!(confirm(&mut disk, Slot::A), Ok(false));
+        update_to(&mut disk, 2).unwrap();
+        assert_eq!(standing(&mut disk), [SlotState::Good, SlotState::Pending { tries: boot_slots::DEFAULT_TRIES }]);
+        // WolfStart counts a try in the record of the file it was given.
+        let count = |disk: &mut Disk| {
+            let file = Reader::open(disk).file("boot/SLOTS.BIN").unwrap();
+            let (record, _) = record_in(&file).unwrap();
+            let boot_slots::Decision::Boot { record: Some(next), .. } = boot_slots::decide(&record, &Any) else { panic!() };
+            follow_record(disk, &file, &next).unwrap();
+            // The same file again is not what the disk holds now.
+            assert!(follow_record(disk, &file, &next).is_err());
+        };
+        count(&mut disk);
+        assert_eq!(standing(&mut disk)[1], SlotState::Pending { tries: 2 });
+        assert_eq!(state(&mut disk).unwrap().active, Slot::B);
+        count(&mut disk);
+        count(&mut disk);
+        count(&mut disk);
+        let after = state(&mut disk).unwrap();
+        assert_eq!((after.active, after.previous, standing(&mut disk)[1]), (Slot::A, false, SlotState::Bad));
+        assert_eq!(rollback(&mut disk), Err(Error::NoPrevious));
+        // It is no dead end.
+        update_to(&mut disk, 3).unwrap();
+        assert_eq!(confirm(&mut disk, Slot::B), Ok(true));
+        assert_eq!(standing(&mut disk), [SlotState::Good; 2]);
+        // Another disk is not written to.
+        let file = Reader::open(&mut disk).file("boot/SLOTS.BIN").unwrap();
+        let mut other = installed(&Medium::new());
+        other.writes = 0;
+        assert_eq!(follow_record(&mut other, &file, &record_in(&file).unwrap().0), Err(Error::Verify));
+        assert_eq!(other.writes, 0);
+    }
+
+    struct Any;
+    impl boot_slots::ImageCheck for Any {
+        fn accepts(&self, _: Slot, _: &Manifest) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn signatures_and_security_versions_stay_with_their_kernels() {
+        let signed = |version: u64, seed: usize| {
+            let mut signature = file(b"WSIM\x01", SIGNATURE, seed);
+            signature[5..13].copy_from_slice(&version.to_le_bytes());
+            Medium { kernel: kernel(seed), fonts: fonts(&kernel(seed)), signature, ..Medium::new() }
+        };
+        let kept = |disk: &mut Disk, slot| {
+            let state = state(disk).unwrap();
+            signature(disk, &state, slot).unwrap().unwrap()
+        };
+        let first = signed(4, 1);
+        let mut disk = installed(&first);
+        let (bytes, size, image) = kept(&mut disk, Slot::A);
+        assert_eq!((bytes.to_vec(), size, image.version), (first.signature.clone(), first.kernel.len() as u64, 4));
+        assert_eq!(image.digest, sha256(&first.kernel));
+        // Older, or signed by nobody: refused before anything is written.
+        disk.writes = 0;
+        assert_eq!(update(&mut disk, &signed(3, 2).files()), Err(Error::TooOld));
+        assert_eq!(update_to(&mut disk, 2), Err(Error::TooOld));
+        assert_eq!(disk.writes, 0);
+        let second = signed(5, 2);
+        update(&mut disk, &second.files()).unwrap();
+        assert_eq!(kept(&mut disk, Slot::B).0.to_vec(), second.signature);
+        assert_eq!(kept(&mut disk, Slot::A).0.to_vec(), first.signature);
+        let file = Reader::open(&mut disk).file("boot/SLOTS.BIN").unwrap();
+        assert_eq!(signature_in(&file, Slot::B).unwrap().to_vec(), second.signature);
+        // Until it is confirmed one may go back; then the older one is out.
+        let mut back = disk.clone();
+        assert_eq!(rollback(&mut back).unwrap().active, Slot::A);
+        confirm(&mut disk, Slot::B).unwrap();
+        assert_eq!(rollback(&mut disk), Err(Error::TooOld));
+    }
+
+    #[test]
+    fn an_earlier_disk_gets_wolfstart_and_a_newer_one_replaces_it() {
+        let medium = Medium::new();
+        let mut disk = installed_before(&medium);
+        let before = state(&mut disk).unwrap();
+        assert_eq!((before.standing(Slot::A), start_keys(&mut disk, &before)), (None, Ok(None)));
+        assert_eq!((confirm(&mut disk, Slot::A), renew(&mut disk, &start(2))), (Ok(false), Err(Error::NotInstalled)));
+        assert_eq!(update(&mut disk, &medium.files()), Err(Error::Same));
+        update_to(&mut disk, 2).unwrap();
+        assert_eq!(standing(&mut disk), [SlotState::Good, SlotState::Pending { tries: 3 }]);
+        assert_eq!(offered(&mut disk), [("b".into(), kernel(2), true), ("a".into(), kernel(1), true)]);
+        let now = state(&mut disk).unwrap();
+        assert_eq!(start_keys(&mut disk, &now).unwrap().unwrap()[..], start(1)[1024..1536]);
+        assert_eq!(keys_in(&start(1)).unwrap(), &start(1)[1024..1536]);
+        assert_eq!(renew(&mut disk, &start(1)), Err(Error::Same));
+        assert_eq!(renew(&mut disk, b"no"), Err(Error::Files));
+        for (version, name) in [(2, "boot/START-B"), (3, "boot/START-A")] {
+            let after = renew(&mut disk, &start(version)).unwrap();
+            assert_eq!(state(&mut disk), Ok(after));
+            assert_eq!(Reader::open(&mut disk).file(name).unwrap(), start(version));
+            assert_eq!(offered(&mut disk).len(), 2);
         }
     }
 
@@ -1280,7 +1819,7 @@ mod tests {
     fn start_up_files_someone_changed_are_left_alone() {
         let medium = Medium::new();
         let whole = installed(&medium);
-        for (cluster_, at, byte) in [(CONFIGS[0], 70, b'9'), (LIMINE, 0x60 + 26, 9), (BOOT, 0x60, b'X')] {
+        for (cluster_, at, byte) in [(CONFIGS[0], 70, b'9'), (LIMINE, 0x60 + 26, 9), (BOOT, 0x60, b'X'), (RECORD.cluster, 5, 1)] {
             let mut disk = whole.clone();
             disk.medium.get_mut(&cluster(cluster_)).unwrap()[at] = byte;
             assert_eq!(state(&mut disk), Err(Error::Changed), "cluster {cluster_}");
@@ -1302,25 +1841,17 @@ mod tests {
         let medium = Medium { fonts: Vec::new(), ..Medium::new() };
         let mut disk = installed(&medium);
         let config = |disk: &mut Disk| String::from_utf8(Reader::open(disk).file("boot/limine/limine.conf").unwrap()).unwrap();
-        assert!(!config(&mut disk).contains("module_path"));
+        assert!(!config(&mut disk).contains("WOLFFN"));
         assert_eq!(offered(&mut disk).len(), 1);
         let state = update_to(&mut disk, 2).unwrap();
         assert_eq!(state.fonts, [0, fonts(&kernel(2)).len() as u32]);
-        assert_eq!(config(&mut disk).matches("module_path: boot():/boot/WOLFFN-B.TTC\n").count(), 1);
+        // Named by both entries.
+        assert_eq!(config(&mut disk).matches("module_path: boot():/boot/WOLFFN-B.TTC\n").count(), 2);
         assert_eq!(Reader::open(&mut disk).file("boot/WOLFFN-B.TTC").unwrap(), fonts(&kernel(2)));
         // And back: the older kernel starts without any, as before.
         assert_eq!(rollback(&mut disk).unwrap().active, Slot::A);
-        assert_eq!(update(&mut disk, &kernel(3), &vec![0; FONTS[0].most as usize * SECTOR + 1]), Err(Error::Files));
+        assert_eq!(update_with(&mut disk, &kernel(3), &vec![0; FONTS[0].most as usize * SECTOR + 1]), Err(Error::Files));
         assert!(FONTS[1].cluster + FONTS[1].most <= FAT_SECTORS * PER_FAT_SECTOR - 2 * PER_FAT_SECTOR);
         assert!(u64::from(at(FONTS[1].cluster + FONTS[1].most)) <= ESP.blocks());
-    }
-
-    #[test]
-    fn a_kernel_knows_its_slot_from_its_command_line() {
-        for slot in [Slot::A, Slot::B] {
-            assert_eq!(Slot::from_command_line(&format!("slot={}", slot.name())), Some(slot));
-        }
-        assert_eq!(Slot::from_command_line(""), None);
-        assert_eq!(Slot::from_command_line("slot=c"), None);
     }
 }

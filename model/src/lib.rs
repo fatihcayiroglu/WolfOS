@@ -31,6 +31,10 @@ pub mod ring3_runqueue;
 pub mod disk_pattern;
 // Partition tables, and the disk WolfOS is installed on and starts from.
 pub mod blake2b;
+pub mod boot_slots;
+pub mod framebuffer_text;
+pub mod sha256;
+pub mod handoff;
 pub mod gpt;
 pub mod system_disk;
 
