@@ -54,7 +54,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -786,6 +786,35 @@ pub enum PackageOp<'a> {
     Remove(&'a str),
 }
 
+/// What the user wants of Bluetooth. Devices are counted from 1, as they are
+/// listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BluetoothAsk {
+    List,
+    /// Look for keyboards and mice for a while.
+    Find,
+    Pair(usize),
+    Forget(usize),
+}
+
+impl BluetoothAsk {
+    fn parse(words: &[u8]) -> Option<Self> {
+        if words.is_empty() {
+            return Some(Self::List);
+        }
+        if words == b"find" {
+            return Some(Self::Find);
+        }
+        let (verb, number) = words.split_at(words.iter().position(|&b| b == b' ')?);
+        let number = core::str::from_utf8(trim(number)).ok()?.parse().ok().filter(|&number| number != 0)?;
+        match verb {
+            b"pair" => Some(Self::Pair(number)),
+            b"forget" => Some(Self::Forget(number)),
+            _ => None,
+        }
+    }
+}
+
 /// The kernel's processes, as the shell and the desk use them.
 pub trait Processes {
     /// Start the named built-in program; its pid. `args` are its
@@ -836,6 +865,11 @@ pub trait Processes {
     /// What the machine says of its power and temperature (ADR-0478).
     fn sensors(&mut self) -> Readings {
         Readings::default()
+    }
+    /// Bluetooth's keyboards and mice (ADR-0480); what there is to say of
+    /// it goes to `out`, a line each.
+    fn bluetooth(&mut self, _ask: BluetoothAsk, _out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
+        Err("there is no Bluetooth adapter")
     }
     /// Switch a device off that nothing uses, or reset it first (ADR-0470).
     fn stop_device(&mut self, _at: DevicePlace, _reset: bool) -> Result<(), &'static str> {
@@ -1931,6 +1965,17 @@ impl Shell {
                 let any = sensor_lines(&procs.sensors(), &mut |text| reply.line(text));
                 if !any {
                     reply.put(b"this machine tells of no battery, temperature or fan\r\n");
+                }
+                return true;
+            }
+            [b'b', b'l', b'u', b'e', b't', b'o', b'o', b't', b'h', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                reply.ran = Some("bluetooth");
+                let done = match BluetoothAsk::parse(trim(rest)) {
+                    Some(ask) => procs.bluetooth(ask, &mut |text| reply.line(text)),
+                    None => Err("find | pair N | forget N"),
+                };
+                if let Err(why) = done {
+                    reply.line(format_args!("bluetooth: {why}"));
                 }
                 return true;
             }
@@ -3090,7 +3135,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4371,6 +4416,13 @@ mod tests {
         run("mic deny 3", &mut procs);
         assert_eq!(procs.mic, [(3, true), (3, false)]);
         assert!(run("devices", &mut procs).contains("no devices here\r\n"));
+        assert!(run("bluetooth", &mut procs).contains("bluetooth: there is no Bluetooth adapter\r\n"));
+        for (words, ask) in [
+            ("", Some(BluetoothAsk::List)), ("find", Some(BluetoothAsk::Find)), ("pair 2", Some(BluetoothAsk::Pair(2))),
+            ("forget  1", Some(BluetoothAsk::Forget(1))), ("pair 0", None), ("pair", None), ("pair x", None), ("finds", None),
+        ] {
+            assert_eq!(BluetoothAsk::parse(words.as_bytes()), ask, "{words}");
+        }
         assert!(run("sensors", &mut procs).contains("this machine tells of no battery, temperature or fan\r\n"));
         let battery = wolfos_model::power_sensors::Battery {
             design: Some(50000), full: Some(40000), cycles: Some(310), flow: Flow::Discharging, rate: Some(10000), remaining: Some(22800),

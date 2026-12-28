@@ -47,7 +47,7 @@ fault, and then refuses the probes outside the domain and to a revoked page.
 
 ## Limits
 
-- A proof flavor. Normal boot admits no Bluetooth controller.
+- A proof flavor. ADR-0480 brings pairing, encryption and input to the desktop.
 - No physical controller or radio was tried. Most need a vendor firmware
   upload first, which WolfOS does not have.
 - No pairing, encryption, writes, notifications to programs, classic

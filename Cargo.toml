@@ -33,6 +33,10 @@ path = "kernel/src/wolfpkg.rs"
 members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "user/wlan"]
 
 [dependencies]
+# AES-128 and its CMAC for pairing with Bluetooth devices (ADR-0480), in the
+# constant-time form without vector code: see .cargo/config.toml.
+aes = { version = "=0.9.1", default-features = false }
+cmac = { version = "=0.8.0", default-features = false }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

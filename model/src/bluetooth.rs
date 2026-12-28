@@ -170,6 +170,11 @@ impl<const N: usize> Assembler<N> {
         }
     }
 
+    /// Whether a packet was begun and is not whole.
+    pub fn is_amid(&self) -> bool {
+        self.len != 0 && self.whole() != Some(self.len)
+    }
+
     pub fn packet(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
@@ -253,6 +258,11 @@ impl Name {
             name.len += c.encode_utf8(&mut name.bytes[name.len..]).len();
         }
         name
+    }
+
+    /// The name, or a word for a device that told none.
+    pub fn shown(&self) -> &str {
+        if self.len == 0 { "a device without a name" } else { self.as_str() }
     }
 
     pub fn as_str(&self) -> &str {

@@ -469,6 +469,8 @@ jobs:
         run: make desktop-usb-smoke
       - name: A USB touchpad's taps, drags, scrolling, pinches and three-finger swipes on the desktop; one that refuses stays a mouse
         run: make desktop-touchpad-smoke
+      - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten
+        run: make desktop-bluetooth-smoke
       - name: A USB speaker and a headset with a microphone on the desktop take over what sounds and give it back, sample for sample
         run: make desktop-usb-sound-smoke
       - name: Battery, charger, lid, temperature and fan from a laptop's ACPI table on the desktop, and the power button (QEMU, no real battery)

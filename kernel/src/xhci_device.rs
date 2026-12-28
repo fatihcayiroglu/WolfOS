@@ -918,7 +918,7 @@ pub fn configure_bulk_input(
 
 /// The input context that adds what `a` and `b` add: endpoints of one
 /// device, none in both.
-#[cfg(any(test, bluetooth))]
+#[cfg(any(test, bluetooth, protected_desktop))]
 pub fn both_inputs(a: &[u32; CONFIGURE_DWORDS], b: &[u32; CONFIGURE_DWORDS]) -> [u32; CONFIGURE_DWORDS] {
     let slot = CONTEXT_BYTES / 4;
     let entries = (a[slot] >> 27).max(b[slot] >> 27);
