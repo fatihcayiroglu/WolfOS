@@ -15,6 +15,9 @@ pub enum Permission {
     Network,
     Microphone,
     Camera,
+    /// Be called by others of this network, or by everybody.
+    Serve,
+    ServeAll,
 }
 impl Permission {
     const fn bit(self) -> u8 {
@@ -23,6 +26,8 @@ impl Permission {
             Self::Network => 2,
             Self::Microphone => 4,
             Self::Camera => 8,
+            Self::Serve => 16,
+            Self::ServeAll => 32,
         }
     }
 }

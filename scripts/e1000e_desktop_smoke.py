@@ -9,8 +9,11 @@ allowed by `net allow PID`, twice:
   than every buffer on the way, the cable pulled in the middle of a
   connection, a refused port, consent taken back, and `halt` with a
   connection open;
+  Then the host calls the guest: `serve` gives a page to several at once and
+  sends datagrams back, only once the user typed `net serve PID`;
 - on a network made here (`wolfos_lan.py`), where names are looked up, with
-  forged DNS answers first and segments lost.
+  forged DNS answers first and segments lost;
+- on one that speaks only IPv6 (`wolfos_lan6.py`), with both ways round.
 
 What the host received and served decides, not only what the kernel says.
 This proves nothing about a physical 82574L.
@@ -31,6 +34,7 @@ from qemu_desktop_session_smoke import Qmp, wait_for, wait_spawn
 from qemu_virtio_net_smoke import GUEST_MAC, mac_text
 from qemu_wolfaudio_desktop_smoke import command
 from wolfos_lan import Lan
+from wolfos_lan6 import NARROW, NEIGHBOUR, STRANGER, Lan6, ip
 
 DRIVER = re.compile(
     r"(?m)^WOLFOS_E1000E_IOMMU_DRIVER_OK controller_was_enabled=[01] mapped=(\d+) read_only=(\d+) "
@@ -43,6 +47,7 @@ COUNTS = re.compile(
 FORBIDDEN = ("WOLFOS_E1000E_ERROR", "WOLFOS_E1000E_IOMMU_TEST_FAILED", "WOLFOS_E1000E_TEST_FAILED",
              "WOLFOS_NET_DEVICE_FAILED", "WOLFOS_DESKTOP_ERROR", "WOLFOS_DESKTOP_UNAVAILABLE")
 ONLINE = "WOLFOS_NET_ONLINE address=10.0.2.15 seconds="
+ONLINE6 = "WOLFOS_NET_ONLINE6 address=2001:db8:1:"
 PAGE = bytes(ord("a") + n % 26 for n in range(30000))
 
 
@@ -103,6 +108,19 @@ class Desktop:
         self.wait(marker, start)
         return start
 
+    def serve(self, line, everybody=False):
+        """Start a program that is called, and let this network call it."""
+        pid = self.start(line, allow=False)
+        self.let_serve(pid, everybody)
+        return pid
+
+    def let_serve(self, pid, everybody=False):
+        words, who = (" all", "all") if everybody else ("", "network")
+        self.enter(f"net serve {pid}{words}", f"WOLFOS_NET_CONSENT pid={pid} serves={who}\r\n")
+
+    def kill(self, name, pid):
+        self.enter(f"kill {pid}", f"WOLFOS_APP_EXIT name={name} pid={pid} exit=")
+
     def start(self, line, allow=True):
         """Start a program in the background; allow it the network."""
         name = line.split()[0]
@@ -121,11 +139,11 @@ class Desktop:
         if not row.startswith(f"{marker}{status} "):
             raise ValueError(f"want exit {status}: {row}")
 
-    def ready(self):
+    def ready(self, online=ONLINE):
         self.wait("WOLFOS_DESKTOP_READY ")
         self.wait("focus=terminal\r\n")
         self.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
-        self.wait(ONLINE)
+        self.wait(online)
 
     def halt(self):
         self.enter("halt", "WOLFOS_DESKTOP_HALT\r\n")
@@ -180,6 +198,74 @@ def page(connection, received):
         connection.shutdown(socket.SHUT_WR)
 
 
+def free_port(kind=socket.SOCK_STREAM) -> int:
+    with socket.socket(socket.AF_INET, kind) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def get(port: int) -> bytes:
+    """What the guest's server gives this host's own TCP; nothing if it
+    refuses."""
+    data = b""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"GET /anything HTTP/1.0\r\n\r\n")
+            while chunk := sock.recv(65536):
+                data += chunk
+    except ConnectionResetError:
+        pass
+    return data
+
+
+def echo(port: int, data: bytes) -> bytes | None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        sock.sendto(data, ("127.0.0.1", port))
+        try:
+            return sock.recv(4096)
+        except TimeoutError:
+            return None
+
+
+def served(page: bytes) -> bytes:
+    return b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n" + page
+
+
+def called(desktop: Desktop, web: int, letters: int):
+    """This host calls the guest, through QEMU's NAT."""
+    # Allowed to connect is not allowed to be called.
+    pid = desktop.start("serve 8080 data/fetch/last")
+    if get(web):
+        raise ValueError("a program served without consent")
+    desktop.let_serve(pid)
+    wait_until(lambda: get(web) == served(PAGE), "the guest never gave its page")
+    answers = [None] * 4
+    def one(n):
+        answers[n] = get(web)
+    threads = [threading.Thread(target=one, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if answers != [served(PAGE)] * 4:
+        raise ValueError(f"four callers at once got {[len(answer) for answer in answers]} bytes")
+    # A second program cannot have the same port, and ends by itself.
+    other = desktop.serve("serve 8080 data/fetch/last")
+    desktop.ended("serve", other, 4)
+    desktop.kill("serve", pid)
+    if get(web):
+        raise ValueError("a program that ended still serves")
+    pid = desktop.serve("serve -u 9")
+    data = bytes(range(256)) * 4
+    wait_until(lambda: echo(letters, data) == data, "no datagram came back")
+    desktop.enter(f"net deny {pid}", f"WOLFOS_NET_CONSENT pid={pid} allowed=0\r\n")
+    desktop.ended("serve", pid, 4)
+    if echo(letters, data):
+        raise ValueError("a datagram came back after consent was taken")
+    print("PASS: the guest was called: five pages, four at once, and datagrams, only with consent", flush=True)
+
+
 def wait_until(done, what, seconds=20):
     end = time.monotonic() + seconds
     while not done():
@@ -199,7 +285,9 @@ def host_network(iso: Path) -> str | None:
             connection.sendall(b"heard " + received)
 
     with tempfile.TemporaryDirectory(prefix="wolfos-net-desktop-") as tmp, Host(page) as web, Host(answer) as line:
-        desktop = Desktop(iso, Path(tmp), ["-netdev", "user,id=n0,ipv6=off"])
+        ports = free_port(), free_port(socket.SOCK_DGRAM)
+        desktop = Desktop(iso, Path(tmp), ["-netdev", "user,id=n0,ipv6=off,"
+                                           f"hostfwd=tcp:127.0.0.1:{ports[0]}-:8080,hostfwd=udp:127.0.0.1:{ports[1]}-:9"])
         try:
             desktop.ready()
             web_at, line_at = f"10.0.2.2:{web.port}", f"10.0.2.2 {line.port}"
@@ -209,6 +297,7 @@ def host_network(iso: Path) -> str | None:
             pid = desktop.start(f"ask {line_at} hello from ring 3")
             desktop.ended("ask", pid)
             print("PASS: host TCP: a 30000-byte page and a line and its answer", flush=True)
+            called(desktop, *ports)
 
             # Nobody listens: refused, and said so.
             with socket.create_server(("127.0.0.1", 0)) as unused:
@@ -296,11 +385,81 @@ def own_network(iso: Path) -> str | None:
     return problem
 
 
+def six_network(iso: Path) -> str | None:
+    """The desktop where only IPv6 is spoken, calling and called."""
+    with tempfile.TemporaryDirectory(prefix="wolfos-net-lan6-") as tmp:
+        root = Path(tmp)
+        with Lan6(root, PAGE) as lan:
+            desktop = Desktop(iso, root, lan.netdev)
+            try:
+                desktop.ready(ONLINE6)
+                at = desktop.output.index(ONLINE6.encode())
+                desktop.wait("\n", at)
+                guest = ip(desktop.output[at:].split()[1].split(b"=")[1].decode())
+                pid = desktop.start("fetch wolfos.test/")
+                desktop.wait(f"WOLFOS_APP_SAVED pid={pid} path=data/fetch/last bytes={len(PAGE)}\r\n")
+                desktop.ended("fetch", pid)
+                desktop.ended("ask", desktop.start("ask -u echo.test 7 hello"))
+                desktop.ended("ask", desktop.start("ask nobody.test 7 hello"), 4)
+                desktop.enter("net", "WOLFOS_DESKTOP_COMMAND name=net\r\n")
+                print("PASS: IPv6: a page and a datagram's answer, by name", flush=True)
+                lan.look_for(guest)
+                lan.ping(guest)
+                wait_until(lambda: guest in lan.found and lan.pongs, "the guest was not found, or gave no echo")
+                # This network calls; then a stranger, in vain; then all may.
+                pid = desktop.serve("serve 80 data/fetch/last")
+                want = served(PAGE)
+                wait_until(lambda: call(lan, NEIGHBOUR, guest) == want, "the neighbour never had its page")
+                if call(lan, STRANGER, guest):
+                    return "a stranger was let in"
+                desktop.kill("serve", pid)
+                pid = desktop.serve("serve 80 data/fetch/last", everybody=True)
+                wait_until(lambda: call(lan, STRANGER, guest) == want, "the stranger never had its page")
+                last = [caller for caller in lan.callers.values() if caller.finished][-1]
+                if max(last.sizes) > NARROW - 60:
+                    return f"segments of {max(last.sizes)} bytes on a path of {NARROW}"
+                desktop.kill("serve", pid)
+                pid = desktop.serve("serve -u 9")
+                def answered():
+                    lan.letter(STRANGER, guest, 9, b"stranger")
+                    lan.letter(NEIGHBOUR, guest, 9, b"neighbour")
+                    time.sleep(0.2)
+                    return lan.letters
+                wait_until(answered, "no datagram came back")
+                if {(target, data) for _, target, data in lan.letters} != {((NEIGHBOUR, 4000), b"neighbour")}:
+                    return f"datagrams came back as {lan.letters}"
+                output = desktop.halt()
+            except Exception:
+                print(desktop.output.decode(errors="replace")[-8000:], file=sys.stderr)
+                print("\n".join(lan.log[-200:]), lan.problems, file=sys.stderr)
+                raise
+            finally:
+                desktop.stop()
+    problem = check_output(output, leases=0, links_lost=0) or lan.check()
+    if not problem:
+        print(f"PASS: IPv6: called by its network, and by all once allowed; {lan.forged} forgeries ignored, "
+              f"{lan.lost} segments lost, {lan.overtaken} overtaken, {lan.narrowed} too big for the path", flush=True)
+    return problem
+
+
+CALLS = iter(range(40000, 60000))
+
+
+def call(lan: Lan6, source: bytes, guest: bytes) -> bytes:
+    """What the guest's server gives a machine of that network."""
+    caller = lan.call(source, next(CALLS), 80, guest)
+    begun = time.monotonic()
+    # Two seconds for a first answer, and fifteen for the page.
+    while not (caller.finished or caller.refused) and time.monotonic() - begun < (2 if caller.start is None else 15):
+        time.sleep(0.02)
+    return caller.answer if caller.finished else b""
+
+
 def main() -> int:
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
         print("usage: e1000e_desktop_smoke.py E1000E_DESKTOP_ISO")
         return 2
-    for part in (host_network, own_network):
+    for part in (host_network, own_network, six_network):
         problem = part(Path(sys.argv[1]))
         if problem:
             print(f"FAIL: {part.__name__}: {problem}")

@@ -47,7 +47,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny",
+    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -569,8 +569,8 @@ pub trait Processes {
     fn network(&mut self, _each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
         None
     }
-    /// Let a program use the network, or no longer.
-    fn allow_network(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
+    /// Let a program use the network, or no longer, or be called as well.
+    fn allow_network(&mut self, _pid: u64, _consent: NetConsent) -> Result<(), &'static str> {
         Err("network consent unavailable")
     }
     /// Every open audio stream; whether there is an audio device.
@@ -587,6 +587,16 @@ pub trait Processes {
     }
 }
 
+struct Text { bytes: [u8; 48], length: usize }
+impl core::fmt::Write for Text {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.length + text.len();
+        self.bytes.get_mut(self.length..end).ok_or(core::fmt::Error)?.copy_from_slice(text.as_bytes());
+        self.length = end;
+        Ok(())
+    }
+}
+
 /// The network, for `net` (ADR-0431).
 #[derive(Clone, Copy)]
 pub struct NetInfo {
@@ -594,6 +604,18 @@ pub struct NetInfo {
     pub address: Option<[u8; 4]>,
     pub gateway: Option<[u8; 4]>,
     pub dns: Option<[u8; 4]>,
+    pub address6: Option<[u8; 16]>,
+    pub gateway6: Option<[u8; 16]>,
+    pub dns6: Option<[u8; 16]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetConsent {
+    Deny,
+    Allow,
+    /// Also be called by others of this network, or by everybody.
+    Serve,
+    ServeAll,
 }
 
 #[derive(Clone, Copy)]
@@ -956,19 +978,25 @@ impl Reply {
         if !network.link {
             return self.put(b"the cable is unplugged\r\n");
         }
-        if network.address.is_none() {
+        use core::net::IpAddr;
+        let four = [network.address, network.gateway, network.dns].map(|ip| ip.map(IpAddr::from));
+        let six = [network.address6, network.gateway6, network.dns6].map(|ip| ip.map(IpAddr::from));
+        if four[0].is_none() && six[0].is_none() {
             return self.put(b"waiting for an address\r\n");
         }
-        for (name, ip) in [(&b"address "[..], network.address), (b", gateway ", network.gateway), (b", dns ", network.dns)] {
-            if let Some(ip) = ip {
-                self.put(name);
-                for (n, byte) in ip.into_iter().enumerate() {
-                    if n > 0 { self.put(b"."); }
-                    self.number(byte.into());
+        for line in [four, six] {
+            if line[0].is_none() { continue }
+            for (name, ip) in [&b"address "[..], b", gateway ", b", dns "].into_iter().zip(line) {
+                if let Some(ip) = ip {
+                    self.put(name);
+                    // The longest address is 45 letters; none is cut.
+                    let mut text = Text { bytes: [0; 48], length: 0 };
+                    let _ = core::fmt::Write::write_fmt(&mut text, format_args!("{ip}"));
+                    self.put(&text.bytes[..text.length]);
                 }
             }
+            self.put(b"\r\n");
         }
-        self.put(b"\r\n");
     }
 
     /// `00:02.0 8086:10d3 Ethernet                  82574L, held`
@@ -1564,21 +1592,26 @@ impl Shell {
                 reply.ran = Some("net");
                 let mut parts = words(trim(rest));
                 let (verb, pid, extra) = (parts.next(), parts.next(), parts.next());
-                let pid = pid.and_then(|p| core::str::from_utf8(p).ok()?.parse::<u64>().ok()).filter(|&p| p != 0);
+                let pid = pid.and_then(|p| core::str::from_utf8(p).ok()?.parse::<u64>().ok()).filter(|&p| p != 0 && parts.next().is_none());
                 match (verb, pid, extra) {
                     (None, ..) => reply.network(procs),
-                    (Some(verb @ (b"allow" | b"deny")), Some(pid), None) => {
-                        let allow = verb == b"allow";
-                        match procs.allow_network(pid, allow) {
+                    (Some(verb @ (b"allow" | b"deny" | b"serve")), Some(pid), None) | (Some(verb @ b"serve"), Some(pid), Some(b"all")) => {
+                        let (consent, said): (_, &[u8]) = match (verb, extra) {
+                            (b"allow", _) => (NetConsent::Allow, b"network allowed for PID "),
+                            (b"deny", _) => (NetConsent::Deny, b"network denied to PID "),
+                            (_, None) => (NetConsent::Serve, b"this network may call PID "),
+                            _ => (NetConsent::ServeAll, b"everybody may call PID "),
+                        };
+                        match procs.allow_network(pid, consent) {
                             Ok(()) => {
-                                reply.put(if allow { b"network allowed for PID " } else { b"network denied to PID " });
+                                reply.put(said);
                                 reply.number(pid);
                                 reply.put(b" (until exit or a change)\r\n");
                             }
                             Err(why) => { reply.put(b"net: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
                         }
                     }
-                    _ => reply.put(b"net | net allow PID | net deny PID (verified built-in only)\r\n"),
+                    _ => reply.put(b"net | net allow PID | net deny PID | net serve PID [all]\r\n  (verified built-in only)\r\n"),
                 }
                 return true;
             }
@@ -2585,7 +2618,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (all: cat docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (all: cat docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3646,7 +3679,7 @@ mod tests {
     #[test]
     fn net_shows_the_network_and_gives_and_takes_consent() {
         #[derive(Default)]
-        struct Wired { network: Option<NetInfo>, connections: Vec<NetConnection>, consent: Vec<(u64, bool)> }
+        struct Wired { network: Option<NetInfo>, connections: Vec<NetConnection>, consent: Vec<(u64, NetConsent)> }
         impl Processes for Wired {
             fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
             fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
@@ -3658,9 +3691,9 @@ mod tests {
                 self.connections.iter().for_each(|c| each(c));
                 self.network
             }
-            fn allow_network(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+            fn allow_network(&mut self, pid: u64, consent: NetConsent) -> Result<(), &'static str> {
                 if pid != 3 { return Err("no such live process"); }
-                self.consent.push((pid, allow));
+                self.consent.push((pid, consent));
                 Ok(())
             }
         }
@@ -3670,7 +3703,7 @@ mod tests {
             String::from_utf8(reply.as_bytes().to_vec()).unwrap()
         };
         assert!(run("net", &mut procs).contains("no network device; everything else works without one\r\n"));
-        let mut network = NetInfo { link: false, address: None, gateway: None, dns: None };
+        let mut network = NetInfo { link: false, address: None, gateway: None, dns: None, address6: None, gateway6: None, dns6: None };
         procs.network = Some(network);
         assert!(run("net", &mut procs).contains("the cable is unplugged\r\n"));
         network.link = true;
@@ -3679,6 +3712,12 @@ mod tests {
         (network.address, network.gateway, network.dns) = (Some([10, 0, 2, 15]), Some([10, 0, 2, 2]), None);
         procs.network = Some(network);
         assert!(run("net", &mut procs).contains("\naddress 10.0.2.15, gateway 10.0.2.2\r\n"));
+        (network.address6, network.dns6) = (Some([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]), Some([0xfe; 16]));
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("10.0.2.2\r\naddress 2001:db8::9, dns fefe:fefe:fefe:fefe:fefe:fefe:fefe:fefe\r\n"));
+        network.address = None;
+        procs.network = Some(network);
+        assert!(run("net", &mut procs).contains("\naddress 2001:db8::9, "));
         procs.connections = [(3, NetState::Connecting, 0), (12, NetState::Open, 1024), (12, NetState::Finished, 0), (13, NetState::Failed, 7)]
             .map(|(pid, state, unsent)| NetConnection { pid, state, unsent }).to_vec();
         let list = run("net", &mut procs);
@@ -3689,12 +3728,14 @@ mod tests {
         assert!(run("net allow 3", &mut procs).contains("network allowed for PID 3 (until exit or a change)\r\n"));
         assert!(run("net deny 3", &mut procs).contains("network denied to PID 3 (until exit or a change)\r\n"));
         assert!(run("net allow 4", &mut procs).contains("net: no such live process\r\n"));
-        for bad in ["net allow", "net allow 0", "net allow x", "net deny 3 4", "net 3", "net up"] {
+        assert!(run("net serve 3", &mut procs).contains("this network may call PID 3 (until exit or a change)\r\n"));
+        assert!(run("net serve 3 all", &mut procs).contains("everybody may call PID 3 (until exit or a change)\r\n"));
+        for bad in ["net serve 3 al", "net serve 3 all 4", "net allow 3 all", "net allow", "net allow 0", "net allow x", "net deny 3 4", "net 3", "net up"] {
             assert!(run(bad, &mut procs).contains("net | net allow PID"), "{bad}");
         }
-        assert_eq!(procs.consent, [(3, true), (3, false)]);
+        assert_eq!(procs.consent, [NetConsent::Allow, NetConsent::Deny, NetConsent::Serve, NetConsent::ServeAll].map(|consent| (3, consent)));
         assert!(run("nets", &mut procs).contains("nets"));
-        assert!(run("help", &mut procs).contains("net, net allow|deny PID\r\n"));
+        assert!(run("help", &mut procs).contains("net, net allow|deny PID, net serve PID [all]\r\n"));
     }
 
     #[test]

@@ -15,7 +15,7 @@
 use crate::desktop_output::Shown;
 use crate::hid_keymap::Layout;
 use crate::desktop_screens::{Adapters, Frame, Shared};
-use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetInfo, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -597,9 +597,12 @@ impl Processes for KernelProcs<'_, '_> {
             };
             each(&NetConnection { pid, state, unsent });
         });
-        now.device.then_some(NetInfo { link: now.link, address: now.address, gateway: now.gateway, dns: now.dns })
+        now.device.then_some(NetInfo {
+            link: now.link, address: now.address, gateway: now.gateway, dns: now.dns,
+            address6: now.address6, gateway6: now.gateway6, dns6: now.dns6,
+        })
     }
-    fn allow_network(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+    fn allow_network(&mut self, pid: u64, consent: NetConsent) -> Result<(), &'static str> {
         // Only this trusted desktop command can grant consent.
         let refused = |reason, said| {
             serial::write_fmt(format_args!("WOLFOS_NET_CONSENT_REFUSED pid={pid} reason={reason}\n"));
@@ -609,10 +612,19 @@ impl Processes for KernelProcs<'_, '_> {
             return refused("not_live", "no such live process");
         }
         let services = &mut *self.services.borrow_mut();
-        if services.network.allow(pid, allow, services.link).is_err() {
+        let done = match consent {
+            NetConsent::Deny | NetConsent::Allow => services.network.allow(pid, consent == NetConsent::Allow, services.link),
+            NetConsent::Serve | NetConsent::ServeAll => services.network.serve(pid, consent == NetConsent::ServeAll),
+        };
+        if done.is_err() {
             return refused("unverified", "only a verified built-in process can receive consent");
         }
-        serial::write_fmt(format_args!("WOLFOS_NET_CONSENT pid={pid} allowed={}\n", u8::from(allow)));
+        match consent {
+            NetConsent::Serve | NetConsent::ServeAll => {
+                serial::write_fmt(format_args!("WOLFOS_NET_CONSENT pid={pid} serves={}\n", if consent == NetConsent::Serve { "network" } else { "all" }));
+            }
+            _ => serial::write_fmt(format_args!("WOLFOS_NET_CONSENT pid={pid} allowed={}\n", u8::from(consent == NetConsent::Allow))),
+        }
         Ok(())
     }
     fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {

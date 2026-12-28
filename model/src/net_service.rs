@@ -1,6 +1,8 @@
 //! The bounded, PID-scoped connection service (ADR-0431). A program
 //! names a host and a port and gets a handle to a byte stream; it never sees
-//! a packet, an interface or another program's connection.
+//! a packet, an interface or another program's connection. Datagrams to one
+//! host work the same way; and it may be called itself, on a port, once the
+//! user said so (ADR-0463).
 //!
 //! Default deny: the user allows one verified program at a time, and taking
 //! the permission back ends its connections. Without a device, or without a
@@ -13,13 +15,30 @@ pub const SYS_NET_CONNECT: u64 = 69;
 pub const SYS_NET_SEND: u64 = 70;
 pub const SYS_NET_RECEIVE: u64 = 71;
 pub const SYS_NET_CLOSE: u64 = 72;
-/// The most bytes one call moves.
+/// A datagram socket that speaks to one host and port.
+pub const SYS_NET_DATAGRAM: u64 = 83;
+/// Be called: `KIND_STREAM` or `KIND_DATAGRAM`, and the port.
+pub const SYS_NET_LISTEN: u64 = 84;
+/// Take the next caller; who it is goes to the second argument, unless 0.
+pub const SYS_NET_ACCEPT: u64 = 85;
+/// A datagram to, or from, anybody, behind an `Address` of `ADDRESS` bytes.
+pub const SYS_NET_SEND_TO: u64 = 86;
+pub const SYS_NET_RECEIVE_FROM: u64 = 87;
+pub const KIND_STREAM: u64 = 0;
+pub const KIND_DATAGRAM: u64 = 1;
+/// The most data in a datagram; a buffer to receive one has room for it.
+pub const MAX_DATAGRAM: usize = 1232;
+/// An address as programs see it: 4 or 6, a zero byte, the port (little
+/// endian), four zero bytes, and the address's 4 or 16 bytes.
+pub const ADDRESS: usize = 24;
+/// The most bytes one call moves in a stream.
 pub const MAX_BYTES: usize = 1024;
 /// A host name's or address's longest text (RFC 1035: 253 characters).
 pub const MAX_NAME: usize = 253;
-/// Connections of all programs together, and of one.
-pub const CONNECTIONS: usize = 6;
-pub const CONNECTIONS_PER_APP: usize = 2;
+/// Connections, datagram sockets and listeners of all programs together, and
+/// of one.
+pub const CONNECTIONS: usize = 12;
+pub const CONNECTIONS_PER_APP: usize = 6;
 /// What `SYS_NET_STATUS` reports, in its first argument: the network; or,
 /// for the handle in the second, the connection's `Phase`, or the bytes sent
 /// but not yet acknowledged by the other side.
@@ -27,14 +46,16 @@ pub const STATUS_NETWORK: u64 = 0;
 pub const STATUS_CONNECTION: u64 = 1;
 pub const STATUS_UNSENT: u64 = 2;
 /// Bits of `STATUS_NETWORK`: a device was admitted, its link is up, it has an
-/// address, and the caller may use it.
+/// address, the caller may use it, be called by this network, and by all.
 pub const DEVICE: u64 = 1;
 pub const LINK: u64 = 2;
 pub const ONLINE: u64 = 4;
 pub const ALLOWED: u64 = 8;
+pub const SERVE: u64 = 16;
+pub const SERVE_ALL: u64 = 32;
 
 pub const fn is_net_call(number: u64) -> bool {
-    number >= SYS_NET_STATUS && number <= SYS_NET_CLOSE
+    matches!(number, SYS_NET_STATUS..=SYS_NET_CLOSE | SYS_NET_DATAGRAM..=SYS_NET_RECEIVE_FROM)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +97,45 @@ pub struct Network {
     pub address: Option<[u8; 4]>,
     pub gateway: Option<[u8; 4]>,
     pub dns: Option<[u8; 4]>,
+    pub address6: Option<[u8; 16]>,
+    pub gateway6: Option<[u8; 16]>,
+    pub dns6: Option<[u8; 16]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Stream,
+    Datagram,
+}
+
+/// Another host's address and port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Address {
+    V4([u8; 4], u16),
+    V6([u8; 16], u16),
+}
+
+impl Address {
+    pub fn bytes(self) -> [u8; ADDRESS] {
+        let mut out = [0; ADDRESS];
+        let port = match self {
+            Self::V4(ip, port) => { out[0] = 4; out[8..12].copy_from_slice(&ip); port }
+            Self::V6(ip, port) => { out[0] = 6; out[8..].copy_from_slice(&ip); port }
+        };
+        out[2..4].copy_from_slice(&port.to_le_bytes());
+        out
+    }
+
+    pub fn read(bytes: &[u8; ADDRESS]) -> Option<Self> {
+        let port = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let address = match bytes[0] {
+            4 => Self::V4(bytes[8..12].try_into().ok()?, port),
+            6 => Self::V6(bytes[8..].try_into().ok()?, port),
+            _ => return None,
+        };
+        // Whatever is not said here may mean something later.
+        (port != 0 && address.bytes() == *bytes).then_some(address)
+    }
 }
 
 /// Only an admitted, kernel-owned interface implements this. A connection is
@@ -87,11 +147,20 @@ pub trait Backend {
     /// Follow the hardware and the clock.
     fn poll(&mut self) {}
     /// Start to look `host` up, unless it is an address, and to connect.
-    fn connect(&mut self, host: &str, port: u16) -> Result<usize, Error>;
+    fn connect(&mut self, kind: Kind, host: &str, port: u16) -> Result<usize, Error>;
+    /// Wait for callers on `port`, of this network or of all if `all`.
+    fn listen(&mut self, _kind: Kind, _port: u16, _all: bool) -> Result<usize, Error> { Err(Error::NoDevice) }
+    /// The next caller, and who it is; None if there is none now.
+    fn accept(&mut self, _listener: usize) -> Result<Option<(usize, Address)>, Error> { Err(Error::NoDevice) }
+    /// Queue a whole datagram; 0 if there is no room now.
+    fn send_to(&mut self, _socket: usize, _to: Address, _data: &[u8]) -> Result<usize, Error> { Err(Error::NoDevice) }
+    /// The first datagram that came, if any: who sent it, and its length.
+    fn peek_from(&self, _socket: usize, _data: &mut [u8]) -> Result<Option<(Address, usize)>, Error> { Err(Error::NoDevice) }
     fn phase(&self, connection: usize) -> Result<Phase, Error>;
     fn unsent(&self, connection: usize) -> usize;
     /// Take as much as there is room for; how much that was.
     fn send(&mut self, connection: usize, data: &[u8]) -> Result<usize, Error>;
+    /// Bytes of the stream, or the first datagram, without consuming them.
     fn peek(&self, connection: usize, data: &mut [u8]) -> Result<usize, Error>;
     fn consume(&mut self, connection: usize, bytes: usize);
     /// Forget the connection. What was accepted is still sent.
@@ -106,7 +175,7 @@ pub trait Backend {
 pub struct NoDevice;
 impl Backend for NoDevice {
     fn network(&self) -> Network { Network::default() }
-    fn connect(&mut self, _: &str, _: u16) -> Result<usize, Error> { Err(Error::NoDevice) }
+    fn connect(&mut self, _: Kind, _: &str, _: u16) -> Result<usize, Error> { Err(Error::NoDevice) }
     fn phase(&self, _: usize) -> Result<Phase, Error> { Err(Error::NoDevice) }
     fn unsent(&self, _: usize) -> usize { 0 }
     fn send(&mut self, _: usize, _: &[u8]) -> Result<usize, Error> { Err(Error::NoDevice) }
@@ -117,7 +186,18 @@ impl Backend for NoDevice {
 }
 
 #[derive(Clone, Copy)]
-struct Connection { pid: u64, handle: u64, at: usize }
+struct Connection { pid: u64, handle: u64, at: usize, role: Role }
+
+/// What a handle stands for.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Role {
+    Stream,
+    /// Datagrams with one host.
+    Datagram,
+    Listener,
+    /// Datagrams with everybody.
+    Open,
+}
 
 pub struct Service<const SLOTS: usize> {
     permissions: AppPermissions<SLOTS>,
@@ -150,11 +230,21 @@ impl<const SLOTS: usize> Service<SLOTS> {
         if allow {
             return self.permissions.grant(pid, Permission::Network);
         }
-        self.permissions.revoke(pid, Permission::Network)?;
+        for permission in [Permission::Network, Permission::Serve, Permission::ServeAll] {
+            self.permissions.revoke(pid, permission)?;
+        }
         for slot in &mut self.connections {
             if let Some(c) = slot.take_if(|c| c.pid == pid) { backend.reset(c.at); }
         }
         Ok(())
+    }
+
+    /// Also let the program be called, by this network or by everybody: from
+    /// the same trusted action, and only on top of what `allow` gives.
+    pub fn serve(&mut self, pid: u64, all: bool) -> Result<(), PermissionError> {
+        self.permissions.grant(pid, Permission::Network)?;
+        self.permissions.grant(pid, Permission::Serve)?;
+        if all { self.permissions.grant(pid, Permission::ServeAll) } else { Ok(()) }
     }
 
     pub fn allowed(&self, pid: u64) -> bool {
@@ -190,8 +280,22 @@ impl<const SLOTS: usize> Service<SLOTS> {
         self.execute(pid, number, args, backend, memory).unwrap_or_else(|error| (-(error as i64)) as u64)
     }
 
-    fn connection(&self, pid: u64, handle: u64) -> Result<usize, Error> {
-        self.connections.iter().flatten().find(|c| c.pid == pid && c.handle == handle).map(|c| c.at).ok_or(Error::BadHandle)
+    fn connection(&self, pid: u64, handle: u64) -> Result<Connection, Error> {
+        self.connections.iter().flatten().find(|c| c.pid == pid && c.handle == handle).copied().ok_or(Error::BadHandle)
+    }
+
+    /// The place for one more, and the handle after its own. One program
+    /// cannot take every connection the others share.
+    fn place(&self, pid: u64) -> Result<(usize, u64), Error> {
+        let mine = self.connections.iter().flatten().filter(|c| c.pid == pid).count();
+        let slot = self.connections.iter().position(Option::is_none).filter(|_| mine < CONNECTIONS_PER_APP).ok_or(Error::Busy)?;
+        Ok((slot, self.next.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or(Error::Io)?))
+    }
+
+    fn keep(&mut self, (slot, next): (usize, u64), pid: u64, at: usize, role: Role) -> u64 {
+        let handle = core::mem::replace(&mut self.next, next);
+        self.connections[slot] = Some(Connection { pid, handle, at, role });
+        handle
     }
 
     fn execute(&mut self, pid: u64, number: u64, [a, b, c]: [u64; 3],
@@ -204,39 +308,90 @@ impl<const SLOTS: usize> Service<SLOTS> {
             // not told.
             let now = backend.network();
             return Ok(if now.device { DEVICE } else { 0 } | if now.link { LINK } else { 0 }
-                | if now.address.is_some() { ONLINE } else { 0 } | if allowed { ALLOWED } else { 0 });
+                | if now.address.is_some() || now.address6.is_some() { ONLINE } else { 0 } | if allowed { ALLOWED } else { 0 }
+                | if self.permissions.allows(pid, Permission::Serve) { SERVE } else { 0 }
+                | if self.permissions.allows(pid, Permission::ServeAll) { SERVE_ALL } else { 0 });
         }
         if !is_net_call(number) { return Err(Error::NotImplemented); }
         // Before any other check: a program without the permission learns
         // nothing about handles or the network.
         if !allowed { return Err(Error::Denied); }
         match number {
-            SYS_NET_STATUS if a == STATUS_CONNECTION && c == 0 => Ok(backend.phase(self.connection(pid, b)?)? as u64),
-            SYS_NET_STATUS if a == STATUS_UNSENT && c == 0 => Ok(backend.unsent(self.connection(pid, b)?) as u64),
-            SYS_NET_CONNECT => {
+            SYS_NET_STATUS if a == STATUS_CONNECTION && c == 0 => Ok(backend.phase(self.connection(pid, b)?.at)? as u64),
+            SYS_NET_STATUS if a == STATUS_UNSENT && c == 0 => Ok(backend.unsent(self.connection(pid, b)?.at) as u64),
+            SYS_NET_CONNECT | SYS_NET_DATAGRAM => {
                 let port = u16::try_from(c).ok().filter(|port| *port != 0).ok_or(Error::Invalid)?;
                 if b == 0 || b > MAX_NAME as u64 || a.checked_add(b).is_none() { return Err(Error::Invalid); }
                 let mut name = [0; MAX_NAME];
                 let name = &mut name[..b as usize];
                 if !memory.read(a, name) { return Err(Error::Fault); }
                 let host = core::str::from_utf8(name).ok()
-                    .filter(|host| host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+                    .filter(|host| host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')))
                     .ok_or(Error::Invalid)?;
-                // One program cannot take every connection the others share.
-                let mine = self.connections.iter().flatten().filter(|c| c.pid == pid).count();
-                let slot = self.connections.iter().position(Option::is_none).filter(|_| mine < CONNECTIONS_PER_APP)
-                    .ok_or(Error::Busy)?;
-                let next = self.next.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or(Error::Io)?;
-                let at = backend.connect(host, port)?;
-                let handle = core::mem::replace(&mut self.next, next);
-                self.connections[slot] = Some(Connection { pid, handle, at });
-                Ok(handle)
+                let place = self.place(pid)?;
+                let (kind, role) = if number == SYS_NET_CONNECT { (Kind::Stream, Role::Stream) } else { (Kind::Datagram, Role::Datagram) };
+                let at = backend.connect(kind, host, port)?;
+                Ok(self.keep(place, pid, at, role))
+            }
+            SYS_NET_LISTEN if c == 0 => {
+                if !self.permissions.allows(pid, Permission::Serve) { return Err(Error::Denied); }
+                let port = u16::try_from(b).ok().filter(|port| *port != 0).ok_or(Error::Invalid)?;
+                let (kind, role) = match a {
+                    KIND_STREAM => (Kind::Stream, Role::Listener),
+                    KIND_DATAGRAM => (Kind::Datagram, Role::Open),
+                    _ => return Err(Error::Invalid),
+                };
+                let place = self.place(pid)?;
+                let at = backend.listen(kind, port, self.permissions.allows(pid, Permission::ServeAll))?;
+                Ok(self.keep(place, pid, at, role))
+            }
+            SYS_NET_ACCEPT if c == 0 => {
+                let listener = self.connection(pid, a)?;
+                if listener.role != Role::Listener { return Err(Error::Invalid); }
+                // Before a caller is taken: where it and its address go. Zeros
+                // written now show that the address can be written later.
+                let place = self.place(pid)?;
+                if b != 0 && !memory.write(b, &[0; ADDRESS]) { return Err(Error::Fault); }
+                let (at, who) = backend.accept(listener.at)?.ok_or(Error::Again)?;
+                if b != 0 && !memory.write(b, &who.bytes()) {
+                    backend.reset(at);
+                    return Err(Error::Fault);
+                }
+                Ok(self.keep(place, pid, at, Role::Stream))
+            }
+            SYS_NET_SEND_TO | SYS_NET_RECEIVE_FROM => {
+                let socket = self.connection(pid, a)?;
+                if socket.role != Role::Open || b.checked_add(c).is_none() { return Err(Error::Invalid); }
+                let mut letter = [0; ADDRESS + MAX_DATAGRAM];
+                if number == SYS_NET_SEND_TO {
+                    let letter = letter.get_mut(..usize::try_from(c).unwrap_or(usize::MAX)).filter(|letter| letter.len() > ADDRESS).ok_or(Error::Invalid)?;
+                    if !memory.read(b, letter) { return Err(Error::Fault); }
+                    let (head, data) = letter.split_first_chunk().ok_or(Error::Invalid)?;
+                    return match backend.send_to(socket.at, Address::read(head).ok_or(Error::Invalid)?, data)? {
+                        0 => Err(Error::Again),
+                        n => Ok(n as u64),
+                    };
+                }
+                // Never a part of a datagram.
+                if c < letter.len() as u64 { return Err(Error::Invalid); }
+                let (from, n) = backend.peek_from(socket.at, &mut letter[ADDRESS..])?.ok_or(Error::Again)?;
+                letter[..ADDRESS].copy_from_slice(&from.bytes());
+                if !memory.write(b, letter.get(..ADDRESS + n).ok_or(Error::Io)?) { return Err(Error::Fault); }
+                backend.consume(socket.at, n);
+                Ok(n as u64)
             }
             SYS_NET_SEND | SYS_NET_RECEIVE => {
-                let at = self.connection(pid, a)?;
-                if c == 0 || c > MAX_BYTES as u64 || b.checked_add(c).is_none() { return Err(Error::Invalid); }
-                let mut data = [0; MAX_BYTES];
-                let data = &mut data[..c as usize];
+                let Connection { at, role, .. } = self.connection(pid, a)?;
+                let bytes = match role {
+                    Role::Stream => 1..=MAX_BYTES as u64,
+                    Role::Datagram if number == SYS_NET_SEND => 1..=MAX_DATAGRAM as u64,
+                    // Never a part of a datagram.
+                    Role::Datagram => MAX_DATAGRAM as u64..=u64::MAX,
+                    Role::Listener | Role::Open => return Err(Error::Invalid),
+                };
+                if !bytes.contains(&c) || b.checked_add(c).is_none() { return Err(Error::Invalid); }
+                let mut data = [0; MAX_DATAGRAM];
+                let data = &mut data[..c.min(MAX_DATAGRAM as u64) as usize];
                 if number == SYS_NET_SEND {
                     if !memory.read(b, data) { return Err(Error::Fault); }
                     return match backend.send(at, data)? {
@@ -285,15 +440,37 @@ mod tests {
         received: Vec<u8>,
         asked: Vec<(String, u16)>,
         resets: usize,
+        callers: Vec<Address>,
+        letters: Vec<(Address, Vec<u8>)>,
+        listening: Vec<(Kind, u16, bool)>,
     }
     impl Backend for Net {
         fn network(&self) -> Network { self.online }
-        fn connect(&mut self, host: &str, port: u16) -> Result<usize, Error> {
+        fn connect(&mut self, _: Kind, host: &str, port: u16) -> Result<usize, Error> {
             if self.online.address.is_none() { return Err(Error::Offline); }
             self.asked.push((host.into(), port));
             let at = self.open.iter().position(Option::is_none).ok_or(Error::Busy)?;
             self.open[at] = Some(Ok(Phase::Open));
             Ok(at)
+        }
+        fn listen(&mut self, kind: Kind, port: u16, all: bool) -> Result<usize, Error> {
+            self.listening.push((kind, port, all));
+            let at = self.open.iter().position(Option::is_none).ok_or(Error::Busy)?;
+            self.open[at] = Some(Ok(Phase::Open));
+            Ok(at)
+        }
+        fn accept(&mut self, _: usize) -> Result<Option<(usize, Address)>, Error> {
+            let Some(who) = self.callers.pop() else { return Ok(None) };
+            let at = self.open.iter().position(Option::is_none).ok_or(Error::Busy)?;
+            self.open[at] = Some(Ok(Phase::Open));
+            Ok(Some((at, who)))
+        }
+        fn send_to(&mut self, _: usize, to: Address, data: &[u8]) -> Result<usize, Error> {
+            self.letters.push((to, data.into()));
+            Ok(data.len())
+        }
+        fn peek_from(&self, _: usize, data: &mut [u8]) -> Result<Option<(Address, usize)>, Error> {
+            Ok(self.letters.first().map(|(from, letter)| { data[..letter.len()].copy_from_slice(letter); (*from, letter.len()) }))
         }
         fn phase(&self, at: usize) -> Result<Phase, Error> { self.open[at].unwrap() }
         fn unsent(&self, _: usize) -> usize { self.sent.len() }
@@ -310,7 +487,9 @@ mod tests {
             data[..n].copy_from_slice(&self.received[..n]);
             Ok(n)
         }
-        fn consume(&mut self, _: usize, n: usize) { self.received.drain(..n); }
+        fn consume(&mut self, _: usize, n: usize) {
+            if self.letters.is_empty() { self.received.drain(..n); } else { self.letters.remove(0); }
+        }
         fn close(&mut self, at: usize) { assert!(self.open[at].take().is_some(), "closed twice"); }
         fn reset(&mut self, at: usize) { self.close(at); self.resets += 1; }
     }
@@ -391,7 +570,9 @@ mod tests {
         assert!(s.call(B, SYS_NET_CONNECT, [0, 11, 80], &mut net, &mut m) < 10);
         let mut seen = vec![];
         s.each(&net, |pid, phase, _| seen.push((pid, phase)));
-        assert_eq!(seen, [(A, Ok(Phase::Open)), (A, Ok(Phase::Open)), (B, Ok(Phase::Open))]);
+        let mut want = vec![(A, Ok(Phase::Open)); CONNECTIONS_PER_APP];
+        want.push((B, Ok(Phase::Open)));
+        assert_eq!(seen, want);
         s.retire(A, &mut net);
         assert_eq!(net.open.iter().flatten().count(), 1);
         assert!(!s.allowed(A));
@@ -439,6 +620,80 @@ mod tests {
         assert_eq!(s.call(A, SYS_NET_CLOSE, [h, 1, 0], &mut net, &mut m), no(Error::Invalid));
         assert_eq!(s.call(A, SYS_NET_STATUS, [3, h, 0], &mut net, &mut m), no(Error::Invalid));
         assert_eq!(s.call(A, 73, [0; 3], &mut net, &mut m), no(Error::NotImplemented));
+    }
+
+    #[test]
+    fn being_called_needs_its_own_consent() {
+        let (mut s, mut net, mut m) = setup();
+        for kind in [KIND_STREAM, KIND_DATAGRAM] {
+            assert_eq!(s.call(A, SYS_NET_LISTEN, [kind, 80, 0], &mut net, &mut m), no(Error::Denied));
+        }
+        assert!(net.listening.is_empty());
+        s.serve(A, false).unwrap();
+        assert_eq!(s.call(A, SYS_NET_STATUS, [0; 3], &mut net, &mut m), DEVICE | LINK | ONLINE | ALLOWED | SERVE);
+        assert_eq!(s.call(B, SYS_NET_LISTEN, [0, 80, 0], &mut net, &mut m), no(Error::Denied));
+        for args in [[2, 80, 0], [0, 0, 0], [0, 65536, 0], [0, 80, 1]] {
+            assert_eq!(s.call(A, SYS_NET_LISTEN, args, &mut net, &mut m), no(Error::Invalid));
+        }
+        let h = s.call(A, SYS_NET_LISTEN, [0, 80, 0], &mut net, &mut m);
+        let accept = |s: &mut Service<4>, net: &mut Net, m: &mut Memory, at| s.call(A, SYS_NET_ACCEPT, [h, at, 0], net, m);
+        assert_eq!(accept(&mut s, &mut net, &mut m, 100), no(Error::Again));
+        for (n, args) in [(SYS_NET_SEND, [h, 0, 4]), (SYS_NET_RECEIVE, [h, 0, 4]), (SYS_NET_SEND_TO, [h, 0, 40]), (SYS_NET_RECEIVE_FROM, [h, 0, 1256])] {
+            assert_eq!(s.call(A, n, args, &mut net, &mut m), no(Error::Invalid));
+        }
+        let who = Address::V6([7; 16], 4000);
+        net.callers = vec![who; 9];
+        m.broken = true;
+        assert_eq!(accept(&mut s, &mut net, &mut m, 100), no(Error::Fault));
+        assert_eq!(net.callers.len(), 9, "nobody was lost to the fault");
+        m.broken = false;
+        let caller = accept(&mut s, &mut net, &mut m, 100);
+        assert_eq!(Address::read(m.bytes[100..124].try_into().unwrap()), Some(who));
+        assert_eq!(s.call(A, SYS_NET_SEND, [caller, 0, 4], &mut net, &mut m), 4);
+        assert_eq!(s.call(A, SYS_NET_ACCEPT, [caller, 0, 0], &mut net, &mut m), no(Error::Invalid));
+        for _ in 2..CONNECTIONS_PER_APP { assert!(accept(&mut s, &mut net, &mut m, 0) < 20); }
+        assert_eq!(accept(&mut s, &mut net, &mut m, 0), no(Error::Busy));
+        // Taken back, everything ends, and it is no longer called.
+        s.allow(A, false, &mut net).unwrap();
+        assert_eq!(net.resets, CONNECTIONS_PER_APP);
+        s.allow(A, true, &mut net).unwrap();
+        assert_eq!(s.call(A, SYS_NET_LISTEN, [0, 80, 0], &mut net, &mut m), no(Error::Denied));
+        s.serve(A, true).unwrap();
+        s.call(A, SYS_NET_LISTEN, [1, 81, 0], &mut net, &mut m);
+        assert_eq!(net.listening, [(Kind::Stream, 80, false), (Kind::Datagram, 81, true)]);
+        assert_eq!(s.enroll(9, ELF, None).and_then(|()| s.serve(9, false)), Err(PermissionError::UnverifiedImage));
+    }
+
+    #[test]
+    fn datagrams_stay_whole_and_name_their_sender() {
+        let (mut s, mut net, mut m) = setup();
+        let h = s.call(A, SYS_NET_DATAGRAM, [0, 11, 53], &mut net, &mut m);
+        assert_eq!(s.call(A, SYS_NET_SEND, [h, 0, 1232], &mut net, &mut m), 1232);
+        assert_eq!(s.call(A, SYS_NET_SEND, [h, 0, 1233], &mut net, &mut m), no(Error::Invalid));
+        net.received = vec![5; 100];
+        assert_eq!(s.call(A, SYS_NET_RECEIVE, [h, 100, 1231], &mut net, &mut m), no(Error::Invalid), "none is cut");
+        assert_eq!(s.call(A, SYS_NET_RECEIVE, [h, 100, 4000], &mut net, &mut m), 100);
+        s.serve(A, false).unwrap();
+        let h = s.call(A, SYS_NET_LISTEN, [1, 53, 0], &mut net, &mut m);
+        let to = Address::V4([10, 0, 2, 9], 53);
+        m.bytes[200..224].copy_from_slice(&to.bytes());
+        m.bytes[224..226].copy_from_slice(b"hi");
+        assert_eq!(s.call(A, SYS_NET_SEND_TO, [h, 200, 26], &mut net, &mut m), 2);
+        assert_eq!(net.letters, [(to, b"hi".to_vec())]);
+        assert_eq!(s.call(A, SYS_NET_RECEIVE_FROM, [h, 300, 1255], &mut net, &mut m), no(Error::Invalid));
+        m.broken = true;
+        assert_eq!(s.call(A, SYS_NET_RECEIVE_FROM, [h, 300, 1256], &mut net, &mut m), no(Error::Fault));
+        m.broken = false;
+        assert_eq!(s.call(A, SYS_NET_RECEIVE_FROM, [h, 300, 1256], &mut net, &mut m), 2);
+        assert_eq!(m.bytes[300..326], m.bytes[200..226]);
+        assert_eq!(s.call(A, SYS_NET_RECEIVE_FROM, [h, 300, 1256], &mut net, &mut m), no(Error::Again));
+        assert_eq!(s.call(A, SYS_NET_SEND_TO, [h, 200, 24], &mut net, &mut m), no(Error::Invalid));
+        assert_eq!(s.call(A, SYS_NET_SEND_TO, [h, 200, 1257], &mut net, &mut m), no(Error::Invalid));
+        for (at, byte) in [(200, 5), (201, 1), (204, 1), (223, 1)] {
+            let was = core::mem::replace(&mut m.bytes[at], byte);
+            assert_eq!(s.call(A, SYS_NET_SEND_TO, [h, 200, 26], &mut net, &mut m), no(Error::Invalid));
+            m.bytes[at] = was;
+        }
     }
 
     #[test]

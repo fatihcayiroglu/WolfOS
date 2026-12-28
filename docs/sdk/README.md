@@ -87,8 +87,8 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 65 | AUDIO_WRITE | handle, buffer, bytes | whole PCM frames accepted, 4–1024 bytes |
 | 66 | AUDIO_READ | handle, buffer, bytes | whole PCM frames read, 4–1024 bytes |
 | 67 | AUDIO_CLOSE | handle, 0, 0 | 0; only the caller's handle |
-| 68 | NET_STATUS | what, handle | 0: bits device 1, link 2, address 4, own consent 8; 1: connecting 0, open 1, finished 2, or why it failed; 2: bytes not yet acknowledged |
-| 69 | NET_CONNECT | host, length 1 to 253, port | a handle at once, while the name is looked up and the other side asked; at most two per program |
+| 68 | NET_STATUS | what, handle | 0: bits device 1, link 2, address 4, own consent 8, may be called by this network 16 and by all 32; 1: connecting 0, open 1, finished 2, or why it failed; 2: bytes not yet acknowledged |
+| 69 | NET_CONNECT | host, length 1 to 253, port | a handle at once, while the name is looked up and the other side asked; at most six handles per program |
 | 70 | NET_SEND | handle, buffer, bytes 1 to 1024 | bytes taken, or -EAGAIN |
 | 71 | NET_RECEIVE | handle, buffer, bytes 1 to 1024 | bytes read, 0 at the end, or -EAGAIN |
 | 72 | NET_CLOSE | handle, 0, 0 | 0; what was sent still goes |
@@ -104,6 +104,11 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
 | 33 | WIN_DESTROY | handle | 0 |
+| 83 | NET_DATAGRAM | host, length 1 to 253, port | a handle for datagrams with that host; NET_SEND and NET_RECEIVE move one whole datagram of up to 1232 bytes, and the buffer to receive one holds that many (ADR-0463) |
+| 84 | NET_LISTEN | 0 streams or 1 datagrams, port | a handle; -EACCES until `net serve PID`, -EBUSY if the port is taken |
+| 85 | NET_ACCEPT | handle, address or 0 | the next caller's handle, or -EAGAIN; who it is goes to the 24-byte address |
+| 86 | NET_SEND_TO | handle, address and data, 25 to 1256 bytes | bytes sent, or -EAGAIN |
+| 87 | NET_RECEIVE_FROM | handle, buffer, 1256 bytes or more | the data's length; the sender's address stands before it |
 | 82 | RANDOM | buffer, length 1 to 256 | the length; random numbers fit for keys, or -ENODEV on a processor without a source of them (ADR-0462) |
 | 81 | WIN_ACCESS | handle, list, length | 0; what the window is made of, in place of what it said before; length 0 takes it back (ADR-0460) |
 
@@ -159,8 +164,8 @@ a password: the SDK leaves its value out.
 
 ## Network
 
-A program opens a byte stream to a host's TCP port, by name or IPv4 address
-(ADR-0431). It never sees a packet, an address of the machine or another
+A program opens a byte stream to a host's TCP port, by name or address,
+IPv6 (`2001:db8::1`) or IPv4 (ADR-0431, ADR-0463). It never sees a packet, an address of the machine or another
 program's connection. Until the user types `net allow PID` in WolfTerminal
 every call but `NET_STATUS` answers `-EACCES`; `net deny PID` ends the
 program's connections at once. Consent is for one run of a verified built-in
@@ -176,7 +181,17 @@ back in time.
 `wolf_net_ask`, `wolf_net_open`, `wolf_net_write` and `wolf_net_read` (Rust:
 `net::ask` and `net::Stream`) sleep while they have to wait. `run fetch
 HOST[:PORT][/PATH] &` saves a page to `data/fetch/last`; `run ask HOST PORT
-WORDS &` sends a line and prints the answer.
+WORDS &` sends a line and prints the answer, `run ask -u HOST PORT WORDS &`
+as a datagram.
+
+A program may also be called (ADR-0463), once the user typed `net serve PID`:
+by other machines of the same network, or by everybody after `net serve PID
+all`. `net deny PID` takes both back. `net::Listener` and `net::Datagrams`
+(C: `wolf_net_listen`, `wolf_net_accept`, `wolf_net_receive_from`) wait for
+callers; `run serve PORT FILE &` gives a file to each who asks, and `run serve
+-u PORT &` sends datagrams back. An address is 24 bytes: 4 or 6, a zero, the
+port (little endian), four zeros, and the 4 or 16 bytes of the address, then
+zeros. Datagrams may be lost, doubled or late; none is ever cut.
 
 These streams are not encrypted: what is sent can be read and changed on the
 way. For HTTPS (ADR-0462) a program uses the crate `wolfos-web` in

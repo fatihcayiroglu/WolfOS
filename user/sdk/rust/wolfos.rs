@@ -107,6 +107,11 @@ pub mod sys {
     pub const NET_SEND: u64 = 70;
     pub const NET_RECEIVE: u64 = 71;
     pub const NET_CLOSE: u64 = 72;
+    pub const NET_DATAGRAM: u64 = 83;
+    pub const NET_LISTEN: u64 = 84;
+    pub const NET_ACCEPT: u64 = 85;
+    pub const NET_SEND_TO: u64 = 86;
+    pub const NET_RECEIVE_FROM: u64 = 87;
     pub const TIME: u64 = 73;
     pub const RANDOM: u64 = 82;
 }
@@ -248,19 +253,33 @@ pub mod net {
     pub const LINK: u64 = 2;
     pub const ONLINE: u64 = 4;
     pub const ALLOWED: u64 = 8;
+    /// It may be called: by this network, and by everybody.
+    pub const SERVE: u64 = 16;
+    pub const SERVE_ALL: u64 = 32;
+    /// The most data in a datagram.
+    pub const DATAGRAM: usize = 1232;
     const EAGAIN: u64 = 11;
     const EACCES: u64 = 13;
 
-    /// `DEVICE`, `LINK`, `ONLINE` and `ALLOWED`.
+    /// `DEVICE`, `LINK`, `ONLINE`, `ALLOWED`, `SERVE` and `SERVE_ALL`.
     pub fn status() -> u64 { check(call(sys::NET_STATUS, 0, 0, 0)).unwrap_or(0) }
 
     /// Ask the user, by name, for the network and wait up to `ticks`.
     pub fn ask(program: &str, ticks: u64) -> Result<(), u64> {
+        consent(program, "allow", ALLOWED, ticks)
+    }
+
+    /// Ask the user to let others call this program, as long.
+    pub fn ask_to_serve(program: &str, ticks: u64) -> Result<(), u64> {
+        consent(program, "serve", SERVE, ticks)
+    }
+
+    fn consent(program: &str, verb: &str, bit: u64, ticks: u64) -> Result<(), u64> {
         let start = super::ticks();
-        if status() & ALLOWED == 0 {
-            println!("{}: type net allow {}", program, super::pid());
+        if status() & bit == 0 {
+            println!("{}: type net {} {}", program, verb, super::pid());
         }
-        while status() & ALLOWED == 0 {
+        while status() & bit == 0 {
             if super::ticks() - start > ticks { return Err(EACCES); }
             super::sleep(10);
         }
@@ -272,7 +291,7 @@ pub mod net {
         match why {
             2 => "no such host",
             EACCES => "not allowed",
-            16 => "too many connections",
+            16 => "too many connections, or the port is taken",
             19 => "no network device",
             100 => "offline",
             101 => "host unreachable",
@@ -293,7 +312,7 @@ pub mod net {
     /// One connection; dropping it closes it, and what was sent still goes.
     pub struct Stream(u64);
     impl Stream {
-        /// Start to connect to `host`, a name or an IPv4 address.
+        /// Start to connect to `host`, a name or an address.
         pub fn connect(host: &str, port: u16) -> Result<Self, u64> {
             check(call(sys::NET_CONNECT, host.as_ptr() as u64, host.len() as u64, port.into())).map(Self)
         }
@@ -326,17 +345,123 @@ pub mod net {
         }
         /// What has come, sleeping until something has; 0 at the end.
         pub fn read(&mut self, data: &mut [u8]) -> Result<usize, u64> {
-            loop {
-                match check(call(sys::NET_RECEIVE, self.0, data.as_mut_ptr() as u64, data.len().min(1024) as u64)) {
-                    Ok(n) => return Ok(n as usize),
-                    Err(EAGAIN) => { super::sleep(1); }
-                    Err(why) => return Err(why),
-                }
-            }
+            until(|| self.try_read(data))
+        }
+        /// What has come, or None if nothing has yet; 0 at the end.
+        pub fn try_read(&mut self, data: &mut [u8]) -> Result<Option<usize>, u64> {
+            maybe(call(sys::NET_RECEIVE, self.0, data.as_mut_ptr() as u64, data.len().min(1024) as u64)).map(|n| n.map(|n| n as usize))
         }
     }
     impl Drop for Stream {
         fn drop(&mut self) { call(sys::NET_CLOSE, self.0, 0, 0); }
+    }
+
+    /// None instead of `EAGAIN`.
+    fn maybe(answer: i64) -> Result<Option<u64>, u64> {
+        match check(answer) {
+            Ok(n) => Ok(Some(n)),
+            Err(EAGAIN) => Ok(None),
+            Err(why) => Err(why),
+        }
+    }
+
+    /// Sleep until `step` gives something.
+    fn until<T>(mut step: impl FnMut() -> Result<Option<T>, u64>) -> Result<T, u64> {
+        loop {
+            if let Some(done) = step()? { return Ok(done); }
+            super::sleep(1);
+        }
+    }
+
+    /// Another host's address and port, as the system calls take it.
+    #[repr(C, align(8))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Address([u8; 24]);
+    impl Address {
+        pub fn new(address: core::net::SocketAddr) -> Self {
+            let mut out = [0; 24];
+            out[2..4].copy_from_slice(&address.port().to_le_bytes());
+            match address.ip() {
+                core::net::IpAddr::V4(ip) => { out[0] = 4; out[8..12].copy_from_slice(&ip.octets()); }
+                core::net::IpAddr::V6(ip) => { out[0] = 6; out[8..].copy_from_slice(&ip.octets()); }
+            }
+            Self(out)
+        }
+        pub fn get(&self) -> core::net::SocketAddr {
+            let (mut four, mut six) = ([0; 4], [0; 16]);
+            four.copy_from_slice(&self.0[8..12]);
+            six.copy_from_slice(&self.0[8..]);
+            let ip = if self.0[0] == 4 { four.into() } else { core::net::IpAddr::from(six) };
+            core::net::SocketAddr::new(ip, u16::from_le_bytes([self.0[2], self.0[3]]))
+        }
+    }
+    impl core::fmt::Display for Address {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { self.get().fmt(f) }
+    }
+
+    /// Waits for callers on a port, once the user typed `net serve PID`.
+    pub struct Listener(Stream);
+    impl Listener {
+        pub fn open(port: u16) -> Result<Self, u64> {
+            check(call(sys::NET_LISTEN, 0, port.into(), 0)).map(|handle| Self(Stream(handle)))
+        }
+        /// The next caller, sleeping until there is one.
+        pub fn accept(&self) -> Result<(Stream, Address), u64> { until(|| self.try_accept()) }
+        /// The next caller, or None if nobody waits.
+        pub fn try_accept(&self) -> Result<Option<(Stream, Address)>, u64> {
+            let mut who = Address([0; 24]);
+            let caller = maybe(call(sys::NET_ACCEPT, self.0.0, who.0.as_mut_ptr() as u64, 0))?;
+            Ok(caller.map(|handle| (Stream(handle), who)))
+        }
+    }
+
+    /// Datagrams to and from one host and port; nobody else is heard. They
+    /// may be lost, doubled or late.
+    pub struct Letters(Stream);
+    impl Letters {
+        /// Start to look for `host`; what is sent before it is found waits
+        /// here, in `send`.
+        pub fn connect(host: &str, port: u16) -> Result<Self, u64> {
+            check(call(sys::NET_DATAGRAM, host.as_ptr() as u64, host.len() as u64, port.into())).map(|handle| Self(Stream(handle)))
+        }
+        /// Send a datagram of 1 to `DATAGRAM` bytes.
+        pub fn send(&mut self, data: &[u8]) -> Result<(), u64> {
+            until(|| maybe(call(sys::NET_SEND, self.0.0, data.as_ptr() as u64, data.len() as u64))).map(|_| ())
+        }
+        /// The next datagram, waiting up to `ticks`; None if none came.
+        pub fn receive(&mut self, data: &mut [u8; DATAGRAM], ticks: u64) -> Result<Option<usize>, u64> {
+            let start = super::ticks();
+            loop {
+                let came = maybe(call(sys::NET_RECEIVE, self.0.0, data.as_mut_ptr() as u64, DATAGRAM as u64))?;
+                if came.is_some() || super::ticks() - start >= ticks { return Ok(came.map(|n| n as usize)); }
+                super::sleep(1);
+            }
+        }
+    }
+
+    /// Datagrams with everybody, on a port, once the user typed `net serve
+    /// PID`.
+    pub struct Datagrams(Stream);
+    impl Datagrams {
+        pub fn listen(port: u16) -> Result<Self, u64> {
+            check(call(sys::NET_LISTEN, 1, port.into(), 0)).map(|handle| Self(Stream(handle)))
+        }
+        /// The next datagram, sleeping until one came: from whom, and how long.
+        pub fn receive(&mut self, data: &mut [u8; DATAGRAM]) -> Result<(Address, usize), u64> {
+            let mut letter = [0u8; 24 + DATAGRAM];
+            let length = until(|| maybe(call(sys::NET_RECEIVE_FROM, self.0.0, letter.as_mut_ptr() as u64, letter.len() as u64)))? as usize;
+            let mut from = Address([0; 24]);
+            from.0.copy_from_slice(&letter[..24]);
+            data[..length].copy_from_slice(&letter[24..24 + length]);
+            Ok((from, length))
+        }
+        /// Send a datagram of 1 to `DATAGRAM` bytes to `to`.
+        pub fn send(&mut self, to: &Address, data: &[u8]) -> Result<(), u64> {
+            let mut letter = [0u8; 24 + DATAGRAM];
+            letter[..24].copy_from_slice(&to.0);
+            letter.get_mut(24..24 + data.len()).ok_or(22u64)?.copy_from_slice(data);
+            until(|| maybe(call(sys::NET_SEND_TO, self.0.0, letter.as_ptr() as u64, 24 + data.len() as u64))).map(|_| ())
+        }
     }
 }
 

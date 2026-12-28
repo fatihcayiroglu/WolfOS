@@ -61,6 +61,8 @@ const EECD_AUTO_READ_DONE: u32 = 1 << 9;
 const CTRL_EXT_DRIVER_LOADED: u32 = 1 << 28;
 const EXTCNF_SOFTWARE_OWNS_MDIO: u32 = 1 << 5;
 const RCTL_ENABLE: u32 = 1 << 1;
+/// Every multicast frame: IPv6 needs several groups, and `net6` sorts them.
+const RCTL_MULTICAST: u32 = 1 << 4;
 const RCTL_BROADCAST: u32 = 1 << 15;
 const RCTL_STRIP_CRC: u32 = 1 << 26;
 const TCTL_ENABLE: u32 = 1 << 1;
@@ -277,7 +279,7 @@ pub fn start(regs: &mut impl Registers, address: [u8; 6], receive: RingAt, trans
     regs.write(TCTL, TCTL_ENABLE | TCTL_PAD_SHORT | TCTL_COLLISIONS);
     change(regs, RFCTL, 0, RFCTL_EXTENDED);
     place(regs, receive, RDBAL)?;
-    receive_on(regs);
+    regs.write(RCTL, RCTL_ENABLE | RCTL_MULTICAST | RCTL_BROADCAST | RCTL_STRIP_CRC);
     change(
         regs,
         CTRL,
@@ -290,13 +292,10 @@ pub fn start(regs: &mut impl Registers, address: [u8; 6], receive: RingAt, trans
     Ok(())
 }
 
-fn receive_on(regs: &mut impl Registers) {
-    regs.write(RCTL, RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
-}
-
 /// Take the receive ring away from the controller and give it back empty;
 /// the caller makes a new `Receive` for it. The link and the transmit ring
-/// go on.
+/// go on. No multicast from here on: whoever starts anew waits for one frame,
+/// and a router's advertisement must not come in its place.
 pub fn restart_receive(regs: &mut impl Registers, ring: RingAt) -> Result<(), Error> {
     check_ring(ring)?;
     regs.write(RCTL, 0);
@@ -304,7 +303,7 @@ pub fn restart_receive(regs: &mut impl Registers, ring: RingAt) -> Result<(), Er
     let _ = regs.read(STATUS);
     regs.pause(2);
     place(regs, ring, RDBAL)?;
-    receive_on(regs);
+    regs.write(RCTL, RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
     Ok(())
 }
 
@@ -582,7 +581,7 @@ mod tests {
         assert_eq!((nic.get(RDBAL), nic.get(RDBAH), nic.get(RDLEN)), (0x1000, 0x40, 256));
         assert_eq!((nic.get(TDBAL), nic.get(TDBAH), nic.get(TDLEN)), (0x2000, 0x40, 128));
         let rctl = nic.get(RCTL);
-        assert_eq!(rctl, RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
+        assert_eq!(rctl, RCTL_ENABLE | RCTL_MULTICAST | RCTL_BROADCAST | RCTL_STRIP_CRC);
         assert!(nic.at(RDLEN, 256) < nic.at(RCTL, rctl) && nic.at(TDLEN, 128) < nic.at(TCTL, nic.get(TCTL)));
         assert_eq!((nic.get(RAL), nic.get(RAH)), (0x1200_5452, 0x5634 | RAH_VALID));
         assert!(nic.at(RAH, 0) < nic.at(RAL, 0x1200_5452), "never half an address");
@@ -592,6 +591,8 @@ mod tests {
         assert_eq!((nic.get(GCR), nic.get(GCR2)), (1 << 22, 1));
         assert!((0..128).all(|word| nic.log.contains(&(MTA + 4 * word, 0))));
         assert!(!nic.log.iter().any(|w| w.0 == 0xd0), "no interrupt is enabled");
+        restart_receive(&mut nic, RX).unwrap();
+        assert_eq!(nic.get(RCTL), RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
     }
 
     #[test]

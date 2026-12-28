@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 30] = [
+pub static PROGRAMS: [(&str, &str); 31] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -84,7 +84,8 @@ pub static PROGRAMS: [(&str, &str); 30] = [
     ("record", "records from the microphone: record [MS] (C)"),
     ("fetch", "gets a page by HTTP: fetch HOST[:PORT][/PATH] (C)"),
     ("get", "gets a page by HTTPS or HTTP: get ADDRESS (Rust)"),
-    ("ask", "sends a line and prints the answer: ask HOST PORT WORDS (Rust)"),
+    ("ask", "sends a line and prints the answer: ask [-u] HOST PORT WORDS (Rust)"),
+    ("serve", "is called by others: serve PORT FILE | serve -u PORT (Rust)"),
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
     ("disktest", "writes files, reads them back and checks them (C)"),
@@ -93,7 +94,7 @@ pub static PROGRAMS: [(&str, &str); 30] = [
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 30] = [
+static IMAGES: [&[u8]; 31] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -119,6 +120,7 @@ static IMAGES: [&[u8]; 30] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-get.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-serve.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
@@ -2419,6 +2421,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
+        | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM
         | wolfos_model::process_calls::SYS_SPAWN..=wolfos_model::process_calls::SYS_KILL => {
             let request = Request {
                 pid: proc.info.pid,

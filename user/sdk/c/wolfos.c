@@ -525,7 +525,7 @@ const char *wolf_net_error(i64 error) {
     switch (error) {
     case -ENOENT: return "no such host";
     case -EACCES: return "not allowed";
-    case -EBUSY: return "too many connections";
+    case -EBUSY: return "too many connections, or the port is taken";
     case -ENODEV: return "no network device";
     case -ENETDOWN: return "offline";
     case -ENETUNREACH: return "host unreachable";

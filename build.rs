@@ -154,7 +154,7 @@ fn rust_apps(path: &std::path::Path) {
     for shared in ["bmp", "calculator", "deflate", "jpeg", "picture_view", "png"].map(|name| format!("model/src/{name}.rs")) {
         println!("cargo:rerun-if-changed={shared}");
     }
-    for name in ["rinfo", "peek", "cube", "gallery", "ask", "family", "calc", "view"] {
+    for name in ["rinfo", "peek", "cube", "gallery", "ask", "serve", "family", "calc", "view"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");
         let elf = path.join(format!("wolfos-app-{name}.elf"));

@@ -9,6 +9,7 @@ import unittest
 
 import e1000e_desktop_smoke as smoke
 import wolfos_lan as lan
+import wolfos_lan6 as six
 from qemu_virtio_net_smoke import GUEST_IP, classify, dhcp_message
 
 # The lines QEMU 8.2.2 gave on the network made here.
@@ -138,6 +139,76 @@ class LanTests(unittest.TestCase):
         self.guest.ip(6, lan.FORGED_IP, frame[34:58])
         self.assertIn("which is nowhere", self.net.problems[0])
         self.assertIn("which is nowhere", self.net.check())
+
+
+class Lan6Tests(unittest.TestCase):
+    GUEST = six.ip("2001:db8:1::9")
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.net = six.Lan6(Path(root.name), b"p" * 5000)
+        self.addCleanup(self.net.sock.close)
+        self.sent = []
+        self.net.send = self.sent.append
+
+    def guest(self, packet: bytes, to: bytes | None = None):
+        """`packet` as if the guest sent it; what came back, without
+        Ethernet and IPv6 headers."""
+        self.net.frame((to or lan.ROUTER_MAC) + smoke.GUEST_MAC + packet[12:])
+        taken, self.sent[:] = [frame[14:] for frame in self.sent], []
+        return [(ip[8:24], ip[40:40 + struct.unpack("!H", ip[4:6])[0]], ip[7]) for ip in taken]
+
+    def test_lies_can_be_told_from_the_router(self):
+        forged, outside, real = self.guest(six.icmp(six.ip("fe80::9"), six.ip("ff02::2"), bytes([133]) + bytes(7)),
+                                           b"\x33\x33\0\0\0\2")
+        self.assertEqual(forged[2], 64)
+        self.assertEqual(outside[0], six.FORGED)
+        self.assertEqual((real[0], real[2], real[1][-16:]), (six.ROUTER, 255, six.PREFIX))
+        for source, message, _ in (forged, outside):
+            self.assertEqual(message[-16:], six.FORGED_PREFIX)
+        self.assertEqual(self.net.problems, [])
+
+    def test_names_have_addresses_of_one_kind(self):
+        def ask(name, kind):
+            labels = b"".join(bytes([len(part)]) + part for part in name.split(b"."))
+            query = struct.pack("!HHHHHH", 0x1234, 0x100, 1, 0, 0, 0) + labels + struct.pack("!BHH", 0, kind, 1)
+            return [reply[1][8:] for reply in self.guest(six.udp((self.GUEST, 50000), (six.DNS, 53), query))]
+        self.assertEqual(len(ask(b"wolfos.test", 28)), 2, "the first is lost")
+        lies = ask(b"wolfos.test", 28)
+        self.assertNotEqual(lies[0][:2], lies[2][:2])
+        self.assertEqual([answer[-16:] for answer in lies], [six.FORGED, six.FORGED, six.SERVER])
+        self.assertEqual(ask(b"wolfos.test", 1)[2][2:8], bytes([0x81, 0x80, 0, 1, 0, 0]))
+        self.assertEqual(ask(b"nobody.test", 28)[2][3] & 15, 3)
+
+    def test_what_should_not_be_sent_is_reported(self):
+        good = six.udp((self.GUEST, 5), (six.SERVER, 7), b"hello")
+        for bad, why in ((good[:-1] + b"x", "a bad checksum"),
+                         (six.udp((self.GUEST, 5), (six.SERVER, 8), b"x"), "a datagram to"),
+                         (six.udp((six.FORGED_PREFIX, 5), (six.SERVER, 7), b"x"), "forged advertisement"),
+                         (six.tcp((self.GUEST, 5), (six.FORGED, 80), 1, 0, lan.SYN), "a segment to")):
+            self.guest(bad)
+            self.assertIn(why, "".join(self.net.problems))
+            self.net.problems.clear()
+        self.guest(good)
+        self.assertEqual(self.net.problems, [])
+
+    def test_a_path_too_narrow_is_said_and_a_callers_page_is_kept(self):
+        caller = self.net.call(six.NEIGHBOUR, 4000, 80, self.GUEST)
+        key = (self.GUEST, 80), (six.NEIGHBOUR, 4000)
+        self.sent.clear()
+        halves = self.guest(six.tcp(*key, 99, caller.seq + 1, lan.SYN | lan.ACK))
+        self.assertEqual([len(half[1]) - 20 for half in halves], [0, 18, 17])
+        self.guest(six.tcp(*key, 105, caller.seq, lan.ACK | lan.FIN, b"later"))
+        self.assertEqual((caller.answer, caller.finished), (b"", False))
+        self.guest(six.tcp(*key, 100, caller.seq, lan.ACK, b"first"))
+        self.assertEqual((caller.answer, caller.finished), (b"firstlater", True))
+        self.net.call(six.STRANGER, 4000, 80, self.GUEST)
+        self.sent.clear()
+        far = six.tcp((self.GUEST, 80), (six.STRANGER, 4000), 100, 0, lan.ACK, bytes(1400))
+        (source, message, _), = self.guest(far)
+        self.assertEqual((source, message[0], message[4:8]), (six.ROUTER, 2, struct.pack("!I", six.NARROW)))
+        self.assertEqual(message[8:], far[14:14 + 1232])
 
 
 class HostTests(unittest.TestCase):

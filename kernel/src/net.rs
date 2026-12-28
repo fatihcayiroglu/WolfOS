@@ -105,6 +105,87 @@ impl Ipv4Addr {
     }
 }
 
+/// An IPv6 address.
+#[cfg(any(test, net_stack))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6Addr(pub [u8; 16]);
+
+#[cfg(any(test, net_stack))]
+impl Ipv6Addr {
+    pub const UNSPECIFIED: Self = Self([0; 16]);
+
+    pub const fn is_multicast(self) -> bool {
+        self.0[0] == 0xff
+    }
+
+    /// fe80::/10.
+    pub const fn is_link_local(self) -> bool {
+        self.0[0] == 0xfe && self.0[1] & 0xc0 == 0x80
+    }
+
+    /// An IPv4 address in IPv6 form (RFC 4291 section 2.5.5.2): never on the
+    /// wire.
+    pub const fn is_mapped(self) -> bool {
+        u128::from_be_bytes(self.0) >> 32 == 0xffff
+    }
+
+    /// An address a packet can be sent to and come from.
+    pub const fn is_unicast(self) -> bool {
+        !self.is_multicast() && !self.is_mapped() && u128::from_be_bytes(self.0) > 1
+    }
+
+    /// The colon form (RFC 4291 section 2.2), without a zone.
+    pub fn parse(text: &str) -> Option<Self> {
+        text.parse::<core::net::Ipv6Addr>().ok().map(|ip| Self(ip.octets()))
+    }
+}
+
+/// As RFC 5952 writes it.
+#[cfg(any(test, net_stack))]
+impl core::fmt::Display for Ipv6Addr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::net::Ipv6Addr::from(self.0).fmt(f)
+    }
+}
+
+impl core::fmt::Display for Ipv4Addr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [a, b, c, d] = self.0;
+        write!(f, "{a}.{b}.{c}.{d}")
+    }
+}
+
+impl core::fmt::Display for IpAddr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::V4(ip) => ip.fmt(f),
+            #[cfg(any(test, net_stack))]
+            Self::V6(ip) => ip.fmt(f),
+        }
+    }
+}
+
+/// Either kind of address, for the protocols both carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpAddr {
+    V4(Ipv4Addr),
+    #[cfg(any(test, net_stack))]
+    V6(Ipv6Addr),
+}
+
+impl From<Ipv4Addr> for IpAddr {
+    fn from(ip: Ipv4Addr) -> Self {
+        Self::V4(ip)
+    }
+}
+
+#[cfg(any(test, net_stack))]
+impl From<Ipv6Addr> for IpAddr {
+    fn from(ip: Ipv6Addr) -> Self {
+        Self::V6(ip)
+    }
+}
+
 fn be16(bytes: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
@@ -150,14 +231,44 @@ pub fn checksum(parts: &[&[u8]]) -> u16 {
     !(sum as u16)
 }
 
-/// The pseudo-header a UDP checksum covers.
-fn pseudo_header(source: Ipv4Addr, destination: Ipv4Addr, protocol: u8, length: u16) -> [u8; 12] {
-    let mut out = [0u8; 12];
-    out[0..4].copy_from_slice(&source.0);
-    out[4..8].copy_from_slice(&destination.0);
-    out[9] = protocol;
-    put16(&mut out, 10, length);
-    out
+/// The pseudo-header a UDP or TCP checksum covers, whose length depends on
+/// the addresses.
+#[derive(Clone, Copy)]
+pub struct Pseudo {
+    data: [u8; 40],
+    length: usize,
+}
+
+impl Pseudo {
+    pub fn bytes(&self) -> &[u8] {
+        &self.data[..self.length]
+    }
+}
+
+/// The pseudo-header of IPv4 (RFC 768, RFC 9293 section 3.1) or IPv6 (RFC
+/// 8200 section 8.1) for `length` bytes of `protocol`. Addresses of two
+/// kinds never share a packet.
+pub fn pseudo_header(source: IpAddr, destination: IpAddr, protocol: u8, length: usize) -> Pseudo {
+    let mut data = [0u8; 40];
+    match (source, destination) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            data[0..4].copy_from_slice(&source.0);
+            data[4..8].copy_from_slice(&destination.0);
+            data[9] = protocol;
+            put16(&mut data, 10, length as u16);
+            Pseudo { data, length: 12 }
+        }
+        #[cfg(any(test, net_stack))]
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            data[..16].copy_from_slice(&source.0);
+            data[16..32].copy_from_slice(&destination.0);
+            data[32..36].copy_from_slice(&(length as u32).to_be_bytes());
+            data[39] = protocol;
+            Pseudo { data, length: 40 }
+        }
+        #[cfg(any(test, net_stack))]
+        _ => Pseudo { data, length: 1 },
+    }
 }
 
 /// A received Ethernet II frame.
@@ -431,7 +542,7 @@ impl<'a> Udp<'a> {
     /// `destination`. The length field must cover the header and fit the
     /// IP payload (bytes after it are dropped). A checksum of zero means
     /// the sender sent none; any other must match.
-    pub fn parse(bytes: &'a [u8], source: Ipv4Addr, destination: Ipv4Addr) -> Result<Self, Error> {
+    pub fn parse(bytes: &'a [u8], source: impl Into<IpAddr>, destination: impl Into<IpAddr>) -> Result<Self, Error> {
         if bytes.len() < UDP_HEADER {
             return Err(Error::Truncated);
         }
@@ -443,9 +554,11 @@ impl<'a> Udp<'a> {
             return Err(Error::Truncated);
         }
         let datagram = &bytes[..length];
-        if be16(bytes, 6) != 0 {
-            let pseudo = pseudo_header(source, destination, PROTO_UDP, length as u16);
-            if checksum(&[&pseudo, datagram]) != 0 {
+        let source = source.into();
+        // Over IPv6 there is always a checksum (RFC 8200 section 8.1).
+        if be16(bytes, 6) != 0 || !matches!(source, IpAddr::V4(_)) {
+            let pseudo = pseudo_header(source, destination.into(), PROTO_UDP, length);
+            if checksum(&[pseudo.bytes(), datagram]) != 0 {
                 return Err(Error::BadChecksum);
             }
         }
@@ -461,8 +574,8 @@ impl<'a> Udp<'a> {
 /// already put at `out[UDP_HEADER..]`. Returns the datagram length.
 pub fn write_udp(
     out: &mut [u8],
-    source: Ipv4Addr,
-    destination: Ipv4Addr,
+    source: impl Into<IpAddr>,
+    destination: impl Into<IpAddr>,
     source_port: u16,
     destination_port: u16,
     data_len: usize,
@@ -478,8 +591,8 @@ pub fn write_udp(
     put16(out, 2, destination_port);
     put16(out, 4, length as u16);
     put16(out, 6, 0);
-    let pseudo = pseudo_header(source, destination, PROTO_UDP, length as u16);
-    let sum = checksum(&[&pseudo, &out[..length]]);
+    let pseudo = pseudo_header(source.into(), destination.into(), PROTO_UDP, length);
+    let sum = checksum(&[pseudo.bytes(), &out[..length]]);
     // A computed zero is sent as all ones: zero means "no checksum".
     put16(out, 6, if sum == 0 { 0xffff } else { sum });
     Ok(length)
@@ -866,6 +979,28 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_addresses_are_read_and_written_the_one_way() {
+        for (text, written) in [
+            ("::", "::"), ("::1", "::1"), ("2001:DB8:0:0:0:0:0:1", "2001:db8::1"), ("fe80::", "fe80::"), ("1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8"),
+            ("1:0:0:2:0:0:0:3", "1:0:0:2::3"), ("1:0:2:3:4:5:6:7", "1:0:2:3:4:5:6:7"), ("1::2:0:0:3:4", "1::2:0:0:3:4"), ("0:0:1::", "0:0:1::"),
+            ("1:2:3:4:5:6:7::", "1:2:3:4:5:6:7:0"), ("::ffff:a00:202", "::ffff:10.0.2.2"),
+        ] {
+            let ip = Ipv6Addr::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(ip.to_string(), written);
+            assert_eq!(Ipv6Addr::parse(written), Some(ip));
+        }
+        for text in ["", ":", ":::", "1", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1::2::3", "1:2:3:4:5:6:7::8", "12345::", "g::", ":1::", "::1:",
+            "1.2.3.4", "fe80::1%2", "+1::", "[::1]"] {
+            assert_eq!(Ipv6Addr::parse(text), None, "{text}");
+        }
+        let ip = |text| Ipv6Addr::parse(text).unwrap();
+        assert!(ip("febf::1").is_link_local() && !ip("fec0::1").is_link_local());
+        for text in ["::", "::1", "ff02::1", "::ffff:102:304"] { assert!(!ip(text).is_unicast(), "{text}"); }
+        assert!(ip("2001:db8::1").is_unicast() && ip("fe80::1").is_unicast());
+        assert_eq!(ip("::"), Ipv6Addr::UNSPECIFIED);
+    }
+
+    #[test]
     fn udp_checks_its_pseudo_header_and_length() {
         let datagram = udp_datagram(b"hello");
         let udp = Udp::parse(&datagram, PEER_IP, MY_IP).unwrap();
@@ -916,10 +1051,10 @@ mod tests {
             let mut out = [0u8; 10];
             out[8..].copy_from_slice(&data);
             write_udp(&mut out, PEER_IP, MY_IP, 1, 2, 2).unwrap();
-            let pseudo = pseudo_header(PEER_IP, MY_IP, PROTO_UDP, 10);
+            let pseudo = pseudo_header(PEER_IP.into(), MY_IP.into(), PROTO_UDP, 10);
             let mut zeroed = out;
             zeroed[6..8].fill(0);
-            if checksum(&[&pseudo, &zeroed]) == 0 {
+            if checksum(&[pseudo.bytes(), &zeroed]) == 0 {
                 assert_eq!(be16(&out, 6), 0xffff);
                 assert!(Udp::parse(&out, PEER_IP, MY_IP).is_ok());
                 found += 1;

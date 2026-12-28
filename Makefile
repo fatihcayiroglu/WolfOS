@@ -1491,6 +1491,10 @@ test:
 	$(OUT)/tcp_tests
 	rustc --edition=2024 --test kernel/src/dhcp.rs -o $(OUT)/dhcp_tests
 	$(OUT)/dhcp_tests
+	rustc --edition=2024 --test kernel/src/dhcp6.rs -o $(OUT)/dhcp6_tests
+	$(OUT)/dhcp6_tests
+	rustc --edition=2024 --test kernel/src/net6.rs -o $(OUT)/net6_tests
+	$(OUT)/net6_tests
 	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests
 	$(OUT)/dns_tests
 	rustc --edition=2024 --test kernel/src/net_stack.rs -o $(OUT)/net_stack_tests
