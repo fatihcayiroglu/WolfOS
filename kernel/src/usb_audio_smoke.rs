@@ -9,6 +9,7 @@
 //! This is the xHCI proof's controller: nothing here admits USB audio on a
 //! normal boot. `xhci_iommu_smoke` runs the same behind a remapping unit.
 use super::*;
+use crate::xhci_layout::TRB_BYTES;
 use wolfos_model::audio_mixer::{Fifo, Mixer, Queues};
 use wolfos_model::audio_service::*;
 use wolfos_model::usb_audio::{self as usb, Clock, FRAME, Feature, Function, Pace, Request, Speed, Stream};

@@ -4,9 +4,9 @@ VT-d in a domain of its own (ADR-0435).
 
 One 8 MiB image goes through four boots of the same ISO, typed at over QMP:
 
-1. an NVMe disk, an 82574L and an HDA controller: the blank disk is formatted,
-   then a page is fetched from this host and a sound recorded, both into
-   files, while a tone plays; after `halt` each device, still running, is
+1. a USB keyboard, an NVMe disk, an 82574L and an HDA controller: typed on
+   that keyboard, the blank disk is formatted, then a page is fetched from
+   this host and a sound recorded, both into files, while a tone plays; after `halt` each device, still running, is
    refused RAM outside its domain, another device's address and a revoked
    buffer;
 2. the same image on a SATA disk with a network and no sound: every file is
@@ -42,7 +42,7 @@ IOVA_STEP = 1 << 30
 WAV_BYTES = 4044
 TONE = (440, 4000)  # Hz, ms
 # name: frames in all, read-only, write-only and both
-DEVICES = {"nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
+DEVICES = {"xhci": (43, 23, 12, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
 ATTACHED = re.compile(
     r"^WOLFOS_DEVICE_ATTACHED name=(\w+) bdf=00:([0-9a-f]{2})\.([0-7]) sid=0x([0-9a-f]{4}) domain=(\d+) iova_base=0x([0-9a-f]+) "
     r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) isolation=111111 permits=1$")
@@ -193,6 +193,7 @@ class Desktop(NetDesktop):
         self.ended("fetch", pid)
 
 
+USB = ["-device", "qemu-xhci,id=usb", "-device", "usb-kbd,bus=usb.0"]
 UNIT_DEVICE = ["-device", "intel-iommu,aw-bits=48,intremap=on,caching-mode=on"]
 NETWORK = ["-netdev", "user,id=n0,ipv6=off", "-device", f"e1000e,netdev=n0,mac={mac_text(GUEST_MAC)},id=nic0"]
 
@@ -268,9 +269,9 @@ def proof(iso: Path) -> None:
             desktop.halt()
 
         audio, environment, sink = sound(root)
-        whole = [*nvme(image), *NETWORK, *audio]
-        output = boot("disk, network and sound", everything, [*UNIT_DEVICE, *whole], environment)
-        require(check_output(output, ("nvme", "e1000e", "hda")))
+        whole = [*USB, *nvme(image), *NETWORK, *audio]
+        output = boot("USB, disk, network and sound", everything, [*UNIT_DEVICE, *whole], environment)
+        require(check_output(output, ("xhci", "nvme", "e1000e", "hda")))
         if "WOLFOS_AUDIO_DESKTOP_OK play_restarts=0 record_restarts=0" not in output:
             raise ValueError("the sound was interrupted")
         check_tone(sink)

@@ -1,5 +1,5 @@
-//! WolfDesktop with a disk, an Ethernet controller and a sound device at
-//! once, each behind Intel VT-d in a domain of its own (ADR-0435). This is how
+//! WolfDesktop with a USB controller (ADR-0468), a disk, an Ethernet
+//! controller and a sound device at once, each behind Intel VT-d in a domain of its own (ADR-0435). This is how
 //! a normal boot ends (ADR-0467). A machine that is not one of those the
 //! drivers were tried on, or has no such unit, keeps every device as the
 //! firmware left it.
@@ -53,7 +53,7 @@ use crate::vtd_unit::{
     table_page,
 };
 use crate::{ahci_iommu_smoke as ahci, e1000e_smoke as nic, nvme_iommu_smoke as nvme};
-use crate::{desktop_session, pmm, serial, wolffs};
+use crate::{desktop_session, pmm, serial, usb_host, wolffs};
 use crate::wolfaudio_hda_smoke::translated as hda;
 
 pub(crate) const TAG: &str = "DEVICES";
@@ -65,7 +65,7 @@ const IOMMU_SLOT: u64 = 0x0000_4000_0058_0000;
 const IOVA_BASE: u64 = 0x0000_0040_0000_0000;
 const IOVA_STEP: u64 = 1 << 30;
 /// Devices attached at once.
-const SLOTS: usize = 3;
+const SLOTS: usize = 4;
 
 /// What firmware says of the unit and the functions behind it, recorded on
 /// the boot CPU during ACPI discovery and read there once.
@@ -74,7 +74,8 @@ struct Firmware {
     endpoints: [Option<TranslatedEndpoint>; KINDS.len()],
 }
 static mut FIRMWARE: Firmware = Firmware { unit: Err("no_single_remapping_unit"), endpoints: [None; KINDS.len()] };
-const KINDS: [(&str, u32); 4] = [
+const KINDS: [(&str, u32); 5] = [
+    (Usb::NAME, Usb::CLASS),
     (Nvme::NAME, Nvme::CLASS),
     (Ahci::NAME, Ahci::CLASS),
     (Ethernet::NAME, Ethernet::CLASS),
@@ -108,6 +109,16 @@ pub(crate) fn attached() -> bool {
     ATTACHED.load(Ordering::Relaxed) != 0
 }
 static ATTACHED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether this function is one of them.
+pub(crate) fn in_use(function: (u8, u8, u8)) -> bool {
+    let attached = &FUNCTIONS[..ATTACHED.load(Ordering::Relaxed)];
+    attached.iter().any(|one| one.load(Ordering::Relaxed) == number(function))
+}
+static FUNCTIONS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+const fn number((bus, device, function): (u8, u8, u8)) -> usize {
+    (bus as usize) << 8 | (device as usize) << 3 | function as usize
+}
 
 /// ACPI discovery: for each device there is a driver for, the endpoint
 /// `resolve` finds the unit translates.
@@ -194,6 +205,7 @@ macro_rules! driver {
         }
     };
 }
+driver!(Usb, usb_host);
 driver!(Nvme, nvme);
 driver!(Ahci, ahci);
 driver!(Ethernet, nic);
@@ -432,6 +444,7 @@ impl Host<'_, '_, '_, '_> {
             ));
             let outside = self.neighbour.replace(Some(mapped.iova(D::REVOKED)));
             self.attached.set(slot + 1);
+            FUNCTIONS[slot].store(number((function.bus, function.device, function.function)), Ordering::Relaxed);
             ATTACHED.store(slot + 1, Ordering::Relaxed);
             let (register, on) = D::COMMAND;
             config_write_u16(function, register, command | on);
@@ -549,7 +562,26 @@ impl Host<'_, '_, '_, '_> {
         }
     }
 
-    /// `desktop` with the NVMe disk or, without one, the SATA disk.
+    /// `desktop` with what is plugged into the USB controller.
+    fn with_usb(&self, desktop: impl FnOnce()) {
+        let mut desktop = Some(desktop);
+        if self.endpoint(Usb::NAME).is_some() {
+            let outcome = self.attach::<Usb, { usb_host::FRAMES }>(|frames, probes| {
+                let run = || {
+                    desktop.take().ok_or("desktop_over")?();
+                    Ok(())
+                };
+                usb_host::serve(frames, run, |io| probes(&mut |target| io.read(target)))
+            });
+            self.said(Usb::NAME, outcome);
+        }
+        if let Some(desktop) = desktop {
+            desktop();
+        }
+    }
+
+    /// `desktop` with the NVMe disk or, without one, the SATA disk or, without
+    /// that, the USB disk.
     fn with_disk(&self, desktop: impl FnOnce(Option<&'static mut dyn wolffs::Disk>) -> Outcome) {
         let mut desktop = Some(desktop);
         let mut enabled = false;
@@ -576,6 +608,10 @@ impl Host<'_, '_, '_, '_> {
                 Ok(())
             });
             self.said(Ahci::NAME, outcome);
+        }
+        if desktop.is_some() && let Some(mut stick) = usb_host::stick() {
+            let outcome = desktop_disk::run("usb", &mut stick, |disk| desktop.take().ok_or("desktop_over")?(Some(disk)));
+            self.said("usb_disk", outcome);
         }
         if let Some(desktop) = desktop {
             self.said("desktop", desktop(None));
@@ -791,12 +827,14 @@ fn with_unit(
             "WOLFOS_DEVICES_BEGIN unit={:#x} version={version:#x} cap={cap:#x} ecap={ecap:#x} mgaw={} fault_records={record_count} bus_masters_stopped={stopped} attached=0 te=1 ir=1\n",
             declared.register_base, caps.maximum_guest_address_width,
         ));
-        host.with_disk(|disk| {
-            host.with_network(|link| {
-                host.with_sound(|device| desktop_session::run_prepared(device, link, disk));
+        host.with_usb(|| {
+            host.with_disk(|disk| {
+                host.with_network(|link| {
+                    host.with_sound(|device| desktop_session::run_prepared(device, link, disk));
+                    Ok(())
+                });
                 Ok(())
             });
-            Ok(())
         });
     }
     let (served, stuck) = (host.served.get(), host.stuck.get());

@@ -1,0 +1,1367 @@
+//! The desktop's USB host (ADR-0468): keyboards, mice, tablets and one disk on
+//! the xHCI controller's ports or behind USB 2 hubs, which may come and go at any time.
+//!
+//! Everything is polled from the desktop's own loop; no interrupt is used. A
+//! port's device is given time to settle, reset if it needs that, addressed,
+//! read and configured. One that fails is reset and tried again twice and
+//! then left alone until it is unplugged; the others go on. A controller that
+//! stops answering is reset with all its devices, a few times at most, and
+//! then left stopped: the desktop runs on without it.
+//!
+//! The controller reaches only this module's frames, through the remapping
+//! unit (ADR-0200). What a device says is parsed by `xhci_device`,
+//! `hid_report` and `usb_storage`, which refuse what does not fit.
+//!
+//! Not here: SuperSpeed hubs, more than a device's first interface,
+//! isochronous devices.
+
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
+
+use wolfos_model::usb_input::{self, Queue, Repeat};
+
+use crate::desktop_disk::{BLOCK, Drive, Failure};
+use crate::hid_report::{self, PointerLayout};
+use crate::pci::PciAddress;
+use crate::usb_boot_hid::{BootDiff, Outcome};
+use crate::usb_storage::{self as storage, Data, Status};
+use crate::xhci_device::{self as device, ConfigSummary, DeviceError, TransferRing};
+use crate::xhci_layout::{self as layout, Capabilities, CommandRing, Event, EventRing, PAGE_BYTES, Trb};
+use crate::xhci_regs::{
+    self as registers, DOORBELL_SLOT, REGISTER_SLOT, RUNTIME_SLOT, Regs, WINDOW, page_of, stop_and_reset, wait,
+};
+use crate::serial;
+
+pub(crate) use crate::xhci_regs::{COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, PCI_COMMAND};
+pub(crate) const NAME: &str = "xhci";
+pub(crate) const CLASS: u32 = registers::XHCI_CLASS;
+
+/// Devices at once, hubs among them, and root ports looked at.
+const DEVICES: usize = 8;
+const PORTS: usize = 16;
+/// Hubs at once and the ports of each, which come after the root ports.
+const HUBS: usize = 3;
+const HUB_PORTS: usize = 8;
+const SPOTS: usize = PORTS + HUBS * HUB_PORTS;
+
+/// Frame roles: the controller's own, a shared input context, each device's,
+/// the disk's, and the two the refusals aim at.
+const DCBAA: usize = 0;
+const COMMANDS: usize = 1;
+const EVENTS: usize = 2;
+const ERST: usize = 3;
+const INPUT: usize = 4;
+const FIRST_DEVICE: usize = 5;
+const DEVICE_FRAMES: usize = 4;
+/// Of a device: its context, endpoint 0's ring, its interrupt endpoint's
+/// ring, and what it sends: control data, then reports at `REPORT_AT`.
+const OUTPUT: usize = 0;
+const CONTROL: usize = 1;
+const REPORTS: usize = 2;
+const HEARD: usize = 3;
+const FIRST_DISK: usize = FIRST_DEVICE + DEVICES * DEVICE_FRAMES;
+const BULK_IN: usize = FIRST_DISK;
+const BULK_OUT: usize = FIRST_DISK + 1;
+/// What goes to the disk and what comes from it: a wrapper, then the block.
+const TO_DISK: usize = FIRST_DISK + 2;
+const FROM_DISK: usize = FIRST_DISK + 3;
+pub(crate) const READ_TARGET: usize = FIRST_DISK + 4;
+pub(crate) const REVOKED: usize = FIRST_DISK + 5;
+pub(crate) const FRAMES: usize = FIRST_DISK + 6;
+
+pub(crate) type Frames = registers::Frames<FRAMES>;
+
+const fn role(index: usize, frame: usize) -> usize {
+    FIRST_DEVICE + index * DEVICE_FRAMES + frame
+}
+
+/// Least access each frame role needs: (device reads, device writes).
+pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
+    const READ: (bool, bool) = (true, false);
+    const WRITE: (bool, bool) = (false, true);
+    let mut access = [READ; FRAMES];
+    access[EVENTS] = WRITE;
+    let mut index = 0;
+    while index < DEVICES {
+        access[role(index, OUTPUT)] = (true, true);
+        access[role(index, HEARD)] = WRITE;
+        index += 1;
+    }
+    access[FROM_DISK] = WRITE;
+    access[READ_TARGET] = WRITE;
+    access[REVOKED] = WRITE;
+    access
+};
+
+const REPORT_AT: usize = 2048;
+const REPORT_BYTES: u16 = 64;
+const DATA_AT: usize = 512;
+const COMMAND_ENTRIES: u16 = 32;
+const EVENT_ENTRIES: u16 = 256;
+const RING_ENTRIES: u16 = (PAGE_BYTES / 16) as u16;
+const REPORT_ENTRIES: u16 = 16;
+/// The largest configuration and report descriptor read whole.
+const DESCRIPTOR_BYTES: u16 = REPORT_AT as u16;
+
+/// Milliseconds: for a device's contacts to settle (USB 2.0, 7.1.7.3), for a
+/// port to finish its reset, for one transfer or command, and for a disk's
+/// command, which may have to start a motor.
+const SETTLE: u64 = 100;
+const RESET: u64 = 500;
+const TRANSFER: u64 = 500;
+const DISK: u64 = 5000;
+/// How long the desktop waits at its start for what is plugged in.
+const FIRST_LOOK: u64 = 1500;
+/// Tries for one device, and for the controller.
+const TRIES: u8 = 3;
+const RESTARTS: u8 = 3;
+/// Clock reads without the controller's clock moving that say it stopped.
+const FROZEN: u32 = 2_000_000;
+
+type Done<T> = Result<T, Why>;
+
+/// Whose fault it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// The device's: the others go on.
+    Device(&'static str),
+    /// The controller's: nothing more may be asked of it before a reset.
+    Controller(&'static str),
+}
+
+impl From<DeviceError> for Why {
+    fn from(error: DeviceError) -> Self {
+        Self::Device(error.reason())
+    }
+}
+
+impl From<layout::LayoutError> for Why {
+    fn from(error: layout::LayoutError) -> Self {
+        Self::Controller(error.reason())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Port {
+    Empty,
+    /// A hub's port that was given power, which is good only then.
+    Dark { until: u64 },
+    /// Something is there; it is looked at when its contacts have settled.
+    Settling { until: u64, tries: u8 },
+    Resetting { until: u64, tries: u8 },
+    InUse { device: usize, tries: u8 },
+    /// Failed too often, or nothing here can use it.
+    LeftAlone,
+}
+
+enum Kind {
+    Keyboard { diff: BootDiff, repeat: Repeat },
+    Pointer { layout: PointerLayout, buttons: u8 },
+    Hub { number: usize },
+    Disk { blocks: u64, input: Pipe, output: Pipe, tag: u32 },
+}
+
+impl Kind {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Keyboard { .. } => "keyboard",
+            Self::Pointer { layout, .. } if layout.absolute => "tablet",
+            Self::Pointer { .. } => "mouse",
+            Self::Hub { .. } => "hub",
+            Self::Disk { .. } => "disk",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pipe {
+    dci: u8,
+    role: usize,
+    ring: TransferRing,
+}
+
+struct Device {
+    way: Way,
+    slot: u8,
+    control: TransferRing,
+    /// The interrupt endpoint, and the transfer waiting on it.
+    reports: Option<(Pipe, u16)>,
+    waiting: u64,
+    kind: Option<Kind>,
+}
+
+/// Where a device is: the port it is in, and how the controller gets there.
+#[derive(Clone, Copy)]
+struct Way {
+    spot: usize,
+    root: u8,
+    /// The ports of the hubs on the way (xHCI 8.9).
+    route: u32,
+    speed: u32,
+    /// The high-speed hub, by its slot and port, that translates for a slower
+    /// device.
+    translator: Option<(u8, u8)>,
+}
+
+impl Way {
+    /// These in an input context's slot context.
+    fn mark(&self, context: &mut [u32]) -> Done<()> {
+        device::route_context(context, self.route)?;
+        if let Some(translator) = self.translator {
+            device::translator_context(context, translator)?;
+        }
+        Ok(())
+    }
+}
+
+/// `10` for a root port, `10.2` for port 2 of the hub in it.
+impl core::fmt::Display for Way {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.root)?;
+        let mut route = self.route;
+        while route != 0 {
+            write!(f, ".{}", route & 0xf)?;
+            route >>= 4;
+        }
+        Ok(())
+    }
+}
+
+/// What a port says of itself now.
+struct Now {
+    connected: bool,
+    enabled: bool,
+    resetting: bool,
+    /// Something was unplugged or plugged in since it was last asked.
+    swapped: bool,
+    speed: u32,
+}
+
+/// What the desktop is told in all, for its log.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    plugged: u32,
+    unplugged: u32,
+    refused: u32,
+    reports: u64,
+    restarts: u8,
+}
+
+pub(crate) struct Host<'a> {
+    regs: Regs,
+    caps: Capabilities,
+    map: layout::PortMap,
+    frames: &'a Frames,
+    commands: CommandRing,
+    events: EventRing,
+    spots: [Port; SPOTS],
+    devices: [Option<Device>; DEVICES],
+    /// Ports to look at again, a bit each.
+    look: u64,
+    /// Microframes since the start, and the controller's count when last read.
+    clock: u64,
+    counted: u16,
+    frozen: u32,
+    input: Queue,
+    counts: Counts,
+    /// Why it was given up.
+    stopped: Option<&'static str>,
+}
+
+fn opened() -> Result<(Regs, Capabilities), &'static str> {
+    let caps = layout::decode_capabilities(core::array::from_fn(|index| Regs::cap(4 * index)), WINDOW)
+        .map_err(|error| error.reason())?;
+    let runtime = caps.runtime + layout::RT_INTERRUPTER0;
+    if caps.port_register(caps.ports) + layout::PORT_STRIDE > PAGE_BYTES
+        || page_of(caps.runtime) != PAGE_BYTES as u64
+        || page_of(runtime + layout::INTERRUPTER_BYTES - 1) != PAGE_BYTES as u64
+        || page_of(caps.doorbell) != 2 * PAGE_BYTES as u64
+        || page_of(caps.doorbell + 4 * DEVICES) != 2 * PAGE_BYTES as u64
+    {
+        return Err("registers_on_unmapped_pages");
+    }
+    if caps.context_bytes != device::CONTEXT_BYTES {
+        return Err("64_byte_contexts_unsupported");
+    }
+    if usize::from(caps.ports) > PORTS || usize::from(caps.slots) < DEVICES {
+        return Err("ports_or_slots_unsupported");
+    }
+    Ok((Regs { cap_length: caps.cap_length, runtime: caps.runtime, doorbell: caps.doorbell }, caps))
+}
+
+/// BAR0's register, runtime and doorbell pages, by (slot, physical address),
+/// where QEMU's qemu-xhci has them; `opened` checks that it does.
+pub(crate) fn register_pages(config: &[u8; 256]) -> Result<([(u64, u64); 4], usize), &'static str> {
+    let dword = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
+    let low = dword(0x10);
+    if low & 0x7 != 0b100 {
+        return Err("bar0_not_64bit_memory");
+    }
+    let page = PAGE_BYTES as u64;
+    let bar0 = u64::from(low & !0xf) | u64::from(dword(0x14)) << 32;
+    if bar0 == 0 || bar0 % page != 0 {
+        return Err("bar0_not_assigned");
+    }
+    Ok(([(REGISTER_SLOT, bar0), (RUNTIME_SLOT, bar0 + page), (DOORBELL_SLOT, bar0 + 2 * page), (0, 0)], 3))
+}
+
+pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
+    registers::quiesce(function, original_command, opened().ok().map(|(regs, _)| regs))
+}
+
+impl<'a> Host<'a> {
+    fn new(frames: &'a Frames) -> Result<Self, &'static str> {
+        let (regs, caps) = opened()?;
+        let error = |error: layout::LayoutError| error.reason();
+        caps.require_no_scratchpad().map_err(error)?;
+        let map = layout::walk_protocols(caps.xecp, PAGE_BYTES, caps.ports, Regs::cap).map_err(error)?;
+        if !map.covers(caps.ports) {
+            return Err("ports_without_protocol");
+        }
+        // Firmware that has the controller gives it up first.
+        if let Some(at) = map.legacy_support {
+            Regs::cap_write(at, Regs::cap(at) | layout::LEGSUP_OS_OWNED);
+            if !wait(|| Regs::cap(at) & layout::LEGSUP_BIOS_OWNED == 0) {
+                return Err("bios_handoff_timeout");
+            }
+        }
+        Ok(Self {
+            regs,
+            caps,
+            map,
+            frames,
+            commands: CommandRing::new(COMMAND_ENTRIES).map_err(error)?,
+            events: EventRing::new(caps.reachable(frames.dma[EVENTS]).map_err(error)?, EVENT_ENTRIES).map_err(error)?,
+            spots: [Port::Empty; SPOTS],
+            devices: [const { None }; DEVICES],
+            look: 0,
+            clock: 0,
+            counted: 0,
+            frozen: 0,
+            input: Queue::new(),
+            counts: Counts::default(),
+            stopped: None,
+        })
+    }
+
+    /// Reset the controller and start it with empty rings. Every device is
+    /// new to it afterwards.
+    fn start(&mut self) -> Result<(), &'static str> {
+        let error = |error: layout::LayoutError| error.reason();
+        let (regs, caps, frames) = (self.regs, self.caps, self.frames);
+        stop_and_reset(regs)?;
+        if regs.op(layout::OP_PAGESIZE) & 1 == 0 {
+            return Err("4k_pages_unsupported");
+        }
+        // Halted: nothing of the last session may be read as a TRB.
+        for role in 0..READ_TARGET {
+            frames.page(role).fill(0);
+        }
+        fence(Ordering::SeqCst);
+        regs.op_write(layout::OP_CONFIG, layout::max_slots_enabled(caps.slots, DEVICES as u8));
+        regs.op_write64(
+            layout::OP_DCBAAP,
+            layout::dcbaap(caps.reachable(frames.dma[DCBAA]).map_err(error)?).map_err(error)?,
+        );
+        self.commands = CommandRing::new(COMMAND_ENTRIES).map_err(error)?;
+        let commands = caps.reachable(frames.dma[COMMANDS]).map_err(error)?;
+        regs.op_write64(layout::OP_CRCR, layout::crcr(commands, self.commands.cycle).map_err(error)?);
+        let events = caps.reachable(frames.dma[EVENTS]).map_err(error)?;
+        self.events = EventRing::new(events, EVENT_ENTRIES).map_err(error)?;
+        frames.write_u32s(ERST, &layout::erst_entry(events, EVENT_ENTRIES).map_err(error)?);
+        fence(Ordering::SeqCst);
+        // Interrupter 0, polled; ERSTBA last, as the specification orders it.
+        regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
+        regs.ir_write(layout::IR_ERSTSZ, 1);
+        regs.ir_write64(layout::IR_ERDP, self.events.erdp());
+        regs.ir_write64(layout::IR_ERSTBA, caps.reachable(frames.dma[ERST]).map_err(error)?);
+        regs.op_write(layout::OP_USBCMD, layout::USBCMD_RS);
+        if !wait(|| regs.usbsts() & layout::USBSTS_HCH == 0) {
+            return Err("run_timeout");
+        }
+        self.counted = regs.mfindex();
+        self.frozen = 0;
+        self.look = (1 << caps.ports) - 1;
+        Ok(())
+    }
+
+    /// Milliseconds since the start by the controller's own count of
+    /// microframes, which goes round every two seconds.
+    fn now(&mut self) -> u64 {
+        let count = self.regs.mfindex();
+        let passed = count.wrapping_sub(self.counted) & 0x3fff;
+        self.frozen = if passed == 0 { self.frozen.saturating_add(1) } else { 0 };
+        self.counted = count;
+        self.clock += u64::from(passed);
+        self.clock / 8
+    }
+
+    /// The next event, if there is one, its entry handed back.
+    fn event(&mut self) -> Option<Trb> {
+        let trb = self.frames.read_trb(EVENTS, self.events.dequeue);
+        if !self.events.is_new(&trb) {
+            return None;
+        }
+        let at = self.events.consume();
+        self.regs.ir_write64(layout::IR_ERDP, at);
+        Some(trb)
+    }
+
+    /// Whether the controller itself is in trouble.
+    fn healthy(&self) -> Done<()> {
+        let status = self.regs.usbsts();
+        if status & (layout::USBSTS_HSE | layout::USBSTS_HCE | layout::USBSTS_HCH) != 0 {
+            return Err(Why::Controller("controller_error_status"));
+        }
+        if self.frozen > FROZEN {
+            return Err(Why::Controller("controller_clock_stopped"));
+        }
+        Ok(())
+    }
+
+    /// Wait up to `limit` ms for the event `wanted` picks; every other one is
+    /// dealt with on the way. None when it does not come.
+    fn wait_for<T>(&mut self, limit: u64, wanted: impl Fn(&Trb) -> Option<T>) -> Done<Option<T>> {
+        let until = self.now() + limit;
+        loop {
+            while let Some(trb) = self.event() {
+                if let Some(found) = wanted(&trb) {
+                    fence(Ordering::Acquire);
+                    return Ok(Some(found));
+                }
+                self.take(&trb);
+            }
+            self.healthy()?;
+            if self.now() >= until {
+                return Ok(None);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// One command, done: its completion code and slot.
+    fn command(&mut self, build: impl FnOnce(bool) -> Result<[u32; 4], Why>) -> Done<(u8, u8)> {
+        let placement = self.commands.place();
+        if let Some((index, cycle)) = placement.link {
+            self.frames.write_trb(COMMANDS, index, layout::link(self.frames.dma[COMMANDS], cycle)?);
+        }
+        self.frames.write_words(COMMANDS, placement.index, build(placement.cycle)?);
+        self.regs.ring_command_doorbell();
+        let address = self.frames.trb_address(COMMANDS, placement.index);
+        self.wait_for(TRANSFER, |trb| match layout::parse_event(trb) {
+            Event::CommandCompletion { command, code, slot } if command == address => Some((code, slot)),
+            _ => None,
+        })?
+        .ok_or(Why::Controller("command_timeout"))
+    }
+
+    fn succeed(&mut self, what: &'static str, build: impl FnOnce(bool) -> Result<[u32; 4], Why>) -> Done<u8> {
+        match self.command(build)? {
+            (layout::CC_SUCCESS, slot) => Ok(slot),
+            _ => Err(Why::Device(what)),
+        }
+    }
+
+    /// The event ending the transfer whose last TRB is at `trb`, or one of
+    /// that endpoint's that says it failed.
+    fn transferred(&mut self, slot: u8, dci: u8, trb: u64, limit: u64) -> Done<device::TransferEvent> {
+        self.wait_for(limit, |event| {
+            device::parse_transfer_event(event.words())
+                .filter(|event| event.slot == slot && event.endpoint == dci)
+                .filter(|event| event.trb == trb || !matches!(event.code, device::CC_SUCCESS | device::CC_SHORT_PACKET))
+        })?
+        .ok_or(Why::Device("transfer_timeout"))
+    }
+
+    /// One control request on endpoint 0 of device `index`, what it answers
+    /// going to `to`; the completion code. The endpoint goes on whatever
+    /// that is: a device may refuse a request and take the next.
+    fn request(&mut self, index: usize, packet: device::SetupPacket, to: u64) -> Done<u8> {
+        let ring_role = role(index, CONTROL);
+        let base = self.caps.reachable(self.frames.dma[ring_role])?;
+        let reads = packet.length > 0;
+        if reads != packet.device_to_host() {
+            return Err(Why::Device("unsupported_control_transfer"));
+        }
+        let Some(one) = self.devices[index].as_mut() else { return Err(Why::Device("gone")) };
+        let slot = one.slot;
+        let mut status = 0;
+        for stage in 0..3 {
+            if stage == 1 && !reads {
+                continue;
+            }
+            let (at, link) = one.control.next_wrapping()?;
+            let cycle = one.control.cycle;
+            self.frames.write_words(ring_role, at, match stage {
+                0 => device::setup_stage(&packet, cycle),
+                1 => device::data_stage(to, packet.length, true, cycle)?,
+                _ => device::status_stage(reads.then_some(true), cycle),
+            });
+            if let Some((at, cycle)) = link {
+                self.frames.write_trb(ring_role, at, layout::link(base, cycle)?);
+            }
+            status = self.frames.trb_address(ring_role, at);
+        }
+        self.regs.ring_doorbell(slot, device::EP0_DCI);
+        let done = self.transferred(slot, device::EP0_DCI, status, TRANSFER);
+        if !matches!(done, Ok(event) if event.trb == status) && !matches!(done, Err(Why::Controller(_))) {
+            self.resume_control(index)?;
+        }
+        Ok(done?.code)
+    }
+
+    /// Endpoint 0 is halted, or waits for a transfer the controller gave up:
+    /// it goes on after it.
+    fn resume_control(&mut self, index: usize) -> Done<()> {
+        let Some(one) = &self.devices[index] else { return Err(Why::Device("gone")) };
+        let (slot, cycle) = (one.slot, one.control.cycle);
+        let next = self.frames.trb_address(role(index, CONTROL), one.control.enqueue);
+        fence(Ordering::Acquire);
+        let state = device::endpoint_state(self.frames.read_u32(role(index, OUTPUT), device::CONTEXT_BYTES / 4));
+        self.succeed("endpoint0_not_recovered", |c| {
+            Ok(if state == device::EP_STATE_RUNNING {
+                device::stop_endpoint(slot, device::EP0_DCI, c)?
+            } else {
+                device::reset_endpoint(slot, device::EP0_DCI, c)?
+            })
+        })?;
+        self.succeed("endpoint0_not_recovered", |c| Ok(device::set_dequeue(slot, device::EP0_DCI, next, cycle, c)?))?;
+        Ok(())
+    }
+
+    fn tell(&mut self, index: usize, packet: device::SetupPacket) -> Done<()> {
+        match self.request(index, packet, 0)? {
+            device::CC_SUCCESS => Ok(()),
+            _ => Err(Why::Device("request_refused")),
+        }
+    }
+
+    fn ask(&mut self, index: usize, packet: device::SetupPacket) -> Done<&'a [u8]> {
+        let heard = role(index, HEARD);
+        if packet.length > DESCRIPTOR_BYTES {
+            return Err(Why::Device("descriptor_too_long"));
+        }
+        self.frames.page(heard)[..REPORT_AT].fill(0);
+        let to = self.caps.reachable(self.frames.dma[heard])?;
+        match self.request(index, packet, to)? {
+            device::CC_SUCCESS => Ok(&self.frames.page(heard)[..usize::from(packet.length)]),
+            device::CC_SHORT_PACKET => Err(Why::Device("short_descriptor")),
+            _ => Err(Why::Device("request_refused")),
+        }
+    }
+
+    /// The device on `port`, new in `index`: addressed, read and set up.
+    fn introduce(&mut self, index: usize, way: Way) -> Done<()> {
+        let speed = way.speed;
+        // The slot these frames had is gone: no old TRB may be taken as new.
+        for frame in 0..DEVICE_FRAMES {
+            self.frames.page(role(index, frame)).fill(0);
+        }
+        fence(Ordering::SeqCst);
+        let slot = self.succeed("enable_slot_failed", |cycle| Ok(layout::enable_slot(cycle).words()))?;
+        if slot == 0 || usize::from(slot) > DEVICES {
+            return Err(Why::Controller("slot_out_of_range"));
+        }
+        self.devices[index] =
+            Some(Device { way, slot, control: TransferRing::new(RING_ENTRIES), reports: None, waiting: 0, kind: None });
+        let output = self.caps.reachable(self.frames.dma[role(index, OUTPUT)])?;
+        self.frames.write_u64(DCBAA, 8 * usize::from(slot), output);
+        let ring = self.caps.reachable(self.frames.dma[role(index, CONTROL)])?;
+        let mut context = device::input_context(way.root, speed, ring, true)?;
+        way.mark(&mut context)?;
+        let input = self.context(&context)?;
+        self.succeed("address_device_failed", |cycle| Ok(device::address_device(input, slot, false, cycle)?))?;
+
+        let prefix = self.ask(index, device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, 8))?;
+        let max_packet0 = device::max_packet0_from_prefix(prefix)?;
+        if device::ep0_packet_bytes(speed, max_packet0)? != device::default_max_packet0(speed)? {
+            let input = self.context(&device::evaluate_ep0_input(max_packet0)?)?;
+            self.succeed("evaluate_context_failed", |cycle| Ok(device::evaluate_context(input, slot, cycle)?))?;
+        }
+        let whole = self.ask(index, device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, device::DEVICE_DESCRIPTOR_BYTES))?;
+        let about = device::parse_device_descriptor(whole)?;
+        let header =
+            self.ask(index, device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, device::CONFIG_HEADER_BYTES))?;
+        let total = device::config_total_length(header)?;
+        let whole = self.ask(index, device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, total))?;
+        let config = device::parse_configuration(whole)?;
+        let kind = match (config.interface_class, config.interface_subclass, config.interface_protocol) {
+            (device::HID_CLASS, ..) => self.set_up_hid(index, &config)?,
+            (device::HUB_CLASS, ..) if speed != layout::SPEED_SUPER => self.set_up_hub(index, &config)?,
+            (device::MASS_STORAGE_CLASS, device::MASS_STORAGE_SCSI, device::MASS_STORAGE_BOT) => {
+                let pair = device::bulk_pair(whole)?;
+                self.set_up_disk(index, &config, pair)?
+            }
+            _ => return Err(Why::Device(NO_DRIVER)),
+        };
+        serial::write_fmt(format_args!(
+            "WOLFOS_USB_PLUGGED port={way} slot={slot} speed={} id={:04x}:{:04x} kind={}\n",
+            layout::speed_name(speed), about.vendor, about.product, kind.name(),
+        ));
+        self.counts.plugged += 1;
+        if let Some(device) = &mut self.devices[index] {
+            device.kind = Some(kind);
+        }
+        self.listen(index)
+    }
+
+    fn context(&self, words: &[u32]) -> Done<u64> {
+        self.frames.write_u32s(INPUT, words);
+        fence(Ordering::SeqCst);
+        Ok(self.caps.reachable(self.frames.dma[INPUT])?)
+    }
+
+    fn slot(&self, index: usize) -> Done<(u8, Way)> {
+        self.devices[index].as_ref().map(|device| (device.slot, device.way)).ok_or(Why::Device("gone"))
+    }
+
+    /// The one interrupt endpoint of `config` in use, for reports of `length`
+    /// bytes; `hub` has that many ports.
+    fn set_up_reports(&mut self, index: usize, config: &ConfigSummary, length: u16, hub: Option<u8>) -> Done<()> {
+        let (slot, way) = self.slot(index)?;
+        if config.endpoint_address & 0x80 == 0 || !(1..=REPORT_BYTES).contains(&length) {
+            return Err(Why::Device("report_endpoint_unsupported"));
+        }
+        let ring = self.caps.reachable(self.frames.dma[role(index, REPORTS)])?;
+        let (mut context, dci) = device::configure_interrupt_input(way.root, way.speed, config, ring, true)?;
+        way.mark(&mut context)?;
+        if let Some(ports) = hub {
+            device::hub_context(&mut context, ports)?;
+        }
+        let input = self.context(&context)?;
+        self.succeed("configure_endpoint_failed", |cycle| Ok(device::configure_endpoint(input, slot, cycle)?))?;
+        self.tell(index, device::set_configuration(config.value))?;
+        if let Some(device) = &mut self.devices[index] {
+            let pipe = Pipe { dci, role: role(index, REPORTS), ring: TransferRing::new(REPORT_ENTRIES) };
+            device.reports = Some((pipe, length));
+        }
+        Ok(())
+    }
+
+    /// A USB 2 hub (USB 2.0, 11.24): its ports get power and are followed
+    /// like the controller's own.
+    fn set_up_hub(&mut self, index: usize, config: &ConfigSummary) -> Done<Kind> {
+        let taken = |number| {
+            self.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Hub { number: one }) if one == number))
+        };
+        let number = (0..HUBS).find(|&number| !taken(number)).ok_or(Why::Device("too_many_hubs"))?;
+        let hub = device::parse_hub_descriptor(self.ask(index, device::get_hub_descriptor())?)?;
+        if usize::from(hub.ports) > HUB_PORTS {
+            return Err(Why::Device("hub_has_too_many_ports"));
+        }
+        self.set_up_reports(index, config, (u16::from(hub.ports) + 1).div_ceil(8), Some(hub.ports))?;
+        for port in 1..=hub.ports {
+            self.tell(index, device::hub_port_feature(true, device::PORT_POWER, port))?;
+        }
+        let until = self.now() + u64::from(hub.power_on_ms);
+        for port in 0..usize::from(hub.ports) {
+            self.spots[PORTS + number * HUB_PORTS + port] = Port::Dark { until };
+        }
+        Ok(Kind::Hub { number })
+    }
+
+    fn set_up_hid(&mut self, index: usize, config: &ConfigSummary) -> Done<Kind> {
+        self.set_up_reports(index, config, config.endpoint_max_packet, None)?;
+        let interface = config.interface_number;
+        let bytes = self.ask(index, device::get_report_descriptor(interface, config.report_descriptor_length))?;
+        let parsed = hid_report::parse(bytes).map_err(|error| Why::Device(error.reason()))?;
+        let kind = if (config.interface_subclass, config.interface_protocol)
+            == (device::HID_SUBCLASS_BOOT, device::HID_PROTOCOL_KEYBOARD)
+        {
+            if usize::from(config.endpoint_max_packet) < device::BOOT_KEYBOARD_REPORT_BYTES {
+                return Err(Why::Device("boot_keyboard_endpoint_too_small"));
+            }
+            // The boot protocol is the same on every keyboard, whatever its
+            // own reports are like.
+            self.tell(index, device::hid_set_protocol(interface, true))?;
+            Kind::Keyboard { diff: BootDiff::new(), repeat: Repeat::new() }
+        } else {
+            let layout = hid_report::pointer_layout(&parsed).ok_or(Why::Device(NO_DRIVER))?;
+            Kind::Pointer { layout, buttons: 0 }
+        };
+        // Reports only when something changed. A device may refuse it: a
+        // mouse need not know the request (HID 1.11, 7.2.4).
+        let _ = self.request(index, device::hid_set_idle(interface, 0), 0)?;
+        Ok(kind)
+    }
+
+    /// Put one transfer of `length` bytes on a ring that wraps.
+    fn queue(&self, slot: u8, pipe: &mut Pipe, buffer: u64, length: u16) -> Done<u64> {
+        let base = self.caps.reachable(self.frames.dma[pipe.role])?;
+        let (at, link) = pipe.ring.next_wrapping()?;
+        self.frames.write_words(pipe.role, at, device::normal_trb(buffer, length, pipe.ring.cycle)?);
+        if let Some((link_at, cycle)) = link {
+            self.frames.write_trb(pipe.role, link_at, layout::link(base, cycle)?);
+        }
+        self.regs.ring_doorbell(slot, pipe.dci);
+        Ok(self.frames.trb_address(pipe.role, at))
+    }
+
+    /// Wait for the device's next report.
+    fn listen(&mut self, index: usize) -> Done<()> {
+        let to = self.caps.reachable(self.frames.dma[role(index, HEARD)])? + REPORT_AT as u64;
+        let Some((slot, (mut pipe, length))) =
+            self.devices[index].as_ref().and_then(|device| Some((device.slot, device.reports?)))
+        else {
+            return Ok(());
+        };
+        let waiting = self.queue(slot, &mut pipe, to, length)?;
+        if let Some(device) = &mut self.devices[index] {
+            (device.waiting, device.reports) = (waiting, Some((pipe, length)));
+        }
+        Ok(())
+    }
+
+    /// An event nobody waits for: a port that changed, or a report. One of a
+    /// device that is gone means nothing any more.
+    fn take(&mut self, trb: &Trb) {
+        if let Event::PortStatusChange { port, .. } = layout::parse_event(trb) {
+            if (1..=self.caps.ports).contains(&port) {
+                self.look |= 1 << (port - 1);
+            }
+            return;
+        }
+        let Some(event) = device::parse_transfer_event(trb.words()) else { return };
+        let Some(index) = self.devices.iter().position(|device| {
+            device.as_ref().is_some_and(|device| {
+                device.slot == event.slot && device.reports.is_some_and(|(pipe, _)| pipe.dci == event.endpoint)
+            })
+        }) else {
+            return;
+        };
+        let heard = self.report(index, &event).and_then(|()| self.listen(index));
+        if let Err(Why::Device(why) | Why::Controller(why)) = heard {
+            self.trouble(index, why);
+        }
+    }
+
+    fn report(&mut self, index: usize, event: &device::TransferEvent) -> Done<()> {
+        let now = self.clock / 8;
+        let Some(device) = &mut self.devices[index] else { return Ok(()) };
+        let Some((_, length)) = device.reports else { return Ok(()) };
+        if event.trb != device.waiting {
+            return Err(Why::Device("report_out_of_order"));
+        }
+        let got = device::transferred(length, event.code, event.residual).ok_or(Why::Device("report_failed"))?;
+        fence(Ordering::Acquire);
+        let page = self.frames.page(role(index, HEARD));
+        // A copy: what the device sends next may not change what is read.
+        let mut report = [0u8; REPORT_BYTES as usize];
+        report[..usize::from(got)].copy_from_slice(&page[REPORT_AT..REPORT_AT + usize::from(got)]);
+        let report = &report[..usize::from(got)];
+        self.counts.reports += 1;
+        match &mut device.kind {
+            Some(Kind::Keyboard { diff, repeat }) => {
+                let keys = device::parse_boot_keyboard(report)?;
+                if let Outcome::Changes(changes) = diff.feed(keys.modifiers, keys.keys) {
+                    for key in changes.as_slice() {
+                        repeat.key(key.usage, key.down, now);
+                        self.input.push(usb_input::Event::Key { usage: key.usage, down: key.down });
+                    }
+                }
+            }
+            Some(Kind::Pointer { layout, buttons }) => {
+                // A report of another kind, by its ID, is not the pointer's.
+                let Some(state) = hid_report::decode_pointer(layout, report) else { return Ok(()) };
+                *buttons = state.buttons as u8 & 0x7;
+                let event = if layout.absolute {
+                    let edge = |field: &hid_report::Field, at| {
+                        usb_input::place(at, field.logical_min, field.logical_max).ok_or(Why::Device("no_range"))
+                    };
+                    usb_input::Event::Place { x: edge(&layout.x.0, state.x)?, y: edge(&layout.y.0, state.y)?, buttons: *buttons }
+                } else {
+                    usb_input::Event::Motion { dx: state.x, dy: state.y, buttons: *buttons }
+                };
+                self.input.push(event);
+            }
+            Some(Kind::Hub { number }) => {
+                // A bit for each port that changed, the first for the hub.
+                let bits = report.iter().rev().fold(0u64, |bits, &byte| bits << 8 | u64::from(byte));
+                if bits & 1 != 0 {
+                    return Err(Why::Device("hub_power_or_current_changed"));
+                }
+                self.look |= (bits >> 1 & ((1 << HUB_PORTS) - 1)) << (PORTS + *number * HUB_PORTS);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A device in use failed: its port is looked at anew.
+    fn trouble(&mut self, index: usize, why: &'static str) {
+        let Some(way) = self.devices[index].as_ref().map(|device| device.way) else { return };
+        serial::write_fmt(format_args!("WOLFOS_USB_TROUBLE port={way} reason={why}\n"));
+        // Its slot goes with the next look, never from inside a transfer.
+        if let Some(device) = &mut self.devices[index] {
+            device.reports = None;
+        }
+        self.look |= 1 << way.spot;
+        self.spots[way.spot] = match self.spots[way.spot] {
+            Port::InUse { tries, .. } if tries + 1 < TRIES => Port::Settling { until: 0, tries: tries + 1 },
+            _ => Port::LeftAlone,
+        };
+    }
+
+    /// Whatever device had the port is gone: what it held is let go.
+    fn forget(&mut self, spot: usize) -> Done<()> {
+        for index in 0..DEVICES {
+            let Some(device) = self.devices[index].take_if(|device| device.way.spot == spot) else { continue };
+            match device.kind {
+                // What is behind a hub went with it.
+                Some(Kind::Hub { number }) => {
+                    for spot in PORTS + number * HUB_PORTS..PORTS + (number + 1) * HUB_PORTS {
+                        self.emptied(spot);
+                        self.look &= !(1 << spot);
+                        self.forget(spot)?;
+                    }
+                }
+                Some(Kind::Keyboard { mut diff, .. }) => {
+                    if let Outcome::Changes(changes) = diff.feed(0, [0; crate::usb_boot_hid::BOOT_KEYS]) {
+                        for key in changes.as_slice() {
+                            self.input.push(usb_input::Event::Key { usage: key.usage, down: false });
+                        }
+                    }
+                }
+                Some(Kind::Pointer { buttons: 1.., .. }) => {
+                    self.input.push(usb_input::Event::Motion { dx: 0, dy: 0, buttons: 0 });
+                }
+                _ => {}
+            }
+            let slot = device.slot;
+            let done = self.command(|cycle| Ok(layout::disable_slot(slot, cycle)?.words()))?;
+            if done.0 != layout::CC_SUCCESS {
+                // It may still use the slot's memory: only a reset ends that.
+                return Err(Why::Controller("disable_slot_failed"));
+            }
+            self.frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
+        }
+        Ok(())
+    }
+
+    fn change(&self, port: u8, bits: u32) {
+        let value = layout::port_write(self.regs.portsc(&self.caps, port), bits);
+        self.regs.portsc_write(&self.caps, port, value);
+    }
+
+    /// The hub a port belongs to, by its device, and its number there.
+    fn hub_of(&self, spot: usize) -> Option<(usize, u8)> {
+        let own = spot.checked_sub(PORTS)?;
+        let index = self.devices.iter().position(|device| {
+            matches!(device, Some(Device { kind: Some(Kind::Hub { number }), .. }) if *number == own / HUB_PORTS)
+        })?;
+        Some((index, (own % HUB_PORTS) as u8 + 1))
+    }
+
+    /// How to get to what is in a port and runs at `speed`.
+    fn way(&self, spot: usize, speed: u32) -> Done<Way> {
+        if spot < PORTS {
+            return Ok(Way { spot, root: spot as u8 + 1, route: 0, speed, translator: None });
+        }
+        let (hub, port) = self.hub_of(spot).ok_or(Why::Device("hub_gone"))?;
+        let (slot, over) = self.slot(hub)?;
+        let translator = match (speed, over.speed) {
+            (layout::SPEED_LOW | layout::SPEED_FULL, layout::SPEED_HIGH) => Some((slot, port)),
+            _ => over.translator,
+        };
+        Ok(Way { spot, root: over.root, route: device::child_route(over.route, port)?, speed, translator })
+    }
+
+    /// Ask a port how it is; what changed is acknowledged.
+    fn ask_port(&mut self, spot: usize) -> Done<Now> {
+        if spot < PORTS {
+            let port = spot as u8 + 1;
+            let status = layout::port_status(self.regs.portsc(&self.caps, port));
+            if status.changes != 0 {
+                self.change(port, status.changes);
+            }
+            return Ok(Now {
+                connected: status.connected,
+                enabled: status.enabled && status.link_state == layout::PLS_U0,
+                resetting: status.in_reset,
+                swapped: status.changes & layout::PORTSC_CSC != 0,
+                speed: status.speed,
+            });
+        }
+        let (hub, port) = self.hub_of(spot).ok_or(Why::Device("hub_gone"))?;
+        let (status, changed) = device::parse_hub_port_status(self.ask(hub, device::hub_port_status(port))?)?;
+        // The features that clear a change follow its bit (USB 2.0, 11.24.2).
+        for bit in (0..5u16).filter(|bit| changed & 1 << bit != 0) {
+            self.tell(hub, device::hub_port_feature(false, 16 + bit, port))?;
+        }
+        Ok(Now {
+            connected: status & device::PORT_STATUS_CONNECTION != 0,
+            enabled: status & device::PORT_STATUS_ENABLE != 0,
+            resetting: status & device::PORT_STATUS_RESET != 0,
+            swapped: changed & 1 != 0,
+            speed: device::hub_port_speed(status),
+        })
+    }
+
+    fn reset_port(&mut self, spot: usize) -> Done<()> {
+        if spot < PORTS {
+            self.change(spot as u8 + 1, layout::PORTSC_PR);
+            return Ok(());
+        }
+        let (hub, port) = self.hub_of(spot).ok_or(Why::Device("hub_gone"))?;
+        self.tell(hub, device::hub_port_feature(true, device::PORT_RESET, port))
+    }
+
+    /// Nothing is in this port now.
+    fn emptied(&mut self, spot: usize) {
+        if let Port::InUse { device, .. } = core::mem::replace(&mut self.spots[spot], Port::Empty)
+            && let Some(device) = &self.devices[device]
+        {
+            serial::write_fmt(format_args!("WOLFOS_USB_UNPLUGGED port={}\n", device.way));
+            self.counts.unplugged += 1;
+        }
+    }
+
+    /// Follow one port a step further. A hub that does not answer for its
+    /// port is what failed then.
+    fn follow(&mut self, spot: usize) -> Done<()> {
+        match (self.step_port(spot), self.hub_of(spot)) {
+            (Err(Why::Device(why)), Some((hub, _))) => {
+                self.trouble(hub, why);
+                Ok(())
+            }
+            (done, _) => done,
+        }
+    }
+
+    fn step_port(&mut self, spot: usize) -> Done<()> {
+        let bit = 1 << spot;
+        let now = self.now();
+        if let Port::Dark { until } = self.spots[spot] {
+            if now < until {
+                return Ok(());
+            }
+            self.spots[spot] = Port::Empty;
+            self.look |= bit;
+        }
+        let looked = self.look & bit != 0;
+        self.look &= !bit;
+        if looked {
+            let port = self.ask_port(spot)?;
+            if !port.connected || port.swapped && self.spots[spot] != Port::Empty {
+                self.emptied(spot);
+            }
+            // What the port says now, and its own events, come first.
+            if !matches!(self.spots[spot], Port::InUse { .. }) {
+                self.forget(spot)?;
+            }
+            if port.connected && self.spots[spot] == Port::Empty {
+                self.spots[spot] = Port::Settling { until: now + SETTLE, tries: 0 };
+            }
+        }
+        match self.spots[spot] {
+            Port::Settling { until, tries } if now >= until => {
+                // USB 3 links come up by themselves; a second try resets them too.
+                if spot < PORTS && self.map.major_of(spot as u8 + 1) == Some(3) && tries == 0 {
+                    let port = self.ask_port(spot)?;
+                    if port.enabled {
+                        return self.use_port(spot, port.speed, tries);
+                    }
+                }
+                self.reset_port(spot)?;
+                self.spots[spot] = Port::Resetting { until: now + RESET, tries };
+            }
+            Port::Resetting { until, tries } => {
+                let port = self.ask_port(spot)?;
+                if port.enabled && !port.resetting {
+                    return self.use_port(spot, port.speed, tries);
+                }
+                if !port.connected {
+                    self.spots[spot] = Port::Empty;
+                } else if now >= until {
+                    let way = self.way(spot, port.speed)?;
+                    self.refused(way, tries, "port_reset_timeout");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn refused(&mut self, port: Way, tries: u8, why: &'static str) {
+        let again = tries + 1 < TRIES && why != NO_DRIVER && why != "too_many_devices";
+        serial::write_fmt(format_args!("WOLFOS_USB_REFUSED port={port} reason={why} again={}\n", u8::from(again)));
+        self.spots[port.spot] = if again {
+            Port::Settling { until: self.clock / 8 + SETTLE, tries: tries + 1 }
+        } else {
+            self.counts.refused += 1;
+            Port::LeftAlone
+        };
+    }
+
+    fn use_port(&mut self, spot: usize, speed: u32, tries: u8) -> Done<()> {
+        let way = self.way(spot, speed)?;
+        let Some(index) = self.devices.iter().position(Option::is_none) else {
+            self.refused(way, tries, "too_many_devices");
+            return Ok(());
+        };
+        self.spots[spot] = Port::InUse { device: index, tries };
+        match self.introduce(index, way) {
+            Ok(()) => Ok(()),
+            Err(Why::Device(why)) => {
+                // Unplugged meanwhile, the port's next look says so.
+                self.forget(spot)?;
+                self.refused(way, tries, why);
+                Ok(())
+            }
+            Err(why) => Err(why),
+        }
+    }
+
+    /// Everything that is due. The desktop calls it 100 times a second.
+    fn poll(&mut self) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let Err(Why::Controller(why) | Why::Device(why)) = self.step() else { return };
+        self.restart(why);
+    }
+
+    fn step(&mut self) -> Done<()> {
+        let now = self.now();
+        while let Some(trb) = self.event() {
+            self.take(&trb);
+        }
+        // Polls are far apart: a clock that stands still here has stopped.
+        self.healthy()?;
+        for device in self.devices.iter_mut().flatten() {
+            if let Some(Kind::Keyboard { repeat, .. }) = &mut device.kind
+                && let Some(usage) = repeat.due(now)
+            {
+                self.input.push(usb_input::Event::Key { usage, down: true });
+            }
+        }
+        for spot in 0..SPOTS {
+            self.follow(spot)?;
+        }
+        Ok(())
+    }
+
+    /// The controller failed: every device is forgotten, and found again
+    /// after a reset, if that helps.
+    fn restart(&mut self, why: &'static str) {
+        self.counts.restarts += 1;
+        let again = self.counts.restarts <= RESTARTS;
+        serial::write_fmt(format_args!("WOLFOS_USB_CONTROLLER_FAILED reason={why} again={}\n", u8::from(again)));
+        for device in &mut self.devices {
+            if let Some(Device { kind: Some(Kind::Keyboard { diff, .. }), .. }) = device
+                && let Outcome::Changes(changes) = diff.feed(0, [0; crate::usb_boot_hid::BOOT_KEYS])
+            {
+                for key in changes.as_slice() {
+                    self.input.push(usb_input::Event::Key { usage: key.usage, down: false });
+                }
+            }
+            *device = None;
+        }
+        self.input.push(usb_input::Event::Motion { dx: 0, dy: 0, buttons: 0 });
+        self.spots = [Port::Empty; SPOTS];
+        let started = if again { self.start() } else { Err(why) };
+        if let Err(why) = started {
+            let _ = stop_and_reset(self.regs);
+            self.stopped = Some(why);
+            serial::write_fmt(format_args!("WOLFOS_USB_STOPPED reason={why}\n"));
+        }
+    }
+
+    /// Whether some port still has a device on its way.
+    fn busy(&self) -> bool {
+        self.look != 0
+            || self
+                .spots
+                .iter()
+                .any(|port| matches!(port, Port::Dark { .. } | Port::Settling { .. } | Port::Resetting { .. }))
+    }
+
+    fn set_up_disk(
+        &mut self,
+        index: usize,
+        config: &ConfigSummary,
+        pair: (device::Bulk, device::Bulk),
+    ) -> Done<Kind> {
+        if self.disk().is_some() {
+            return Err(Why::Device("another_disk_in_use"));
+        }
+        let (slot, way) = self.slot(index)?;
+        for role in BULK_IN..=FROM_DISK {
+            self.frames.page(role).fill(0);
+        }
+        let (into, out) = (self.caps.reachable(self.frames.dma[BULK_IN])?, self.caps.reachable(self.frames.dma[BULK_OUT])?);
+        let (mut context, dci_in, dci_out) =
+            device::configure_bulk_input(way.root, way.speed, pair, into, out, true)?;
+        way.mark(&mut context)?;
+        let input = self.context(&context)?;
+        self.succeed("configure_endpoint_failed", |cycle| Ok(device::configure_endpoint(input, slot, cycle)?))?;
+        self.tell(index, device::set_configuration(config.value))?;
+        let pipe = |dci, role| Pipe { dci, role, ring: TransferRing::new(RING_ENTRIES) };
+        let mut pipes = (pipe(dci_in, BULK_IN), pipe(dci_out, BULK_OUT), 0u32);
+        let mut tries = 0;
+        // It may first have something to say, such as that it was reset.
+        while !matches!(self.scsi(slot, &mut pipes, storage::test_unit_ready())?, (Status::Passed { .. }, _)) {
+            tries += 1;
+            if tries == TRIES {
+                return Err(Why::Device("disk_not_ready"));
+            }
+            self.scsi(slot, &mut pipes, storage::request_sense())?;
+        }
+        let whole = |(status, moved): (Status, u16), want: u16| {
+            if status == (Status::Passed { residue: 0 }) && moved == want { Ok(()) } else { Err(Why::Device("disk_refused")) }
+        };
+        let data = |bytes: usize| &self.frames.page(FROM_DISK)[DATA_AT..DATA_AT + bytes];
+        whole(self.scsi(slot, &mut pipes, storage::inquiry())?, storage::INQUIRY_BYTES.into())?;
+        let inquiry =
+            storage::parse_inquiry(data(storage::INQUIRY_BYTES.into())).map_err(|_| Why::Device("inquiry_unreadable"))?;
+        if inquiry.device_type != 0 {
+            return Err(Why::Device("not_a_disk"));
+        }
+        whole(self.scsi(slot, &mut pipes, storage::read_capacity())?, storage::READ_CAPACITY_BYTES as u16)?;
+        let (blocks, bytes) = storage::parse_capacity(data(storage::READ_CAPACITY_BYTES as usize))
+            .map_err(|_| Why::Device("capacity_unreadable"))?;
+        if bytes as usize != BLOCK || blocks == 0 {
+            return Err(Why::Device("disk_blocks_not_512_bytes"));
+        }
+        Ok(Kind::Disk { blocks, input: pipes.0, output: pipes.1, tag: pipes.2 })
+    }
+
+    fn bulk(&mut self, slot: u8, pipe: &mut Pipe, role: usize, offset: usize, length: u16) -> Done<u16> {
+        let buffer = self.caps.reachable(self.frames.dma[role])? + offset as u64;
+        let trb = self.queue(slot, pipe, buffer, length)?;
+        let event = self.transferred(slot, pipe.dci, trb, DISK)?;
+        device::transferred(length, event.code, event.residual).ok_or(Why::Device("bulk_transfer_failed"))
+    }
+
+    /// One SCSI command: its wrapper, its data at `DATA_AT`, its status.
+    fn scsi(&mut self, slot: u8, (input, output, tag): &mut (Pipe, Pipe, u32), command: storage::Command) -> Done<(Status, u16)> {
+        *tag = tag.wrapping_add(1);
+        self.frames.page(TO_DISK)[..storage::CBW_BYTES].copy_from_slice(&command.wrapper(*tag));
+        let wrapper = storage::CBW_BYTES as u16;
+        if self.bulk(slot, output, TO_DISK, 0, wrapper)? != wrapper {
+            return Err(Why::Device("cbw_short"));
+        }
+        let length = u16::try_from(command.data.length()).map_err(|_| Why::Device("scsi_data_too_long"))?;
+        let moved = match command.data {
+            Data::None => 0,
+            Data::In(_) => self.bulk(slot, input, FROM_DISK, DATA_AT, length)?,
+            Data::Out(_) => self.bulk(slot, output, TO_DISK, DATA_AT, length)?,
+        };
+        let got = self.bulk(slot, input, FROM_DISK, 0, storage::CSW_BYTES as u16)?;
+        let status = storage::status(&self.frames.page(FROM_DISK)[..usize::from(got)], *tag, command.data.length())
+            .map_err(|_| Why::Device("csw_invalid"))?;
+        if status == Status::PhaseError { Err(Why::Device("scsi_phase_error")) } else { Ok((status, moved)) }
+    }
+
+    /// The disk's place among the devices, and its blocks.
+    fn disk(&self) -> Option<(usize, u64)> {
+        self.devices.iter().enumerate().find_map(|(index, device)| match device.as_ref()?.kind.as_ref()? {
+            Kind::Disk { blocks, .. } => Some((index, *blocks)),
+            _ => None,
+        })
+    }
+
+    /// One command to the disk that is there, in `spot`, from its volume.
+    fn disk_command(&mut self, spot: usize, command: Result<storage::Command, storage::Error>) -> Result<(), Failure> {
+        let command = command.map_err(|_| Failure::Refused)?;
+        let gone = Failure::Broken("unplugged");
+        let Some(index) = self.disk().map(|(index, _)| index) else { return Err(gone) };
+        let Some(Device { way, slot, kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &self.devices[index]
+        else {
+            return Err(gone);
+        };
+        if way.spot != spot {
+            return Err(gone);
+        }
+        let (slot, mut pipes) = (*slot, (*input, *output, *tag));
+        let done = self.scsi(slot, &mut pipes, command);
+        if let Some(Device { kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &mut self.devices[index] {
+            (*input, *output, *tag) = pipes;
+        }
+        match done {
+            Ok((Status::Passed { residue: 0 }, moved)) if u32::from(moved) == command.data.length() => Ok(()),
+            Ok(_) => {
+                let _ = self.scsi_again(index, storage::request_sense());
+                Err(Failure::Refused)
+            }
+            Err(Why::Device(why)) => {
+                self.trouble(index, why);
+                Err(Failure::Broken(why))
+            }
+            Err(Why::Controller(why)) => {
+                self.restart(why);
+                Err(Failure::Broken(why))
+            }
+        }
+    }
+
+    /// The sense data that explains a refusal, taken so that the next
+    /// command is not refused for it.
+    fn scsi_again(&mut self, index: usize, command: storage::Command) -> Done<()> {
+        let Some(Device { slot, kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &self.devices[index] else {
+            return Ok(());
+        };
+        let (slot, mut pipes) = (*slot, (*input, *output, *tag));
+        let done = self.scsi(slot, &mut pipes, command);
+        if let Some(Device { kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &mut self.devices[index] {
+            (*input, *output, *tag) = pipes;
+        }
+        done.map(|_| ())
+    }
+
+    fn log(&self) {
+        let Counts { plugged, unplugged, refused, reports, restarts } = self.counts;
+        serial::write_fmt(format_args!(
+            "WOLFOS_USB_OK plugged={plugged} unplugged={unplugged} refused={refused} reports={reports} lost={} restarts={restarts} stopped={}\n",
+            self.input.lost(), u8::from(self.stopped.is_some()),
+        ));
+    }
+}
+
+const NO_DRIVER: &str = "no_driver";
+
+/// The host while the desktop runs inside `serve`, and whether it is in use
+/// now. Boot CPU only, and no interrupt handler comes here.
+static HOST: AtomicPtr<Host<'static>> = AtomicPtr::new(core::ptr::null_mut());
+static IN_USE: AtomicBool = AtomicBool::new(false);
+
+fn with<T>(work: impl FnOnce(&mut Host<'static>) -> T) -> Option<T> {
+    let host = HOST.load(Ordering::Relaxed);
+    if host.is_null() || IN_USE.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: `serve` holds the only other way to the host and does not use
+    // it while the pointer is set; `IN_USE` keeps this the only borrow.
+    let done = work(unsafe { &mut *host });
+    IN_USE.store(false, Ordering::Relaxed);
+    Some(done)
+}
+
+/// Follow the controller; at least 100 times a second.
+pub(crate) fn poll() {
+    with(|host| host.poll());
+}
+
+/// What a USB keyboard or pointer did, in order.
+pub(crate) fn input() -> Option<usb_input::Event> {
+    with(|host| host.input.pop()).flatten()
+}
+
+/// Whether a USB pointer is there.
+pub(crate) fn points() -> bool {
+    with(|host| {
+        host.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Pointer { .. })))
+    })
+    .unwrap_or(false)
+}
+
+/// The disk on one port, for the desktop's volume. Another one plugged in
+/// later is not taken for it.
+pub(crate) struct Stick {
+    spot: usize,
+    blocks: u64,
+}
+
+pub(crate) fn stick() -> Option<Stick> {
+    with(|host| {
+        let (index, blocks) = host.disk()?;
+        Some(Stick { spot: host.devices[index].as_ref()?.way.spot, blocks })
+    })
+    .flatten()
+}
+
+impl Stick {
+    fn run(
+        &self,
+        command: Result<storage::Command, storage::Error>,
+        before: impl FnOnce(&Frames),
+        after: impl FnOnce(&Frames),
+    ) -> Result<(), Failure> {
+        with(|host| {
+            before(host.frames);
+            host.disk_command(self.spot, command)?;
+            fence(Ordering::Acquire);
+            after(host.frames);
+            Ok(())
+        })
+        .unwrap_or(Err(Failure::Refused))
+    }
+}
+
+impl Drive for Stick {
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
+        self.run(
+            storage::read10(lba, 1, BLOCK as u32),
+            |_| {},
+            |frames| block.copy_from_slice(&frames.page(FROM_DISK)[DATA_AT..DATA_AT + BLOCK]),
+        )
+    }
+    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), Failure> {
+        self.run(
+            storage::write10(lba, 1, BLOCK as u32),
+            |frames| frames.page(TO_DISK)[DATA_AT..DATA_AT + BLOCK].copy_from_slice(block),
+            |_| {},
+        )
+    }
+    fn flush(&mut self) -> Result<(), Failure> {
+        self.run(Ok(storage::synchronize_cache()), |_| {}, |_| {})
+    }
+}
+
+/// The live host, for the refusals: the first device's descriptor read to an
+/// address of theirs.
+pub(crate) struct Io<'h, 'f>(&'h mut Host<'f>);
+
+impl Io<'_, '_> {
+    /// 0, or the completion code of a failure. Endpoint 0 goes on whatever
+    /// happens.
+    pub(crate) fn read(&mut self, target: u64) -> Result<u16, &'static str> {
+        const LOST: u16 = 0xffff;
+        let host = &mut *self.0;
+        let index = host.devices.iter().position(Option::is_some).ok_or("no_device_to_aim")?;
+        let packet = device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, device::DEVICE_DESCRIPTOR_BYTES);
+        match host.request(index, packet, target) {
+            Ok(device::CC_SUCCESS) => Ok(0),
+            Ok(code) => Ok(code.into()),
+            Err(Why::Device("transfer_timeout")) => Ok(LOST),
+            Err(Why::Device(why) | Why::Controller(why)) => Err(why),
+        }
+    }
+}
+
+/// `role` holds a device descriptor and, after it, what was there before.
+pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static str> {
+    fence(Ordering::Acquire);
+    let (read, rest) = frames.page(role).split_at(usize::from(device::DEVICE_DESCRIPTOR_BYTES));
+    device::parse_device_descriptor(read).map_err(|error| error.reason())?;
+    if rest.iter().all(|&byte| byte == rest[0]) { Ok(()) } else { Err("read_mismatch") }
+}
+
+/// `desktop` with the controller's devices behind `poll`, `input` and `stick`,
+/// then `probes`. What is plugged in now is there when the desktop starts.
+pub(crate) fn serve(
+    frames: &Frames,
+    desktop: impl FnOnce() -> Result<(), &'static str>,
+    probes: impl FnOnce(&mut Io<'_, '_>) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut host = Host::new(frames)?;
+    host.start()?;
+    let until = host.now() + FIRST_LOOK;
+    while host.stopped.is_none() && host.busy() && host.now() < until {
+        host.poll();
+    }
+    // SAFETY: only the lifetime changes. The pointer is taken back below,
+    // before the borrow of the frames ends.
+    let lent = unsafe { core::mem::transmute::<*mut Host<'_>, *mut Host<'static>>(&raw mut host) };
+    HOST.store(lent, Ordering::Relaxed);
+    let ran = desktop();
+    HOST.store(core::ptr::null_mut(), Ordering::Relaxed);
+    ran?;
+    host.log();
+    if host.stopped.is_none() {
+        probes(&mut Io(&mut host))?;
+    }
+    Ok(())
+}

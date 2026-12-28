@@ -752,19 +752,24 @@ compile_error!("ahci-fault-smoke must be built without the other AHCI proofs: ea
 mod ahci_iommu_smoke;
 #[cfg(feature = "ahci-wolffs-smoke")]
 mod ahci_wolffs_smoke;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod xhci_layout;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
+mod xhci_regs;
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod hid_report;
 // The USB desktop flavors decode their keyboard in the desktop itself.
 #[cfg(all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")))]
 mod usb_keyboard;
 #[cfg(all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")))]
 mod input_event;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod xhci_device;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod usb_storage;
+// The desktop's own USB host: keyboards, pointers and a disk (ADR-0468).
+#[cfg(protected_desktop)]
+mod usb_host;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
@@ -919,7 +924,7 @@ mod terminal_smoke;
 mod desktop_terminal_smoke;
 #[cfg(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 mod desktop_terminal_live;
-#[cfg(feature = "usb-desktop-terminal-smoke")]
+#[cfg(any(feature = "usb-desktop-terminal-smoke", protected_desktop))]
 mod usb_boot_hid;
 #[cfg(any(test, feature = "qemu-qxl-rom-smoke"))]
 mod qxl_rom_contract;

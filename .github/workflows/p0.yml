@@ -465,6 +465,8 @@ jobs:
         run: make wolfgpu-ati-smoke
       - name: A normal boot uses its disk, network and sound behind VT-d and lets them go before power off and restart; on other machines no device is touched
         run: make desktop-devices-smoke
+      - name: USB keyboards, mice, tablets, hubs and a stick on the desktop behind VT-d, plugged in and pulled out while in use
+        run: make desktop-usb-smoke
       - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
         run: make desktop-smp-smoke
       - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot

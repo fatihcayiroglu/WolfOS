@@ -4495,18 +4495,53 @@ pub mod desk {
             screen: &mut dyn Output,
         ) -> Result<Option<Rect>, DeskError> {
             let (dx, dy) = self.slowed(dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
-            if dx != 0 || dy != 0 {
+            let event = if dx == 0 && dy == 0 {
+                None
+            } else if self.second.is_none() {
+                Some(Event::PointerBy { dx, dy })
+            } else {
+                // Screens of different heights leave corners of the
+                // canvas that neither shows.
+                let from = self.router.pointer();
+                let to = (from.0.saturating_add(dx), from.1.saturating_add(dy));
+                let (x, y) = self.outputs.pointer(from, to).unwrap_or(from);
+                Some(Event::PointerTo { x, y })
+            };
+            self.steer(event, buttons, held, screen)
+        }
+
+        /// The pointer put at one 32768th of the first screen's glass each
+        /// way, as a tablet has it, whichever way the screen is turned.
+        #[cfg(any(test, protected_desktop))]
+        pub fn pointer_at_glass(
+            &mut self,
+            (x, y): (u16, u16),
+            buttons: u8,
+            held: &mut u8,
+            screen: &mut dyn Output,
+        ) -> Result<Option<Rect>, DeskError> {
+            let to = self.sizes()[0].zip(self.screen_view(0)).map(|((width, height), on)| {
+                let along = |at: u16, size: u64| (u64::from(at) * size >> 15) as u32;
+                let (x, y) =
+                    on.turn.shown((width as u32, height as u32), on.inset, (along(x, width), along(y, height)));
+                let (wide, high) = on.view.logical_size();
+                let part = |at: i32, size: u32| on.view.unit(at).clamp(0, size as i32 - 1);
+                (on.left + part(x, wide), on.top + part(y, high))
+            });
+            let event = to.filter(|&to| to != self.router.pointer()).map(|(x, y)| Event::PointerTo { x, y });
+            self.steer(event, buttons, held, screen)
+        }
+
+        /// Follow the pointer to where `event` takes it, then the buttons.
+        fn steer(
+            &mut self,
+            event: Option<Event>,
+            buttons: u8,
+            held: &mut u8,
+            screen: &mut dyn Output,
+        ) -> Result<Option<Rect>, DeskError> {
+            if let Some(event) = event {
                 self.helper.typed = false;
-                let event = if self.second.is_none() {
-                    Event::PointerBy { dx, dy }
-                } else {
-                    // Screens of different heights leave corners of the
-                    // canvas that neither shows.
-                    let from = self.router.pointer();
-                    let to = (from.0.saturating_add(dx), from.1.saturating_add(dy));
-                    let (x, y) = self.outputs.pointer(from, to).unwrap_or(from);
-                    Event::PointerTo { x, y }
-                };
                 let moved = self.router.handle(&mut self.desktop, event)?;
                 if let Some(Delivery::Pointer { id, x, y, buttons }) = moved
                     && let Some(slot) = program(id)

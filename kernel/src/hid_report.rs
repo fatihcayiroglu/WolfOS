@@ -26,6 +26,7 @@ pub const MAX_REPORT_SIZE: u32 = 32;
 pub const MAX_REPORT_BITS: u32 = 64 * 8;
 
 pub const PAGE_GENERIC_DESKTOP: u16 = 0x01;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const PAGE_KEYBOARD: u16 = 0x07;
 #[cfg(test)]
 pub const PAGE_LED: u16 = 0x08;
@@ -33,6 +34,7 @@ pub const PAGE_BUTTON: u16 = 0x09;
 
 pub const USAGE_POINTER: u16 = 0x01;
 pub const USAGE_MOUSE: u16 = 0x02;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const USAGE_KEYBOARD: u16 = 0x06;
 pub const USAGE_X: u16 = 0x30;
 pub const USAGE_Y: u16 = 0x31;
@@ -151,6 +153,7 @@ impl Field {
     pub fn is_relative(&self) -> bool {
         self.flags & FLAG_RELATIVE != 0
     }
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn bits(&self) -> u32 {
         self.size * self.count
     }
@@ -195,6 +198,7 @@ impl ReportLayout {
     }
 
     /// Bytes of an input report for `report_id`, ID byte included.
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn input_bytes(&self, report_id: u8) -> u32 {
         let bits: u32 = self
             .fields()
@@ -565,6 +569,7 @@ pub fn extract(body: &[u8], field: &Field, index: u32) -> Option<i32> {
 /// The boot keyboard report the boot protocol promises: eight modifier
 /// bits (usages E0..E7), one constant byte, six one-byte key array slots
 /// over the keyboard page.
+#[cfg(any(test, feature = "xhci-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyboardLayout {
     pub modifiers_offset: u32,
@@ -577,6 +582,7 @@ pub struct KeyboardLayout {
 
 /// Check that a keyboard's descriptor describes the boot report the
 /// driver parses: modifiers at bit 0, keys at bit 16, six slots.
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub fn boot_keyboard_layout(layout: &ReportLayout) -> Option<KeyboardLayout> {
     if layout.uses_report_ids
         || layout.first_application_page != PAGE_GENERIC_DESKTOP
@@ -625,6 +631,7 @@ pub struct PointerLayout {
 }
 
 impl PointerLayout {
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn button_count(&self) -> u32 {
         self.buttons.count
     }

@@ -69,6 +69,19 @@ impl Turn {
         }
     }
 
+    /// Where the pixel at `at` of a screen of `width` x `height` is in the
+    /// turned picture whose corner is at `inset`: what [`Self::placed`] undoes.
+    pub fn shown(self, (width, height): (u32, u32), inset: (u32, u32), (x, y): (u32, u32)) -> (i32, i32) {
+        let (x, y) = (x.min(width - 1), y.min(height - 1));
+        let (across, down) = match self {
+            Self::None => (x, y),
+            Self::Quarter => (y, width - 1 - x),
+            Self::Half => (width - 1 - x, height - 1 - y),
+            Self::ThreeQuarters => (height - 1 - y, x),
+        };
+        (across as i32 - inset.0 as i32, down as i32 - inset.1 as i32)
+    }
+
     pub fn name(self) -> &'static str {
         TURNS[self as usize].1
     }
@@ -309,6 +322,10 @@ mod tests {
                     .flat_map(|j| (place.x..place.x + place.width).map(move |i| (j as usize, i as usize)))
                     .collect();
                 assert_eq!(pixels, placed, "{turn:?}");
+                for (i, j) in (0..h).flat_map(|j| (0..w).map(move |i| (i, j))) {
+                    let one = turn.placed(screen, inset, Area { x: x + i, y: y + j, width: 1, height: 1 });
+                    assert_eq!(turn.shown(screen, inset, (one.x, one.y)), ((x + i) as i32, (y + j) as i32), "{turn:?}");
+                }
             }
         }
     }

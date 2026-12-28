@@ -98,7 +98,7 @@ use crate::msi_layout::{
     MSIX_VECTOR_MASKED, MsixCapability, MsixWindow, find_msi, find_msix, msix_entry_field,
     msix_pba_window_any_bar, msix_pending_bit, msix_table_window_any_bar, xapic_message,
 };
-use crate::pci::{PciAddress, config_read_u16, config_read_u32};
+use crate::pci::{PciAddress, config_read_u16};
 #[cfg(not(xhci_translated))]
 use crate::pci::{self, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
@@ -111,17 +111,17 @@ use crate::xhci_device::{
     self as device, BootKeyboardReport, ConfigSummary, DeviceDescriptor, TransferRing,
 };
 use crate::xhci_layout::{
-    self as layout, Capabilities, CommandRing, Event, EventRing, PAGE_BYTES, PortMap, TRB_BYTES,
+    self as layout, Capabilities, CommandRing, Event, EventRing, PAGE_BYTES, PortMap,
     Trb,
 };
 use crate::usb_storage::{self as storage, Data, Status};
-use crate::{pmm, serial};
+pub(crate) use crate::xhci_regs::{COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, PCI_COMMAND};
+use crate::xhci_regs::{DOORBELL_SLOT, REGISTER_SLOT, RUNTIME_SLOT, Regs, WAIT_SPINS, WINDOW, XHCI_CLASS, page_of, quiesce, stop_and_reset, wait, wait_for};
+#[cfg(not(xhci_translated))]
+use crate::pmm;
+use crate::serial;
 use wolfos_model::disk_pattern;
 
-/// Register, runtime and doorbell pages; distinct from every other proof slot.
-const REGISTER_SLOT: u64 = 0x0000_4000_001c_0000;
-const RUNTIME_SLOT: u64 = REGISTER_SLOT + PAGE_BYTES as u64;
-const DOORBELL_SLOT: u64 = REGISTER_SLOT + 2 * PAGE_BYTES as u64;
 /// The MSI-X table page and, when it has a page of its own, the PBA page.
 #[cfg(not(xhci_translated))]
 const TABLE_SLOT: u64 = REGISTER_SLOT + 3 * PAGE_BYTES as u64;
@@ -141,14 +141,6 @@ const SETTLE_SPINS: u64 = 2_000_000;
 /// Spins a Transfer Event may take to be seen once its interrupt arrived:
 /// the controller writes the event before it signals.
 const EVENT_AFTER_IRQ_SPINS: u64 = 1_000_000;
-const XHCI_CLASS: u32 = 0x0c_03_30;
-pub(crate) const PCI_COMMAND: u8 = 0x04;
-pub(crate) const COMMAND_MEMORY: u16 = 1 << 1;
-pub(crate) const COMMAND_BUS_MASTER: u16 = 1 << 2;
-pub(crate) const COMMAND_INTX_DISABLE: u16 = 1 << 10;
-/// The largest register window this driver accepts the capability
-/// registers to describe.
-const WINDOW: usize = 0x1_0000;
 const COMMAND_ENTRIES: u16 = 8;
 /// Isochronous capture raises an event for every packet, 8000 a second at
 /// high speed: the audio flavor's ring holds 25 ms of both directions.
@@ -159,7 +151,6 @@ const MAX_SLOTS_WANTED: u8 = 8;
 /// A slot the proof never enables.
 const NOT_ENABLED_SLOT: u8 = 2;
 const MAX_RESET_PORTS: usize = 4;
-const WAIT_SPINS: u64 = 50_000_000;
 
 /// Frame roles.
 const DCBAA: usize = 0;
@@ -229,242 +220,7 @@ fn fail(reason: &str) -> bool {
     false
 }
 
-fn page_of(offset: usize) -> u64 {
-    (offset & !(PAGE_BYTES - 1)) as u64
-}
-
-/// The three mapped register pages, addressed by BAR offset.
-#[derive(Clone, Copy)]
-struct Regs {
-    cap_length: usize,
-    runtime: usize,
-    doorbell: usize,
-}
-
-impl Regs {
-    fn at(slot: u64, page_offset: usize) -> u64 {
-        slot + (page_offset % PAGE_BYTES) as u64
-    }
-
-    fn cap(offset: usize) -> u32 {
-        // SAFETY: the first register page stays mapped uncached for the
-        // whole proof and every offset read through here is below a page.
-        unsafe { (Self::at(REGISTER_SLOT, offset) as *const u32).read_volatile() }
-    }
-
-    fn cap_write(offset: usize, value: u32) {
-        // SAFETY: as in `cap`.
-        unsafe { (Self::at(REGISTER_SLOT, offset) as *mut u32).write_volatile(value) }
-    }
-
-    fn op(self, offset: usize) -> u32 {
-        Self::cap(self.cap_length + offset)
-    }
-
-    fn op_write(self, offset: usize, value: u32) {
-        Self::cap_write(self.cap_length + offset, value)
-    }
-
-    fn op_write64(self, offset: usize, value: u64) {
-        // Low half first: QEMU latches CRCR and the ring pointers on the
-        // high half.
-        self.op_write(offset, value as u32);
-        self.op_write(offset + 4, (value >> 32) as u32);
-    }
-
-    fn op_read64(self, offset: usize) -> u64 {
-        u64::from(self.op(offset)) | (u64::from(self.op(offset + 4)) << 32)
-    }
-
-    fn interrupter(self, offset: usize) -> u64 {
-        Self::at(
-            RUNTIME_SLOT,
-            self.runtime + layout::RT_INTERRUPTER0 + offset,
-        )
-    }
-
-    fn ir(self, offset: usize) -> u32 {
-        // SAFETY: interrupter 0 lies inside the mapped runtime page
-        // (checked before mapping).
-        unsafe { (self.interrupter(offset) as *const u32).read_volatile() }
-    }
-
-    fn ir_write(self, offset: usize, value: u32) {
-        // SAFETY: as in `ir`.
-        unsafe { (self.interrupter(offset) as *mut u32).write_volatile(value) }
-    }
-
-    fn ir_write64(self, offset: usize, value: u64) {
-        self.ir_write(offset, value as u32);
-        self.ir_write(offset + 4, (value >> 32) as u32);
-    }
-
-    fn ir_read64(self, offset: usize) -> u64 {
-        u64::from(self.ir(offset)) | (u64::from(self.ir(offset + 4)) << 32)
-    }
-
-    fn ring_command_doorbell(self) {
-        // Ring entries are ordinary stores to write-back memory; the fence
-        // keeps them ahead of the uncached doorbell store.
-        fence(Ordering::SeqCst);
-        // SAFETY: doorbell 0 lies inside the mapped doorbell page.
-        unsafe { (Self::at(DOORBELL_SLOT, self.doorbell) as *mut u32).write_volatile(0) }
-    }
-
-    /// Ring the doorbell of `slot` for endpoint `target` (DCI).
-    fn ring_doorbell(self, slot: u8, target: u8) {
-        fence(Ordering::SeqCst);
-        let at = Self::at(DOORBELL_SLOT, self.doorbell + 4 * usize::from(slot));
-        // SAFETY: `run` checked every enabled slot's doorbell lies inside
-        // the mapped doorbell page.
-        unsafe { (at as *mut u32).write_volatile(u32::from(target)) }
-    }
-
-    fn usbsts(self) -> u32 {
-        self.op(layout::OP_USBSTS)
-    }
-
-    /// The running count of microframes (xHCI 5.5.1), 14 bits.
-    #[cfg(any(feature = "usb-audio-smoke", bluetooth))]
-    fn mfindex(self) -> u16 {
-        // SAFETY: the runtime page is mapped, and its two callers checked
-        // that its first register lies in the same page.
-        unsafe { (Self::at(RUNTIME_SLOT, self.runtime) as *const u32).read_volatile() as u16 & 0x3fff }
-    }
-
-    fn portsc(self, caps: &Capabilities, port: u8) -> u32 {
-        Self::cap(caps.port_register(port))
-    }
-
-    fn portsc_write(self, caps: &Capabilities, port: u8, value: u32) {
-        Self::cap_write(caps.port_register(port), value)
-    }
-}
-
-fn wait(done: impl Fn() -> bool) -> bool {
-    wait_for(WAIT_SPINS, done)
-}
-
-fn wait_for(spins: u64, done: impl Fn() -> bool) -> bool {
-    for _ in 0..spins {
-        if done() {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
-/// Kernel-owned frames for the array and rings, reached through the HHDM.
-pub(crate) struct Frames {
-    pub(crate) phys: [u64; FRAMES],
-    /// Where the controller finds each frame: its physical address, or the
-    /// address a remapping unit translates to it.
-    pub(crate) dma: [u64; FRAMES],
-    count: usize,
-    hhdm: u64,
-}
-
-impl Frames {
-    pub(crate) fn allocate(hhdm: u64) -> Option<Self> {
-        let mut frames = Self {
-            phys: [0; FRAMES],
-            dma: [0; FRAMES],
-            count: 0,
-            hhdm,
-        };
-        while frames.count < FRAMES {
-            let Some(frame) = pmm::allocate_frame() else {
-                frames.release();
-                return None;
-            };
-            frames.phys[frames.count] = frame;
-            frames.dma[frames.count] = frame;
-            frames.count += 1;
-            frames.page(frames.count - 1).fill(0);
-        }
-        Some(frames)
-    }
-
-    pub(crate) fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
-        // SAFETY: the frame was allocated for this proof and is mapped by
-        // the HHDM; callers never hold two references to one role at once.
-        unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; PAGE_BYTES]) }
-    }
-
-    /// The controller's address of a TRB, as events name it.
-    fn trb_address(&self, role: usize, index: u16) -> u64 {
-        self.dma[role] + u64::from(index) * TRB_BYTES as u64
-    }
-
-    fn trb_entry(&self, role: usize, index: u16) -> u64 {
-        self.hhdm + self.phys[role] + u64::from(index) * TRB_BYTES as u64
-    }
-
-    fn write_trb(&self, role: usize, index: u16, trb: Trb) {
-        let entry = self.trb_entry(role, index) as *mut u32;
-        let words = trb.words();
-        // Control (with the cycle bit) last, so the controller never sees a
-        // valid cycle bit over a half-written TRB.
-        for (word_index, word) in words.iter().enumerate().take(3) {
-            // SAFETY: the TRB lies inside this frame.
-            unsafe { entry.add(word_index).write_volatile(*word) };
-        }
-        fence(Ordering::Release);
-        // SAFETY: as above.
-        unsafe { entry.add(3).write_volatile(words[3]) };
-    }
-
-    fn read_trb(&self, role: usize, index: u16) -> Trb {
-        let entry = self.trb_entry(role, index) as *const u32;
-        let mut words = [0u32; 4];
-        // Control first: it carries the cycle bit that hands the TRB over.
-        // SAFETY: the TRB lies inside this frame.
-        words[3] = unsafe { entry.add(3).read_volatile() };
-        fence(Ordering::Acquire);
-        for (word_index, word) in words.iter_mut().enumerate().take(3) {
-            // SAFETY: as above.
-            *word = unsafe { entry.add(word_index).read_volatile() };
-        }
-        Trb::from_words(words)
-    }
-
-    fn write_words(&self, role: usize, index: u16, words: [u32; 4]) {
-        self.write_trb(role, index, Trb::from_words(words));
-    }
-
-    fn write_u64(&self, role: usize, offset: usize, value: u64) {
-        // SAFETY: the offset lies inside this frame (callers pass a slot
-        // index below 256, so at most 2 KiB).
-        unsafe { ((self.hhdm + self.phys[role] + offset as u64) as *mut u64).write_volatile(value) }
-    }
-
-    fn read_u32(&self, role: usize, index: usize) -> u32 {
-        // SAFETY: callers read context dwords inside this frame.
-        unsafe {
-            ((self.hhdm + self.phys[role]) as *const u32)
-                .add(index)
-                .read_volatile()
-        }
-    }
-
-    fn write_u32s(&self, role: usize, words: &[u32]) {
-        let base = (self.hhdm + self.phys[role]) as *mut u32;
-        for (index, word) in words.iter().enumerate() {
-            // SAFETY: the input context is far smaller than a frame.
-            unsafe { base.add(index).write_volatile(*word) };
-        }
-    }
-
-    pub(crate) fn release(&mut self) -> bool {
-        let mut released = true;
-        while self.count > 0 {
-            self.count -= 1;
-            released &= pmm::free_frame(self.phys[self.count]).is_ok();
-        }
-        released
-    }
-}
+pub(crate) type Frames = crate::xhci_regs::Frames<FRAMES>;
 
 struct Controller<'a> {
     regs: Regs,
@@ -1219,25 +975,6 @@ pub(crate) struct Evidence {
     ports: [Option<PortEvidence>; MAX_RESET_PORTS],
     devices: [Option<DeviceEvidence>; MAX_RESET_PORTS],
     registers_cleared: bool,
-}
-
-fn stop_and_reset(regs: Regs) -> Result<(), &'static str> {
-    let command = regs.op(layout::OP_USBCMD);
-    regs.op_write(
-        layout::OP_USBCMD,
-        command & !(layout::USBCMD_RS | layout::USBCMD_INTE),
-    );
-    if !wait(|| regs.usbsts() & layout::USBSTS_HCH != 0) {
-        return Err("halt_timeout");
-    }
-    regs.op_write(layout::OP_USBCMD, layout::USBCMD_HCRST);
-    if !wait(|| {
-        regs.op(layout::OP_USBCMD) & layout::USBCMD_HCRST == 0
-            && regs.usbsts() & layout::USBSTS_CNR == 0
-    }) {
-        return Err("reset_timeout");
-    }
-    Ok(())
 }
 
 fn run(
@@ -3322,15 +3059,6 @@ fn command_name(command: Command) -> &'static str {
         Command::Unknown => "unknown",
         Command::TooLong => "too_long",
     }
-}
-
-/// Halt and reset the controller and stop it mastering the bus, whatever
-/// `run` reached.
-fn quiesce(function: PciAddress, original_command: u16, regs: Option<Regs>) -> bool {
-    let stopped = regs.is_none_or(|regs| stop_and_reset(regs).is_ok());
-    let command = original_command & !COMMAND_BUS_MASTER;
-    config_write_u16(function, PCI_COMMAND, command);
-    stopped && (config_read_u32(function, PCI_COMMAND) as u16) == command
 }
 
 fn range(map: &PortMap, major: u8, out: &mut [u8; 8]) -> usize {

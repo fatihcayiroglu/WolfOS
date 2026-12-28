@@ -658,7 +658,7 @@ impl Processes for KernelProcs<'_, '_> {
                 at: (found.bus, found.device, found.function),
                 ids: (found.vendor_id, found.device_id),
                 kind: found.kind(),
-                support: found.support().label(),
+                support: found.support().label(in_use((found.bus, found.device, found.function))),
             });
         }
         hardware.total()
@@ -1232,11 +1232,35 @@ fn mouse(boot: &Boot) -> Result<(), &'static str> {
     ps2_mouse::enable()
 }
 
+#[cfg(protected_desktop)]
+use wolfos_model::usb_input::Event as UsbEvent;
+
 enum Input {
     Key(u8),
     Mouse(u8),
+    #[cfg(protected_desktop)]
+    Usb(UsbEvent),
     /// No input waiting, and a Ring 3 process can run a slice.
     Idle,
+}
+
+/// Whether a driver that needs DMA has this PCI function now.
+fn in_use(function: (u8, u8, u8)) -> bool {
+    #[cfg(protected_desktop)]
+    return crate::vtd_devices::in_use(function);
+    #[cfg(not(protected_desktop))]
+    {
+        let _ = function;
+        false
+    }
+}
+
+/// Whether a USB pointer is there.
+fn usb_points() -> bool {
+    #[cfg(protected_desktop)]
+    return crate::usb_host::points();
+    #[cfg(not(protected_desktop))]
+    false
 }
 
 /// The next byte from either port, sleeping until an IRQ brings one: the
@@ -1248,6 +1272,13 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
     loop {
         services.borrow_mut().poll();
         refresh();
+        #[cfg(protected_desktop)]
+        {
+            crate::usb_host::poll();
+            if let Some(event) = crate::usb_host::input() {
+                return Input::Usb(event);
+            }
+        }
         x86_64::instructions::interrupts::disable();
         if *keyboard {
             match ps2_irq::take() {
@@ -1285,6 +1316,70 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
         // stays shown.
         x86_64::instructions::interrupts::enable_and_hlt();
     }
+}
+
+/// One key pressed or let go, on whichever keyboard. Whether the desktop is
+/// to end.
+#[inline(never)]
+fn typed(
+    (usage, down): (u16, bool),
+    desk: &mut Desk<'_>,
+    shown: &mut Shown<'_>,
+    boot: &Boot,
+    packets: &ps2_mouse::Packets,
+    services: &RefCell<Services<'_>>,
+) -> bool {
+    desk.tell_ticks(user_app::ticks());
+    match desk.key(usage, down, || facts(boot), shown) {
+        Ok(Outcome { ran, action, .. }) => {
+            user_app::set_zone(desk.zone());
+            if let Some(name) = ran {
+                serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+                if name == "smp" {
+                    log_smp();
+                }
+                if name == "gpu" {
+                    log_gpu();
+                }
+            }
+            if let Action::Screenshot(shot) = action {
+                screenshot(shot, desk, shown);
+            }
+            if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+                prove(desk);
+            }
+            act(action, boot, packets, services)
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=key reason={error}\n"));
+            false
+        }
+    }
+}
+
+/// What came of a pointer's movement or buttons. Whether the desktop is to
+/// end.
+#[inline(never)]
+fn pointed<T>(
+    done: Result<T, desk::DeskError>,
+    desk: &mut Desk<'_>,
+    boot: &Boot,
+    packets: &ps2_mouse::Packets,
+    services: &RefCell<Services<'_>>,
+) -> bool {
+    if let Err(error) = done {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n"));
+        return false;
+    }
+    // Restart or Power off chosen in the launcher.
+    let (ran, action) = desk.take_action();
+    if let Some(name) = ran {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+    }
+    if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+        prove(desk);
+    }
+    act(action, boot, packets, services)
 }
 
 /// The input path's counts, said before the desktop stops or tries to.
@@ -1719,6 +1814,8 @@ fn desktop(
     let mut set1 = Set1::new();
     let mut packets = ps2_mouse::Packets::new();
     let mut held = 0u8;
+    // What the PS/2 mouse holds, and what USB pointers do.
+    let mut buttons = (0u8, 0u8);
     let mut keyboard = true;
     let mut pointer = shown.arrow;
     let mut focus = desk.focused();
@@ -1768,56 +1865,45 @@ fn desktop(
                 continue;
             }
             Input::Key(byte) => {
-                desk.tell_ticks(user_app::ticks());
                 for event in set1.feed(byte).as_slice() {
-                    match desk.key(event.usage, event.down, || facts(&boot), &mut shown) {
-                        Ok(Outcome { ran, action, .. }) => {
-                            user_app::set_zone(desk.zone());
-                            if let Some(name) = ran {
-                                serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
-                                if name == "smp" {
-                                    log_smp();
-                                }
-                                if name == "gpu" {
-                                    log_gpu();
-                                }
-                            }
-                            if let Action::Screenshot(shot) = action {
-                                screenshot(shot, &mut desk, &mut shown);
-                            }
-                            if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
-                                prove(&mut desk);
-                            }
-                            if act(action, &boot, &packets, &services) {
-                                return halt(&mut desk, &services);
-                            }
-                        }
-                        Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=key reason={error}\n")),
+                    if typed((event.usage, event.down), &mut desk, &mut shown, &boot, &packets, &services) {
+                        return halt(&mut desk, &services);
                     }
                 }
             }
             Input::Mouse(byte) => {
                 let Some(motion) = packets.feed(byte) else { continue };
-                match desk.pointer(motion.dx, motion.dy, motion.buttons, &mut held, &mut shown) {
-                    Ok(_) => {
-                        // Restart or Power off chosen in the launcher.
-                        let (ran, action) = desk.take_action();
-                        if let Some(name) = ran {
-                            serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
-                        }
-                        if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
-                            prove(&mut desk);
-                        }
-                        if act(action, &boot, &packets, &services) {
+                buttons.0 = motion.buttons;
+                let done = desk.pointer(motion.dx, motion.dy, buttons.0 | buttons.1, &mut held, &mut shown);
+                if pointed(done, &mut desk, &boot, &packets, &services) {
+                    return halt(&mut desk, &services);
+                }
+            }
+            #[cfg(protected_desktop)]
+            Input::Usb(event) => {
+                let done = match event {
+                    UsbEvent::Key { usage, down } => {
+                        if typed((usage, down), &mut desk, &mut shown, &boot, &packets, &services) {
                             return halt(&mut desk, &services);
                         }
+                        None
                     }
-                    Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n")),
+                    UsbEvent::Motion { dx, dy, buttons: now } => {
+                        buttons.1 = now;
+                        Some(desk.pointer(dx, dy, buttons.0 | now, &mut held, &mut shown))
+                    }
+                    UsbEvent::Place { x, y, buttons: now } => {
+                        buttons.1 = now;
+                        Some(desk.pointer_at_glass((x, y), buttons.0 | now, &mut held, &mut shown))
+                    }
+                };
+                if done.is_some_and(|done| pointed(done, &mut desk, &boot, &packets, &services)) {
+                    return halt(&mut desk, &services);
                 }
             }
         }
         // Keys may stand for the mouse, or have changed what is magnified.
-        shown.arrow = pointer || desk.pointer_by_keys();
+        shown.arrow = pointer || desk.pointer_by_keys() || usb_points();
         shown.move_arrow(&desk);
         // A command may have ended a process (kill, Ctrl-C): report it.
         pump(&mut desk, &services);

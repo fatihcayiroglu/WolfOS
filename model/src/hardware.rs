@@ -25,17 +25,20 @@ pub enum Support {
     Used(&'static str),
     /// Works without a driver of its own.
     NotNeeded,
-    /// WolfOS has a driver that passed its QEMU proofs, but a normal boot
-    /// starts no driver that needs DMA.
-    Held(&'static str),
+    /// There is a driver that passed its QEMU proofs. It needs DMA, so a boot
+    /// starts it only behind an IOMMU, on a machine it was tried on: the
+    /// words for when it does not, and for when it does.
+    Held(&'static str, &'static str),
     /// No driver.
     None,
 }
 
 impl Support {
-    pub const fn label(self) -> &'static str {
+    /// `in_use` is whether a driver has the function now.
+    pub const fn label(self, in_use: bool) -> &'static str {
         match self {
-            Self::Used(what) | Self::Held(what) => what,
+            Self::Used(what) => what,
+            Self::Held(held, used) => if in_use { used } else { held },
             Self::NotNeeded => "none needed",
             Self::None => "no driver",
         }
@@ -81,19 +84,19 @@ impl Found {
 
     pub const fn support(&self) -> Support {
         match (self.vendor_id, self.device_id) {
-            (0x1af4, 0x1041) => return Support::Held("virtio-net, held"),
-            (0x8086, 0x10d3) => return Support::Held("82574L, held"),
+            (0x1af4, 0x1041) => return Support::Held("virtio-net, held", "virtio-net, in use"),
+            (0x8086, 0x10d3) => return Support::Held("82574L, held", "82574L, in use"),
             _ => {}
         }
         match (self.class, self.subclass, self.interface) {
             // Only compatibility mode has the fixed ports the driver uses.
             (0x01, 0x01, interface) if interface & 1 == 0 => Support::Used("ATA PIO"),
-            (0x01, 0x06, 0x01) => Support::Held("AHCI, held"),
-            (0x01, 0x08, 0x02) => Support::Held("NVMe, held"),
+            (0x01, 0x06, 0x01) => Support::Held("AHCI, held", "AHCI, in use"),
+            (0x01, 0x08, 0x02) => Support::Held("NVMe, held", "NVMe, in use"),
             (0x03, ..) => Support::Used("boot screen only"),
-            (0x04, 0x03, _) => Support::Held("HD Audio, held"),
+            (0x04, 0x03, _) => Support::Held("HD Audio, held", "HD Audio, in use"),
             (0x06, ..) | (0x05, ..) => Support::NotNeeded,
-            (0x0c, 0x03, 0x30) => Support::Held("xHCI, held"),
+            (0x0c, 0x03, 0x30) => Support::Held("xHCI, held", "xHCI, in use"),
             _ => Support::None,
         }
     }
@@ -149,15 +152,15 @@ mod tests {
         for (class, kind, support) in [
             ((0x01, 0x01, 0x80), "IDE disk controller", Support::Used("ATA PIO")),
             ((0x01, 0x01, 0x8f), "IDE disk controller", Support::None),
-            ((0x01, 0x06, 0x01), "SATA disk controller", Support::Held("AHCI, held")),
+            ((0x01, 0x06, 0x01), "SATA disk controller", Support::Held("AHCI, held", "AHCI, in use")),
             ((0x01, 0x06, 0x00), "SATA disk controller", Support::None),
-            ((0x01, 0x08, 0x02), "NVMe disk", Support::Held("NVMe, held")),
+            ((0x01, 0x08, 0x02), "NVMe disk", Support::Held("NVMe, held", "NVMe, in use")),
             ((0x02, 0x80, 0x00), "wireless or other network", Support::None),
             ((0x03, 0x00, 0x00), "display", Support::Used("boot screen only")),
-            ((0x04, 0x03, 0x00), "sound (HD Audio)", Support::Held("HD Audio, held")),
+            ((0x04, 0x03, 0x00), "sound (HD Audio)", Support::Held("HD Audio, held", "HD Audio, in use")),
             ((0x06, 0x00, 0x00), "host bridge", Support::NotNeeded),
             ((0x0c, 0x03, 0x20), "USB 2 controller", Support::None),
-            ((0x0c, 0x03, 0x30), "USB 3 controller", Support::Held("xHCI, held")),
+            ((0x0c, 0x03, 0x30), "USB 3 controller", Support::Held("xHCI, held", "xHCI, in use")),
             ((0x0d, 0x11, 0x00), "Bluetooth", Support::None),
             ((0xff, 0x00, 0x00), "other device", Support::None),
         ] {
@@ -167,10 +170,17 @@ mod tests {
     }
 
     #[test]
+    fn a_driver_that_needs_dma_is_in_use_only_while_it_is() {
+        let disk = found((0x1b36, 0x0010), (0x01, 0x08, 0x02)).support();
+        assert_eq!((disk.label(false), disk.label(true)), ("NVMe, held", "NVMe, in use"));
+        assert_eq!(Support::None.label(true), "no driver");
+    }
+
+    #[test]
     fn ethernet_drivers_match_exact_parts_only() {
         let ethernet = (0x02, 0x00, 0x00);
-        assert_eq!(found((0x8086, 0x10d3), ethernet).support(), Support::Held("82574L, held"));
-        assert_eq!(found((0x1af4, 0x1041), ethernet).support(), Support::Held("virtio-net, held"));
+        assert_eq!(found((0x8086, 0x10d3), ethernet).support(), Support::Held("82574L, held", "82574L, in use"));
+        assert_eq!(found((0x1af4, 0x1041), ethernet).support(), Support::Held("virtio-net, held", "virtio-net, in use"));
         for other in [(0x8086, 0x10d4), (0x8086, 0x1041), (0x1af4, 0x1000), (0x10ec, 0x8168)] {
             assert_eq!(found(other, ethernet).support(), Support::None);
         }

@@ -44,6 +44,7 @@ the refused writes.
 - QEMU only. No physical machine's devices are used: real ones have bridges,
   mostly several units, and drivers that were never tried there. Each of
   these is a refusal, not a guess.
-- AMD-Vi has single-driver proofs but no such session. USB is not in it.
+- AMD-Vi has single-driver proofs but no such session. USB came with
+  ADR-0468.
 - One device of a kind on bus 0, attached before the desktop starts. The
   drivers poll, and a disk moves one 512-byte block a command.

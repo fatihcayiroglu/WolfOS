@@ -24,6 +24,8 @@ pub const SCSI_INQUIRY: u8 = 0x12;
 pub const SCSI_READ_CAPACITY_10: u8 = 0x25;
 pub const SCSI_READ_10: u8 = 0x28;
 pub const SCSI_WRITE_10: u8 = 0x2a;
+#[cfg(any(test, protected_desktop))]
+pub const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
 /// The standard INQUIRY data this driver asks for.
 pub const INQUIRY_BYTES: u8 = 36;
 pub const READ_CAPACITY_BYTES: u32 = 8;
@@ -128,6 +130,12 @@ pub fn write10(lba: u64, blocks: u16, block_bytes: u32) -> Result<Command, Error
     transfer10(SCSI_WRITE_10, lba, blocks, block_bytes)
 }
 
+/// What was written goes to the medium, all of it.
+#[cfg(any(test, protected_desktop))]
+pub fn synchronize_cache() -> Command {
+    cdb(&[SCSI_SYNCHRONIZE_CACHE_10, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::None)
+}
+
 /// What a CSW says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -201,6 +209,7 @@ pub fn parse_capacity(bytes: &[u8]) -> Result<(u64, u32), Error> {
 }
 
 /// Fixed-format sense data: sense key, additional sense code and qualifier.
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub fn parse_sense(bytes: &[u8]) -> Result<(u8, u8, u8), Error> {
     if bytes.len() < 14 || bytes[0] & 0x7e != 0x70 {
         return Err(Error::Short);

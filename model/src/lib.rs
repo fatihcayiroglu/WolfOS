@@ -111,6 +111,7 @@ pub mod audio_service;
 pub mod random_service;
 // USB Audio Class descriptors, requests and packets.
 pub mod usb_audio;
+pub mod usb_input;
 // Intel 82574L Ethernet: registers and descriptor rings.
 pub mod bluetooth;
 pub mod e1000e;
