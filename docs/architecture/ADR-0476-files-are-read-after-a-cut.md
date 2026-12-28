@@ -23,7 +23,11 @@ which nobody types after a crash and which held the desktop until it was done.
 - **A share for the disk.** Under load the desktop waited up to 20 ms for each
   file, one after the other, and looked at a busy disk for up to 10 ms each time
   round: programs' sound calls came too late and a recording lost input. Now,
-  after a wait without result, nobody waits again for four times as long.
+  after a wait without result, nobody waits again for four times as long. Kept
+  pages and waiting blocks are found through an index, and a page that waits to
+  be written is taken from the queue rather than asked of the disk.
+- **Settling ends.** A change given up halfway left blocks that no flush was
+  asked for, and `halt` would have waited for one for ever. It asks now.
 
 ## What stays
 
@@ -47,4 +51,28 @@ What a flush has confirmed stays if the disk keeps its word:
   unit. While a tone plays, files are read, copied, fetched and recorded; then the
   machine is killed as it writes, and every file is whole.
 
-MEASURED
+## Before and after
+
+`scripts/measure_desktop_disk.py`, two runs each, against main before ADR-0473.
+QEMU with an IDE disk and two processors; it says nothing about real hardware.
+
+| | before | after |
+|---|---|---|
+| desktop away while a program loads at 8 reads/s, 640x480 | 1.91 s | 0.00 s |
+| the same, 7680x4320 | 1.94-1.95 s | 0.01 s |
+| `disktest 4096 60`: 4 MiB, read back, 60 small saves | 4.0-4.2 s | 4.5 s |
+| processor time for that | 2.2-2.6 s | 2.4 s |
+| kernel memory (`size`) | 62.9 MiB | 67.0 MiB |
+
+Writing 4 MiB and reading it back alone went from 0.95 s to 0.54 s. Many small
+saves one after the other became about a tenth slower: each gives the desktop a
+turn instead of holding it. The memory is the kept pages and the queue, whose size is
+fixed.
+
+## Limits
+
+- Sound came through whole in the load smoke when the host had processors to
+  spare. On a busy host it sometimes lost some; the smoke
+  repeats once for that, and says so.
+- Mechanical disks, controllers with several queues and real power cuts are not
+  tested.
