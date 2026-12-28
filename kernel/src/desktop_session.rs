@@ -846,6 +846,82 @@ fn random(bytes: &mut [u8]) -> bool {
     generator.as_mut().is_some_and(|generator| generator.fill(bytes).is_ok())
 }
 
+/// Sound goes on while a disk is slow (ADR-0467).
+#[cfg(protected_desktop)]
+mod sounding {
+    use super::*;
+    use core::ptr::NonNull;
+
+    /// How long a disk has the processor before sound is looked after again,
+    /// in ticks: well within what the device's ring and a program's queue hold.
+    const EVERY: u64 = 2;
+
+    /// The session's services while it runs, and when they were last served.
+    static mut SESSION: Option<NonNull<RefCell<Services<'static>>>> = None;
+    static mut SERVED: u64 = 0;
+
+    /// While this lives `keep` may serve the session it was made of.
+    pub(super) struct Kept<'a>(core::marker::PhantomData<&'a ()>);
+
+    impl<'a> Kept<'a> {
+        pub(super) fn new(services: &'a RefCell<Services<'_>>) -> Self {
+            // SAFETY: only the lifetime changes; `drop` takes the pointer back
+            // before the borrow ends. Boot CPU only.
+            unsafe { SESSION = Some(NonNull::from(services).cast()) };
+            Self(core::marker::PhantomData)
+        }
+    }
+
+    impl Drop for Kept<'_> {
+        fn drop(&mut self) {
+            // SAFETY: boot CPU only.
+            unsafe { SESSION = None };
+        }
+    }
+
+    /// A disk's driver calls this as often as it likes while it waits. If a
+    /// sound is open, programs get a tick of every three, and only their
+    /// audio calls are answered: any other might need the disk that is busy,
+    /// or the desk, which is waiting for it.
+    pub(crate) fn keep() {
+        let now = user_app::ticks();
+        // SAFETY: boot CPU only; `Kept` lives while the pointer is set.
+        let (served, session) = unsafe { (&mut *(&raw mut SERVED), SESSION) };
+        let Some(session) = session else { return };
+        // Without interrupts someone holds the process table.
+        if now < *served + EVERY || !x86_64::instructions::interrupts::are_enabled() {
+            return;
+        }
+        // SAFETY: as above.
+        serve(unsafe { session.as_ref() }, now);
+        *served = user_app::ticks();
+    }
+
+    #[inline(never)]
+    fn serve(services: &RefCell<Services<'_>>, now: u64) {
+        let sounding = |services: &RefCell<Services<'_>>| services.try_borrow().is_ok_and(|s| s.queues.sounding());
+        while user_app::ticks() == now && sounding(services) {
+            user_app::step();
+            user_app::run_aps();
+            x86_64::instructions::interrupts::enable();
+            let Ok(mut services) = services.try_borrow_mut() else { return };
+            let volume = services.volume;
+            let (service, mut mixer) = services.parts();
+            mixer.pump();
+            for request in user_app::requests().into_iter().flatten() {
+                if audio_service::is_audio_call(request.number) {
+                    let value = user_app::user_memory(request.pid, |memory| {
+                        service.call(request.pid, request.number, request.args, volume, &mut mixer, memory)
+                    });
+                    let _ = user_app::answer(request.pid, value);
+                }
+            }
+        }
+    }
+}
+#[cfg(protected_desktop)]
+pub(crate) use sounding::keep as keep_sounding;
+
 /// Show what processes wrote and how ended ones ended, and log the ends.
 /// True if anything changed on the desk.
 #[inline(never)]
@@ -1708,6 +1784,8 @@ fn desktop(
     let mut speed = desk.speed();
     let mut audio = desk.audio_controls();
     services.borrow_mut().volume = audio;
+    #[cfg(protected_desktop)]
+    let _kept = sounding::Kept::new(&services);
     let mut grid = (desk.grid(), desk.maximized());
     // Ticks when WolfMonitor last showed the processes.
     let mut refreshed = 0u64;
