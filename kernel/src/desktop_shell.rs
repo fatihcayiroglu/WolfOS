@@ -50,7 +50,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
     b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
@@ -1055,6 +1055,10 @@ pub trait Volume {
     fn check_system(&mut self, _each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
         Ok(())
     }
+    /// Wait until every change is on the disk.
+    fn settle(&mut self) -> Result<(), &'static [u8]> {
+        Ok(())
+    }
     /// Read every file against its checksum, giving `bad` the path of each
     /// that fails and why: how many files, their bytes, and how many failed.
     fn check(&mut self, _bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
@@ -1589,8 +1593,30 @@ impl Shell {
                 }
                 return true;
             }
+            b"disk sync" => {
+                match volume.settle() {
+                    Ok(()) => {
+                        reply.ran = Some("disk_sync");
+                        reply.put(b"every change is on the disk\r\n");
+                    }
+                    Err(why) => {
+                        reply.ran = Some("disk_sync_failed");
+                        reply.put(b"disk sync: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
             b"disk check" => {
                 reply.ran = Some("disk_check");
+                // What the disk has is checked, not what waits for it.
+                if let Err(why) = volume.settle() {
+                    reply.ran = Some("disk_check_damaged");
+                    reply.put(b"not everything reached the disk: ");
+                    reply.put(why);
+                    reply.put(b"\r\n");
+                }
                 // As many names as leave room for the sum below them.
                 let mut named = 0;
                 let result = volume.check(&mut |path, why| {
@@ -2926,7 +2952,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",

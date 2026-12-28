@@ -37,6 +37,7 @@ use wolfos_model::speech::Speaker;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
+use wolfos_model::write_behind::Failure;
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -87,21 +88,26 @@ impl Boot {
 /// The persistent disk, when a legacy IDE channel has one (ADR-0342).
 struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>);
 
-impl crate::wolffs::Disk for AtaDisk {
-    fn block_size(&self) -> usize {
-        ata_pio::SECTOR
-    }
+/// The driver finds its way back after any error, so none is `Broken`.
+impl crate::desktop_disk::Drive for AtaDisk {
     fn blocks(&self) -> u64 {
         self.0.sectors()
     }
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), crate::wolffs::IoError> {
-        self.0.read_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
+        self.0.read_sector(lba, block).map_err(|_| Failure::Refused)
     }
-    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), crate::wolffs::IoError> {
-        self.0.write_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
+        self.0.start_write(lba, blocks).map_err(|_| Failure::Refused)
     }
-    fn flush(&mut self) -> Result<(), crate::wolffs::IoError> {
-        self.0.flush().map_err(|_| crate::wolffs::IoError)
+    fn start_flush(&mut self) -> Result<(), Failure> {
+        self.0.start_flush().map_err(|_| Failure::Refused)
+    }
+    fn finished(&mut self) -> Option<Result<(), Failure>> {
+        Some(self.0.finished()?.map_err(|_| Failure::Refused))
+    }
+    /// The processor hands over every sector itself.
+    fn most(&self) -> usize {
+        1
     }
 }
 
@@ -110,7 +116,7 @@ static mut ATA_DISK: Option<AtaDisk> = None;
 /// A disk on the primary channel of a PCI IDE controller in
 /// compatibility mode. No port is touched unless PCI reports one, and no
 /// DMA or PCI command register is ever written.
-fn find_disk() -> Option<&'static mut AtaDisk> {
+fn find_disk() -> Option<&'static mut dyn wolf_files::Disk> {
     let mut legacy = None;
     crate::pci::for_each_function(|address| {
         let id = crate::pci::function_identity(address);
@@ -128,7 +134,7 @@ fn find_disk() -> Option<&'static mut AtaDisk> {
             crate::device_watch::claim(controller, "ATA PIO", false);
             // SAFETY: boot CPU only, once, before the desk exists.
             let slot = unsafe { &mut *(&raw mut ATA_DISK) };
-            Some(slot.insert(AtaDisk(ata)))
+            Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata))))
         }
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
@@ -1318,6 +1324,9 @@ fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut De
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=devices reason={error}\n"));
     };
     crate::device_watch::service_slots(now, &mut told);
+    if crate::desktop_disk::ended() {
+        told("The disk refuses writes: the last changes are not on it");
+    }
     watch.step(now, |event| {
         let (found, what) = match event {
             Event::Added(found) => (found, "was added"),
@@ -1358,6 +1367,7 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
     let idle_until = user_app::ticks() + u64::from(user_app::TICK_HZ);
     loop {
         services.borrow_mut().poll();
+        crate::desktop_disk::carry_on();
         refresh();
         x86_64::instructions::interrupts::disable();
         if *keyboard {
@@ -1499,6 +1509,10 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
         evidence(packets);
         // No engine may run on into a stopped or restarting machine.
         services.borrow_mut().stop();
+        // `halt` waits for the disk once the programs have ended.
+        if !matches!(action, Action::Halt) {
+            crate::desktop_disk::settle();
+        }
     }
     match action {
         // The desk handles these itself.
@@ -1560,6 +1574,7 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     }
     // A call answered above may have opened the device again.
     services.borrow_mut().stop();
+    crate::desktop_disk::settle();
     x86_64::instructions::interrupts::disable();
     serial::write_line("WOLFOS_DESKTOP_HALT");
 }
@@ -1661,7 +1676,7 @@ fn desktop(
     // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
     // disk waits for `disk format`; any other disk is left alone.
     let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
-    if let Some(disk) = disk.or_else(|| find_disk().map(|disk| disk as _)) {
+    if let Some(disk) = disk.or_else(find_disk) {
         match wolf_files.use_disk(disk) {
             Ok(()) => {}
             Err((disk, why)) => {

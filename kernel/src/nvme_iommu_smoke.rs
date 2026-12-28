@@ -131,6 +131,7 @@ pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_on
 mod desktop {
     use super::{DATA_A, DATA_C, Frames, Io, NSID, Queue, Regs, layout, nvme};
     use crate::desktop_disk::{BLOCK, Drive, Failure};
+    use crate::patience::Patience;
     #[cfg(not(protected_desktop))]
     use crate::desktop_disk;
     use crate::serial;
@@ -146,12 +147,40 @@ mod desktop {
         regs: Regs,
         frames: &'a Frames,
         blocks: u64,
+        under_way: Option<UnderWay>,
+    }
+
+    /// The command the controller has, and how long it has had it.
+    struct UnderWay {
+        cid: u16,
+        patience: Patience,
+        looks: u64,
     }
 
     impl Namespace<'_> {
         fn command(&mut self, build: impl FnOnce(u16) -> layout::Command) -> Result<(), Failure> {
             let completion = self.io.execute(self.regs, build).map_err(Failure::Broken)?;
             if completion.succeeded() { Ok(()) } else { Err(Failure::Refused) }
+        }
+
+        fn start(&mut self, build: impl FnOnce(u16) -> layout::Command) -> Result<(), Failure> {
+            let cid = self.io.cid();
+            let tail = self.io.push(build(cid)).map_err(Failure::Broken)?;
+            self.regs.ring_submission(self.io.qid, tail);
+            self.under_way = Some(UnderWay { cid, patience: Patience::new(nvme::WAIT_SPINS), looks: 0 });
+            Ok(())
+        }
+
+        fn look(&mut self) -> Result<Option<layout::Completion>, &'static str> {
+            let Some(command) = &mut self.under_way else { return Ok(None) };
+            if let Some(completion) = self.io.take(self.regs)? {
+                return if completion.cid == command.cid { Ok(Some(completion)) } else { Err("completion_for_other_command") };
+            }
+            if command.looks % nvme::FATAL_CHECK_EVERY == 0 && layout::fatal(Regs::csts()) {
+                return Err("controller_fatal_status");
+            }
+            command.looks += 1;
+            if command.patience.still() { Ok(None) } else { Err("command_timeout") }
         }
     }
 
@@ -165,13 +194,26 @@ mod desktop {
             block.copy_from_slice(&self.frames.page(DATA_A)[..BLOCK]);
             Ok(())
         }
-        fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), Failure> {
-            self.frames.page(DATA_C)[..BLOCK].copy_from_slice(block);
+        fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
+            self.frames.page(DATA_C)[..blocks.len()].copy_from_slice(blocks);
             let buffer = self.frames.dma[DATA_C];
-            self.command(|cid| layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, 1))
+            self.start(|cid| layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, (blocks.len() / BLOCK) as u32))
         }
-        fn flush(&mut self) -> Result<(), Failure> {
-            self.command(|cid| layout::flush(cid, NSID))
+        fn start_flush(&mut self) -> Result<(), Failure> {
+            self.start(|cid| layout::flush(cid, NSID))
+        }
+        fn finished(&mut self) -> Option<Result<(), Failure>> {
+            let ended = match self.look() {
+                Ok(completion) if completion?.succeeded() => Ok(()),
+                Ok(_) => Err(Failure::Refused),
+                Err(why) => Err(Failure::Broken(why)),
+            };
+            self.under_way = None;
+            Some(ended)
+        }
+        #[cfg(protected_desktop)]
+        fn waiting(&mut self) {
+            crate::desktop_session::keep_sounding();
         }
     }
 
@@ -203,7 +245,7 @@ mod desktop {
         if namespace.block_bytes as usize != BLOCK {
             return Err("namespace_blocks_not_512_bytes");
         }
-        desktop(&mut Namespace { io: &mut controller.io, regs, frames, blocks: namespace.size_blocks })?;
+        desktop(&mut Namespace { io: &mut controller.io, regs, frames, blocks: namespace.size_blocks, under_way: None })?;
         let mut io = Io { queue: &mut controller.io, regs, blocks: (layout::PAGE_BYTES / BLOCK) as u32 };
         if io.read(frames.dma[DATA_C])? != 0 {
             return Err("reference_read_failed");

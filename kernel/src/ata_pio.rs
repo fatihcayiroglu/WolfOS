@@ -91,6 +91,8 @@ pub struct Ata<P: Ports> {
     sectors: u64,
     /// A wait ran out: the disk is not waited for again until it is ready.
     lost: bool,
+    /// The wait for the command under way to end (ADR-0471).
+    under_way: Option<Wait>,
 }
 
 impl<P: Ports> Ata<P> {
@@ -123,7 +125,7 @@ impl<P: Ports> Ata<P> {
             *word = ports.inw(base + REG_DATA);
         }
         let sectors = identify_sectors(&id)?;
-        Ok(Self { ports, base, control, sectors, lost: false })
+        Ok(Self { ports, base, control, sectors, lost: false, under_way: None })
     }
 
     /// Sectors this driver may use: the disk's, at most LBA28's.
@@ -180,12 +182,40 @@ impl<P: Ports> Ata<P> {
         finished(&mut self.ports, self.base)
     }
 
-    pub fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
+    /// Give the disk a sector to write; `finished` says how it ended.
+    pub fn start_write(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
         if data.len() != SECTOR {
             return Err(AtaError::Range);
         }
         let result = self.write(lba, data);
         self.done(result)
+    }
+
+    /// How the command under way ended, or `None` while the disk is busy.
+    pub fn finished(&mut self) -> Option<Result<(), AtaError>> {
+        let wait = self.under_way.as_mut()?;
+        let status = self.ports.inb(self.base + REG_STATUS);
+        if status & BUSY != 0 && wait.goes_on(&mut self.ports) {
+            return None;
+        }
+        self.under_way = None;
+        let result = if status & BUSY != 0 { Err(AtaError::Timeout) } else { outcome(&mut self.ports, self.base, status) };
+        Some(self.done(result))
+    }
+
+    #[cfg(test)]
+    fn wait(&mut self) -> Result<(), AtaError> {
+        loop {
+            if let Some(result) = self.finished() {
+                return result;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
+        self.start_write(lba, data)?;
+        self.wait()
     }
 
     fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
@@ -194,13 +224,20 @@ impl<P: Ports> Ata<P> {
         for pair in data.chunks_exact(2) {
             self.ports.outw(self.base + REG_DATA, u16::from_le_bytes([pair[0], pair[1]]));
         }
-        finished(&mut self.ports, self.base)
+        self.under_way = Some(Wait::new(&mut self.ports));
+        Ok(())
     }
 
-    /// FLUSH CACHE: returns once every completed write is on the medium.
-    pub fn flush(&mut self) -> Result<(), AtaError> {
+    /// FLUSH CACHE: it has ended once every completed write is on the medium.
+    pub fn start_flush(&mut self) -> Result<(), AtaError> {
         let result = self.flush_cache();
         self.done(result)
+    }
+
+    #[cfg(test)]
+    pub fn flush(&mut self) -> Result<(), AtaError> {
+        self.start_flush()?;
+        self.wait()
     }
 
     fn flush_cache(&mut self) -> Result<(), AtaError> {
@@ -208,7 +245,10 @@ impl<P: Ports> Ata<P> {
         self.ports.outb(self.base + REG_DEVICE, DEVICE_OBSOLETE | LBA);
         settle(&mut self.ports, self.control);
         self.ports.outb(self.base + REG_CMD, CMD_FLUSH);
-        finished(&mut self.ports, self.base)
+        // The status register answers for the new command after 400 ns.
+        settle(&mut self.ports, self.control);
+        self.under_way = Some(Wait::new(&mut self.ports));
+        Ok(())
     }
 }
 
@@ -276,6 +316,11 @@ fn wait_data<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
 
 fn finished<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
     let status = wait_not_busy(ports, base)?;
+    outcome(ports, base, status)
+}
+
+/// What `status` says of a command that has ended.
+fn outcome<P: Ports>(ports: &mut P, base: u16, status: u8) -> Result<(), AtaError> {
     if status & (ERR | DF) != 0 {
         return Err(AtaError::Device { status, error: ports.inb(base + REG_ERR) });
     }
@@ -564,7 +609,7 @@ mod tests {
     }
 
     fn slow(ports: &mut Slow) -> Ata<&mut Slow> {
-        Ata { ports, base: PRIMARY, control: PRIMARY_CONTROL, sectors: 8, lost: false }
+        Ata { ports, base: PRIMARY, control: PRIMARY_CONTROL, sectors: 8, lost: false, under_way: None }
     }
 
     #[test]
