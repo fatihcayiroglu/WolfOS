@@ -4045,7 +4045,7 @@ pub mod desk {
                 if !speaker.speaking() || self.helper.spoken.0 != self.helper.shown.0 {
                     return Ok(());
                 }
-                speaker.at()
+                speaker.around()
             };
             let (cols, rows) = self.helper.caption.grid();
             let page = lines(self.helper.narrator.text(), cols, rows).take_while(|&(from, _)| from <= at).count().saturating_sub(1) / rows;
@@ -9715,7 +9715,7 @@ pub mod desk {
             assert_eq!(mon_row(&desk, 2).trim_end(), "   1 spin      3 0xc        2   0%");
             desk.monitor_key(RIGHT).unwrap();
             let page: Vec<String> = (0..17).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
-            assert_eq!(page[..5], [" Desktop", " DEVICE             USE     DMA", " Ethernet           none    ON", " Ethernet           none    ON", " wireless or other  in use  walled"]);
+            assert_eq!(page[..5], [" Unknown PC", " DEVICE             USE     DMA", " Ethernet           none    ON", " Ethernet           none    ON", " wireless or other  in use  walled"]);
             assert_eq!(page[16], " 1 of 15  Enter: more  E: errors");
             let page = |desk: &Desk| -> Vec<String> { (0..17).map(|r| mon_row(desk, r).trim_end().to_string()).collect() };
             // Down past the end stays on the last, and the list follows.
@@ -9741,7 +9741,7 @@ pub mod desk {
             assert_eq!(errors[..3], [" Device errors, the newest last", " 0:02 disk", "   write failed"]);
             assert_eq!(errors[13..], [" 1:08 usb4.1, 3 times", "   transfer timeout", " Esc  the list", ""]);
             desk.monitor_key(BACKSPACE).unwrap();
-            assert_eq!(page(&desk)[0], " Desktop");
+            assert_eq!(page(&desk)[0], " Unknown PC");
             desk.monitor_key(RIGHT).unwrap();
             let page: Vec<String> = (0..3).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
             assert_eq!(page, [" Battery 1   4%, charging", " Charger     connected", ""]);

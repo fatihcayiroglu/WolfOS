@@ -3761,10 +3761,10 @@ mod tests {
         assert!(action == Action::Setup(tablet) && shown.contains("device: Tablet, chosen\r\nfound: Laptop, the SMBIOS chassis type\r\n"), "{shown}");
         assert_eq!(ask(b"device auto\r", tablet).0, Action::Setup(Setup::PLAIN));
         let (action, shown) = ask(b"device toaster\r", tablet);
-        assert!(action == Action::None && shown.contains("device auto | desktop | laptop | tablet | 2in1 | minipc | workstation | server | virtual\r\n"), "{shown}");
+        assert!(action == Action::None && shown.contains("device auto | desktop | laptop | tablet | 2in1 | minipc | workstation | server | virtual | aio\r\n"), "{shown}");
         let mut none = Reply::new();
         device_command(b"", facts(), &mut none);
-        assert_eq!(text(&none), "device: Desktop, found: the firmware does not say\r\nbattery: not known, lid: not known\r\n");
+        assert_eq!(text(&none), "device: Unknown PC, found: the firmware does not say\r\nbattery: not known, lid: not known\r\n");
     }
 
     #[test]

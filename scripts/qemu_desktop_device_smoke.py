@@ -97,10 +97,11 @@ def main():
             ("laptop", BARE + case(0x0a) + parts, {"kind": "laptop", "source": "chassis", "chassis": "0x0a", "battery": "1", "lid": "1", "hypervisor": "0"}),
             ("server", BARE + case(0x17) + ["-machine", "smbios-entry-point-type=64"], {"kind": "server", "source": "chassis", "chassis": "0x17"}),
             ("minipc", BARE + case(0x23), {"kind": "minipc", "source": "chassis", "chassis": "0x23"}),
+            ("aio", BARE + case(0x0d), {"kind": "aio", "source": "chassis", "chassis": "0x0d"}),
             ("2in1", BARE + case(0x1f) + parts, {"kind": "2in1", "source": "chassis", "chassis": "0x1f"}),
             ("mislabelled", BARE + case(0x03) + parts, {"kind": "laptop", "source": "battery", "chassis": "0x03"}),
             # QEMU's own case is "other".
-            ("unnamed", BARE, {"kind": "desktop", "chassis": "0x01", "hypervisor": "0"}),
+            ("unnamed", BARE, {"kind": "unknown", "source": "fallback", "chassis": "0x01", "hypervisor": "0"}),
         ]
         with ThreadPoolExecutor(max_workers=3) as pool:
             for line in pool.map(lambda boot: one(iso, base, *boot), boots):
