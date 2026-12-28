@@ -8,7 +8,8 @@
 - protected-desktop testi işlemci aşırı yüklenince (3 meşgul döngü) hem 2fd75d2'de hem 0470'te `play exit=7` ile kalıyor: eskiden beri olan ana makine açlığı, 0470 kaynaklı değil. Boş makinede geçiyor.
 - **ADR-0471 bitti**: WolfFS altında arkadan yazma kuyruğu (NVMe, AHCI, IDE). 8 yazma/s diskte kopyalama masaüstünü 2,28 s yerine 0,13 s tutuyor. Güç kesme, reddedilen superblock, yavaş disk + ses + ağ testleri QEMU'da geçti. `disk sync` komutu eklendi.
 - Main P0 (`9b0e6485`, koşu 52369567064) yeşil. 0468-0471 PR olarak P0'a gönderildi.
-- Sıradaki: disk okumalarında ağ/pencerelerin beklemesi (kalan sınır), sonra USB/AMD-Vi/touchpad, WolfPower.
+- PR #694 (`e6437140`) P0'da. **ADR-0472** (okumalar 8 blokluk, 1 MiB önbellek) yalnızca yerelde ve bu yedekte; PR dalına CI bitince/merge sonrası gönderilecek.
+- Sıradaki: USB/AMD-Vi/touchpad, WolfPower.
 
 Güncelleme: 2026-12-28. Bu dosya `backup/vigilant-curie` dalındadır; çalışma
 dalı `claude/vigilant-curie-djd7ef`, main'e giden yol PR'dır.
