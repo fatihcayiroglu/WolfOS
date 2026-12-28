@@ -92,6 +92,10 @@ pub trait Drive {
     }
 }
 
+/// Gives what it is called with each first block and how many follow, the same
+/// every time.
+pub type Spans<'a> = dyn Fn(&mut dyn FnMut(u64, u64)) + 'a;
+
 /// Commands that did what was asked, those refused, and flushes promised.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counts {
@@ -109,6 +113,13 @@ pub struct Counts {
     pub deepest: usize,
     /// The most commands the disk had at once.
     pub at_once: usize,
+}
+
+impl Counts {
+    /// Commands that have ended, however they did.
+    pub const fn ended(&self) -> u64 {
+        self.reads + self.writes + self.flushes + self.refused + self.cancelled + self.restarts
+    }
 }
 
 /// What is known of a kept page.
@@ -302,6 +313,12 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     /// Blocks and flushes that are not on the disk yet.
     pub const fn waiting(&self) -> usize {
         self.len
+    }
+
+    /// Whether `count` more blocks and flushes find room without waiting. True
+    /// too if waiting makes no more.
+    pub const fn fits(&self, count: usize) -> bool {
+        self.len == 0 || self.ended.is_some() || self.len.saturating_add(count) <= N
     }
 
     /// Whether something waits to be written.
@@ -633,16 +650,17 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     /// many, without waiting for the disk. If not, they are asked for: call
     /// again, with the same `who`, until it does. One is served at a time.
     /// True too if there is nothing to gain by waiting.
-    pub fn fetch(&mut self, drive: &mut dyn Drive, who: u64, spans: impl Iterator<Item = (u64, u64)>) -> bool {
+    pub fn fetch(&mut self, drive: &mut dyn Drive, who: u64, spans: &Spans<'_>) -> bool {
         self.look(drive);
         if self.lost {
             return true;
         }
         let (mut pages, mut here, mut wishes, mut wished) = (0, true, [0; WISHES], 0);
-        for (lba, count) in spans {
-            let end = lba.saturating_add(count).min(drive.blocks());
+        let blocks = drive.blocks();
+        spans(&mut |lba, count| {
+            let end = lba.saturating_add(count).min(blocks);
             if lba >= end {
-                continue;
+                return;
             }
             for page in place(lba).0..=place(end - 1).0 {
                 pages += 1;
@@ -657,7 +675,7 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
                     }
                 }
             }
-        }
+        });
         // More than is kept would never all be here.
         if here || pages > PAGES - 2 * LANES {
             if self.turn == who {
@@ -1099,6 +1117,10 @@ mod tests {
         assert_eq!((queue.flushes(), queue.counts().flushes > 1, queue.waiting()), ((1, 1), true, 0));
     }
 
+    fn spans(list: &[(u64, u64)]) -> impl Fn(&mut dyn FnMut(u64, u64)) {
+        move |each| list.iter().for_each(|&(lba, count)| each(lba, count))
+    }
+
     #[test]
     fn a_fetch_never_waits_and_what_it_brought_is_read_at_once() {
         for lanes in [0, 4] {
@@ -1107,8 +1129,8 @@ mod tests {
             for (lba, block) in disk.blocks.iter_mut().enumerate() {
                 block.fill(lba as u8);
             }
-            let spans = [(3, 10), (40, 1)];
-            let polls = until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, spans.into_iter()));
+            let asked = [(3, 10), (40, 1)];
+            let polls = until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, &spans(&asked)));
             assert!(polls > 5);
             assert_eq!((disk.read, disk.said.len()), (3, 0));
             // The rest is in memory.
@@ -1119,8 +1141,8 @@ mod tests {
             }
             assert_eq!((disk.read, queue.busy()), (3, false));
             // More than is kept, nothing at all, and past the end: no use waiting.
-            assert!(queue.fetch(&mut disk, 1, [(0, 64)].into_iter()));
-            assert!(queue.fetch(&mut disk, 1, [(5, 0), (900, 3)].into_iter()));
+            assert!(queue.fetch(&mut disk, 1, &spans(&[(0, 64)])));
+            assert!(queue.fetch(&mut disk, 1, &spans(&[(5, 0), (900, 3)])));
         }
     }
 
@@ -1128,15 +1150,15 @@ mod tests {
     fn a_fetch_goes_before_waiting_writes_and_does_not_starve_them() {
         let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(5));
         assert_eq!(save(&mut queue, &mut disk, &[1, 3, 5, 7, 9], 1, 2), Ok(()));
-        assert!(!queue.fetch(&mut disk, 1, [(40, 1)].into_iter()));
-        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, [(40, 1)].into_iter()));
+        assert!(!queue.fetch(&mut disk, 1, &spans(&[(40, 1)])));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, &spans(&[(40, 1)])));
         assert_eq!(disk.said, [(1, 1)]);
         // Page after page is asked for, and the writes still end.
         let mut round = 0;
         until(&mut queue, &mut disk, |queue, disk| {
             round += 1;
             queue.forget();
-            queue.fetch(disk, 1, [(round % 8 * 8, 1)].into_iter());
+            queue.fetch(disk, 1, &spans(&[(round % 8 * 8, 1)]));
             queue.flushes().1 == 1
         });
     }
@@ -1145,15 +1167,15 @@ mod tests {
     fn two_fetches_take_turns_and_one_that_is_gone_is_passed_over() {
         let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(3));
         let (one, two) = ([(0, 32)], [(32, 32)]);
-        assert!(!queue.fetch(&mut disk, 1, one.into_iter()));
+        assert!(!queue.fetch(&mut disk, 1, &spans(&one)));
         let read = disk.read;
-        assert!(!queue.fetch(&mut disk, 2, two.into_iter()));
+        assert!(!queue.fetch(&mut disk, 2, &spans(&two)));
         assert_eq!(disk.read, read);
-        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, one.into_iter()));
-        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 2, two.into_iter()));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, &spans(&one)));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 2, &spans(&two)));
         queue.forget();
-        assert!(!queue.fetch(&mut disk, 1, one.into_iter()));
-        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 2, two.into_iter()));
+        assert!(!queue.fetch(&mut disk, 1, &spans(&one)));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 2, &spans(&two)));
     }
 
     #[test]
@@ -1162,10 +1184,10 @@ mod tests {
             for slow in 1..12 {
                 let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(12));
                 disk.lanes = lanes;
-                assert!(!queue.fetch(&mut disk, 1, [(8, 8)].into_iter()));
+                assert!(!queue.fetch(&mut disk, 1, &spans(&[(8, 8)])));
                 disk.slow = slow;
                 assert_eq!(save(&mut queue, &mut disk, &[9], 5, 30), Ok(()));
-                until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, [(8, 8)].into_iter()));
+                until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, &spans(&[(8, 8)])));
                 let mut block = [0; BLOCK];
                 assert_eq!(queue.read(&mut disk, 9, &mut block), Ok(()));
                 assert_eq!(block, [5; BLOCK], "lanes {lanes} slow {slow}");
@@ -1178,7 +1200,7 @@ mod tests {
         let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(4));
         (disk.lanes, disk.restarts) = (4, 100);
         assert_eq!(save(&mut queue, &mut disk, &[4, 9, 20], 1, 1), Ok(()));
-        assert!(!queue.fetch(&mut disk, 1, [(48, 1)].into_iter()));
+        assert!(!queue.fetch(&mut disk, 1, &spans(&[(48, 1)])));
         disk.breaks = 1;
         assert_eq!(queue.settle(&mut disk), Ok(()));
         assert!([4, 9, 20].iter().all(|&lba| disk.blocks[lba] == [1; BLOCK]));
@@ -1186,7 +1208,7 @@ mod tests {
         // A page it hangs on is found out and left alone; its neighbours are read.
         disk.hangs = 50;
         let mut block = [0; BLOCK];
-        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, [(40, 24)].into_iter()));
+        until(&mut queue, &mut disk, |queue, disk| queue.fetch(disk, 1, &spans(&[(40, 24)])));
         assert_eq!([41, 50, 57].map(|lba| queue.read(&mut disk, lba, &mut block)), [Ok(()), Err(()), Ok(())]);
         assert_eq!((queue.counts().restarts, queue.lost()), (2, false));
         // One it breaks on every time is given up.
@@ -1232,7 +1254,7 @@ mod tests {
                     disk.breaks = usize::from(dice.roll(400) == 0);
                     queue.step(&mut disk);
                     if dice.roll(4) == 0 {
-                        queue.fetch(&mut disk, 1, [(dice.roll(64), 9)].into_iter());
+                        queue.fetch(&mut disk, 1, &spans(&[(dice.roll(64), 9)]));
                     }
                     if dice.roll(4) == 0 {
                         // Reads give the newest, whatever the disk has.

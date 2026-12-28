@@ -1028,6 +1028,11 @@ pub trait Volume {
     fn storage(&mut self) -> Storage {
         Storage::default()
     }
+    /// Whether reading `path`, or with `copies` copying it, would not wait for
+    /// the disk (ADR-0474). If not, it is on its way: ask again.
+    fn ready(&mut self, _path: &str, _copies: bool) -> bool {
+        true
+    }
     /// Make the waiting blank disk the volume; its size in KiB.
     fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
         Err(b"no_disk")
@@ -1410,6 +1415,8 @@ pub struct Shell {
     foreground: Option<u64>,
     /// The last key was Tab.
     tabbed: bool,
+    /// The line was entered, and runs once what it reads is in memory.
+    parked: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1433,7 +1440,7 @@ impl Shell {
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
             history: [Line::EMPTY; HISTORY], history_count: 0,
             history_next: 0, history_pos: 0, draft: Line::EMPTY,
-            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None, tabbed: false,
+            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None, tabbed: false, parked: false,
         }
     }
 
@@ -2199,6 +2206,16 @@ impl Shell {
     ) -> Reply {
         let mut reply = Reply::new();
         let mut facts = Some(facts);
+        if self.parked {
+            // As for a program in the foreground.
+            if bytes.contains(&0x03) {
+                self.parked = false;
+                reply.put(b"^C\r\n");
+                reply.put(PROMPT);
+                self.reset_line();
+            }
+            return reply;
+        }
         if let Some(pid) = self.foreground {
             if bytes.contains(&0x03) {
                 reply.put(b"^C\r\n");
@@ -2283,16 +2300,14 @@ impl Shell {
                         reply.ran = Some("unknown");
                         reply.put(b"invalid UTF-8 input\r\n");
                     } else {
+                        self.parked = !self.overflow && !self.ready(volume);
+                        if self.parked {
+                            break;
+                        }
                         let read = facts.take().map(|facts| facts());
                         self.run(read.unwrap_or_default(), &mut reply, volume, procs);
                     }
-                    if !self.overflow && !self.invalid {
-                        self.remember();
-                    }
-                    self.reset_line();
-                    if !matches!(reply.action, Action::Halt | Action::Wait) {
-                        reply.put(PROMPT);
-                    }
+                    self.ran(&mut reply);
                     break;
                 }
                 0x0c => {
@@ -2342,6 +2357,59 @@ impl Shell {
             }
         }
         reply
+    }
+
+    fn ran(&mut self, reply: &mut Reply) {
+        if !self.overflow && !self.invalid {
+            self.remember();
+        }
+        self.reset_line();
+        if !matches!(reply.action, Action::Halt | Action::Wait) {
+            reply.put(PROMPT);
+        }
+    }
+
+    /// Whether a line that was entered waits for the disk and need not any
+    /// more: `go_on` runs it.
+    pub fn may_go_on(&self, volume: &mut dyn Volume) -> bool {
+        self.parked && self.ready(volume)
+    }
+
+    /// Run the line that waited.
+    pub fn go_on(&mut self, facts: impl FnOnce() -> Facts, volume: &mut dyn Volume, procs: &mut dyn Processes) -> Reply {
+        let mut reply = Reply::new();
+        if core::mem::take(&mut self.parked) {
+            self.run(facts(), &mut reply, volume, procs);
+            self.ran(&mut reply);
+        }
+        reply
+    }
+
+    /// Whether the line reads no file that is still on its way from the disk.
+    fn ready(&self, volume: &mut dyn Volume) -> bool {
+        let mut copy = [0u8; LINE];
+        let line = self.spelled(&mut copy);
+        let mut words = words(line);
+        let first = words.next().unwrap_or(b"");
+        let file = match first {
+            b"cat" | b"edit" | b"cp" | b"open" | b"editor" => words.next(),
+            b"run" => words.next().filter(|name| name.ends_with(b".elf")),
+            b"pkg" => words.next().filter(|&verb| verb == b"info" || verb == b"install").and_then(|_| words.next()),
+            _ => None,
+        };
+        let Some(path) = file.and_then(|file| self.resolve(unquote(file).0)) else { return true };
+        volume.ready(path.as_str(), first == b"cp")
+    }
+
+    /// The line, one spelling for a name however it was typed.
+    fn spelled<'c>(&self, copy: &'c mut [u8; LINE]) -> &'c [u8] {
+        let line = trim(self.line.as_str().as_bytes());
+        let spelled = core::str::from_utf8(line).ok().and_then(|line| unicode_text::nfc(line, copy)).map(str::len);
+        let n = spelled.unwrap_or(line.len());
+        if spelled.is_none() {
+            copy[..n].copy_from_slice(line);
+        }
+        &copy[..n]
     }
 
     fn reset_line(&mut self) {
@@ -2842,13 +2910,7 @@ impl Shell {
     fn run(&mut self, facts: Facts, reply: &mut Reply, volume: &mut dyn Volume, procs: &mut dyn Processes) {
         if !self.overflow {
             let mut copy = [0u8; LINE];
-            let line = trim(self.line.as_str().as_bytes());
-            // One spelling for a name, however it was typed.
-            let spelled = core::str::from_utf8(line).ok().and_then(|line| unicode_text::nfc(line, &mut copy)).map(str::len);
-            let n = spelled.unwrap_or(line.len());
-            if spelled.is_none() {
-                copy[..n].copy_from_slice(line);
-            }
+            let n = self.spelled(&mut copy).len();
             if self.app_command(&copy[..n], reply, volume)
                 || self.file_command(&copy[..n], reply, volume)
                 || self.process_command(&copy[..n], reply, procs, volume)
@@ -4260,6 +4322,60 @@ mod tests {
         shell.input(b"\x1b[C\x1b[C", facts);
         shell.input(b"\x7f", facts);
         assert_eq!(shell.line(), "漢x".as_bytes());
+    }
+
+    /// One file, not in memory until asked for `late` times more.
+    struct Slow {
+        late: usize,
+        asked: Vec<(String, bool)>,
+    }
+
+    impl Volume for Slow {
+        fn ready(&mut self, path: &str, copies: bool) -> bool {
+            self.asked.push((path.into(), copies));
+            let late = self.late > 0;
+            self.late -= usize::from(late);
+            !late
+        }
+        fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> { Ok(()) }
+        fn kind(&mut self, _: &str) -> Option<bool> { Some(false) }
+        fn read(&mut self, _: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            out[..4].copy_from_slice(b"text");
+            Ok(4)
+        }
+        fn write(&mut self, _: &str, _: &[u8]) -> Result<(), &'static [u8]> { Ok(()) }
+        fn make_folder(&mut self, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+        fn remove(&mut self, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+        fn copy(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+    }
+
+    #[test]
+    fn a_line_whose_file_is_still_on_the_disk_runs_later() {
+        let mut shell = Shell::new();
+        let mut disk = Slow { late: 2, asked: Vec::new() };
+        let reply = shell.input_on(b"cat a.txt\r", facts, &mut disk);
+        assert_eq!((reply.as_bytes(), reply.ran), (&b"cat a.txt\r\n"[..], None));
+        // Nothing typed meanwhile is taken, as while a program runs.
+        assert_eq!(shell.input_on(b"ls\r", facts, &mut disk).as_bytes(), b"");
+        assert!(!shell.may_go_on(&mut disk));
+        assert!(shell.may_go_on(&mut disk));
+        let reply = shell.go_on(facts, &mut disk, &mut NoProcesses);
+        assert!(reply.as_bytes().starts_with(b"text\r\n") && reply.as_bytes().ends_with(PROMPT) && reply.ran == Some("cat"));
+        assert!(!shell.may_go_on(&mut disk));
+        assert_eq!(shell.go_on(facts, &mut disk, &mut NoProcesses).as_bytes(), b"");
+        // Ctrl-C gives it up.
+        disk.late = 1;
+        shell.input_on(b"cat a.txt\r", facts, &mut disk);
+        assert_eq!(shell.input_on(b"\x03", facts, &mut disk).as_bytes(), [b"^C\r\n", PROMPT].concat());
+        assert!(!shell.may_go_on(&mut disk) && shell.line().is_empty());
+        // Which lines read what.
+        disk.asked.clear();
+        for line in ["cp \"a b\" c", "run apps/x.elf 1", "run hello", "edit n", "open p.png", "pkg info q.wpkg", "pkg list", "rm r", "ls", "cat"] {
+            shell.input_on(format!("{line}\r").as_bytes(), facts, &mut disk);
+        }
+        let asked: Vec<_> = disk.asked.iter().map(|(path, copies)| (path.as_str(), *copies)).collect();
+        assert_eq!(asked, [("a b", true), ("apps/x.elf", false), ("n", false), ("p.png", false), ("q.wpkg", false)]);
     }
 
     const PROGRAMS: Programs = &[("hello", "prints a greeting"), ("spin", "loops")];

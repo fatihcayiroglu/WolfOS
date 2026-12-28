@@ -340,6 +340,12 @@ impl process_calls::Backend for Family<'_, '_, '_> {
     fn free(&self) -> usize {
         user_app::free_slots()
     }
+    fn ready(&mut self, parent: u64, program: process_calls::Program<'_>) -> bool {
+        match program {
+            process_calls::Program::BuiltIn(_) => true,
+            process_calls::Program::Installed { path, .. } => self.desk.ready(parent, path),
+        }
+    }
     fn start(&mut self, parent: u64, program: process_calls::Program<'_>, args: &[u8]) -> Result<u64, process_calls::Error> {
         use process_calls::{Error, Program};
         // As `run` starts it: its own identity, consent to nothing.
@@ -431,6 +437,12 @@ impl app_files::Store for DeskFiles<'_, '_> {
     }
     fn info(&mut self, path: &str) -> Result<(u64, bool), app_files::Fail> {
         self.0.entry_info(path).ok_or(app_files::Fail::NotFound)
+    }
+    fn ready(&mut self, who: u64, path: &str) -> bool {
+        self.0.ready(who, path)
+    }
+    fn room(&mut self, who: u64, bytes: usize) -> bool {
+        self.0.room(who, bytes)
     }
 }
 
@@ -1044,6 +1056,9 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
         let mut primary = DeskFiles(desk);
         let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
         let mut memory = user_app::WaitingMemory(request.pid);
+        if !files.ready(request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store) {
+            continue;
+        }
         let value = files.call(
             request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
         );
@@ -1414,7 +1429,7 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
             }
         }
         // Once a second even with nothing to run, for the clock shown.
-        if user_app::runnable() || user_app::ticks() >= idle_until {
+        if user_app::runnable() || crate::desktop_disk::wanted() || user_app::ticks() >= idle_until {
             x86_64::instructions::interrupts::enable();
             return Input::Idle;
         }
@@ -1518,6 +1533,45 @@ fn prove(desk: &mut Desk<'_>) {
         Ok(false) => {}
         Err(why) => serial::write_fmt(format_args!("WOLFOS_SYSTEM_NOT_PROVEN reason={why:?}\n")),
     }
+}
+
+/// Tell of the command that came of a key, or of the disk at last, and do what
+/// it asks of the kernel. True to stop the machine.
+#[inline(never)]
+fn ran(
+    done: Result<Option<Outcome>, desk::DeskError>,
+    stage: &str,
+    boot: &Boot,
+    packets: &ps2_mouse::Packets,
+    services: &RefCell<Services<'_>>,
+    desk: &mut Desk<'_>,
+    shown: &mut Shown<'_>,
+) -> bool {
+    let (ran, action) = match done {
+        Ok(Some(Outcome { ran, action, .. })) => (ran, action),
+        Ok(None) => return false,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage={stage} reason={error}\n"));
+            return false;
+        }
+    };
+    user_app::set_zone(desk.zone());
+    if let Some(name) = ran {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+        if name == "smp" {
+            log_smp();
+        }
+        if name == "gpu" {
+            log_gpu();
+        }
+    }
+    if let Action::Screenshot(shot) = action {
+        screenshot(shot, desk, shown);
+    }
+    if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+        prove(desk);
+    }
+    act(action, boot, packets, services)
 }
 
 /// Do what a command asked of the machine; true when the desktop is to end.
@@ -1878,6 +1932,10 @@ fn desktop(
                     prove(&mut desk);
                 }
                 watch_devices(&mut watch, now, &mut desk);
+                let done = desk.go_on(|| facts(&boot), &mut shown);
+                if ran(done, "disk", &boot, &packets, &services, &mut desk, &mut shown) {
+                    return halt(&mut desk, &services);
+                }
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, &mut shown)) {
@@ -1890,29 +1948,9 @@ fn desktop(
             Input::Key(byte) => {
                 desk.tell_ticks(user_app::ticks());
                 for event in set1.feed(byte).as_slice() {
-                    match desk.key(event.usage, event.down, || facts(&boot), &mut shown) {
-                        Ok(Outcome { ran, action, .. }) => {
-                            user_app::set_zone(desk.zone());
-                            if let Some(name) = ran {
-                                serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
-                                if name == "smp" {
-                                    log_smp();
-                                }
-                                if name == "gpu" {
-                                    log_gpu();
-                                }
-                            }
-                            if let Action::Screenshot(shot) = action {
-                                screenshot(shot, &mut desk, &mut shown);
-                            }
-                            if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
-                                prove(&mut desk);
-                            }
-                            if act(action, &boot, &packets, &services) {
-                                return halt(&mut desk, &services);
-                            }
-                        }
-                        Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=key reason={error}\n")),
+                    let done = desk.key(event.usage, event.down, || facts(&boot), &mut shown).map(Some);
+                    if ran(done, "key", &boot, &packets, &services, &mut desk, &mut shown) {
+                        return halt(&mut desk, &services);
                     }
                 }
             }

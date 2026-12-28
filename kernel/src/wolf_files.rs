@@ -166,6 +166,16 @@ impl Disk for Store<'_> {
             Store::System(disk, data) => disk.read(inside(data, lba)?, block),
         }
     }
+    fn ready(&mut self, who: u64, room: usize, spans: &wolffs::Spans<'_>) -> bool {
+        match self {
+            Store::Ram(_) => true,
+            Store::Disk(disk) => disk.ready(who, room, spans),
+            Store::System(disk, data) => {
+                let first = data.first;
+                disk.ready(who, room, &|each| spans(&mut |lba, count| each(first + lba, count)))
+            }
+        }
+    }
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
         match self {
             Store::Ram(ram) => ram.write(lba, block),
@@ -275,6 +285,8 @@ const PAGE_DOWN: u16 = 0x4e;
 const DOWN: u16 = 0x51;
 const ENTER: u16 = 0x28;
 const KEYPAD_ENTER: u16 = 0x58;
+/// Shift and the like: keys that do nothing by themselves.
+const FIRST_MODIFIER: u16 = 0xe0;
 const BACKSPACE: u16 = 0x2a;
 const ESCAPE: u16 = 0x29;
 const DELETE: u16 = 0x4c;
@@ -318,6 +330,10 @@ impl Prompt {
         }
     }
 }
+
+/// Who asks for a file with `Files::ready`: a program by its pid, and these.
+pub const BY_FILES: u64 = u64::MAX;
+pub const BY_SHELL: u64 = u64::MAX - 1;
 
 /// A path held between WolfFS calls.
 #[derive(Clone, Copy)]
@@ -418,6 +434,8 @@ pub enum Note {
     /// I was pressed on the selected entry.
     Properties,
     Refused(Error),
+    /// The file a key is about is on its way from the disk.
+    Reading,
 }
 
 pub struct Files<'a> {
@@ -457,6 +475,8 @@ pub struct Files<'a> {
     by_size: bool,
     /// The file WolfEditor should open.
     edit: Option<Held>,
+    /// The key that waits for the disk, and the file it is about.
+    waits: Option<(u16, Held)>,
 }
 
 impl<'a> Files<'a> {
@@ -500,6 +520,7 @@ impl<'a> Files<'a> {
             search: None,
             by_size: false,
             edit: None,
+            waits: None,
         }
     }
 
@@ -791,6 +812,32 @@ impl<'a> Files<'a> {
         }
         let volume = self.volume.as_ref().ok_or(Error::NotFormatted)?;
         volume.read(&mut self.disk, &mut self.scratch, path, out)
+    }
+
+    /// Whether reading `path`, or with `copies` copying it, would not wait for
+    /// the disk (ADR-0474). If not, it is on its way: ask again as `who`.
+    pub fn ready(&mut self, who: u64, path: &str, copies: bool) -> bool {
+        if self.archive_path(path) {
+            return true;
+        }
+        self.volume.as_ref().is_none_or(|volume| volume.ready(&mut self.disk, who, path, copies))
+    }
+
+    /// `ready`, for what starting the program at `path` reads beside it: the
+    /// registry that says which package it is from.
+    pub fn package_ready(&mut self, who: u64, path: &str) -> bool {
+        #[cfg(wolfos_desktop)]
+        if path.ends_with(".elf") || path.ends_with(".wpkg") {
+            return self.ready(who, crate::wolfpkg::REGISTRY, false);
+        }
+        let _ = (who, path);
+        true
+    }
+
+    /// Whether a file of `bytes` can be written without waiting for the disk.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn room(&mut self, who: u64, bytes: usize) -> bool {
+        self.volume.as_ref().is_none_or(|volume| self.disk.ready(who, volume.room(bytes as u64), &|_| {}))
     }
 
     /// Write a whole file for WolfEditor, in one WolfFS transaction.
@@ -1244,6 +1291,47 @@ impl<'a> Files<'a> {
         if let Some(prompt) = self.prompt {
             return self.prompt_input(prompt, usage, typed);
         }
+        // Another key is instead of the one that waits.
+        let gave_up = usage < FIRST_MODIFIER && self.waits.take().is_some();
+        if gave_up {
+            self.note = Note::None;
+        }
+        if let Some(about) = self.reads(usage) && !self.ready(BY_FILES, about.as_str(), usage == KEY_V) {
+            self.waits = Some((usage, about));
+            self.note = Note::Reading;
+            return Event::Changed;
+        }
+        match self.press(usage) {
+            Event::None if gave_up => Event::Changed,
+            event => event,
+        }
+    }
+
+    /// The file `usage` would read.
+    fn reads(&self, usage: u16) -> Option<Held> {
+        match usage {
+            KEY_V if self.viewing.is_none() && self.copying => self.cut,
+            ENTER | KEYPAD_ENTER if self.viewing.is_none() => {
+                self.selected_entry().filter(|entry| !entry.is_dir() && shown_by(entry.name()).is_none())?;
+                self.selected_path()
+            }
+            KEY_E => self.selected_entry().filter(|entry| !entry.is_dir()).and_then(|_| self.selected_path()),
+            _ => None,
+        }
+    }
+
+    /// What came of the key that waited for the disk, once it need not.
+    pub fn go_on(&mut self) -> Option<Event> {
+        let (usage, about) = self.waits?;
+        if !self.ready(BY_FILES, about.as_str(), usage == KEY_V) {
+            return None;
+        }
+        (self.waits, self.note) = (None, Note::None);
+        // The folder may have changed under it.
+        Some(if self.reads(usage).is_some_and(|now| now.as_str() == about.as_str()) { self.press(usage) } else { Event::Changed })
+    }
+
+    fn press(&mut self, usage: u16) -> Event {
         let count = self.listing().len;
         // Any other key than a second Delete takes back the question.
         if usage != DELETE && self.confirm.take().is_some() {
@@ -1598,6 +1686,7 @@ impl<'a> Files<'a> {
             Note::Properties => return Some(()),
             Note::Copied => (b" Copied ", self.cut, b": open a folder, press V."),
             Note::Pasted => (b" Copied.", None, b""),
+            Note::Reading => (b" Reading ", self.waits.map(|waits| waits.1), b" from the disk..."),
             Note::Created => (b" Created.", None, b""),
             Note::Renamed => (b" Renamed.", None, b""),
             Note::Refused(Error::BadName) => (b" Not done: names are 1 to 32 characters, no '/'.", None, b""),
@@ -2505,6 +2594,11 @@ mod tests {
         assert_eq!(files.remove("notes"), Err(Error::NotEmpty));
     }
 
+    thread_local! {
+        /// How often a `Platter` has to be asked for blocks before they are there.
+        static LATE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
     /// A persistent disk in memory that counts flushes.
     struct Platter {
         ram: RamDisk<'static>,
@@ -2528,6 +2622,70 @@ mod tests {
             self.flushes += 1;
             Ok(())
         }
+        fn ready(&mut self, _: u64, _: usize, spans: &wolffs::Spans<'_>) -> bool {
+            let mut asked = 0;
+            spans(&mut |_, count| asked += count);
+            let late = asked > 0 && LATE.get() > 0;
+            LATE.set(LATE.get() - usize::from(late));
+            !late
+        }
+    }
+
+    #[test]
+    fn a_key_whose_file_is_still_on_the_disk_waits_and_others_go_on() {
+        let disk = platter(4096);
+        let late = |times| LATE.set(times);
+        let mut files = started();
+        assert!(files.format_disk(disk).is_ok());
+        files.write_file("a.txt", b"abc").unwrap();
+        files.write_file("b.txt", b"b").unwrap();
+        let shown = |files: &Files| {
+            let mut out = Vec::new();
+            files.text_to(60, 16, &mut |bytes| {
+                out.extend_from_slice(bytes);
+                Some(())
+            });
+            String::from_utf8(out).unwrap()
+        };
+        assert!(files.go_on().is_none());
+        // Enter: asked once by the key and once in vain after it.
+        late(2);
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        assert!(shown(&files).contains("Reading a.txt from the disk..."));
+        assert_eq!(files.key(ENTER, false, b""), Event::None);
+        assert_eq!(files.key(FIRST_MODIFIER, true, b""), Event::None);
+        assert!(files.go_on().is_none());
+        assert_eq!(files.go_on(), Some(Event::Opened(3)));
+        assert!(files.go_on().is_none() && !shown(&files).contains("Reading"));
+        files.key(ESCAPE, true, b"");
+        // Another key takes its place, one that does nothing too.
+        for (key, event) in [(DOWN, Event::Changed), (0x3a, Event::Changed), (UP, Event::Changed)] {
+            late(9);
+            assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+            assert_eq!(files.key(key, true, b""), event);
+            late(0);
+            assert!(files.go_on().is_none() && !shown(&files).contains("Reading"));
+        }
+        // A file gone meanwhile is not opened.
+        late(1);
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        files.remove("a.txt").unwrap();
+        assert_eq!(files.go_on(), Some(Event::Changed));
+        assert!(files.viewing.is_none());
+        // A copy and the editor wait too.
+        files.make_folder("c").unwrap();
+        files.select(|e| e.name() == "b.txt");
+        late(1);
+        assert_eq!(files.key(KEY_E, true, b""), Event::Changed);
+        assert_eq!(files.go_on(), Some(Event::Edit));
+        files.key(KEY_C, true, b"");
+        files.select(|e| e.name() == "c");
+        files.key(ENTER, true, b"");
+        late(1);
+        assert_eq!(files.key(KEY_V, true, b""), Event::Changed);
+        assert!(!files.exists("c/b.txt"));
+        assert_eq!(files.go_on(), Some(Event::Committed));
+        assert!(files.exists("c/b.txt"));
     }
 
     fn platter(blocks: usize) -> &'static mut Platter {

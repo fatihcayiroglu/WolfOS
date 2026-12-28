@@ -74,6 +74,11 @@ pub trait Backend {
     fn confined(&self, pid: u64) -> bool;
     /// Processes that could be started now.
     fn free(&self) -> usize;
+    /// Whether `start` would not wait for the disk (ADR-0474). If not, the
+    /// program is on its way: SPAWN is asked again later.
+    fn ready(&mut self, _parent: u64, _program: Program<'_>) -> bool {
+        true
+    }
     /// Start it, with no more of the CPU than `parent` has: its pid.
     fn start(&mut self, parent: u64, program: Program<'_>, args: &[u8]) -> Result<u64, Error>;
     fn kill(&mut self, pid: u64);
@@ -121,7 +126,11 @@ impl<const SLOTS: usize> Children<SLOTS> {
         memory: &mut (impl UserMemory + ?Sized),
     ) -> Answer {
         let result = match (number, args) {
-            (SYS_SPAWN, [command, length, 0]) => self.spawn(pid, command, length, backend, memory),
+            (SYS_SPAWN, [command, length, 0]) => match self.spawn(pid, command, length, backend, memory) {
+                Ok(None) => return Answer::Wait,
+                Ok(Some(child)) => Ok(child),
+                Err(error) => Err(error),
+            },
             (SYS_WAIT, [child, ticks, 0]) if ticks <= MAX_WAIT => match self.wait(pid, child) {
                 Ok(0) if now.saturating_sub(since) < ticks => return Answer::Wait,
                 other => other,
@@ -133,6 +142,7 @@ impl<const SLOTS: usize> Children<SLOTS> {
         Answer::Now(result.unwrap_or_else(Error::code))
     }
 
+    /// The new child, or none yet.
     fn spawn(
         &mut self,
         parent: u64,
@@ -140,7 +150,7 @@ impl<const SLOTS: usize> Children<SLOTS> {
         length: u64,
         backend: &mut (impl Backend + ?Sized),
         memory: &mut (impl UserMemory + ?Sized),
-    ) -> Result<u64, Error> {
+    ) -> Result<Option<u64>, Error> {
         if length == 0 || length > MAX_COMMAND as u64 {
             return Err(Error::Invalid);
         }
@@ -160,9 +170,12 @@ impl<const SLOTS: usize> Children<SLOTS> {
             return Err(Error::Again);
         }
         let slot = self.slots.iter().position(Option::is_none).ok_or(Error::Again)?;
+        if !backend.ready(parent, program) {
+            return Ok(None);
+        }
         let pid = backend.start(parent, program, &bytes[end + 1..])?;
         self.slots[slot] = Some(Child { pid, parent, ended: None });
-        Ok(pid)
+        Ok(Some(pid))
     }
 
     /// The end of child `pid` of `parent`, or of any child for 0; 0 while
@@ -224,9 +237,16 @@ mod tests {
         confined: u64,
         started: Vec<(u64, String, Vec<u8>)>,
         killed: Vec<u64>,
+        /// How often it is asked in vain whether a program is there.
+        late: usize,
     }
 
     impl Backend for Kernel {
+        fn ready(&mut self, _: u64, program: Program<'_>) -> bool {
+            let late = matches!(program, Program::Installed { .. }) && self.late > 0;
+            self.late -= usize::from(late);
+            !late
+        }
         fn confined(&self, pid: u64) -> bool {
             pid == self.confined
         }
@@ -271,7 +291,7 @@ mod tests {
     }
 
     fn world() -> World {
-        World { children: Children::new(), kernel: Kernel { next: 100, free: 7, confined: 66, started: vec![], killed: vec![] } }
+        World { children: Children::new(), kernel: Kernel { next: 100, free: 7, confined: 66, started: vec![], killed: vec![], late: 0 } }
     }
 
     impl World {
@@ -343,6 +363,19 @@ mod tests {
         assert_eq!(w.spawn(1, b"nothing\0"), Err(-2));
         assert_eq!(w.spawn(66, b"hello\0"), Err(-13), "a confined program starts none");
         assert_eq!(w.now(1, SYS_SPAWN, [0x5000, 6, 0], b"hello\0"), Err(-14));
+        assert_eq!(w.kernel.started.len(), 1);
+    }
+
+    #[test]
+    fn a_program_still_on_its_way_from_the_disk_is_waited_for() {
+        let mut w = world();
+        w.kernel.late = 2;
+        let spawn = |w: &mut World| {
+            w.children.call(1, SYS_SPAWN, [0x1000, 15, 0], (0, 0), &mut w.kernel, &mut Memory(b"/apps/plot.elf\0".to_vec()))
+        };
+        assert_eq!([spawn(&mut w), spawn(&mut w)], [Answer::Wait; 2]);
+        assert!(w.kernel.started.is_empty() && w.children.slots.iter().all(Option::is_none));
+        assert_eq!(spawn(&mut w), Answer::Now(101));
         assert_eq!(w.kernel.started.len(), 1);
     }
 
