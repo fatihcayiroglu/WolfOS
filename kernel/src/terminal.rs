@@ -1540,6 +1540,13 @@ mod tests {
         assert_eq!((text(&t, 1, 2), t.cursor()), ("क्ष\u{901}".into(), (1, 3)));
         t.feed(b"\r\n12345");
         assert_eq!(t.cell(1, 0).ch(), '5');
+        // A symbol asked for as an emoji grows likewise.
+        t.feed("\x1bcab⚠".as_bytes());
+        assert_eq!((t.cell(0, 2).ch(), t.cursor()), ('⚠', (0, 3)));
+        t.feed("\u{fe0f}".as_bytes());
+        assert_eq!((text(&t, 0, 2), t.cell(0, 3).ch(), t.cursor()), ("⚠\u{fe0f}".into(), WIDE_TAIL, (0, 3)));
+        t.feed("\x1bcabc⚠\u{fe0f}⌚".as_bytes());
+        assert_eq!((t.cell(0, 3).ch(), text(&t, 1, 0), t.cell(1, 2).ch()), (' ', "⚠\u{fe0f}".into(), '⌚'));
     }
 
     #[test]

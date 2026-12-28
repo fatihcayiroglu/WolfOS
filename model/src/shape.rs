@@ -127,16 +127,61 @@ fn order(ch: u32) -> u8 {
         class @ 10..=26 => HEBREW[usize::from(class) - 10],
         class @ 27..=32 => class + 1,
         33 => 27,
-        84 | 91 => 0,
+        84 => 4,
+        91 => 5,
         103 => 3,
         class => class,
+    }
+}
+
+/// The variation selectors, which ask for another look of the one before.
+fn selector(ch: char) -> bool {
+    matches!(ch, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Whether text ends in a letter that `next` makes look like another one,
+/// which has a character of its own: a dotted circle comes between, so that
+/// two texts that differ don't look alike.
+fn alike(before: &[char], next: char) -> bool {
+    let Some((&last, before)) = before.split_last() else { return false };
+    match last {
+        '\u{905}' => matches!(next, '\u{93a}' | '\u{93b}' | '\u{93e}' | '\u{945}' | '\u{946}' | '\u{949}'..='\u{94c}' | '\u{94f}' | '\u{956}' | '\u{957}'),
+        '\u{906}' => matches!(next, '\u{93a}' | '\u{945}'..='\u{948}'),
+        '\u{909}' => next == '\u{941}',
+        '\u{90f}' => matches!(next, '\u{945}'..='\u{947}'),
+        '\u{94d}' => next == '\u{907}' && before.last() == Some(&'\u{930}'),
+        '\u{985}' => next == '\u{9be}',
+        '\u{98b}' => next == '\u{9c3}',
+        '\u{98c}' => next == '\u{9e2}',
+        '\u{a05}' => matches!(next, '\u{a3e}' | '\u{a48}' | '\u{a4c}'),
+        '\u{a72}' => matches!(next, '\u{a3f}' | '\u{a40}' | '\u{a47}'),
+        '\u{a73}' => matches!(next, '\u{a41}' | '\u{a42}' | '\u{a4b}'),
+        '\u{a85}' => matches!(next, '\u{abe}' | '\u{ac5}' | '\u{ac7}'..='\u{ac9}' | '\u{acb}' | '\u{acc}'),
+        '\u{ac5}' => next == '\u{abe}',
+        '\u{b05}' => next == '\u{b3e}',
+        '\u{b0f}' | '\u{b13}' => next == '\u{b57}',
+        '\u{b85}' => next == '\u{bc2}',
+        '\u{c12}' => matches!(next, '\u{c4c}' | '\u{c55}'),
+        '\u{c3f}' | '\u{c46}' | '\u{c4a}' => next == '\u{c55}',
+        '\u{c89}' | '\u{c8b}' => next == '\u{cbe}',
+        '\u{c92}' => next == '\u{ccc}',
+        '\u{d07}' | '\u{d09}' => next == '\u{d57}',
+        '\u{d0e}' => next == '\u{d46}',
+        '\u{d12}' => matches!(next, '\u{d3e}' | '\u{d57}'),
+        _ => false,
     }
 }
 
 /// Put the characters into the run, composed and in order, as glyphs.
 fn characters(font: &Font<'_>, text: &[char], script: Script, indic: bool, right: bool, run: &mut Run) -> bool {
     let has = |ch: char| font.glyph(ch).is_some();
+    let mut whole = false;
     for (at, &ch) in text.iter().enumerate() {
+        if at == 0 || !is_mark(ch) {
+            // A character with a selector after it, and its marks, are what
+            // the font has for them, or nothing: they aren't taken apart.
+            whole = text[at + 1..].iter().take_while(|&&next| is_mark(next)).any(|&next| selector(next));
+        }
         let ch = if right { mirrored(ch).filter(|&other| has(other)).unwrap_or(ch) } else { ch };
         let glyph = |ch: char| Glyph { cluster: at as u16, ch: ch as u32, ..Glyph::default() };
         // Sara am is a ring, before any tone mark, and an aa.
@@ -152,13 +197,16 @@ fn characters(font: &Font<'_>, text: &[char], script: Script, indic: bool, right
             }
             continue;
         }
+        if indic && alike(&text[..at], ch) && !run.push(glyph('\u{25cc}')) {
+            return false;
+        }
         // As its parts, the first of which may have parts itself. Indic
         // vowels in two parts always are; others where the font lacks them, or
         // other marks may come between.
         let mut parts = [ch; 4];
         let mut count = 1;
         let marked = text.get(at + 1).is_some_and(|&next| is_mark(next));
-        while count < parts.len() && (indic || marked || !has(parts[0])) {
+        while count < parts.len() && !whole && (indic || marked || !has(parts[0])) {
             if indic && matches!(parts[0], '\u{931}' | '\u{9dc}' | '\u{9dd}' | '\u{b94}') {
                 break;
             }
@@ -343,7 +391,9 @@ mod kind {
     pub const CM: u8 = 15;
     pub const SYMBOL: u8 = 16;
     pub const CS: u8 = 17;
-    pub const ALL: usize = 18;
+    /// Gurmukhi ii, which may also follow a sign.
+    pub const POST_M: u8 = 18;
+    pub const ALL: usize = 19;
 }
 
 /// Where they go in it, in `Glyph::place`, in order.
@@ -414,7 +464,8 @@ fn categories(_: &Config, script: Script, run: &mut Run) {
             0x953 | 0x954 => SM,
             0xa72 | 0xa73 => C,
             0xa51 => M,
-            0xb55 => N,
+            0xa40 => POST_M,
+            0xafb | 0xb55 => N,
             0x9fc | 0xc80 | 0xd04 | 0xa0 | 0xd7 | 0x2010..=0x2015 | 0x2022 | 0x25fb..=0x25fe => PLACEHOLDER,
             0x25cc => CIRCLE,
             0x200c => ZWNJ,
@@ -441,7 +492,7 @@ fn categories(_: &Config, script: Script, run: &mut Run) {
             C | CS | RA | CM | V | PLACEHOLDER | CIRCLE => place::BASE_C,
             M if ch == 0xa51 => place::BELOW_C,
             // Left; above; below, with or without above; right and the rest.
-            M => match position {
+            M | POST_M => match position {
                 2 | 3 => place::PRE_M,
                 5 | 9 => match script {
                     Gurmukhi => place::AFTER_POST,
@@ -530,7 +581,8 @@ impl Matcher {
         let ended = self.halant(from) | self.one(self.one(from, &[H]), &[ZWNJ]);
         let matras = Self::many(from, |from| {
             let from = Self::many(from, |from| self.one(from, &[ZWJ, ZWNJ]));
-            self.maybe(self.maybe(self.one(from, &[M]), &[N]), &[H])
+            let matra = self.one(from, &[M]) | self.one(self.maybe(from, &[SM]), &[POST_M]);
+            self.maybe(self.maybe(matra, &[N]), &[H])
         });
         self.syllable_tail(ended | matras)
     }
@@ -718,7 +770,12 @@ impl Plan<'_, '_> {
                         all[at].place = before.place;
                     }
                 }
-                _ if all[at].place != SMVD => last = all[at].place,
+                _ if all[at].place != SMVD => {
+                    last = all[at].place;
+                    if all[at].kind == POST_M && at > 0 && all[at - 1].kind == SM {
+                        all[at - 1].place = last;
+                    }
+                }
                 _ => {}
             }
         }
@@ -731,7 +788,7 @@ impl Plan<'_, '_> {
                     glyph.place = place;
                 }
                 last = at;
-            } else if all[at].kind == M {
+            } else if matches!(all[at].kind, M | POST_M) {
                 last = at;
             }
         }
@@ -752,7 +809,7 @@ impl Plan<'_, '_> {
                 matras.reverse();
                 let mut from = 0;
                 for at in 0..count {
-                    if matras[at].kind == M {
+                    if matches!(matras[at].kind, M | POST_M) {
                         matras[from..=at].reverse();
                         from = at + 1;
                     }
@@ -858,7 +915,7 @@ impl Plan<'_, '_> {
                 base -= 1;
             }
         }
-        let matra_or_halant = |glyph: &Glyph| !glyph.ligated && matches!(glyph.kind, M | H);
+        let matra_or_halant = |glyph: &Glyph| !glyph.ligated && matches!(glyph.kind, M | POST_M | H);
         let halves = !matches!(self.script, Script::Malayalam | Script::Tamil);
         // Vowels on the left go to just before the base's own forms.
         if end > 1 && base > 0 {
@@ -939,7 +996,7 @@ impl Plan<'_, '_> {
         }
         // Before a halant after a vowel, so the two can come together.
         if halant(&all[to]) {
-            let vowels = all[(base + 1).min(to)..to].iter().filter(|glyph| !glyph.ligated && glyph.kind == kind::M).count();
+            let vowels = all[(base + 1).min(to)..to].iter().filter(|glyph| !glyph.ligated && matches!(glyph.kind, kind::M | kind::POST_M)).count();
             to -= vowels.min(to);
         }
         to

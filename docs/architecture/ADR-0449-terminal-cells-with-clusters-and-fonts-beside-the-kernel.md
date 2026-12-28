@@ -25,4 +25,6 @@ Arabic, Hebrew, Devanagari, Thai and CJK.
 
 ## Limits
 
+- Widths are those of EastAsianWidth.txt, and two cells for a symbol with
+  U+FE0F; programs with other tables count some symbols otherwise.
 - A cluster's cells are a terminal's: text is not spaced as in print.

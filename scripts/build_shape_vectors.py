@@ -4,7 +4,7 @@ with the fonts in boot/wolf-fonts.ttc (ADR-0448).
 
     python3 scripts/build_shape_vectors.py boot/wolf-fonts.ttc OUT [COUNT [SEED]]
 
-Needs uharfbuzz. COUNT made-up words of each script join the real ones."""
+The one checked in is of 150 and 7. Needs uharfbuzz. COUNT made-up words of each script join the real ones."""
 import random
 import sys
 
@@ -20,15 +20,15 @@ WORDS = {
     "Arabic": "السلام عليكم ورحمة الله وبركاته بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ مرحبا بالعالم لا إله إلا آلأإ فارسی گچپژ اردو ہے ٹڈڑ ں "
               "۱۲۳ ١٢٣ كتاب المملكة شيء مسؤول رئيس نظّم مُحَمَّدٌ لله اللّٰه می‌خواهم ب‍ ‍ب",
     "Devanagari": "नमस्ते दुनिया हिन्दी क्षत्रिय ज्ञान श्री कर्म र्कि प्रार्थना राष्ट्र विद्यार्थी द्ध द्व ट्ट ह्म कृष्ण संस्कृत ऑफ़िस ड़ ढ़ क्‍ष क्‌ष र्‍य शक्ति "
-                  "स्त्री ऊँ र्द्वि मूर्त्ति क़लम ग़ज़ल ट्रेन अँधेरा दुःख १२३ आर्त्त",
-    "Bengali": "বাংলা নমস্কার কৃষ্ণ ক্ষমা জ্ঞান র্কে প্রার্থনা রাষ্ট্র বিদ্যুৎ কো কৌ স্ত্রী ড় ঢ় য় ব্যাঙ্ক সর্ব র্যা র‍্যা চাঁদ দুঃখ ১২৩ উজ্জ্বল",
-    "Gurmukhi": "ਪੰਜਾਬੀ ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ ਪ੍ਰੇਮ ਗੁਰੂ ਖ਼ਾਲਸਾ ਸ੍ਵੈ ਪੱਕਾ ਸਿੰਘ ਦ੍ਵਾਰ ਪੜ੍ਹ ਉਹਨਾਂ ਜ਼ਿੰਦਗੀ ੧੨੩",
-    "Gujarati": "ગુજરાતી નમસ્તે ક્ષમા જ્ઞાન શ્રી કર્મ પ્રાર્થના રાષ્ટ્ર વિદ્યાર્થી દ્ધ કૃષ્ણ ઑફિસ હ્મ ત્ત્વ ર્કિ ૧૨૩",
-    "Oriya": "ଓଡ଼ିଆ ନମସ୍କାର ବିଶ୍ୱ କ୍ଷମା ଜ୍ଞାନ ଶ୍ରୀ କର୍ମ ପ୍ରାର୍ଥନା ରାଷ୍ଟ୍ର ବିଦ୍ୟାର୍ଥୀ କୃଷ୍ଣ ସ୍ତ୍ରୀ କୋ କୌ କୈ ଙ୍କ ଞ୍ଚ ଣ୍ଡ ୧୨୩",
-    "Tamil": "தமிழ் வணக்கம் உலகம் ஸ்ரீ க்ஷ கொ கோ கௌ பூ ணை நீர் யாழ்ப்பாணம் ஃபேஸ்புக் ௧௨௩",
-    "Telugu": "తెలుగు నమస్కారం ప్రపంచం క్ష జ్ఞానం శ్రీ కృష్ణ రాష్ట్రం స్త్రీ కై విద్యార్థి ర్‍క ట్ట ప్రార్థన ౧౨౩",
-    "Kannada": "ಕನ್ನಡ ನಮಸ್ಕಾರ ಪ್ರಪಂಚ ಕ್ಷ ಜ್ಞಾನ ಶ್ರೀ ಕೃಷ್ಣ ರಾಷ್ಟ್ರ ಸ್ತ್ರೀ ಕೋ ಕರ್ಮ ವಿದ್ಯಾರ್ಥಿ ಕೊಡು ಅರ್ಥ ೧೨೩",
-    "Malayalam": "മലയാളം നമസ്കാരം ലോകം ക്ഷ ജ്ഞാനം ശ്രീ കൃഷ്ണ രാഷ്ട്രം സ്ത്രീ കൊ കോ കൗ പ്രാർത്ഥന വിദ്യാർത്ഥി ന്റെ ൎക അവൻ ക്ര ക്വ",
+                  "स्त्री ऊँ र्द्वि मूर्त्ति क़लम ग़ज़ल ट्रेन अँधेरा दुःख १२३ आर्त्त अा आॅ उु एे र्इ ा ॐा क\ufe00ि",
+    "Bengali": "বাংলা নমস্কার কৃষ্ণ ক্ষমা জ্ঞান র্কে প্রার্থনা রাষ্ট্র বিদ্যুৎ কো কৌ স্ত্রী ড় ঢ় য় ব্যাঙ্ক সর্ব র্যা র‍্যা চাঁদ দুঃখ ১২৩ উজ্জ্বল অা ঋৃ ঌৢ",
+    "Gurmukhi": "ਪੰਜਾਬੀ ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ ਪ੍ਰੇਮ ਗੁਰੂ ਖ਼ਾਲਸਾ ਸ੍ਵੈ ਪੱਕਾ ਸਿੰਘ ਦ੍ਵਾਰ ਪੜ੍ਹ ਉਹਨਾਂ ਜ਼ਿੰਦਗੀ ੧੨੩ ਅਾ ੲੀ ੳੁ ਖਁੀ ਆਃੀ",
+    "Gujarati": "ગુજરાતી નમસ્તે ક્ષમા જ્ઞાન શ્રી કર્મ પ્રાર્થના રાષ્ટ્ર વિદ્યાર્થી દ્ધ કૃષ્ણ ઑફિસ હ્મ ત્ત્વ ર્કિ ૧૨૩ અા અો કઃૻ હ્ૻ શેૻ",
+    "Oriya": "ଓଡ଼ିଆ ନମସ୍କାର ବିଶ୍ୱ କ୍ଷମା ଜ୍ଞାନ ଶ୍ରୀ କର୍ମ ପ୍ରାର୍ଥନା ରାଷ୍ଟ୍ର ବିଦ୍ୟାର୍ଥୀ କୃଷ୍ଣ ସ୍ତ୍ରୀ କୋ କୌ କୈ ଙ୍କ ଞ୍ଚ ଣ୍ଡ ୧୨୩ ଅା ଏୗ ଓୗ",
+    "Tamil": "தமிழ் வணக்கம் உலகம் ஸ்ரீ க்ஷ கொ கோ கௌ பூ ணை நீர் யாழ்ப்பாணம் ஃபேஸ்புக் ௧௨௩ அூ",
+    "Telugu": "తెలుగు నమస్కారం ప్రపంచం క్ష జ్ఞానం శ్రీ కృష్ణ రాష్ట్రం స్త్రీ కై విద్యార్థి ర్‍క ట్ట ప్రార్థన ౧౨౩ ఒౌ ఒౕ ఊ్ౕ రై రై\ufe01 కిౕ",
+    "Kannada": "ಕನ್ನಡ ನಮಸ್ಕಾರ ಪ್ರಪಂಚ ಕ್ಷ ಜ್ಞಾನ ಶ್ರೀ ಕೃಷ್ಣ ರಾಷ್ಟ್ರ ಸ್ತ್ರೀ ಕೋ ಕರ್ಮ ವಿದ್ಯಾರ್ಥಿ ಕೊಡು ಅರ್ಥ ೧೨೩ ಉಾ ಋಾ ಒೌ",
+    "Malayalam": "മലയാളം നമസ്കാരം ലോകം ക്ഷ ജ്ഞാനം ശ്രീ കൃഷ്ണ രാഷ്ട്രം സ്ത്രീ കൊ കോ കൗ പ്രാർത്ഥന വിദ്യാർത്ഥി ന്റെ ൎക അവൻ ക്ര ക്വ ഇൗ ഉൗ എെ ഒാ ഒൗ",
     "Thai": "สวัสดี ชาวโลก น้ำ ภาษาไทย ที่นี่ ปู่ ญี่ปุ่น ฐานะ กำลัง ทำ ซ้ำ ผู้ใหญ่ เก่ง ๑๒๓",
     "Lao": "ສະບາຍດີ ຊາວໂລກ ນ້ຳ ພາສາລາວ ຂ້ອຍ ຢູ່ ທີ່ ກຳ ໑໒໓",
     "Hangul": "안녕하세요 세계 한국어 \u1112\u1161\u11ab\u1100\u116e\u11a8 \u1100\u1161 값",
@@ -49,6 +49,9 @@ def made_up(script, rng, has):
         for _ in range(rng.randint(1, 3)):
             if rng.random() < .1:
                 word.append(pick(range(b + 5, b + 0x15)))
+                # Some of these look like another letter.
+                if rng.random() < .5:
+                    word.append(pick(range(b + 0x3e, b + 0x4d), range(b + 0x55, b + 0x58)) if script != "Gurmukhi" else pick(range(b + 0x3e, b + 0x4d)))
             else:
                 word.append(pick(range(b + 0x15, b + 0x3a)) if rng.random() < .8 else b + 0x30)
                 for _ in range(rng.choice([0, 0, 1, 1, 2, 3])):
@@ -64,6 +67,12 @@ def made_up(script, rng, has):
                 word.append(VIRAMAS[script])
             if rng.random() < .15:
                 word.append(pick(range(b + 1, b + 4)))
+            # A sign with nothing to stand on, and one chosen to look
+            # otherwise by a selector.
+            if rng.random() < .05:
+                word.append(pick(range(b, b + 0x80)))
+            if rng.random() < .03:
+                word.append(rng.randrange(0xfe00, 0xfe10))
     elif script == "Arabic":
         for _ in range(rng.randint(1, 7)):
             word.append(pick(range(0x621, 0x64b), range(0x671, 0x6d4)) if rng.random() < .9 else rng.choice([0x644, 0x627, 0x640, 0x200d, 0x200c]))
@@ -89,6 +98,8 @@ def made_up(script, rng, has):
             word.append(pick(range(0x41, 0x7b), range(0xc0, 0x180)))
             for _ in range(rng.choice([0, 0, 1, 2])):
                 word.append(pick(range(0x300, 0x30d), range(0x323, 0x329)))
+            if rng.random() < .05:
+                word.append(rng.randrange(0xfe00, 0xfe10))
     else:
         for _ in range(rng.randint(1, 4)):
             word.append(rng.randrange(0xac00, 0xd7a4))

@@ -1521,17 +1521,17 @@ impl Writer<'_> {
         // A cluster goes out once it is known to have room, and as much of
         // it as a cell keeps.
         let mut held = [0u8; 4 * unicode_text::CLUSTER];
-        let (mut len, mut cells) = (0, 0);
+        let (mut len, mut cells, mut first) = (0, 0, ' ');
         for ch in unicode_text::shown(bytes) {
             if clusters.begins(ch) {
                 self.put(&held[..len])?;
                 used += cells;
-                (len, cells) = (0, 0);
+                (len, cells, first) = (0, 0, ch);
             }
             if let Some(room) = held.get_mut(len..len + ch.len_utf8()) {
                 ch.encode_utf8(room);
                 len += ch.len_utf8();
-                cells = (cells + unicode_text::width(ch)).min(2);
+                cells = unicode_text::wider(cells, first, ch);
             }
             if used + cells > width {
                 return Some(used);

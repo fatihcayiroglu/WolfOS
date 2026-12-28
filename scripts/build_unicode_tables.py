@@ -173,6 +173,8 @@ def main():
          bytearray(general.get(c, "Cn") not in ("Cn", "Co", "Cs") for c in range(0x110000)))
     marks = bytearray(general.get(c, "") in ("Mn", "Me", "Mc") for c in range(0x110000))
     emit(out, "MARK", "Whether a character is a mark.", marks)
+    wide = prop(ucd / "EastAsianWidth.txt", ["N", "W", "F"])
+    emit(out, "WIDE", "Whether a character is as wide as an ideograph.", bytearray(map(bool, wide)))
     args.out.write_text("\n".join(out), encoding="utf-8")
 
 

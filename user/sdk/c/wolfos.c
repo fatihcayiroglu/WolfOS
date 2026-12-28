@@ -277,7 +277,7 @@ void *malloc(size_t size) {
             if (p) return p;
         }
     }
-    if (size > 1024 * PAGE - sizeof(struct header)) return 0; /* one MEM_MAP's most */
+    if (size > 4096 * PAGE - sizeof(struct header)) return 0; /* one MEM_MAP's most */
     u64 pages = (size + sizeof(struct header) + PAGE - 1) / PAGE;
     i64 at = wolf_map(pages, PROT_READ | PROT_WRITE);
     if (at < 0) return 0;

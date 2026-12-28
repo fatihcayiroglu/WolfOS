@@ -49,9 +49,11 @@ impl<'a> Data<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Font<'a> {
     cmap: Data<'a>,
-    wide_cmap: bool,
+    /// Not a `bool`: its spare values would mark a font that isn't there, and
+    /// room for one would no longer be all zeros.
+    cmap_format: u16,
     loca: Data<'a>,
-    long_loca: bool,
+    loca_format: u16,
     glyf: Data<'a>,
     hmtx: Data<'a>,
     metrics: u16,
@@ -116,9 +118,9 @@ impl<'a> Font<'a> {
         let (format, cmap) = best?;
         Some(Self {
             cmap,
-            wide_cmap: format == 12,
+            cmap_format: format,
             loca: find(b"loca")?,
-            long_loca: head.u16(50)? != 0,
+            loca_format: head.u16(50)?,
             glyf: find(b"glyf")?,
             hmtx: find(b"hmtx")?,
             metrics: hhea.u16(34).filter(|&n| n != 0)?,
@@ -136,7 +138,7 @@ impl<'a> Font<'a> {
 
     /// The glyph `ch` has, if this font has one.
     pub fn glyph(&self, ch: char) -> Option<u16> {
-        let glyph = if self.wide_cmap { self.glyph_wide(ch as u32) } else { self.glyph_segment(ch as u32) }?;
+        let glyph = if self.cmap_format == 12 { self.glyph_wide(ch as u32) } else { self.glyph_segment(ch as u32) }?;
         (glyph != 0 && glyph < self.glyphs).then_some(glyph)
     }
 
@@ -196,7 +198,7 @@ impl<'a> Font<'a> {
             return None;
         }
         let n = usize::from(glyph);
-        let (from, to) = if self.long_loca {
+        let (from, to) = if self.loca_format != 0 {
             (self.loca.u32(4 * n)? as usize, self.loca.u32(4 * n + 4)? as usize)
         } else {
             (2 * usize::from(self.loca.u16(2 * n)?), 2 * usize::from(self.loca.u16(2 * n + 2)?))

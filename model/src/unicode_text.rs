@@ -105,28 +105,9 @@ pub fn previous_cluster(text: &str, at: usize) -> usize {
     before[from..].char_indices().filter(|&(_, ch)| clusters.begins(ch)).last().map_or(0, |(n, _)| from + n)
 }
 
-/// Wide and fullwidth characters: Hangul Jamo initials, CJK punctuation,
-/// kana, ideographs, Yi, Hangul syllables, compatibility ideographs,
-/// vertical and small forms, fullwidth forms, and the emoji blocks.
-pub const fn is_wide(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x1100..=0x115f
-            | 0x2e80..=0x303e
-            | 0x3041..=0x33ff
-            | 0x3400..=0x4dbf
-            | 0x4e00..=0x9fff
-            | 0xa000..=0xa4cf
-            | 0xac00..=0xd7a3
-            | 0xf900..=0xfaff
-            | 0xfe30..=0xfe4f
-            | 0xff00..=0xff60
-            | 0xffe0..=0xffe6
-            | 0x1f300..=0x1f64f
-            | 0x1f900..=0x1f9ff
-            | 0x20000..=0x2fffd
-            | 0x30000..=0x3fffd
-    )
+/// Characters as wide as an ideograph: wide and fullwidth ones of UAX #11.
+pub fn is_wide(ch: char) -> bool {
+    ch >= '\u{1100}' && run(&tables::WIDE, ch) != 0
 }
 
 /// Characters without a place of their own: marks above, below and around
@@ -158,19 +139,26 @@ pub const CLUSTER: usize = 12;
 /// one with more than one letter in it, one for the rest, and none for what
 /// shows nothing.
 pub fn cluster_width(cluster: impl IntoIterator<Item = char>) -> usize {
-    cluster.into_iter().take(CLUSTER).map(width).sum::<usize>().min(2)
+    let mut cluster = cluster.into_iter().take(CLUSTER);
+    let Some(first) = cluster.next() else { return 0 };
+    cluster.fold(width(first), |cells, ch| wider(cells, first, ch))
+}
+
+/// The cells of a cluster that begins with `first` and took `cells`, with `ch`
+/// after it: a symbol asked for as an emoji (U+FE0F) is as wide as one.
+pub fn wider(cells: usize, first: char, ch: char) -> usize {
+    if ch == '\u{fe0f}' && first >= '\u{2000}' && run(&tables::GRAPHEME, first) & 0x1f == class::PICTOGRAPH { 2 } else { (cells + width(ch)).min(2) }
 }
 
 /// Cells `text` takes, cluster by cluster.
 pub fn text_width(text: &str) -> usize {
-    let (mut clusters, mut sum, mut cluster, mut count) = (Clusters::new(), 0, 0, 0);
+    let (mut clusters, mut sum, mut cluster, mut count, mut first) = (Clusters::new(), 0, 0, 0, ' ');
     for ch in text.chars() {
         if clusters.begins(ch) {
             sum += cluster;
-            (cluster, count) = (0, 0);
-        }
-        if count < CLUSTER {
-            cluster = (cluster + width(ch)).min(2);
+            (cluster, count, first) = (width(ch), 1, ch);
+        } else if count < CLUSTER {
+            cluster = wider(cluster, first, ch);
             count += 1;
         }
     }
@@ -520,6 +508,15 @@ mod tests {
         }
         for ch in ['漢', 'あ', '한', '。', 'Ａ', '😀', '\u{3000}', '\u{20000}', '\u{1112}'] {
             assert_eq!(width(ch), 2, "{ch}");
+        }
+        // Every one EastAsianWidth.txt has, some of them easily missed, and
+        // pictographs among them that are narrow until asked for.
+        assert_eq!((0..0x11_0000).filter_map(char::from_u32).filter(|&ch| is_wide(ch)).count(), 182_521);
+        for (ch, cells) in [('⌚', 2), ('⭐', 2), ('\u{1f680}', 2), ('\u{17000}', 2), ('︵', 2), ('\u{a960}', 2), ('\u{1f321}', 1), ('㉈', 1), ('⚠', 1), ('䷀', 1)] {
+            assert_eq!(width(ch), cells, "{ch}");
+        }
+        for (text, cells) in [("⚠\u{fe0f}", 2), ("⚠\u{fe0e}", 1), ("⌚\u{fe0e}", 2), ("a\u{fe0f}", 1), ("漢\u{fe00}", 2), ("a⚠\u{fe0f}b", 4)] {
+            assert_eq!(text_width(text), cells, "{text}");
         }
         for (text, cells) in [("क", 1), ("कि", 2), ("क्षि", 2), ("कु", 1), ("👩\u{200d}👩\u{200d}👧", 2), ("🇹🇷", 2), ("ᄒ\u{1161}\u{11ab}", 2),
             ("نّ", 1), ("e\u{301}\u{323}", 1), ("\u{200f}", 0)]

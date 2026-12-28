@@ -476,7 +476,7 @@ impl<'a, 'g> Painter<'a, 'g> {
                 for (n, pixel) in self.pixels[at..at + count].iter_mut().enumerate() {
                     let col = (part.x0 - left) as u32 + n as u32;
                     if col < u32::from(pattern.cols) && bits & 1 << (u32::from(pattern.cols) - 1 - col) != 0 {
-                        *pixel = mix(colour, *pixel, self.strength.into());
+                        *pixel = if self.strength == 255 { colour } else { mix(colour, *pixel, self.strength.into()) };
                     }
                 }
             }

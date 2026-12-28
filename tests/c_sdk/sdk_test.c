@@ -14,7 +14,7 @@ static void fail(const char *what, int line) {
 }
 #define assert(x) ((x) ? (void)0 : fail(#x, __LINE__))
 
-static _Alignas(4096) u8 pool[2048 * 4096];
+static _Alignas(4096) u8 pool[8192 * 4096];
 static int pages_used, maps, unmaps;
 static char out[256];
 static int out_len;
@@ -30,7 +30,7 @@ static u64 named[4];
 i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     switch (number) {
     case SYS_MEM_MAP:
-        if (b != (PROT_READ | PROT_WRITE) || a == 0 || a > 1024 || pages_used + (int)a > 2048) return -ENOMEM;
+        if (b != (PROT_READ | PROT_WRITE) || a == 0 || a > 4096 || pages_used + (int)a > 8192) return -ENOMEM;
         maps++;
         pages_used += (int)a;
         memset(pool + (pages_used - (int)a) * 4096, 0, a * 4096);
@@ -147,8 +147,8 @@ int main(void) {
     assert(big);
     free(big);
     assert(unmaps == before + 1);
-    assert(!malloc(1024 * 4096));
-    big = malloc(1024 * 4096 - 16);
+    assert(!malloc(4096 * 4096));
+    big = malloc(4096 * 4096 - 16);
     assert(big);
     free(big);
     /* Many small blocks: 1.5 MiB of them, each its own. */
