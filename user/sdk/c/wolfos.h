@@ -33,7 +33,7 @@ enum {
     SYS_NET_STATUS = 68, SYS_NET_CONNECT = 69, SYS_NET_SEND = 70, SYS_NET_RECEIVE = 71, SYS_NET_CLOSE = 72,
     SYS_TIME = 73,
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
-    SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80,
+    SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_WIN_ACCESS = 81,
 };
 
 enum {
@@ -168,6 +168,35 @@ static inline i64 wolf_win_create(u32 w, u32 h, const char *title, size_t len) {
 static inline i64 wolf_win_draw(i64 win, const void *list, size_t len) { return wolf_call(SYS_WIN_DRAW, (u64)win, (u64)list, len); }
 static inline i64 wolf_win_event(i64 win, void *record16, u64 timeout) { return wolf_call(SYS_WIN_EVENT, (u64)win, (u64)record16, timeout); }
 static inline i64 wolf_win_destroy(i64 win) { return wolf_call(SYS_WIN_DESTROY, (u64)win, 0, 0); }
+
+/* What a window is made of, told to the screen reader and the magnifier, and
+ * the keyboard's way through it (ADR-0460). List the parts each time they
+ * change and send them with wolf_access_send; draw which one the keyboard is
+ * on yourself. A password's value stays in the program. */
+enum wolf_role {
+    ROLE_GROUP = 1, ROLE_LABEL, ROLE_BUTTON, ROLE_EDIT, ROLE_PASSWORD, ROLE_CHECK,
+    ROLE_LIST, ROLE_ITEM, ROLE_MENU, ROLE_SLIDER, ROLE_HEADING, ROLE_PICTURE,
+};
+enum { PART_CHECKED = 1, PART_DISABLED = 2, PART_SELECTED = 4, PART_LIVE = 8 };
+enum { ACCESS_PARTS = 64, ACCESS_NONE = 0xff, ACCESS_TEXTS = 4 + 16 * ACCESS_PARTS, ACCESS_BYTES = ACCESS_TEXTS + 2048 };
+struct wolf_access {
+    unsigned char bytes[ACCESS_BYTES];
+    int count, text;
+    int focus;                                   /* the part the keyboard is on */
+    unsigned char shift;
+};
+void wolf_access_reset(struct wolf_access *a);   /* no parts; the focus stays */
+/* One more part and its number, or -1 without room; state is PART_* bits,
+ * parent a part added before it or -1. */
+int wolf_access_add(struct wolf_access *a, enum wolf_role role, int state, int parent, const char *name, const char *value,
+                    int x, int y, int w, int h);
+/* Where in the value of a part the cursor is, in bytes; at its end until told. */
+void wolf_access_cursor(struct wolf_access *a, int part, int at);
+i64 wolf_access_send(i64 win, struct wolf_access *a);
+/* A key of the window: Tab, Shift+Tab and the arrows move the focus. */
+enum { ACCESS_NOTHING = -1, ACCESS_MOVED = -2 };
+int wolf_access_key(struct wolf_access *a, u32 usage, int down);  /* or the part that Enter or Space pressed */
+int wolf_access_at(const struct wolf_access *a, int x, int y);    /* the part a click is on, or -1 */
 /* Images kept in WolfGPU (ADR-0382): up to 256x256, clear until written,
  * whole rows at a time (at most 1024 pixels a call); only the program's
  * own lists draw them, with gfx_image. */

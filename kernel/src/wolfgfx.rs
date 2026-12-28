@@ -264,6 +264,19 @@ fn length(list: &[u8], at: usize) -> Result<usize, Error> {
     }
 }
 
+/// Give `each` the text a list writes, for the screen reader (ADR-0460).
+/// Ends where the list is not one `check` accepts.
+pub fn words(list: &[u8], each: &mut dyn FnMut(&str)) {
+    let mut at = 0;
+    while at < list.len() {
+        let Ok(n) = length(list, at) else { return };
+        if list[at] == TEXT && let Ok(text) = core::str::from_utf8(&list[at + 11..at + n]) {
+            each(text);
+        }
+        at += n;
+    }
+}
+
 /// Check a whole list: how many commands it holds.
 pub fn check(list: &[u8]) -> Result<usize, Error> {
     if list.len() > MAX_LIST {
@@ -1575,5 +1588,20 @@ mod tests {
         let mut pixels = vec![0xff00_0000; (W * H) as usize];
         run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
         assert_eq!(at(&pixels, 2, 2), BLUE);
+    }
+
+    #[test]
+    fn the_words_of_a_list_are_read_in_order_and_a_damaged_one_ends_them() {
+        let mut list = List::<256>::new();
+        list.rect(0, 0, 4, 4, RED).text(1, 2, RED, 1, "Sekiz").text(1, 12, RED, 2, "8 + ş");
+        let read = |list: &[u8]| {
+            let mut words = Vec::new();
+            super::words(list, &mut |text| words.push(text.to_string()));
+            words
+        };
+        let bytes = list.as_bytes();
+        assert_eq!(read(bytes), ["Sekiz", "8 + ş"]);
+        assert_eq!(read(&bytes[..bytes.len() - 1]), ["Sekiz"]);
+        assert!(read(&[0xff; 9]).is_empty() && read(b"").is_empty());
     }
 }

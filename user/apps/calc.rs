@@ -4,7 +4,10 @@
 //!     calc 2*(3+4)     prints the answer
 //!
 //! Enter puts the answer in place of the sum, Backspace takes the last key
-//! back, Escape clears and the close button quits. It exits 0, or 1 if the
+//! back, Escape clears and the close button quits. Tab, Shift+Tab and the
+//! arrows go to the window's keys, which Enter or Space then press; typing
+//! goes back to the sum. The window tells the screen reader what is in it
+//! (ADR-0460). It exits 0, or 1 if the
 //! sum it was given has no answer.
 #![no_std]
 #![no_main]
@@ -16,6 +19,7 @@ extern crate wolfos;
 mod calculator;
 
 use calculator::TEXT;
+use wolfos::access::{Access, Did, Focus, Role, LIVE};
 use wolfos::{Gfx, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_RESIZE, EV_SCALE};
 
 /// The keys, four to a row. C clears, < takes one key back.
@@ -34,6 +38,26 @@ const TOP: i32 = 76;
 const GAP: i32 = 6;
 
 static mut LIST: Gfx = Gfx::new();
+static mut ACCESS: Access = Access::new();
+/// The keys' place among the window's parts, after the sum and its answer.
+const FIRST: usize = 2;
+
+/// A key's name, to be said.
+fn name(key: &u8) -> &str {
+    match key {
+        b'C' => "clear",
+        b'(' => "opening bracket",
+        b')' => "closing bracket",
+        b'/' => "divided by",
+        b'*' => "times",
+        b'+' => "plus",
+        b'-' => "minus",
+        b'.' => "point",
+        b'%' => "percent",
+        b'=' => "equals",
+        _ => core::str::from_utf8(core::slice::from_ref(key)).unwrap_or("?"),
+    }
+}
 
 struct Sum {
     text: [u8; LONGEST],
@@ -89,7 +113,7 @@ fn right(list: &mut Gfx, text: &str, y: i32, w: i32, scale: i32, colour: u32) {
     list.text(x as i16, y as i16, colour, scale as u8, text);
 }
 
-fn draw(window: &Window, list: &mut Gfx, sum: &Sum, size: (i32, i32)) -> bool {
+fn draw(window: &Window, list: &mut Gfx, access: &mut Access, sum: &Sum, on: usize, size: (i32, i32)) -> bool {
     list.reset().clear(BACKGROUND).rect(0, 0, size.0 as u16, TOP as u16, DISPLAY);
     right(list, sum.text(), 12, size.0, 2, TEXT_COLOUR);
     // The answer so far; an unfinished sum has none yet.
@@ -100,6 +124,10 @@ fn draw(window: &Window, list: &mut Gfx, sum: &Sum, size: (i32, i32)) -> bool {
         Err(error) => error.text(),
     };
     right(list, answer, 46, size.0, 2, DIM);
+    access.reset();
+    access.add(Role::Edit, "sum", sum.text(), (0, 0, size.0, 40));
+    access.state(0, LIVE);
+    access.add(Role::Label, "answer", answer, (0, 40, size.0, TOP - 40));
     for (n, key) in KEYS.iter().enumerate() {
         let (x, y, w, h) = place(n, size);
         let colour = match key {
@@ -107,22 +135,27 @@ fn draw(window: &Window, list: &mut Gfx, sum: &Sum, size: (i32, i32)) -> bool {
             b'0'..=b'9' | b'.' => KEY,
             _ => SIGN,
         };
+        access.add(Role::Button, name(key), "", (x, y, w, h));
+        if on == FIRST + n {
+            list.rect(x as i16 - 3, y as i16 - 3, w as u16 + 6, h as u16 + 6, TEXT_COLOUR);
+        }
         let label = core::slice::from_ref(key);
         list.rect(x as i16, y as i16, w as u16, h as u16, colour);
         list.text((x + w / 2 - CELL.0) as i16, (y + h / 2 - CELL.1) as i16, TEXT_COLOUR, 2, core::str::from_utf8(label).unwrap_or("?"));
     }
-    window.draw(list).is_ok()
+    window.draw(list).is_ok() && window.describe(access, Some(on)).is_ok()
 }
 
 fn window() -> i32 {
     let mut size = (232, 330);
     let Ok(window) = Window::new(size.0 as u32, size.1 as u32, "Calculator") else { return 3 };
     // SAFETY: the program has one thread; nothing else refers to this.
-    let list = unsafe { &mut *(&raw mut LIST) };
+    let (list, access) = unsafe { (&mut *(&raw mut LIST), &mut *(&raw mut ACCESS)) };
+    let mut focus = Focus::new();
     let mut sum = Sum { text: [0; LONGEST], len: 0, answered: false };
     let mut changed = true;
     loop {
-        if changed && !draw(&window, list, &sum, size) {
+        if changed && !draw(&window, list, access, &sum, focus.on, size) {
             return 4;
         }
         changed = true;
@@ -137,17 +170,30 @@ fn window() -> i32 {
                     (left..left + w).contains(&x) && (top..top + h).contains(&y)
                 });
                 match hit {
-                    Some(n) => sum.key(KEYS[n]),
+                    Some(n) => {
+                        sum.key(KEYS[n]);
+                        focus.on = 0;
+                    }
                     None => changed = false,
                 }
             }
-            Ok(Some(e)) if e.kind == EV_KEY && e.down => match e.code {
-                // Enter, Escape and Backspace; then what the key types.
-                0x28 | 0x58 => sum.key(b'='),
-                0x29 => sum.key(b'C'),
-                0x2a => sum.key(b'<'),
-                _ if e.text_len == 1 => sum.key(e.text[0]),
-                _ => changed = false,
+            Ok(Some(e)) if e.kind == EV_KEY => match focus.key(e.code, e.down, access) {
+                Did::Moved => {}
+                Did::Pressed(n) => sum.key(KEYS[n - FIRST]),
+                Did::Nothing if !e.down => changed = false,
+                Did::Nothing => {
+                    // Enter, Escape and Backspace; then what the key types.
+                    match e.code {
+                        0x28 | 0x58 => sum.key(b'='),
+                        0x29 => sum.key(b'C'),
+                        0x2a => sum.key(b'<'),
+                        _ if e.text_len == 1 => sum.key(e.text[0]),
+                        _ => changed = false,
+                    }
+                    if changed {
+                        focus.on = 0;
+                    }
+                }
             },
             Ok(_) => changed = false,
             Err(_) => return 5,
