@@ -17,9 +17,9 @@ concurrency:
 jobs:
   build-and-boot:
     runs-on: ubuntu-24.04
-    # The whole gate runs in one required job: 35 to 60 minutes on a
-    # typical runner, with each QEMU step bounded by its own timeout. This
-    # limit only stops a job that hangs between them.
+    # The gate is this job and `normal-boot`, both required, side by side:
+    # in one job they came too near the limit, which only stops a job that
+    # hangs between the steps' own timeouts.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
@@ -165,14 +165,6 @@ jobs:
         run: make ps2-graphics-ioapic-smoke
       - name: Desktop terminal typed on QEMU's PS/2 keyboard through IRQ1 on Turkish Q, matches the host checksum in the real framebuffer
         run: make ps2-desktop-terminal-smoke
-      - name: Normal boot ends in the desktop; QEMU PS/2 keyboard and mouse type, click and drag a window, screendump, poweroff
-        run: make desktop-session-smoke
-      - name: The same desktop session in a machine with no network adapter; boot and every program run offline
-        run: make desktop-offline-smoke
-      - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
-        run: make desktop-smp-smoke
-      - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot
-        run: make desktop-disk-smoke
       - name: Real keyboard input overflow refusal and next command recovery on same QEMU boot
         run: make ps2-graphics-edit-smoke
       - name: Read-only graphical MEM, CPU and cached PCI, three real keyboard QEMU boots
@@ -433,4 +425,52 @@ jobs:
           path: |
             out/*.iso
             out/wolfos-qemu-amdvi.serial.log
+          if-no-files-found: ignore
+
+  # The normal ISO's desktop, as everybody starts it.
+  normal-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install VM build tools
+        run: |
+          # Fail closed on hung mirrors without skipping any build/QEMU gate.
+          sudo timeout --signal=TERM --kill-after=15s 420s apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
+            -o Acquire::https::Timeout=40 update
+          sudo env DEBIAN_FRONTEND=noninteractive timeout \
+            --signal=TERM --kill-after=15s 720s apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
+            -o Acquire::https::Timeout=40 install -y --no-install-recommends \
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm
+          # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
+          # Bounded 12-minute install timeout preserves fail-closed behavior;
+          # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
+          # QEMU smoke runs from an ISO using PC BIOS, not GUI/audio backends.
+          # Explicitly fail if the headless emulator or ISO builder is absent.
+          command -v qemu-system-x86_64
+          command -v xorriso
+          command -v swtpm
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+          components: rust-src
+      - name: Normal boot ends in the desktop; QEMU PS/2 keyboard and mouse type, click and drag a window, screendump, poweroff
+        run: make desktop-session-smoke
+      - name: The same desktop session in a machine with no network adapter; boot and every program run offline
+        run: make desktop-offline-smoke
+      - name: WolfGPU moves windows with the 2D engines of QEMU's Rage 128 Pro and RV100, without DMA, pixel for pixel what the CPU paints
+        run: make wolfgpu-ati-smoke
+      - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
+        run: make desktop-smp-smoke
+      - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot
+        run: make desktop-disk-smoke
+      - name: Preserve ISO on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: wolfos-normal-boot-iso
+          path: out/*.iso
           if-no-files-found: ignore

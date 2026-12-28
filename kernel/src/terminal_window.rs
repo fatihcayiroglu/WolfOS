@@ -1020,7 +1020,10 @@ pub mod desk {
     /// Shows the desktop: the kernel on its screens, a test in a picture.
     pub trait Output {
         /// `changes` of the canvas look different now; [`Desk::paint`] draws
-        /// them.
+        /// them. A window that moved with its pixels need not be drawn where
+        /// they are moved to. What a screen shows of the canvas may have
+        /// changed too, as [`Desk::seen_view`] says; the changes leave that
+        /// out while its scale is the same.
         fn show(&mut self, desk: &Desk<'_>, changes: &Changes);
     }
 
@@ -1798,7 +1801,7 @@ pub mod desk {
                 pending: (None, Action::None),
                 facts: Facts::default(),
                 irqs: (0, 0),
-                router: Router::new(MOVE_KEY),
+                router: Router::new(MOVE_KEY).framed(FRAME),
                 shell: Shell::new(),
                 width,
                 height,
@@ -2511,7 +2514,7 @@ pub mod desk {
         /// Have what changed shown on `screen`, and say where it was.
         pub fn compose(&mut self, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
             let changes = self.desktop.take_changes();
-            let bounds = changes.bounds();
+            let bounds = changes.bounds(self.desktop.size());
             if core::mem::take(&mut self.helper.turned) || bounds.is_some() {
                 screen.show(self, &changes);
             }
@@ -3424,8 +3427,14 @@ pub mod desk {
         fn place(&mut self, app: u32, x: i32, y: i32) -> Result<(), DeskError> {
             let clamp = |v: i32| v.clamp(-MAX_OFFSET, MAX_OFFSET - OFFSET.1);
             let (x, y) = (clamp(x), clamp(y));
-            self.desktop.move_to(app + FRAME, x, y)?;
-            self.desktop.move_to(app, x + OFFSET.0, y + OFFSET.1)?;
+            let (fx, fy, ..) = self.desktop.bounds(app + FRAME)?;
+            let (cx, cy, ..) = self.desktop.bounds(app)?;
+            if (cx, cy) == (fx + OFFSET.0, fy + OFFSET.1) {
+                self.desktop.slide(app + FRAME, &[app], (x - fx, y - fy))?;
+            } else {
+                self.desktop.move_to(app + FRAME, x, y)?;
+                self.desktop.move_to(app, x + OFFSET.0, y + OFFSET.1)?;
+            }
             Ok(())
         }
 
@@ -4161,8 +4170,15 @@ pub mod desk {
                 (self.helper.glass, self.helper.turned) = (glasses, true);
             }
             if lenses != self.helper.lens {
+                // Where another part of the canvas is seen, at the same scale,
+                // the screen is told by `seen_view`; no other has changed.
+                let moved = |(a, b): (&Option<_>, &Option<_>)| a.is_some() == b.is_some();
+                if lenses.iter().zip(&self.helper.lens).all(moved) {
+                    self.helper.turned = true;
+                } else {
+                    self.desktop.damage_all();
+                }
                 self.helper.lens = lenses;
-                self.desktop.damage_all();
             }
             Ok(())
         }
@@ -5693,7 +5709,20 @@ pub mod desk {
         impl Output for Vec<u32> {
             fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
                 use wolfos_model::{display_viewport::{Area, Viewport}, paint};
-                let (width, _) = desk.canvas();
+                let (width, height) = desk.canvas();
+                // Moved pixels are moved, not painted: they must be right.
+                if let Some(slide) = changes.slide {
+                    let from = slide.from;
+                    let rows = |y: u32| (y * width + from.x) as usize..(y * width + from.x + from.width) as usize;
+                    let was: Vec<Vec<u32>> = (from.y..from.y + from.height).map(|y| self[rows(y)].to_vec()).collect();
+                    for (y, row) in (from.y as i32 + slide.by.1..).zip(was) {
+                        for (x, pixel) in (from.x as i32 + slide.by.0..).zip(row) {
+                            if (0..width as i32).contains(&x) && (0..height as i32).contains(&y) {
+                                self[y as usize * width as usize + x as usize] = pixel;
+                            }
+                        }
+                    }
+                }
                 let (mut slots, mut samples, mut pool) = (vec![None; paint::SLOTS], vec![0; paint::SAMPLES], vec![0; paint::POOL]);
                 let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
                 let map = Map::new(Viewport::scaled(1920, 1080, 100).unwrap(), 0, 0);

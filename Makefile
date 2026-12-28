@@ -508,6 +508,14 @@ desktop-session-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py
 	python3 scripts/qemu_desktop_install_smoke.py $(OUT)/wolfos-normal.iso --iso-root $(OUT)/iso-root-normal
 
+# WolfGPU on QEMU's Rage 128 Pro and Radeon RV100, both at once: their 2D
+# engines without DMA, compared with what the CPU paints (ADR-0466).
+.PHONY: wolfgpu-ati-smoke
+wolfgpu-ati-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_wolfgpu_ati_smoke.py
+	python3 scripts/qemu_wolfgpu_ati_smoke.py $(OUT)/wolfos-normal.iso
+
 # The same session with no network adapter in the machine (ADR-0391).
 .PHONY: desktop-offline-smoke
 desktop-offline-smoke:
@@ -1541,7 +1549,7 @@ test:
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
-	cargo test -p wolfos-web --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-web -p wolfos-wlan --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')

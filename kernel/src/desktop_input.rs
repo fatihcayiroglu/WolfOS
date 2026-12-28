@@ -108,6 +108,9 @@ pub struct Router {
     move_held: bool,
     capture: Option<u32>,
     drag: Option<Drag>,
+    /// What is added to a window's id to name the frame around it.
+    #[cfg(any(test, wolfos_desktop))]
+    frame: Option<u32>,
 }
 
 impl Router {
@@ -120,7 +123,16 @@ impl Router {
             move_held: false,
             capture: None,
             drag: None,
+            #[cfg(any(test, wolfos_desktop))]
+            frame: None,
         }
+    }
+
+    /// Move a window together with the frame around it, whose id is `frame`
+    /// more than its own.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn framed(self, frame: u32) -> Self {
+        Self { frame: Some(frame), ..self }
     }
 
     #[cfg(any(test, wolfos_desktop))]
@@ -170,12 +182,16 @@ impl Router {
                 return Ok(None);
             }
             let clamp = |v: i32| v.clamp(-MAX_OFFSET, MAX_OFFSET);
-            c.move_to(
-                drag.id,
-                clamp(self.x - drag.grab_x),
-                clamp(self.y - drag.grab_y),
-            )
-            .map_err(RouteError::Compositor)?;
+            let (x, y) = (clamp(self.x - drag.grab_x), clamp(self.y - drag.grab_y));
+            // A framed window goes with its frame, pixels and all.
+            #[cfg(any(test, wolfos_desktop))]
+            if let Some(frame) = self.frame.map(|frame| drag.id + frame).filter(|&frame| c.bounds(frame).is_ok())
+                && let Ok((from_x, from_y, _, _)) = c.bounds(drag.id)
+                && c.slide(frame, &[drag.id], (x - from_x, y - from_y)).is_ok()
+            {
+                return Ok(None);
+            }
+            c.move_to(drag.id, x, y).map_err(RouteError::Compositor)?;
             return Ok(None);
         }
         Ok(self.target(c).and_then(|id| {
@@ -630,6 +646,37 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_framed_window_is_dragged_with_its_frame_and_its_pixels() {
+        let (a, b) = (pixels(), pixels());
+        let inner = vec![OPAQUE; 10 * 10];
+        let mut c = desktop(&a, &b);
+        c.add(9, 32, 24, 10, 10, &inner, true).unwrap();
+        c.take_changes();
+        let mut r = Router::new(SUPER).framed(7);
+        // Window 2 is no frame of window 9 to a router that isn't told so.
+        for event in [
+            Event::PointerTo { x: 35, y: 28 }, Event::Key { code: SUPER, down: true }, Event::Button { button: 0, down: true },
+        ] {
+            r.handle(&mut c, event).unwrap();
+        }
+        assert_eq!(r.dragging(), Some(9));
+        c.add(16, 30, 22, 30, 18, &a[..30 * 18], true).unwrap();
+        c.raise(9).unwrap();
+        c.take_changes();
+        r.handle(&mut c, Event::PointerBy { dx: 4, dy: -3 }).unwrap();
+        assert_eq!((c.bounds(9).unwrap(), c.bounds(16).unwrap()), ((36, 21, 10, 10), (34, 19, 30, 18)));
+        let slide = c.take_changes().slide.unwrap();
+        assert_eq!((slide.by, slide.from.width, slide.from.height), ((4, -3), 30, 18));
+        // Without its frame it moves alone.
+        r.handle(&mut c, Event::PointerBy { dx: 1, dy: 0 }).unwrap();
+        c.remove(16).unwrap();
+        c.take_changes();
+        r.handle(&mut c, Event::PointerBy { dx: 1, dy: 0 }).unwrap();
+        assert_eq!(c.bounds(9).unwrap(), (38, 21, 10, 10));
+        assert_eq!(c.take_changes().slide, None);
     }
 
     #[test]

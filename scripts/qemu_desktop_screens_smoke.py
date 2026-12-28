@@ -127,10 +127,17 @@ class Guest:
         time.sleep(0.05)
 
     def capture(self, device):
-        # The picture is out once the guest waits for input again.
-        time.sleep(1.0)
-        path = self.work / "screen.ppm"
-        self.qmp.run("screendump", filename=str(path), device=device, head=0)
+        # The picture is out once the guest waits for input again. A large
+        # screen on a busy host takes longer: it is out when it stays as it is.
+        time.sleep(0.85)
+        path, earlier = self.work / "screen.ppm", None
+        for _ in range(20):
+            self.qmp.run("screendump", filename=str(path), device=device, head=0)
+            dumped = path.read_bytes()
+            if dumped == earlier:
+                break
+            earlier = dumped
+            time.sleep(0.15)
         return ppm(path)
 
     def close(self):

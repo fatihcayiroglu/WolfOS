@@ -4,7 +4,7 @@
 //! are, and how they are written in `settings.conf`.
 
 use crate::display_layout::{Arrangement, Layout};
-use crate::display_viewport::{AUTO, SCALES};
+use crate::display_viewport::{AUTO, Area, SCALES};
 use crate::ease::{Ease, POINTERS};
 use crate::lens::{Look, ZOOMS};
 use crate::speech::{Language, RATES};
@@ -53,6 +53,20 @@ impl Turn {
         };
         let start = start as isize + inset.0 as isize * across + inset.1 as isize * down;
         Steps { start: start as usize, across, down }
+    }
+
+    /// Where the pixels `area` of the turned picture, whose corner is at
+    /// `inset`, are on a screen of `width` x `height` pixels: those
+    /// [`Self::steps`] leads to.
+    pub fn placed(self, (width, height): (u32, u32), inset: (u32, u32), area: Area) -> Area {
+        let Area { width: across, height: down, .. } = area;
+        let (x, y) = (area.x + inset.0, area.y + inset.1);
+        match self {
+            Self::None => Area { x, y, ..area },
+            Self::Quarter => Area { x: width - y - down, y: x, width: down, height: across },
+            Self::Half => Area { x: width - x - across, y: height - y - down, ..area },
+            Self::ThreeQuarters => Area { x: y, y: height - x - across, width: down, height: across },
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -275,6 +289,29 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turned_pictures_parts_are_where_its_pixels_go() {
+        let (screen, stride, inset) = ((13, 9), 16usize, (2, 1));
+        for (turn, _) in TURNS {
+            let (width, height) = turn.facing(screen);
+            let steps = turn.steps(screen, stride, inset);
+            for (x, y, w, h) in [(0, 0, 1, 1), (1, 2, 4, 3), (0, 0, width - 2, height - 1), (width - 5, height - 4, 3, 2)] {
+                let place = turn.placed(screen, inset, Area { x, y, width: w, height: h });
+                let mut pixels: std::vec::Vec<_> = (0..h).flat_map(|j| (0..w).map(move |i| (i, j)))
+                    .map(|(i, j)| {
+                        let at = steps.start as isize + (x + i) as isize * steps.across + (y + j) as isize * steps.down;
+                        (at as usize / stride, at as usize % stride)
+                    })
+                    .collect();
+                pixels.sort_unstable();
+                let placed: std::vec::Vec<_> = (place.y..place.y + place.height)
+                    .flat_map(|j| (place.x..place.x + place.width).map(move |i| (j as usize, i as usize)))
+                    .collect();
+                assert_eq!(pixels, placed, "{turn:?}");
+            }
+        }
+    }
 
     #[test]
     fn every_pixel_of_a_turned_picture_has_its_place() {

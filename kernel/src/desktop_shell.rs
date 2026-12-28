@@ -23,6 +23,8 @@ use crate::shell_command;
 use shell_command::Command;
 use wolfos_model::screen_modes::{self, SCREENS};
 use wolfos_model::screenshot::Shot;
+use wolfos_model::display_features::Features;
+use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
@@ -46,7 +48,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
     b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
@@ -210,6 +212,98 @@ fn scale_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     } else {
         reply.number(facts.setup.scales[screen].into());
         reply.put(b"%\r\n");
+    }
+}
+
+/// `gpu`: what drives each screen, and what it has done (ADR-0466).
+fn gpu_command(procs: &mut dyn Processes, reply: &mut Reply) {
+    for screen in 0..SCREENS {
+        let report = procs.gpu(screen);
+        if report.name.is_empty() {
+            continue;
+        }
+        reply.put(b"screen ");
+        reply.number(screen as u64 + 1);
+        reply.put(b": ");
+        reply.put(report.name.as_bytes());
+        if report.memory != 0 {
+            reply.put(b", ");
+            reply.number(report.memory >> 20);
+            reply.put(b" MiB");
+        }
+        if !report.engine {
+            reply.put(b", pixels moved by the CPU\r\n");
+            screen_features(&report.screen, reply);
+            continue;
+        }
+        reply.put(b", 2D engine without DMA\r\n  filled ");
+        reply.number(report.fills);
+        reply.put(b", copied ");
+        reply.number(report.copies);
+        reply.put(b", ");
+        reply.number(report.pixels / 1_000_000);
+        reply.put(b" million pixels, reset ");
+        reply.number(report.resets.into());
+        if report.beside {
+            reply.put(b"\r\n  shown at refreshes ");
+            reply.number(report.shown - report.untimed);
+            reply.put(b", without one ");
+            reply.number(report.untimed);
+            reply.put(b", windows moved ");
+            reply.number(report.moved);
+        } else {
+            reply.put(b"\r\n  no room to paint beside the picture");
+        }
+        reply.put(b"\r\n");
+        screen_features(&report.screen, reply);
+    }
+    let (changes, micros) = procs.painted();
+    if changes != 0 {
+        reply.put(b"the CPU painted ");
+        reply.number(changes);
+        reply.put(b" changes, ");
+        reply.number(micros / changes);
+        reply.put(b" us each\r\n");
+    }
+    reply.put(b"programs draw with the CPU (WolfGFX)\r\n");
+}
+
+/// What a screen says it can do, and that a varying refresh and HDR are not
+/// used: no card here is driven that sends them.
+fn screen_features(screen: &Features, reply: &mut Reply) {
+    if let Some(rate) = screen.refresh {
+        reply.put(b"  screen prefers ");
+        reply.number(u64::from(rate + 500) / 1000);
+        reply.put(b" Hz");
+        if let Some((least, most)) = screen.range {
+            reply.put(b", takes ");
+            reply.number(least.into());
+            reply.put(b"-");
+            reply.number(most.into());
+        }
+        reply.put(b"\r\n");
+    }
+    if let Some((kind, least, most)) = screen.vrr {
+        reply.put(b"  could vary ");
+        reply.number(least.into());
+        reply.put(b"-");
+        reply.number(most.into());
+        reply.put(b" Hz by ");
+        reply.put(kind.name().as_bytes());
+        reply.put(b" (not used)\r\n");
+    }
+    if let Some(hdr) = screen.hdr {
+        reply.put(match (hdr.pq, hdr.hlg) {
+            (true, true) => &b"  could show HDR by PQ and HLG"[..],
+            (true, false) => b"  could show HDR by PQ",
+            _ => b"  could show HDR by HLG",
+        });
+        if let Some(peak) = hdr.peak {
+            reply.put(b", ");
+            reply.number(u64::from(peak + 500) / 1000);
+            reply.put(b" cd/m2");
+        }
+        reply.put(b" (not used)\r\n");
     }
 }
 
@@ -553,6 +647,15 @@ pub trait Processes {
     /// Which CPUs `pid` may run on from now on, bit per CPU (ADR-0365).
     fn set_affinity(&mut self, _pid: u64, _mask: u64) -> Result<(), &'static str> {
         Err("no processes on this desktop")
+    }
+    /// What drives a screen, for `gpu`; without a name where there is none.
+    fn gpu(&mut self, _screen: usize) -> Report {
+        Report::default()
+    }
+    /// How often the desktop changed on the screens, and the microseconds
+    /// that took.
+    fn painted(&mut self) -> (u64, u64) {
+        (0, 0)
     }
     /// What each processor is doing, for `smp` and WolfMonitor's second
     /// page (ADR-0366). `None` where there is nothing to show.
@@ -1759,6 +1862,11 @@ impl Shell {
                 }
                 return true;
             }
+            b"gpu" => {
+                reply.ran = Some("gpu");
+                gpu_command(procs, reply);
+                return true;
+            }
             b"smp" => {
                 reply.ran = Some("smp");
                 let Some(report) = procs.smp() else {
@@ -2732,7 +2840,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (all: cat docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (cat docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4069,6 +4177,16 @@ mod tests {
             let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
             p.map(|p| p.affinity = mask).ok_or("no such process")
         }
+        fn painted(&mut self) -> (u64, u64) {
+            (40, 10_000)
+        }
+        fn gpu(&mut self, screen: usize) -> Report {
+            let card = Report { name: "rage128", memory: 64 << 20, engine: true, beside: true, fills: 2, copies: 30, pixels: 5_400_000, resets: 1, shown: 28, untimed: 3, moved: 7, ..Report::default() };
+            use wolfos_model::display_features::{Hdr, Vrr};
+            let hdr = Hdr { pq: true, hlg: true, peak: Some(993_046), ..Hdr::default() };
+            let screen_1 = Features { refresh: Some(143_998), range: Some((48, 144)), vrr: Some((Vrr::Adaptive, 48, 144)), hdr: Some(hdr) };
+            if screen == 0 { card } else { Report { name: "bochs", memory: 16 << 20, screen: screen_1, ..Report::default() } }
+        }
         fn smp(&mut self) -> Option<SmpReport> {
             let mut report = SmpReport { moves: 3, recalls: 2, rounds: 1, acks: 2, tlb: "pcid", fpu: "fxsr", warm: 40, cold: 3, ..SmpReport::default() };
             report.cores[0] = CoreReport { state: CoreState::Boot, runnable: 0, busy: 5, waiting: 0 };
@@ -4104,6 +4222,23 @@ mod tests {
         assert_eq!([Priority::Low, Priority::Normal, Priority::High].map(Priority::weight), [1, 2, 4]);
         let states = [CoreState::Absent, CoreState::Boot, CoreState::Online, CoreState::Parked, CoreState::Quarantined];
         assert_eq!(states.map(CoreState::name), ["-", "boot", "online", "parked", "fault"]);
+    }
+
+    #[test]
+    fn gpu_tells_what_shows_each_screen_and_what_it_could() {
+        let mut shell = Shell::new();
+        let reply = line(&mut shell, &mut Fake::new(), "gpu");
+        assert_eq!(reply.ran, Some("gpu"));
+        let said = text(&reply);
+        for part in [
+            "screen 1: rage128, 64 MiB, 2D engine without DMA\r\n  filled 2, copied 30, 5 million pixels, reset 1\r\n",
+            "  shown at refreshes 25, without one 3, windows moved 7\r\n", "screen 2: bochs, 16 MiB, pixels moved by the CPU\r\n  screen prefers 144 Hz, takes 48-144\r\n  could vary 48-144 Hz by Adaptive-Sync (not used)\r\n  could show HDR by PQ and HLG, 993 cd/m2 (not used)\r\n",
+            "the CPU painted 40 changes, 250 us each\r\nprograms draw with the CPU",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        // A plain desktop says nothing of screens it doesn't know.
+        assert!(!text(&shell.input_with(b"gpu\r", facts, &mut NoVolume, &mut NoProcesses)).contains("screen 1"));
     }
 
     #[test]

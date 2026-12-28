@@ -263,7 +263,8 @@ class Qmp:
         self.reader.close()
         self.sock.close()
 
-    def run(self, name: str, **arguments) -> None:
+    def run(self, name: str, **arguments):
+        """What the command returns."""
         message = {"execute": name, "arguments": arguments} if arguments else {"execute": name}
         self.sock.sendall((json.dumps(message) + "\n").encode())
         while True:
@@ -274,7 +275,7 @@ class Qmp:
             if "error" in reply:
                 raise ConnectionError(f"QMP {name}: {reply['error']}")
             if "return" in reply:
-                return
+                return reply["return"]
 
 
 def connected_loopback() -> tuple[socket.socket, socket.socket]:
