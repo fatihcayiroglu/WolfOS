@@ -37,7 +37,7 @@ const WISHES: usize = 32;
 const AHEAD: u8 = 8;
 /// Calls a fetch may be missing before another takes its turn.
 const ABSENT: u16 = 64;
-/// Counters of waiting blocks, by page.
+/// Lists the waiting blocks are in, by page.
 const BUCKETS: usize = 1024;
 
 /// Why a command did not do what was asked.
@@ -296,10 +296,15 @@ pub struct Behind<const N: usize, const PAGES: usize> {
     len: usize,
     /// How many of the first were given to the disk since the last flush.
     given: usize,
-    /// How many blocks wait, by page.
+    /// The newest waiting block of the pages that share a list, plus one, and
+    /// by block the next older one: its place in `lba`, plus one.
     waits: [u16; BUCKETS],
+    older: [u16; N],
     writes: [Writes; LANES],
     flushing: Flushing,
+    /// Whoever waits wants nothing left, not even blocks no flush was asked
+    /// for: a transaction given up halfway leaves some.
+    settling: bool,
     /// What was given has to be given again once nothing is under way.
     again: bool,
     reads: [Reads; LANES],
@@ -326,15 +331,18 @@ pub struct Behind<const N: usize, const PAGES: usize> {
 impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     const ROOM: () = assert!(PAGES > 2 * LANES);
     pub const NEW: Self = Self {
+        // Places are kept as `u16`, one up.
+        waits: { assert!(N < u16::MAX as usize && PAGES < u16::MAX as usize); [0; BUCKETS] },
         kept: Kept { page: [0; PAGES], has: [Has::Loading; PAGES], used: [0; PAGES], heads: [0; HEADS], next: [0; PAGES], clock: 0, hint: 0, data: [[0; RUN * BLOCK]; PAGES] },
         lba: [0; N],
         data: [[0; BLOCK]; N],
         first: 0,
         len: 0,
         given: 0,
-        waits: [0; BUCKETS],
+        older: [0; N],
         writes: [IDLE; LANES],
         flushing: Flushing::No,
+        settling: false,
         again: false,
         reads: [Reads::Nothing; LANES],
         wishes: [0; WISHES],
@@ -417,10 +425,28 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
         self.lba[at] = lba;
         if let Some(block) = block {
             self.data[at].copy_from_slice(block);
-            self.waits[Self::bucket(lba)] += 1;
+            self.older[at] = core::mem::replace(&mut self.waits[Self::bucket(lba)], at as u16 + 1);
         }
         self.len += 1;
         self.counts.deepest = self.counts.deepest.max(self.len);
+    }
+
+    /// Take the block at `at`, the oldest of its list, out of it.
+    fn unlist(&mut self, at: usize, lba: u64) {
+        let mut link = &mut self.waits[Self::bucket(lba)];
+        while *link != 0 {
+            if usize::from(*link) == at + 1 {
+                *link = 0;
+                return;
+            }
+            link = &mut self.older[usize::from(*link) - 1];
+        }
+    }
+
+    /// Where the blocks that share a list with `lba` wait, the newest first.
+    fn listed(&self, lba: u64) -> impl Iterator<Item = usize> + '_ {
+        let first = usize::from(self.waits[Self::bucket(lba)]).checked_sub(1);
+        core::iter::successors(first, |&at| usize::from(self.older[at]).checked_sub(1))
     }
 
     /// The first `count` are on the disk for good.
@@ -432,7 +458,7 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
                 self.promised = self.promised.saturating_sub(1);
                 continue;
             }
-            self.waits[Self::bucket(lba)] -= 1;
+            self.unlist(self.at(index), lba);
             for reads in &mut self.reads {
                 if let Reads::Page { page, stale, .. } = reads {
                     *stale |= *page == place(lba).0;
@@ -525,18 +551,34 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
         }
     }
 
-    /// Lay the blocks of `page` that wait over what the disk has.
-    fn newest(&mut self, page: u64, slot: usize) {
-        if self.waits[(page % BUCKETS as u64) as usize] == 0 {
-            return;
-        }
-        for index in 0..self.len {
-            let from = self.at(index);
-            if self.lba[from] != FLUSH && place(self.lba[from]).0 == page {
-                let at = place(self.lba[from]).1;
-                self.kept.data[slot][at * BLOCK..][..BLOCK].copy_from_slice(&self.data[from]);
+    /// Lay the blocks of `page` that wait over what the disk has. True if those
+    /// are all it has.
+    fn newest(&mut self, page: u64, slot: usize) -> bool {
+        let mut laid = 0u32;
+        let mut at = self.waits[Self::bucket(page * RUN as u64)];
+        while at != 0 {
+            let from = usize::from(at) - 1;
+            let (of, place) = place(self.lba[from]);
+            if of == page && laid & 1 << place == 0 {
+                laid |= 1 << place;
+                self.kept.data[slot][place * BLOCK..][..BLOCK].copy_from_slice(&self.data[from]);
             }
+            at = self.older[from];
         }
+        laid == (1 << RUN) - 1
+    }
+
+    /// Keep `page` as it waits to be written, if all of it does: the disk need
+    /// not be asked for what it is about to get.
+    fn gather(&mut self, page: u64) -> bool {
+        let here = self.listed(page * RUN as u64).map(|at| place(self.lba[at]));
+        let blocks = here.filter(|here| here.0 == page).fold(0u32, |blocks, here| blocks | 1 << here.1);
+        if blocks != (1 << RUN) - 1 {
+            return false;
+        }
+        let slot = self.kept.give(page);
+        self.kept.has[slot] = Has::Whole;
+        self.newest(page, slot)
     }
 
     /// Start the controller again, unless that has not helped too often.
@@ -633,7 +675,7 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
             }
             (self.again, self.given) = (false, 0);
         }
-        if self.given == self.len && self.len < N {
+        if self.given == self.len && self.len < N && !self.settling {
             return false;
         }
         let Some(lane) = self.lane(drive, false) else { return false };
@@ -699,10 +741,12 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     /// disk has no command.
     pub fn settle(&mut self, drive: &mut dyn Drive) -> Result<(), &'static str> {
         self.wished = 0;
+        self.settling = true;
         while self.busy() {
             self.step(drive);
             drive.waiting();
         }
+        self.settling = false;
         self.ended.map_or(Ok(()), Err)
     }
 
@@ -726,6 +770,7 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
                 pages += 1;
                 match self.kept.find(page) {
                     Some(slot) => here &= self.kept.has[slot] != Has::Loading,
+                    None if self.gather(page) => {}
                     None => {
                         here = false;
                         if wished < WISHES {
@@ -768,10 +813,8 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
                 block.copy_from_slice(&self.kept.data[slot][at * BLOCK..][..BLOCK]);
                 return Ok(());
             }
-            if self.waits[Self::bucket(lba)] > 0
-                && let Some(index) = (0..self.len).rev().find(|&index| self.lba[self.at(index)] == lba)
-            {
-                block.copy_from_slice(&self.data[self.at(index)]);
+            if let Some(at) = self.listed(lba).find(|&at| self.lba[at] == lba) {
+                block.copy_from_slice(&self.data[at]);
                 return Ok(());
             }
             match (slot.map(|slot| self.kept.has[slot]), self.lane(drive, true)) {
@@ -1367,6 +1410,69 @@ mod tests {
             for page in (0..5).flat_map(|n| (0..3).map(move |low| n * HEADS as u64 + low)) {
                 let there = kept.page.iter().position(|&kept| kept == page + 1);
                 assert_eq!(kept.find(page), there);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_waits_to_be_written_is_not_asked_of_the_disk() {
+        for lanes in [0, 4] {
+            let (mut queue, mut disk) = (Behind::<40, 12>::NEW, Disk::new(1000));
+            disk.lanes = lanes;
+            for lba in 8..24 {
+                queue.write(&mut disk, lba, &[lba as u8; BLOCK]).unwrap();
+            }
+            // The newest of a block written twice.
+            queue.write(&mut disk, 9, &[99; BLOCK]).unwrap();
+            assert!(queue.fetch(&mut disk, 1, &spans(&[(8, 16)])));
+            assert_eq!(queue.counts().reads, 0);
+            let mut block = [0; BLOCK];
+            for lba in 8..24 {
+                queue.read(&mut disk, lba, &mut block).unwrap();
+                assert_eq!(block, [if lba == 9 { 99 } else { lba as u8 }; BLOCK]);
+            }
+            // One of which a block is missing is.
+            queue.write(&mut disk, 24, &[1; BLOCK]).unwrap();
+            assert!(!queue.fetch(&mut disk, 1, &spans(&[(24, 1)])));
+        }
+    }
+
+    #[test]
+    fn whatever_is_written_and_fetched_a_read_gives_the_newest() {
+        let mut seed = 11u64;
+        let mut random = move |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        for round in 0..60 {
+            let (mut queue, mut disk) = (Box::new(Behind::<40, 12>::NEW), Disk::new(round % 7));
+            disk.lanes = if round % 2 == 0 { 0 } else { 4 };
+            let blocks = disk.blocks.len().min(56) as u64;
+            let mut newest = vec![0u8; blocks as usize];
+            for (lba, block) in disk.blocks.iter_mut().take(newest.len()).enumerate() {
+                newest[lba] = lba as u8;
+                block.fill(lba as u8);
+            }
+            for _ in 0..600 {
+                let (lba, count) = (random(blocks), 1 + random(12));
+                match random(6) {
+                    0 | 1 => for lba in lba..(lba + count).min(blocks) {
+                        newest[lba as usize] = random(256) as u8;
+                        queue.write(&mut disk, lba, &[newest[lba as usize]; BLOCK]).unwrap();
+                    },
+                    2 => queue.flush(&mut disk, || false).unwrap(),
+                    3 => { queue.step(&mut disk); }
+                    4 => { queue.fetch(&mut disk, 1 + random(3), &spans(&[(lba, count.min(blocks - lba))])); }
+                    _ => {
+                        let mut block = [0; BLOCK];
+                        queue.read(&mut disk, lba, &mut block).unwrap();
+                        assert_eq!(block, [newest[lba as usize]; BLOCK], "round {round} block {lba}");
+                    }
+                }
+            }
+            queue.settle(&mut disk).unwrap();
+            for (lba, value) in newest.iter().enumerate() {
+                assert_eq!(disk.blocks[lba], [*value; BLOCK], "round {round} block {lba}");
             }
         }
     }

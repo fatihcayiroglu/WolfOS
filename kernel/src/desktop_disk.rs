@@ -51,6 +51,8 @@ struct State {
     unready: (u64, u64, u64),
     /// The cycle from which on somebody may wait again.
     rest: u64,
+    /// The same for looks at a disk that brought nothing.
+    idle: u64,
     held: Held,
 }
 
@@ -94,7 +96,7 @@ fn cycles() -> u64 {
 
 static mut STATE: State = State {
     drive: None, queue: Behind::NEW, said: false, shown: false, wanted: false, more: false,
-    progress: Progress { given: 0, kept: 0, failed: false }, seen: 0, slow: false, unready: (0, 0, 0), rest: 0,
+    progress: Progress { given: 0, kept: 0, failed: false }, seen: 0, slow: false, unready: (0, 0, 0), rest: 0, idle: 0,
     held: Held { round: 0, longest: 0, total: 0, from: None },
 };
 
@@ -224,7 +226,7 @@ pub(crate) fn carry_on() {
     unsafe { (*(&raw mut STATE.held)).next() };
     let until = user_app::ticks() + 1;
     // SAFETY: as above.
-    let rest = unsafe { STATE.rest };
+    let rest = unsafe { STATE.idle };
     // One look, where it is not its turn to wait.
     let most = if cycles() < rest { 1 } else { LOOKS };
     let waited = held(|queue, drive| {
@@ -240,7 +242,7 @@ pub(crate) fn carry_on() {
         if looks == 0 { 0 } else { cycles() - last }
     });
     // SAFETY: as above.
-    unsafe { STATE.rest = rest.max(cycles() + REST * waited.unwrap_or(0)) };
+    unsafe { STATE.idle = rest.max(cycles() + REST * waited.unwrap_or(0)) };
 }
 
 /// Whether the disk has kept a change, or failed, or done something somebody
