@@ -107,9 +107,6 @@ pub struct Editor {
     note: Note,
     /// The first line shown.
     top: usize,
-    /// The wheel took the lines shown elsewhere than the cursor is, until
-    /// the next key.
-    away: bool,
 }
 
 const CTRL_A: u8 = 0x01;
@@ -136,7 +133,6 @@ impl Editor {
             dirty: false,
             note: Note::None,
             top: 0,
-            away: false,
         }
     }
 
@@ -187,7 +183,6 @@ impl Editor {
         self.dirty = false;
         self.note = Note::None;
         self.top = 0;
-        self.away = false;
     }
 
     /// Save to `path` from now on (a new file named by the caller).
@@ -246,29 +241,11 @@ impl Editor {
         (anchor != self.cursor).then(|| (anchor.min(self.cursor), anchor.max(self.cursor)))
     }
 
-    /// Show the lines `lines` further down, or up, in a window of `rows`; the
-    /// cursor stays where it is. Whether that changed anything.
-    pub fn scroll(&mut self, lines: i32, rows: usize) -> bool {
-        let all = self.text[..self.len].iter().filter(|&&b| b == b'\n').count() + 1;
-        let last = all.saturating_sub(rows.saturating_sub(2).max(1));
-        let top = self.top.saturating_add_signed(lines as isize).min(last);
-        let moved = top != self.top;
-        self.away |= moved;
-        self.top = top;
-        moved
-    }
-
     /// The bytes of one key, as the terminal encodes it.
     pub fn input(&mut self, bytes: &[u8]) -> Request {
         if bytes.is_empty() {
             return Request::None;
         }
-        let away = core::mem::take(&mut self.away);
-        let request = self.act(bytes);
-        if away && request == Request::None { Request::Changed } else { request }
-    }
-
-    fn act(&mut self, bytes: &[u8]) -> Request {
         // Escape twice in a row closes without saving.
         let confirming = self.note == Note::ConfirmClose;
         if bytes != b"\x1b" && confirming {
@@ -560,9 +537,10 @@ impl Editor {
     pub fn render_to(&mut self, cols: usize, rows: usize, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<usize> {
         let body = rows.saturating_sub(2).max(1);
         let line = self.text[..self.cursor].iter().filter(|&&b| b == b'\n').count();
-        if !self.away {
-            // The least that shows the cursor's line.
-            self.top = self.top.clamp((line + 1).saturating_sub(body), line);
+        if line < self.top {
+            self.top = line;
+        } else if line >= self.top + body {
+            self.top = line + 1 - body;
         }
         let mut w = Writer { sink, n: 0 };
         w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[7m ")?;
@@ -577,7 +555,7 @@ impl Editor {
         }
         w.put(b"\x1b[m")?;
         let selection = self.selection();
-        let mut cursor = None;
+        let (mut cursor_row, mut cursor_col) = (2, 1);
         let mut start = 0;
         for (index, text) in self.text[..self.len].split(|&b| b == b'\n').enumerate() {
             let end = start + text.len();
@@ -609,7 +587,8 @@ impl Editor {
                     w.put(b"\x1b[m")?;
                 }
                 if (start..=end).contains(&self.cursor) {
-                    cursor = Some((row, (self.column(self.cursor) + 1).min(cols)));
+                    cursor_row = row;
+                    cursor_col = (self.column(self.cursor) + 1).min(cols);
                 }
             }
             start = end + 1;
@@ -632,13 +611,11 @@ impl Editor {
             w.put(&note[..note.len().min(cols)])?;
             w.put(b"\x1b[m")?;
         }
-        if let Some((row, col)) = cursor {
-            w.put(b"\x1b[")?;
-            w.number(row)?;
-            w.put(b";")?;
-            w.number(col)?;
-            w.put(b"H\x1b[?25h")?;
-        }
+        w.put(b"\x1b[")?;
+        w.number(cursor_row)?;
+        w.put(b";")?;
+        w.number(cursor_col)?;
+        w.put(b"H\x1b[?25h")?;
         Some(w.n)
     }
 }
@@ -889,18 +866,6 @@ mod tests {
         let shown = core::str::from_utf8(&out[..n]).unwrap();
         assert!(shown.contains("\x1b[2;1H4") && shown.contains("\x1b[5;1H7"), "{shown}");
         assert!(shown.ends_with("\x1b[5;1H\x1b[?25h"), "{shown}");
-        // The wheel takes the lines elsewhere, never past an end; the cursor
-        // stays on 7, and the next key goes back there.
-        assert!(e.scroll(-3, 6) && !e.scroll(-3, 6));
-        let n = e.render(20, 6, &mut out).unwrap();
-        let shown = core::str::from_utf8(&out[..n]).unwrap();
-        assert!(shown.contains("\x1b[2;1H1") && shown.contains("\x1b[5;1H4") && !shown.contains("\x1b[?25h"), "{shown}");
-        assert!(e.scroll(99, 6) && !e.scroll(1, 6));
-        assert_eq!(e.top, 4);
-        assert!(e.scroll(i32::MIN, 6));
-        assert_eq!(e.input(LEFT), Request::Changed);
-        e.render(20, 6, &mut out).unwrap();
-        assert_eq!((e.top, e.text()), (2, &b"1\n2\n3\n4\n5\n6\n7\n8"[..]));
         e.input(b"\x1b");
         e.input(b"x");
         e.input(b"\x1b");

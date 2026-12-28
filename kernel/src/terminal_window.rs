@@ -764,6 +764,8 @@ pub mod desk {
     use wolfos_model::boot_slots::SlotState;
     use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
+    use wolfos_model::device_manager::Dma;
+    use wolfos_model::device_profile::Profile;
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
@@ -936,7 +938,7 @@ pub mod desk {
     const LEFT: u16 = 0x50;
     const RIGHT: u16 = 0x4f;
     /// WolfMonitor's pages.
-    const MONITOR_PAGES: u8 = 3;
+    const MONITOR_PAGES: u8 = 4;
     /// Status bar and frames sit this far below the top and apart.
     /// The status bar fills the first screen's top edge, as tall as its two
     /// rows and a margin above and below; the work area begins under it.
@@ -1150,9 +1152,9 @@ pub mod desk {
 
     /// Ticks for which a program's answer to a key or a click is waited for.
     const LISTEN_TICKS: u64 = 200;
-    /// Steps of the wheel that count at once, and lines of a text to each.
-    const WHEEL_STEPS: u32 = 32;
-    const WHEEL_LINES: i32 = 3;
+    /// Lines a step of the wheel goes on, and the steps taken from one report.
+    const WHEEL_LINES: u32 = 3;
+    const WHEEL_MOST: u32 = 8;
 
     /// The row of a window's grid with a part in inverse video, its chosen
     /// entry, if there is one.
@@ -1580,6 +1582,9 @@ pub mod desk {
                 return self.0.write_file(to, bytes).map_err(wolf_files::error_name);
             }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
+        }
+        fn settle(&mut self) -> Result<(), &'static [u8]> {
+            self.0.settle().map_err(wolf_files::error_name)
         }
         fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
             let read = self.0.check(&mut |path, why| bad(path, wolf_files::error_name(why))).map_err(wolf_files::error_name)?;
@@ -2225,7 +2230,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2684,6 +2689,9 @@ pub mod desk {
             if usage == LEFT_ALT || usage == RIGHT_ALT {
                 self.alt = down;
             }
+            if usage >= u16::from(FIRST_MODIFIER) && !down {
+                self.let_go(usage);
+            }
             if usage == LEFT_SHIFT || usage == RIGHT_SHIFT {
                 self.shift = down;
             }
@@ -2886,6 +2894,7 @@ pub mod desk {
                             let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
                             self.change_setup(Setup { letters: LETTERS[next], ..self.setup })?;
                         }
+                        Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
                         Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
                         Change::Screen(screen, step) => {
                             if let Some(size) = self.infos()[screen].next(step, screen > 0) {
@@ -3199,8 +3208,7 @@ pub mod desk {
         }
 
         /// Alt-Tab: focus and raise the shown application after the
-        /// focused one, with Shift the one before it. The window left behind
-        /// hears Alt and Shift go up, so they don't stay held.
+        /// focused one, with Shift the one before it.
         fn switch(&mut self, back: bool) -> Result<(), DeskError> {
             let current = self.focused().and_then(app_of);
             let start = current.map_or(APPS.len() - 1, slot);
@@ -3210,20 +3218,21 @@ pub mod desk {
             let Some(next) = next else {
                 return Ok(());
             };
-            if let Some(app) = current {
-                for held in [LEFT_ALT, RIGHT_ALT, LEFT_SHIFT, RIGHT_SHIFT] {
-                    let up = Delivery::Key { id: app, code: u32::from(held), down: false };
-                    match app {
-                        MONITOR_ID => drop(self.monitor.deliver(up)),
-                        SETTINGS_ID => drop(self.settings_window.deliver(up)),
-                        FILES_ID => drop(self.files_window.deliver(up)),
-                        EDITOR_ID => drop(self.editor_window.deliver(up)),
-                        _ if program(app).is_some() => drop(self.program_keys.key(held, false)),
-                        _ => drop(self.term.deliver(up)),
-                    }
-                }
-            }
             self.focus_app(next)
+        }
+
+        /// A modifier went up. The window that saw it go down may have lost
+        /// the focus since, to a key or to the mouse, so every one hears it:
+        /// in none does it stay held.
+        fn let_go(&mut self, modifier: u16) {
+            let up = |id| Delivery::Key { id, code: u32::from(modifier), down: false };
+            let _ = self.term.deliver(up(TERMINAL_ID));
+            let _ = self.monitor.deliver(up(MONITOR_ID));
+            let _ = self.settings_window.deliver(up(SETTINGS_ID));
+            let _ = self.files_window.deliver(up(FILES_ID));
+            let _ = self.editor_window.deliver(up(EDITOR_ID));
+            let _ = self.launcher_window.deliver(up(LAUNCHER_ID));
+            let _ = self.program_keys.key(modifier, false);
         }
 
         fn focus_app(&mut self, app: u32) -> Result<(), DeskError> {
@@ -4535,54 +4544,6 @@ pub mod desk {
             self.steer(event, buttons, held, screen)
         }
 
-        /// Turn the wheel by `steps`, positive towards the user: the window
-        /// under the pointer moves, whichever the keyboard is on (ADR-0468).
-        #[inline(never)]
-        pub fn wheel(&mut self, steps: i32, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
-            let turned = self.router.handle(&mut self.desktop, Event::Wheel { dy: steps })?;
-            let Some(Delivery::Wheel { id, x, y, dy }) = turned else { return Ok(None) };
-            let (key, times) = (if dy < 0 { UP } else { DOWN }, dy.unsigned_abs().min(WHEEL_STEPS));
-            match id {
-                FILES_ID => {
-                    if self.files.wheel(dy) != wolf_files::Event::None {
-                        self.show_files()?;
-                    }
-                }
-                EDITOR_ID => {
-                    let (_, rows) = self.editor_window.grid();
-                    let lines = dy.clamp(-(WHEEL_STEPS as i32), WHEEL_STEPS as i32) * WHEEL_LINES;
-                    if self.editor.scroll(lines, rows) {
-                        self.show_editor()?;
-                    }
-                }
-                SETTINGS_ID => {
-                    for _ in 0..times {
-                        self.settings.key(key, true, self.speed, self.audio, self.setup.ease);
-                    }
-                    self.show_settings()?;
-                }
-                MONITOR_ID => {
-                    for _ in 0..times {
-                        self.monitor_key(key)?;
-                    }
-                }
-                LAUNCHER_ID => {
-                    for _ in 0..times {
-                        self.menu.key(key, true);
-                    }
-                    self.show_launcher()?;
-                }
-                _ => {
-                    if let Some(slot) = program(id) {
-                        let buttons = self.router.buttons();
-                        self.windows.push_motion(slot, app_windows::Event::wheel(x, y, dy, buttons));
-                    }
-                }
-            }
-            self.after()?;
-            self.compose(screen)
-        }
-
         /// Follow the pointer to where `event` takes it, then the buttons.
         fn steer(
             &mut self,
@@ -4646,6 +4607,57 @@ pub mod desk {
             }
             self.after()?;
             self.compose(screen)
+        }
+
+        /// Steps of the wheel, positive towards the user, for the window
+        /// under the pointer; the focus stays where it is. The desktop's own
+        /// windows go on as with the arrow keys, and a program is told. What
+        /// changed is shown with the pointer movement that comes with it.
+        pub fn wheel(&mut self, dy: i32) -> Result<(), DeskError> {
+            if self.trying.is_some() || self.drag.is_some() {
+                return Ok(());
+            }
+            let Some(Delivery::Wheel { id, x, y, dy }) = self.router.handle(&mut self.desktop, Event::Wheel { dy })? else {
+                return Ok(());
+            };
+            self.gui_tap = false;
+            if let Some(slot) = program(id) {
+                self.windows.push_motion(slot, app_windows::Event::wheel(x, y, dy, self.router.buttons()));
+                return Ok(());
+            }
+            let usage = if dy < 0 { UP } else { DOWN };
+            let steps = dy.unsigned_abs().min(WHEEL_MOST);
+            match id {
+                FILES_ID => {
+                    self.files.scroll((steps * WHEEL_LINES) as i32 * dy.signum());
+                    self.show_files()?;
+                }
+                EDITOR_ID => {
+                    for _ in 0..steps * WHEEL_LINES {
+                        let _ = self.editor.input(if dy < 0 { b"\x1b[A" } else { b"\x1b[B" });
+                    }
+                    self.show_editor()?;
+                }
+                SETTINGS_ID => {
+                    for _ in 0..steps {
+                        let _ = self.settings.key(usage, true, self.speed, self.audio, self.setup.ease);
+                    }
+                    self.show_settings()?;
+                }
+                MONITOR_ID => {
+                    for _ in 0..steps {
+                        self.monitor_key(usage)?;
+                    }
+                }
+                LAUNCHER_ID => {
+                    for _ in 0..steps {
+                        let _ = self.menu.key(usage, true);
+                    }
+                    self.show_launcher()?;
+                }
+                _ => {}
+            }
+            Ok(())
         }
 
         /// The menu's entry under the pointer is the chosen one.
@@ -5131,6 +5143,7 @@ pub mod desk {
             match self.monitor_page {
                 1 => return self.show_processors(),
                 2 => return self.show_placement(),
+                3 => return self.show_devices(),
                 _ => {}
             }
             let facts = self.facts;
@@ -5370,6 +5383,50 @@ pub mod desk {
             Ok(())
         }
 
+        /// WolfMonitor's last page: the machine and its devices, without
+        /// what is part of the board (ADR-0470).
+        fn show_devices(&mut self) -> Result<(), DeskError> {
+            const SHOWN: usize = 14;
+            let mut text = Line::<768>::new();
+            text.put(b"\x1b[?25l\x1b[H\x1b[2J ");
+            text.put(self.setup.device.unwrap_or(self.facts.device.decision.profile).name().as_bytes());
+            text.put(b"\r\n DEVICE             USE     DMA");
+            let mut found = 0;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.devices(&mut |device| {
+                    if device.system {
+                        return;
+                    }
+                    found += 1;
+                    if found > SHOWN {
+                        return;
+                    }
+                    text.put(b"\r\n ");
+                    let kind = device.kind.as_bytes();
+                    text.put(&kind[..kind.len().min(18)]);
+                    for _ in kind.len().min(18)..19 {
+                        text.put(b" ");
+                    }
+                    text.put(device.word.as_bytes());
+                    for _ in device.word.len()..8 {
+                        text.put(b" ");
+                    }
+                    text.put(match device.dma {
+                        Dma::Off => b"off",
+                        Dma::On => b"ON",
+                        Dma::Isolated => b"walled",
+                    });
+                });
+            }
+            if found > SHOWN {
+                text.put(b"\r\n and ");
+                text.number((found - SHOWN) as u64);
+                text.put(b" more");
+            }
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
         /// The machine read again and the input interrupts counted so far:
         /// WolfMonitor shows them, and what WolfFS and the desktop are
         /// using, at once. Returns what to repaint.
@@ -5583,6 +5640,7 @@ pub mod desk {
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
             self.settings.net = self.network_now();
+            self.settings.device = self.facts.device.decision;
             let window = &mut *self.settings_window;
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
@@ -5786,6 +5844,7 @@ pub mod desk {
                 unix: None,
                 zone: 0,
                 power_plan: true,
+                device: Default::default(),
             }
         }
 
@@ -6242,6 +6301,79 @@ pub mod desk {
         }
 
         #[test]
+        fn a_modifier_let_go_elsewhere_is_held_nowhere() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            // Alt+Shift+Tab away, both let go there, and back.
+            for (usage, down) in [(LEFT_ALT, true), (LEFT_SHIFT, true), (TAB, true), (TAB, false), (LEFT_SHIFT, false), (LEFT_ALT, false)] {
+                desk.key(usage, down, facts, &mut b.screen).unwrap();
+            }
+            assert_ne!(desk.focused(), Some(TERMINAL_ID));
+            desk.focus_app(TERMINAL_ID).unwrap();
+            say(&mut desk, b"ab", &mut b.screen);
+            // Another window is chosen with the mouse while Ctrl is down.
+            desk.open_app(App::Settings).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            desk.key(LEFT_CTRL, true, facts, &mut b.screen).unwrap();
+            desk.focus_app(SETTINGS_ID).unwrap();
+            desk.key(LEFT_CTRL, false, facts, &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            say(&mut desk, b"c", &mut b.screen);
+            let (row, _) = desk.term.terminal().cursor();
+            let line = latin5(&desk.term.terminal().row_text(row));
+            assert!(line.ends_with("$ abc"), "{line}");
+        }
+
+        #[test]
+        fn the_wheel_moves_what_is_under_the_pointer_and_not_the_focus() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for app in [App::Settings, App::Files, App::Editor] {
+                desk.open_app(app).unwrap();
+            }
+            for _ in 0..9 {
+                let _ = desk.editor.input(b"\r");
+            }
+            let mut held = 0;
+            for app in [SETTINGS_ID, FILES_ID, EDITOR_ID] {
+                desk.focus_app(app).unwrap();
+                // The keyboard is with another window, which may cover a part.
+                desk.focus_app(MONITOR_ID).unwrap();
+                let (x, y, w, h) = desk.window(app).unwrap();
+                let (px, py) = desk.pointer_at();
+                let mut seen = (0..w as i32 * h as i32).map(|n| (x + n % w as i32, y + n / w as i32));
+                let at = seen.find(|&(x, y)| desk.desktop.hit(x, y) == Some(app)).unwrap();
+                let to = (at.0 - px, at.1 - py);
+                desk.speed = 1;
+                desk.pointer(to.0, to.1, 0, &mut held, &mut b.screen).unwrap();
+                let text = |desk: &Desk<'_>| -> Vec<String> {
+                    let (settings, files, editor) = (desk.settings_window.terminal(), desk.files_window.terminal(), desk.editor_window.terminal());
+                    match app {
+                        SETTINGS_ID => (0..settings.size().1).map(|row| latin5(&settings.row_text(row))).collect(),
+                        FILES_ID => (0..files.size().1).map(|row| latin5(&files.row_text(row))).collect(),
+                        _ => (0..editor.size().1).map(|row| latin5(&editor.row_text(row))).collect(),
+                    }
+                };
+                let before = text(&desk);
+                desk.wheel(-1).unwrap();
+                desk.wheel(1).unwrap();
+                desk.wheel(1).unwrap();
+                assert_eq!(desk.focused(), Some(MONITOR_ID));
+                if app != EDITOR_ID {
+                    assert_ne!(text(&desk), before, "{app}");
+                }
+                desk.wheel(0).unwrap();
+            }
+            // Three lines up from the last of ten.
+            desk.wheel(-1).unwrap();
+            let _ = desk.editor.input(b"x");
+            assert_eq!(desk.editor.text(), b"\n\n\n\n\n\nx\n\n\n");
+        }
+
+        #[test]
         fn wolfmonitor_shows_the_machine_and_counts_commands() {
             let mut b = bufs();
             let mut desk = open!(800, 600, b).unwrap();
@@ -6447,14 +6579,14 @@ pub mod desk {
             assert!(got.contains(&app_windows::Event::button(5, 7, 0, false, 0)), "{got:?}");
             // The wheel is heard by the window under the pointer.
             for steps in [1, 1, -3] {
-                desk.wheel(steps, &mut b.screen).unwrap();
+                desk.wheel(steps).unwrap();
             }
             assert_eq!(events(&mut desk, pid, handle), [app_windows::Event::wheel(5, 7, -1, 0)]);
             desk.show(SETTINGS_ID).unwrap();
             let (mx, my, _, _) = desk.window(SETTINGS_ID).unwrap();
             let row = desk.settings.selected();
             to(&mut desk, mx + 4, my + 4, &mut 0, &mut b.screen);
-            desk.wheel(1, &mut b.screen).unwrap();
+            desk.wheel(1).unwrap();
             assert_ne!(desk.settings.selected(), row);
             assert!(events(&mut desk, pid, handle).iter().all(|event| event.bytes[0] != app_windows::WHEEL));
             desk.show(TERMINAL_ID).unwrap();
@@ -9289,6 +9421,14 @@ pub mod desk {
         struct Reported(Shared, usize);
 
         impl Processes for Reported {
+            fn devices(&mut self, each: &mut dyn FnMut(&super::super::desktop_shell::DeviceInfo)) -> usize {
+                for n in 0..16 {
+                    let (kind, word, dma) = if n % 2 == 0 { ("Ethernet", "none", Dma::On) } else { ("wireless or other network", "in use", Dma::Isolated) };
+                    // The second is a bridge, which is not shown.
+                    each(&super::super::desktop_shell::DeviceInfo { at: (0, n, 0), ids: (1, 1), kind, support: "", word, dma, system: n == 1 });
+                }
+                16
+            }
             fn spawn(&mut self, name: &str, image: &[u8]) -> Result<u64, &'static str> {
                 self.0.spawn(name, image)
             }
@@ -9359,7 +9499,12 @@ pub mod desk {
             assert_eq!(mon_row(&desk, 1).trim_end(), " PID NAME    CPU MASK   MOVES USE");
             assert_eq!(mon_row(&desk, 2).trim_end(), "   1 spin      3 0xc        2   0%");
             desk.monitor_key(RIGHT).unwrap();
+            let page: Vec<String> = (0..17).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
+            assert_eq!(page[..5], [" Desktop", " DEVICE             USE     DMA", " Ethernet           none    ON", " Ethernet           none    ON", " wireless or other  in use  walled"]);
+            assert_eq!(page[16], " and 1 more");
+            desk.monitor_key(RIGHT).unwrap();
             assert!(mon_row(&desk, 0).starts_with(" CPUs"));
+            desk.monitor_key(LEFT).unwrap();
             desk.monitor_key(LEFT).unwrap();
             assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
         }

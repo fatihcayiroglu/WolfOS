@@ -2,7 +2,7 @@
 """WolfDesktop with its disk, network and sound at once, each device behind
 VT-d or AMD-Vi in a domain of its own (ADR-0435, ADR-0475).
 
-One 8 MiB image goes through five boots of the same ISO, typed at over QMP:
+One 8 MiB image goes through seven boots of the same ISO, typed at over QMP:
 
 1. a USB keyboard, an NVMe disk, an 82574L and an HDA controller: typed on
    that keyboard, the blank disk is formatted, then a page is fetched from
@@ -19,6 +19,10 @@ One 8 MiB image goes through five boots of the same ISO, typed at over QMP:
    the page is fetched and the recording played, and the same writes are
    refused. QEMU's unit records none of them, so the memory they were aimed
    at is what shows it.
+6. and 7. an NVMe and a SATA disk that take two writes a second: a
+   recording is saved and a page fetched while a tone plays, not a sample of
+   it is lost (ADR-0467), and the disk is still at the saves when the network
+   is done (ADR-0471).
 
 The image, the host's server and the host's recording decide, not only what
 the kernel says. This proves nothing about physical devices.
@@ -45,8 +49,11 @@ IOVA_BASE = 0x40_0000_0000
 IOVA_STEP = 1 << 30
 WAV_BYTES = 4044
 TONE = (440, 4000)  # Hz, ms
+# Half a second for each command, which writes up to 8 blocks: saving
+# one file takes far longer than the sound that is ever queued.
+SLOW = ",throttling.iops-write=2"
 # name: frames in all, read-only, write-only and both
-DEVICES = {"xhci": (55, 30, 17, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
+DEVICES = {"xhci": (57, 31, 18, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
 ATTACHED = re.compile(
     r"^WOLFOS_DEVICE_ATTACHED name=(\w+) bdf=00:([0-9a-f]{2})\.([0-7]) sid=0x([0-9a-f]{4}) domain=(\d+) iova_base=0x([0-9a-f]+) "
     r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) isolation=111111 permits=1$")
@@ -226,8 +233,12 @@ def sound(root: Path) -> tuple[list[str], dict[str, str], Path]:
             {"ALSA_CONFIG_PATH": str(config)}, sink)
 
 
-def nvme(image: Path) -> list[str]:
-    return ["-drive", f"file={image},format=raw,if=none,id=disk", "-device", "nvme,serial=WOLFDESK,drive=disk"]
+def nvme(image: Path, slow: str = "") -> list[str]:
+    return ["-drive", f"file={image},format=raw,if=none,id=disk{slow}", "-device", "nvme,serial=WOLFDESK,drive=disk"]
+
+
+def sata(image: Path, slow: str = "") -> list[str]:
+    return ["-drive", f"file={image},format=raw,if=none,id=disk{slow}", "-device", "ide-hd,drive=disk,bus=ide.0"]
 
 
 def require(problem: str | None):
@@ -301,8 +312,7 @@ def proof(iso: Path) -> None:
             desktop.fetch(web.port)
             desktop.halt()
 
-        sata = ["-drive", f"file={image},format=raw,if=none,id=disk", "-device", "ide-hd,drive=disk,bus=ide.0"]
-        output = boot("the same disk on SATA, no sound", again, [*UNIT_DEVICE, *sata, *NETWORK])
+        output = boot("the same disk on SATA, no sound", again, [*UNIT_DEVICE, *sata(image), *NETWORK])
         require(check_output(output, ("ahci", "e1000e")))
         if "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk " not in output or "layout=us " not in output:
             raise ValueError("the volume of the first boot was not mounted")
@@ -333,6 +343,36 @@ def proof(iso: Path) -> None:
             raise ValueError(f"the page was asked for as {web.received}")
         print("PASS: the same machine behind AMD-Vi: disk, network and sound in domains of their own, "
               "and no stray write got through", flush=True)
+
+        unfinished = []
+
+        def patient(desktop):
+            playing = desktop.start(f"play tone {TONE[0]} {TONE[1]}", allow=False)
+            recording = desktop.start("record 500", allow=False)
+            desktop.enter(f"mic allow {recording}", f"WOLFOS_AUDIO_MIC pid={recording} allowed=1\r\n")
+            desktop.wait(f"WOLFOS_APP_SAVED pid={recording} path=data/record/last.wav bytes={WAV_BYTES}")
+            if f"WOLFOS_APP_EXIT name=play pid={playing} ".encode() in desktop.output:
+                raise ValueError("the tone was over before the disk was done")
+            desktop.ended("record", recording)
+            desktop.fetch(web.port)
+            if f"WOLFOS_APP_EXIT name=play pid={playing} ".encode() in desktop.output:
+                raise ValueError("the tone was over before the network was done")
+            unfinished.append(image.read_bytes())
+            desktop.ended("play", playing)
+            desktop.halt()
+
+        for name, disk in (("nvme", nvme), ("ahci", sata)):
+            sink.unlink()
+            output = boot(f"a slow {name} disk", patient, [*UNIT_DEVICE, *disk(image, SLOW), *NETWORK, *audio], environment)
+            require(check_output(output, (name, "e1000e", "hda")))
+            if not re.search(r"(?m)^WOLFOS_DISK_QUEUE writes=\d+ flushes=\d+ promised=[1-9]", output):
+                raise ValueError("no save was left to the disk")
+            if unfinished.pop() == image.read_bytes():
+                raise ValueError("the disk was done before the network: nothing shows that one did not wait for the other")
+            if "WOLFOS_AUDIO_DESKTOP_OK play_restarts=0 record_restarts=0" not in output:
+                raise ValueError("the sound was interrupted")
+            check_tone(sink)
+            print(f"PASS: a tone went on whole and a page came while a slow {name} disk wrote", flush=True)
 
 
 def main() -> int:

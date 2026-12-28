@@ -68,10 +68,13 @@ const HEARD: usize = 3;
 const FIRST_DISK: usize = FIRST_DEVICE + DEVICES * DEVICE_FRAMES;
 const BULK_IN: usize = FIRST_DISK;
 const BULK_OUT: usize = FIRST_DISK + 1;
-/// What goes to the disk and what comes from it: a wrapper, then the block.
-const TO_DISK: usize = FIRST_DISK + 2;
-const FROM_DISK: usize = FIRST_DISK + 3;
-const FIRST_SOUND: usize = FIRST_DISK + 4;
+/// What goes to the disk and what comes from it: the wrapper of a command and
+/// its status, and up to a page of blocks each way.
+const WRAPPER: usize = FIRST_DISK + 2;
+const STATUS: usize = FIRST_DISK + 3;
+const TO_DISK: usize = FIRST_DISK + 4;
+const FROM_DISK: usize = FIRST_DISK + 5;
+const FIRST_SOUND: usize = FIRST_DISK + 6;
 const SOUND: Roles = Roles::from(FIRST_SOUND);
 pub(crate) const READ_TARGET: usize = FIRST_SOUND + sound::FRAMES;
 pub(crate) const REVOKED: usize = READ_TARGET + 1;
@@ -95,6 +98,7 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
         access[role(index, HEARD)] = WRITE;
         index += 1;
     }
+    access[STATUS] = WRITE;
     access[FROM_DISK] = WRITE;
     let mut role = FIRST_SOUND;
     while role < READ_TARGET {
@@ -110,7 +114,6 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
 
 const REPORT_AT: usize = 2048;
 const REPORT_BYTES: u16 = 64;
-const DATA_AT: usize = 512;
 /// What a request tells a device, in the page of the input context, which
 /// is far shorter.
 const TOLD_AT: usize = PAGE_BYTES - 64;
@@ -210,6 +213,49 @@ struct Pipe {
     ring: TransferRing,
 }
 
+/// The disk's endpoints, in and out, and the tag of its last command.
+type Pipes = (Pipe, Pipe, u32);
+
+/// What a command to the disk waits for.
+#[derive(Clone, Copy)]
+enum Stage {
+    Wrapper,
+    Data,
+    Status,
+}
+
+/// One SCSI command on its way through the bulk endpoints.
+#[derive(Clone, Copy)]
+struct Scsi {
+    slot: u8,
+    command: storage::Command,
+    stage: Stage,
+    /// The transfer under way, and how long it is.
+    dci: u8,
+    trb: u64,
+    length: u16,
+    /// Bytes of data that went through.
+    moved: u16,
+}
+
+impl Scsi {
+    /// Whether this event ends its transfer, well or not.
+    fn ends(&self, event: &device::TransferEvent) -> bool {
+        event.slot == self.slot
+            && event.endpoint == self.dci
+            && (event.trb == self.trb || !matches!(event.code, device::CC_SUCCESS | device::CC_SHORT_PACKET))
+    }
+}
+
+/// A command the volume started and has not heard of yet.
+struct Started {
+    spot: usize,
+    scsi: Scsi,
+    /// The event its transfer ended with, once it is there.
+    heard: Option<device::TransferEvent>,
+    until: u64,
+}
+
 struct Device {
     way: Way,
     slot: u8,
@@ -296,6 +342,7 @@ pub(crate) struct Host<'a> {
     sound: &'a mut Engine,
     /// Changes with every sound device that comes or goes.
     sounds: u64,
+    started: Option<Started>,
     counts: Counts,
     /// Why it was given up.
     stopped: Option<&'static str>,
@@ -374,6 +421,7 @@ impl<'a> Host<'a> {
             input: Queue::new(),
             sound,
             sounds: 0,
+            started: None,
             counts: Counts::default(),
             stopped: None,
         })
@@ -800,6 +848,10 @@ impl<'a> Host<'a> {
             return;
         }
         let Some(event) = device::parse_transfer_event(trb.words()) else { return };
+        if let Some(started) = self.started.as_mut().filter(|started| started.scsi.ends(&event)) {
+            started.heard = Some(event);
+            return;
+        }
         if let Some(index) = self.sounding().filter(|&index| self.is_slot(index, event.slot)) {
             let done = self.sound.take(self.place(), &event).and_then(|()| self.feed());
             if let Err(why) = done {
@@ -901,6 +953,7 @@ impl<'a> Host<'a> {
         let Some(way) = self.devices[index].as_ref().map(|device| device.way) else { return };
         serial::write_fmt(format_args!("WOLFOS_USB_TROUBLE port={way} reason={why}\n"));
         self.mute(index);
+        self.started.take_if(|started| started.spot == way.spot);
         // Its slot goes with the next look, never from inside a transfer.
         if let Some(device) = &mut self.devices[index] {
             device.reports = None;
@@ -917,6 +970,7 @@ impl<'a> Host<'a> {
         for index in 0..DEVICES {
             if self.is_spot(index, spot) {
                 self.mute(index);
+                self.started.take_if(|started| started.spot == spot);
             }
             let Some(device) = self.devices[index].take_if(|device| device.way.spot == spot) else { continue };
             let sound = matches!(device.kind, Some(Kind::Sound));
@@ -1146,6 +1200,12 @@ impl<'a> Host<'a> {
         }
         // Polls are far apart: a clock that stands still here has stopped.
         self.healthy()?;
+        if let Some(Started { spot, heard: None, until, .. }) = self.started
+            && now >= until
+            && let Some(index) = (0..DEVICES).find(|&index| self.is_spot(index, spot))
+        {
+            self.trouble(index, "transfer_timeout");
+        }
         for device in self.devices.iter_mut().flatten() {
             if let Some(Kind::Keyboard { repeat, .. }) = &mut device.kind
                 && let Some(usage) = repeat.due(now)
@@ -1168,6 +1228,7 @@ impl<'a> Host<'a> {
     /// after a reset, if that helps.
     fn restart(&mut self, why: &'static str) {
         self.counts.restarts += 1;
+        self.started = None;
         let again = self.counts.restarts <= RESTARTS;
         serial::write_fmt(format_args!("WOLFOS_USB_CONTROLLER_FAILED reason={why} again={}\n", u8::from(again)));
         if let Some(index) = self.sounding() {
@@ -1241,7 +1302,7 @@ impl<'a> Host<'a> {
         let whole = |(status, moved): (Status, u16), want: u16| {
             if status == (Status::Passed { residue: 0 }) && moved == want { Ok(()) } else { Err(Why::Device("disk_refused")) }
         };
-        let data = |bytes: usize| &self.frames.page(FROM_DISK)[DATA_AT..DATA_AT + bytes];
+        let data = |bytes: usize| &self.frames.page(FROM_DISK)[..bytes];
         whole(self.scsi(slot, &mut pipes, storage::inquiry())?, storage::INQUIRY_BYTES.into())?;
         let inquiry =
             storage::parse_inquiry(data(storage::INQUIRY_BYTES.into())).map_err(|_| Why::Device("inquiry_unreadable"))?;
@@ -1257,31 +1318,72 @@ impl<'a> Host<'a> {
         Ok(Kind::Disk { blocks, input: pipes.0, output: pipes.1, tag: pipes.2 })
     }
 
-    fn bulk(&mut self, slot: u8, pipe: &mut Pipe, role: usize, offset: usize, length: u16) -> Done<u16> {
-        let buffer = self.caps.reachable(self.frames.dma[role])? + offset as u64;
-        let trb = self.queue(slot, pipe, buffer, length)?;
-        let event = self.transferred(slot, pipe.dci, trb, DISK)?;
-        device::transferred(length, event.code, event.residual).ok_or(Why::Device("bulk_transfer_failed"))
+    /// Put the transfer of `stage` on its endpoint.
+    fn scsi_stage(&mut self, scsi: &mut Scsi, (input, output, _): &mut Pipes, stage: Stage) -> Done<()> {
+        let data = u16::try_from(scsi.command.data.length())
+            .ok()
+            .filter(|&bytes| usize::from(bytes) <= PAGE_BYTES)
+            .ok_or(Why::Device("scsi_data_too_long"))?;
+        let (pipe, role, length) = match (stage, scsi.command.data) {
+            (Stage::Wrapper, _) => (output, WRAPPER, storage::CBW_BYTES as u16),
+            (Stage::Data, Data::In(_)) => (input, FROM_DISK, data),
+            (Stage::Data, Data::Out(_)) => (output, TO_DISK, data),
+            (Stage::Data, Data::None) | (Stage::Status, _) => (input, STATUS, storage::CSW_BYTES as u16),
+        };
+        let buffer = self.caps.reachable(self.frames.dma[role])?;
+        (scsi.stage, scsi.dci, scsi.length) = (stage, pipe.dci, length);
+        scsi.trb = self.queue(scsi.slot, pipe, buffer, length)?;
+        Ok(())
     }
 
-    /// One SCSI command: its wrapper, its data at `DATA_AT`, its status.
-    fn scsi(&mut self, slot: u8, (input, output, tag): &mut (Pipe, Pipe, u32), command: storage::Command) -> Done<(Status, u16)> {
-        *tag = tag.wrapping_add(1);
-        self.frames.page(TO_DISK)[..storage::CBW_BYTES].copy_from_slice(&command.wrapper(*tag));
-        let wrapper = storage::CBW_BYTES as u16;
-        if self.bulk(slot, output, TO_DISK, 0, wrapper)? != wrapper {
-            return Err(Why::Device("cbw_short"));
-        }
-        let length = u16::try_from(command.data.length()).map_err(|_| Why::Device("scsi_data_too_long"))?;
-        let moved = match command.data {
-            Data::None => 0,
-            Data::In(_) => self.bulk(slot, input, FROM_DISK, DATA_AT, length)?,
-            Data::Out(_) => self.bulk(slot, output, TO_DISK, DATA_AT, length)?,
+    /// Start one SCSI command: its wrapper goes out.
+    fn scsi_start(&mut self, slot: u8, pipes: &mut Pipes, command: storage::Command) -> Done<Scsi> {
+        pipes.2 = pipes.2.wrapping_add(1);
+        self.frames.page(WRAPPER)[..storage::CBW_BYTES].copy_from_slice(&command.wrapper(pipes.2));
+        let mut scsi = Scsi { slot, command, stage: Stage::Wrapper, dci: 0, trb: 0, length: 0, moved: 0 };
+        self.scsi_stage(&mut scsi, pipes, Stage::Wrapper)?;
+        Ok(scsi)
+    }
+
+    /// Its transfer has ended with `event`: go on to its data and its status.
+    /// How the disk did it and how many bytes went, once that is known.
+    fn scsi_next(
+        &mut self,
+        scsi: &mut Scsi,
+        pipes: &mut Pipes,
+        event: device::TransferEvent,
+    ) -> Done<Option<(Status, u16)>> {
+        let went = device::transferred(scsi.length, event.code, event.residual).ok_or(Why::Device("bulk_transfer_failed"))?;
+        let next = match (scsi.stage, scsi.command.data) {
+            (Stage::Wrapper, _) if went != scsi.length => return Err(Why::Device("cbw_short")),
+            (Stage::Wrapper, Data::In(_) | Data::Out(_)) => Stage::Data,
+            (Stage::Wrapper, Data::None) => Stage::Status,
+            (Stage::Data, _) => {
+                scsi.moved = went;
+                Stage::Status
+            }
+            (Stage::Status, data) => {
+                let said = &self.frames.page(STATUS)[..usize::from(went)];
+                return match storage::status(said, pipes.2, data.length()) {
+                    Err(_) => Err(Why::Device("csw_invalid")),
+                    Ok(Status::PhaseError) => Err(Why::Device("scsi_phase_error")),
+                    Ok(status) => Ok(Some((status, scsi.moved))),
+                };
+            }
         };
-        let got = self.bulk(slot, input, FROM_DISK, 0, storage::CSW_BYTES as u16)?;
-        let status = storage::status(&self.frames.page(FROM_DISK)[..usize::from(got)], *tag, command.data.length())
-            .map_err(|_| Why::Device("csw_invalid"))?;
-        if status == Status::PhaseError { Err(Why::Device("scsi_phase_error")) } else { Ok((status, moved)) }
+        self.scsi_stage(scsi, pipes, next)?;
+        Ok(None)
+    }
+
+    /// One SCSI command, waited for.
+    fn scsi(&mut self, slot: u8, pipes: &mut Pipes, command: storage::Command) -> Done<(Status, u16)> {
+        let mut scsi = self.scsi_start(slot, pipes, command)?;
+        loop {
+            let event = self.transferred(slot, scsi.dci, scsi.trb, DISK)?;
+            if let Some(done) = self.scsi_next(&mut scsi, pipes, event)? {
+                return Ok(done);
+            }
+        }
     }
 
     /// The disk's place among the devices, and its blocks.
@@ -1292,52 +1394,101 @@ impl<'a> Host<'a> {
         })
     }
 
-    /// One command to the disk that is there, in `spot`, from its volume.
-    fn disk_command(&mut self, spot: usize, command: Result<storage::Command, storage::Error>) -> Result<(), Failure> {
-        let command = command.map_err(|_| Failure::Refused)?;
-        let gone = Failure::Broken("unplugged");
-        let Some(index) = self.disk().map(|(index, _)| index) else { return Err(gone) };
-        let Some(Device { way, slot, kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &self.devices[index]
-        else {
-            return Err(gone);
+    /// The disk in `spot`, if it is still the one that is there.
+    fn disk_in(&self, spot: usize) -> Result<usize, Failure> {
+        self.disk().map(|(index, _)| index).filter(|&index| self.is_spot(index, spot)).ok_or(Failure::Broken("unplugged"))
+    }
+
+    /// `work` with the slot and the endpoints of the disk at `index`.
+    fn piped<T>(&mut self, index: usize, work: impl FnOnce(&mut Self, u8, &mut Pipes) -> Done<T>) -> Done<T> {
+        let Some(Device { slot, kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &self.devices[index] else {
+            return Err(Why::Device("gone"));
         };
-        if way.spot != spot {
-            return Err(gone);
-        }
         let (slot, mut pipes) = (*slot, (*input, *output, *tag));
-        let done = self.scsi(slot, &mut pipes, command);
+        let done = work(self, slot, &mut pipes);
         if let Some(Device { kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &mut self.devices[index] {
             (*input, *output, *tag) = pipes;
         }
-        match done {
-            Ok((Status::Passed { residue: 0 }, moved)) if u32::from(moved) == command.data.length() => Ok(()),
-            Ok(_) => {
-                let _ = self.scsi_again(index, storage::request_sense());
-                Err(Failure::Refused)
-            }
-            Err(Why::Device(why)) => {
+        done
+    }
+
+    /// What a command came to, for the volume.
+    fn judge(&mut self, index: usize, command: storage::Command, done: Done<(Status, u16)>) -> Result<(), Failure> {
+        let why = match done {
+            Ok((Status::Passed { residue: 0 }, moved)) if u32::from(moved) == command.data.length() => return Ok(()),
+            // The sense data that explains it is taken, so that the next
+            // command is not refused for it.
+            Ok(_) => match self.piped(index, |host, slot, pipes| host.scsi(slot, pipes, storage::request_sense())) {
+                Ok(_) => return Err(Failure::Refused),
+                Err(why) => why,
+            },
+            Err(why) => why,
+        };
+        match why {
+            Why::Device(why) => {
                 self.trouble(index, why);
                 Err(Failure::Broken(why))
             }
-            Err(Why::Controller(why)) => {
+            Why::Controller(why) => {
                 self.restart(why);
                 Err(Failure::Broken(why))
             }
         }
     }
 
-    /// The sense data that explains a refusal, taken so that the next
-    /// command is not refused for it.
-    fn scsi_again(&mut self, index: usize, command: storage::Command) -> Done<()> {
-        let Some(Device { slot, kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &self.devices[index] else {
-            return Ok(());
-        };
-        let (slot, mut pipes) = (*slot, (*input, *output, *tag));
-        let done = self.scsi(slot, &mut pipes, command);
-        if let Some(Device { kind: Some(Kind::Disk { input, output, tag, .. }), .. }) = &mut self.devices[index] {
-            (*input, *output, *tag) = pipes;
+    /// One command to the disk in `spot`, from its volume, waited for.
+    fn disk_command(&mut self, spot: usize, command: storage::Command) -> Result<(), Failure> {
+        let index = self.disk_in(spot)?;
+        let done = self.piped(index, |host, slot, pipes| host.scsi(slot, pipes, command));
+        self.judge(index, command, done)
+    }
+
+    /// Start one there; `disk_ended` tells how it went.
+    fn disk_start(&mut self, spot: usize, command: storage::Command) -> Result<(), Failure> {
+        let index = self.disk_in(spot)?;
+        if self.started.is_some() {
+            return Err(Failure::Broken("two_commands_at_once"));
         }
-        done.map(|_| ())
+        let until = self.now() + DISK;
+        match self.piped(index, |host, slot, pipes| host.scsi_start(slot, pipes, command)) {
+            Ok(scsi) => {
+                self.started = Some(Started { spot, scsi, heard: None, until });
+                Ok(())
+            }
+            Err(why) => self.judge(index, command, Err(why)),
+        }
+    }
+
+    /// Take the command that was started on, as far as it goes without
+    /// waiting. None while it is under way.
+    fn disk_ended(&mut self, spot: usize) -> Option<Result<(), Failure>> {
+        while let Some(trb) = self.event() {
+            self.take(&trb);
+        }
+        // Without it the device is gone, or in trouble that was logged.
+        let gone = Failure::Broken("unplugged");
+        let Some(started) = &mut self.started else { return Some(Err(gone)) };
+        let event = started.heard.take()?;
+        fence(Ordering::Acquire);
+        let mut scsi = started.scsi;
+        let index = match self.disk_in(spot) {
+            Ok(index) => index,
+            Err(gone) => return Some(Err(gone)),
+        };
+        let done = self.piped(index, |host, _, pipes| host.scsi_next(&mut scsi, pipes, event));
+        let until = self.now() + DISK;
+        let done = match done {
+            Ok(None) => {
+                if let Some(started) = &mut self.started {
+                    (started.scsi, started.until) = (scsi, until);
+                }
+                return None;
+            }
+            Ok(Some(done)) => Ok(done),
+            Err(why) => Err(why),
+        };
+        self.started = None;
+        Some(self.judge(index, scsi.command, done))
     }
 
     /// The sound device's place among the devices.
@@ -1609,44 +1760,38 @@ pub(crate) fn stick() -> Option<Stick> {
     .flatten()
 }
 
-impl Stick {
-    fn run(
-        &self,
-        command: Result<storage::Command, storage::Error>,
-        before: impl FnOnce(&Frames),
-        after: impl FnOnce(&Frames),
-    ) -> Result<(), Failure> {
-        with(|host| {
-            before(host.frames);
-            host.disk_command(self.spot, command)?;
-            fence(Ordering::Acquire);
-            after(host.frames);
-            Ok(())
-        })
-        .unwrap_or(Err(Failure::Refused))
-    }
-}
-
 impl Drive for Stick {
     fn blocks(&self) -> u64 {
         self.blocks
     }
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
-        self.run(
-            storage::read10(lba, 1, BLOCK as u32),
-            |_| {},
-            |frames| block.copy_from_slice(&frames.page(FROM_DISK)[DATA_AT..DATA_AT + BLOCK]),
-        )
+    fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure> {
+        let command = storage::read10(lba, (blocks.len() / BLOCK) as u16, BLOCK as u32).map_err(|_| Failure::Refused)?;
+        with(|host| {
+            host.disk_command(self.spot, command)?;
+            fence(Ordering::Acquire);
+            blocks.copy_from_slice(&host.frames.page(FROM_DISK)[..blocks.len()]);
+            Ok(())
+        })
+        .unwrap_or(Err(Failure::Refused))
     }
-    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), Failure> {
-        self.run(
-            storage::write10(lba, 1, BLOCK as u32),
-            |frames| frames.page(TO_DISK)[DATA_AT..DATA_AT + BLOCK].copy_from_slice(block),
-            |_| {},
-        )
+    fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
+        let command = storage::write10(lba, (blocks.len() / BLOCK) as u16, BLOCK as u32).map_err(|_| Failure::Refused)?;
+        with(|host| {
+            host.frames.page(TO_DISK)[..blocks.len()].copy_from_slice(blocks);
+            host.disk_start(self.spot, command)
+        })
+        .unwrap_or(Err(Failure::Refused))
     }
-    fn flush(&mut self) -> Result<(), Failure> {
-        self.run(Ok(storage::synchronize_cache()), |_| {}, |_| {})
+    fn start_flush(&mut self) -> Result<(), Failure> {
+        with(|host| host.disk_start(self.spot, storage::synchronize_cache())).unwrap_or(Err(Failure::Refused))
+    }
+    fn finished(&mut self) -> Option<Result<(), Failure>> {
+        with(|host| host.disk_ended(self.spot)).unwrap_or(Some(Err(Failure::Broken("host_gone"))))
+    }
+    /// The keyboard is heard, and a transfer that never ends is given up.
+    fn waiting(&mut self) {
+        poll();
+        crate::desktop_session::keep_sounding();
     }
 }
 

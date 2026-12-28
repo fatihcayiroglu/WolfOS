@@ -111,6 +111,9 @@ impl Queues {
     pub const fn new() -> Self {
         Self { slots: [const { Slot::EMPTY }; STREAMS], generation: 0, open: [false; 2], device_xruns: [0; 2], tail: 0 }
     }
+
+    /// The device plays or records, so it has to be followed.
+    pub const fn sounding(&self) -> bool { self.open[0] || self.open[1] }
 }
 
 impl Default for Queues {

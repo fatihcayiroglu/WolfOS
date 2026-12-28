@@ -127,12 +127,12 @@ class Guest:
         time.sleep(0.05)
 
     def wheel(self, steps):
-        """Turn the wheel, positive towards the user."""
+        """Turned towards the user, or away with less than none."""
+        name = "wheel-down" if steps > 0 else "wheel-up"
         for _ in range(abs(steps)):
             for down in (True, False):
-                self.qmp.run("input-send-event", events=[
-                    {"type": "btn", "data": {"down": down, "button": "wheel-down" if steps > 0 else "wheel-up"}}])
-            time.sleep(0.05)
+                self.qmp.run("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": name}}])
+                time.sleep(0.05)
 
     def capture(self, device):
         # The picture is out once the guest waits for input again. A large

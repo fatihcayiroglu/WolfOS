@@ -261,7 +261,7 @@ impl Frames {
 
 /// One submission/completion queue pair in its two frames.
 pub(crate) struct Queue {
-    qid: u16,
+    pub(crate) qid: u16,
     sq: u64,
     cq: u64,
     pub(crate) pair: QueuePair,
@@ -315,37 +315,43 @@ impl Queue {
         self.pair.is_new(dw3 & (1 << 16) != 0)
     }
 
+    /// The next completion, if there is one, its slot handed back.
+    pub(crate) fn take(&mut self, regs: Regs) -> Result<Option<Completion>, &'static str> {
+        let entry = self.cq + u64::from(self.pair.cq_head) * layout::CQ_ENTRY_BYTES as u64;
+        // SAFETY: the entry is inside the completion frame.
+        let dw3 = unsafe { ((entry + 12) as *const u32).read_volatile() };
+        if !self.pair.is_new(dw3 & (1 << 16) != 0) {
+            return Ok(None);
+        }
+        fence(Ordering::Acquire);
+        let mut bytes = [0u8; layout::CQ_ENTRY_BYTES];
+        for (index, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+            // SAFETY: as above.
+            let dword = unsafe { ((entry + 4 * index as u64) as *const u32).read_volatile() };
+            chunk.copy_from_slice(&dword.to_le_bytes());
+        }
+        let completion = Completion::parse(&bytes);
+        if completion.sq_id != self.qid {
+            return Err("completion_for_other_queue");
+        }
+        let head = self.pair.consume(completion).ok_or("completion_sq_head_out_of_range")?;
+        regs.ring_completion(self.qid, head);
+        Ok(Some(completion))
+    }
+
     /// Wait for the next completion and hand its slot back.
     pub(crate) fn reap(&mut self, regs: Regs) -> Result<Completion, &'static str> {
-        let entry = self.cq + u64::from(self.pair.cq_head) * layout::CQ_ENTRY_BYTES as u64;
         let (mut patience, mut spin) = (Patience::new(WAIT_SPINS), 0u64);
         while patience.more() {
-            // SAFETY: the entry is inside the completion frame.
-            let dw3 = unsafe { ((entry + 12) as *const u32).read_volatile() };
-            if self.pair.is_new(dw3 & (1 << 16) != 0) {
-                fence(Ordering::Acquire);
-                let mut bytes = [0u8; layout::CQ_ENTRY_BYTES];
-                for (index, chunk) in bytes.chunks_exact_mut(4).enumerate() {
-                    // SAFETY: as above.
-                    let dword =
-                        unsafe { ((entry + 4 * index as u64) as *const u32).read_volatile() };
-                    chunk.copy_from_slice(&dword.to_le_bytes());
-                }
-                let completion = Completion::parse(&bytes);
-                if completion.sq_id != self.qid {
-                    return Err("completion_for_other_queue");
-                }
-                let head = self
-                    .pair
-                    .consume(completion)
-                    .ok_or("completion_sq_head_out_of_range")?;
-                regs.ring_completion(self.qid, head);
+            if let Some(completion) = self.take(regs)? {
                 return Ok(completion);
             }
             if spin % FATAL_CHECK_EVERY == 0 && layout::fatal(Regs::csts()) {
                 return Err("controller_fatal_status");
             }
             spin += 1;
+            #[cfg(protected_desktop)]
+            crate::desktop_session::keep_sounding();
             core::hint::spin_loop();
         }
         Err("command_timeout")

@@ -488,10 +488,10 @@ fn main(args: wolfos::Args) -> i32 {
                     hold = Some((x, y));
                 }
             }
-            // Away from the user is nearer, as on a map.
+            // Away from the user is closer, as on maps.
             EV_WHEEL => {
-                ask = Some(if event.steps() < 0 { Do::Larger } else { Do::Smaller });
-                times = event.steps().unsigned_abs().min(SIZES);
+                ask = Some(if event.wheel() < 0 { Do::Larger } else { Do::Smaller });
+                times = u32::from(event.wheel().unsigned_abs()).min(SIZES);
             }
             EV_POINTER => {
                 if let Some(from) = hold {

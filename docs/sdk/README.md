@@ -316,7 +316,8 @@ out r3 r3 r3     # red, green, blue; the last line
 desktop's layout, pointer moves and buttons in window coordinates, the
 close button (the program decides whether to close), a new size after a
 maximise or a grip drag (the window is cleared: draw again), focus, and a new scale (what was
-drawn stays; drawn again it is sharper).
+drawn stays; drawn again it is sharper), and steps of the wheel over the
+window, positive towards the user, whichever window has the focus.
 The record's offsets are `EV_*` in `wolfos.inc`; its last two bytes count
 the events dropped so far and the events still waiting. A program that
 ends with a window open has it closed for it.

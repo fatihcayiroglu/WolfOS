@@ -115,16 +115,6 @@ pub(crate) fn attached() -> bool {
 }
 static ATTACHED: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether this function is one of them.
-pub(crate) fn in_use(function: (u8, u8, u8)) -> bool {
-    let attached = &FUNCTIONS[..ATTACHED.load(Ordering::Relaxed)];
-    attached.iter().any(|one| one.load(Ordering::Relaxed) == number(function))
-}
-static FUNCTIONS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
-const fn number((bus, device, function): (u8, u8, u8)) -> usize {
-    (bus as usize) << 8 | (device as usize) << 3 | function as usize
-}
-
 /// ACPI discovery: for each device there is a driver for, the endpoint
 /// `resolve` finds the unit translates.
 pub(crate) fn record_endpoints(resolve: impl Fn(PciAddress) -> Option<TranslatedEndpoint>) {
@@ -317,7 +307,11 @@ impl Host<'_> {
             let _ = self.unmap(registers);
             return Err("frame_allocation_failed");
         };
+        crate::device_watch::claim(function, D::NAME, true);
         let (outcome, quiet) = self.domain::<D, N>(&endpoint, function, command, &mut frames, serve);
+        if quiet {
+            crate::device_watch::release(function);
+        }
         // Memory the device might still reach is kept, never freed, and its
         // registers stay mapped with it.
         if !quiet {
@@ -435,7 +429,6 @@ impl Host<'_> {
             ));
             let outside = self.neighbour.replace(Some((mapped.iova(D::REVOKED), mapped.phys[D::REVOKED])));
             self.attached.set(slot + 1);
-            FUNCTIONS[slot].store(number((function.bus, function.device, function.function)), Ordering::Relaxed);
             ATTACHED.store(slot + 1, Ordering::Relaxed);
             let (register, on) = D::COMMAND;
             config_write_u16(function, register, command | on);

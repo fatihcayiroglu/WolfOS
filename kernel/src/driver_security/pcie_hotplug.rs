@@ -244,6 +244,32 @@ pub(crate) enum SlotReport {
     Stopped(Fault),
 }
 
+#[cfg(all(not(test), any(wolfos_desktop, feature = "pcie-hotplug-smoke")))]
+impl SlotReport {
+    /// Its name on the serial line.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            SlotReport::InsertRequested => "InsertRequested",
+            SlotReport::RemoveRequested => "RemoveRequested",
+            SlotReport::Cancelled => "Cancelled",
+            SlotReport::InsertAbandoned => "InsertAbandoned",
+            SlotReport::ReadyForRemoval => "ReadyForRemoval",
+            SlotReport::InsertRefused(Refusal::Owned) => "InsertRefused:Owned",
+            SlotReport::InsertRefused(Refusal::Busy) => "InsertRefused:Busy",
+            SlotReport::Added(_) => "Added",
+            SlotReport::AddFailed => "AddFailed",
+            SlotReport::RemoveRefused(Refusal::Owned) => "RemoveRefused:Owned",
+            SlotReport::RemoveRefused(Refusal::Busy) => "RemoveRefused:Busy",
+            SlotReport::Removed => "Removed",
+            SlotReport::PoweredOff => "PoweredOff",
+            SlotReport::Surprise => "Surprise",
+            SlotReport::Stopped(Fault::NoResponse) => "Stopped:NoResponse",
+            SlotReport::Stopped(Fault::CommandTimeout) => "Stopped:CommandTimeout",
+            SlotReport::Stopped(Fault::PowerFault) => "Stopped:PowerFault",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Next {
     PoweringOn,
@@ -292,9 +318,23 @@ impl Slot {
 
     /// Whether the slot is waiting for nothing: idle on, idle off, or
     /// stopped.
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
     pub(crate) fn is_settled(&self) -> bool {
         self.pending.is_none()
             && matches!(self.state, State::On | State::Off | State::OffPresent | State::Released | State::Stopped(_))
+    }
+
+    /// The user asks for the card, as if the button had been pressed and
+    /// its window had gone by (ADR-0470): the next step refuses it or
+    /// powers the slot off, under the same rules. False if the slot is not
+    /// on and at rest.
+    #[cfg(any(test, wolfos_desktop))]
+    pub(crate) fn request_off(&mut self, now: u64) -> bool {
+        let asked = self.is_on() && self.pending.is_none();
+        if asked {
+            self.state = State::ButtonOff { deadline: now };
+        }
+        asked
     }
 
     /// Change Slot Control's `mask` bits to `value`, keeping the rest
@@ -693,6 +733,25 @@ mod tests {
         assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::Removed));
         assert!(slot.is_settled() && !slot.is_on());
         assert!(port.clears.iter().all(|bits| bits & !(SLTSTA_ABP | SLTSTA_CC | SLTSTA_PDC | SLTSTA_DLLSC) == 0));
+    }
+
+    #[test]
+    fn asking_for_the_card_follows_the_buttons_rules_without_its_window() {
+        for (owned, busy, refusal) in [(true, false, Some(Refusal::Owned)), (false, true, Some(Refusal::Busy)), (false, false, None)] {
+            let mut port = occupied();
+            let mut slot = Slot::new(caps(), port.read());
+            let mut probe = FakeProbe { owned, busy, ..FakeProbe::default() };
+            let mut now = 0;
+            assert!(slot.request_off(now) && !slot.request_off(now));
+            assert!(port.writes.is_empty(), "asking writes nothing");
+            let report = run(&mut slot, &mut port, &mut probe, &mut now, 2);
+            assert_eq!(report, refusal.map(SlotReport::RemoveRefused));
+            let power = if refusal.is_some() { SLTCTL_PWR_ON } else { SLTCTL_PWR_OFF };
+            assert_eq!(port.control & SLTCTL_PCC, power);
+        }
+        let mut port = empty();
+        let mut slot = Slot::new(caps(), port.read());
+        assert!(!slot.request_off(0));
     }
 
     #[test]

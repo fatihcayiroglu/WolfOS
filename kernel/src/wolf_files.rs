@@ -179,6 +179,12 @@ impl Disk for Store<'_> {
             Store::Disk(disk) | Store::System(disk, _) => disk.flush(),
         }
     }
+    fn settle(&mut self) -> Result<(), IoError> {
+        match self {
+            Store::Ram(_) => Ok(()),
+            Store::Disk(disk) | Store::System(disk, _) => disk.settle(),
+        }
+    }
 }
 
 /// Blocks at the start of a disk that must all read as zero before
@@ -263,8 +269,6 @@ pub enum Event {
 
 const UP: u16 = 0x52;
 const HOME: u16 = 0x4a;
-/// Steps of the wheel that count at once.
-const MAX_STEPS: u32 = 32;
 const PAGE_UP: u16 = 0x4b;
 const END: u16 = 0x4d;
 const PAGE_DOWN: u16 = 0x4e;
@@ -810,6 +814,11 @@ impl<'a> Files<'a> {
         volume.copy(&mut self.disk, &mut self.scratch, from, to)
     }
 
+    /// Wait until every change is on the disk.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        self.disk.settle().map_err(|_| Error::Io)
+    }
+
     /// Read every file against its checksum (ADR-0207), giving `bad` the
     /// path of each that fails, and why. Nothing is written.
     pub fn check(&mut self, bad: &mut dyn FnMut(&str, Error)) -> Result<wolffs::Verified, Error> {
@@ -943,6 +952,26 @@ impl<'a> Files<'a> {
     /// Whether a prompt is open and takes text.
     pub fn asking(&self) -> bool {
         self.prompt.is_some()
+    }
+
+    /// Go `lines` on in the file shown or the list, back with less than none.
+    /// Unlike the arrow keys it stops at a list's ends.
+    pub fn scroll(&mut self, lines: i32) {
+        if self.asking() {
+            return;
+        }
+        if self.viewing.is_some() {
+            for _ in 0..lines.unsigned_abs() {
+                let _ = self.key(if lines < 0 { UP } else { DOWN }, true, b"");
+            }
+        } else if self.volume.is_some() {
+            // A question to delete was about what was chosen until now.
+            if self.confirm.take().is_some() {
+                self.note = Note::None;
+            }
+            let last = self.listing().len.saturating_sub(1);
+            self.selected = self.selected.saturating_add_signed(lines as isize).min(last);
+        }
     }
 
     /// What was copied from the prompt since this was asked last, for the
@@ -1207,27 +1236,6 @@ impl<'a> Files<'a> {
     /// The file shown, if one is.
     pub fn viewed(&self) -> Option<&[u8]> {
         self.viewing.map(|len| &self.view[..len])
-    }
-
-    /// Turns of the wheel, positive towards the user: three lines of the
-    /// file shown each, or one entry of the list, which ends at its ends.
-    pub fn wheel(&mut self, steps: i32) -> Event {
-        if self.prompt.is_some() {
-            return Event::None;
-        }
-        let each = if self.viewing.is_some() { 3 } else { 1 };
-        let mut event = Event::None;
-        for _ in 0..steps.unsigned_abs().min(MAX_STEPS) * each {
-            let end = if steps < 0 { 0 } else { self.listing().len.saturating_sub(1) };
-            if self.viewing.is_none() && self.selected == end {
-                break;
-            }
-            match self.key(if steps < 0 { UP } else { DOWN }, true, b"") {
-                Event::None => break,
-                moved => event = moved,
-            }
-        }
-        event
     }
 
     /// One press or release of a HID usage: Up and Down move in the list;
@@ -1927,25 +1935,31 @@ mod tests {
         assert!(rows(&files, 40, 12)[..11].iter().any(|row| row.contains("line 39")));
         files.key(HOME, true, b"");
         assert_eq!(files.top, 0);
-        // The wheel goes three lines a step, and no further than an end.
-        assert_eq!((files.wheel(2), files.top), (Event::Changed, 6));
-        assert_eq!((files.wheel(-1), files.top), (Event::Changed, 3));
-        files.wheel(i32::MAX);
+        // The wheel goes by lines, and no further than an end.
+        files.scroll(6);
+        assert_eq!(files.top, 6);
+        files.scroll(-3);
+        assert_eq!(files.top, 3);
+        files.scroll(1000);
         let end = files.top;
         files.key(END, true, b"");
         assert_eq!(files.top, end);
-        assert_eq!((files.wheel(1), files.wheel(i32::MIN), files.top), (Event::None, Event::Changed, 0));
+        files.scroll(-1000);
+        assert_eq!(files.top, 0);
         // In the listing they go by pages too.
         files.key(ESCAPE, true, b"");
         files.key(HOME, true, b"");
-        assert_eq!((files.wheel(-1), files.wheel(1), files.selected), (Event::None, Event::Changed, 1));
+        files.scroll(-1);
+        assert_eq!(files.selected, 0);
+        files.scroll(1);
+        assert_eq!(files.selected, 1);
         // It takes back the question a first Delete asked, as a key does.
         files.key(DELETE, true, b"");
         assert!(files.confirm.is_some());
-        files.wheel(1);
+        files.scroll(1);
         assert!(files.confirm.is_none());
-        files.wheel(100);
-        assert_eq!((files.wheel(1), files.selected), (Event::None, files.listing().len - 1));
+        files.scroll(100);
+        assert_eq!(files.selected, files.listing().len - 1);
         files.key(END, true, b"");
         assert_eq!(files.selected, files.listing().len - 1);
         files.key(HOME, true, b"");

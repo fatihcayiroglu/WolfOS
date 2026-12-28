@@ -358,9 +358,8 @@ struct wolf_event {
 enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6, EV_SCALE = 7, EV_WHEEL = 8 };
 /* EV_SCALE (ADR-0457): the window has x pixels to a hundred units now, 100
  * until told. What was drawn stays; drawn again, it has the new detail. */
-/* EV_WHEEL (ADR-0468): the wheel was turned (i16)code steps over the window,
- * positive towards the user. */
-/* The first pixel of unit `at` in a window with that scale. */
+/* EV_WHEEL (ADR-0468): (i16)code steps, positive towards the user, at x, y. */
+/* The first pixel of unit `at` in such a window. */
 static inline u32 wolf_pixel(u32 at, u32 percent) { return (u32)(((u64)at * percent + 99) / 100); }
 
 #endif

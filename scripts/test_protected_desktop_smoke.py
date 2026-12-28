@@ -21,7 +21,7 @@ WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """
 AMD = """\
 WOLFOS_DEVICES_BEGIN unit=0xfed80000 family=amdvi efr=0x29d3 covered=256 blocked=256 bus_masters_stopped=3 attached=0 te=1 ir=1
-WOLFOS_DEVICE_ATTACHED name=xhci bdf=00:03.0 sid=0x0018 domain=1 iova_base=0x4000000000 mapped=55 read_only=30 write_only=17 read_write=8 isolation=111111 permits=1
+WOLFOS_DEVICE_ATTACHED name=xhci bdf=00:03.0 sid=0x0018 domain=1 iova_base=0x4000000000 mapped=57 read_only=31 write_only=18 read_write=8 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=nvme bdf=00:04.0 sid=0x0020 domain=2 iova_base=0x4040000000 mapped=8 read_only=2 write_only=5 read_write=1 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=e1000e bdf=00:05.0 sid=0x0028 domain=3 iova_base=0x4080000000 mapped=14 read_only=2 write_only=10 read_write=2 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=hda bdf=00:06.0 sid=0x0030 domain=4 iova_base=0x40c0000000 mapped=15 read_only=8 write_only=7 read_write=0 isolation=111111 permits=1
@@ -31,7 +31,7 @@ WOLFOS_DESKTOP_HALT
 WOLFOS_DEVICE_OK name=hda domain=4 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=15 detached=1 bus_master_left=0 records=0
 WOLFOS_DEVICE_OK name=e1000e domain=3 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=14 detached=1 bus_master_left=0 records=0
 WOLFOS_DEVICE_OK name=nvme domain=2 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=8 detached=1 bus_master_left=0 records=0
-WOLFOS_DEVICE_OK name=xhci domain=1 unmapped_denied=1 neighbour_denied=0 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=55 detached=1 bus_master_left=0 records=0
+WOLFOS_DEVICE_OK name=xhci domain=1 unmapped_denied=1 neighbour_denied=0 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=57 detached=1 bus_master_left=0 records=0
 WOLFOS_DEVICES_OK served=4 family=amdvi domain_flushes=184 canary_intact=1 te=0 ir=0
 WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """

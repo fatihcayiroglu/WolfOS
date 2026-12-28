@@ -8,7 +8,9 @@ everybody starts, with an xHCI controller behind VT-d.
    then a tablet; then the stick is pulled out and the desktop goes on.
 2. The same stick again: its files are there. A keyboard and a tablet behind
    hubs, unplugged with them; a sound device, and devices nothing here can use. The machine is powered off with everything plugged in.
-3. A disk controller too: its disk is the desktop's, not the stick.
+3. The stick held to 8 writes a second: a program is copied and the desktop
+   takes the next command long before the stick has it (ADR-0471).
+4. A disk controller too: its disk is the desktop's, not the stick.
 
 The image decides, not only what the kernel says. This proves nothing about
 physical devices."""
@@ -29,6 +31,7 @@ SUMMARY = re.compile(
 CONTROLLER = ["-device", "qemu-xhci,id=usb,p2=8,p3=8"]
 USB_BAD = ("WOLFOS_USB_TROUBLE", "WOLFOS_USB_CONTROLLER_FAILED", "WOLFOS_USB_STOPPED")
 SMALL_WORLD = 0x7fff
+RATE = 8
 PULLED = "WOLFOS_DISK_FAILED reason=unplugged"
 LEFT = "WOLFOS_DEVICE_LEFT_OUT name=usb_disk reason=unplugged"
 
@@ -54,8 +57,8 @@ def check(output: str, attached: tuple[str, ...], plugged: list[str], unplugged:
     return None
 
 
-def stick(image: Path) -> list[str]:
-    return ["-drive", f"file={image},format=raw,if=none,id=stick,cache=writethrough",
+def stick(image: Path, slow: str = "") -> list[str]:
+    return ["-drive", f"file={image},format=raw,if=none,id=stick,cache=writethrough{slow}",
             "-device", "usb-storage,bus=usb.0,drive=stick,id=stick0"]
 
 
@@ -200,6 +203,33 @@ def proof(iso: Path) -> None:
         if output.count("reason=no_driver again=0") != 2 or "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk " not in output or "layout=us " not in output:
             raise ValueError("the volume of the first boot was not mounted beside unknown devices")
         print("PASS: the stick's files are there again; devices without a driver were left alone", flush=True)
+
+        elf, held = image.read_bytes().count(b"\x7fELF"), []
+
+        def slow(desktop):
+            desktop.enter("install hello", "WOLFOS_DESKTOP_FILES_CHANGED ")
+            desktop.enter("cd apps", "WOLFOS_DESKTOP_COMMAND name=cd\r\n")
+            desktop.enter("disk sync", "WOLFOS_DESKTOP_COMMAND name=disk_sync\r\n")
+            for copy in "abd":
+                desktop.qmp.keys("c", "p", "spc", *"hello", "dot", *"elf", "spc", copy)
+                time.sleep(2.5)
+                start, entered = len(desktop.output), time.monotonic()
+                desktop.qmp.keys("ret")
+                desktop.wait("WOLFOS_DESKTOP_COMMAND name=cp\r\n", start)
+                held.append(time.monotonic() - entered)
+            desktop.enter("disk sync", "WOLFOS_DESKTOP_COMMAND name=disk_sync\r\n")
+            if image.read_bytes().count(b"\x7fELF") != elf + 4:
+                raise ValueError("a copy is not on the stick after disk sync")
+            return leave(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF ")
+
+        output = boot(slow, stick(image, f",throttling.iops-write={RATE}"))
+        require(check(output, ("xhci",), ["disk"], 0, 0))
+        said = re.search(r"WOLFOS_DISK_QUEUE writes=(\d+) flushes=\d+ promised=(\d+) ", output)
+        # Installing is a copy too; the first second's writes are free.
+        disk = (int(said[1]) - RATE) / RATE / 4 if said else 0
+        if not said or not int(said[2]) or max(held) > disk / 2:
+            raise ValueError(f"copies held the desktop for {held} s, and the stick for {disk:.1f} s: {said and said[0]}")
+        print(f"PASS: a slow stick held the desktop for {max(held):.2f} s at most, and was busy for {disk:.1f} s a copy", flush=True)
 
         before = image.read_bytes()
 

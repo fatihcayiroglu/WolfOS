@@ -31,6 +31,13 @@ impl Patience {
         self.after(now_ms)
     }
 
+    /// The same for a wait looked at only now and then, as long as the clock
+    /// runs in between (ADR-0471).
+    #[cfg(any(nvme_desktop, ahci_desktop))]
+    pub fn still(&mut self) -> bool {
+        self.more() && now_ms() - self.began < LONGEST_MS
+    }
+
     #[inline]
     fn after(&mut self, now: impl FnOnce() -> u64) -> bool {
         self.looks += 1;

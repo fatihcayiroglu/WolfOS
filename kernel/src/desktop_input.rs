@@ -43,7 +43,8 @@ pub enum Event {
         button: u8,
         down: bool,
     },
-    /// Steps of the wheel, positive towards the user.
+    /// Steps of a wheel, positive towards the user. Only the desktop's
+    /// mouse path sends them.
     #[cfg(any(test, wolfos_desktop))]
     Wheel {
         dy: i32,

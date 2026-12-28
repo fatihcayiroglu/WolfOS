@@ -503,6 +503,13 @@ desktop-session-smoke:
 	# Commands, the magnifier, the screen reader and the keyboard (ADR-0460).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_access_smoke.py
 	python3 scripts/qemu_desktop_access_smoke.py $(OUT)/wolfos-normal.iso
+	# What kind of machine the firmware describes (ADR-0469).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_device_smoke.py
+	python3 scripts/qemu_desktop_device_smoke.py $(OUT)/wolfos-normal.iso
+	# Saves a slow disk gets later, and one that refuses them (ADR-0471).
+	python3 scripts/qemu_desktop_slow_disk_smoke.py $(OUT)/wolfos-normal.iso
+	# Devices that come, go and are switched off (ADR-0470).
+	python3 scripts/qemu_desktop_slots_smoke.py $(OUT)/wolfos-normal.iso
 	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_limine_bios_stages.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_install_smoke.py

@@ -607,7 +607,7 @@ compile_error!("nvme-fault-smoke must be built without the other NVMe, PCI and I
 compile_error!("nvme-amdvi-smoke must be built without the other NVMe, PCI and IOMMU proofs: it owns the NVMe function, its bus mastering and the AMD-Vi unit");
 #[cfg(nvme_translated)]
 mod nvme_iommu_smoke;
-#[cfg(any(nvme_desktop, ahci_desktop))]
+#[cfg(wolfos_desktop)]
 mod desktop_disk;
 // The AHCI AMD-Vi proof owns the AHCI function, its bus mastering and the
 // AMD-Vi unit once the EDU proof has shut the unit down.
@@ -1114,6 +1114,10 @@ mod aml;
 mod pci_osc;
 mod acpi_pm_timer;
 mod acpi_walk;
+#[cfg(wolfos_desktop)]
+mod device_watch;
+#[cfg(wolfos_desktop)]
+mod machine_profile;
 mod ecam_window;
 mod bar_window;
 #[cfg(feature = "qemu-tpm-crb-smoke")]
@@ -1406,6 +1410,12 @@ static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP_REQUEST: MpRequest = MpRequest::new(0);
+
+/// Its entry points are physical addresses in this base revision.
+#[cfg(wolfos_desktop)]
+#[used]
+#[unsafe(link_section = ".requests")]
+static SMBIOS_REQUEST: limine::request::SmbiosRequest = limine::request::SmbiosRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
@@ -2492,7 +2502,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
                 None
             }
         };
+        let points = SMBIOS_REQUEST.response().map_or([0; 2], |found| [found.entry_64 as u64, found.entry_32 as u64]);
+        let device = machine_profile::find(entries, hhdm.offset, points, power.as_ref(), acpi_info);
         let boot = desktop_session::Boot {
+            device,
             entries,
             framebuffer: fb.address().cast::<u8>(),
             width: fb.width,

@@ -84,9 +84,10 @@ impl Event {
         Self::at(BUTTON, x, y, buttons, button, down)
     }
 
-    pub fn wheel(x: i32, y: i32, steps: i32, buttons: u8) -> Self {
+    /// `dy` steps of the wheel over the window, positive towards the user.
+    pub fn wheel(x: i32, y: i32, dy: i32, buttons: u8) -> Self {
         let mut event = Self::at(WHEEL, x, y, buttons, 0, false);
-        event.set_steps(steps);
+        event.set_steps(dy);
         event
     }
 
@@ -95,8 +96,7 @@ impl Event {
     }
 
     fn set_steps(&mut self, steps: i32) {
-        let steps = steps.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        self.bytes[2..4].copy_from_slice(&steps.to_le_bytes());
+        self.bytes[2..4].copy_from_slice(&(steps.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes());
     }
 
     fn at(kind: u8, x: i32, y: i32, buttons: u8, button: u8, down: bool) -> Self {
