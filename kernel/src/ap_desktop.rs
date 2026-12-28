@@ -20,6 +20,8 @@
 //!   while the mailbox is idle, the AP writes the registers back only
 //!   before it says done, each side publishing with Release and reading
 //!   with Acquire.
+//! - An AP with nothing to do halts and is rung awake by an IPI when an
+//!   order or a TLB round is put in its mailbox (ADR-0461).
 //! - The local APIC is reached through one uncached kernel-half page the
 //!   BSP maps before any AP starts, so it stays mapped under every process
 //!   root. x2APIC, a missing or unusual local APIC, or any check failing
@@ -39,6 +41,7 @@ use x86_64::{
 };
 
 use crate::{
+    core_rest::Rest,
     ipi_layout, lapic_layout, lapic_mmio, lapic_probe, pmm,
     smp::MAX_BOOT_CPUS,
     tlb_shootdown::{Round, ShootdownBarrier},
@@ -61,6 +64,8 @@ const _: () = assert!(CPUS == crate::desktop_shell::CORES);
 pub const TIMER_VECTOR: u8 = 0xe6;
 /// The fixed IPI the BSP sends to end a running slice at once (ADR-0362).
 pub const RECALL_VECTOR: u8 = 0xe8;
+/// The fixed IPI the BSP wakes a sleeping AP with (ADR-0461).
+pub const WAKE_VECTOR: u8 = 0xe9;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 /// Where the local APIC page is mapped, uncached, in the kernel half.
 const VA: u64 = 0xffff_c000_0000_5000;
@@ -80,6 +85,10 @@ const SLICE_TICKS: u64 = 2;
 const RSP0_BYTES: usize = 16 * 1024;
 /// Spins an AP waits for the clock while it calibrates its timer.
 const CALIBRATE_SPINS: u64 = 400_000_000;
+/// Looks an AP takes for new work after a slice or a flush before it
+/// sleeps. A program's system call is mostly answered with its next slice
+/// well within them, so that calls in a row need no IPI each.
+const LINGER_SPINS: u32 = 2_000;
 /// How long the BSP waits for its interrupt command register to be free.
 const ICR_SPINS: u32 = 100_000;
 
@@ -162,10 +171,12 @@ struct Mailbox {
     /// The program's x87, SSE and AVX registers, handed over like `frame`
     /// (ADR-0369).
     fpu: UnsafeCell<crate::fpu_state::Area>,
-    /// The AP's heartbeat (ADR-0367): it counts in its idle loop, while
-    /// it waits for a slice to be let run, and at each slice and clock
-    /// interrupt.
+    /// The AP's heartbeat (ADR-0367): it counts each time it looks for
+    /// work, while it waits for a slice to be let run, and at each slice
+    /// and clock interrupt.
     beat: AtomicU64,
+    /// Whether the AP sleeps, and so must be rung (ADR-0461).
+    rest: Rest,
 }
 
 // SAFETY: the UnsafeCell fields are handed over by `state` (see the module
@@ -196,6 +207,7 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         keep: AtomicBool::new(false),
         fpu: UnsafeCell::new(crate::fpu_state::Area::initial()),
         beat: AtomicU64::new(0),
+        rest: Rest::new(),
     }
 }; MAX_APS];
 
@@ -353,14 +365,35 @@ pub fn secondary(index: usize) {
     // SAFETY: AP-only field, written before `online` publishes this AP.
     unsafe { *mailbox.per_tick.get() = per_tick };
     mailbox.online.store(true, Ordering::Release);
+    let mut linger = 0;
     loop {
         mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
             ORDERED => slice(mailbox),
             FLUSH => flush(mailbox, cpu_of(slot)),
-            _ => core::hint::spin_loop(),
+            _ if linger > 0 => {
+                linger -= 1;
+                core::hint::spin_loop();
+                continue;
+            }
+            _ => {
+                mailbox.rest.sleep(|| matches!(mailbox.state.load(Ordering::SeqCst), ORDERED | FLUSH), halt);
+                continue;
+            }
         }
+        linger = LINGER_SPINS;
     }
+}
+
+/// Sleep until an interrupt, which is taken here, in the kernel. Interrupts
+/// are off before and after: `sti` lets none in before the `hlt`, so one
+/// that came since the last look for work ends the halt at once.
+fn halt() {
+    // SAFETY: this AP's vectors return from CPL0 (`wake`, and the timer and
+    // the recall IPI for an interrupt that outlived its slice), on this
+    // stack, which has no red zone. The block may change memory, so the
+    // accesses around it stay where they are.
+    unsafe { asm!("sti", "hlt", "cli") };
 }
 
 fn identity_ok(mailbox: &Mailbox) -> bool {
@@ -498,8 +531,10 @@ fn back(mailbox: &Mailbox, kind: u8) -> ! {
 }
 
 /// The trap entries' Rust half: INT 0x80, the timer or the recall IPI
-/// from CPL3. It returns only for a timer interrupt in a slice the BSP
-/// lets go on: the timer stub then resumes the program where it was.
+/// from CPL3. It returns, and the stub resumes what was interrupted, for a
+/// timer interrupt in a slice the BSP lets go on, and for a timer
+/// interrupt or a recall that comes only after its slice ended, while this
+/// AP sleeps.
 #[unsafe(no_mangle)]
 extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     let Some(slot) = this_slot() else { crate::halt_forever() };
@@ -509,6 +544,9 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     // The timer and the recall IPI are local APIC interrupts.
     if entry != ENTRY_INT80 {
         write(EOI, 0);
+        if frame.hardware.cs & 3 == 0 && !mailbox.busy.load(Ordering::Relaxed) {
+            return;
+        }
     }
     // The stall test (ADR-0367): AP 2 stops answering at its twentieth
     // trap from CPL3, with interrupts off, as a CPU that hangs while it
@@ -524,7 +562,7 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     }
     mailbox.beat.fetch_add(1, Ordering::Relaxed);
     if frame.hardware.cs != mailbox.user_cs.load(Ordering::Relaxed) || !mailbox.busy.load(Ordering::Relaxed) {
-        // Only CPL3 code runs with interrupts on here.
+        // Otherwise only CPL3 code runs with interrupts on here.
         crate::halt_forever();
     }
     // Only the hardware timer/recall frames may contain transient RF.
@@ -581,6 +619,17 @@ pub fn user_fault(cs: u64, rip: u64, vector: u8, error: u64) {
     back(mailbox, KIND_FAULT)
 }
 
+/// The IPI that ends an AP's sleep: that is all it does. One sent while
+/// the AP was waking by itself may land in the program it then runs, which
+/// goes on as from any clock interrupt, without the transient resume flag.
+pub extern "x86-interrupt" fn wake(mut frame: x86_64::structures::idt::InterruptStackFrame) {
+    write(EOI, 0);
+    if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
+        // SAFETY: only the resume flag changes, which no program relies on.
+        unsafe { frame.as_mut().update(|f| f.cpu_flags.remove(x86_64::registers::rflags::RFlags::RESUME_FLAG)) };
+    }
+}
+
 /// A spurious local APIC interrupt: no EOI.
 pub extern "x86-interrupt" fn spurious(_frame: x86_64::structures::idt::InterruptStackFrame) {}
 
@@ -623,10 +672,15 @@ global_asm!(
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "mov rdi, rsp",
     "mov esi, 2",
+    // As in the timer stub.
+    "mov rbx, rsp",
     "and rsp, -16",
     "cld",
     "call wolfos_ap_desktop_trap",
-    "ud2",
+    "mov rsp, rbx",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
     ".size wolfos_ap_desktop_recall, .-wolfos_ap_desktop_recall",
 );
 
@@ -687,8 +741,25 @@ pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_s
     }
     m.root.store(root, Ordering::Relaxed);
     m.kind.store(0, Ordering::Relaxed);
-    m.state.store(ORDERED, Ordering::Release);
+    publish(m, ORDERED);
     true
+}
+
+/// Put work in an idle AP's mailbox and wake it if it sleeps.
+fn publish(m: &Mailbox, state: u8) {
+    m.state.store(state, Ordering::SeqCst);
+    if m.rest.must_ring() {
+        // Not sent: the watch rings again (`user_app`).
+        let _ = send(m, WAKE_VECTOR);
+    }
+}
+
+/// Wake AP `cpu`, whatever it is doing: a live one that runs no program
+/// counts a beat (ADR-0461).
+pub fn ring(cpu: usize) {
+    if let Some(m) = mailbox(cpu) {
+        let _ = send(m, WAKE_VECTOR);
+    }
 }
 
 /// The CR3 the AP reports: after loading the root (LOADED), or after
@@ -715,7 +786,7 @@ pub unsafe fn request_flush(cpu: usize, barrier: *mut ShootdownBarrier<CPUS>, ro
     }
     // SAFETY: the mailbox is idle: the BSP owns the request.
     unsafe { *m.flush.get() = Some((barrier, round)) };
-    m.state.store(FLUSH, Ordering::Release);
+    publish(m, FLUSH);
     true
 }
 
@@ -733,18 +804,24 @@ pub fn flushed(cpu: usize) -> Option<bool> {
 
 /// BSP: end the slice running on AP `cpu` at once (ADR-0362) with a fixed
 /// IPI to that AP's local APIC. False if no slice runs there or the IPI
-/// was not sent. A recall that lands just after the slice ended ends the
-/// next one early, which costs a slice and nothing else.
+/// was not sent. A recall that lands just after the slice ended is dropped
+/// if the AP sleeps by then, or else ends the next slice early, which costs
+/// a slice and nothing else.
 pub fn recall(cpu: usize) -> bool {
     let Some(m) = mailbox(cpu) else { return false };
     if !m.online.load(Ordering::Acquire) || m.state.load(Ordering::Acquire) != GO {
         return false;
     }
+    send(m, RECALL_VECTOR)
+}
+
+/// BSP: send the fixed IPI `vector` to an AP. False if it did not leave.
+fn send(m: &Mailbox, vector: u8) -> bool {
     if !icr_idle() {
         return false;
     }
     let target = m.lapic_id.load(Ordering::Relaxed);
-    let Ok(ipi) = ipi_layout::directed_fixed_ipi(local_id(), target, RECALL_VECTOR, read(ipi_layout::ICR_LOW_OFFSET))
+    let Ok(ipi) = ipi_layout::directed_fixed_ipi(local_id(), target, vector, read(ipi_layout::ICR_LOW_OFFSET))
     else {
         return false;
     };

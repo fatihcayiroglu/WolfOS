@@ -1576,6 +1576,8 @@ test:
 	$(OUT)/wolf_editor_tests --skip unicode_width::
 	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
 	$(OUT)/desktop_shell_tests --skip unicode_width::
+	rustc --edition=2024 -O -C debug-assertions=on --test kernel/src/core_rest.rs -o $(OUT)/core_rest_tests
+	$(OUT)/core_rest_tests
 	rustc --edition=2024 --test kernel/src/smp_balance.rs -o $(OUT)/smp_balance_tests
 	$(OUT)/smp_balance_tests
 	rustc --edition=2024 --test kernel/src/ata_pio.rs -o $(OUT)/ata_pio_tests

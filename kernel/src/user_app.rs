@@ -43,7 +43,7 @@ use x86_64::{
 use crate::{
     fpu_state, paging, pcid,
     address_space_retirement::{Phase, Ticket},
-    ap_desktop, app_files, ipc_ports, shared_memory, smp_balance, user_heap, win_calls,
+    ap_desktop, app_files, core_rest::{Step, Watch}, ipc_ports, shared_memory, smp_balance, user_heap, win_calls,
     tlb_shootdown::{Round, ShootdownBarrier},
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
@@ -429,7 +429,7 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     ap_announced: [false; ap_desktop::MAX_APS],
     ap_flushing: [None; ap_desktop::MAX_APS],
     ap_recalled: [false; ap_desktop::MAX_APS],
-    watch: [Watch { beat: 0, since: 0, called: false }; ap_desktop::MAX_APS],
+    watch: [Watch::new(); ap_desktop::MAX_APS],
     quarantined: [false; ap_desktop::MAX_APS],
     balance: Balance::new(),
     stats: Stats { moves: 0, recalls: 0, rounds: 0, acks: 0, warm: 0, cold: 0, faults: 0 },
@@ -983,9 +983,16 @@ pub fn runnable() -> bool {
     let now = ticks();
     without_interrupts(|| {
         let t = table();
+        // An AP out of use never gives back the slice or the TLB round it
+        // holds: waiting for either would keep the BSP awake for good.
+        let lost = |index| {
+            (0..ap_desktop::MAX_APS).any(|slot| t.quarantined[slot] && t.ap_flushing[slot] == Some(index))
+        };
         // A ready process on an AP counts too: `run_aps` orders its slice.
-        t.ap_current.iter().any(Option::is_some)
-            || t.slots.iter().flatten().any(|p| ready(p, now) || p.retiring.is_some())
+        (0..ap_desktop::MAX_APS).any(|slot| t.ap_current[slot].is_some() && !t.quarantined[slot])
+            || t.slots.iter().enumerate().any(|(index, p)| {
+                p.as_ref().is_some_and(|p| ready(p, now) || p.retiring.is_some() && !lost(index))
+            })
     })
 }
 
@@ -1107,25 +1114,12 @@ pub fn run_aps() {
     })
 }
 
-/// Ticks an AP's heartbeat may stand still before the BSP calls its
-/// slice back, and again before it takes the AP out of use: far longer
-/// than any slice (2 ticks) or handover, so that an emulated CPU the host
-/// was slow to run is not mistaken for a dead one.
-const STALL_TICKS: u64 = 300;
-
-#[derive(Clone, Copy)]
-struct Watch {
-    beat: u64,
-    since: u64,
-    /// The slice was called back because the heartbeat stood still.
-    called: bool,
-}
-
-/// Watch each AP's heartbeat (ADR-0367). An AP beats in its idle loop, at
-/// each slice and at each clock interrupt it takes from a program, so a
-/// live one beats at least every two ticks. One that stands still for
-/// `STALL_TICKS` has its slice called back; still standing after as long
-/// again, it is taken out of use.
+/// Watch each AP's heartbeat (ADR-0367). An AP beats each time it looks
+/// for work, at each slice and at each clock interrupt it takes from a
+/// program, so one that runs a program beats at least every two ticks. If
+/// it stands still its slice is called back. One without a program sleeps
+/// (ADR-0461), so it is rung for a beat about once a second. An AP that
+/// answers neither is taken out of use.
 fn watch_aps() {
     let t = table();
     let now = ticks();
@@ -1134,23 +1128,16 @@ fn watch_aps() {
         if t.quarantined[slot] || !t.ap_announced[slot] {
             continue;
         }
-        let beat = ap_desktop::beat(cpu);
-        let w = &mut t.watch[slot];
-        if beat != w.beat {
-            *w = Watch { beat, since: now, called: false };
-            continue;
+        let running = ap_desktop::state(cpu) == ap_desktop::GO;
+        match t.watch[slot].look(ap_desktop::beat(cpu), running, now) {
+            Step::Nothing => {}
+            Step::Ask => ap_desktop::ring(cpu),
+            Step::Recall => {
+                crate::serial::write_fmt(format_args!("WOLFOS_SMP_CORE_STALL cpu={cpu} state=running\n"));
+                ap_desktop::recall(cpu);
+            }
+            Step::GiveUp => quarantine(cpu),
         }
-        if now.saturating_sub(w.since) < STALL_TICKS {
-            continue;
-        }
-        if !w.called && ap_desktop::state(cpu) == ap_desktop::GO {
-            w.called = true;
-            w.since = now;
-            crate::serial::write_fmt(format_args!("WOLFOS_SMP_CORE_STALL cpu={cpu} state=running\n"));
-            ap_desktop::recall(cpu);
-            continue;
-        }
-        quarantine(cpu);
     }
 }
 
