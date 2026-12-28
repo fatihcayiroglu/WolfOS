@@ -1,6 +1,6 @@
 import unittest
 
-from qemu_desktop_screens_smoke import ADAPTER, FIRST, SECOND, SIZES, blank, part, upright, whole
+from qemu_desktop_screens_smoke import ADAPTER, FIRST, SECOND, SIZES, blank, inside, part, upright, whole
 from qemu_desktop_viewport_smoke import BG
 
 
@@ -38,6 +38,12 @@ class DesktopScreensTests(unittest.TestCase):
         self.assertEqual(upright((3, 2, f + e + d + c + b + a), 180), picture)
         self.assertEqual(upright((2, 3, c + f + b + e + a + d), 270), picture)
         self.assertEqual(part(picture, 1, 0, 2, 2), [b + c, e + f])
+
+    def test_a_terminal_begins_at_its_first_black_pixels(self):
+        row = BG * 2 + bytes(9) + BG
+        self.assertEqual(inside((6, 3, BG * 6 + BG[:1] * 3 + bytes(3) + BG * 4 + row), 3), (2, 2))
+        with self.assertRaises(ValueError):
+            inside((6, 1, BG * 6), 3)
 
     def test_blank_means_every_pixel(self):
         self.assertTrue(blank((3, 2, BG * 6)))

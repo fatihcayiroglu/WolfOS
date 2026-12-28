@@ -20,6 +20,7 @@ use crate::desktop_cursor::{self as cursor, Arrow};
 use crate::desktop_screens::{Adapters, Frame};
 use crate::serial;
 use crate::terminal_window::desk::{self, Desk, ScreenView};
+use crate::user_app;
 
 /// A tile's pixels, and its width where the screen is wider: cache-sized
 /// strips, so that a long change is painted a few rows of text at a time.
@@ -79,9 +80,14 @@ impl desk::Output for Shown<'_> {
     // Its own frame, so the session loop that calls it stays small.
     #[inline(never)]
     fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
-        self.follow(desk);
+        let began = self.follow(desk).then(user_app::ticks);
         for change in changes.iter() {
             self.repaint(desk, (change.x, change.y, change.width, change.height));
+        }
+        // How long all of it took, where the screens changed, by a clock of
+        // 100 ticks a second.
+        if let Some(from) = began {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_DRAWN areas={} ms={}\n", changes.iter().count(), (user_app::ticks() - from) * 10));
         }
     }
 }
@@ -140,8 +146,8 @@ impl<'a> Shown<'a> {
     }
 
     /// Follow a change of a screen or of an interface scale, before
-    /// anything laid out for it is shown.
-    fn follow(&mut self, desk: &Desk<'_>) {
+    /// anything laid out for it is shown. Whether there was any.
+    fn follow(&mut self, desk: &Desk<'_>) -> bool {
         let adapters = self.adapters.borrow();
         let views: [_; SCREENS] = core::array::from_fn(|n| desk.screen_view(n));
         let mut any = false;
@@ -186,6 +192,7 @@ impl<'a> Shown<'a> {
             let (x, y) = desk.pointer_at();
             self.pointer = (x as u32, y as u32);
         }
+        any
     }
 
     fn arrow_area(&self) -> Option<cursor::Area> {

@@ -798,8 +798,6 @@ pub mod desk {
         // As rows of the longest there can be: 192 to 3072 of them.
         wolfgpu::Kind::Surface { width: wolfgpu::MAX_SIDE, height: (pixels / wolfgpu::MAX_SIDE as usize) as u16 }
     }
-    /// The most pixels a program window uses: the largest at 400 percent.
-    pub const MOST_PIXELS: usize = 16 * PROGRAM_PIXELS;
     /// Images programs keep in WolfGPU (ADR-0382): this many at once among
     /// all programs, each at most `IMAGE_SIDE` on a side.
     pub const IMAGES: usize = 32;
@@ -5123,6 +5121,18 @@ pub mod desk {
             assert_eq!([(1024, 768), (512, 384), (100, 80)].map(|(w, h)| desk.detail(w, h)), [100; 3]);
             assert!(desk.set_scale(200).unwrap());
             assert_eq!([(1024, 768), (512, 384)].map(|(w, h)| desk.detail(w, h)), [200; 2]);
+            // Its text is set as the desktop's own is, and is as large.
+            use wolfos_model::paint;
+            let memory = (vec![None; paint::SLOTS].leak(), vec![0; paint::SAMPLES].leak(), vec![0; paint::POOL].leak());
+            let glyphs = RefCell::new(Glyphs::new(memory.0, memory.1, memory.2));
+            desk.set_glyphs(&glyphs);
+            let mut ink = |percent: u16, side: usize| {
+                desk.set_scale(percent).unwrap();
+                desk.program_draw(pid, handle, wolfgfx::List::<64>::new().clear(0xff00_0000).text(4, 4, 0xffff_ffff, 1, "WolfOS").as_bytes()).unwrap();
+                desk.desktop.pixels(app).unwrap()[..side * (side * 120 / 200)].iter().map(|&pixel| f64::from(pixel & 0xff) / 255.0).sum::<f64>()
+            };
+            let (small, large) = (ink(100, 200), ink(200, 400));
+            assert!(small > 50.0 && (3.0..5.0).contains(&(large / small)), "{small} {large}");
             desk.program_destroy(pid, handle).unwrap();
         }
 

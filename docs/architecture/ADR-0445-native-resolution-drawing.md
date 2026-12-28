@@ -40,6 +40,6 @@ enlarged picture would not have.
 
 ## Limits
 
-- A program's surface is still drawn at 100% and enlarged.
+- A program's surface is still drawn at 100% and enlarged (until ADR-0457).
 - QEMU evidence only. The scale is chosen from the resolution: no screen's
-  physical size is read yet.
+  physical size is read yet (until ADR-0455).

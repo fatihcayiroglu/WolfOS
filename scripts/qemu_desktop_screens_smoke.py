@@ -7,7 +7,9 @@ WolfTerminal and its picture checked, the pointer crosses to the second
 screen, and that one is resized and switched off. Then on a VirtIO adapter,
 whose size WolfOS can't set, with a `bochs-display` as the second screen.
 Then how two screens stand (ADR-0455): left and right, the bars on the second,
-that one turned, and both showing the same, each compared pixel by pixel."""
+that one turned, and both showing the same, each compared pixel by pixel.
+Last a window dragged to a screen with twice the pixels to a unit: its text is
+drawn anew, the same as on a screen that always had them."""
 import argparse
 from pathlib import Path
 import re
@@ -347,7 +349,84 @@ def arranged(iso, work):
         guest.close()
 
 
-PARTS = {"sizes": standard, "fixed": fixed, "arranged": arranged}
+def inside(shot, width):
+    """The first `width` black pixels side by side: where a terminal's text
+    begins."""
+    w, h, data = shot
+    for y in range(h):
+        row = data[y * w * 3:(y + 1) * w * 3]
+        at = row.find(bytes(width * 3))
+        if at >= 0:
+            return -(-at // 3), y
+    raise ValueError("no terminal")
+
+
+def moved(iso, work):
+    guest = Guest(iso, ["VGA,id=one,vgamem_mb=32", "secondary-vga,id=two,vgamem_mb=32"], work)
+
+    def button(down):
+        guest.qmp.run("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+        time.sleep(0.1)
+
+    def text(shot):
+        """The first two lines a terminal shows, at 200%."""
+        return part(shot, *inside(shot, 400), 480, 38)
+
+    try:
+        guest.wait(READY, seconds=180)
+        guest.wait("WOLFOS_DESKTOP_VIEWPORT ")
+        time.sleep(0.5)
+        # WolfMonitor's window is black too: it is closed.
+        start = guest.mark()
+        guest.press("alt", "tab")
+        guest.press("alt", "f4")
+        guest.wait("WOLFOS_DESKTOP_WINDOW app=3 state=closed", start)
+
+        def size(line, pattern, percent):
+            start = guest.mark()
+            guest.type(line)
+            row = guest.wait(pattern, start)
+            if row[6] != percent:
+                raise ValueError(f"{line}: {row[0]}")
+            guest.press("ret")
+            guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
+            return row
+
+        size("resolution 2560x1440", FIRST, "200")
+        fine = text(guest.capture("one"))
+        size("resolution 1280x720", FIRST, "100")
+        second = size("resolution 2 2560x1440", SECOND, "200")
+        if not blank(guest.capture("two")):
+            raise ValueError("the second screen should be empty")
+        coarse = guest.capture("one")
+        if part(coarse, *inside(coarse, 400), 480, 38) == fine:
+            raise ValueError("the first screen should show the text at 100%")
+        # The left Windows key moves a window by any part of it.
+        key = lambda down: guest.qmp.run("input-send-event", events=[
+            {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": "meta_l"}}}])
+        key(True)
+        button(True)
+        for _ in range(int(second[5]) // 50):
+            guest.move(50, 0)
+        button(False)
+        key(False)
+        if text(guest.capture("two")) != fine:
+            raise ValueError("the text of a window moved to a finer screen is not that screen's")
+        bare = guest.capture("one")
+        if any(BG * bare[0] != row for row in part(bare, 0, 40, bare[0], bare[1] - 80)):
+            raise ValueError("the window left something on the first screen")
+        start = guest.mark()
+        guest.type("halt")
+        guest.wait("WOLFOS_DESKTOP_HALT", start)
+        print("PASS: a window dragged from a screen at 100% to one at 200% has that one's text, pixel by pixel")
+    except Exception:
+        print(guest.text[-6000:])
+        raise
+    finally:
+        guest.close()
+
+
+PARTS = {"sizes": standard, "fixed": fixed, "arranged": arranged, "moved": moved}
 
 
 def main():

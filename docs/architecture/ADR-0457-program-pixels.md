@@ -38,6 +38,18 @@ own designs, so Arabic or Chinese showed as missing.
 - `make desktop-session-smoke`: a picture shown by `view` at 150 % has the
   screen's own pixels.
 
+## Cost
+
+In QEMU without hardware acceleration, on a shared machine:
+
+- Drawing everything after a change of size, as `WOLFOS_DESKTOP_DRAWN` says to
+  the nearest 10 ms: 10 to 20 ms at 1280x720 and 1920x1080, 20 to 30 at
+  2560x1440, 60 to 100 at 3840x2160, 160 to 230 at 7680x4320. Usually only
+  what changed is drawn.
+- The desktop is ready 2.4 s after QEMU starts, 0.2 s after the kernel's
+  first line, with the fonts and the words read from the medium.
+- The kernel's file is 2.3 MB. Fonts, notices and words are 14.3 MB beside it.
+
 ## Limits
 
 - On two screens of different scales the coarser one shows the finer one's

@@ -950,7 +950,8 @@ struct ProgramMemory {
 fn program_memory(hhdm: u64) -> Option<ProgramMemory> {
     const PAGE: usize = 4096;
     let free = crate::pmm::statistics().free_frames() / 64 * PAGE / 4;
-    let mut pixels = (free / desk::PROGRAM_PIXELS).clamp(1, desk::MOST_PIXELS / desk::PROGRAM_PIXELS) * desk::PROGRAM_PIXELS;
+    // At most the largest window at 400 percent.
+    let mut pixels = (free / desk::PROGRAM_PIXELS).clamp(1, 16) * desk::PROGRAM_PIXELS;
     loop {
         // Four bytes a pixel for each window, two for the depths.
         let bytes = pixels * (4 * app_windows::SLOTS + 2);
