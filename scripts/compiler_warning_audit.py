@@ -36,7 +36,10 @@ DEFAULT_CONFIGS = ("default", "qemu-iommu-smoke", "qemu-amdvi-smoke",
                    "apic-timer-smoke", "tlb-shootdown-hardware-smoke",
                    "hpet-ap-timer-smoke", "virtio-net-smoke",
                    "pmm-high-memory-smoke", "framebuffer-console-smoke",
-                   "apic-preempt-smoke", "timer-smoke")
+                   "apic-preempt-smoke", "timer-smoke",
+                   # Desktops with one device of their own, and none protected.
+                   "ahci-desktop-smoke", "wolfaudio-desktop-smoke",
+                   "bluetooth-iommu-smoke")
 OVERRIDES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER",
              "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS")
 

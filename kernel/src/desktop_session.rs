@@ -15,7 +15,7 @@
 use crate::desktop_output::Shown;
 use crate::hid_keymap::Layout;
 use crate::desktop_screens::{Adapters, Frame, Shared};
-use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, BluetoothAsk, DevicePlace, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, DevicePlace, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -681,12 +681,10 @@ impl Processes for KernelProcs<'_, '_> {
                 system: entry.system(),
             });
         }
-        let mut others = 0;
         #[cfg(protected_desktop)]
-        for entry in crate::device_watch::usb(|ledger| *ledger).entries() {
-            each(&DeviceInfo::usb(entry));
-            others += 1;
-        }
+        let others = crate::device_watch::usb(|ledger| *ledger).entries().map(|entry| each(&DeviceInfo::usb(entry))).count();
+        #[cfg(not(protected_desktop))]
+        let others = 0;
         ledger.total() + others
     }
     fn troubles(&mut self, each: &mut dyn FnMut(&wolfos_model::usb_ledger::Trouble)) {
@@ -1477,6 +1475,8 @@ fn mouse(boot: &Boot) -> Result<bool, &'static str> {
     ps2_mouse::enable()
 }
 
+#[cfg(protected_desktop)]
+use crate::desktop_shell::BluetoothAsk;
 #[cfg(protected_desktop)]
 use wolfos_model::usb_input::Event as UsbEvent;
 

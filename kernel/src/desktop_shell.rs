@@ -166,6 +166,8 @@ pub struct DeviceInfo {
     pub system: bool,
 }
 
+// Only the desktop with a USB host of its own has one to tell of.
+#[cfg(any(test, protected_desktop))]
 impl DeviceInfo {
     /// One on a USB port.
     pub fn usb(entry: &usb_ledger::Entry) -> Self {
