@@ -31,8 +31,10 @@ use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::random_service;
+use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot::Shot;
 use wolfos_model::speech::Speaker;
+use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
 use crate::{
@@ -567,6 +569,9 @@ impl Processes for KernelProcs<'_, '_> {
         serial::write_fmt(format_args!("WOLFOS_APP_AFFINITY pid={pid} mask={mask:#x}\n"));
         Ok(())
     }
+    fn gpu(&mut self, screen: usize) -> Report {
+        crate::desktop_screens::report(screen)
+    }
     fn smp(&mut self) -> Option<SmpReport> {
         Some(user_app::smp_report())
     }
@@ -776,6 +781,17 @@ impl crate::wolfpkg::Files for PackageFiles<'_> {
     }
     fn files(&mut self, path: &str, each: &mut dyn FnMut(&str)) -> Result<(), crate::wolfpkg::Fail> {
         self.0.list(path, &mut |name, folder, _| if !folder { each(name) }).map_err(package_fail)
+    }
+}
+
+/// `gpu` on the serial line, for the QEMU acceptance step.
+#[inline(never)]
+fn log_gpu() {
+    for screen in 0..SCREENS {
+        let Report { fills, copies, pixels, resets, shown, untimed, engine: true, .. } = crate::desktop_screens::report(screen) else { continue };
+        serial::write_fmt(format_args!(
+            "WOLFOS_GPU_COUNTS screen={} fills={fills} copies={copies} pixels={pixels} resets={resets} shown={shown} untimed={untimed}\n", screen + 1,
+        ));
     }
 }
 
@@ -1209,10 +1225,12 @@ enum Input {
 /// The next byte from either port, sleeping until an IRQ brings one: the
 /// queues are checked with interrupts off, then `sti; hlt` together. Audio
 /// goes on meanwhile: the clock wakes this loop 100 times a second.
-fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>) -> Input {
+/// What was painted is shown at the display's next refresh.
+fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>, mut refresh: impl FnMut()) -> Input {
     let idle_until = user_app::ticks() + u64::from(user_app::TICK_HZ);
     loop {
         services.borrow_mut().poll();
+        refresh();
         x86_64::instructions::interrupts::disable();
         if *keyboard {
             match ps2_irq::take() {
@@ -1675,7 +1693,7 @@ fn desktop(
     // And when it next looks at the clock chip, which counts better.
     let mut look = CLOCK_TICKS;
     loop {
-        match next(&mut keyboard, &mut pointer, &services) {
+        match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {
             Input::Idle => {
                 // One time slice; the desk shows what came of it, and
                 // WolfMonitor's process rows a few times a second.
@@ -1710,6 +1728,9 @@ fn desktop(
                                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
                                 if name == "smp" {
                                     log_smp();
+                                }
+                                if name == "gpu" {
+                                    log_gpu();
                                 }
                             }
                             if let Action::Screenshot(shot) = action {

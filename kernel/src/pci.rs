@@ -253,7 +253,7 @@ pub(crate) fn config_read_u16(address: PciAddress, offset: u8) -> u16 {
     (config_read_u32(address, offset & !3) >> (8 * u32::from(offset & 2))) as u16
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
         | ((bus as u32) << 16)
@@ -737,6 +737,26 @@ pub fn function_identity(address: PciAddress) -> PciIdentity {
 #[cfg(wolfos_desktop)]
 pub fn bar(address: PciAddress, offset: u8) -> u32 {
     read_u32(address.bus, address.device, address.function, offset)
+}
+
+/// Forbid a function to reach memory by itself and to interrupt: bus
+/// mastering off, INTx disabled. What it answers to stays as it was. Whether
+/// it took both.
+#[cfg(wolfos_desktop)]
+pub fn silence(address: PciAddress) -> bool {
+    const BUS_MASTER: u16 = 1 << 2;
+    const NO_INTX: u16 = 1 << 10;
+    let value = command_register(address) & !BUS_MASTER | NO_INTX;
+    let select = config_select(address.bus, address.device, address.function, 0x04);
+    // SAFETY: configuration mechanism #1 on the boot CPU, as for the reads.
+    // 16 bits, so that no status bit beside COMMAND is written back.
+    unsafe {
+        asm!("out dx, eax", in("dx") CONFIG_ADDRESS, in("eax") select,
+            options(nomem, nostack, preserves_flags));
+        asm!("out dx, ax", in("dx") CONFIG_DATA, in("ax") value,
+            options(nomem, nostack, preserves_flags));
+    }
+    command_register(address) & (BUS_MASTER | NO_INTX) == NO_INTX
 }
 
 /// The function's COMMAND register, read-only.

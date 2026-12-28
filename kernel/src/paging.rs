@@ -90,6 +90,51 @@ pub(crate) unsafe fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> 
     unsafe { live_mapper_checked(hhdm) }.ok()
 }
 
+/// Whether PAT entry 5 is write-combining, as Limine leaves it.
+#[cfg(wolfos_desktop)]
+fn write_combining() -> bool {
+    // SAFETY: IA32_PAT exists on every x86-64 CPU; reading it changes nothing.
+    let pat = unsafe { x86_64::registers::model_specific::Msr::new(0x277).read() };
+    pat >> 40 & 0xff == 1
+}
+
+/// Have the stores to a 2 MiB page of device memory gathered on their way
+/// (write-combining), if the CPU is set up for it. Whether it is so.
+///
+/// # Safety
+/// `mapper` is the live one, and the page is mapped to a device's pixels:
+/// order and number of the stores must not matter to it.
+#[cfg(wolfos_desktop)]
+pub(crate) unsafe fn gather_stores(mapper: &mut OffsetPageTable<'_>, at: VirtAddr) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    /// In an entry for a 2 MiB page: the PAT bit lies among the address's.
+    const PAT_LARGE: u64 = 1 << 12;
+    if !write_combining() {
+        return false;
+    }
+    let offset = mapper.phys_offset();
+    let mut table: *mut PageTable = mapper.level_4_table_mut();
+    for index in [at.p4_index(), at.p3_index()] {
+        // SAFETY: a live table, reached through the direct map; only the
+        // boot CPU changes any.
+        let entry = unsafe { &(&*table)[index] };
+        if !entry.flags().contains(PageTableFlags::PRESENT) || entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            return false;
+        }
+        table = (offset + entry.addr().as_u64()).as_mut_ptr();
+    }
+    // SAFETY: as above.
+    let entry = unsafe { &mut (&mut *table)[at.p2_index()] };
+    if !entry.flags().contains(PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE) {
+        return false;
+    }
+    // Entry 5 is PAT and PWT without PCD.
+    let flags = (entry.flags() | PageTableFlags::WRITE_THROUGH) - PageTableFlags::NO_CACHE;
+    entry.set_addr(x86_64::PhysAddr::new(entry.addr().as_u64() | PAT_LARGE), flags);
+    x86_64::instructions::tlb::flush(at);
+    true
+}
+
 /// [`live_mapper`], for callers that report a bad root address and a bad
 /// HHDM offset separately (ADR-0228). The root is checked first.
 ///

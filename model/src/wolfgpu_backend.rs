@@ -16,6 +16,9 @@
 pub enum Kind {
     /// The CPU renderer: always present, no DMA.
     Software,
+    /// A card's 2D engine, told what to do through its registers: it moves
+    /// and fills pixels in the card's own memory, without DMA (ADR-0466).
+    Engine2d,
     /// VirtIO-GPU 2D: CPU-drawn pixels moved to a scanout by DMA.
     VirtioGpu2d,
     /// A GPU's own command queues, by DMA.
@@ -38,6 +41,32 @@ pub struct Caps {
 
 impl Caps {
     pub const SOFTWARE: Self = Self { kind: Kind::Software, draws: true, shaders: true, dma: false, max_side: 4096 };
+
+    /// A card's 2D engine whose surfaces are at most `max_side` wide.
+    pub const fn engine_2d(max_side: u16) -> Self {
+        Self { kind: Kind::Engine2d, draws: false, shaders: false, dma: false, max_side }
+    }
+}
+
+/// What drives a screen, and what it has done: for `gpu` in WolfTerminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The adapter; empty without a screen.
+    pub name: &'static str,
+    /// Bytes of its own memory, if it says.
+    pub memory: u64,
+    /// Its 2D engine works, and the desktop is painted beside the picture
+    /// shown.
+    pub engine: bool,
+    pub beside: bool,
+    pub fills: u64,
+    pub copies: u64,
+    /// Pixels it filled or copied.
+    pub pixels: u64,
+    pub resets: u32,
+    /// Pictures shown at a refresh, and those shown without having seen one.
+    pub shown: u64,
+    pub untimed: u64,
 }
 
 /// What a submission needs.
@@ -99,6 +128,16 @@ mod tests {
         assert_eq!(choose(&machine, Need { side: 0, ..DRAW }), None);
         let big = [(GPU, Isolation::Proven), (Caps::SOFTWARE, Isolation::Unproven)];
         assert_eq!(choose(&big, Need { side: 8192, ..DRAW }), Some(0));
+    }
+
+    #[test]
+    fn a_2d_engine_shows_pictures_and_draws_none() {
+        // It needs no isolation: it cannot reach system memory.
+        let machine = [(Caps::engine_2d(4080), Isolation::Unproven), (Caps::SOFTWARE, Isolation::Unproven)];
+        let present = Need { draws: false, shaders: false, side: 3840 };
+        assert_eq!(choose(&machine, present), Some(0));
+        assert_eq!(choose(&machine, DRAW), Some(1));
+        assert_eq!(choose(&machine, Need { side: 4096, ..present }), Some(1));
     }
 
     #[test]

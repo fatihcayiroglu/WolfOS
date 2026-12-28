@@ -14,6 +14,7 @@
 // Ring-3 processes: ownership, the multi-resident table, the ready queue
 // and the event wait gate built on them.
 pub mod access_tree;
+pub mod ati_2d;
 pub mod bmp;
 pub mod deflate;
 pub mod jpeg;

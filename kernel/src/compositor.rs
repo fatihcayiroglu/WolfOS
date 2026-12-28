@@ -170,6 +170,31 @@ impl Area {
         self.x0 <= other.x0 && self.y0 <= other.y0 && self.x1 >= other.x1 && self.y1 >= other.y1
     }
 
+    #[cfg(any(test, wolfos_desktop))]
+    fn from(r: Rect) -> Self {
+        let (x0, y0) = (i64::from(r.x), i64::from(r.y));
+        Self { x0, y0, x1: x0 + i64::from(r.width), y1: y0 + i64::from(r.height) }
+    }
+
+    #[cfg(any(test, wolfos_desktop))]
+    fn by(self, (dx, dy): (i64, i64)) -> Self {
+        Self { x0: self.x0 + dx, y0: self.y0 + dy, x1: self.x1 + dx, y1: self.y1 + dy }
+    }
+
+    /// This without what `hole` covers.
+    #[cfg(any(test, wolfos_desktop))]
+    fn without(self, hole: Self) -> [Self; 4] {
+        let hole = hole.intersect(self);
+        if hole.empty() {
+            let none = Self { x0: 0, y0: 0, x1: 0, y1: 0 };
+            return [self, none, none, none];
+        }
+        [
+            Self { y1: hole.y0, ..self }, Self { y0: hole.y1, ..self },
+            Self { x1: hole.x0, y0: hole.y0, y1: hole.y1, ..self }, Self { x0: hole.x1, y0: hole.y0, y1: hole.y1, ..self },
+        ]
+    }
+
     fn rect(self) -> Rect {
         Rect {
             x: self.x0 as u32,
@@ -180,27 +205,49 @@ impl Area {
     }
 }
 
+/// A window that moved with its pixels (ADR-0466): what shows at `from` now
+/// belongs `by` further on. Whoever can't move pixels paints it there.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slide {
+    pub from: Rect,
+    pub by: (i32, i32),
+}
+
+#[cfg(any(test, wolfos_desktop))]
+impl Slide {
+    /// Where it belongs, as far as that is on the screen.
+    pub fn to(&self, (width, height): (u32, u32)) -> Option<Rect> {
+        let screen = Area { x0: 0, y0: 0, x1: width.into(), y1: height.into() };
+        let to = Area::from(self.from).by((self.by.0.into(), self.by.1.into())).intersect(screen);
+        (!to.empty()).then(|| to.rect())
+    }
+}
+
 /// The parts of the screen that changed: a few areas, so that two small
-/// changes far apart don't repaint everything between them.
+/// changes far apart don't repaint everything between them. They are painted
+/// after `slide`, whose own pixels they need not cover.
 #[cfg(any(test, wolfos_desktop))]
 #[derive(Clone, Copy, Debug)]
 pub struct Changes {
     areas: [Rect; Changes::MOST],
     count: usize,
+    pub slide: Option<Slide>,
 }
 
 #[cfg(any(test, wolfos_desktop))]
 impl Changes {
     const MOST: usize = 8;
-    const NONE: Self = Self { areas: [Rect { x: 0, y: 0, width: 0, height: 0 }; Self::MOST], count: 0 };
+    const NONE: Self = Self { areas: [Rect { x: 0, y: 0, width: 0, height: 0 }; Self::MOST], count: 0, slide: None };
 
     pub fn iter(&self) -> impl Iterator<Item = Rect> + '_ {
         self.areas[..self.count].iter().copied()
     }
 
-    /// The smallest area around all of them.
-    pub fn bounds(&self) -> Option<Rect> {
-        self.iter().reduce(around)
+    /// The smallest area of the `width` by `height` screen around all of
+    /// them and what moved.
+    pub fn bounds(&self, screen: (u32, u32)) -> Option<Rect> {
+        self.iter().chain(self.slide.and_then(|slide| slide.to(screen))).reduce(around)
     }
 
     fn add(&mut self, mut new: Rect) {
@@ -254,6 +301,9 @@ pub struct Compositor<'a, const N: usize> {
     /// The same, in parts.
     #[cfg(any(test, wolfos_desktop))]
     changes: Changes,
+    /// Whose [`Slide`] is among them, and where that took it.
+    #[cfg(any(test, wolfos_desktop))]
+    sliding: Option<(u32, i32, i32)>,
     /// The window that receives keyboard input.
     focus: Option<u32>,
 }
@@ -273,6 +323,8 @@ impl<'a, const N: usize> Compositor<'a, N> {
             focus: None,
             #[cfg(any(test, wolfos_desktop))]
             changes: Changes::NONE,
+            #[cfg(any(test, wolfos_desktop))]
+            sliding: None,
             damage: Area {
                 x0: 0,
                 y0: 0,
@@ -476,6 +528,81 @@ impl<'a, const N: usize> Compositor<'a, N> {
         // from far off screen doesn't stretch the damage across it.
         self.damage(old);
         self.damage(new);
+        Ok(())
+    }
+
+    /// Move an opaque window by (`dx`, `dy`), and with it those of `within`
+    /// that lie inside it, straight above it. Their pixels go along: only
+    /// what that leaves behind, and what other windows hid or hide of them,
+    /// counts as changed, besides the [`Slide`].
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn slide(&mut self, id: u32, within: &[u32], (dx, dy): (i32, i32)) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let (screen, before) = (self.screen(), Area::of(self.window(index)));
+        let mut whole = !self.window(index).opaque;
+        for &id in core::iter::once(&id).chain(within) {
+            let window = self.window(self.find(id)?);
+            whole |= Area::of(window).intersect(before) != Area::of(window) || window.hidden;
+            let (Some(x), Some(y)) = (window.x.checked_add(dx), window.y.checked_add(dy)) else { return Err(Error::Position) };
+            check_position(x, y)?;
+        }
+        if (dx, dy) == (0, 0) {
+            return Ok(());
+        }
+        for &id in core::iter::once(&id).chain(within) {
+            let index = self.find(id)?;
+            let window = self.window_mut(index);
+            (window.x, window.y) = (window.x + dx, window.y + dy);
+        }
+        let (step, after) = ((i64::from(dx), i64::from(dy)), Area::of(self.window(index)));
+        // One window's pixels at a time: another's are painted after all.
+        let earlier = self.changes.slide.take();
+        let earlier_at = |slide: Slide| Area::from(slide.from).by((slide.by.0.into(), slide.by.1.into()));
+        let (from, by) = match earlier {
+            // The same window again before it was shown.
+            Some(slide) if self.sliding == Some((id, before.x0 as i32, before.y0 as i32)) => {
+                // What changed on a part that was off the screen meanwhile
+                // was not kept.
+                let at = earlier_at(slide);
+                whole |= at.intersect(screen) != at;
+                (Area::from(slide.from), (i64::from(slide.by.0) + step.0, i64::from(slide.by.1) + step.1))
+            }
+            other => {
+                if let Some(slide) = other {
+                    self.damage(earlier_at(slide));
+                }
+                (before.intersect(screen), step)
+            }
+        };
+        if whole || from.empty() || from.by(by).intersect(screen).empty() {
+            for &id in core::iter::once(&id).chain(within) {
+                let area = Area::of(self.window(self.find(id)?));
+                self.damage(area.by((-step.0, -step.1)));
+                self.damage(area);
+            }
+            return Ok(());
+        }
+        // What changed inside it goes along too.
+        let changed = self.changes;
+        for area in changed.iter() {
+            self.damage(Area::from(area).intersect(before).by(step));
+        }
+        let to = from.by(by);
+        for part in before.without(after).into_iter().chain(after.without(to.intersect(screen))) {
+            self.damage(part);
+        }
+        for n in index + 1..self.count {
+            let window = self.window(n);
+            if window.hidden || within.contains(&window.id) {
+                continue;
+            }
+            let over = Area::of(window);
+            self.damage(over.intersect(from).by(by));
+            self.damage(over.intersect(after));
+        }
+        self.sliding = Some((id, after.x0 as i32, after.y0 as i32));
+        self.changes.slide = Some(Slide { from: from.rect(), by: (by.0 as i32, by.1 as i32) });
+        self.damage = self.damage.union(to.intersect(screen));
         Ok(())
     }
 
@@ -1238,6 +1365,82 @@ mod tests {
             over(low[12 * 20 + 15], over(high[2 * 20 + 5], BG))
         );
         assert_eq!(c.order().collect::<Vec<_>>(), [2, 1]);
+    }
+
+    /// The whole screen drawn anew.
+    fn fresh(c: &Compositor<'_, 6>) -> Vec<u32> {
+        let mut fresh = Compositor::<6>::new(W, H, BG).unwrap();
+        for index in 0..c.count {
+            let w = c.window(index);
+            if !w.hidden {
+                fresh.add(w.id, w.x, w.y, w.width, w.height, w.pixels.get(), w.opaque).unwrap();
+            }
+        }
+        let mut whole = vec![0u32; (W * H) as usize];
+        compose_into(&mut fresh, &mut whole);
+        whole
+    }
+
+    #[test]
+    fn moving_a_windows_pixels_and_repainting_the_rest_matches_repainting_everything() {
+        let images: Vec<(Vec<u32>, u32, u32)> = (0..6)
+            .map(|i| {
+                let (w, h) = (24 + 3 * i as u32, 30 - 2 * i as u32);
+                (image(100 + i, (w * h) as usize, true), w, h)
+            })
+            .collect();
+        let other = image(9, 24 * 30, true);
+        let mut rng = Rng(0x51de_0001);
+        let (mut slides, mut spared) = (0, 0u64);
+        for _ in 0..400 {
+            let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+            for id in 1..=4 {
+                let (pixels, w, h) = &images[id];
+                c.add(id as u32, rng.range(-10, W as i32), rng.range(-10, H as i32), *w, *h, pixels, true).unwrap();
+            }
+            // Two windows inside the first, as an application's in its frame.
+            let (x, y, ..) = c.bounds(1).unwrap();
+            c.raise(1).unwrap();
+            c.add(5, x + 2, y + 3, 10, 12, &other, true).unwrap();
+            let mut shown = fresh(&c);
+            c.take_changes();
+            for _ in 0..12 {
+                for _ in 0..rng.range(1, 4) {
+                    let id = rng.range(1, 4) as u32;
+                    let by = (rng.range(-9, 9), rng.range(-9, 9));
+                    let within: &[u32] = if id == 1 { &[5] } else { &[] };
+                    let _ = match rng.range(0, 9) {
+                        0 => c.move_to(id, rng.range(-20, W as i32), rng.range(-20, H as i32)),
+                        1 => c.raise(id).and_then(|()| if id == 1 { c.raise(5) } else { Ok(()) }),
+                        2 => c.set_hidden(id, rng.range(0, 1) == 0),
+                        _ => c.slide(id, within, by),
+                    };
+                }
+                let changes = c.take_changes();
+                if let Some(Slide { from, by }) = changes.slide {
+                    slides += 1;
+                    spared += u64::from(from.width) * u64::from(from.height);
+                    let was = shown.clone();
+                    for y in from.y..from.y + from.height {
+                        for x in from.x..from.x + from.width {
+                            let (tx, ty) = (x as i32 + by.0, y as i32 + by.1);
+                            if (0..W as i32).contains(&tx) && (0..H as i32).contains(&ty) {
+                                shown[(ty as u32 * W + tx as u32) as usize] = was[(y * W + x) as usize];
+                            }
+                        }
+                    }
+                }
+                let whole = fresh(&c);
+                for area in changes.iter() {
+                    for y in area.y..area.y + area.height {
+                        let row = (y * W + area.x) as usize..(y * W + area.x + area.width) as usize;
+                        shown[row.clone()].copy_from_slice(&whole[row]);
+                    }
+                }
+                assert!(shown == whole);
+            }
+        }
+        assert!(slides > 1000 && spared > 100_000, "{slides} {spared}");
     }
 
     #[test]
