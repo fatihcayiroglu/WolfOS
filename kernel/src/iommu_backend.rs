@@ -2011,13 +2011,13 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
 mod vtd_ir_runtime;
 // The kernel smokes reach the runtime through these re-exports; the host
 // checks use the module itself.
-#[cfg(any(feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", vtd_driver_proof)))]
 pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
 #[cfg(feature = "qemu-iommu-smoke")]
 pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte};
-#[cfg(any(feature = "qemu-iommu-smoke", protected_desktop))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", protected_desktop)))]
 pub use vtd_ir_runtime::attach_vtd_domain_queued;
-#[cfg(any(feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", vtd_driver_proof)))]
 pub use vtd_ir_runtime::VTD_IR_TABLE_ENTRIES;
 #[cfg(test)]
 pub use vtd_ir_runtime::OsRemappedInterrupts;

@@ -27,6 +27,7 @@ use wolfos_model::display_features::Features;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::device_manager::{At, Dma, parse_at};
 use wolfos_model::device_profile::{Profile, Seen};
+use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
@@ -52,7 +53,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"screenshot", b"sound", b"devices", b"sensors", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -381,6 +382,57 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
 fn percent(text: &[u8], sizes: &[u16]) -> Option<u16> {
     let text = core::str::from_utf8(text.strip_suffix(b"%").unwrap_or(text)).ok()?;
     sizes.iter().copied().find(|size| text.parse() == Ok(*size))
+}
+
+/// What the sensors say, a line each and in at most 33 columns; false if
+/// there are none (ADR-0478).
+#[inline(never)]
+pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> bool {
+    let mut any = false;
+    let mut line = |text: core::fmt::Arguments<'_>| {
+        put(text);
+        any = true;
+    };
+    for (n, battery) in readings.batteries.iter().enumerate() {
+        let Some(battery) = battery else { continue };
+        let flow = match battery.flow {
+            Flow::Idle => "not in use",
+            Flow::Charging => "charging",
+            Flow::Discharging => "in use",
+        };
+        match battery.percent() {
+            Some(percent) => line(format_args!("Battery {}   {percent}%, {flow}", n + 1)),
+            None => line(format_args!("Battery {}   level not known", n + 1)),
+        }
+        if let Some(minutes) = battery.minutes() {
+            line(format_args!("  {}:{:02} h until {}", minutes / 60, minutes % 60, if battery.flow == Flow::Charging { "full" } else { "empty" }));
+        }
+        match (battery.health(), battery.cycles) {
+            (Some(health), Some(cycles)) => line(format_args!("  health {health}%, {cycles} cycles")),
+            (Some(health), None) => line(format_args!("  health {health}%")),
+            (None, Some(cycles)) => line(format_args!("  {cycles} cycles")),
+            (None, None) => {}
+        }
+    }
+    if let Some(adapter) = readings.adapter {
+        line(format_args!("Charger     {}", if adapter { "connected" } else { "not connected" }));
+    }
+    if let Some(open) = readings.lid_open {
+        line(format_args!("Lid         {}", if open { "open" } else { "closed" }));
+    }
+    for zone in readings.zones.iter().flatten() {
+        let name = core::str::from_utf8(&zone.name).unwrap_or("zone").trim_end_matches('_');
+        let (sign, tenths) = (if zone.now < 0 { "-" } else { "" }, zone.now.unsigned_abs());
+        line(format_args!("Heat {name:<6} {sign}{}.{} C", tenths / 10, tenths % 10));
+    }
+    for (n, fan) in readings.fans.iter().enumerate() {
+        match fan {
+            Some(Fan { speed: Some(speed), .. }) => line(format_args!("Fan {}       {speed} turns a minute", n + 1)),
+            Some(Fan { running: Some(running), .. }) => line(format_args!("Fan {}       {}", n + 1, if *running { "on" } else { "off" })),
+            _ => {}
+        }
+    }
+    any
 }
 
 /// `device`: what kind of machine this is, and why (ADR-0469); `device
@@ -729,6 +781,10 @@ pub trait Processes {
     /// given.
     fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         0
+    }
+    /// What the machine says of its power and temperature (ADR-0478).
+    fn sensors(&mut self) -> Readings {
+        Readings::default()
     }
     /// Switch a device off that nothing uses, or reset it first (ADR-0470).
     fn stop_device(&mut self, _at: At, _reset: bool) -> Result<(), &'static str> {
@@ -1814,6 +1870,14 @@ impl Shell {
                     }
                 } else {
                     reply.put(b"mic allow PID | mic deny PID (verified built-in only)\r\n");
+                }
+                return true;
+            }
+            b"sensors" => {
+                reply.ran = Some("sensors");
+                let any = sensor_lines(&procs.sensors(), &mut |text| reply.line(text));
+                if !any {
+                    reply.put(b"this machine tells of no battery, temperature or fan\r\n");
                 }
                 return true;
             }
@@ -2952,7 +3016,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4162,7 +4226,7 @@ mod tests {
     #[test]
     fn sound_lists_streams_and_changes_one_program_only() {
         #[derive(Default)]
-        struct Loud { devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)>, stopped: Vec<(At, bool)> }
+        struct Loud { readings: Readings, devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)>, stopped: Vec<(At, bool)> }
         impl Processes for Loud {
             fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
             fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
@@ -4173,6 +4237,9 @@ mod tests {
             fn microphone(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
                 self.mic.push((pid, allow));
                 Ok(())
+            }
+            fn sensors(&mut self) -> Readings {
+                self.readings
             }
             fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
                 for n in 0..self.devices {
@@ -4225,6 +4292,22 @@ mod tests {
         run("mic deny 3", &mut procs);
         assert_eq!(procs.mic, [(3, true), (3, false)]);
         assert!(run("devices", &mut procs).contains("no devices here\r\n"));
+        assert!(run("sensors", &mut procs).contains("this machine tells of no battery, temperature or fan\r\n"));
+        let battery = wolfos_model::power_sensors::Battery {
+            design: Some(50000), full: Some(40000), cycles: Some(310), flow: Flow::Discharging, rate: Some(10000), remaining: Some(22800),
+            ..Default::default()
+        };
+        procs.readings.batteries = [Some(battery), Some(Default::default())];
+        (procs.readings.adapter, procs.readings.lid_open) = (Some(false), Some(true));
+        procs.readings.zones[0] = Some(wolfos_model::power_sensors::Zone { name: *b"THM_", now: 415, passive: None, critical: None });
+        procs.readings.zones[1] = Some(wolfos_model::power_sensors::Zone { name: *b"THM1", now: -5, passive: None, critical: None });
+        procs.readings.fans = [Some(Fan { speed: Some(2300), running: Some(true) }), Some(Fan { speed: None, running: Some(false) }), Some(Fan::default()), None];
+        let said = run("sensors", &mut procs);
+        assert!(said.contains(
+            "Battery 1   57%, in use\r\n  2:16 h until empty\r\n  health 80%, 310 cycles\r\nBattery 2   level not known\r\n\
+             Charger     not connected\r\nLid         open\r\nHeat THM    41.5 C\r\nHeat THM1   -0.5 C\r\n\
+             Fan 1       2300 turns a minute\r\nFan 2       off\r\n"
+        ), "{said}");
         procs.devices = 14;
         let first = run("devices", &mut procs);
         assert!(first.contains("\r\n00:0b.0 8086:10d3 Ethernet                  82574L, held\r\nmore: devices 2\r\n"), "{first}");

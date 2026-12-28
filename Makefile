@@ -543,6 +543,13 @@ desktop-touchpad-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_touchpad_smoke.py
 	python3 scripts/qemu_desktop_touchpad_smoke.py $(OUT)/wolfos-normal.iso
 
+# Battery, charger, lid, temperature, fan and power button (ADR-0478).
+.PHONY: desktop-sensors-smoke
+desktop-sensors-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_sensors_smoke.py
+	python3 scripts/qemu_desktop_sensors_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: desktop-usb-smoke
 desktop-usb-smoke:
 	$(MAKE) iso FLAVOR=normal

@@ -142,6 +142,9 @@ pub struct Fadt {
     /// PM1a and PM1b control blocks as I/O ports; PM1b is optional.
     pub pm1a_cnt: u16,
     pub pm1b_cnt: Option<u16>,
+    /// The PM1a and PM1b event blocks, and how long each is.
+    #[cfg(any(test, wolfos_desktop))]
+    pub pm1_events: (Option<u16>, Option<u16>, u8),
     pub smi_cmd: u32,
     pub acpi_enable: u8,
     pub flags: u32,
@@ -213,6 +216,13 @@ pub fn parse_fadt(table: &[u8]) -> Result<Fadt, PowerError> {
         power_profile: table[POWER_PROFILE],
         pm1a_cnt,
         pm1b_cnt,
+        // One that can't be used takes only the power button away.
+        #[cfg(any(test, wolfos_desktop))]
+        pm1_events: (
+            pm1_block(table, PM1A_EVT_BLK, X_PM1A_EVT_BLK).ok().flatten(),
+            pm1_block(table, PM1B_EVT_BLK, X_PM1B_EVT_BLK).ok().flatten(),
+            table[PM1_EVT_LEN],
+        ),
         smi_cmd: u32_at(table, SMI_CMD).unwrap(),
         acpi_enable: table[ACPI_ENABLE],
         flags,
@@ -230,6 +240,14 @@ impl Fadt {
     #[cfg(any(test, wolfos_desktop))]
     pub fn i8042(&self) -> Option<bool> {
         self.boot_arch.map(|flags| flags & BOOT_ARCH_8042 != 0)
+    }
+
+    /// The fixed power button, if the machine has one.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn power_button(&self) -> Option<Button> {
+        let (Some(status), _, length @ 4..) = self.pm1_events else { return None };
+        let enable = status.checked_add(u16::from(length / 2))?;
+        (self.flags & PWR_BUTTON == 0).then_some(Button { status, enable })
     }
 
     /// Where and what to write to reset the machine.
@@ -431,12 +449,34 @@ pub fn find_s3(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
 /// FADT fields only the suspend stage reads (ACPI 6.5 table 5.9).
 #[cfg(any(test, feature = "acpi-s3-smoke"))]
 const FIRMWARE_CTRL: usize = 36;
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", wolfos_desktop))]
 const PM1A_EVT_BLK: usize = 56;
+#[cfg(any(test, wolfos_desktop))]
+const PM1B_EVT_BLK: usize = 60;
+#[cfg(any(test, wolfos_desktop))]
+const PM1_EVT_LEN: usize = 88;
 #[cfg(any(test, feature = "acpi-s3-smoke"))]
 const X_FIRMWARE_CTRL: usize = 132;
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", wolfos_desktop))]
 const X_PM1A_EVT_BLK: usize = 148;
+#[cfg(any(test, wolfos_desktop))]
+const X_PM1B_EVT_BLK: usize = 160;
+/// FADT flag: the power button is a device of the tables, not a fixed one.
+#[cfg(any(test, wolfos_desktop))]
+const PWR_BUTTON: u32 = 1 << 4;
+
+/// The fixed power button: a bit of the PM1a event block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, wolfos_desktop))]
+pub struct Button {
+    pub status: u16,
+    pub enable: u16,
+}
+
+#[cfg(any(test, wolfos_desktop))]
+impl Button {
+    pub const BIT: u16 = 1 << 8;
+}
 
 /// PM1 status register: the machine woke from a sleep state.
 #[cfg(any(test, feature = "acpi-s3-smoke"))]
@@ -833,6 +873,27 @@ mod tests {
         assert_eq!(parse_sleep_fadt(&t), Err(PowerError::UnsupportedPm1));
         assert_eq!(parse_sleep_fadt(&t[..100]), Err(PowerError::TooShort));
         assert_eq!(parse_sleep_fadt(b"APIC"), Err(PowerError::NotFadt));
+    }
+
+    #[test]
+    fn the_power_button_is_a_bit_of_the_event_block() {
+        let mut t = qemu_fadt();
+        t[PM1A_EVT_BLK..PM1A_EVT_BLK + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_fadt(&t).unwrap().power_button(), None);
+        t[PM1A_EVT_BLK..PM1A_EVT_BLK + 4].copy_from_slice(&0x600u32.to_le_bytes());
+        t[PM1_EVT_LEN] = 4;
+        t[FLAGS] &= !(PWR_BUTTON as u8);
+        assert_eq!(parse_fadt(&t).unwrap().power_button(), Some(Button { status: 0x600, enable: 0x602 }));
+        t[PM1_EVT_LEN] = 2;
+        assert_eq!(parse_fadt(&t).unwrap().power_button(), None);
+        t[PM1_EVT_LEN] = 4;
+        // A device of the tables instead.
+        t[FLAGS] |= PWR_BUTTON as u8;
+        assert_eq!(parse_fadt(&t).unwrap().power_button(), None);
+        // A block that is no port costs the button, not the machine's power.
+        t[FLAGS] &= !(PWR_BUTTON as u8);
+        t[X_PM1A_EVT_BLK..X_PM1A_EVT_BLK + 12].copy_from_slice(&gas(SPACE_MEMORY, 32, 0x608));
+        assert_eq!(parse_fadt(&t).unwrap().power_button(), None);
     }
 
     #[test]

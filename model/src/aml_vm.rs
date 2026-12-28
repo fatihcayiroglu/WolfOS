@@ -772,7 +772,7 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
             0x0e => b"bbbbbbbb",
             0x0d => b"s",
             0x06 => b"nn",
-            0x08 => b"nt",
+            0x08 => b"nd",
             0x15 => b"nbb",
             0x10..=0x14 | 0xa0..=0xa2 | 0x5b81..=0x5b87 => b"p",
             0x71 | 0x75 | 0x76 | 0x83 | 0x87 | 0x8e | 0x92 | 0xa4 | 0x5b21 | 0x5b22 | 0x5b24 | 0x5b26 | 0x5b27 | 0x5b2a => b"t",
@@ -796,6 +796,8 @@ impl<'t, const NODES: usize, const BYTES: usize, const CELLS: usize> Vm<'t, NODE
                 b'b' => drop(self.byte(at)?),
                 b'n' => drop(self.path(at)?),
                 b'p' => drop(self.inside(at)?),
+                // What a name is given: another name there takes nothing.
+                b'd' if is_name_start(self.peek(at)?) => drop(self.path(at)?),
                 b's' => while self.byte(at)? != 0 {},
                 _ => self.pass(at, nested + 1)?,
             }
@@ -2099,4 +2101,221 @@ pub const fn eisa_id(id: &[u8; 7]) -> u32 {
     let letters = ((id[0] - 0x40) as u32) << 10 | ((id[1] - 0x40) as u32) << 5 | (id[2] - 0x40) as u32;
     let number = digit(id[3]) << 12 | digit(id[4]) << 8 | digit(id[5]) << 4 | digit(id[6]);
     (letters << 16 | number).swap_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{boxed::Box, format, string::String, vec, vec::Vec};
+
+    type Small = Vm<'static, 512, 16384, 512>;
+
+    fn leak(bytes: Vec<u8>) -> &'static [u8] {
+        Box::leak(bytes.into_boxed_slice())
+    }
+
+    fn from_hex(text: &str) -> &'static [u8] {
+        let digits: Vec<u8> = text.chars().filter_map(|c| c.to_digit(16)).map(|digit| digit as u8).collect();
+        leak(digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect())
+    }
+
+    /// A page of memory, and a clock that goes on by itself.
+    struct Machine {
+        memory: [u8; 0x1000],
+        time: u64,
+        waited: u64,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            Self { memory: [0; 0x1000], time: 0, waited: 0 }
+        }
+    }
+
+    impl Host for Machine {
+        fn read(&mut self, space: Space, at: u64, bytes: u8) -> Done<u64> {
+            let Space::Memory = space else { return Err(Error::Denied) };
+            let at = usize::try_from(at).ok().and_then(|at| at.checked_sub(0x1_0000)).ok_or(Error::Denied)?;
+            let mut value = [0; 8];
+            value[..bytes.into()].copy_from_slice(self.memory.get(at..at + usize::from(bytes)).ok_or(Error::Denied)?);
+            Ok(u64::from_le_bytes(value))
+        }
+        fn write(&mut self, space: Space, at: u64, bytes: u8, value: u64) -> Done<()> {
+            self.read(space, at, bytes)?;
+            let at = at as usize - 0x1_0000;
+            self.memory[at..at + usize::from(bytes)].copy_from_slice(&value.to_le_bytes()[..bytes.into()]);
+            Ok(())
+        }
+        fn wait(&mut self, microseconds: u64) {
+            self.waited += microseconds;
+        }
+        fn clock(&mut self) -> u64 {
+            self.time += 10;
+            self.time
+        }
+    }
+
+    fn started(code: &'static [u8], host: &mut Machine) -> Box<Small> {
+        let mut vm: Box<Small> = Box::new(Small::EMPTY);
+        vm.start(2).unwrap();
+        vm.load(host, code).unwrap();
+        vm
+    }
+
+    /// A value as `operators.expected` has it.
+    fn shown(vm: &mut Small, host: &mut Machine, value: Value) -> String {
+        match value {
+            Value::Int(number) => format!("{number:016X}"),
+            Value::Str(_) => format!("\"{}\"", String::from_utf8_lossy(vm.text(value).unwrap())),
+            Value::Buf(_) => vm.text(value).unwrap().iter().fold(String::from("BUF"), |all, byte| format!("{all} {byte:02X}")),
+            Value::Pkg(_) => {
+                let count = vm.elements(value).unwrap();
+                (0..count).fold(format!("pkg {count}"), |all, n| {
+                    let element = vm.element(host, value, n).unwrap();
+                    format!("{all} {}", shown(vm, host, element))
+                })
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn operators() -> (Box<Small>, Machine) {
+        let mut host = Machine::new();
+        let vm = started(&from_hex(include_str!("../../scripts/acpi/operators.aml.hex"))[36..], &mut host);
+        assert_eq!((vm.loaded().left_out, vm.loaded().first), (0, None));
+        (vm, host)
+    }
+
+    /// Each method on a machine that ran no other, as ACPICA was asked.
+    #[test]
+    fn it_computes_what_acpicas_own_interpreter_does() {
+        let mut count = 0;
+        for line in include_str!("../../scripts/acpi/operators.expected").lines() {
+            let (name, expected) = line.split_once(' ').unwrap();
+            let (mut vm, mut host) = operators();
+            let value = vm.evaluate(&mut host, ROOT, name.as_bytes().try_into().unwrap(), &[]).unwrap_or_else(|why| panic!("{name}: {why:?}"));
+            assert_eq!(shown(&mut vm, &mut host, value), expected, "{name}");
+            count += 1;
+        }
+        assert_eq!(count, 63);
+    }
+
+    /// Where the two differ, and why.
+    #[test]
+    fn where_acpica_does_otherwise() {
+        for (name, expected) in [
+            // It puts the reference itself into the package, which then
+            // holds itself.
+            (b"TA48", "pkg 3 0000000000000001 0000000000000002 0000000000000001"),
+            // It leaves the end tag's checksum out; both forms are valid.
+            (b"TA54", "BUF 22 20 00 47 01 62 00 62 00 00 01 79 38"),
+            // It writes 0x before each byte since 2021.
+            (b"TA63", "\"n01 AB\""),
+            // It takes no expressions in a package.
+            (b"TA66", "pkg 3 000000000000002A 0000000000000000 \"0\""),
+        ] {
+            let (mut vm, mut host) = operators();
+            let value = vm.evaluate(&mut host, ROOT, name, &[]).unwrap();
+            assert_eq!(shown(&mut vm, &mut host, value), expected);
+        }
+    }
+
+    /// Nothing is left behind however often something is asked.
+    #[test]
+    fn asking_again_and_again_takes_no_room() {
+        let (mut vm, mut host) = operators();
+        for name in [b"TA07", b"TA09", b"TA35", b"TA48", b"TA45"] {
+            let mut before = None;
+            for round in 0..200 {
+                vm.evaluate(&mut host, ROOT, name, &[]).unwrap();
+                if round == 10 {
+                    before = Some((vm.bytes_low, vm.cells_low, vm.node_count));
+                }
+            }
+            assert_eq!(before, Some((vm.bytes_low, vm.cells_low, vm.node_count)), "{}", String::from_utf8_lossy(name));
+        }
+    }
+
+    /// `Method (NAME) { body }`
+    fn method(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut code = vec![0x14, 0x40 | (body.len() + 7) as u8 & 0xf, ((body.len() + 7) >> 4) as u8];
+        code.extend(name);
+        code.push(0);
+        code.extend(body);
+        code
+    }
+
+    #[test]
+    fn a_program_that_never_ends_is_stopped() {
+        // While (One) {}, and one that calls itself, and one that sleeps.
+        let mut code = method(b"LOOP", &[0xa2, 0x03, 0x01, 0xa3]);
+        code.extend(method(b"SELF", b"SELF"));
+        code.extend(method(b"SLOW", &[0xa2, 0x07, 0x01, 0x5b, 0x22, 0x0b, 0x00, 0x04]));
+        code.extend(method(b"FINE", &[0xa4, 0x0a, 0x2a]));
+        let mut host = Machine::new();
+        let mut vm = started(leak(code), &mut host);
+        assert_eq!(vm.evaluate(&mut host, ROOT, b"LOOP", &[]), Err(Error::Endless));
+        assert_eq!(vm.evaluate(&mut host, ROOT, b"SELF", &[]), Err(Error::Depth));
+        host.waited = 0;
+        assert!(vm.evaluate(&mut host, ROOT, b"SLOW", &[]).is_err());
+        assert!(host.waited <= PATIENCE, "{}", host.waited);
+        assert_eq!(vm.number(&mut host, ROOT, b"FINE", &[]), Ok(42));
+    }
+
+    #[test]
+    fn what_the_host_refuses_ends_the_program_only() {
+        // OperationRegion (OUTS, SystemMemory, 0x100, 4), Field { FLD, 8 }.
+        let mut code = b"\x5b\x80OUTS\x00\x0b\x00\x01\x0a\x04\x5b\x81\x0bOUTS\x01FLD_\x08".to_vec();
+        code.extend(method(b"READ", b"\xa4FLD_"));
+        code.extend(method(b"FINE", &[0xa4, 0x0a, 0x2a]));
+        let mut host = Machine::new();
+        let mut vm = started(leak(code), &mut host);
+        assert_eq!(vm.loaded().left_out, 0);
+        assert_eq!(vm.evaluate(&mut host, ROOT, b"READ", &[]), Err(Error::Denied));
+        assert_eq!(vm.number(&mut host, ROOT, b"FINE", &[]), Ok(42));
+    }
+
+    /// A definition with an error costs itself, not those after it.
+    #[test]
+    fn a_table_is_read_past_an_error() {
+        let mut code = b"\x08GOOD\x01\x08BAD_NONE\x08MORE\x0a\x07".to_vec();
+        code.extend(method(b"FINE", b"\xa4MORE"));
+        let mut host = Machine::new();
+        let mut vm = started(leak(code), &mut host);
+        assert_eq!(vm.loaded().left_out, 1);
+        assert_eq!(vm.number(&mut host, ROOT, b"FINE", &[]), Ok(7));
+    }
+
+    /// Whatever stands in a table, and whoever asks for whatever name in it:
+    /// it ends, and the interpreter can be asked again.
+    #[test]
+    fn damaged_tables_do_no_harm() {
+        let whole = &from_hex(include_str!("../../scripts/acpi/operators.aml.hex"))[36..];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for round in 0..400 {
+            let mut code = whole.to_vec();
+            for _ in 0..1 + round % 5 {
+                let at = random() % code.len();
+                code[at] = random() as u8;
+            }
+            if round % 7 == 0 {
+                code.truncate(random() % code.len());
+            }
+            let mut host = Machine::new();
+            let mut vm = started(leak(code), &mut host);
+            let ids: Vec<Id> = vm.ids().collect();
+            for id in ids {
+                let (name, of) = (vm.name(id), vm.parent(id));
+                if vm.evaluate(&mut host, of, &name, &[1, 2]).is_ok_and(|value| vm.elements(value).is_some()) {
+                    let _ = vm.element(&mut host, vm.result, 0);
+                }
+            }
+        }
+    }
 }

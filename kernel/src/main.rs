@@ -1115,6 +1115,8 @@ mod pci_osc;
 mod acpi_pm_timer;
 mod acpi_walk;
 #[cfg(wolfos_desktop)]
+mod acpi_sensors;
+#[cfg(wolfos_desktop)]
 mod device_watch;
 #[cfg(wolfos_desktop)]
 mod machine_profile;
@@ -2516,6 +2518,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             cpus: mp.cpus().len(),
             pci: pci_summary,
             power,
+            acpi: acpi_info,
             hhdm: hhdm.offset,
             medium: start_medium::find(),
             fonts: start_medium::fonts(),

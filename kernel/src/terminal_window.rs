@@ -737,7 +737,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Changes, Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, App, CORES, CoreState, CoreTicks, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
+    use super::desktop_shell::{Action, App, CORES, CoreState, CoreTicks, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell, sensor_lines};
     use super::gfx_raster::Rect;
     use core::cell::RefCell;
     use wolfos_model::paint::{Covers, Glyphs, Map, Painter, detailed};
@@ -749,6 +749,7 @@ pub mod desk {
     use super::wolf_files::{self, Files};
     use super::wolf_settings::{self, Change, NetNow, Settings};
     use wolfos_model::net_policy::{self, Name, Policy};
+    use wolfos_model::power_sensors::Flow;
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
     use super::{Keymap, encode};
@@ -938,7 +939,7 @@ pub mod desk {
     const LEFT: u16 = 0x50;
     const RIGHT: u16 = 0x4f;
     /// WolfMonitor's pages.
-    const MONITOR_PAGES: u8 = 4;
+    const MONITOR_PAGES: u8 = 5;
     /// Status bar and frames sit this far below the top and apart.
     /// The status bar fills the first screen's top edge, as tall as its two
     /// rows and a margin above and below; the work area begins under it.
@@ -1305,6 +1306,8 @@ pub mod desk {
         /// WolfMonitor's page (ADR-0366): the machine, its processors, or
         /// where each program runs. Left and Right turn them.
         monitor_page: u8,
+        /// The batteries' charge as the status bar shows it.
+        charge: Option<(u8, Flow)>,
         /// CPU use per process: the ticks each had at the last sample,
         /// the tick that sample was taken at, and the share each used
         /// since the one before, in percent.
@@ -1832,6 +1835,7 @@ pub mod desk {
                 ended: 0,
                 selected: 0,
                 monitor_page: 0,
+                charge: None,
                 cpu: CpuSample::new(),
                 cores: CoreSample::new(),
                 now: 0,
@@ -2318,7 +2322,9 @@ pub mod desk {
         /// each minute.
         pub fn tell_time(&mut self, unix: Option<u64>) -> Result<(), DeskError> {
             self.facts.unix = unix;
-            if self.minute != self.this_minute() {
+            let charge = self.procs.as_deref_mut().and_then(|procs| procs.sensors().charge()).map(|charge| (charge.percent, charge.flow));
+            if self.minute != self.this_minute() || self.charge != charge {
+                self.charge = charge;
                 self.show_status()?;
             }
             Ok(())
@@ -5102,6 +5108,11 @@ pub mod desk {
                 line.put(b"  ");
                 line.put(&text[11..]);
             }
+            if let Some((percent, flow)) = self.charge {
+                line.put(b"  battery ");
+                line.number(percent.into());
+                line.put(if flow == Flow::Charging { b"% charging" } else { b"%" });
+            }
             let trying = self.trying().map(|(screen, size)| {
                 let left = self.trying.as_mut().map_or(0, |trying| {
                     trying.left = trying.trial.left(self.now).unwrap_or(0);
@@ -5144,6 +5155,7 @@ pub mod desk {
                 1 => return self.show_processors(),
                 2 => return self.show_placement(),
                 3 => return self.show_devices(),
+                4 => return self.show_sensors(),
                 _ => {}
             }
             let facts = self.facts;
@@ -5422,6 +5434,29 @@ pub mod desk {
                 text.put(b"\r\n and ");
                 text.number((found - SHOWN) as u64);
                 text.put(b" more");
+            }
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// WolfMonitor's sensors: power and temperature (ADR-0478).
+        #[inline(never)]
+        fn show_sensors(&mut self) -> Result<(), DeskError> {
+            let mut text = Line::<768>::new();
+            text.put(b"\x1b[?25l\x1b[H\x1b[2J");
+            let readings = self.procs.as_deref_mut().map(|procs| procs.sensors()).unwrap_or_default();
+            // One more would scroll the first away.
+            let mut left = MONITOR_ROWS;
+            let any = sensor_lines(&readings, &mut |line| {
+                if left == 0 {
+                    return;
+                }
+                text.put(if left == MONITOR_ROWS { b" " } else { b"\r\n " });
+                let _ = core::fmt::write(&mut text, line);
+                left -= 1;
+            });
+            if !any {
+                text.put(b" No battery, temperature or fan");
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -5760,6 +5795,13 @@ pub mod desk {
     struct Line<const N: usize> {
         bytes: [u8; N],
         len: usize,
+    }
+
+    impl<const N: usize> core::fmt::Write for Line<N> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            self.put(text.as_bytes());
+            Ok(())
+        }
     }
 
     impl<const N: usize> Line<N> {
@@ -7874,6 +7916,12 @@ pub mod desk {
             answer(&mut desk, ENTER_KEY, &mut b.screen);
             let on = desk.screen_view(0).unwrap();
             assert_eq!((on.view.logical_size(), on.turn, on.top), ((720, 1280), Turn::Quarter, 600));
+            // A tablet's places are the glass's, however it is turned.
+            for (at, wanted) in [((0, 0), (0, 1879)), ((32767, 0), (0, 600)), ((0, 32767), (719, 1879)), ((16384, 16384), (360, 1239))] {
+                desk.pointer_at_glass(at, 0, &mut held, &mut b.screen).unwrap();
+                assert_eq!(desk.pointer_at(), wanted, "{at:?}");
+            }
+            assert_eq!(desk.pointer_at_glass((16384, 16384), 0, &mut held, &mut b.screen).unwrap(), None, "it is there already");
             // Both show the same: the primary's desktop, whole, on the other.
             say(&mut desk, b"screens second mirror\r", &mut b.screen);
             answer(&mut desk, ENTER_KEY, &mut b.screen);
@@ -9421,6 +9469,11 @@ pub mod desk {
         struct Reported(Shared, usize);
 
         impl Processes for Reported {
+            fn sensors(&mut self) -> wolfos_model::power_sensors::Readings {
+                use wolfos_model::power_sensors::{Battery, Readings};
+                let battery = Battery { full: Some(100), remaining: Some(self.1 as u32), flow: Flow::Charging, ..Battery::default() };
+                Readings { batteries: [Some(battery), None], adapter: Some(true), ..Readings::default() }
+            }
             fn devices(&mut self, each: &mut dyn FnMut(&super::super::desktop_shell::DeviceInfo)) -> usize {
                 for n in 0..16 {
                     let (kind, word, dma) = if n % 2 == 0 { ("Ethernet", "none", Dma::On) } else { ("wireless or other network", "in use", Dma::Isolated) };
@@ -9503,9 +9556,16 @@ pub mod desk {
             assert_eq!(page[..5], [" Desktop", " DEVICE             USE     DMA", " Ethernet           none    ON", " Ethernet           none    ON", " wireless or other  in use  walled"]);
             assert_eq!(page[16], " and 1 more");
             desk.monitor_key(RIGHT).unwrap();
+            let page: Vec<String> = (0..3).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
+            assert_eq!(page, [" Battery 1   4%, charging", " Charger     connected", ""]);
+            desk.tell_time(None).unwrap();
+            let status = String::from_utf8_lossy(&desk.status().row_text(0)).to_string();
+            assert!(status.contains("  battery 4% charging"), "{status}");
+            desk.monitor_key(RIGHT).unwrap();
             assert!(mon_row(&desk, 0).starts_with(" CPUs"));
-            desk.monitor_key(LEFT).unwrap();
-            desk.monitor_key(LEFT).unwrap();
+            for _ in 0..3 {
+                desk.monitor_key(LEFT).unwrap();
+            }
             assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
         }
 

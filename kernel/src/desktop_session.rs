@@ -63,6 +63,8 @@ pub struct Boot {
     pub power: Option<acpi_walk::PowerPlan>,
     /// What kind of machine it is (ADR-0469).
     pub device: wolfos_model::device_profile::Seen,
+    /// Where the firmware's tables are.
+    pub acpi: crate::acpi_layout::RsdpInfo,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
     /// The fonts file the start-up medium brings (ADR-0449).
@@ -661,6 +663,9 @@ impl Processes for KernelProcs<'_, '_> {
                 if policy.off { "off" } else { "on" }, policy.apps().count(), policy.rules().count(), u8::from(!policy.damaged),
             ));
         }
+    }
+    fn sensors(&mut self) -> wolfos_model::power_sensors::Readings {
+        crate::acpi_sensors::readings()
     }
     fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         let ledger = crate::device_watch::ledger();
@@ -1341,6 +1346,15 @@ fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut De
     });
 }
 
+/// Ask for the machine's power and temperature, if it is time (ADR-0478).
+/// True once its power button was pressed.
+#[inline(never)]
+fn watch_power(now: u64, desk: &mut Desk<'_>) -> bool {
+    crate::acpi_sensors::step(now, &mut |text| if let Err(error) = desk.notify(Text::<80>::of(text).as_str().as_bytes()) {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=power reason={error}\n"));
+    })
+}
+
 /// Why the desktop can't be shown; the boot then halts as it always did.
 fn unavailable(reason: &str) -> ! {
     serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={reason}\n"));
@@ -1961,6 +1975,7 @@ fn desktop(
     // And when it next looks at the clock chip, which counts better.
     let mut look = CLOCK_TICKS;
     let mut watch = crate::device_watch::Watch::new();
+    crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     loop {
         match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {
             Input::Idle => {
@@ -1979,6 +1994,13 @@ fn desktop(
                     prove(&mut desk);
                 }
                 watch_devices(&mut watch, now, &mut desk);
+                if watch_power(now, &mut desk) {
+                    serial::write_line("WOLFOS_POWER_BUTTON");
+                    prove(&mut desk);
+                    if act(Action::Poweroff, &boot, &packets, &services) {
+                        return halt(&mut desk, &services);
+                    }
+                }
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, &mut shown)) {
