@@ -124,6 +124,7 @@ pub mod random_service;
 // USB Audio Class descriptors, requests and packets.
 pub mod usb_audio;
 pub mod touchpad;
+pub mod touchscreen;
 pub mod usb_input;
 // Intel 82574L Ethernet: registers and descriptor rings.
 pub mod bluetooth;

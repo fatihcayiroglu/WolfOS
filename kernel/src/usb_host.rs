@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 
 use wolfos_model::audio_service::{self, Direction, StreamStats};
 use wolfos_model::touchpad::{Frames as Touches, Touchpad};
+use wolfos_model::touchscreen::Touchscreen;
 use wolfos_model::usb_audio;
 use wolfos_model::usb_input::{self, Queue, Repeat};
 use wolfos_model::usb_ledger::{self, Entry, Name, State, What, class_name};
@@ -194,6 +195,8 @@ enum Kind {
     Pointer { layout: PointerLayout, buttons: u8 },
     /// Fingers, followed (ADR-0477).
     Touchpad { layout: touchpad::Layout, touches: Touches, pad: Touchpad },
+    /// Fingers on a screen (ADR-0485).
+    Touchscreen { layout: touchpad::Layout, touches: Touches, screen: Touchscreen },
     Hub { number: usize },
     Disk { blocks: u64, input: Pipe, output: Pipe, tag: u32 },
     /// What it plays and records is the host's `sound`.
@@ -209,6 +212,7 @@ impl Kind {
             Self::Pointer { layout, .. } if layout.absolute => "tablet",
             Self::Pointer { .. } => "mouse",
             Self::Touchpad { .. } => "touchpad",
+            Self::Touchscreen { .. } => "touchscreen",
             Self::Hub { .. } => "hub",
             Self::Disk { .. } => "disk",
             Self::Sound => "sound",
@@ -832,8 +836,8 @@ impl<'a> Host<'a> {
         Ok(kind)
     }
 
-    /// A touchpad that can tell of fingers in reports that its endpoint
-    /// holds is made to. One that refuses stays the mouse it is as well.
+    /// A touchpad or touch screen that can tell of fingers in reports that its
+    /// endpoint holds is made to. One that refuses stays the mouse it is as well.
     #[inline(never)]
     fn set_up_touchpad(&mut self, index: usize, config: &ConfigSummary, descriptor: &[u8]) -> Done<Option<Kind>> {
         let layout = touchpad::layout(descriptor).map_err(|error| Why::Device(error.reason()))?;
@@ -847,7 +851,12 @@ impl<'a> Host<'a> {
                 return Ok(None);
             }
         }
-        Ok(Some(Kind::Touchpad { layout, touches: Touches::new(), pad: Touchpad::new() }))
+        let touches = Touches::new();
+        Ok(Some(if layout.screen {
+            Kind::Touchscreen { layout, touches, screen: Touchscreen::new(layout.size()) }
+        } else {
+            Kind::Touchpad { layout, touches, pad: Touchpad::new() }
+        }))
     }
 
     /// Put `bytes` where a request takes them from.
@@ -987,6 +996,12 @@ impl<'a> Host<'a> {
                     pad.frame(now, contacts, report.pressed, &mut self.input);
                 }
             }
+            Some(Kind::Touchscreen { layout, touches, screen }) => {
+                let Some(report) = layout.read(report) else { return Ok(()) };
+                if let Some(contacts) = touches.report(report.said, report.slots.into_iter().take(report.len)) {
+                    screen.frame(now, contacts, &mut self.input);
+                }
+            }
             Some(Kind::Hub { number }) => {
                 // A bit for each port that changed, the first for the hub.
                 let bits = report.iter().rev().fold(0u64, |bits, &byte| bits << 8 | u64::from(byte));
@@ -1062,6 +1077,7 @@ impl<'a> Host<'a> {
                     }
                 }
                 Some(Kind::Touchpad { mut pad, .. }) => pad.gone(&mut self.input),
+                Some(Kind::Touchscreen { mut screen, .. }) => screen.gone(&mut self.input),
                 Some(Kind::Bluetooth) => self.radio.end(&mut self.input),
                 Some(Kind::Pointer { buttons: 1.., .. }) => {
                     self.input.push(usb_input::Event::Motion { dx: 0, dy: 0, buttons: 0 });
@@ -1294,10 +1310,14 @@ impl<'a> Host<'a> {
             self.trouble(index, "transfer_timeout");
         }
         for device in self.devices.iter_mut().flatten() {
-            if let Some(Kind::Keyboard { repeat, .. }) = &mut device.kind
-                && let Some(usage) = repeat.due(now)
-            {
-                self.input.push(usb_input::Event::Key { usage, down: true });
+            match &mut device.kind {
+                Some(Kind::Keyboard { repeat, .. }) => {
+                    if let Some(usage) = repeat.due(now) {
+                        self.input.push(usb_input::Event::Key { usage, down: true });
+                    }
+                }
+                Some(Kind::Touchscreen { screen, .. }) => screen.tick(now, &mut self.input),
+                _ => {}
             }
         }
         if let Some(index) = self.radioing() {
