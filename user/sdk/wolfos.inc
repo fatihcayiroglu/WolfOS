@@ -46,6 +46,9 @@
 # The time of day (ADR-0433).
 .equ SYS_TIME, 73          # (0 UTC, 1 local) -> seconds since 1970
 
+# Random numbers fit for keys (ADR-0462).
+.equ SYS_RANDOM, 82        # (buffer, length 1..256) -> length, or -ENODEV
+
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
 // bit 11 = caller has volatile microphone consent.

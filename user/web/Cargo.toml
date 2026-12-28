@@ -1,0 +1,27 @@
+[package]
+name = "wolfos-web"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "HTTPS for WolfOS programs: TLS by rustls and ring, and an HTTP/1.1 client (ADR-0462)"
+
+[lib]
+doctest = false
+
+[dependencies]
+# Audited TLS and certificate checks; no protocol or cipher of our own.
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "tls12"] }
+ring = { version = "=0.17.14", default-features = false, features = ["alloc", "less-safe-getrandom-custom-or-rdrand"] }
+webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false, features = ["alloc", "ring"] }
+# The certificate authorities Mozilla's programs trust.
+webpki-roots = "=1.0.12"
+
+[target.'cfg(target_os = "none")'.dependencies]
+# ring asks this for random bytes, and this asks the kernel.
+getrandom = { version = "=0.2.17", default-features = false, features = ["custom"] }
+wolfos = { path = "../sdk/rust" }
+
+[dev-dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["std"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }

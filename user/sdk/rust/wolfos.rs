@@ -108,6 +108,7 @@ pub mod sys {
     pub const NET_RECEIVE: u64 = 71;
     pub const NET_CLOSE: u64 = 72;
     pub const TIME: u64 = 73;
+    pub const RANDOM: u64 = 82;
 }
 
 /// A system call: the result, or a negative errno.
@@ -140,6 +141,15 @@ pub fn ticks() -> u64 { call(sys::TICKS, 0, 0, 0) as u64 }
 pub fn time() -> Result<u64, u64> { check(call(sys::TIME, 0, 0, 0)) }
 /// The same as clocks where the user is show it.
 pub fn local_time() -> Result<u64, u64> { check(call(sys::TIME, 1, 0, 0)) }
+
+/// Fill `bytes` with random numbers fit for keys (ADR-0462). Err(19) on a
+/// processor without a source of them: do without, never make some up.
+pub fn random(bytes: &mut [u8]) -> Result<(), u64> {
+    for part in bytes.chunks_mut(256) {
+        check(call(sys::RANDOM, part.as_mut_ptr() as u64, part.len() as u64, 0))?;
+    }
+    Ok(())
+}
 
 pub fn sleep(ticks: u64) { call(sys::SLEEP, ticks.clamp(1, 1000), 0, 0); }
 

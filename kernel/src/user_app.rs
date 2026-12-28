@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 29] = [
+pub static PROGRAMS: [(&str, &str); 30] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -83,6 +83,7 @@ pub static PROGRAMS: [(&str, &str); 29] = [
     ("play", "plays a sound: play tone [HZ [MS]] | FILE.wav (C)"),
     ("record", "records from the microphone: record [MS] (C)"),
     ("fetch", "gets a page by HTTP: fetch HOST[:PORT][/PATH] (C)"),
+    ("get", "gets a page by HTTPS or HTTP: get ADDRESS (Rust)"),
     ("ask", "sends a line and prints the answer: ask HOST PORT WORDS (Rust)"),
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
@@ -92,7 +93,7 @@ pub static PROGRAMS: [(&str, &str); 29] = [
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 29] = [
+static IMAGES: [&[u8]; 30] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -116,6 +117,7 @@ static IMAGES: [&[u8]; 29] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-play.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-get.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
@@ -2415,6 +2417,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
+        | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
         | wolfos_model::process_calls::SYS_SPAWN..=wolfos_model::process_calls::SYS_KILL => {
             let request = Request {

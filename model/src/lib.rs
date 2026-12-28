@@ -106,6 +106,7 @@ pub mod vfs_path;
 pub mod audio_mixer;
 pub mod audio_ring;
 pub mod audio_service;
+pub mod random_service;
 // USB Audio Class descriptors, requests and packets.
 pub mod usb_audio;
 // Intel 82574L Ethernet: registers and descriptor rings.

@@ -28,6 +28,7 @@ use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
+use wolfos_model::random_service;
 use wolfos_model::screenshot::Shot;
 use wolfos_model::speech::Speaker;
 use wolfos_model::boot_slots::SlotState;
@@ -765,6 +766,25 @@ fn log_smp() {
     }
 }
 
+/// Programs' random numbers (ADR-0462): the generator is seeded from the
+/// processor when one first asks. Without a source the answer is no.
+#[inline(never)]
+fn random(bytes: &mut [u8]) -> bool {
+    static mut GENERATOR: Option<crate::entropy::Generator> = None;
+    // SAFETY: boot CPU only; the desktop alone serves calls.
+    let generator = unsafe { &mut *(&raw mut GENERATOR) };
+    if generator.is_none() {
+        match crate::entropy_seed::seed() {
+            Ok(seeded) => *generator = Some(seeded),
+            Err(why) => {
+                crate::serial::write_fmt(format_args!("WOLFOS_RANDOM_UNAVAILABLE reason={why}\n"));
+                return false;
+            }
+        }
+    }
+    generator.as_mut().is_some_and(|generator| generator.fill(bytes).is_ok())
+}
+
 /// Show what processes wrote and how ended ones ended, and log the ends.
 /// True if anything changed on the desk.
 #[inline(never)]
@@ -820,6 +840,11 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let value = user_app::user_memory(request.pid, |memory| {
                 services.network.call(request.pid, request.number, request.args, services.link, memory)
             });
+            let _ = user_app::answer(request.pid, value);
+            continue;
+        }
+        if request.number == random_service::SYS_RANDOM {
+            let value = user_app::user_memory(request.pid, |memory| random_service::call(request.args, random, memory));
             let _ = user_app::answer(request.pid, value);
             continue;
         }

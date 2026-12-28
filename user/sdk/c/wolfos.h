@@ -34,6 +34,7 @@ enum {
     SYS_TIME = 73,
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
     SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_WIN_ACCESS = 81,
+    SYS_RANDOM = 82,
 };
 
 enum {
@@ -270,6 +271,9 @@ static inline i64 wolf_kill(i64 pid) { return wolf_call(SYS_KILL, (u64)pid, 0, 0
  * the zone at any time, so measure how long something took with wolf_ticks. */
 static inline i64 wolf_time(void) { return wolf_call(SYS_TIME, 0, 0, 0); }
 static inline i64 wolf_local_time(void) { return wolf_call(SYS_TIME, 1, 0, 0); }
+/* Fill 1 to 256 bytes with random numbers fit for keys: how many, or
+ * -ENODEV on a processor without a source of them. */
+static inline i64 wolf_random(void *out, size_t length) { return wolf_call(SYS_RANDOM, (u64)out, length, 0); }
 struct wolf_date {
     int year, month, day;      /* 2026, 1 to 12, 1 to 31 */
     int hour, minute, second;

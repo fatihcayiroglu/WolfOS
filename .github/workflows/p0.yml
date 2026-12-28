@@ -46,6 +46,7 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           targets: x86_64-unknown-none
+          components: rust-src
       - name: Offline source contract checks
         run: make test
       - name: Build and boot standard plus 64-GiB-address PMM smoke in QEMU

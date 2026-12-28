@@ -43,6 +43,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           targets: x86_64-unknown-none
+          components: rust-src
       - name: Test diagnostic comparison
         run: python3 -m unittest discover -s scripts -p test_compiler_warning_audit.py
       - name: Compare ordinary and forced dead-code diagnostics on measured configurations

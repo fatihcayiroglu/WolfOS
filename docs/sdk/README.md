@@ -30,7 +30,7 @@ with `as --64 -I user/sdk` and link with
 
 C and Rust programs link with `user/sdk/c/wolfos.ld`: text from
 0x401000, then data and BSS on the next page boundary. Segments may span
-pages, up to 30 LOAD pages in all (ADR-0355); the kernel leases exactly
+pages, up to 510 LOAD pages, just under 2 MiB, in all (ADR-0462); the kernel leases exactly
 the frames a program needs and frees them all when it ends.
 
 The kernel places a program at an offset of its choosing and relocates
@@ -104,6 +104,7 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
 | 33 | WIN_DESTROY | handle | 0 |
+| 82 | RANDOM | buffer, length 1 to 256 | the length; random numbers fit for keys, or -ENODEV on a processor without a source of them (ADR-0462) |
 | 81 | WIN_ACCESS | handle, list, length | 0; what the window is made of, in place of what it said before; length 0 takes it back (ADR-0460) |
 
 ## For those who hear the screen, or use no mouse
@@ -177,8 +178,13 @@ back in time.
 HOST[:PORT][/PATH] &` saves a page to `data/fetch/last`; `run ask HOST PORT
 WORDS &` sends a line and prints the answer.
 
-There is no TLS: what is sent can be read and changed on the way. Send no
-secret. Normal boot admits no network device; the Ethernet driver runs only
+These streams are not encrypted: what is sent can be read and changed on the
+way. For HTTPS (ADR-0462) a program uses the crate `wolfos-web` in
+`user/web`: `tls::Secure::open(stream, host, Trust::web().config()?)` proves
+who the server is and gives a secret connection, `http::Answer::get` asks it
+for a page, and there is no way to skip a check. `run get ADDRESS &` saves a
+page to `data/get/last`; `get --ca FILE ADDRESS` also trusts the authorities
+in a PEM file. `user/get` shows how a program is built with it. Normal boot admits no network device; the Ethernet driver runs only
 in its proof flavor.
 
 ## WolfAudio
