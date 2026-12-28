@@ -55,6 +55,11 @@ DHCPv6 and DNS, forged advertisements and answers, segments lost and
 overtaken, a path narrower than the network, and a stranger who is let in
 only after `net serve PID all`.
 
+Measured in QEMU (TCG, two processors), a 300000-byte page by `fetch`, three
+times, median: with 20 ms to the server and back 94 kB/s before and 711 kB/s
+now; with one segment in fifty lost as well, 66 kB/s and 490 kB/s. Without a
+delay both give about 3.5 MB/s: there the program's calls are the limit.
+
 ## Limits
 
 - QEMU only. No physical Ethernet controller has been tried, and normal boot
