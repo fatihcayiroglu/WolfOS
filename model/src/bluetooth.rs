@@ -236,6 +236,8 @@ pub struct Name {
 }
 
 impl Name {
+    pub const EMPTY: Self = Self { bytes: [0; NAME_MAX], len: 0 };
+
     /// `bytes` as far as they are UTF-8, with every control character, a
     /// terminal's escape among them, replaced.
     pub fn new(bytes: &[u8]) -> Self {
@@ -271,7 +273,7 @@ pub struct Found {
 
 impl Found {
     const EMPTY: Self = Self {
-        address: Address { bytes: [0; 6], random: false }, name: Name { bytes: [0; NAME_MAX], len: 0 },
+        address: Address { bytes: [0; 6], random: false }, name: Name::EMPTY,
         connectable: false, rssi: 0, input: false,
     };
 }

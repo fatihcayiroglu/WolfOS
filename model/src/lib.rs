@@ -20,6 +20,7 @@ pub mod ati_2d;
 pub mod device_manager;
 pub mod embedded_controller;
 pub mod device_profile;
+pub mod bluetooth_devices;
 pub mod gatt_input;
 pub mod pairing;
 pub mod power_sensors;
