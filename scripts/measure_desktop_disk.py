@@ -86,18 +86,19 @@ def measure(iso):
 
         def slow(size):
             def steps(guest):
-                if size:
-                    enter(guest, f"resolution {size}", "resolution")
-                    guest.press("ret")
-                    time.sleep(1)
-                    guest.press("y")
-                    guest.press("ret")
-                    time.sleep(3)
+                mark = guest.mark()
+                guest.type(f"resolution {size}")
+                guest.wait(f"WOLFOS_DESKTOP_SCREEN screen=1 size={size}", mark)
+                guest.press("ret")
+                guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", mark)
+                time.sleep(4)
                 idle = opened(guest, shown(guest))
                 guest.press("esc")
                 time.sleep(1)
-                for c in "run apps/hello.elf":
-                    guest.press({".": "slash", "/": None}.get(c, KEYS.get(c, c)) or "shift", *(["7"] if c == "/" else []))
+                enter(guest, "cd apps")
+                for c in "run hello.elf":
+                    guest.press({".": "slash"}.get(c, KEYS.get(c, c)))
+                time.sleep(1)
                 before = shown(guest)
                 guest.press("ret")
                 return opened(guest, before) - idle

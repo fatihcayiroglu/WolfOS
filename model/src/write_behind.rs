@@ -159,12 +159,19 @@ enum Has {
     Hung,
 }
 
+/// Lists the kept pages are in, by page.
+const HEADS: usize = 1024;
+
 /// Pages kept of what was read, the one not used for longest given up first.
 struct Kept<const PAGES: usize> {
     /// Which page of the disk each holds, plus one; 0 if none.
     page: [u64; PAGES],
     has: [Has; PAGES],
     used: [u32; PAGES],
+    /// By a page's last bits the first slot with such a one, plus one, and by
+    /// slot the next: a file's blocks are looked for often, and all of them.
+    heads: [u16; HEADS],
+    next: [u16; PAGES],
     clock: u32,
     /// Where the next page of a file is likely to be.
     hint: usize,
@@ -176,7 +183,13 @@ impl<const PAGES: usize> Kept<PAGES> {
         let slot = [self.hint, (self.hint + 1) % PAGES]
             .into_iter()
             .find(|&slot| self.page[slot] == page + 1)
-            .or_else(|| self.page.iter().position(|&kept| kept == page + 1))?;
+            .or_else(|| {
+                let mut at = self.heads[page as usize % HEADS];
+                while at != 0 && self.page[usize::from(at) - 1] != page + 1 {
+                    at = self.next[usize::from(at) - 1];
+                }
+                usize::from(at).checked_sub(1)
+            })?;
         self.hint = slot;
         self.clock = self.clock.wrapping_add(1);
         self.used[slot] = self.clock;
@@ -190,10 +203,33 @@ impl<const PAGES: usize> Kept<PAGES> {
             .filter(|&slot| self.page[slot] == 0 || self.has[slot] != Has::Loading)
             .max_by_key(|&slot| if self.page[slot] == 0 { u32::MAX } else { self.clock.wrapping_sub(self.used[slot]) })
             .unwrap_or(0);
+        self.let_go(slot);
         self.clock = self.clock.wrapping_add(1);
         (self.page[slot], self.has[slot], self.used[slot]) = (page + 1, Has::Loading, self.clock);
+        let head = &mut self.heads[page as usize % HEADS];
+        self.next[slot] = core::mem::replace(head, slot as u16 + 1);
         self.hint = slot;
         slot
+    }
+
+    /// `slot` holds nothing any more.
+    fn let_go(&mut self, slot: usize) {
+        let Some(page) = self.page[slot].checked_sub(1) else { return };
+        self.page[slot] = 0;
+        let (head, after, here) = (page as usize % HEADS, self.next[slot], slot as u16 + 1);
+        if self.heads[head] == here {
+            self.heads[head] = after;
+            return;
+        }
+        let mut at = self.heads[head];
+        while at != 0 {
+            let next = &mut self.next[usize::from(at) - 1];
+            if *next == here {
+                *next = after;
+                return;
+            }
+            at = *next;
+        }
     }
 
     /// Follow a write to a block that is kept.
@@ -206,6 +242,7 @@ impl<const PAGES: usize> Kept<PAGES> {
 
     fn forget(&mut self) {
         self.page = [0; PAGES];
+        self.heads = [0; HEADS];
     }
 }
 
@@ -289,7 +326,7 @@ pub struct Behind<const N: usize, const PAGES: usize> {
 impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     const ROOM: () = assert!(PAGES > 2 * LANES);
     pub const NEW: Self = Self {
-        kept: Kept { page: [0; PAGES], has: [Has::Loading; PAGES], used: [0; PAGES], clock: 0, hint: 0, data: [[0; RUN * BLOCK]; PAGES] },
+        kept: Kept { page: [0; PAGES], has: [Has::Loading; PAGES], used: [0; PAGES], heads: [0; HEADS], next: [0; PAGES], clock: 0, hint: 0, data: [[0; RUN * BLOCK]; PAGES] },
         lba: [0; N],
         data: [[0; BLOCK]; N],
         first: 0,
@@ -441,7 +478,7 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
                     Reads::Page { page, slot, stale } => {
                         self.reads[lane] = Reads::Nothing;
                         if stale || outcome == Err(Failure::Cancelled) {
-                            self.kept.page[slot] = 0;
+                            self.kept.let_go(slot);
                         } else if outcome.is_ok() {
                             drive.take(lane, &mut self.kept.data[slot]);
                             self.newest(page, slot);
@@ -510,7 +547,7 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
                 // Alone, so it is the one that hung. Otherwise each is tried
                 // again, alone from now on.
                 Reads::Page { slot, .. } if reading == 1 && writing == 0 => self.kept.has[slot] = Has::Hung,
-                Reads::Page { slot, .. } => self.kept.page[slot] = 0,
+                Reads::Page { slot, .. } => self.kept.let_go(slot),
                 Reads::Single => {
                     self.reads[lane] = Reads::Ended(false);
                     continue;
@@ -1307,6 +1344,30 @@ mod tests {
             }
             assert_eq!(queue.settle(&mut disk), Ok(()), "seed {seed}");
             assert_eq!(queue.flushes(), (20, 20));
+        }
+    }
+
+    #[test]
+    fn kept_pages_are_found_whatever_order_they_come_and_go_in() {
+        let mut kept = Box::new(Behind::<1, 8>::NEW.kept);
+        let mut seed = 7u64;
+        for _ in 0..20_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // Pages that share a list, and some that do not.
+            let page = (seed >> 33) % 5 * HEADS as u64 + (seed >> 40) % 3;
+            match (seed >> 50) % 8 {
+                0 => kept.let_go((seed >> 55) as usize % 8),
+                1 if seed >> 60 == 0 => kept.forget(),
+                _ if kept.find(page).is_none() => {
+                    let slot = kept.give(page);
+                    kept.has[slot] = Has::Whole;
+                }
+                _ => {}
+            }
+            for page in (0..5).flat_map(|n| (0..3).map(move |low| n * HEADS as u64 + low)) {
+                let there = kept.page.iter().position(|&kept| kept == page + 1);
+                assert_eq!(kept.find(page), there);
+            }
         }
     }
 }
