@@ -604,7 +604,7 @@ class TaskbarEvidenceTests(unittest.TestCase):
             pixels[i:i + 3] = bytes(rgb)
 
         put(320 - 1 + 2, 185 - 16 + 2, self.COLOURS["ACTIVE"])
-        put(256 + 80, 590, self.FOCUSED)
+        put(256 + 88, 590, self.FOCUSED)
         if paint:
             paint(put)
         return b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels)
@@ -624,7 +624,7 @@ class TaskbarEvidenceTests(unittest.TestCase):
         bad_frame = self.shot(lambda put: put(320 + 1, 185 - 14, self.COLOURS["INACTIVE"]))
         with self.assertRaises(ValueError):
             check_settings(bad_frame, r, self.COLOURS, self.FOCUSED)
-        bad_button = self.shot(lambda put: put(256 + 80, 590, BACKGROUND))
+        bad_button = self.shot(lambda put: put(256 + 88, 590, BACKGROUND))
         with self.assertRaises(ValueError):
             check_settings(bad_button, r, self.COLOURS, self.FOCUSED)
 
@@ -693,7 +693,7 @@ class TaskbarEvidenceTests(unittest.TestCase):
         # Heading, then WolfTerminal, WolfMonitor, WolfSettings, WolfFiles,
         # WolfEditor, Restart and Power off.
         self.assertEqual(launcher_entries(LAUNCHER_SOURCE.read_text()), 7)
-        self.assertEqual(launcher_corner(r), (800 - 4 - 132, 600 - 20 - 80))
+        self.assertEqual(launcher_corner(r), (800 - 4 - 4 - 132, 600 - 20 - 4 - 80))
         with self.assertRaisesRegex(ValueError, "exactly once"):
             launcher_entries("")
 

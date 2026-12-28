@@ -27,6 +27,9 @@ static i64 audio_queued = 3;
 static int audio_calls, sleeps;
 static u64 named[4];
 
+static u8 described[ACCESS_BYTES];
+static u64 described_len;
+
 i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     switch (number) {
     case SYS_MEM_MAP:
@@ -111,9 +114,64 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         if (b != 9 || memcmp((const char *)a, "docs/a.md", 9)) return -ENOENT;
         *(struct wolf_info *)c = (struct wolf_info){ 1234, INFO_OWN };
         return 0;
+    case SYS_WIN_ACCESS:
+        assert(a == 7 && c <= sizeof described);
+        memcpy(described, (const void *)b, c);
+        described_len = c;
+        return 0;
     default:
         return -ENOSYS;
     }
+}
+
+/* The parts of a window and the keyboard's way through them (ADR-0460): the
+ * same window as in the tests of user/sdk/rust/access.rs. */
+static void a_window_is_described(void) {
+    static struct wolf_access a;
+    static const char *const names[] = { "a", "b", "c", "d", "e", "f", "g", "h" };
+    static const int order[] = { 1, 2, 3, 4, 5, 7, 8, 0 };
+    static const int ways[][2] = { { 0x4f, 2 }, { 0x51, 5 }, { 0x4f, 7 }, { 0x4f, 8 }, { 0x4f, 8 }, { 0x52, 4 }, { 0x50, 3 }, { 0x52, 0 }, { 0x4f, 0 }, { 0x51, 3 } };
+    wolf_access_reset(&a);
+    assert(wolf_access_add(&a, ROLE_EDIT, 0, -1, "Sum", "1+2", 0, 0, 200, 40) == 0);
+    for (int n = 0; n < 8; n++)
+        assert(wolf_access_add(&a, ROLE_BUTTON, n == 5 ? PART_DISABLED : 0, -1, names[n], "", n % 4 * 50, 50 + n / 4 * 50, 40, 40) == n + 1);
+    for (int n = 0; n < 8; n++) {
+        assert(wolf_access_key(&a, 0x2b, 1) == ACCESS_MOVED && wolf_access_key(&a, 0x2b, 0) == ACCESS_NOTHING);
+        assert(a.focus == order[n]);
+    }
+    wolf_access_key(&a, 0xe5, 1);
+    wolf_access_key(&a, 0x2b, 1);
+    assert(a.focus == 8);
+    wolf_access_key(&a, 0xe5, 0);
+    a.focus = 1;
+    for (int n = 0; n < 10; n++) {
+        wolf_access_key(&a, (u32)ways[n][0], 1);
+        assert(a.focus == ways[n][1]);
+    }
+    assert(wolf_access_key(&a, 0x28, 1) == 3 && wolf_access_key(&a, 0x2c, 1) == 3 && wolf_access_key(&a, 0x04, 1) == ACCESS_NOTHING);
+    assert(wolf_access_at(&a, 55, 60) == 2 && wolf_access_at(&a, 45, 60) == -1 && wolf_access_at(&a, 60, 110) == -1);
+    a.focus = 0;
+    assert(wolf_access_key(&a, 0x28, 1) == ACCESS_NOTHING);
+    /* Byte by byte, a password without what was typed into it. */
+    wolf_access_reset(&a);
+    wolf_access_add(&a, ROLE_EDIT, PART_LIVE, -1, "Ad", "Ay", -2, 300, 5, 6);
+    wolf_access_add(&a, ROLE_PASSWORD, 0, 0, "P", "1234", 0, 0, 1, 1);
+    wolf_access_cursor(&a, 0, 1);
+    a.focus = 1;
+    static const u8 list[] = { 2, 1, 0, 0, 4, 8, 0xff, 2, 2, 0, 0xfe, 0xff, 0x2c, 1, 5, 0, 6, 0, 1, 0,
+                               5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 'A', 'd', 'A', 'y', 'P' };
+    for (int n = 0; n < 2; n++) {
+        described_len = 0;
+        assert(wolf_access_send(7, &a) == 0 && described_len == sizeof list && !memcmp(described, list, sizeof list));
+    }
+    /* No room: left out whole. Text is cut between characters. */
+    char text[301];
+    for (int n = 0; n < 300; n += 2) text[n] = (char)0xc5, text[n + 1] = (char)0x9f;
+    text[300] = 0;
+    wolf_access_reset(&a);
+    int added = 0;
+    while (wolf_access_add(&a, ROLE_LABEL, 0, -1, "", text, 0, 0, 1, 1) >= 0) added++;
+    assert(added == 8 && a.bytes[4 + 4] == 254);
 }
 
 static int entries;
@@ -125,6 +183,7 @@ static void count(const char *name, int folder, void *ctx) {
 }
 
 int main(void) {
+    a_window_is_described();
     /* Small blocks share an arena; freed ones are reused. */
     char *a = malloc(10), *b = malloc(100);
     assert(a && b && a != b && maps == 1);

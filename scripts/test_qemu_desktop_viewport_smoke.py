@@ -1,10 +1,10 @@
 import unittest
 
 from qemu_desktop_viewport_smoke import (
-    BAR, BAR_EDGE, BG, FRAME, GREY, PERCENT, SCALE, canvas_of, check_scale, validate_capture)
+    BAR, BAR_EDGE, BG, FRAME, GREY, PERCENT, SCALE, canvas_of, check_scale, letters_on, validate_capture)
 
 
-def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 50), change=None):
+def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 50), change=None, large=False):
     """A desktop as the guest should show it, `change` = (x, y, colour) apart."""
     width, height = screen
     lw, lh = canvas_of(screen, percent)
@@ -24,8 +24,9 @@ def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 50), chan
     # Text on the status bar.
     fill(10, 8, 20, 14, GREY)
     tx, ty = terminal
-    fill(tx - 1, ty - 16, tx + 601, ty + 405, FRAME)
-    fill(tx, ty, tx + 600, ty + 400, bytes(3))
+    gw, gh = (900, 600) if large else (600, 400)
+    fill(tx - 1, ty - 16, tx + gw + 1, ty + gh + 5, FRAME)
+    fill(tx, ty, tx + gw, ty + gh, bytes(3))
     # A stroke; a smooth one has a lighter edge.
     fill(tx + 2, ty + 1, tx + 4, ty + 8, GREY)
     if smooth:
@@ -42,6 +43,15 @@ class DesktopViewportTests(unittest.TestCase):
         validate_capture(*fixture(100, (640, 480), smooth=False, terminal=(20, 50)))
         validate_capture(*fixture(75, (640, 480), terminal=(33, 50)))
         validate_capture(*fixture(400, (2560, 1920)))
+
+    def test_a_large_canvas_has_larger_text(self):
+        self.assertEqual([letters_on(size) for size in ((1599, 900), (1600, 899), (1600, 900), (1280, 720))], [100, 100, 150, 100])
+        for percent, screen in ((75, (1920, 1080)), (100, (1920, 1080)), (200, (3840, 2160))):
+            validate_capture(*fixture(percent, screen, large=True, terminal=(33, 50)))
+            with self.assertRaisesRegex(ValueError, "sides|top edge"):
+                validate_capture(*fixture(percent, screen, terminal=(33, 50)))
+        with self.assertRaisesRegex(ValueError, "at the screen's resolution"):
+            validate_capture(*fixture(100, (1920, 1080), large=True, smooth=False))
 
     def test_every_part_is_checked(self):
         # At 150%: the terminal from pixel 30, 75; its frame from 29, 51 to
