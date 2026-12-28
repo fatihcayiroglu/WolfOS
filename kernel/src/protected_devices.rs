@@ -30,7 +30,7 @@ use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use limine::memmap::Entry;
-use wolfos_model::{audio_service, net_service};
+use wolfos_model::{audio_route::Route, audio_service, net_service};
 
 use crate::acpi_tables::TranslatedEndpoint;
 use crate::desktop_disk;
@@ -625,19 +625,22 @@ impl Host<'_> {
         }
     }
 
-    /// `desktop` with the sound device behind its mixer.
+    /// `desktop` with the sound device behind its mixer, and with the USB one
+    /// before it for as long as one is plugged in (ADR-0471).
     fn with_sound(&self, desktop: impl FnOnce(&mut dyn audio_service::Backend) -> Outcome) {
         let mut desktop = Some(desktop);
         let mut enabled = false;
         if self.endpoint(Sound::NAME).is_some() {
             let outcome = self.attach::<Sound, { hda::FRAMES }>(|frames, probes| {
-                let run = |device: &mut dyn audio_service::Backend| desktop.take().ok_or("desktop_over")?(device);
+                let run = |device: &mut dyn audio_service::Backend| {
+                    desktop.take().ok_or("desktop_over")?(&mut Route::new([&mut usb_host::Sound, device]))
+                };
                 hda::serve(frames, &mut enabled, run, |io, _| probes(&mut |target| io.read(target)))
             });
             self.said(Sound::NAME, outcome);
         }
         if let Some(desktop) = desktop {
-            self.said("desktop", desktop(&mut audio_service::NoDevice));
+            self.said("desktop", desktop(&mut Route::new([&mut usb_host::Sound, &mut audio_service::NoDevice])));
         }
     }
 }

@@ -185,7 +185,10 @@ pub(crate) const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES + CLASS_FRA
 const PROBE_FRAMES: usize = if cfg!(xhci_translated) { 2 } else { 0 };
 /// The rings and packets of the one audio device or Bluetooth controller,
 /// after the others' frames.
-const CLASS_FRAMES: usize = if cfg!(feature = "usb-audio-smoke") { 12 } else if cfg!(bluetooth) { 4 } else { 0 };
+#[cfg(feature = "usb-audio-smoke")]
+const CLASS_FRAMES: usize = crate::usb_audio_stream::FRAMES;
+#[cfg(not(feature = "usb-audio-smoke"))]
+const CLASS_FRAMES: usize = if cfg!(bluetooth) { 4 } else { 0 };
 /// Entries in endpoint 0's transfer ring: its whole page, so a hub's
 /// requests (a descriptor, power and status for every port, the resets)
 /// fit after the descriptor reads without a Link TRB.

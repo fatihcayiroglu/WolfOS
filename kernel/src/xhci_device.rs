@@ -12,7 +12,7 @@ pub const TRB_SETUP_STAGE: u32 = 2;
 pub const TRB_DATA_STAGE: u32 = 3;
 pub const TRB_STATUS_STAGE: u32 = 4;
 pub const TRB_NORMAL: u32 = 1;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub const TRB_ISOCH: u32 = 5;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
@@ -32,7 +32,7 @@ pub const TRB_IOC: u32 = 1 << 5;
 pub const TRB_IDT: u32 = 1 << 6;
 pub const TRB_BSR: u32 = 1 << 9;
 /// Start an isochronous transfer as soon as possible, not in a named frame.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub const TRB_SIA: u32 = 1 << 31;
 pub const TRB_DIR_IN: u32 = 1 << 16;
 pub const TRB_EVENT_DATA: u32 = 1 << 2;
@@ -43,7 +43,7 @@ const TRT_IN: u32 = 3;
 
 pub const CC_SUCCESS: u8 = 1;
 pub const CC_SHORT_PACKET: u8 = 13;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub const CC_STALL: u8 = 6;
 
 pub const CONTEXT_BYTES: usize = 32;
@@ -60,9 +60,9 @@ const EP_TYPE_CONTROL: u32 = 4;
 const EP_TYPE_INTERRUPT_OUT: u32 = 3;
 const EP_TYPE_INTERRUPT_IN: u32 = 7;
 const EP_TYPE_BULK_OUT: u32 = 2;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 const EP_TYPE_ISOCH_OUT: u32 = 1;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 const EP_TYPE_ISOCH_IN: u32 = 5;
 const EP_TYPE_BULK_IN: u32 = 6;
 /// Average TRB Length for a bulk endpoint (xHCI 4.14.1.1 suggests 3 KiB).
@@ -1057,7 +1057,7 @@ pub fn configure_endpoint(input: u64, slot: u8, cycle: bool) -> Result<[u32; 4],
 
 /// An isochronous endpoint: its address, wMaxPacketSize, additional
 /// transactions in a microframe, and bInterval.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Isoch {
     pub address: u8,
@@ -1071,7 +1071,7 @@ pub struct Isoch {
 /// transfer ring, consumer cycle state 1. `last` is the highest context
 /// index in use afterwards. Isochronous transfers are not retried (CErr 0,
 /// xHCI 6.2.3); their interval is a power of two at either speed.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub fn configure_isoch_input(
     port: u8,
     speed: u32,
@@ -1128,7 +1128,7 @@ pub fn configure_isoch_input(
 /// One isochronous transfer, a service interval's, of `length` bytes at
 /// `buffer`, as soon as the endpoint can (SIA). TLBPC is the packets of its
 /// last burst less one (xHCI 4.11.2.3); an empty transfer is one packet.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub fn isoch_trb(endpoint: &Isoch, buffer: u64, length: u16, event: bool, cycle: bool) -> Result<[u32; 4], DeviceError> {
     let most = u32::from(endpoint.max_packet) * (u32::from(endpoint.burst) + 1);
     // A buffer may not cross 64 KiB; ours stay within a page.

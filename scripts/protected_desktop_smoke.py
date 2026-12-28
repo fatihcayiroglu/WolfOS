@@ -46,7 +46,7 @@ IOVA_STEP = 1 << 30
 WAV_BYTES = 4044
 TONE = (440, 4000)  # Hz, ms
 # name: frames in all, read-only, write-only and both
-DEVICES = {"xhci": (43, 23, 12, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
+DEVICES = {"xhci": (55, 30, 17, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
 ATTACHED = re.compile(
     r"^WOLFOS_DEVICE_ATTACHED name=(\w+) bdf=00:([0-9a-f]{2})\.([0-7]) sid=0x([0-9a-f]{4}) domain=(\d+) iova_base=0x([0-9a-f]+) "
     r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) isolation=111111 permits=1$")

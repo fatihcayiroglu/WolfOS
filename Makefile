@@ -524,6 +524,12 @@ desktop-devices-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_devices_smoke.py
 	python3 scripts/qemu_desktop_devices_smoke.py $(OUT)/wolfos-normal.iso
 
+.PHONY: desktop-usb-sound-smoke
+desktop-usb-sound-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_usb_sound_smoke.py
+	python3 scripts/qemu_desktop_usb_sound_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: desktop-usb-smoke
 desktop-usb-smoke:
 	$(MAKE) iso FLAVOR=normal

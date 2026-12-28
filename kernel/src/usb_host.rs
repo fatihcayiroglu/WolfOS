@@ -1,5 +1,5 @@
-//! The desktop's USB host (ADR-0468): keyboards, mice, tablets and one disk on
-//! the xHCI controller's ports or behind USB 2 hubs, which may come and go at any time.
+//! The desktop's USB host (ADR-0468): keyboards, mice, tablets, one disk and
+//! one sound device (ADR-0471) on the xHCI controller's ports or behind USB 2 hubs, which may come and go at any time.
 //!
 //! Everything is polled from the desktop's own loop; no interrupt is used. A
 //! port's device is given time to settle, reset if it needs that, addressed,
@@ -12,16 +12,19 @@
 //! unit (ADR-0200). What a device says is parsed by `xhci_device`,
 //! `hid_report` and `usb_storage`, which refuse what does not fit.
 //!
-//! Not here: SuperSpeed hubs, more than a device's first interface,
-//! isochronous devices.
+//! Not here: SuperSpeed hubs, and more than a device's first interface, but
+//! for sound, whose interfaces are one function.
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 
+use wolfos_model::audio_service::{self, Direction, StreamStats};
+use wolfos_model::usb_audio;
 use wolfos_model::usb_input::{self, Queue, Repeat};
 
 use crate::desktop_disk::{BLOCK, Drive, Failure};
 use crate::hid_report::{self, PointerLayout};
 use crate::pci::PciAddress;
+use crate::usb_audio_stream::{self as sound, Driver as _, Engine, LANES, Place, Roles};
 use crate::usb_boot_hid::{BootDiff, Outcome};
 use crate::usb_storage::{self as storage, Data, Status};
 use crate::xhci_device::{self as device, ConfigSummary, DeviceError, TransferRing};
@@ -44,7 +47,7 @@ const HUB_PORTS: usize = 8;
 const SPOTS: usize = PORTS + HUBS * HUB_PORTS;
 
 /// Frame roles: the controller's own, a shared input context, each device's,
-/// the disk's, and the two the refusals aim at.
+/// the disk's, the sound's, and the two the refusals aim at.
 const DCBAA: usize = 0;
 const COMMANDS: usize = 1;
 const EVENTS: usize = 2;
@@ -64,9 +67,11 @@ const BULK_OUT: usize = FIRST_DISK + 1;
 /// What goes to the disk and what comes from it: a wrapper, then the block.
 const TO_DISK: usize = FIRST_DISK + 2;
 const FROM_DISK: usize = FIRST_DISK + 3;
-pub(crate) const READ_TARGET: usize = FIRST_DISK + 4;
-pub(crate) const REVOKED: usize = FIRST_DISK + 5;
-pub(crate) const FRAMES: usize = FIRST_DISK + 6;
+const FIRST_SOUND: usize = FIRST_DISK + 4;
+const SOUND: Roles = Roles::from(FIRST_SOUND);
+pub(crate) const READ_TARGET: usize = FIRST_SOUND + sound::FRAMES;
+pub(crate) const REVOKED: usize = READ_TARGET + 1;
+pub(crate) const FRAMES: usize = REVOKED + 1;
 
 pub(crate) type Frames = registers::Frames<FRAMES>;
 
@@ -87,6 +92,13 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
         index += 1;
     }
     access[FROM_DISK] = WRITE;
+    let mut role = FIRST_SOUND;
+    while role < READ_TARGET {
+        if SOUND.written(role) {
+            access[role] = WRITE;
+        }
+        role += 1;
+    }
     access[READ_TARGET] = WRITE;
     access[REVOKED] = WRITE;
     access
@@ -95,6 +107,9 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
 const REPORT_AT: usize = 2048;
 const REPORT_BYTES: u16 = 64;
 const DATA_AT: usize = 512;
+/// What a request tells a device, in the page of the input context, which
+/// is far shorter.
+const TOLD_AT: usize = PAGE_BYTES - 64;
 const COMMAND_ENTRIES: u16 = 32;
 const EVENT_ENTRIES: u16 = 256;
 const RING_ENTRIES: u16 = (PAGE_BYTES / 16) as u16;
@@ -121,11 +136,17 @@ type Done<T> = Result<T, Why>;
 
 /// Whose fault it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Why {
+pub(crate) enum Why {
     /// The device's: the others go on.
     Device(&'static str),
     /// The controller's: nothing more may be asked of it before a reset.
     Controller(&'static str),
+}
+
+impl From<&'static str> for Why {
+    fn from(why: &'static str) -> Self {
+        Self::Device(why)
+    }
 }
 
 impl From<DeviceError> for Why {
@@ -158,6 +179,8 @@ enum Kind {
     Pointer { layout: PointerLayout, buttons: u8 },
     Hub { number: usize },
     Disk { blocks: u64, input: Pipe, output: Pipe, tag: u32 },
+    /// What it plays and records is the host's `sound`.
+    Sound,
 }
 
 impl Kind {
@@ -168,6 +191,7 @@ impl Kind {
             Self::Pointer { .. } => "mouse",
             Self::Hub { .. } => "hub",
             Self::Disk { .. } => "disk",
+            Self::Sound => "sound",
         }
     }
 }
@@ -262,6 +286,9 @@ pub(crate) struct Host<'a> {
     counted: u16,
     frozen: u32,
     input: Queue,
+    sound: &'a mut Engine,
+    /// Changes with every sound device that comes or goes.
+    sounds: u64,
     counts: Counts,
     /// Why it was given up.
     stopped: Option<&'static str>,
@@ -309,7 +336,7 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
 }
 
 impl<'a> Host<'a> {
-    fn new(frames: &'a Frames) -> Result<Self, &'static str> {
+    fn new(frames: &'a Frames, sound: &'a mut Engine) -> Result<Self, &'static str> {
         let (regs, caps) = opened()?;
         let error = |error: layout::LayoutError| error.reason();
         caps.require_no_scratchpad().map_err(error)?;
@@ -338,6 +365,8 @@ impl<'a> Host<'a> {
             counted: 0,
             frozen: 0,
             input: Queue::new(),
+            sound,
+            sounds: 0,
             counts: Counts::default(),
             stopped: None,
         })
@@ -473,28 +502,31 @@ impl<'a> Host<'a> {
     }
 
     /// One control request on endpoint 0 of device `index`, what it answers
-    /// going to `to`; the completion code. The endpoint goes on whatever
+    /// going to `to`, or what it is told coming from there; the completion code. The endpoint goes on whatever
     /// that is: a device may refuse a request and take the next.
     fn request(&mut self, index: usize, packet: device::SetupPacket, to: u64) -> Done<u8> {
         let ring_role = role(index, CONTROL);
         let base = self.caps.reachable(self.frames.dma[ring_role])?;
-        let reads = packet.length > 0;
-        if reads != packet.device_to_host() {
+        // Both ways go the same page length at most; none is an answer to
+        // nothing.
+        let moves = packet.length > 0;
+        let reads = packet.device_to_host();
+        if reads && !moves {
             return Err(Why::Device("unsupported_control_transfer"));
         }
         let Some(one) = self.devices[index].as_mut() else { return Err(Why::Device("gone")) };
         let slot = one.slot;
         let mut status = 0;
         for stage in 0..3 {
-            if stage == 1 && !reads {
+            if stage == 1 && !moves {
                 continue;
             }
             let (at, link) = one.control.next_wrapping()?;
             let cycle = one.control.cycle;
             self.frames.write_words(ring_role, at, match stage {
                 0 => device::setup_stage(&packet, cycle),
-                1 => device::data_stage(to, packet.length, true, cycle)?,
-                _ => device::status_stage(reads.then_some(true), cycle),
+                1 => device::data_stage(to, packet.length, reads, cycle)?,
+                _ => device::status_stage(moves.then_some(reads), cycle),
             });
             if let Some((at, cycle)) = link {
                 self.frames.write_trb(ring_role, at, layout::link(base, cycle)?);
@@ -503,7 +535,7 @@ impl<'a> Host<'a> {
         }
         self.regs.ring_doorbell(slot, device::EP0_DCI);
         let done = self.transferred(slot, device::EP0_DCI, status, TRANSFER);
-        if !matches!(done, Ok(event) if event.trb == status) && !matches!(done, Err(Why::Controller(_))) {
+        if !matches!(done, Ok(event) if event.trb == status && event.code == device::CC_SUCCESS) && !matches!(done, Err(Why::Controller(_))) {
             self.resume_control(index)?;
         }
         Ok(done?.code)
@@ -590,6 +622,10 @@ impl<'a> Host<'a> {
             (device::MASS_STORAGE_CLASS, device::MASS_STORAGE_SCSI, device::MASS_STORAGE_BOT) => {
                 let pair = device::bulk_pair(whole)?;
                 self.set_up_disk(index, &config, pair)?
+            }
+            (usb_audio::CLASS, ..) => {
+                let function = self.sound_function(whole, speed)?;
+                self.set_up_sound(index, &config, function)?
             }
             _ => return Err(Why::Device(NO_DRIVER)),
         };
@@ -721,6 +757,13 @@ impl<'a> Host<'a> {
             return;
         }
         let Some(event) = device::parse_transfer_event(trb.words()) else { return };
+        if let Some(index) = self.sounding().filter(|&index| self.is_slot(index, event.slot)) {
+            let done = self.sound.take(self.place(), &event).and_then(|()| self.feed());
+            if let Err(why) = done {
+                self.trouble(index, why);
+            }
+            return;
+        }
         let Some(index) = self.devices.iter().position(|device| {
             device.as_ref().is_some_and(|device| {
                 device.slot == event.slot && device.reports.is_some_and(|(pipe, _)| pipe.dci == event.endpoint)
@@ -790,10 +833,19 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
+    /// The sound device is not to be used any more: its streams have ended.
+    fn mute(&mut self, index: usize) {
+        if self.sounding() == Some(index) && self.sound.device.is_some() {
+            self.sound.forget();
+            self.sounds += 1;
+        }
+    }
+
     /// A device in use failed: its port is looked at anew.
     fn trouble(&mut self, index: usize, why: &'static str) {
         let Some(way) = self.devices[index].as_ref().map(|device| device.way) else { return };
         serial::write_fmt(format_args!("WOLFOS_USB_TROUBLE port={way} reason={why}\n"));
+        self.mute(index);
         // Its slot goes with the next look, never from inside a transfer.
         if let Some(device) = &mut self.devices[index] {
             device.reports = None;
@@ -808,7 +860,11 @@ impl<'a> Host<'a> {
     /// Whatever device had the port is gone: what it held is let go.
     fn forget(&mut self, spot: usize) -> Done<()> {
         for index in 0..DEVICES {
+            if self.is_spot(index, spot) {
+                self.mute(index);
+            }
             let Some(device) = self.devices[index].take_if(|device| device.way.spot == spot) else { continue };
+            let sound = matches!(device.kind, Some(Kind::Sound));
             match device.kind {
                 // What is behind a hub went with it.
                 Some(Kind::Hub { number }) => {
@@ -837,6 +893,9 @@ impl<'a> Host<'a> {
                 return Err(Why::Controller("disable_slot_failed"));
             }
             self.frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
+            if sound {
+                self.wipe_sound();
+            }
         }
         Ok(())
     }
@@ -1041,6 +1100,11 @@ impl<'a> Host<'a> {
         for spot in 0..SPOTS {
             self.follow(spot)?;
         }
+        if let Some(index) = self.sounding()
+            && let Err(why) = self.feed()
+        {
+            self.trouble(index, why);
+        }
         Ok(())
     }
 
@@ -1050,6 +1114,9 @@ impl<'a> Host<'a> {
         self.counts.restarts += 1;
         let again = self.counts.restarts <= RESTARTS;
         serial::write_fmt(format_args!("WOLFOS_USB_CONTROLLER_FAILED reason={why} again={}\n", u8::from(again)));
+        if let Some(index) = self.sounding() {
+            self.mute(index);
+        }
         for device in &mut self.devices {
             if let Some(Device { kind: Some(Kind::Keyboard { diff, .. }), .. }) = device
                 && let Outcome::Changes(changes) = diff.feed(0, [0; crate::usb_boot_hid::BOOT_KEYS])
@@ -1063,8 +1130,13 @@ impl<'a> Host<'a> {
         self.input.push(usb_input::Event::Motion { dx: 0, dy: 0, buttons: 0 });
         self.spots = [Port::Empty; SPOTS];
         let started = if again { self.start() } else { Err(why) };
+        if started.is_ok() {
+            self.wipe_sound();
+        }
         if let Err(why) = started {
-            let _ = stop_and_reset(self.regs);
+            if stop_and_reset(self.regs).is_ok() {
+                self.wipe_sound();
+            }
             self.stopped = Some(why);
             serial::write_fmt(format_args!("WOLFOS_USB_STOPPED reason={why}\n"));
         }
@@ -1212,6 +1284,96 @@ impl<'a> Host<'a> {
         done.map(|_| ())
     }
 
+    /// The sound device's place among the devices.
+    fn sounding(&self) -> Option<usize> {
+        self.devices.iter().position(|device| matches!(device, Some(Device { kind: Some(Kind::Sound), .. })))
+    }
+
+    fn is_slot(&self, index: usize, slot: u8) -> bool {
+        self.devices[index].as_ref().is_some_and(|device| device.slot == slot)
+    }
+
+    fn is_spot(&self, index: usize, spot: usize) -> bool {
+        self.devices[index].as_ref().is_some_and(|device| device.way.spot == spot)
+    }
+
+    /// The controller has none of the sound's frames: nothing said stays.
+    fn wipe_sound(&mut self) {
+        let place = self.place();
+        for lane in 0..LANES {
+            self.sound.wipe(place, lane);
+        }
+    }
+
+    /// Give the open streams their packets back.
+    fn feed(&mut self) -> Result<(), &'static str> {
+        let Some(slot) = self.sounding().and_then(|index| Some(self.devices[index].as_ref()?.slot)) else {
+            return Ok(());
+        };
+        let regs = self.regs;
+        self.sound.refill(self.place(), |dci| regs.ring_doorbell(slot, dci))
+    }
+
+    #[inline(never)]
+    fn sound_function(&self, configuration: &[u8], speed: u32) -> Done<(usb_audio::Function, usb_audio::Speed)> {
+        let speed = match speed {
+            layout::SPEED_FULL => usb_audio::Speed::Full,
+            layout::SPEED_HIGH => usb_audio::Speed::High,
+            _ => return Err(Why::Device(NO_DRIVER)),
+        };
+        // The device is whole; only nothing here can use what it offers.
+        let function = usb_audio::parse(configuration, speed).map_err(|error| {
+            serial::write_fmt(format_args!("WOLFOS_USB_SOUND_UNUSED reason={}\n", error.reason()));
+            Why::Device(NO_DRIVER)
+        })?;
+        Ok((function, speed))
+    }
+
+    #[inline(never)]
+    fn set_up_sound(
+        &mut self,
+        index: usize,
+        config: &ConfigSummary,
+        (function, speed): (usb_audio::Function, usb_audio::Speed),
+    ) -> Done<Kind> {
+        if self.sounding().is_some() {
+            serial::write_line("WOLFOS_USB_SOUND_UNUSED reason=another_sound_device_in_use");
+            return Err(Why::Device(NO_DRIVER));
+        }
+        self.tell(index, device::set_configuration(config.value))?;
+        self.wipe_sound();
+        // `control` finds the device by its kind.
+        if let Some(device) = &mut self.devices[index] {
+            device.kind = Some(Kind::Sound);
+        }
+        self.set_up(function, speed)?;
+        self.sounds += 1;
+        Ok(Kind::Sound)
+    }
+
+    /// One stream of the sound device opened or closed; a failure ends it.
+    fn stream(&mut self, direction: Direction, open: bool) -> Result<(), audio_service::Error> {
+        let Some(index) = self.sounding() else { return Err(audio_service::Error::NoDevice) };
+        let done = if open {
+            self.open_stream(direction).and_then(|()| Ok(self.feed()?))
+        } else {
+            self.close_stream(direction)
+        };
+        let failed = match done {
+            Ok(()) => {
+                let direction = if direction == Direction::Output { "play" } else { "record" };
+                serial::write_fmt(format_args!("WOLFOS_USB_SOUND direction={direction} open={}\n", u8::from(open)));
+                return Ok(());
+            }
+            Err(why) => why,
+        };
+        match failed {
+            Why::Device(why) => self.trouble(index, why),
+            Why::Controller(why) => self.restart(why),
+        }
+        Err(audio_service::Error::Io)
+    }
+
     fn log(&self) {
         let Counts { plugged, unplugged, refused, reports, restarts } = self.counts;
         serial::write_fmt(format_args!(
@@ -1221,12 +1383,74 @@ impl<'a> Host<'a> {
     }
 }
 
+impl<'a> sound::Driver<'a, FRAMES> for Host<'a> {
+    type Fault = Why;
+
+    fn place(&self) -> Place<'a, FRAMES> {
+        Place { frames: self.frames, caps: self.caps, roles: SOUND }
+    }
+
+    fn engine(&mut self) -> &mut Engine {
+        self.sound
+    }
+
+    fn control(&mut self, request: usb_audio::Request) -> Done<Option<&'a [u8]>> {
+        let index = self.sounding().ok_or(Why::Device("gone"))?;
+        let length = usize::from(request.length);
+        let packet = device::SetupPacket {
+            request_type: request.request_type,
+            request: request.request,
+            value: request.value,
+            index: request.index,
+            length: request.length,
+        };
+        let heard = role(index, HEARD);
+        let to = if packet.device_to_host() {
+            if length > REPORT_AT {
+                return Err(Why::Device("unsupported_control_transfer"));
+            }
+            self.frames.page(heard)[..REPORT_AT].fill(0);
+            self.caps.reachable(self.frames.dma[heard])?
+        } else {
+            let told = request.data.get(..length).ok_or(Why::Device("unsupported_control_transfer"))?;
+            self.frames.page(INPUT)[TOLD_AT..TOLD_AT + length].copy_from_slice(told);
+            self.caps.reachable(self.frames.dma[INPUT])? + TOLD_AT as u64
+        };
+        match self.request(index, packet, to)? {
+            device::CC_SUCCESS if packet.device_to_host() => Ok(Some(&self.frames.page(heard)[..length])),
+            device::CC_SUCCESS => Ok(Some(&[])),
+            device::CC_STALL => Ok(None),
+            device::CC_SHORT_PACKET => Err(Why::Device("short_descriptor")),
+            _ => Err(Why::Device("control_transfer_failed")),
+        }
+    }
+
+    fn stop_endpoint(&mut self, dci: u8) -> Done<u8> {
+        let index = self.sounding().ok_or(Why::Device("gone"))?;
+        let slot = self.slot(index)?.0;
+        Ok(self.command(|cycle| Ok(device::stop_endpoint(slot, dci, cycle)?))?.0)
+    }
+
+    #[inline(never)]
+    fn configure(&mut self, drop: u32, add: &[(device::Isoch, u64)], last: u8) -> Done<()> {
+        let index = self.sounding().ok_or(Why::Device("gone"))?;
+        let (slot, way) = self.slot(index)?;
+        let mut context = device::configure_isoch_input(way.root, way.speed, way.route, drop, add, last)?;
+        way.mark(&mut context)?;
+        let input = self.context(&context)?;
+        self.succeed("configure_endpoint_failed", |cycle| Ok(device::configure_endpoint(input, slot, cycle)?))?;
+        Ok(())
+    }
+}
+
 const NO_DRIVER: &str = "no_driver";
 
 /// The host while the desktop runs inside `serve`, and whether it is in use
 /// now. Boot CPU only, and no interrupt handler comes here.
 static HOST: AtomicPtr<Host<'static>> = AtomicPtr::new(core::ptr::null_mut());
 static IN_USE: AtomicBool = AtomicBool::new(false);
+/// Too large for a stack. `serve` alone borrows it, for as long as it runs.
+static mut ENGINE: Engine = Engine::new();
 
 fn with<T>(work: impl FnOnce(&mut Host<'static>) -> T) -> Option<T> {
     let host = HOST.load(Ordering::Relaxed);
@@ -1256,6 +1480,50 @@ pub(crate) fn points() -> bool {
         host.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Pointer { .. })))
     })
     .unwrap_or(false)
+}
+
+/// The sound device that is plugged in, if one is, for the desktop's mixer
+/// (ADR-0471).
+pub(crate) struct Sound;
+
+impl audio_service::Backend for Sound {
+    fn generation(&self) -> u64 {
+        with(|host| host.sounds).unwrap_or(0)
+    }
+    fn available(&self, direction: Direction) -> bool {
+        with(|host| host.sound.available(direction)).unwrap_or(false)
+    }
+    // The desktop polls the host itself.
+    fn open(&mut self, _: usize, direction: Direction) -> Result<(), audio_service::Error> {
+        with(|host| match (host.sound.available(direction), host.sound.running(direction as usize)) {
+            (false, _) => Err(audio_service::Error::NoDevice),
+            (true, true) => Err(audio_service::Error::Busy),
+            (true, false) => host.stream(direction, true),
+        })
+        .unwrap_or(Err(audio_service::Error::NoDevice))
+    }
+    fn close(&mut self, _: usize, direction: Direction) {
+        // One that fails ends the device, which its generation tells.
+        with(|host| host.sound.running(direction as usize).then(|| host.stream(direction, false)));
+    }
+    fn demand(&self) -> usize {
+        with(|host| host.sound.demand()).unwrap_or(0)
+    }
+    fn low(&self) -> usize {
+        Engine::LOW
+    }
+    fn write(&mut self, _: usize, pcm: &[u8]) -> Result<(), audio_service::Error> {
+        with(|host| host.sound.write(pcm)).unwrap_or(Err(audio_service::Error::NoDevice))
+    }
+    fn peek(&mut self, _: usize, pcm: &mut [u8]) -> Result<usize, audio_service::Error> {
+        with(|host| host.sound.peek(pcm)).unwrap_or(Err(audio_service::Error::NoDevice))
+    }
+    fn consume(&mut self, _: usize, bytes: usize) {
+        with(|host| host.sound.consume(bytes));
+    }
+    fn stats(&self, _: usize, direction: Direction) -> StreamStats {
+        with(|host| host.sound.stats(direction)).unwrap_or_default()
+    }
 }
 
 /// The disk on one port, for the desktop's volume. Another one plugged in
@@ -1350,7 +1618,8 @@ pub(crate) fn serve(
     desktop: impl FnOnce() -> Result<(), &'static str>,
     probes: impl FnOnce(&mut Io<'_, '_>) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    let mut host = Host::new(frames)?;
+    // SAFETY: boot CPU only, one session a start, and only here.
+    let mut host = Host::new(frames, unsafe { &mut *(&raw mut ENGINE) })?;
     host.start()?;
     let until = host.now() + FIRST_LOOK;
     while host.stopped.is_none() && host.busy() && host.now() < until {

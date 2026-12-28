@@ -57,5 +57,5 @@ its own.
   hub is tested as data only: QEMU has no such hub.
 - No SuperSpeed hubs, one interface a device (the first), keyboards by the
   boot protocol, one disk of 512-byte blocks.
-- No USB sound, camera or Bluetooth on the desktop; sound and Bluetooth have
-  their own proofs.
+- No USB camera or Bluetooth on the desktop; Bluetooth has its own proof.
+  Sound came with ADR-0471.

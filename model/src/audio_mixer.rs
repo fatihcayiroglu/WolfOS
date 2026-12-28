@@ -19,7 +19,7 @@ const LEAD: usize = 4096;
 /// About 85 ms of silence after the last sound. A device has taken a
 /// sample from memory before its codec has played it, and stopping it
 /// drops the difference: QEMU's codec holds up to 43 ms.
-const TAIL: usize = 16 * 1024;
+pub(crate) const TAIL: usize = 16 * 1024;
 /// More than any device ring holds, so a pump always ends.
 const MAX_BLOCKS: usize = 256;
 

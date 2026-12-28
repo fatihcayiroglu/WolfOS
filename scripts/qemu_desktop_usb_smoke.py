@@ -7,7 +7,7 @@ everybody starts, with an xHCI controller behind VT-d.
    key and a button held, PS/2 takes over, and both are plugged in again;
    then a tablet; then the stick is pulled out and the desktop goes on.
 2. The same stick again: its files are there. A keyboard and a tablet behind
-   hubs, unplugged with them; devices nothing here can use. The machine is powered off with everything plugged in.
+   hubs, unplugged with them; a sound device, and devices nothing here can use. The machine is powered off with everything plugged in.
 3. A disk controller too: its disk is the desktop's, not the stick.
 
 The image decides, not only what the kernel says. This proves nothing about
@@ -190,11 +190,13 @@ def proof(iso: Path) -> None:
             return leave(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF ")
 
         strange = ["-device", "usb-ccid,bus=usb.0,port=5", "-audiodev", "none,id=silent",
-                   "-device", "usb-audio,bus=usb.0,port=6,audiodev=silent"]
+                   "-device", "usb-audio,bus=usb.0,port=6,audiodev=silent",
+                   # One sound device is used; the second is not.
+                   "-device", "usb-audio,bus=usb.0,port=7,audiodev=silent"]
         hubs = [word for device in ("usb-hub,id=hub,port=4", "usb-kbd,port=4.1", "usb-hub,port=4.2", "usb-tablet,port=4.2.1")
                 for word in ("-device", f"{device},bus=usb.0")]
         output = boot(again, [*stick(image), *strange, *hubs])
-        require(check(output, ("xhci",), ["disk", "hub", "keyboard", "hub", "tablet", "hub", "keyboard"], 4, 2))
+        require(check(output, ("xhci",), ["disk", "sound", "hub", "keyboard", "hub", "tablet", "hub", "keyboard"], 4, 2))
         if output.count("reason=no_driver again=0") != 2 or "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk " not in output or "layout=us " not in output:
             raise ValueError("the volume of the first boot was not mounted beside unknown devices")
         print("PASS: the stick's files are there again; devices without a driver were left alone", flush=True)
