@@ -226,10 +226,10 @@ def proof(iso: Path) -> None:
         require(check(output, ("xhci",), ["disk"], 0, 0))
         said = re.search(r"WOLFOS_DISK_QUEUE writes=(\d+) flushes=\d+ promised=(\d+) ", output)
         # Installing is a copy too; the first second's writes are free.
-        disk = (int(said[1]) - RATE) / RATE / 4 if said else 0
-        if not said or not int(said[2]) or max(held) > disk / 2:
-            raise ValueError(f"copies held the desktop for {held} s, and the stick for {disk:.1f} s: {said and said[0]}")
-        print(f"PASS: a slow stick held the desktop for {max(held):.2f} s at most, and was busy for {disk:.1f} s a copy", flush=True)
+        busy = (int(said[1]) - RATE) / RATE / 4 if said else 0
+        if not said or not int(said[2]) or max(held) > busy / 2:
+            raise ValueError(f"copies held the desktop for {held} s, and the stick for {busy:.1f} s: {said and said[0]}")
+        print(f"PASS: a slow stick held the desktop for {max(held):.2f} s at most, and was busy for {busy:.1f} s a copy", flush=True)
 
         before = image.read_bytes()
 

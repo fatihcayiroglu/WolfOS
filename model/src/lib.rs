@@ -14,8 +14,10 @@
 // Ring-3 processes: ownership, the multi-resident table, the ready queue
 // and the event wait gate built on them.
 pub mod access_tree;
+pub mod aml_vm;
 pub mod ati_2d;
 pub mod device_manager;
+pub mod embedded_controller;
 pub mod device_profile;
 pub mod display_features;
 pub mod bmp;
