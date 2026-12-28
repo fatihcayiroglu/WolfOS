@@ -9,7 +9,7 @@ use crate::wolffs::{Disk, IoError};
 use wolfos_model::write_behind::{self, Behind};
 pub(crate) use wolfos_model::write_behind::Drive;
 #[cfg(any(nvme_desktop, ahci_desktop))]
-pub(crate) use wolfos_model::write_behind::Failure;
+pub(crate) use wolfos_model::write_behind::{Command, Failure, LANES};
 
 /// The block size WolfFiles works with.
 pub(crate) const BLOCK: usize = crate::wolf_files::BLOCK;
@@ -149,8 +149,8 @@ pub(crate) fn run(
     }
     let counts = state.queue.counts();
     serial::write_fmt(format_args!(
-        "WOLFOS_DISK_DESKTOP_OK reads={} writes={} flushes={} refused={}\n",
-        counts.reads, counts.writes, counts.flushes, counts.refused
+        "WOLFOS_DISK_DESKTOP_OK reads={} writes={} flushes={} refused={} cancelled={}\n",
+        counts.reads, counts.writes, counts.flushes, counts.refused, counts.cancelled
     ));
     Ok(())
 }
