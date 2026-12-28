@@ -28,7 +28,7 @@ from qemu_desktop_session_smoke import Qmp, wait_for
 DISK_BYTES = 8 << 20
 SECTORS = DISK_BYTES // 512
 SERIAL = "WOLFDESK"
-COUNTS = re.compile(r"(?m)^WOLFOS_DISK_DESKTOP_OK reads=(\d+) writes=(\d+) flushes=(\d+) refused=(\d+) cancelled=(\d+)\r?$")
+COUNTS = re.compile(r"(?m)^WOLFOS_DISK_DESKTOP_OK reads=(\d+) writes=(\d+) through=(\d+) flushes=(\d+) refused=(\d+) cancelled=(\d+)\r?$")
 FILES = re.compile(r"(?m)^WOLFOS_DESKTOP_FILES volume=wolffs storage=(ram|disk) generation=(\d+) files=(\d+) free_kib=\d+\r?$")
 MAPPED = r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) faults_during_io=0\r?$"
 CHECK = "WOLFOS_DESKTOP_COMMAND name=disk_check"
@@ -93,8 +93,9 @@ def check_halted(kind: str, output: str, refused: int) -> str | None:
     counts = COUNTS.findall(output)
     if len(counts) != 1:
         return f"{len(counts)} disk summaries, want one"
-    reads, writes, flushes, said, cancelled = map(int, counts[0])
-    if not reads or not writes or not flushes or said != refused:
+    reads, writes, through, flushes, said, cancelled = map(int, counts[0])
+    # A write through the disk's cache (FUA) is on it for good without a flush.
+    if not reads or not writes or not through + flushes or through > writes or said != refused:
         return f"disk summary {counts[0]}, want {refused} refused"
     problem = vtd.check_evidence(KINDS[kind], output)
     if problem:
@@ -237,7 +238,7 @@ def proof(kind: str, iso: Path) -> None:
         require(check_mount(kind, output, 4))
         # The write was refused beside others. NVMe says which it was, and that
         # save fails. AHCI does not, so all are done once more, one by one, and
-        # nothing fails (ADR-0473).
+        # nothing fails (ADR-0480).
         told = output.count("WOLFOS_AHCI_COMMAND_REFUSED")
         if told != (kind == "ahci"):
             raise ValueError(f"the refusal was seen {told} times")

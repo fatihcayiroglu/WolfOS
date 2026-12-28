@@ -25,7 +25,7 @@ const KEPT: usize = 1152;
 /// eye bridges, and longer than most disks take.
 const PATIENCE: u64 = 2;
 /// After a wait nobody waits again for this many times as long: programs'
-/// calls, sound's above all, are answered between (ADR-0476).
+/// calls, sound's above all, are answered between (ADR-0483).
 const REST: u64 = 4;
 /// Looks at a command before the desktop goes on without it.
 const LOOKS: u32 = 20_000;
@@ -313,8 +313,8 @@ pub(crate) fn run(
     }
     let counts = state.queue.counts();
     serial::write_fmt(format_args!(
-        "WOLFOS_DISK_DESKTOP_OK reads={} writes={} flushes={} refused={} cancelled={}\n",
-        counts.reads, counts.writes, counts.flushes, counts.refused, counts.cancelled
+        "WOLFOS_DISK_DESKTOP_OK reads={} writes={} through={} flushes={} refused={} cancelled={}\n",
+        counts.reads, counts.writes, counts.through, counts.flushes, counts.refused, counts.cancelled
     ));
     Ok(())
 }

@@ -87,7 +87,7 @@ static int names(void) {
     if (wolf_rename("kept", "/system/kept") != -EACCES || wolf_make_folder("/x") != -EACCES) return 11;
     if (wolf_file_info("system/apps/ls.elf", &info) || info.bits || !info.size) return 12;
     if (wolf_remove("kept")) return 13;
-    /* All of it is on the disk, and nonsense is refused (ADR-0475). */
+    /* All of it is on the disk, and nonsense is refused (ADR-0482). */
     return wolf_sync(1000) || wolf_sync(1001) != -EINVAL ? 14 : 0;
 }
 

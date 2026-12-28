@@ -269,7 +269,7 @@ pub fn load(text: &[u8]) -> Stored {
 
 /// The window's last row: where the values are kept, or that they could
 /// not be written. `network`: it was what the user decided about it.
-/// `waits`: the disk is still writing it (ADR-0475).
+/// `waits`: the disk is still writing it (ADR-0482).
 pub const fn stored_note(written: Option<bool>, network: bool, waits: bool) -> &'static [u8] {
     match written {
         Some(true) if waits => b" Saving: not on the disk yet.",

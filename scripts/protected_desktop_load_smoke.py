@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The desktop's disk, network and sound under load, and a power cut in the
-middle of it (ADR-0476).
+middle of it (ADR-0483).
 
 On the protected desktop, first an NVMe and then a SATA disk, each held to so
 many commands a second that every file takes a while:

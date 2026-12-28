@@ -52,7 +52,7 @@ pub const SYS_FILE_INFO: u64 = 80;
 /// SYNC (88: ticks): waits at most that long until every change made before is
 /// on the disk, this program's saved files among them: 0; -EAGAIN if it takes
 /// longer, -EIO if the disk failed, -ENODEV if the files are only in memory
-/// (ADR-0475). CLOSE saves a file so that a reader finds the old or the new
+/// (ADR-0482). CLOSE saves a file so that a reader finds the old or the new
 /// one whatever happens; only SYNC says that the new one stays.
 pub const SYS_SYNC: u64 = 88;
 pub const INFO_BYTES: usize = 16;
@@ -190,7 +190,7 @@ pub trait Store {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail>;
     /// The size of what is at `path`, and whether it is a folder.
     fn info(&mut self, path: &str) -> Result<(u64, bool), Fail>;
-    /// Whether `read_file` of `path` would not wait for the disk (ADR-0474).
+    /// Whether `read_file` of `path` would not wait for the disk (ADR-0481).
     /// If not, it is on its way: ask again as `who`.
     fn ready(&mut self, _who: u64, _path: &str) -> bool {
         true
@@ -376,7 +376,7 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
     }
 
     /// Whether `call` would not wait for the disk now. If not, what it needs
-    /// is on its way, and the program goes on waiting (ADR-0474).
+    /// is on its way, and the program goes on waiting (ADR-0481).
     pub fn ready(&self, pid: u64, program: &str, number: u64, args: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> bool {
         match number {
             SYS_OPEN => {
@@ -890,6 +890,12 @@ mod tests {
         ] {
             assert_eq!(value, (-c_sdk_number(name)) as u64, "{name}");
         }
+    }
+
+    #[test]
+    fn sync_is_the_c_sdks_number_and_no_other_calls() {
+        assert_eq!(SYS_SYNC, c_sdk_number("SYS_SYNC") as u64);
+        assert!(![SYS_REMOVE, SYS_RENAME, SYS_MAKE_FOLDER, SYS_FILE_INFO].contains(&SYS_SYNC));
     }
 
     /// A program's memory: one page at 0x40_0000; only its second half is

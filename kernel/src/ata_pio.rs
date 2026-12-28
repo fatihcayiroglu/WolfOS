@@ -7,7 +7,7 @@
 //! bit 0 clear) still answers port I/O at 0x1F0-0x1F7 and 0x3F6: this
 //! driver moves up to eight 512-byte sectors a command through the data
 //! port, looking at the status register with interrupts off (nIEN) and never
-//! waiting for it once the disk is found (ADR-0473), and
+//! waiting for it once the disk is found (ADR-0480), and
 //! never touches the controller's bus-master (DMA) registers or its PCI
 //! command register. QEMU's `piix3-ide` is such a controller; so are older
 //! PCs and current ones with legacy IDE enabled in the firmware.
@@ -100,7 +100,7 @@ pub struct Ata<P: Ports> {
     buffer: [u8; MOST * SECTOR],
 }
 
-/// The command under way (ADR-0471, ADR-0473).
+/// The command under way (ADR-0471, ADR-0480).
 struct UnderWay {
     command: u8,
     lba: u64,
