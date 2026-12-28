@@ -761,6 +761,7 @@ pub mod desk {
     use wolfos_model::display_viewport::{self, Area as PixelArea, Viewport};
     use wolfos_model::png;
     use wolfos_model::screenshot::{Shot, What};
+    use wolfos_model::write_behind::Progress;
     use wolfos_model::boot_slots::SlotState;
     use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
@@ -1218,6 +1219,17 @@ pub mod desk {
         editor: &'a mut Editor,
         /// Files WolfEditor saved so far, and the last one's size.
         saves: (u64, usize),
+        /// The change WolfEditor's last save was, while the disk writes it.
+        saving: Option<u64>,
+        /// How far the disk was when the windows last said so.
+        progress: Progress,
+        /// The person asked to leave, in WolfTerminal or not, when the disk
+        /// had this much still to come (ADR-0475).
+        leaving: Option<(Action, bool, u64)>,
+        /// They were told what is lost if they leave now.
+        told: bool,
+        /// The check of the disk need not wait for it to go on.
+        checking: bool,
         /// Whether the last settings change was written to WolfFS.
         stored: Option<bool>,
         /// It was `network.conf`.
@@ -1586,6 +1598,15 @@ pub mod desk {
         fn ready(&mut self, path: &str, copies: bool) -> bool {
             self.system(path) || self.0.ready(wolf_files::BY_SHELL, path, copies) && self.0.package_ready(wolf_files::BY_SHELL, path)
         }
+        fn settled(&mut self) -> bool {
+            self.0.settled()
+        }
+        fn checked(&mut self) -> bool {
+            self.0.checked()
+        }
+        fn eject(&mut self) -> Result<(), &'static [u8]> {
+            self.0.eject().map_err(wolf_files::error_name)
+        }
         fn settle(&mut self) -> Result<(), &'static [u8]> {
             self.0.settle().map_err(wolf_files::error_name)
         }
@@ -1597,6 +1618,7 @@ pub mod desk {
             super::desktop_shell::Storage {
                 persistent: self.0.on_disk(),
                 kib: self.0.capacity_kib(),
+                progress: self.0.progress(),
                 spare_sectors: self.1.as_ref().map(|disk| disk.blocks()),
                 system: self.0.system().map(|state| match state {
                     Ok(state) => Ok(installed(state)),
@@ -1624,13 +1646,7 @@ pub mod desk {
             self.0.trust_medium().map(installed).map_err(wolf_files::system_error_name)
         }
         fn check_system(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
-            let Some(state) = self.0.system() else { return Ok(()) };
-            let name = |why| wolf_files::system_error_name(wolf_files::SystemError::Disk(why));
-            let state = state.map_err(name)?;
-            for slot in [state.active, state.active.other()].into_iter().take(1 + usize::from(state.previous)) {
-                each(slot, self.0.kernel_intact(&state, slot).map_err(name)?);
-            }
-            Ok(())
+            self.0.check_kernels(each).map_err(wolf_files::system_error_name)
         }
         fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
             let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;
@@ -1784,6 +1800,11 @@ pub mod desk {
                 editor_window,
                 editor: wolf_editor,
                 saves: (0, 0),
+                saving: None,
+                progress: Progress::default(),
+                leaving: None,
+                told: false,
+                checking: false,
                 stored: None,
                 stored_network: false,
                 settings_saves: 0,
@@ -1875,6 +1896,13 @@ pub mod desk {
         /// A whole file, for a program's READ call (ADR-0343).
         pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, wolf_files::Error> {
             self.files.read_file(path, out)
+        }
+
+        /// How far the changes made so far have come (ADR-0475); `None` if they
+        /// are only in memory.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn progress(&self) -> Option<Progress> {
+            self.files.on_disk().then(|| self.files.progress())
         }
 
         /// Whether `read_file` of `path` would not wait for the disk, nor
@@ -2938,19 +2966,119 @@ pub mod desk {
             }
         }
 
+        /// Say in the windows how far the disk is with what was saved
+        /// (ADR-0475). False if they said so already.
+        fn follow_disk(&mut self) -> Result<bool, DeskError> {
+            let progress = self.files.progress();
+            let before = core::mem::replace(&mut self.progress, progress);
+            if progress == before {
+                return Ok(false);
+            }
+            if let Some(kept) = self.saving.and_then(|mark| progress.stays(mark)) {
+                self.saving = None;
+                if kept { self.editor.kept() } else { self.editor.lost() }
+                self.show_editor()?;
+            }
+            if (progress.waits(), progress.failed) != (before.waits(), before.failed) {
+                self.show_files()?;
+                self.show_settings()?;
+            }
+            Ok(true)
+        }
+
+        /// `action`, unless it ends the session while the disk still writes:
+        /// then nothing yet, and `left` gives it once the disk is done.
+        fn leave(&mut self, action: Action, typed: bool) -> Result<Action, DeskError> {
+            if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+                return Ok(action);
+            }
+            self.files.close();
+            let progress = self.files.progress();
+            if !progress.waits() || progress.failed && self.told {
+                return Ok(action);
+            }
+            self.leaving = Some((action, typed, progress.given));
+            self.notify(b"writing your files to the disk first")?;
+            Ok(Action::None)
+        }
+
+        /// What the person asked for when they left, if the disk has kept
+        /// everything by now. If it failed they are told, and stay.
+        fn left(&mut self) -> Result<Option<Action>, DeskError> {
+            let Some((action, typed, mark)) = self.leaving else { return Ok(None) };
+            let Some(kept) = self.files.progress().stays(mark) else { return Ok(None) };
+            self.leaving = None;
+            if kept {
+                return Ok(Some(action));
+            }
+            self.told = true;
+            self.notify(b"the disk failed: the last changes are lost if you leave. Ask again to leave")?;
+            if typed {
+                self.term.write(&mut self.desktop, super::desktop_shell::PROMPT)?;
+            }
+            Ok(Some(Action::None))
+        }
+
+        /// Whether `go_on` has more to do at once: a check of the disk.
+        pub const fn checking(&self) -> bool {
+            self.checking
+        }
+
+        /// How the files are on a disk that was not closed, once they have
+        /// been read (ADR-0476). The person is told too.
+        #[inline(never)]
+        pub fn check_report(&mut self) -> Option<Result<wolf_files::Verified, wolf_files::Error>> {
+            let report = self.files.take_report()?;
+            let mut line = Line::<96>::new();
+            line.put(b"WolfOS was cut off: ");
+            match report {
+                Ok(read) if read.bad == 0 => {
+                    line.number(read.files.into());
+                    line.put(b" files checked, all whole");
+                }
+                Ok(read) => {
+                    line.number(read.bad.into());
+                    line.put(b" of ");
+                    line.number(read.files.into());
+                    line.put(b" files are damaged. disk check names them");
+                }
+                Err(_) => line.put(b"the files could not be checked"),
+            }
+            // What the status bar says is all that could fail.
+            let _ = self.notify(line.as_bytes());
+            Some(report)
+        }
+
+        /// Say on the disk that the session ended as it should.
+        pub fn close_files(&mut self) {
+            self.files.close();
+        }
+
+        /// Whether the person asked to leave and the disk is not done yet.
+        pub const fn leaving(&self) -> bool {
+            self.leaving.is_some()
+        }
+
         /// Go on with what waited for the disk and need not any more
         /// (ADR-0474): what `key` would have said, if there was anything.
         #[inline(never)]
         pub fn go_on(&mut self, facts: impl FnOnce() -> Facts, screen: &mut dyn Output) -> Result<Option<Outcome>, DeskError> {
+            let progress = self.follow_disk()?;
+            self.checking = self.files.step_check() == wolf_files::Step::Went;
             let event = self.files.go_on();
             if let Some(event) = event {
                 self.files_event(event)?;
             }
             let entered = self.shell.may_go_on(&mut ShellVolume(&mut *self.files, &mut self.spare));
-            if event.is_none() && !entered {
+            let leaves = self.left()?;
+            if !progress && event.is_none() && !entered && leaves.is_none() {
                 return Ok(None);
             }
-            let (ran, action) = if entered { self.terminal_input(None, facts)? } else { (None, Action::None) };
+            let (ran, action) = match leaves {
+                Some(action) => (None, action),
+                None if entered => self.terminal_input(None, facts)?,
+                None => (None, Action::None),
+            };
             self.after()?;
             Ok(Some(Outcome { repaint: self.compose(screen)?, ran, action }))
         }
@@ -3042,6 +3170,7 @@ pub mod desk {
                             self.files.refresh();
                             self.show_files()?;
                         }
+                        let action = self.leave(action, true)?;
                         match action {
                             Action::Edit => self.edit_file(true)?,
                             Action::Show(program) => self.show_file(program, true)?,
@@ -3344,6 +3473,7 @@ pub mod desk {
                     }
                     self.first_size(EDITOR_ID)?;
                     self.editor.clear();
+                    self.saving = None;
                     self.show_editor()?;
                 }
                 _ => {}
@@ -3386,6 +3516,7 @@ pub mod desk {
                 let n = path.len().min(held.len());
                 held[..n].copy_from_slice(&path.as_bytes()[..n]);
                 let path = core::str::from_utf8(&held[..n]).unwrap_or("");
+                self.saving = None;
                 if self.files.exists(path) {
                     let files = &mut *self.files;
                     self.editor.load(path, |buf| files.read_file(path, buf).ok());
@@ -3426,7 +3557,13 @@ pub mod desk {
             let (editor, files) = (&mut *self.editor, &mut *self.files);
             match files.write_file(editor.path(), editor.text()) {
                 Ok(()) => {
-                    editor.saved();
+                    let progress = files.progress();
+                    self.saving = progress.waits().then_some(progress.given);
+                    if self.saving.is_some() {
+                        editor.saving();
+                    } else {
+                        editor.saved();
+                    }
                     self.saves = (self.saves.0 + 1, self.editor.text().len());
                     self.show_files()?;
                     // The settings file, edited by hand: use what it says.
@@ -3547,8 +3684,8 @@ pub mod desk {
                     self.launch(APPS[index])?;
                     (None, Action::None)
                 }
-                Entry::Restart => (Some("reboot"), Action::Reboot),
-                Entry::PowerOff => (Some("poweroff"), Action::Poweroff),
+                Entry::Restart => (Some("reboot"), self.leave(Action::Reboot, false)?),
+                Entry::PowerOff => (Some("poweroff"), self.leave(Action::Poweroff, false)?),
             })
         }
 
@@ -5636,7 +5773,7 @@ pub mod desk {
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
             window.term.feed(b"\r\n");
-            window.term.feed(wolf_settings::stored_note(self.stored, self.stored_network));
+            window.term.feed(wolf_settings::stored_note(self.stored, self.stored_network, self.progress.waits()));
             self.settings_window.redraw(&mut self.desktop)?;
             Ok(())
         }
@@ -9055,6 +9192,100 @@ pub mod desk {
             type_us(&mut desk, "layout us\r", &mut b.screen);
             type_us(&mut desk, "disk format\r", &mut b.screen);
             assert!(desk.files_on_disk());
+        }
+
+        thread_local! {
+            /// How far the disk of the test below says it is.
+            static REACHED: core::cell::Cell<Progress> = const { core::cell::Cell::new(Progress { given: 0, kept: 0, failed: false }) };
+        }
+
+        struct Behind(wolf_files::RamDisk<'static>);
+        impl wolf_files::Disk for Behind {
+            fn block_size(&self) -> usize {
+                self.0.block_size()
+            }
+            fn blocks(&self) -> u64 {
+                self.0.blocks()
+            }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), wolf_files::wolffs::IoError> {
+                self.0.read(lba, block)
+            }
+            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), wolf_files::wolffs::IoError> {
+                self.0.write(lba, block)
+            }
+            fn flush(&mut self) -> Result<(), wolf_files::wolffs::IoError> {
+                Ok(())
+            }
+            fn progress(&self) -> Progress {
+                REACHED.get()
+            }
+        }
+
+        #[test]
+        fn windows_tell_what_waits_for_the_disk_and_the_session_ends_after_it() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(desk.progress(), None);
+            let bytes: &'static mut [u8] = Box::leak(vec![0u8; 4096 * 512].into_boxed_slice());
+            desk.set_spare_disk(Box::leak(Box::new(Behind(wolf_files::RamDisk::new(bytes)))));
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            type_us(&mut desk, "disk format\r", &mut b.screen);
+            let reach = |given, kept, failed| REACHED.set(Progress { given, kept, failed });
+            macro_rules! go_on {
+                () => {
+                    desk.go_on(facts, &mut b.screen).unwrap().map(|out| out.action)
+                };
+            }
+            assert_eq!(go_on!(), None);
+            // Saved, but only in memory; then on the disk.
+            type_us(&mut desk, "edit x.txt\r", &mut b.screen);
+            type_us(&mut desk, "hi", &mut b.screen);
+            reach(5, 3, false);
+            assert_eq!(desk.progress(), Some(REACHED.get()));
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            let note = |desk: &Desk<'_>| editor_row(desk, EDITOR_ROWS - 1);
+            assert!(note(&desk).contains("Saving: not on the disk yet."), "{}", note(&desk));
+            assert_eq!(go_on!(), Some(Action::None));
+            assert!(files_row(&desk, 1).contains("Disk, saving"), "{}", files_row(&desk, 1));
+            reach(6, 5, false);
+            go_on!();
+            assert!(note(&desk).contains("Saved."), "{}", note(&desk));
+            assert_eq!(go_on!(), None);
+            // The disk fails before it has the next: the text is unsaved again.
+            type_us(&mut desk, "x", &mut b.screen);
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            reach(6, 5, true);
+            go_on!();
+            assert!(note(&desk).contains("NOT saved: the disk failed."), "{}", note(&desk));
+            assert!(editor_row(&desk, 0).contains("x.txt *"));
+            assert!(files_row(&desk, 1).contains("Disk FAILED"), "{}", files_row(&desk, 1));
+
+            // Leaving waits for the disk, and does not go on by itself without it.
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            reach(8, 7, false);
+            let halt = |desk: &mut Desk<'_>, screen: &mut Vec<u32>| {
+                type_us(desk, "halt", screen);
+                desk.key(ENTER_KEY, true, facts, screen).unwrap().action
+            };
+            assert_eq!(halt(&mut desk, &mut b.screen), Action::None);
+            desk.key(ENTER_KEY, false, facts, &mut b.screen).unwrap();
+            assert!(desk.leaving());
+            go_on!();
+            assert_eq!(go_on!(), None);
+            reach(8, 8, false);
+            assert_eq!(go_on!(), Some(Action::Halt));
+            assert!(!desk.leaving());
+            reach(9, 8, false);
+            assert_eq!(halt(&mut desk, &mut b.screen), Action::None);
+            desk.key(ENTER_KEY, false, facts, &mut b.screen).unwrap();
+            reach(9, 8, true);
+            assert_eq!(go_on!(), Some(Action::None));
+            assert!(!desk.leaving());
+            // Told once, they may.
+            assert_eq!(halt(&mut desk, &mut b.screen), Action::Halt);
         }
 
         #[test]

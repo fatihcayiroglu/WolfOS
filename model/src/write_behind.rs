@@ -115,6 +115,29 @@ pub struct Counts {
     pub at_once: usize,
 }
 
+/// How far what a disk was given has come. Each flush counts as one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Progress {
+    pub given: u64,
+    /// How many of those stay if the power goes now, as far as the disk's
+    /// word is good.
+    pub kept: u64,
+    /// The disk takes no more, and what it has not kept is lost.
+    pub failed: bool,
+}
+
+impl Progress {
+    /// Whether something is still only in memory.
+    pub const fn waits(self) -> bool {
+        self.kept < self.given
+    }
+
+    /// Whether the first `given` stay: `None` while that is not known.
+    pub const fn stays(self, given: u64) -> Option<bool> {
+        if self.kept >= given { Some(true) } else if self.failed { Some(false) } else { None }
+    }
+}
+
 impl Counts {
     /// Commands that have ended, however they did.
     pub const fn ended(&self) -> u64 {
@@ -306,8 +329,8 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
     }
 
     /// Flushes that were accepted, and how many of them are on the disk.
-    pub const fn flushes(&self) -> (u64, u64) {
-        (self.accepted, self.accepted - self.promised as u64)
+    pub const fn progress(&self) -> Progress {
+        Progress { given: self.accepted, kept: self.accepted - self.promised as u64, failed: self.ended.is_some() }
     }
 
     /// Blocks and flushes that are not on the disk yet.
@@ -788,6 +811,13 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
             self.counts.promised += 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
+    fn flushes(&self) -> (u64, u64) {
+        (self.progress().given, self.progress().kept)
     }
 }
 

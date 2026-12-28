@@ -505,7 +505,7 @@ pub fn update(dev: &mut impl BlockDevice, new: &Files<'_>) -> Result<State, Erro
             if !intact(dev, &state, state.active)? {
                 return Err(Error::Damaged);
             }
-            Some(Manifest { version: 0, digest: hash_slot(dev, &state, state.active, Sha256::new(), Sha256::update)?.finish() })
+            Some(Manifest { version: 0, digest: sha256_of(dev, &state, state.active)? })
         }
     };
     if state.start.map_or(state.previous, |start| start.listed[target.index()]) {
@@ -632,12 +632,65 @@ pub fn renew(dev: &mut impl BlockDevice, new: &[u8]) -> Result<State, Error> {
 
 /// Whether the kernel in `slot` matches the digest it was put there with.
 pub fn intact(dev: &mut impl BlockDevice, state: &State, slot: Slot) -> Result<bool, Error> {
-    Ok(match &state.start {
-        Some(start) => {
-            hash_slot(dev, state, slot, Sha256::new(), Sha256::update)?.finish() == start.record.slot(slot).manifest.digest
+    Intact::new(state, slot).step(dev, state, u32::MAX).map(|whole| whole == Some(true))
+}
+
+/// `intact`, a few sectors at a time (ADR-0476).
+pub struct Intact {
+    slot: Slot,
+    /// The kernel's sectors read so far.
+    at: u32,
+    hash: Hash,
+}
+
+enum Hash {
+    Sha256(Sha256),
+    Blake2b(Blake2b),
+}
+
+impl Intact {
+    pub fn new(state: &State, slot: Slot) -> Self {
+        let hash = if state.start.is_some() { Hash::Sha256(Sha256::new()) } else { Hash::Blake2b(Blake2b::new()) };
+        Self { slot, at: 0, hash }
+    }
+
+    /// The next sectors it reads, at most `most`: the first and how many. None
+    /// are left if that is 0.
+    pub fn next(&self, state: &State, most: u32) -> (u64, u32) {
+        let all = state.sizes[self.slot.index()].div_ceil(SECTOR as u32);
+        (cluster(SLOTS[self.slot.index()].cluster) + u64::from(self.at), (all - self.at).min(most))
+    }
+
+    fn read(&mut self, dev: &mut impl BlockDevice, state: &State, most: u32) -> Result<(), Error> {
+        let (first, count) = self.next(state, most);
+        let mut sector = [0; SECTOR];
+        for lba in first..first + u64::from(count) {
+            dev.read(lba, &mut sector)?;
+            let left = state.sizes[self.slot.index()] as usize - self.at as usize * SECTOR;
+            let bytes = &sector[..left.min(SECTOR)];
+            match &mut self.hash {
+                Hash::Sha256(hash) => hash.update(bytes),
+                Hash::Blake2b(hash) => hash.update(bytes),
+            }
+            self.at += 1;
         }
-        None => hash_slot(dev, state, slot, Blake2b::new(), Blake2b::update)?.finish() == state.digests[slot.index()],
-    })
+        Ok(())
+    }
+
+    /// Read those. The answer once none are left.
+    pub fn step(&mut self, dev: &mut impl BlockDevice, state: &State, most: u32) -> Result<Option<bool>, Error> {
+        self.read(dev, state, most)?;
+        if self.next(state, 1).1 != 0 {
+            return Ok(None);
+        }
+        let new = Self::new(state, self.slot).hash;
+        Ok(Some(match (core::mem::replace(&mut self.hash, new), &state.start) {
+            (Hash::Sha256(hash), Some(start)) => hash.finish() == start.record.slot(self.slot).manifest.digest,
+            (Hash::Blake2b(hash), None) => hash.finish() == state.digests[self.slot.index()],
+            // The state is another one than it began with.
+            _ => false,
+        }))
+    }
 }
 
 /// The signature kept for `slot`, and the size and digest its kernel was put
@@ -774,19 +827,12 @@ fn check_fonts(dev: &mut impl BlockDevice, slot: Slot, bytes: &[u8]) -> Result<(
     check_file(dev, FONTS_ON[slot.index()], on)
 }
 
-/// Feed the kernel in `slot` to a hash.
-fn hash_slot<H>(dev: &mut impl BlockDevice, state: &State, slot: Slot, mut hash: H, feed: fn(&mut H, &[u8])) -> Result<H, Error> {
-    let mut left = state.sizes[slot.index()] as usize;
-    let mut sector = [0; SECTOR];
-    let mut lba = cluster(SLOTS[slot.index()].cluster);
-    while left > 0 {
-        dev.read(lba, &mut sector)?;
-        let take = left.min(SECTOR);
-        feed(&mut hash, &sector[..take]);
-        left -= take;
-        lba += 1;
-    }
-    Ok(hash)
+/// The digest of the kernel in `slot`.
+fn sha256_of(dev: &mut impl BlockDevice, state: &State, slot: Slot) -> Result<[u8; 32], Error> {
+    let mut check = Intact { slot, at: 0, hash: Hash::Sha256(Sha256::new()) };
+    check.read(dev, state, u32::MAX)?;
+    let Hash::Sha256(hash) = check.hash else { unreachable!("made above") };
+    Ok(hash.finish())
 }
 
 fn signature_fits(signature: &[u8]) -> bool {
@@ -1726,6 +1772,13 @@ mod tests {
         disk.medium.get_mut(&place).unwrap()[9] ^= 1;
         let state = state(&mut disk).unwrap();
         assert_eq!((intact(&mut disk, &state, Slot::A), intact(&mut disk, &state, Slot::B)), (Ok(true), Ok(false)));
+        for (slot, whole) in [(Slot::A, true), (Slot::B, false)] {
+            let (mut check, mut steps) = (Intact::new(&state, slot), 1);
+            while check.step(&mut disk, &state, 7).unwrap().inspect(|&found| assert_eq!(found, whole)).is_none() {
+                steps += 1;
+            }
+            assert_eq!(steps, state.sizes[slot.index()].div_ceil(7 * SECTOR as u32));
+        }
         assert_eq!(rollback(&mut disk), Err(Error::Damaged));
         assert_eq!(offered(&mut disk)[0], ("a".into(), three, true));
         assert!(!offered(&mut disk)[1].2, "Limine refuses it too");

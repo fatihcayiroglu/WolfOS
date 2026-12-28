@@ -233,10 +233,10 @@ def require(problem: str | None):
         raise ValueError(problem)
 
 
-def check_tone(sink: Path):
+def check_tone(sink: Path, played: tuple[int, int] = TONE):
     """The whole tone and nothing else, sample for sample."""
     heard = sounds(sink.read_bytes()[:sink.stat().st_size // 4 * 4])
-    expected, _ = trimmed(tone(*TONE))
+    expected, _ = trimmed(tone(*played))
     if len(heard) != 1 or mono(heard[0]) != expected:
         raise ValueError(f"heard {[len(one) for one in heard]} frames, want the {len(expected)} of one tone")
 

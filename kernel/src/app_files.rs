@@ -49,6 +49,12 @@ pub const SYS_MAKE_FOLDER: u64 = 79;
 /// FILE_INFO (80: path, length, 16-byte record): the size (u64), then
 /// `INFO_FOLDER` and `INFO_OWN` bits (u64).
 pub const SYS_FILE_INFO: u64 = 80;
+/// SYNC (88: ticks): waits at most that long until every change made before is
+/// on the disk, this program's saved files among them: 0; -EAGAIN if it takes
+/// longer, -EIO if the disk failed, -ENODEV if the files are only in memory
+/// (ADR-0475). CLOSE saves a file so that a reader finds the old or the new
+/// one whatever happens; only SYNC says that the new one stays.
+pub const SYS_SYNC: u64 = 88;
 pub const INFO_BYTES: usize = 16;
 /// It is a folder; its size is 0.
 pub const INFO_FOLDER: u64 = 1;
@@ -71,6 +77,8 @@ pub const MAX_READ: usize = CHUNK;
 
 pub const ENOENT: u64 = (-2i64) as u64;
 pub const EIO: u64 = (-5i64) as u64;
+pub const EAGAIN: u64 = (-11i64) as u64;
+pub const ENODEV: u64 = (-19i64) as u64;
 pub const EBADF: u64 = (-9i64) as u64;
 pub const ENOMEM: u64 = (-12i64) as u64;
 pub const EACCES: u64 = (-13i64) as u64;
@@ -84,6 +92,51 @@ pub const EFBIG: u64 = (-27i64) as u64;
 pub const ENOSPC: u64 = (-28i64) as u64;
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const ENOTEMPTY: u64 = (-39i64) as u64;
+
+/// The longest SYNC, as other calls that wait (10 s).
+pub const MAX_WAIT: u64 = 1000;
+
+/// The change each SYNC under way waits for. A process makes one call at a
+/// time, so `N` processes need as many.
+pub struct Syncs<const N: usize>([Option<(u64, u64)>; N]);
+
+impl<const N: usize> Syncs<N> {
+    pub const fn new() -> Self {
+        Self([None; N])
+    }
+
+    /// Answer `pid`'s call, made at tick `since`; it is `now`. `None` to be
+    /// asked again. `progress` is `None` without a disk.
+    pub fn call(&mut self, pid: u64, args: [u64; 3], (since, now): (u64, u64), progress: Option<Progress>) -> Option<u64> {
+        let [ticks, 0, 0] = args else { return Some(EINVAL) };
+        if ticks > MAX_WAIT {
+            return Some(EINVAL);
+        }
+        let Some(progress) = progress else { return Some(ENODEV) };
+        let mark = self.0.iter().flatten().find(|wait| wait.0 == pid).map_or(progress.given, |wait| wait.1);
+        let answer = match progress.stays(mark) {
+            Some(true) => 0,
+            Some(false) => EIO,
+            None if now.saturating_sub(since) >= ticks => EAGAIN,
+            None => {
+                if !self.0.iter().flatten().any(|wait| wait.0 == pid) {
+                    let Some(place) = self.0.iter_mut().find(|place| place.is_none()) else { return Some(ENOMEM) };
+                    *place = Some((pid, mark));
+                }
+                return None;
+            }
+        };
+        self.ended(pid);
+        Some(answer)
+    }
+
+    /// `pid` waits for nothing any more.
+    pub fn ended(&mut self, pid: u64) {
+        for place in self.0.iter_mut().filter(|place| place.is_some_and(|wait| wait.0 == pid)) {
+            *place = None;
+        }
+    }
+}
 
 /// A process's memory, reached by its own page tables.
 pub trait UserMemory {
@@ -113,6 +166,8 @@ pub enum Fail {
     /// A folder cannot go into itself, or too deep.
     BadPlace,
 }
+
+pub use wolfos_model::write_behind::Progress;
 
 #[path = "desktop_vfs.rs"]
 pub mod mount;
@@ -949,6 +1004,33 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn sync_waits_for_what_was_saved_before_it_and_no_more() {
+        let mut syncs = Syncs::<2>::new();
+        let at = |given, kept, failed| Some(Progress { given, kept, failed });
+        // Nothing waits, no disk, nonsense.
+        assert_eq!(syncs.call(1, [0; 3], (5, 5), at(4, 4, false)), Some(0));
+        assert_eq!(syncs.call(1, [9, 0, 0], (5, 5), None), Some(ENODEV));
+        for args in [[MAX_WAIT + 1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            assert_eq!(syncs.call(1, args, (5, 5), at(4, 4, false)), Some(EINVAL));
+        }
+        // Later changes are not waited for.
+        assert_eq!(syncs.call(1, [9, 0, 0], (5, 5), at(6, 4, false)), None);
+        assert_eq!(syncs.call(2, [9, 0, 0], (6, 6), at(8, 4, false)), None);
+        assert_eq!(syncs.call(3, [9, 0, 0], (6, 6), at(8, 4, false)), Some(ENOMEM));
+        assert_eq!(syncs.call(1, [9, 0, 0], (5, 7), at(9, 6, false)), Some(0));
+        // Its time passes, or the disk fails; what was kept before stays.
+        assert_eq!(syncs.call(2, [9, 0, 0], (6, 14), at(9, 7, false)), None);
+        assert_eq!(syncs.call(2, [9, 0, 0], (6, 15), at(9, 7, false)), Some(EAGAIN));
+        assert_eq!(syncs.call(2, [0; 3], (6, 6), at(9, 7, true)), Some(EIO));
+        assert_eq!(syncs.call(1, [9, 0, 0], (6, 6), at(9, 7, false)), None);
+        assert_eq!(syncs.call(1, [9, 0, 0], (6, 7), at(9, 9, true)), Some(0));
+        // One that ended leaves its place.
+        assert_eq!(syncs.call(1, [9, 0, 0], (6, 6), at(9, 7, false)), None);
+        syncs.ended(1);
+        assert_eq!(syncs.0, [None; 2]);
     }
 
     type Small = AppFiles<4, 2, 6>;
