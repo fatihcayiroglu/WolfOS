@@ -49,12 +49,13 @@ pub fn pixel(col: u32, row: u32) -> Option<u32> {
 pub type Area = (u32, u32, u32, u32);
 
 /// The part of a `width` x `height` screen the arrow covers with its tip
-/// at (`x`, `y`); the tip is always on the screen.
-pub fn area(x: u32, y: u32, width: u32, height: u32) -> Option<Area> {
+/// at (`x`, `y`) and `size` percent of its own; the tip is always on the screen.
+pub fn area(x: u32, y: u32, width: u32, height: u32, size: u16) -> Option<Area> {
     if x >= width || y >= height {
         return None;
     }
-    Some((x, y, WIDTH.min(width - x), HEIGHT.min(height - y)))
+    let length = |units: u32| (units * u32::from(size)).div_ceil(100);
+    Some((x, y, length(WIDTH).min(width - x), length(HEIGHT).min(height - y)))
 }
 
 /// The smallest area holding both, for one repaint when they overlap.
@@ -75,8 +76,9 @@ pub fn overlap(a: Area, b: Area) -> bool {
 /// tip: what `SHAPE` stands for where a unit has more pixels than one.
 const EDGE: [(i32, i32); 7] = [(0, 0), (110, 110), (66, 110), (94, 160), (62, 170), (40, 122), (0, 160)];
 const INSIDE: [(i32, i32); 7] = [(10, 25), (86, 100), (50, 100), (80, 155), (68, 160), (43, 104), (10, 136)];
-/// The largest scale it is drawn at, in percent, and its pixels then.
-const MOST: u32 = 400;
+/// The largest it is drawn, in percent, and its pixels then: twice its size
+/// at the largest scale (ADR-0458).
+const MOST: u32 = 800;
 const PIXELS: usize = (WIDTH * MOST / 100 * HEIGHT * MOST / 100) as usize;
 
 /// The arrow at one screen's scale.
@@ -93,7 +95,7 @@ impl Arrow {
         Self { width: 0, height: 0, cover: [[0; 2]; PIXELS] }
     }
 
-    /// Work it out for a screen that shows the desktop at `percent`.
+    /// Work it out for `percent`: the screen's scale times the pointer's size.
     pub fn shape(&mut self, percent: u16) {
         let percent = u32::from(percent).clamp(1, MOST);
         let length = |units: u32| (units * percent).div_ceil(100);
@@ -181,11 +183,13 @@ mod tests {
 
     #[test]
     fn the_area_is_clipped_at_the_screen_edges() {
-        assert_eq!(area(0, 0, 640, 480), Some((0, 0, WIDTH, HEIGHT)));
-        assert_eq!(area(635, 470, 640, 480), Some((635, 470, 5, 10)));
-        assert_eq!(area(639, 479, 640, 480), Some((639, 479, 1, 1)));
-        assert_eq!(area(640, 0, 640, 480), None);
-        assert_eq!(area(0, 480, 640, 480), None);
+        assert_eq!(area(0, 0, 640, 480, 100), Some((0, 0, WIDTH, HEIGHT)));
+        assert_eq!(area(635, 470, 640, 480, 100), Some((635, 470, 5, 10)));
+        assert_eq!(area(639, 479, 640, 480, 100), Some((639, 479, 1, 1)));
+        assert_eq!(area(640, 0, 640, 480, 100), None);
+        assert_eq!(area(0, 480, 640, 480, 100), None);
+        assert_eq!(area(10, 10, 640, 480, 150), Some((10, 10, 17, 26)));
+        assert_eq!(area(620, 470, 640, 480, 200), Some((620, 470, 20, 10)));
     }
 
     fn drawn(percent: u16, corner: (i32, i32), size: (u32, u32), tip: (i32, i32), under: u32) -> Vec<u32> {
@@ -213,7 +217,7 @@ mod tests {
     #[test]
     fn larger_it_is_smooth_and_stays_in_its_area() {
         let under = 0xff40_8020;
-        for percent in [75, 125, 150, 175, 200, 250, 300, 400] {
+        for percent in [75, 125, 150, 175, 200, 250, 300, 400, 600, 800] {
             let scale = |units: u32| (units * u32::from(percent)).div_ceil(100);
             let (w, h) = (scale(WIDTH), scale(HEIGHT));
             let tile = drawn(percent, (-5, -5), (w + 10, h + 10), (0, 0), under);

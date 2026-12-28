@@ -24,13 +24,12 @@ Unicode's own files pass: 1,187 grapheme breaks, 91,707 bidirectional
 character cases and 770,241 class cases. 300 rounds of damaged fonts are read
 without a panic or an access out of range.
 
-Every assigned character has a glyph in 72 blocks: Latin with its
-supplements and Extended-A to C and E, IPA, Greek Extended, Cyrillic,
+Every assigned character has a glyph in 57 blocks, and a test asks for each:
+Latin with its supplement and Extended-A, B and E, IPA, Greek Extended, Cyrillic,
 Armenian, Georgian, Devanagari, Bengali, Gurmukhi, Gujarati, Tamil, Malayalam,
-Thai, Ethiopic, Cherokee, kana, Bopomofo, Hangul, the CJK radicals, arrows,
-mathematics, Miscellaneous Symbols and others; a test asks for the letters
-among them. Damaged fonts are also shaped and drawn whole: 60 of them with
-the slowest page under a second.
+Thai, Ethiopic, kana, Bopomofo, Hangul, the CJK radicals, arrows,
+mathematics, Miscellaneous Symbols and others. Damaged fonts are also shaped
+and drawn whole: 60 of them, the slowest page in 0.22 s on the build host.
 
 Partly covered, with glyphs of all assigned: Greek and Coptic 121 of 135 (no
 Coptic), Hebrew 87 of 88, Arabic 247 of 248, Arabic Extended-A 74 of 95, Oriya

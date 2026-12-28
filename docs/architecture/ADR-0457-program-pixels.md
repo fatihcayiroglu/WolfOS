@@ -24,7 +24,7 @@ own designs, so Arabic or Chinese showed as missing.
   of the screen at any scale.
 - The windows' memory is taken from RAM when the desktop starts, a 64th of
   what is free for each of four, from 3 to 48 MiB, not from the kernel's
-  image. A window too large for that at a scale gets 300, 200 or 100 %.
+  image, and given back when the desktop ends. A window too large for that at a scale gets 300, 200 or 100 %.
 - Work stays bounded: a list writes at most what a full list writes at 100 %
   (201 million pixels), and triangles have their budget times up to four.
   What goes past is left out and counted.

@@ -944,6 +944,20 @@ struct ProgramMemory {
     depth: &'static mut [u16],
 }
 
+/// The frames of `program_memory`: the first one's address, and how many.
+static mut PROGRAM_FRAMES: (u64, usize) = (0, 0);
+
+/// Give them back once the desktop has ended.
+fn free_program_memory() {
+    // SAFETY: boot CPU only; the desktop that had them has returned, and the
+    // programs drew into them through it alone.
+    let (at, count) = unsafe { core::mem::replace(&mut *(&raw mut PROGRAM_FRAMES), (0, 0)) };
+    let freed = (0..count as u64).filter(|n| crate::pmm::free_frame(at + n * 4096).is_ok()).count();
+    if freed != count {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=memory freed={freed} of={count}\n"));
+    }
+}
+
 /// Memory for the programs' windows, kept while the desktop runs: a 64th of
 /// what is free for each, from what the largest window needs at 100 percent
 /// to what it needs at 400 (ADR-0457). None if there is not even the least.
@@ -956,9 +970,11 @@ fn program_memory(hhdm: u64) -> Option<ProgramMemory> {
         // Four bytes a pixel for each window, two for the depths.
         let bytes = pixels * (4 * app_windows::SLOTS + 2);
         if let Some(at) = crate::pmm::allocate_run(bytes.div_ceil(PAGE)) {
+            // SAFETY: boot CPU only.
+            unsafe { PROGRAM_FRAMES = (at, bytes.div_ceil(PAGE)) };
             let at = hhdm.checked_add(at)? as *mut u32;
-            // SAFETY: these frames are this call's alone and never freed; the
-            // HHDM maps all of RAM, and what is written first is zeros.
+            // SAFETY: these frames are this call's alone until the
+            // desktop has ended; the HHDM maps all of RAM, and what is written first is zeros.
             let all = unsafe {
                 core::ptr::write_bytes(at.cast::<u8>(), 0, bytes);
                 core::slice::from_raw_parts_mut(at, bytes / 4)
@@ -1288,6 +1304,18 @@ pub fn run_prepared(
 /// `halt` command; interrupts are off again on return. Its files live on
 /// `disk`, or on the legacy IDE disk if there is one. Called once.
 pub fn run(
+    boot: Boot,
+    adapters: Adapters,
+    device: &mut dyn Backend,
+    link: &mut dyn net_service::Backend,
+    disk: Option<&'static mut dyn wolf_files::Disk>,
+) {
+    desktop(boot, adapters, device, link, disk);
+    free_program_memory();
+}
+
+#[inline(never)]
+fn desktop(
     boot: Boot,
     adapters: Adapters,
     device: &mut dyn Backend,

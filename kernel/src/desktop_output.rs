@@ -69,6 +69,8 @@ pub struct Shown<'a> {
     canvas: (u32, u32),
     /// The arrow's tip, in desktop units.
     pointer: (u32, u32),
+    /// The arrow's size, in percent.
+    size: u16,
     /// Whether the arrow is drawn: only with a working mouse.
     pub arrow: bool,
     tile: &'static mut [u32],
@@ -113,6 +115,7 @@ impl<'a> Shown<'a> {
             outputs: [None; SCREENS],
             canvas: (0, 0),
             pointer: (0, 0),
+            size: 100,
             arrow: false,
             tile: &mut memory.tile,
             glyphs,
@@ -151,6 +154,15 @@ impl<'a> Shown<'a> {
         let adapters = self.adapters.borrow();
         let views: [_; SCREENS] = core::array::from_fn(|n| desk.screen_view(n));
         let mut any = false;
+        let size = desk.pointer_size();
+        if size != core::mem::replace(&mut self.size, size) {
+            for (output, arrow) in self.outputs.iter().zip(self.arrows.iter_mut()) {
+                if let Some(output) = output {
+                    arrow.shape(output.on.view.percent() * size / 100);
+                }
+            }
+            any = true;
+        }
         for (n, (view, output)) in views.into_iter().zip(self.outputs.iter_mut()).enumerate() {
             let now = view.zip(adapters.frame(n)).map(|(on, frame)| Output { frame, on });
             let same = match (&now, &*output) {
@@ -173,7 +185,7 @@ impl<'a> Shown<'a> {
             if inset != (0, 0) {
                 frame.clear();
             }
-            self.arrows[n].shape(view.percent());
+            self.arrows[n].shape(view.percent() * size / 100);
             let (width, height) = view.logical_size();
             serial::write_fmt(format_args!(
                 "WOLFOS_DESKTOP_SCREEN screen={} size={}x{} logical={width}x{height} left={left} percent={}{}\n",
@@ -197,7 +209,7 @@ impl<'a> Shown<'a> {
 
     fn arrow_area(&self) -> Option<cursor::Area> {
         let (width, height) = self.canvas;
-        self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, width, height)).flatten()
+        self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, width, height, self.size)).flatten()
     }
 
     /// Put the arrow where the desk has the pointer, repainting where it was

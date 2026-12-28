@@ -59,6 +59,7 @@ pub mod unicode_tables;
 pub mod words;
 pub mod unicode_text;
 pub mod display_scale;
+pub mod ease;
 pub mod screen_modes;
 pub mod screen_setup;
 

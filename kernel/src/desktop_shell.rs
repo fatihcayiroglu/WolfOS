@@ -23,6 +23,7 @@ use crate::shell_command;
 use shell_command::Command;
 use wolfos_model::screen_modes::{self, SCREENS};
 use wolfos_model::screenshot::Shot;
+use wolfos_model::ease::POINTERS;
 use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
@@ -38,7 +39,7 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font", b"access", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
@@ -226,6 +227,42 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.put(b", text ");
     reply.number(facts.setup.letters.into());
     reply.put(b"%\r\nscreens turn [1|2] 0|90|180|270\r\nscreens second right|left|above|below|mirror\r\nscreens primary 1|2, screens text 100|150|200\r\n");
+}
+
+/// `access`: what makes the desktop easier to see and to use (ADR-0458);
+/// `access contrast on`, `access sticky off` and `access pointer 200`
+/// change it.
+fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("access");
+    let (word, rest) = wanted.iter().position(|&b| b == b' ').map_or((wanted, &b""[..]), |at| (&wanted[..at], trim(&wanted[at..])));
+    let mut ease = facts.setup.ease;
+    let switch = || match rest {
+        b"on" => Some(true),
+        b"off" => Some(false),
+        _ => None,
+    };
+    let changed = match word {
+        b"contrast" => switch().map(|on| ease.contrast = on),
+        b"sticky" => switch().map(|on| ease.sticky = on),
+        b"pointer" => POINTERS.into_iter()
+            .find(|size| core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).is_ok_and(|text| text.parse() == Ok(*size)))
+            .map(|size| ease.pointer = size),
+        _ => None,
+    };
+    if changed.is_some() {
+        reply.action = Action::Setup(Setup { ease, ..facts.setup });
+    }
+    let on = |on: bool| if on { &b"on"[..] } else { b"off" };
+    reply.put(b"high contrast ");
+    reply.put(on(ease.contrast));
+    reply.put(b", sticky keys ");
+    reply.put(on(ease.sticky));
+    reply.put(b", pointer ");
+    reply.number(ease.pointer.into());
+    reply.put(b"%\r\n");
+    if changed.is_none() {
+        reply.put(b"access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\n");
+    }
 }
 
 /// `resolution`: what each screen shows and can show; `resolution 1280x720`
@@ -2232,6 +2269,11 @@ impl Shell {
             {
                 return screens_command(trim(rest), facts, reply);
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"access")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return access_command(trim(rest), facts, reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"resolution")
                 && (rest.is_empty() || rest[0] == b' ')
             {
@@ -2294,7 +2336,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",

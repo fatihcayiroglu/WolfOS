@@ -6,6 +6,7 @@
 //! values into the file's text and back.
 
 use wolfos_model::audio_service::Controls;
+use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::key_layouts::KeyLayout;
 use wolfos_model::civil_time::{parse_zone, zone_text};
 use wolfos_model::screen_modes::{self, Info, SCREENS};
@@ -45,11 +46,16 @@ pub enum Row {
     Primary,
     /// How large text windows write.
     Letters,
+    /// High contrast, sticky keys, the pointer's size (ADR-0458).
+    Contrast,
+    Sticky,
+    Pointer,
 }
 
-const ROWS: [Row; 14] = [
+const ROWS: [Row; 17] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
     Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Letters,
+    Row::Contrast, Row::Sticky, Row::Pointer,
 ];
 
 /// What a key asks the desktop to do.
@@ -74,6 +80,7 @@ pub enum Change {
     Place(i8),
     Primary,
     Letters(i8),
+    Ease(Ease),
     /// The next size this screen offers (+1) or the one before (-1).
     Screen(usize, i8),
 }
@@ -225,8 +232,8 @@ impl Settings {
         ROWS[self.row]
     }
 
-    /// A key press, given the speed in use. Releases change nothing.
-    pub fn key(&mut self, usage: u16, down: bool, speed: u8, audio: Controls) -> Change {
+    /// A key press, given the values in use. Releases change nothing.
+    pub fn key(&mut self, usage: u16, down: bool, speed: u8, audio: Controls, ease: Ease) -> Change {
         if !down {
             return Change::None;
         }
@@ -259,6 +266,12 @@ impl Settings {
             Row::Place => Change::Place(step as i8),
             Row::Primary => Change::Primary,
             Row::Letters => Change::Letters(step as i8),
+            Row::Contrast => Change::Ease(Ease { contrast: !ease.contrast, ..ease }),
+            Row::Sticky => Change::Ease(Ease { sticky: !ease.sticky, ..ease }),
+            Row::Pointer => {
+                let at = POINTERS.iter().position(|&size| size == ease.pointer).unwrap_or(0) as isize;
+                Change::Ease(Ease { pointer: POINTERS[(at + step).rem_euclid(POINTERS.len() as isize) as usize], ..ease })
+            }
             Row::Screen => Change::Screen(0, step as i8),
             Row::Second => Change::Screen(1, step as i8),
         }
@@ -315,6 +328,18 @@ impl Settings {
                     out(b"Text size        ");
                     share(setup.letters, out);
                 }
+                Row::Contrast => {
+                    out(b"High contrast    ");
+                    out(if setup.ease.contrast { b"On" } else { b"Off" });
+                }
+                Row::Sticky => {
+                    out(b"Sticky keys      ");
+                    out(if setup.ease.sticky { b"On" } else { b"Off" });
+                }
+                Row::Pointer => {
+                    out(b"Pointer size     ");
+                    share(setup.ease.pointer, out);
+                }
                 Row::Screen | Row::Second => {
                     let second = *row == Row::Second;
                     out(if second { b"Second screen    " } else { b"Screen size      " });
@@ -354,46 +379,46 @@ mod tests {
     fn up_and_down_choose_a_row_and_stop_at_the_ends() {
         let mut s = Settings::new();
         assert_eq!(s.selected(), Row::Layout);
-        assert_eq!(s.key(UP, true, 1, Controls::new()), Change::Selection);
+        assert_eq!(s.key(UP, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
         assert_eq!(s.selected(), Row::Layout);
-        assert_eq!(s.key(DOWN, true, 1, Controls::new()), Change::Selection);
+        assert_eq!(s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
         assert_eq!(s.selected(), Row::Speed);
-        assert_eq!(s.key(DOWN, true, 1, Controls::new()), Change::Selection);
+        assert_eq!(s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
         assert_eq!(s.selected(), Row::Volume);
-        s.key(DOWN, true, 1, Controls::new());
+        s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
         assert_eq!(s.selected(), Row::Mute);
-        s.key(DOWN, true, 1, Controls::new());
+        s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
         assert_eq!(s.selected(), Row::Scale);
-        for _ in 0..2 { s.key(DOWN, true, 1, Controls::new()); }
+        for _ in 0..2 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
         assert_eq!(s.selected(), Row::Second);
-        s.key(DOWN, true, 1, Controls::new());
-        assert_eq!((s.selected(), s.key(RIGHT, true, 1, Controls::new())), (Row::Other, Change::Other(1)));
+        s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
+        assert_eq!((s.selected(), s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Other, Change::Other(1)));
         // The last row is where Down ends.
-        for _ in 0..9 { s.key(DOWN, true, 1, Controls::new()); }
-        assert_eq!(s.selected(), Row::Letters);
-        for _ in 0..6 { s.key(UP, true, 1, Controls::new()); }
-        s.key(UP, true, 1, Controls::new());
+        for _ in 0..12 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
+        assert_eq!(s.selected(), Row::Pointer);
+        for _ in 0..9 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
+        s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         // Releases and other keys do nothing.
-        assert_eq!(s.key(UP, false, 1, Controls::new()), Change::None);
-        assert_eq!(s.key(0x04, true, 1, Controls::new()), Change::None);
+        assert_eq!(s.key(UP, false, 1, Controls::new(), Ease::PLAIN), Change::None);
+        assert_eq!(s.key(0x04, true, 1, Controls::new(), Ease::PLAIN), Change::None);
         assert_eq!(s.selected(), Row::Second);
     }
 
     #[test]
     fn changes_follow_the_selected_row() {
         let mut s = Settings::new();
-        assert_eq!(s.key(LEFT, true, 1, Controls::new()), Change::Layout(-1));
+        assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Layout(-1));
         for key in [RIGHT, ENTER, SPACE] {
-            assert_eq!(s.key(key, true, 1, Controls::new()), Change::Layout(1));
+            assert_eq!(s.key(key, true, 1, Controls::new(), Ease::PLAIN), Change::Layout(1));
         }
-        s.key(DOWN, true, 1, Controls::new());
-        assert_eq!(s.key(RIGHT, true, 1, Controls::new()), Change::Speed(2));
-        assert_eq!(s.key(RIGHT, true, 2, Controls::new()), Change::Speed(3));
-        assert_eq!(s.key(RIGHT, true, 3, Controls::new()), Change::Speed(1));
-        assert_eq!(s.key(LEFT, true, 1, Controls::new()), Change::Speed(3));
-        assert_eq!(s.key(ENTER, true, 3, Controls::new()), Change::Speed(1));
+        s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
+        assert_eq!(s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN), Change::Speed(2));
+        assert_eq!(s.key(RIGHT, true, 2, Controls::new(), Ease::PLAIN), Change::Speed(3));
+        assert_eq!(s.key(RIGHT, true, 3, Controls::new(), Ease::PLAIN), Change::Speed(1));
+        assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Speed(3));
+        assert_eq!(s.key(ENTER, true, 3, Controls::new(), Ease::PLAIN), Change::Speed(1));
         // An unknown speed starts from the first.
-        assert_eq!(s.key(RIGHT, true, 9, Controls::new()), Change::Speed(2));
+        assert_eq!(s.key(RIGHT, true, 9, Controls::new(), Ease::PLAIN), Change::Speed(2));
     }
 
     #[test]
@@ -403,7 +428,7 @@ mod tests {
         assert!(t.contains("WolfSettings"));
         assert!(t.contains("\x1b[7m> Keyboard layout  Turkish Q \x1b[m"), "{t:?}");
         assert!(t.contains("   Pointer speed    2x\r\n"), "{t:?}");
-        s.key(DOWN, true, 2, Controls::new());
+        s.key(DOWN, true, 2, Controls::new(), Ease::PLAIN);
         let t = text(&s, b"US", 2);
         assert!(t.contains("   Keyboard layout  US\r\n"));
         assert!(t.contains("\x1b[7m> Pointer speed    2x \x1b[m"));
@@ -435,9 +460,9 @@ mod tests {
     #[test]
     fn a_chosen_scale_is_shown_kept_and_checked() {
         let mut s = Settings::new();
-        for _ in 0..4 { s.key(DOWN, true, 1, Controls::new()); }
-        assert_eq!(s.key(RIGHT, true, 1, Controls::new()), Change::Scale(0, 1));
-        assert_eq!(s.key(LEFT, true, 1, Controls::new()), Change::Scale(0, -1));
+        for _ in 0..4 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
+        assert_eq!(s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN), Change::Scale(0, 1));
+        assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Scale(0, -1));
         let shown = |scale| {
             let mut bytes = Vec::new();
             s.text((b"US", b"US"), 1, Controls::new(), Setup { scales: [scale; 2], ..Setup::PLAIN }, [Info::default(); SCREENS], &mut |b: &[u8]| bytes.extend_from_slice(b));
@@ -481,21 +506,21 @@ mod audio_tests {
         assert_eq!(load(b"volume=101\nvolume=-1\nmuted=2\nmic=allow\n"), Stored::default());
         assert_eq!(load(b"volume=0\nvolume=999\nmuted=1\n"), Stored { volume: Some(0), muted: Some(true), ..Stored::default() });
         let mut state = Settings::new();
-        state.key(DOWN, true, 1, audio);
-        state.key(DOWN, true, 1, audio);
-        assert_eq!(state.key(LEFT, true, 1, audio), Change::Volume(30));
+        state.key(DOWN, true, 1, audio, Ease::PLAIN);
+        state.key(DOWN, true, 1, audio, Ease::PLAIN);
+        assert_eq!(state.key(LEFT, true, 1, audio, Ease::PLAIN), Change::Volume(30));
         audio.set_volume(0);
-        assert_eq!(state.key(LEFT, true, 1, audio), Change::Volume(0));
-        state.key(DOWN, true, 1, audio);
-        assert_eq!(state.key(RIGHT, true, 1, audio), Change::Mute(false));
+        assert_eq!(state.key(LEFT, true, 1, audio, Ease::PLAIN), Change::Volume(0));
+        state.key(DOWN, true, 1, audio, Ease::PLAIN);
+        assert_eq!(state.key(RIGHT, true, 1, audio, Ease::PLAIN), Change::Mute(false));
     }
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, letters: 200 };
+        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, letters: 200, ease: Ease { contrast: true, sticky: true, pointer: 150 } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\npointer=150\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
@@ -503,20 +528,24 @@ mod audio_tests {
     #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, letters: 150 };
+        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, letters: 150, ease: Ease { contrast: true, sticky: false, pointer: 200 } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         let shown = String::from_utf8(shown).unwrap();
-        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Text size        150%"] {
+        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Text size        150%", "High contrast    On", "Sticky keys      Off", "Pointer size     200%"] {
             assert!(shown.contains(&format!("   {row}\r\n")), "{row}: {shown}");
         }
         assert!(shown.contains("Refresh rate: the screen's own"));
-        for _ in 0..8 { s.key(DOWN, true, 1, Controls::new()); }
-        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Letters(1)] {
-            assert_eq!(s.key(RIGHT, true, 1, Controls::new()), want);
-            s.key(DOWN, true, 1, Controls::new());
+        for _ in 0..8 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
+        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Letters(1),
+            Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }),
+        ] {
+            assert_eq!(s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN), want);
+            s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
         }
-        assert_eq!(s.selected(), Row::Letters);
+        assert_eq!(s.selected(), Row::Pointer);
+        let set = Ease { contrast: true, sticky: true, pointer: 100 };
+        assert_eq!(s.key(LEFT, true, 1, Controls::new(), set), Change::Ease(Ease { pointer: 200, ..set }));
     }
 
     #[test]
@@ -528,8 +557,8 @@ mod audio_tests {
         assert_eq!(load(b"screen=1920x1080\nscreen2=640x480").screens, [Some(Some((1920, 1080))), Some(Some((640, 480)))]);
         assert_eq!(load(b"screen=off\nscreen=big\nscreen2=\nscreen3=640x480").screens, [None; 2]);
         let mut s = Settings::new();
-        for _ in 0..5 { s.key(DOWN, true, 1, Controls::new()); }
-        assert_eq!(s.key(RIGHT, true, 1, Controls::new()), Change::Screen(0, 1));
+        for _ in 0..5 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
+        assert_eq!(s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN), Change::Screen(0, 1));
         let shown = |s: &Settings, screens| {
             let mut bytes = Vec::new();
             s.text((b"US", b"US"), 1, Controls::new(), Setup::PLAIN, screens, &mut |b: &[u8]| bytes.extend_from_slice(b));
@@ -538,8 +567,8 @@ mod audio_tests {
         let on = Info { size: Some((1920, 1080)), offered: 0x7f, millimetres: None };
         let t = shown(&s, [on, Info { size: None, ..on }]);
         assert!(t.contains("> Screen size      1920x1080 \x1b[m") && t.contains("   Second screen    Off\r\n"), "{t:?}");
-        s.key(DOWN, true, 1, Controls::new());
-        assert_eq!(s.key(LEFT, true, 1, Controls::new()), Change::Screen(1, -1));
+        s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
+        assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Screen(1, -1));
         let t = shown(&s, [Info { offered: 0, ..on }, Info::default()]);
         assert!(t.contains("Screen size      1920x1080 (fixed)\r\n") && t.contains("> Second screen    None \x1b[m"), "{t:?}");
     }

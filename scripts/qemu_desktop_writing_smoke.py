@@ -34,6 +34,17 @@ def keys(text):
     return out
 
 
+def arrow_rows(pixels, width, tip):
+    """How many rows down from its tip the pointer's fill is met in the
+    column of the tip or the next ones."""
+    rows = 0
+    for y in range(tip[1], tip[1] + 60):
+        at = 3 * (y * width + tip[0])
+        if bytes([255] * 3) in [pixels[at + 3 * n:at + 3 * n + 3] for n in range(22)]:
+            rows = y - tip[1] + 1
+    return rows
+
+
 def other(guest):
     """Left GUI and Space: the other of the last two layouts."""
     guest.press("meta_l", "spc")
@@ -83,6 +94,33 @@ def run(iso, work):
             guest.wait("WOLFOS_DESKTOP_FILES_CHANGED", start)
             print(f"PASS: {name} was written with the {code} layout and a file made")
 
+        # Sticky keys, high contrast and the pointer's size (ADR-0458).
+        for line in ("access sticky on", "access contrast on", "access pointer 200"):
+            start = guest.mark()
+            command(guest, line)
+            guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
+        for letter in keys("touch spc"):
+            guest.press(letter)
+        guest.press("shift")
+        start = guest.mark()
+        for letter in ("a", "b", "ret"):
+            guest.press(letter)
+        guest.wait("WOLFOS_DESKTOP_FILES_CHANGED", start)
+        time.sleep(0.5)
+        width, height, pixels = guest.capture("one")
+        # Below WolfTerminal, left of the middle: the desktop's ground.
+        at = 3 * (width * (height - 40) + 40)
+        if pixels[at:at + 3] != bytes(3):
+            raise ValueError(f"the desktop is {pixels[at:at + 3].hex()} in high contrast")
+        rows = arrow_rows(pixels, width, (width // 2, height // 2))
+        if not 28 <= rows <= 34:
+            raise ValueError(f"the pointer is {rows} rows high at twice its size of 17")
+        for line in ("access sticky off", "access contrast off", "access pointer 100"):
+            start = guest.mark()
+            command(guest, line)
+            guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
+        print("PASS: Shift let go before the next key wrote Ab, the desktop turned black, and the pointer twice as large")
+
         command(guest, "edit text")
         for code, typed, _ in NAMES:
             # The editor has the focus: the layout is chosen in the terminal.
@@ -108,13 +146,13 @@ def run(iso, work):
         guest.wait("WOLFOS_DESKTOP_FILES_CHANGED", start)
     finally:
         guest.close()
-    for _, _, name in NAMES:
+    for name in [name for _, _, name in NAMES] + ["Ab"]:
         if volume.get(name) != b"":
             raise ValueError(f"{name} is not empty")
     text = volume.get("text").decode()
     if text != EDITED:
         raise ValueError(f"WolfEditor saved {text!r}")
-    print("PASS: the disk has the five names, and the text of five scripts as it was written in WolfEditor")
+    print("PASS: the disk has the names, and the text of five scripts as it was written in WolfEditor")
 
 
 def main():

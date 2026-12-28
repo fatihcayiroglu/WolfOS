@@ -5,6 +5,7 @@
 
 use crate::display_layout::{Arrangement, Layout};
 use crate::display_viewport::{AUTO, SCALES};
+use crate::ease::{Ease, POINTERS};
 use crate::screen_modes::SCREENS;
 
 /// How far a screen stands turned, clockwise.
@@ -104,6 +105,8 @@ pub struct Setup {
     pub primary: u8,
     /// How large text windows write, in percent: one of `LETTERS`.
     pub letters: u16,
+    /// High contrast, sticky keys and the pointer's size (ADR-0458).
+    pub ease: Ease,
 }
 
 /// The sizes text windows offer: those whose cells are whole units.
@@ -116,7 +119,7 @@ impl Default for Setup {
 }
 
 impl Setup {
-    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: 100 };
+    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: 100, ease: Ease::PLAIN };
 
     /// The primary among the screens that are on, and where each one that
     /// shows desktop of its own is, given how large a canvas each shows.
@@ -181,6 +184,16 @@ impl Setup {
             out(&number(self.letters));
             out(b"\n");
         }
+        for (on, line) in [(self.ease.contrast, &b"contrast=1\n"[..]), (self.ease.sticky, b"sticky=1\n")] {
+            if on {
+                out(line);
+            }
+        }
+        if self.ease.pointer != POINTERS[0] {
+            out(b"pointer=");
+            out(&number(self.ease.pointer));
+            out(b"\n");
+        }
     }
 
     /// Take a line of `settings.conf`. False if it is none of these or not a
@@ -191,10 +204,18 @@ impl Setup {
             digits.then(|| value.iter().fold(0, |n, b| n * 10 + u16::from(b - b'0')))
         };
         let scale = || number().filter(|v| SCALES.contains(v));
+        let switch = |value: &[u8]| match value {
+            b"0" => Some(false),
+            b"1" => Some(true),
+            _ => None,
+        };
         let done = match name {
             b"scale" => scale().map(|scale| self.scales = [scale; SCREENS]),
             b"scale2" => scale().map(|scale| self.scales[1] = scale),
             b"text" => number().filter(|v| LETTERS.contains(v)).map(|v| self.letters = v),
+            b"contrast" => switch(value).map(|on| self.ease.contrast = on),
+            b"sticky" => switch(value).map(|on| self.ease.sticky = on),
+            b"pointer" => number().filter(|v| POINTERS.contains(v)).map(|v| self.ease.pointer = v),
             b"turn" => Turn::find(value).map(|turn| self.turns[0] = turn),
             b"turn2" => Turn::find(value).map(|turn| self.turns[1] = turn),
             b"second" => Place::find(value).map(|place| self.place = place),
@@ -280,16 +301,16 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150 };
+                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150 } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200 };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\n");
+        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, ease: Ease { contrast: true, sticky: true, pointer: 200 } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\npointer=200\n");
         let mut setup = all;
-        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("colour", "1")] {
+        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("colour", "1")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");
         }
         assert_eq!(setup, all);

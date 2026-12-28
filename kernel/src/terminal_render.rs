@@ -518,12 +518,13 @@ fn colours_on(cell: Cell, cursor: bool, ground: u32) -> (u32, u32) {
 
 /// Draw the cells of `term` that the painter's tile shows, each
 /// `CELL_W` x `CELL_H` units (ADR-0445). At 100% this is what
-/// [`Renderer::frame`] draws, on `ground` where that is black.
+/// [`Renderer::frame`] draws, on `ground` where that is black. In high
+/// `contrast` every character is far from its background (ADR-0458).
 #[cfg(any(test, wolfos_desktop))]
 pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     term: &Terminal<COLS, ROWS, NAMES>,
     cursor: Option<(usize, usize)>,
-    ground: u32,
+    (ground, contrast): (u32, bool),
     painter: &mut wolfos_model::paint::Painter<'_, '_>,
 ) {
     let (width, height) = (CELL_W as u32, CELL_H as u32);
@@ -531,7 +532,10 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     let (all_cols, all_rows) = term.size();
     let cols = cols.start..cols.end.min(all_cols);
     for row in rows.start..rows.end.min(all_rows) {
-        let look = |col: usize| colours_on(term.cell(row, col), cursor == Some((row, col)), ground);
+        let look = |col: usize| {
+            let (fg, bg) = colours_on(term.cell(row, col), cursor == Some((row, col)), ground);
+            (if contrast { wolfos_model::ease::readable(fg, bg) } else { fg }, bg)
+        };
         let y = (row * CELL_H) as i32;
         // A line with anything the designs here don't have is set as a whole.
         if (0..all_cols).any(|col| needs_type(term, term.cell(row, col))) && let Some(setter) = painter.take_typesetter() {
@@ -723,7 +727,7 @@ mod tests {
                 let mut tile = vec![0; (w * h) as usize];
                 let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
                 painter.enter(0, 0, width, height);
-                paint(&term, renderer.cursor(), PALETTE[0], &mut painter);
+                paint(&term, renderer.cursor(), (PALETTE[0], false), &mut painter);
                 for (row, line) in tile.chunks(w as usize).enumerate() {
                     let at = (y as usize + row) * width as usize + x as usize;
                     assert_eq!(line, &drawn[at..at + w as usize], "{x},{y} row {row}");

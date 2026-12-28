@@ -43,6 +43,19 @@ struct Colours {
 const ACTIVE: Colours = Colours { edge: 0xff5b_8fd6, title: 0xff2f_6db5, text: 0xffff_ffff };
 const INACTIVE: Colours = Colours { edge: 0xff4a_505c, title: 0xff3a_3f4a, text: 0xffa8_aeb8 };
 
+/// The same in high contrast (ADR-0458).
+const STRONG_ACTIVE: Colours = Colours { edge: 0xffff_ffff, title: 0xffff_ffff, text: 0xff00_0000 };
+const STRONG_INACTIVE: Colours = Colours { edge: 0xffaa_aaaa, title: 0xff00_0000, text: 0xffff_ffff };
+
+const fn colours(focused: bool, strong: bool) -> Colours {
+    match (focused, strong) {
+        (true, false) => ACTIVE,
+        (false, false) => INACTIVE,
+        (true, true) => STRONG_ACTIVE,
+        (false, true) => STRONG_INACTIVE,
+    }
+}
+
 /// What shows between a window's edge and its content where the scale
 /// leaves a pixel to neither.
 const INSIDE: u32 = 0xff00_0000;
@@ -173,20 +186,21 @@ const GRIP_MARKS: [u16; GRIP as usize] = [0, 0b000100, 0b001010, 0b010101, 0b101
 /// Draw a frame of `width` x `height`, its outer size, in the window the
 /// painter is at; a resizable one has a maximise button and the grip strip.
 /// Characters outside printable ASCII show as `?`; a title too long for the
-/// bar is cut. None, with nothing drawn, if the buttons have no room.
-pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8], focused: bool, resizable: bool) -> Option<()> {
+/// bar is cut. `look` is whether it is focused, and whether in high contrast.
+/// None, with nothing drawn, if the buttons have no room.
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8], look: (bool, bool), resizable: bool) -> Option<()> {
     let least = if resizable { (MIN_RESIZABLE_WIDTH, TITLE_H + GRIP) } else { (MIN_WIDTH, TITLE_H + BORDER) };
     if width < least.0 || height < least.1 {
         return None;
     }
-    let colours = if focused { ACTIVE } else { INACTIVE };
+    let colours = colours(look.0, look.1);
     let (w, h) = (width as i32, height as i32);
     painter.fill(0, 0, width, height, INSIDE);
     painter.fill(0, 0, width, TITLE_H, colours.title);
     if resizable {
         painter.fill(0, h - GRIP as i32, width, GRIP, colours.edge);
     }
-    edge(painter, width, height, focused);
+    edge(painter, width, height, look);
     if resizable {
         painter.pattern(w - 7, h - GRIP as i32, 6, GRIP, Pattern { rows: &GRIP_MARKS, cols: 6, pitch: (6, GRIP as u8) }, colours.text);
     }
@@ -208,8 +222,8 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8
 }
 
 /// Draw a frame's outer edge alone.
-pub fn edge(painter: &mut Painter<'_, '_>, width: u32, height: u32, focused: bool) {
-    painter.outline(0, 0, width, height, if focused { ACTIVE } else { INACTIVE }.edge);
+pub fn edge(painter: &mut Painter<'_, '_>, width: u32, height: u32, look: (bool, bool)) {
+    painter.outline(0, 0, width, height, colours(look.0, look.1).edge);
 }
 
 /// Paint `draw` at 100% into a `width` x `height` picture, `pitch` pixels to
@@ -238,11 +252,11 @@ mod tests {
     use super::*;
 
     fn draw(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
-        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, focused, false))
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, false), false))
     }
 
     fn draw_resizable(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
-        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, focused, true))
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, false), true))
     }
 
     const W: u32 = 120;
@@ -268,6 +282,21 @@ mod tests {
         assert!(!on_title(0, TITLE_H as i32, W));
         assert!(!on_title(-1, 3, W));
         assert!(!on_title(W as i32, 3, W));
+    }
+
+    #[test]
+    fn in_high_contrast_everything_is_far_from_what_is_behind_it() {
+        use wolfos_model::ease::contrast;
+        for (focused, c) in [(true, STRONG_ACTIVE), (false, STRONG_INACTIVE)] {
+            assert!(contrast(c.text, c.title) >= 70);
+            // The desktop behind is black.
+            assert!(contrast(c.edge, 0xff00_0000) >= 70);
+            let mut p = vec![0; 200 * 60];
+            picture(&mut p, 200, 60, 200, |p| paint(p, 200, 60, b"Title", (focused, true), true)).unwrap();
+            assert_eq!((p[0], p[200 * 2 + 3]), (c.edge, c.title));
+            // The content's first pixels stay its own.
+            assert_eq!(p[200 * 30 + 1], INSIDE);
+        }
     }
 
     #[test]

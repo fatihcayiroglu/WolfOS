@@ -197,15 +197,16 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         self.redraw(desktop)
     }
 
-    /// Draw what the painter's tile shows of the window it is at.
+    /// Draw what the painter's tile shows of the window it is at, in high
+    /// contrast or not.
     #[cfg(any(test, wolfos_desktop))]
-    pub fn paint(&self, painter: &mut Painter<'_, '_>) {
-        self.paint_on(terminal_render::PALETTE[0], painter);
+    pub fn paint(&self, contrast: bool, painter: &mut Painter<'_, '_>) {
+        self.paint_on((terminal_render::PALETTE[0], contrast), painter);
     }
 
-    /// The same with `ground` for its black background.
+    /// The same with a colour for its black background.
     #[cfg(any(test, wolfos_desktop))]
-    fn paint_on(&self, ground: u32, painter: &mut Painter<'_, '_>) {
+    fn paint_on(&self, ground: (u32, bool), painter: &mut Painter<'_, '_>) {
         painter.zoom(self.zoom);
         terminal_render::paint(&self.term, self.renderer.cursor(), ground, painter);
     }
@@ -756,6 +757,7 @@ pub mod desk {
     use wolfos_model::screenshot::{Shot, What};
     use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
+    use wolfos_model::ease::Sticky;
     use wolfos_model::screen_setup::{LETTERS, Setup, Turn};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
@@ -842,7 +844,7 @@ pub mod desk {
     const MONITOR_PROCS: usize = 4;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS, FEW>;
     pub const SETTINGS_COLS: usize = 40;
-    pub const SETTINGS_ROWS: usize = 22;
+    pub const SETTINGS_ROWS: usize = 25;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }, FEW>;
     /// What is being written, and a page of what it could be.
@@ -1131,6 +1133,8 @@ pub mod desk {
         shift: bool,
         /// Left GUI is held.
         gui: bool,
+        /// Modifiers that wait for the next key (ADR-0458).
+        sticky: Sticky,
         /// The Tab release that belongs to an Alt-Tab, kept from the window.
         swallow_tab: bool,
         drag: Option<Drag>,
@@ -1626,6 +1630,7 @@ pub mod desk {
                 alt: false,
                 shift: false,
                 gui: false,
+                sticky: Sticky::NEW,
                 swallow_tab: false,
                 drag: None,
                 restore: [None; 2],
@@ -1991,7 +1996,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2271,6 +2276,11 @@ pub mod desk {
             Ok(bounds)
         }
 
+        /// The pointer's size, in percent.
+        pub fn pointer_size(&self) -> u16 {
+            self.setup.ease.pointer
+        }
+
         /// Draw what the painter's tile shows of the desktop.
         pub fn paint(&self, painter: &mut Painter<'_, '_>) {
             // Everything below the topmost window that fills the tile is
@@ -2280,7 +2290,7 @@ pub mod desk {
             let count = self.desktop.shown().count();
             let first = hidden.map_or(0, |from_top| count - 1 - from_top);
             if hidden.is_none() {
-                painter.clear(self.desktop.background());
+                painter.clear(if self.setup.ease.contrast { taskbar::ground(true).0 } else { self.desktop.background() });
             }
             for window in self.desktop.shown().skip(first) {
                 let (id, x, y, width, height) = window;
@@ -2293,32 +2303,33 @@ pub mod desk {
                         && let Ok((x, y, width, height)) = self.desktop.bounds(app + FRAME)
                     {
                         painter.enter(x, y, width, height);
-                        window_frame::edge(painter, width, height, self.active == Some(app));
+                        window_frame::edge(painter, width, height, (self.active == Some(app), self.setup.ease.contrast));
                     }
                 }
             }
         }
 
         fn paint_window(&self, id: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
+            let strong = self.setup.ease.contrast;
             match id {
                 STATUS_ID => {
-                    taskbar::paint_status(painter, width, height);
+                    taskbar::paint_status(painter, width, height, strong);
                     let ((left, top), margin) = (self.corner(), STATUS_MARGIN as i32);
                     painter.enter(left + margin, top + margin, Status::WIDTH, Status::HEIGHT);
-                    self.status.paint_on(taskbar::BAR, painter);
+                    self.status.paint_on((taskbar::ground(strong).0, strong), painter);
                 }
-                TERMINAL_ID => self.term.paint(painter),
-                MONITOR_ID => self.monitor.paint(painter),
-                SETTINGS_ID => self.settings_window.paint(painter),
-                FILES_ID => self.files_window.paint(painter),
-                EDITOR_ID => self.editor_window.paint(painter),
-                LAUNCHER_ID => self.launcher_window.paint(painter),
+                TERMINAL_ID => self.term.paint(strong, painter),
+                MONITOR_ID => self.monitor.paint(strong, painter),
+                SETTINGS_ID => self.settings_window.paint(strong, painter),
+                FILES_ID => self.files_window.paint(strong, painter),
+                EDITOR_ID => self.editor_window.paint(strong, painter),
+                LAUNCHER_ID => self.launcher_window.paint(strong, painter),
                 INPUT_ID => {
                     painter.fill(0, 0, width, height, super::terminal_render::PALETTE[0]);
-                    window_frame::edge(painter, width, height, true);
+                    window_frame::edge(painter, width, height, (true, strong));
                     if let Ok((x, y, ..)) = self.desktop.bounds(id) {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
-                        self.input.window.paint(painter);
+                        self.input.window.paint(strong, painter);
                     }
                 }
                 TASKBAR_ID => {
@@ -2327,7 +2338,7 @@ pub mod desk {
                     let buttons: [(&[u8], State); APPS.len()] =
                         core::array::from_fn(|i| (label(self.windows, apps[i]), states[slot(apps[i])]));
                     // `bar_apps` gives as many as fit.
-                    let _ = taskbar::paint(painter, width, &buttons[..count], open);
+                    let _ = taskbar::paint(painter, width, &buttons[..count], open, strong);
                 }
                 _ if program(id).is_some() => {
                     if let (Ok(pixels), Ok(detail)) = (self.desktop.pixels(id), self.desktop.detail(id)) {
@@ -2338,7 +2349,7 @@ pub mod desk {
                     if let Some(app) = app_of(id) {
                         // No window is smaller than its frame's buttons.
                         let _ = window_frame::paint(
-                            painter, width, height, label(self.windows, app), self.active == Some(app), resizable(app),
+                            painter, width, height, label(self.windows, app), (self.active == Some(app), strong), resizable(app),
                         );
                     }
                 }
@@ -2346,11 +2357,41 @@ pub mod desk {
         }
 
         /// One press or release of a USB HID keyboard usage. `facts` is
-        /// read only if a command runs. Alt-Tab moves the focus to the next
-        /// shown application; everything else goes to the focused window.
+        /// read only if a command runs. With sticky keys on, a modifier that
+        /// is let go may stay down until a later key.
         // Its own frame, so the session loop that calls it stays small.
         #[inline(never)]
         pub fn key(
+            &mut self,
+            usage: u16,
+            down: bool,
+            facts: impl Fn() -> Facts,
+            screen: &mut dyn Output,
+        ) -> Result<Outcome, DeskError> {
+            let before = self.sticky.held();
+            let events = self.sticky.feed(self.setup.ease.sticky, (usage, down));
+            if self.sticky.held() != before {
+                self.show_status()?;
+            }
+            let mut all = Outcome { repaint: None, ran: None, action: Action::None };
+            for &(usage, down) in events.as_slice() {
+                let one = self.one_key(usage, down, &facts, screen)?;
+                all.repaint = one.repaint.or(all.repaint);
+                if one.ran.is_some() || !matches!(one.action, Action::None) {
+                    (all.ran, all.action) = (one.ran, one.action);
+                }
+            }
+            if events.as_slice().is_empty() {
+                self.after()?;
+                all.repaint = self.compose(screen)?;
+            }
+            Ok(all)
+        }
+
+        /// Alt-Tab moves the focus to the next shown application; everything
+        /// else goes to the focused window.
+        #[inline(never)]
+        fn one_key(
             &mut self,
             usage: u16,
             down: bool,
@@ -2509,7 +2550,7 @@ pub mod desk {
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
                     let _ = delivery.and_then(|d| self.settings_window.deliver(d));
-                    match self.settings.key(code as u16, down, self.speed, self.audio) {
+                    match self.settings.key(code as u16, down, self.speed, self.audio, self.setup.ease) {
                         Change::None => {}
                         Change::Selection => self.show_settings()?,
                         Change::Layout(step) => {
@@ -2552,6 +2593,7 @@ pub mod desk {
                             let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
                             self.change_setup(Setup { letters: LETTERS[next], ..self.setup })?;
                         }
+                        Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
                         Change::Screen(screen, step) => {
                             if let Some(size) = self.infos()[screen].next(step, screen > 0) {
                                 self.try_screen(screen, size)?;
@@ -3815,6 +3857,14 @@ pub mod desk {
             let mut line = Line::<256>::new();
             line.put(b"\x1b[?25l\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
             line.put(self.layout.code().as_bytes());
+            let (waiting, locked) = self.sticky.held();
+            for (bit, name) in [&b"Ctrl"[..], b"Shift", b"Alt", b"", b"Ctrl", b"Shift", b"AltGr"].into_iter().enumerate() {
+                if (waiting | locked) & 1 << bit != 0 {
+                    line.put(b" [");
+                    line.put(name);
+                    line.put(if locked & 1 << bit != 0 { b" locked]" } else { b"]" });
+                }
+            }
             line.put(b"  cpus ");
             line.number(facts.cpus as u64);
             line.put(b"  free ");
@@ -5947,6 +5997,66 @@ pub mod desk {
         }
 
         #[test]
+        fn sticky_keys_high_contrast_and_the_pointer_size_are_applied_shown_and_kept() {
+            let mut b = bufs();
+            let mut screens = two((1024, 768), None, [0; 2]);
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_scale(100).unwrap();
+            say(&mut desk, b"access sticky on\r", &mut b.screen);
+            // Shift, let go, is with the next letter and no other.
+            press(&mut desk, SHIFT, &mut b.screen);
+            let status = |desk: &Desk<'_>| latin5(&desk.status().row_text(0));
+            assert!(status(&desk).contains(" [Shift]"), "{}", status(&desk));
+            say(&mut desk, b"ab", &mut b.screen);
+            assert!(!status(&desk).contains("Shift"), "{}", status(&desk));
+            let (row, _) = desk.term.terminal().cursor();
+            let line = |desk: &Desk<'_>| latin5(&desk.term.terminal().row_text(row));
+            assert!(line(&desk).ends_with("Ab"), "{}", line(&desk));
+            // Twice it stays.
+            press(&mut desk, SHIFT, &mut b.screen);
+            press(&mut desk, SHIFT, &mut b.screen);
+            assert!(status(&desk).contains(" [Shift locked]"), "{}", status(&desk));
+            say(&mut desk, b"ab", &mut b.screen);
+            press(&mut desk, SHIFT, &mut b.screen);
+            say(&mut desk, b"c", &mut b.screen);
+            assert!(line(&desk).ends_with("AbABc"), "{}", line(&desk));
+            // Ctrl and C one after the other, then Alt and Tab.
+            press(&mut desk, 0xe0, &mut b.screen);
+            say(&mut desk, b"c", &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            press(&mut desk, 0xe2, &mut b.screen);
+            press(&mut desk, 0x2b, &mut b.screen);
+            assert_ne!(desk.focused(), Some(TERMINAL_ID));
+            desk.focus_app(TERMINAL_ID).unwrap();
+
+            // Every text on the screen is far from its background, and the
+            // desktop behind is black.
+            assert!(b.screen[..1024 * 768].contains(&BACKGROUND));
+            say(&mut desk, b"access contrast on\r", &mut b.screen);
+            assert!(!b.screen[..1024 * 768].contains(&BACKGROUND));
+            let (x, y, w, h) = desk.window(TERMINAL_ID).unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for row in y as usize..y as usize + h as usize {
+                seen.extend(&b.screen[row * 1024 + x as usize..][..w as usize]);
+            }
+            // The prompt's green and blue are still colours.
+            assert!(seen.len() > 3, "{seen:x?}");
+            assert!(seen.iter().all(|&colour| colour == 0xff00_0000 || wolfos_model::ease::contrast(colour, 0xff00_0000) >= 70), "{seen:x?}");
+
+            say(&mut desk, b"access pointer 200\r", &mut b.screen);
+            assert_eq!(desk.pointer_size(), 200);
+            assert_eq!(desk.trying(), None, "none of these needs an answer");
+            assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("contrast=1\nsticky=1\npointer=200\n"));
+            say(&mut desk, b"access sticky off\r", &mut b.screen);
+            press(&mut desk, SHIFT, &mut b.screen);
+            say(&mut desk, b"a", &mut b.screen);
+            let (row, _) = desk.term.terminal().cursor();
+            assert!(latin5(&desk.term.terminal().row_text(row)).ends_with("$ a"));
+        }
+
+        #[test]
         fn wolfsettings_audio_preferences_are_applied_and_persisted_without_a_device() {
             let mut b = bufs();
             b.wolf_files.write_file(wolf_settings::FILE, b"volume=40\nmuted=1\n").unwrap();
@@ -5957,7 +6067,7 @@ pub mod desk {
             taskbar_button(&mut desk, 2, &mut b.screen);
             assert!(set_row(&desk, 4).contains("Output volume    40%"));
             assert!(set_row(&desk, 5).contains("Output mute      On"));
-            assert!(set_row(&desk, 18).contains("no admitted device"));
+            assert!(set_row(&desk, 21).contains("no admitted device"));
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
