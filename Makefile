@@ -508,6 +508,7 @@ desktop-session-smoke:
 	python3 scripts/qemu_desktop_device_smoke.py $(OUT)/wolfos-normal.iso
 	# Saves a slow disk gets later, and one that refuses them (ADR-0471).
 	python3 scripts/qemu_desktop_slow_disk_smoke.py $(OUT)/wolfos-normal.iso
+	python3 scripts/qemu_desktop_slow_read_smoke.py $(OUT)/wolfos-normal.iso
 	# Devices that come, go and are switched off (ADR-0470).
 	python3 scripts/qemu_desktop_slots_smoke.py $(OUT)/wolfos-normal.iso
 	# A disk that starts WolfOS by itself, updated and rolled back (ADR-0437).

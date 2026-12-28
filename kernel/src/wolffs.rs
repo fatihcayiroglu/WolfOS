@@ -105,7 +105,21 @@ pub trait Disk {
     fn settle(&mut self) -> Result<(), IoError> {
         Ok(())
     }
+    /// Whether every block of `spans` can be read, and `room` blocks written,
+    /// without waiting for the medium (ADR-0474). If not they are on their
+    /// way: ask again, as the same `who`, until it is true.
+    #[cfg(any(test, wolfos_desktop))]
+    fn ready(&mut self, _who: u64, _room: usize, _spans: &Spans<'_>) -> bool {
+        true
+    }
 }
+
+#[cfg(any(test, wolfos_desktop))]
+pub use wolfos_model::write_behind::Spans;
+/// Blocks and flushes a transaction writes beside a file's own: the largest
+/// directory, the superblock and a flush after each.
+#[cfg(any(test, wolfos_desktop))]
+const COMMIT_ROOM: usize = 131;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IoError;
@@ -1204,6 +1218,22 @@ impl<const FILES: usize> VolumeOf<FILES> {
             return Err(Error::Corrupt);
         }
         Ok(size)
+    }
+
+    /// Whether `read` of `name`, or with `copies` a copy of it, would not wait
+    /// for `dev` (ADR-0474); see `Disk::ready`. True if there is no such file.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn ready(&self, dev: &mut impl Disk, who: u64, name: &str, copies: bool) -> bool {
+        let found = resolve(&self.entries, name).ok().and_then(|(parent, last)| lookup(&self.entries, parent, last));
+        let Some(index) = found.filter(|&index| self.entries.get(index).file()) else { return true };
+        let room = if copies { self.room(self.entries.get(index).size) } else { 0 };
+        dev.ready(who, room, &|each| runs_of(&self.entries, index).for_each(|(first, count)| each(first, count)))
+    }
+
+    /// What writing a file of `bytes` takes, in blocks and flushes.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn room(&self, bytes: u64) -> usize {
+        usize::try_from(bytes).unwrap_or(usize::MAX).div_ceil(self.block_size).saturating_add(COMMIT_ROOM)
     }
 
     /// Read a bounded file twice: first verify its committed CRC without

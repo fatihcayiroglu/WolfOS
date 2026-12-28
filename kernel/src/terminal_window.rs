@@ -1583,6 +1583,9 @@ pub mod desk {
             }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
         }
+        fn ready(&mut self, path: &str, copies: bool) -> bool {
+            self.system(path) || self.0.ready(wolf_files::BY_SHELL, path, copies) && self.0.package_ready(wolf_files::BY_SHELL, path)
+        }
         fn settle(&mut self) -> Result<(), &'static [u8]> {
             self.0.settle().map_err(wolf_files::error_name)
         }
@@ -1872,6 +1875,19 @@ pub mod desk {
         /// A whole file, for a program's READ call (ADR-0343).
         pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, wolf_files::Error> {
             self.files.read_file(path, out)
+        }
+
+        /// Whether `read_file` of `path` would not wait for the disk, nor
+        /// starting it if it is a program (ADR-0474).
+        #[cfg(wolfos_desktop)]
+        pub fn ready(&mut self, who: u64, path: &str) -> bool {
+            self.files.ready(who, path, false) && self.files.package_ready(who, path)
+        }
+
+        /// Whether a file of `bytes` can be written without waiting for it.
+        #[cfg(wolfos_desktop)]
+        pub fn room(&mut self, who: u64, bytes: usize) -> bool {
+            self.files.room(who, bytes)
         }
 
         /// Start the installed program at `path` for another program
@@ -2813,21 +2829,7 @@ pub mod desk {
                     if let Some(copied) = self.files.take_copied() {
                         self.editor.set_clipboard(copied.as_str());
                     }
-                    match event {
-                        wolf_files::Event::None => {}
-                        wolf_files::Event::Opened(bytes) => {
-                            self.opened = (self.opened.0 + 1, bytes);
-                            self.show_files()?;
-                        }
-                        wolf_files::Event::Changed | wolf_files::Event::Failed(_) | wolf_files::Event::Committed => {
-                            self.show_files()?
-                        }
-                        wolf_files::Event::Show(program) => self.show_file(program, false)?,
-                        wolf_files::Event::Edit => {
-                            self.show_files()?;
-                            self.edit_file(false)?;
-                        }
-                    }
+                    self.files_event(event)?;
                 }
                 Some(Delivery::Key { id: EDITOR_ID, .. }) => {
                     if let Some(bytes) = delivery.and_then(|d| self.editor_window.deliver(d)) {
@@ -2908,7 +2910,7 @@ pub mod desk {
                 }
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
-                        (ran, action) = self.terminal_input(bytes.as_bytes(), facts)?;
+                        (ran, action) = self.terminal_input(Some(bytes.as_bytes()), facts)?;
                     }
                 }
             }
@@ -2919,10 +2921,44 @@ pub mod desk {
             Ok(Outcome { repaint: self.compose(screen)?, ran, action })
         }
 
-        /// Give WolfTerminal's shell what was typed: the command it ran, and
-        /// what the kernel must do now.
+        /// Do what WolfFiles asked for.
+        fn files_event(&mut self, event: wolf_files::Event) -> Result<(), DeskError> {
+            match event {
+                wolf_files::Event::None => Ok(()),
+                wolf_files::Event::Opened(bytes) => {
+                    self.opened = (self.opened.0 + 1, bytes);
+                    self.show_files()
+                }
+                wolf_files::Event::Changed | wolf_files::Event::Failed(_) | wolf_files::Event::Committed => self.show_files(),
+                wolf_files::Event::Show(program) => self.show_file(program, false),
+                wolf_files::Event::Edit => {
+                    self.show_files()?;
+                    self.edit_file(false)
+                }
+            }
+        }
+
+        /// Go on with what waited for the disk and need not any more
+        /// (ADR-0474): what `key` would have said, if there was anything.
         #[inline(never)]
-        fn terminal_input(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
+        pub fn go_on(&mut self, facts: impl FnOnce() -> Facts, screen: &mut dyn Output) -> Result<Option<Outcome>, DeskError> {
+            let event = self.files.go_on();
+            if let Some(event) = event {
+                self.files_event(event)?;
+            }
+            let entered = self.shell.may_go_on(&mut ShellVolume(&mut *self.files, &mut self.spare));
+            if event.is_none() && !entered {
+                return Ok(None);
+            }
+            let (ran, action) = if entered { self.terminal_input(None, facts)? } else { (None, Action::None) };
+            self.after()?;
+            Ok(Some(Outcome { repaint: self.compose(screen)?, ran, action }))
+        }
+
+        /// Give WolfTerminal's shell what was typed, or have it go on with the
+        /// line that waited: the command it ran, and what the kernel must do.
+        #[inline(never)]
+        fn terminal_input(&mut self, bytes: Option<&[u8]>, facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
                         let mut seen = None;
                         let own = self.complete(Facts::default());
                         let (before, on_disk) = (self.files.summary(), self.files.on_disk());
@@ -2932,21 +2968,22 @@ pub mod desk {
                             None => &mut none,
                         };
                         let mut pasted = [0u8; PASTE_BYTES];
-                        let typed = paste(bytes, self.editor.clipboard(), &mut pasted);
-                        let reply: Reply = self.shell.input_with(
-                            typed,
-                            || {
-                                let (mut read, known) = (facts(), self.display.is_some());
-                                if known {
-                                    (read.width, read.height) = (own.width, own.height);
-                                }
-                                (read.setup, read.zone, read.screens) = (own.setup, own.zone, own.screens);
-                                seen = Some(read);
-                                read
-                            },
-                            &mut ShellVolume(&mut *self.files, &mut self.spare),
-                            procs,
-                        );
+                        let read = || {
+                            let (mut read, known) = (facts(), self.display.is_some());
+                            if known {
+                                (read.width, read.height) = (own.width, own.height);
+                            }
+                            (read.setup, read.zone, read.screens) = (own.setup, own.zone, own.screens);
+                            seen = Some(read);
+                            read
+                        };
+                        let volume = &mut ShellVolume(&mut *self.files, &mut self.spare);
+                        let reply: Reply = match bytes {
+                            Some(bytes) => {
+                                self.shell.input_with(paste(bytes, self.editor.clipboard(), &mut pasted), read, volume, procs)
+                            }
+                            None => self.shell.go_on(read, volume, procs),
+                        };
                         if let Some(copied) = self.shell.take_copied() {
                             self.editor.set_clipboard(copied.as_str());
                         }
@@ -3091,7 +3128,7 @@ pub mod desk {
                 let bytes = &bytes[..n];
                 match target {
                     TERMINAL_ID => {
-                        self.terminal_input(bytes, Facts::default)?;
+                        self.terminal_input(Some(bytes), Facts::default)?;
                     }
                     EDITOR_ID => {
                         self.editor.input(bytes);
