@@ -375,13 +375,15 @@ pub fn initialize_secondary(index: usize) -> bool {
     #[cfg(wolfos_desktop)]
     if desktop_rsp0.is_some() {
         // SAFETY: these entries save the 15 GPRs over the CPU's frame and
-        // never return through it: the slice ends on this AP's own stack.
+        // restore them if they return through it; otherwise the slice
+        // ends on this AP's own stack.
         unsafe {
             idt[0x80].set_handler_addr(crate::ap_desktop::int80_address())
                 .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
             idt[crate::ap_desktop::TIMER_VECTOR].set_handler_addr(crate::ap_desktop::timer_address());
             idt[crate::ap_desktop::RECALL_VECTOR].set_handler_addr(crate::ap_desktop::recall_address());
         }
+        idt[crate::ap_desktop::WAKE_VECTOR].set_handler_fn(crate::ap_desktop::wake);
         idt[crate::ap_desktop::SPURIOUS_VECTOR].set_handler_fn(crate::ap_desktop::spurious);
     }
     // SAFETY: AP owns a unique, permanently reserved double-fault IST.

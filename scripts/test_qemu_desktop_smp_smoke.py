@@ -1,7 +1,9 @@
 """The SMP smoke's log checks (ADR-0363 to ADR-0369), on made-up logs."""
+import os
+import threading
 import unittest
 
-from qemu_desktop_smp_smoke import check, check_keys, key_bytes, plan, simd_move, typed
+from qemu_desktop_smp_smoke import STALLED, check, check_idle, check_keys, check_usage, key_bytes, plan, simd_move, typed, vcpu_seconds
 
 
 def log(cpus: int, *, fpu: str = "xsave+avx", simd_exit: int = 0, recall: bool = True,
@@ -133,6 +135,53 @@ class SmpSmokeTests(unittest.TestCase):
         rows = [r for r in log(8) if r != "WOLFOS_SMP_DESKTOP_AP cpu=7 online=1"]
         with self.assertRaisesRegex(ValueError, "APs online"):
             check(rows, 8, None)
+
+    def test_a_core_that_spins_with_nothing_to_run_fails(self):
+        asleep = [2.0, 0.2, 0.3, 0.1]
+        self.assertEqual(check_idle([asleep, asleep], 4), "idle: first CPU at most 2.0%, others 0.3%")
+        self.assertEqual(check_idle([[2.0], [3.0]], 1), "idle: first CPU at most 3.0%")
+        spins = [1.0, 0.2, 99.0, 0.1]
+        with self.assertRaisesRegex(ValueError, "CPU 2 used 99.0% .* before any program"):
+            check_idle([spins, asleep], 4)
+        with self.assertRaisesRegex(ValueError, "CPU 2 used 99.0% .* after the last program"):
+            check_idle([asleep, spins], 4)
+        with self.assertRaisesRegex(ValueError, "CPU 0 used 99.0%"):
+            check_idle([[99.0, 0.1], [1.0, 0.1]], 2)
+
+    def test_the_report_must_count_busy_and_sleeping_cores_right(self):
+        def report(*cores: tuple[str, int, int]) -> list[str]:
+            return [f"WOLFOS_SMP_CORE cpu={cpu} state={state} queue={queue} busy={busy} waiting=0"
+                    for cpu, (state, queue, busy) in enumerate(cores)]
+        boot, spin, free = ("boot", 0, 0), ("online", 1, 100), ("online", 0, 0)
+        self.assertIn("1 busy APs", check_usage(report(boot, spin, free), 3))
+        self.assertIn("1 busy APs", check_usage(report(boot, spin, ("fault", 0, 100)), 3))
+        with self.assertRaisesRegex(ValueError, "CPU 1 0% busy with 1"):
+            check_usage(report(boot, ("online", 1, 0), free), 3)
+        with self.assertRaisesRegex(ValueError, "CPU 2 100% busy with 0"):
+            check_usage(report(boot, spin, ("online", 0, 100)), 3)
+        with self.assertRaisesRegex(ValueError, "of 3"):
+            check_usage(report(boot, spin), 3)
+
+    def test_both_idle_windows_must_cover_every_cpu(self):
+        for windows in ([], [[1.0, 0.1]], [[1.0, 0.1], [1.0]]):
+            with self.subTest(windows=windows), self.assertRaisesRegex(ValueError, "two idle windows"):
+                check_idle(windows, 2)
+
+    def test_only_the_stopped_ap_may_spin_and_only_once_it_stopped(self):
+        asleep, spins = [1.0, 0.1, 0.1, 0.1], [1.0, 0.1, 0.1, 0.1]
+        spins[STALLED] = 100.0
+        self.assertIn("others 0.1%", check_idle([asleep, spins], 4, stall=True))
+        with self.assertRaisesRegex(ValueError, f"CPU {STALLED} used"):
+            check_idle([spins, asleep], 4, stall=True)
+        other = [1.0, 0.1, 0.1, 100.0]
+        with self.assertRaisesRegex(ValueError, "CPU 3 used"):
+            check_idle([asleep, other], 4, stall=True)
+
+    def test_thread_time_is_read_per_thread(self):
+        me = threading.get_native_id()
+        before = vcpu_seconds(os.getpid(), [me])[0]
+        while vcpu_seconds(os.getpid(), [me])[0] < before + 0.05:
+            pass
 
     def test_typing_uses_the_us_layout(self):
         self.assertEqual(typed("run spin &"), ["r", "u", "n", "spc", "s", "p", "i", "n", "spc", "shift-7", "ret"])

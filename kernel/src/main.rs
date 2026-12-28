@@ -338,6 +338,8 @@ mod ipc_ports;
 #[cfg(wolfos_desktop)]
 mod ap_desktop;
 #[cfg(wolfos_desktop)]
+mod core_rest;
+#[cfg(wolfos_desktop)]
 mod smp_balance;
 // Memory shared between desktop programs (ADR-0357).
 #[cfg(wolfos_desktop)]
