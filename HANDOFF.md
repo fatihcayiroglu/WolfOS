@@ -6,7 +6,9 @@
 - ADR-0470 WolfDeviceManager bitti (`ff356d5`): host testleri, üç makineli QEMU testi, protected-desktop ve pcie-hotplug testleri geçti; `make test` 0 hata.
 - `658e0905` (Codex, SMBIOS uzunluğu) `90c316e` olarak alındı; regresyon testi geçti.
 - protected-desktop testi işlemci aşırı yüklenince (3 meşgul döngü) hem 2fd75d2'de hem 0470'te `play exit=7` ile kalıyor: eskiden beri olan ana makine açlığı, 0470 kaynaklı değil. Boş makinede geçiyor.
-- **Sürüyor: ADR-0471, arkadan yazma kuyruğu** (WolfFS altında, flush bariyerleri sırasıyla): kayıtlar masaüstünü/ağı bekletmesin.
+- **ADR-0471 bitti**: WolfFS altında arkadan yazma kuyruğu (NVMe, AHCI, IDE). 8 yazma/s diskte kopyalama masaüstünü 2,28 s yerine 0,13 s tutuyor. Güç kesme, reddedilen superblock, yavaş disk + ses + ağ testleri QEMU'da geçti. `disk sync` komutu eklendi.
+- Main P0 (`9b0e6485`, koşu 52369567064) yeşil. 0468-0471 PR olarak P0'a gönderildi.
+- Sıradaki: disk okumalarında ağ/pencerelerin beklemesi (kalan sınır), sonra USB/AMD-Vi/touchpad, WolfPower.
 
 Güncelleme: 2026-12-28. Bu dosya `backup/vigilant-curie` dalındadır; çalışma
 dalı `claude/vigilant-curie-djd7ef`, main'e giden yol PR'dır.
