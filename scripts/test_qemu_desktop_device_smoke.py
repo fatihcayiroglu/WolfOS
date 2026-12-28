@@ -14,7 +14,7 @@ class Tables(unittest.TestCase):
         self.assertIn(eisa("PNP0C0D"), portable_parts())
 
     def test_the_line_ends_either_way(self):
-        line = ("WOLFOS_DEVICE_PROFILE kind=laptop source=chassis smbios=ok structures=9 chassis=0x0a "
+        line = ("WOLFOS_MACHINE_PROFILE kind=laptop source=chassis smbios=ok structures=9 chassis=0x0a "
                 "power_profile=0 battery=1 lid=unknown hypervisor=0")
         for end in ("\n", "\r\n"):
             self.assertEqual(LINE.search(line + end)[1], "laptop")

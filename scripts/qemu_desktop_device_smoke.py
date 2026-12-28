@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from qemu_desktop_screens_smoke import READY, Guest
 
-LINE = re.compile(r"WOLFOS_DEVICE_PROFILE kind=(\S+) source=(\S+) smbios=(\S+) structures=(\d+) chassis=(\S+) "
+LINE = re.compile(r"WOLFOS_MACHINE_PROFILE kind=(\S+) source=(\S+) smbios=(\S+) structures=(\d+) chassis=(\S+) "
                   r"power_profile=(\d+) battery=(\S+) lid=(\S+) hypervisor=([01])\r?\n")
 BARE = ["-cpu", "qemu64,hypervisor=off"]
 

@@ -111,18 +111,21 @@ static mut ATA_DISK: Option<AtaDisk> = None;
 /// compatibility mode. No port is touched unless PCI reports one, and no
 /// DMA or PCI command register is ever written.
 fn find_disk() -> Option<&'static mut AtaDisk> {
-    let mut legacy = false;
+    let mut legacy = None;
     crate::pci::for_each_function(|address| {
         let id = crate::pci::function_identity(address);
-        legacy |= ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface);
+        if ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface) {
+            legacy = legacy.or(Some(address));
+        }
     });
-    if !legacy {
+    let Some(controller) = legacy else {
         serial::write_line("WOLFOS_DISK_NONE reason=no_legacy_ide_channel");
         return None;
-    }
+    };
     match ata_pio::Ata::probe(ata_pio::LegacyPorts, ata_pio::PRIMARY, ata_pio::PRIMARY_CONTROL) {
         Ok(ata) => {
             serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus=ata_pio sectors={} dma=0\n", ata.sectors()));
+            crate::device_watch::claim(controller, "ATA PIO", false);
             // SAFETY: boot CPU only, once, before the desk exists.
             let slot = unsafe { &mut *(&raw mut ATA_DISK) };
             Some(slot.insert(AtaDisk(ata)))
@@ -654,16 +657,27 @@ impl Processes for KernelProcs<'_, '_> {
         }
     }
     fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
-        let hardware = crate::pci::inventory();
-        for found in hardware.functions() {
+        let ledger = crate::device_watch::ledger();
+        for entry in ledger.entries() {
             each(&DeviceInfo {
-                at: (found.bus, found.device, found.function),
-                ids: (found.vendor_id, found.device_id),
-                kind: found.kind(),
-                support: found.support().label(),
+                at: entry.at(),
+                ids: (entry.found.vendor_id, entry.found.device_id),
+                kind: entry.found.kind(),
+                support: entry.state().label(),
+                word: entry.state().word(),
+                dma: entry.dma(),
+                system: entry.system(),
             });
         }
-        hardware.total()
+        ledger.total()
+    }
+    fn stop_device(&mut self, at: wolfos_model::device_manager::At, reset: bool) -> Result<(), &'static str> {
+        if reset {
+            return crate::device_watch::reset(at);
+        }
+        crate::device_watch::stop(at)?;
+        crate::device_watch::let_go(at);
+        Ok(())
     }
     fn sounds(&mut self, each: &mut dyn FnMut(&SoundInfo)) -> bool {
         use audio_service::Direction;
@@ -1296,6 +1310,24 @@ fn facts(boot: &Boot) -> Facts {
     }
 }
 
+/// See whether a device came or went, and say so in the status bar.
+#[inline(never)]
+fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut Desk<'_>) {
+    use wolfos_model::device_manager::Event;
+    let mut told = |text: &str| if let Err(error) = desk.notify(text.as_bytes()) {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=devices reason={error}\n"));
+    };
+    crate::device_watch::service_slots(now, &mut told);
+    watch.step(now, |event| {
+        let (found, what) = match event {
+            Event::Added(found) => (found, "was added"),
+            Event::Removed(found, false) => (found, "was removed"),
+            Event::Removed(found, true) => (found, "was removed while in use"),
+        };
+        told(Text::<80>::of(format_args!("{} {what}", found.kind())).as_str());
+    });
+}
+
 /// Why the desktop can't be shown; the boot then halts as it always did.
 fn unavailable(reason: &str) -> ! {
     serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={reason}\n"));
@@ -1795,6 +1827,7 @@ fn desktop(
     let mut refreshed = 0u64;
     // And when it next looks at the clock chip, which counts better.
     let mut look = CLOCK_TICKS;
+    let mut watch = crate::device_watch::Watch::new();
     loop {
         match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {
             Input::Idle => {
@@ -1812,6 +1845,7 @@ fn desktop(
                 if now >= proven {
                     prove(&mut desk);
                 }
+                watch_devices(&mut watch, now, &mut desk);
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, &mut shown)) {

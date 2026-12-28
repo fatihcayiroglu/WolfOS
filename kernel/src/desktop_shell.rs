@@ -25,6 +25,7 @@ use wolfos_model::screen_modes::{self, SCREENS};
 use wolfos_model::screenshot::Shot;
 use wolfos_model::display_features::Features;
 use wolfos_model::wolfgpu_backend::Report;
+use wolfos_model::device_manager::{At, Dma, parse_at};
 use wolfos_model::device_profile::{Profile, Seen};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
@@ -121,6 +122,12 @@ pub struct DeviceInfo {
     pub kind: &'static str,
     /// What WolfOS does with it.
     pub support: &'static str,
+    /// The same in one word.
+    pub word: &'static str,
+    /// Whether it can reach memory by itself.
+    pub dma: Dma,
+    /// Part of the machine rather than a device of its user.
+    pub system: bool,
 }
 
 /// As many as one reply holds.
@@ -718,10 +725,14 @@ pub trait Processes {
     fn microphone(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
         Err("microphone consent unavailable")
     }
-    /// The PCI functions found at boot; how many there were, which can be
-    /// more than are given.
+    /// The PCI functions there are; how many, which can be more than are
+    /// given.
     fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         0
+    }
+    /// Switch a device off that nothing uses, or reset it first (ADR-0470).
+    fn stop_device(&mut self, _at: At, _reset: bool) -> Result<(), &'static str> {
+        Err("unavailable")
     }
     /// Every program's connection, and the network; None without a device.
     fn network(&mut self, _each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
@@ -1284,6 +1295,11 @@ impl Reply {
             self.put(b" ");
         }
         self.put(device.support.as_bytes());
+        // Bridges carry the transfers of others.
+        if device.dma != Dma::Off && !device.system {
+            self.put(b", DMA ");
+            self.put(device.dma.label().as_bytes());
+        }
         self.put(b"\r\n");
     }
 
@@ -1777,12 +1793,25 @@ impl Shell {
             }
             [b'd', b'e', b'v', b'i', b'c', b'e', b's', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
                 reply.ran = Some("devices");
+                let mut parts = words(trim(rest));
+                if let (Some(verb @ (b"stop" | b"reset")), Some(at), None) = (parts.next(), parts.next().and_then(parse_at), parts.next()) {
+                    let reset = verb == b"reset";
+                    match procs.stop_device(at, reset) {
+                        Ok(()) => reply.put(if reset { &b"reset and switched off\r\n"[..] } else { b"switched off: it can be taken out\r\n" }),
+                        Err(why) => {
+                            reply.put(b"devices: ");
+                            reply.put(why.as_bytes());
+                            reply.put(b"\r\n");
+                        }
+                    }
+                    return true;
+                }
                 let page = match trim(rest) {
                     b"" => Some(1),
                     text => core::str::from_utf8(text).ok().and_then(|t| t.parse::<usize>().ok()).filter(|&p| p != 0),
                 };
                 let Some(page) = page else {
-                    reply.put(b"devices [PAGE]\r\n");
+                    reply.put(b"devices [PAGE] | devices stop|reset BB:DD.F\r\n");
                     return true;
                 };
                 let first = (page - 1).saturating_mul(DEVICES_PER_PAGE);
@@ -4107,7 +4136,7 @@ mod tests {
     #[test]
     fn sound_lists_streams_and_changes_one_program_only() {
         #[derive(Default)]
-        struct Loud { devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)> }
+        struct Loud { devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)>, stopped: Vec<(At, bool)> }
         impl Processes for Loud {
             fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
             fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
@@ -4121,9 +4150,16 @@ mod tests {
             }
             fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
                 for n in 0..self.devices {
-                    each(&DeviceInfo { at: (0, n as u8, 0), ids: (0x8086, 0x10d3), kind: "Ethernet", support: "82574L, held" });
+                    each(&DeviceInfo { at: (0, n as u8, 0), ids: (0x8086, 0x10d3), kind: "Ethernet", support: "82574L, held", word: "idle", dma: if n == 0 { Dma::On } else { Dma::Off }, system: false });
                 }
                 self.devices + self.unlisted
+            }
+            fn stop_device(&mut self, at: At, reset: bool) -> Result<(), &'static str> {
+                if at.0 == 0 {
+                    return Err("other devices depend on it");
+                }
+                self.stopped.push((at, reset));
+                Ok(())
             }
             fn sounds(&mut self, each: &mut dyn FnMut(&SoundInfo)) -> bool {
                 self.streams.iter().for_each(|s| each(s));
@@ -4167,14 +4203,19 @@ mod tests {
         let first = run("devices", &mut procs);
         assert!(first.contains("\r\n00:0b.0 8086:10d3 Ethernet                  82574L, held\r\nmore: devices 2\r\n"), "{first}");
         assert!(!first.contains("00:0c.0"));
+        assert!(first.contains("\r\n00:00.0 8086:10d3 Ethernet                  82574L, held, DMA ON\r\n"), "{first}");
         let second = run("devices 2", &mut procs);
         assert!(second.contains("00:0c.0") && second.contains("00:0d.0") && !second.contains("more"), "{second}");
         assert!(run("devices 3", &mut procs).contains("no devices here\r\n"));
         procs.unlisted = 5;
         assert!(run("devices 2", &mut procs).contains("5 more were found and are not listed\r\n"));
-        for bad in ["devices 0", "devices x", "devices 1 2", "devices 99999999999999999999999"] {
-            assert!(run(bad, &mut procs).contains("devices [PAGE]\r\n"), "{bad}");
+        for bad in ["devices stop", "devices stop 01:00", "devices stop 01:00.0 now", "devices 0", "devices x", "devices 1 2", "devices 99999999999999999999999"] {
+            assert!(run(bad, &mut procs).contains("devices [PAGE] | devices stop|reset BB:DD.F\r\n"), "{bad}");
         }
+        for (line, said) in [("devices stop 01:00.0", "switched off: it can be taken out\r\n"), ("devices reset 01:00.0", "reset and switched off\r\n"), ("devices stop 00:1f.0", "devices: other devices depend on it\r\n")] {
+            assert!(run(line, &mut procs).contains(said), "{line}");
+        }
+        assert_eq!(procs.stopped, [((1, 0, 0), false), ((1, 0, 0), true)]);
         assert!(run(&format!("devices {}", usize::MAX), &mut procs).contains("no devices here\r\n"));
         // The help still fits one reply, its last line included.
         assert!(run("help", &mut procs).contains("sound [PID 0-100|mute|unmute]\r\n"));

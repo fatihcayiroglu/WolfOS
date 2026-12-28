@@ -685,6 +685,8 @@ fn discover_inner(
     // than one FACP the DSDT is not chosen, and nothing is asked.
     let (osc_bridges, osc_ranges_known) =
         report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, &ssdts, ssdt_count, hhdm, memmap);
+    #[cfg(wolfos_desktop)]
+    crate::device_watch::find_slots(&osc_bridges, osc_ranges_known);
     // Keep only the ownership-checked MCFG for the later one-pass DMA inventory.
     let mut approved_mcfg = None;
     let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {

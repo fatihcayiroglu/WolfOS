@@ -536,7 +536,7 @@ mod hotplug {
         NativeHotplugGrant, PciConfigRead,
     };
     use super::super::pcie_acs::{LinkActivity, SlotEvidence};
-    use super::super::pcie_hotplug::{Fault, Refusal, Slot, SlotCaps, SlotPort, SlotProbe, SlotReport};
+    use super::super::pcie_hotplug::{Refusal, Slot, SlotCaps, SlotPort, SlotProbe, SlotReport};
     use super::super::{HardwareResource, PciLocation, ResourceLease, ResourceLedger, SlotHolder};
     use crate::aml::{inside_apertures, Aperture, ApertureKind, MAX_APERTURES};
     use super::KernelPciConfig;
@@ -628,28 +628,6 @@ mod hotplug {
         fn removed(&mut self) -> bool {
             // Every function of the card, not only function 0 (ADR-0315).
             card_removed(self.config, 0, self.secondary, self.grant.as_ref())
-        }
-    }
-
-    fn label(report: SlotReport) -> &'static str {
-        match report {
-            SlotReport::InsertRequested => "InsertRequested",
-            SlotReport::RemoveRequested => "RemoveRequested",
-            SlotReport::Cancelled => "Cancelled",
-            SlotReport::InsertAbandoned => "InsertAbandoned",
-            SlotReport::ReadyForRemoval => "ReadyForRemoval",
-            SlotReport::InsertRefused(Refusal::Owned) => "InsertRefused:Owned",
-            SlotReport::InsertRefused(Refusal::Busy) => "InsertRefused:Busy",
-            SlotReport::Added(_) => "Added",
-            SlotReport::AddFailed => "AddFailed",
-            SlotReport::RemoveRefused(Refusal::Owned) => "RemoveRefused:Owned",
-            SlotReport::RemoveRefused(Refusal::Busy) => "RemoveRefused:Busy",
-            SlotReport::Removed => "Removed",
-            SlotReport::PoweredOff => "PoweredOff",
-            SlotReport::Surprise => "Surprise",
-            SlotReport::Stopped(Fault::NoResponse) => "Stopped:NoResponse",
-            SlotReport::Stopped(Fault::CommandTimeout) => "Stopped:CommandTimeout",
-            SlotReport::Stopped(Fault::PowerFault) => "Stopped:PowerFault",
         }
     }
 
@@ -1152,7 +1130,7 @@ mod hotplug {
                 }
                 serial::write_fmt(format_args!(
                     "WOLFOS_PCIE_HOTPLUG bdf={bus:02x}:{device:02x}.0 event={} t_ms={now}\n",
-                    label(report),
+                    report.label(),
                 ));
                 // The stand-in owner lets go only after the refusal, so the
                 // next request finds the slot free.

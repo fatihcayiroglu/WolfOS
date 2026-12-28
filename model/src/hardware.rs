@@ -1,7 +1,7 @@
 //! What hardware the machine has, and what WolfOS does with it.
 //!
-//! A bounded list of the PCI functions discovery found at boot, each with a
-//! plain name for its class and how far a normal boot supports it. Class
+//! Each PCI function has a plain name for its class and says how far a normal
+//! boot supports it; `device_manager` keeps the list of them. Class
 //! codes come from the PCI Code and ID Assignment specification; the driver
 //! column says only what this kernel does, never what a device could do.
 
@@ -99,43 +99,6 @@ impl Found {
     }
 }
 
-/// The first `N` functions found, and how many there were.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Inventory<const N: usize> {
-    found: [Found; N],
-    total: usize,
-}
-
-impl<const N: usize> Inventory<N> {
-    pub const fn new() -> Self {
-        const EMPTY: Found =
-            Found { bus: 0, device: 0, function: 0, vendor_id: 0, device_id: 0, class: 0, subclass: 0, interface: 0 };
-        Self { found: [EMPTY; N], total: 0 }
-    }
-
-    pub fn record(&mut self, found: Found) {
-        if let Some(slot) = self.found.get_mut(self.total) {
-            *slot = found;
-        }
-        self.total = self.total.saturating_add(1);
-    }
-
-    pub fn functions(&self) -> &[Found] {
-        &self.found[..self.total.min(N)]
-    }
-
-    /// Every function counted, listed or not.
-    pub const fn total(&self) -> usize {
-        self.total
-    }
-}
-
-impl<const N: usize> Default for Inventory<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,16 +137,5 @@ mod tests {
         for other in [(0x8086, 0x10d4), (0x8086, 0x1041), (0x1af4, 0x1000), (0x10ec, 0x8168)] {
             assert_eq!(found(other, ethernet).support(), Support::None);
         }
-    }
-
-    #[test]
-    fn a_full_list_still_counts() {
-        let mut list = Inventory::<2>::new();
-        assert!(list.functions().is_empty());
-        for device in 0..5 {
-            list.record(Found { device, ..Found::default() });
-        }
-        assert_eq!(list.functions().iter().map(|f| f.device).collect::<Vec<_>>(), [0, 1]);
-        assert_eq!(list.total(), 5);
     }
 }
