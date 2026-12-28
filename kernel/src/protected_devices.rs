@@ -1,13 +1,13 @@
 //! WolfDesktop with a USB controller (ADR-0468), a disk, an Ethernet
-//! controller and a sound device at once, each behind Intel VT-d in a domain of its own (ADR-0435). This is how
-//! a normal boot ends (ADR-0467). A machine that is not one of those the
-//! drivers were tried on, or has no such unit, keeps every device as the
-//! firmware left it.
+//! controller and a sound device at once, each behind Intel VT-d or AMD-Vi
+//! (ADR-0470) in a domain of its own (ADR-0435). This is how a normal boot
+//! ends (ADR-0467). A machine that is not one of those the drivers were tried
+//! on, or has no such unit, keeps every device as the firmware left it.
 //!
 //! `vtd_driver_proof` runs one driver behind the unit. Here every bus master
 //! on bus 0 is stopped, the unit is claimed once and set up with nothing
-//! attached: every device's DMA is refused and, with an empty remapping
-//! table, every interrupt. Then each device found is taken in turn, one
+//! attached (`protected_units`): every device's DMA is refused and, with an
+//! empty remapping table, every interrupt. Then each device found is taken in turn, one
 //! inside the other: a domain id and second-level tables of its own, its
 //! frames mapped at addresses no other domain uses with the least access
 //! each needs, the driver binding gate's evidence read back from the unit,
@@ -15,7 +15,9 @@
 //!
 //! In the proof's flavor, on the way out, each device, still running, is aimed at RAM no domain
 //! maps, at an address of the device outside it, whose domain is still live,
-//! and at a buffer just revoked. The unit must refuse and record each. Then,
+//! and at a buffer just revoked. The unit must refuse each, which the memory
+//! aimed at shows, and where the unit is known to record what it refuses, a
+//! record of just that. Then,
 //! in both, the device is stopped, its mappings revoked, its domain detached and its
 //! frames returned; last the unit itself is shut down.
 //!
@@ -33,31 +35,23 @@ use wolfos_model::{audio_service, net_service};
 use crate::acpi_tables::TranslatedEndpoint;
 use crate::desktop_disk;
 use crate::dma_protection::{DmaDomain, DmaMappingLease, DmaPermissions, DomainIdAllocator, InvalidationCompletion};
-use crate::driver_security::vtd_isolation::KernelDomain;
-use crate::driver_security::{DmaIsolationEvidence, PciLocation};
+use crate::driver_security::DmaIsolationEvidence;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
-use crate::iommu_backend::{
-    DeclaredUnit, DmaAccess, DmaPageTables, DmaTableFormat, IommuMmioWindow, PciFunction, PinnedTableFrames,
-    VTD_REG_GSTS, VTD_REG_RTADDR, VtdContextTable, VtdIrFrames, VtdRootTable, attach_vtd_domain_queued,
-    claim_vtd_unit, detach_vtd_domain_queued, disable_vtd_interrupt_remapping, disable_vtd_translation_under_ir,
-    enable_vtd_interrupt_remapping, enable_vtd_translation_under_ir, publish_and_verify_vtd_root_table,
-    verify_vtd_unit_shutdown,
-};
+use crate::iommu_backend::{DeclaredUnit, DmaAccess, DmaPageTables, IommuMmioWindow, PciFunction, PinnedTableFrames};
 use crate::pci::{self, PciAddress, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
-use crate::vtd_ir_layout::{GSTS_IRES, GSTS_QIES, GSTS_TES, REG_IQA};
+use crate::protected_units::{self as units, Remapper};
 use crate::vtd_isolation_probe as probe;
 use crate::vtd_unit::{
-    CANARY, Described, Fault, GSTS_ROOT_TABLE_POINTER, IOVA_WIDTH, MARK, MAX_POLLS, Mapped, PAGE, PAGE_BYTES,
-    SECOND_LEVEL_PAGES, Seal, Unitregs, agrees, complete, describe, page_bytes, refused, revoke, source_id,
-    table_page,
+    CANARY, IOVA_WIDTH, MARK, Mapped, PAGE, PAGE_BYTES, SECOND_LEVEL_PAGES, agrees, complete, page_bytes, revoke,
+    source_id,
 };
 use crate::{ahci_iommu_smoke as ahci, e1000e_smoke as nic, nvme_iommu_smoke as nvme};
 use crate::{desktop_session, pmm, serial, usb_host, wolffs};
 use crate::wolfaudio_hda_smoke::translated as hda;
 
 pub(crate) const TAG: &str = "DEVICES";
-/// The unit's register page, apart from every driver's own slots.
+/// The unit's register pages, apart from every driver's own slots.
 const IOMMU_SLOT: u64 = 0x0000_4000_0058_0000;
 /// 256 GiB: above any RAM QEMU gives this flavor, so an address used by
 /// mistake as physical could never alias a frame. Each device's addresses
@@ -67,10 +61,17 @@ const IOVA_STEP: u64 = 1 << 30;
 /// Devices attached at once.
 const SLOTS: usize = 4;
 
+/// Whose remapping unit it is.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Family {
+    Vtd,
+    AmdVi,
+}
+
 /// What firmware says of the unit and the functions behind it, recorded on
 /// the boot CPU during ACPI discovery and read there once.
 struct Firmware {
-    unit: Result<(u64, u8), &'static str>,
+    unit: Result<(Family, u64, u8), &'static str>,
     endpoints: [Option<TranslatedEndpoint>; KINDS.len()],
 }
 static mut FIRMWARE: Firmware = Firmware { unit: Err("no_single_remapping_unit"), endpoints: [None; KINDS.len()] };
@@ -82,24 +83,28 @@ const KINDS: [(&str, u32); 5] = [
     (Sound::NAME, Sound::CLASS),
 ];
 
-/// Whose DMAR table is that of a machine these drivers and the unit's were
+/// Whose DMAR or IVRS table is that of a machine these drivers and the unit's were
 /// tried on: QEMU's, by its firmware tables' maker.
 const TRIED: [u8; 6] = *b"BOCHS ";
 /// Each device, before it is let go, has to be refused what is not its own.
 const REFUSALS: bool = cfg!(feature = "protected-desktop-smoke");
 
-/// ACPI discovery: the one DMAR unit of this machine, by the table that
+/// ACPI discovery: the one remapping unit of this machine, by the table that
 /// `maker` made. Memory reserved for a device's DMA by the firmware is not
 /// mapped by any driver here, so a machine that has some is left alone.
-pub(crate) fn record_unit(base: u64, width: u8, maker: Option<&[u8]>, reserved: usize) {
-    let unit = if maker != Some(&TRIED) {
+pub(crate) fn record_unit(family: Family, base: u64, width: u8, maker: Option<&[u8]>, reserved: usize) {
+    // SAFETY: boot CPU only, before `run`; no reference is held.
+    let known = unsafe { (*(&raw const FIRMWARE)).unit };
+    let unit = if known.is_ok_and(|(other, ..)| other != family) {
+        Err("units_of_two_makers")
+    } else if maker != Some(&TRIED) {
         Err("untried_hardware")
     } else if reserved != 0 {
         Err("firmware_reserves_dma_memory")
     } else {
-        Ok((base, width))
+        Ok((family, base, width))
     };
-    // SAFETY: boot CPU only, before `run`; no reference is held.
+    // SAFETY: as above.
     unsafe { (*(&raw mut FIRMWARE)).unit = unit };
 }
 
@@ -136,7 +141,7 @@ pub(crate) fn record_endpoints(resolve: impl Fn(PciAddress) -> Option<Translated
 
 /// Have the live device write to one address; 0 when it says it did.
 type Aim<'a> = &'a mut dyn FnMut(u64) -> Result<u16, &'static str>;
-type Outcome = Result<(), &'static str>;
+pub(crate) type Outcome = Result<(), &'static str>;
 
 /// What the session needs of one driver besides running it.
 trait Driver<const N: usize> {
@@ -213,27 +218,24 @@ driver!(Sound, hda);
 
 /// The unit and what its producers check, lent for one step at a time: the
 /// desktop and the other devices run between a device's steps.
-struct Live<'u, 't, 'p> {
-    unit: Unitregs<'u>,
-    seal: Seal<'t, 'p>,
+struct Live<'a> {
+    unit: &'a mut dyn Remapper,
     ids: DomainIdAllocator<SLOTS>,
 }
 
-struct Host<'a, 'u, 't, 'p> {
+struct Host<'a> {
     hhdm: u64,
     entries: &'a [&'a Entry],
     declared: DeclaredUnit,
-    root: u64,
-    context: u64,
     canary: u64,
     tables: &'a Cell<usize>,
     endpoints: &'a [Option<TranslatedEndpoint>; KINDS.len()],
-    live: RefCell<Live<'u, 't, 'p>>,
+    live: RefCell<Live<'a>>,
     /// Devices attached now, and in all.
     attached: Cell<usize>,
     served: Cell<usize>,
-    /// An address of the innermost attached device.
-    neighbour: Cell<Option<u64>>,
+    /// An address of the innermost attached device, and the frame there.
+    neighbour: Cell<Option<(u64, u64)>>,
     /// Something could not be proven quiet.
     stuck: Cell<bool>,
 }
@@ -243,6 +245,8 @@ struct Host<'a, 'u, 't, 'p> {
 struct Denied {
     neighbour: bool,
     overflow: bool,
+    /// How many of them the unit recorded.
+    records: usize,
 }
 
 /// How many frames the device may only read, only write, or both.
@@ -251,18 +255,24 @@ fn kinds(access: &[(bool, bool)]) -> (usize, usize, usize) {
     (count((true, false)), count((false, true)), count((true, true)))
 }
 
-impl Host<'_, '_, '_, '_> {
+impl Host<'_> {
     fn endpoint(&self, name: &str) -> Option<TranslatedEndpoint> {
         let index = KINDS.iter().position(|(kind, _)| *kind == name)?;
         self.endpoints[index]
     }
 
-    /// Aim `aim`'s device at `target`: the unit must refuse the write and
-    /// record it against `device`.
+    /// Aim `aim`'s device at `target`: the unit must refuse the write and,
+    /// if it is one that records what it refuses, record it against `device`.
+    /// The caller sees to the memory that was aimed at.
     fn denied(&self, aim: Aim<'_>, target: u64, device: PciFunction, denied: &mut Denied, probe: &str) -> Outcome {
         aim(target)?;
-        let fault: Fault = self.live.borrow_mut().unit.take_fault()?;
+        let live = &mut *self.live.borrow_mut();
+        if !live.unit.records_refusals() && live.unit.clean()? {
+            return Ok(());
+        }
+        let fault = live.unit.take_fault()?;
         denied.overflow |= fault.overflow;
+        denied.records += 1;
         if fault.is_denied_write(target, device) {
             return Ok(());
         }
@@ -362,14 +372,10 @@ impl Host<'_, '_, '_, '_> {
         };
         let id = domain.detach_target().domain_id();
         let level = *second_level.physical();
-        let owned: [u64; 2 + SECOND_LEVEL_PAGES] = core::array::from_fn(|index| match index {
-            0 => self.root,
-            1 => self.context,
-            _ => level[index - 2],
-        });
         let mut pages = second_level.pages_mut();
         let width = self.declared.physical_address_width;
-        let tables = match DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, device, &mut pages, width) {
+        let format = self.live.borrow().unit.format();
+        let tables = match DmaPageTables::pinned(format, device, &mut pages, width) {
             Ok(tables) if tables.pinned_for() == Some(domain.detach_target()) => tables,
             _ => return (Err("page_tables_new"), true),
         };
@@ -381,22 +387,14 @@ impl Host<'_, '_, '_, '_> {
         let entered = (|| {
             let (domain, tables, leases) = &mut *state.borrow_mut();
             let live = &mut *self.live.borrow_mut();
-            let Some(ir) = &live.seal.ir else { return Err("ir_token_missing") };
-            let attached = attach_vtd_domain_queued(
-                &mut live.seal.owner, &mut live.unit, self.declared, &live.seal.root, ir, live.seal.root_table,
-                live.seal.context, device, id, root, MAX_POLLS,
-            )
-            .map_err(refused("attach"))?;
-            if attached.domain_id() != id || attached.second_level_root() != root {
-                return Err("attach_record_mismatch");
-            }
+            live.unit.attach(device, domain.detach_target(), root)?;
             for role in 0..N {
                 let (device_read, device_write) = mapped.access[role];
                 let (lease, publish) = domain
                     .map(mapped.iova(role), mapped.phys[role], PAGE, DmaPermissions { device_read, device_write })
                     .map_err(|_| "ledger_map")?;
                 leases[role] = Some(lease);
-                let done = complete(domain, publish, tables, &mut live.unit, &mut live.seal, |_, _| Ok(()))?;
+                let done = complete(domain, publish, tables, |applied| live.unit.flush(applied))?;
                 if done != InvalidationCompletion::Published {
                     return Err("publish_record_mismatch");
                 }
@@ -405,7 +403,7 @@ impl Host<'_, '_, '_, '_> {
                 agrees(domain, tables, device, &mapped, role, true)?;
             }
             // Neither RAM nor another device's address means anything here.
-            for address in [Some(self.canary), self.neighbour.get()].into_iter().flatten() {
+            for address in [Some(self.canary), self.neighbour.get().map(|(address, _)| address)].into_iter().flatten() {
                 for access in [DmaAccess::DeviceRead, DmaAccess::DeviceWrite] {
                     if tables.translate(device, address, access).map_err(|_| "translate_failed")?.is_some() {
                         return Err("foreign_address_translatable");
@@ -413,17 +411,10 @@ impl Host<'_, '_, '_, '_> {
                 }
             }
             // The point a loader would bind: every property read from the unit.
-            let evidence = probe::observe(
-                live.unit.r32(VTD_REG_GSTS)?,
-                live.unit.r64(VTD_REG_RTADDR)?,
-                width,
-                self.hhdm,
-                &owned,
-                PciLocation {
-                    segment: device.segment, bus: device.bus, device: device.device, function: device.function,
-                },
-                Some(KernelDomain { domain_id: id, root, address_width_code: 2, mappings_validated: true }),
-            );
+            if root != level[0] {
+                return Err("page_tables_root_mismatch");
+            }
+            let evidence = live.unit.observe(device, id, &level)?;
             if !evidence.permits_dma() {
                 serial::write_fmt(format_args!(
                     "WOLFOS_DEVICE_NOT_ISOLATED name={} isolation={} missing={}\n",
@@ -442,7 +433,7 @@ impl Host<'_, '_, '_, '_> {
                 D::NAME, function.bus, function.device, function.function, source_id(device), mapped.base,
                 probe::text(&probe::digits(evidence)),
             ));
-            let outside = self.neighbour.replace(Some(mapped.iova(D::REVOKED)));
+            let outside = self.neighbour.replace(Some((mapped.iova(D::REVOKED), mapped.phys[D::REVOKED])));
             self.attached.set(slot + 1);
             FUNCTIONS[slot].store(number((function.bus, function.device, function.function)), Ordering::Relaxed);
             ATTACHED.store(slot + 1, Ordering::Relaxed);
@@ -461,8 +452,13 @@ impl Host<'_, '_, '_, '_> {
                 if page_bytes(self.hhdm, self.canary).iter().any(|byte| *byte != CANARY) {
                     return Err("canary_written");
                 }
-                if let Some(address) = outside {
+                // That device is idle by now, and the frame is there for this.
+                if let Some((address, frame)) = outside {
+                    page_bytes(self.hhdm, frame).fill(MARK);
                     self.denied(aim, address, device, &mut denied, "neighbour")?;
+                    if page_bytes(self.hhdm, frame).iter().any(|byte| *byte != MARK) {
+                        return Err("neighbour_written");
+                    }
                     denied.neighbour = true;
                 }
                 D::page(frames, D::READ_TARGET).fill(MARK);
@@ -473,7 +469,7 @@ impl Host<'_, '_, '_, '_> {
                 {
                     let (domain, tables, leases) = &mut *state.borrow_mut();
                     let live = &mut *self.live.borrow_mut();
-                    revoke(domain, tables, &mut live.unit, &mut live.seal, leases, &mapped, D::REVOKED)?;
+                    revoke(domain, tables, leases, &mapped, D::REVOKED, |applied| live.unit.flush(applied))?;
                     agrees(domain, tables, device, &mapped, D::REVOKED, false)?;
                 }
                 D::page(frames, D::REVOKED).fill(MARK);
@@ -510,20 +506,12 @@ impl Host<'_, '_, '_, '_> {
             }
             for role in 0..N {
                 if leases[role].is_some() {
-                    revoke(&mut domain, &mut tables, &mut live.unit, &mut live.seal, &mut leases, &mapped, role)?;
+                    revoke(&mut domain, &mut tables, &mut leases, &mapped, role, |applied| live.unit.flush(applied))?;
                 }
                 agrees(&domain, &tables, device, &mapped, role, false)?;
             }
             let retired = domain.retire().map_err(|_| "ledger_retire")?;
-            let Some(ir) = &live.seal.ir else { return Err("ir_token_missing") };
-            let detached = detach_vtd_domain_queued(
-                &mut live.seal.owner, &mut live.unit, self.declared, &live.seal.root, ir, live.seal.root_table,
-                live.seal.context, retired.detach_target(), root, MAX_POLLS,
-            )
-            .map_err(refused("detach"))?;
-            if !detached.queued() || !live.seal.context.is_absent(device) {
-                return Err("detach_not_proven");
-            }
+            let detached = live.unit.detach(retired.detach_target(), root)?;
             Ok((live.ids.release(retired, detached).map_err(|_| "domain_id_release")?, clean))
         })();
         let (receipt, clean) = match left {
@@ -548,8 +536,8 @@ impl Host<'_, '_, '_, '_> {
             return (Ok(()), true);
         }
         serial::write_fmt(format_args!(
-            "WOLFOS_DEVICE_OK name={} domain={id} unmapped_denied=1 neighbour_denied={} revoked_denied=1 overflow={} read_after_fault=1 mappings_revoked={N} detached=1 bus_master_left=0\n",
-            D::NAME, u8::from(denied.neighbour), u8::from(denied.overflow),
+            "WOLFOS_DEVICE_OK name={} domain={id} unmapped_denied=1 neighbour_denied={} revoked_denied=1 overflow={} read_after_fault=1 mappings_revoked={N} detached=1 bus_master_left=0 records={}\n",
+            D::NAME, u8::from(denied.neighbour), u8::from(denied.overflow), denied.records,
         ));
         (Ok(()), true)
     }
@@ -697,136 +685,142 @@ pub(crate) fn run(hhdm: u64, entries: &[&Entry]) {
     }
 }
 
-fn session(hhdm: u64, entries: &[&Entry], firmware: &Firmware, (base, width): (u64, u8)) -> Outcome {
+/// What a unit's session is given besides its registers and frames.
+pub(crate) struct Setup<'a> {
+    pub(crate) hhdm: u64,
+    pub(crate) declared: DeclaredUnit,
+    /// Bus masters firmware had left on.
+    pub(crate) stopped: usize,
+    entries: &'a [&'a Entry],
+    endpoints: &'a [Option<TranslatedEndpoint>; KINDS.len()],
+    tables: &'a Cell<usize>,
+}
+
+fn session(hhdm: u64, entries: &[&Entry], firmware: &Firmware, (family, base, width): (Family, u64, u8)) -> Outcome {
     // Firmware may have left any of them mastering the bus.
     let stopped = pci::qemu_quiesce_bus_masters()?;
-    let declared = DeclaredUnit { segment: 0, register_base: base, physical_address_width: width };
-    let tables = Cell::new(0);
-    let before = pmm::statistics().allocated_frames;
-    // Canary, root table, context table, then the interrupt remapping
-    // table, the invalidation queue and its status.
-    let mut own = [0u64; 6];
-    for index in 0..own.len() {
+    let setup = Setup {
+        hhdm,
+        declared: DeclaredUnit { segment: 0, register_base: base, physical_address_width: width },
+        stopped,
+        entries,
+        endpoints: &firmware.endpoints,
+        tables: &Cell::new(0),
+    };
+    match family {
+        Family::Vtd => setup.with_frames::<{ units::VTD_FRAMES }>(units::VTD_PAGES, units::vtd),
+        Family::AmdVi => setup.with_frames::<{ units::AMDVI_FRAMES }>(units::AMDVI_PAGES, units::amdvi),
+    }
+}
+
+/// A unit's part: its registers, its frames, and whether it let go of them.
+type Unit<const N: usize> = fn(&Setup<'_>, IommuMmioWindow<'_>, &[u64; N], &mut bool) -> Outcome;
+
+/// `N` zeroed frames, the first two of them side by side.
+fn unit_frames<const N: usize>(hhdm: u64) -> Option<[u64; N]> {
+    const TRIES: usize = 64;
+    let mut taken = [0; TRIES];
+    let mut count = 0;
+    let mut pair = None;
+    while pair.is_none() && count < TRIES {
+        let Some(frame) = pmm::allocate_frame() else { break };
+        taken[count] = frame;
+        count += 1;
+        pair = taken[..count].iter().find_map(|&other| {
+            (other + PAGE == frame).then_some((other, frame)).or((frame + PAGE == other).then_some((frame, other)))
+        });
+    }
+    let (low, high) = pair.unwrap_or_default();
+    for &frame in taken[..count].iter().filter(|&&frame| pair.is_none() || frame != low && frame != high) {
+        let _ = pmm::free_frame(frame);
+    }
+    pair?;
+    let mut own = [low; N];
+    own[1] = high;
+    for index in 2..N {
         let Some(frame) = pmm::allocate_frame() else {
             for &frame in &own[..index] {
                 let _ = pmm::free_frame(frame);
             }
-            return Err("table_allocation_failed");
+            return None;
         };
-        page_bytes(hhdm, frame).fill(0);
         own[index] = frame;
     }
-    let mut quiet = true;
-    let mut outcome = map_page(hhdm, entries, IOMMU_SLOT, base, &tables);
-    if outcome.is_ok() {
-        // SAFETY: IOMMU_SLOT now maps exactly the unit's register page,
-        // uncached, with no other alias; the window bounds every access.
-        let window =
-            unsafe { IommuMmioWindow::from_mapped(NonNull::new_unchecked(IOMMU_SLOT as *mut u8), base, PAGE_BYTES) };
-        outcome = match window {
-            Ok(window) => with_unit(hhdm, entries, declared, firmware, window, own, stopped, &tables, &mut quiet),
-            Err(_) => Err("iommu_window"),
-        };
-        // A unit that may still be live keeps its page too.
-        if quiet && !unmap_page(hhdm, IOMMU_SLOT, base) {
-            outcome = outcome.and(Err("unmap_failed"));
-        }
+    for &frame in &own {
+        page_bytes(hhdm, frame).fill(0);
     }
-    if !quiet {
-        return outcome.and(Err("unit_not_quiet"));
-    }
-    let freed = own.iter().fold(true, |ok, &frame| pmm::free_frame(frame).is_ok() & ok);
-    outcome?;
-    if !freed || pmm::statistics().allocated_frames != before + tables.get() {
-        return Err("frames_not_returned");
-    }
-    serial::write_fmt(format_args!("WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept={}\n", tables.get()));
-    Ok(())
+    Some(own)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn with_unit(
-    hhdm: u64,
-    entries: &[&Entry],
-    declared: DeclaredUnit,
-    firmware: &Firmware,
-    mut window: IommuMmioWindow<'_>,
-    [canary, root_phys, context_phys, table, queue, status]: [u64; 6],
-    stopped: usize,
-    tables: &Cell<usize>,
-    quiet: &mut bool,
-) -> Outcome {
-    let width = declared.physical_address_width;
-    let Described { version, cap, ecap, caps, fault_records, record_count } =
-        describe(&mut window, declared.register_base, width)?;
-    let mut unit = Unitregs {
-        window,
-        hhdm,
-        ir: VtdIrFrames { table, queue, status },
-        fault_records,
-        record_count,
-        iotlb_register: 0,
-        iotlb_queued: 0,
-        iec_queued: 0,
-        iqa_latched: false,
-    };
-    let active = GSTS_TES | GSTS_ROOT_TABLE_POINTER | GSTS_QIES | GSTS_IRES;
-    if unit.r32(VTD_REG_GSTS)? & active != 0 {
-        return Err("unit_already_active");
-    }
-    if !unit.clean()? {
-        return Err("fault_pending_before_setup");
-    }
-    page_bytes(hhdm, canary).fill(CANARY);
-    let mut context = VtdContextTable::new(table_page(hhdm, context_phys), context_phys, declared.segment, width)
-        .map_err(|_| "context_table_new")?;
-    let mut root = VtdRootTable::new(table_page(hhdm, root_phys), root_phys, declared.segment, width)
-        .map_err(|_| "root_table_new")?;
-    root.install_context_table(0, &context).map_err(|_| "root_entry")?;
-    let ids = DomainIdAllocator::new(declared.register_base, 1).map_err(|_| "domain_ids_new")?;
-
-    // From here the unit may hold our tables: only its proven shutdown gives
-    // them back.
-    *quiet = false;
-    let mut owner = claim_vtd_unit(declared).map_err(refused("claim_unit"))?;
-    let token = publish_and_verify_vtd_root_table(&mut owner, &mut unit, declared, root_phys, MAX_POLLS)
-        .map_err(refused("root_publish"))?;
-    let mut live = Live {
-        unit,
-        seal: Seal { owner, declared, root: token, root_table: &root, context: &mut context, ir: None },
-        ids,
-    };
-    let entered = (|| {
-        let Live { unit, seal, .. } = &mut live;
-        let ir = enable_vtd_interrupt_remapping(&mut seal.owner, unit, declared, MAX_POLLS)
-            .map_err(refused("ir_enable"))?;
-        unit.iec_queued += 1;
-        let translating = enable_vtd_translation_under_ir(&mut seal.owner, unit, declared, &seal.root, &ir, MAX_POLLS)
-            .map_err(refused("translation_on_under_ir"));
-        seal.ir = Some(ir);
-        translating?;
-        if unit.clean()? { Ok(()) } else { Err("fault_after_enable") }
-    })();
-    let host = Host {
-        hhdm,
-        entries,
-        declared,
-        root: root_phys,
-        context: context_phys,
-        canary,
-        tables,
-        endpoints: &firmware.endpoints,
-        live: RefCell::new(live),
-        attached: Cell::new(0),
-        served: Cell::new(0),
-        neighbour: Cell::new(None),
-        stuck: Cell::new(false),
-    };
-    if entered.is_ok() {
+impl Setup<'_> {
+    /// `unit` with its `pages` of registers mapped and its frames, which are
+    /// freed only once it has let go of them.
+    fn with_frames<const N: usize>(&self, pages: usize, unit: Unit<N>) -> Outcome {
+        let base = self.declared.register_base;
+        let before = pmm::statistics().allocated_frames;
+        let own = unit_frames::<N>(self.hhdm).ok_or("table_allocation_failed")?;
+        let mut quiet = true;
+        let mut mapped = 0;
+        let mut outcome = Ok(());
+        while mapped < pages && outcome.is_ok() {
+            let at = (mapped * PAGE_BYTES) as u64;
+            outcome = map_page(self.hhdm, self.entries, IOMMU_SLOT + at, base + at, self.tables);
+            mapped += usize::from(outcome.is_ok());
+        }
+        if outcome.is_ok() {
+            // SAFETY: IOMMU_SLOT now maps exactly the unit's register pages,
+            // uncached, with no other alias; the window bounds every access.
+            let window = unsafe {
+                IommuMmioWindow::from_mapped(
+                    NonNull::new_unchecked(IOMMU_SLOT as *mut u8), base, pages * PAGE_BYTES,
+                )
+            };
+            outcome = match window {
+                Ok(window) => unit(self, window, &own, &mut quiet),
+                Err(_) => Err("iommu_window"),
+            };
+        }
+        // A unit that may still be live keeps its pages too.
+        if !quiet {
+            return outcome.and(Err("unit_not_quiet"));
+        }
+        let unmapped = (0..mapped).rev().fold(true, |ok, page| {
+            let at = (page * PAGE_BYTES) as u64;
+            unmap_page(self.hhdm, IOMMU_SLOT + at, base + at) & ok
+        });
+        let freed = own.iter().fold(true, |ok, &frame| pmm::free_frame(frame).is_ok() & ok);
+        outcome?;
+        if !unmapped {
+            return Err("unmap_failed");
+        }
+        if !freed || pmm::statistics().allocated_frames != before + self.tables.get() {
+            return Err("frames_not_returned");
+        }
         serial::write_fmt(format_args!(
-            "WOLFOS_DEVICES_BEGIN unit={:#x} version={version:#x} cap={cap:#x} ecap={ecap:#x} mgaw={} fault_records={record_count} bus_masters_stopped={stopped} attached=0 te=1 ir=1\n",
-            declared.register_base, caps.maximum_guest_address_width,
+            "WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept={}\n", self.tables.get(),
         ));
+        Ok(())
+    }
+
+    /// The desktop with every device `unit`, which translates with nothing
+    /// attached, can be asked to let through; how many were served. An error
+    /// says that one of them may still be running.
+    pub(crate) fn desktop(&self, canary: u64, unit: &mut dyn Remapper) -> Result<usize, &'static str> {
+        let ids = DomainIdAllocator::new(self.declared.register_base, 1).map_err(|_| "domain_ids_new")?;
+        page_bytes(self.hhdm, canary).fill(CANARY);
+        let host = Host {
+            hhdm: self.hhdm,
+            entries: self.entries,
+            declared: self.declared,
+            canary,
+            tables: self.tables,
+            endpoints: self.endpoints,
+            live: RefCell::new(Live { unit, ids }),
+            attached: Cell::new(0),
+            served: Cell::new(0),
+            neighbour: Cell::new(None),
+            stuck: Cell::new(false),
+        };
         host.with_usb(|| {
             host.with_disk(|disk| {
                 host.with_network(|link| {
@@ -836,38 +830,6 @@ fn with_unit(
                 Ok(())
             });
         });
+        if host.stuck.get() { Err("device_not_quiet") } else { Ok(host.served.get()) }
     }
-    let (served, stuck) = (host.served.get(), host.stuck.get());
-    let Live { mut unit, mut seal, .. } = host.live.into_inner();
-    // With a device not proven quiet the unit stays on: translation is all
-    // that holds it back.
-    if stuck {
-        return Err("device_not_quiet");
-    }
-    let clean = unit.clean();
-    let mut queue = None;
-    if let Some(ir) = seal.ir.take() {
-        queue = Some(ir.iqa());
-        disable_vtd_translation_under_ir(&mut seal.owner, &mut unit, declared, &seal.root, &ir, MAX_POLLS)
-            .map_err(refused("translation_off_under_ir"))?;
-    }
-    disable_vtd_interrupt_remapping(&mut seal.owner, &mut unit, declared, MAX_POLLS).map_err(refused("ir_disable"))?;
-    unit.iqa_latched = Some(unit.r64(REG_IQA)?) == queue;
-    verify_vtd_unit_shutdown(&mut seal.owner, &mut unit, declared, MAX_POLLS).map_err(refused("root_shutdown"))?;
-    if seal.owner.root_may_be_live() || unit.r32(VTD_REG_GSTS)? & (GSTS_TES | GSTS_QIES | GSTS_IRES) != 0 {
-        return Err("unit_still_live");
-    }
-    *quiet = true;
-    entered?;
-    if !clean? {
-        return Err("fault_after_the_last_device");
-    }
-    if page_bytes(hhdm, canary).iter().any(|byte| *byte != CANARY) {
-        return Err("canary_written");
-    }
-    serial::write_fmt(format_args!(
-        "WOLFOS_DEVICES_OK served={served} iotlb_queued={} iotlb_register={} iec_queued={} iqa_latched={} canary_intact=1 te=0 ir=0\n",
-        unit.iotlb_queued, unit.iotlb_register, unit.iec_queued, u8::from(unit.iqa_latched),
-    ));
-    Ok(())
 }

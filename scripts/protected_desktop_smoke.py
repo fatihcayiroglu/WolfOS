@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """WolfDesktop with its disk, network and sound at once, each device behind
-VT-d in a domain of its own (ADR-0435).
+VT-d or AMD-Vi in a domain of its own (ADR-0435, ADR-0470).
 
-One 8 MiB image goes through four boots of the same ISO, typed at over QMP:
+One 8 MiB image goes through five boots of the same ISO, typed at over QMP:
 
 1. a USB keyboard, an NVMe disk, an 82574L and an HDA controller: typed on
    that keyboard, the blank disk is formatted, then a page is fetched from
@@ -14,7 +14,11 @@ One 8 MiB image goes through four boots of the same ISO, typed at over QMP:
 3. the machine of boot 1 without a remapping unit: no device is touched and
    the desktop runs without them;
 4. a SATA controller without a disk and a codec no driver knows: both are
-   attached, refused by their drivers and detached, and the desktop runs.
+   attached, refused by their drivers and detached, and the desktop runs;
+5. the machine of boot 1 with an AMD-Vi unit instead: the files are there,
+   the page is fetched and the recording played, and the same writes are
+   refused. QEMU's unit records none of them, so the memory they were aimed
+   at is what shows it.
 
 The image, the host's server and the host's recording decide, not only what
 the kernel says. This proves nothing about physical devices.
@@ -48,12 +52,16 @@ ATTACHED = re.compile(
     r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) isolation=111111 permits=1$")
 SERVED = re.compile(
     r"^WOLFOS_DEVICE_OK name=(\w+) domain=(\d+) unmapped_denied=1 neighbour_denied=([01]) revoked_denied=1 "
-    r"overflow=[01] read_after_fault=1 mappings_revoked=(\d+) detached=1 bus_master_left=0$")
+    r"overflow=[01] read_after_fault=1 mappings_revoked=(\d+) detached=1 bus_master_left=0 records=(\d+)$")
 UNIT = re.compile(
     r"^WOLFOS_DEVICES_BEGIN unit=0x[0-9a-f]+ version=0x[0-9a-f]+ cap=0x[0-9a-f]+ ecap=0x[0-9a-f]+ mgaw=\d+ "
     r"fault_records=[1-9]\d* bus_masters_stopped=\d+ attached=0 te=1 ir=1$")
 CLOSED = re.compile(
     r"^WOLFOS_DEVICES_OK served=(\d+) iotlb_queued=(\d+) iotlb_register=0 iec_queued=1 iqa_latched=[01] canary_intact=1 te=0 ir=0$")
+AMD_UNIT = re.compile(
+    r"^WOLFOS_DEVICES_BEGIN unit=0x[0-9a-f]+ family=amdvi efr=0x[0-9a-f]+ covered=256 blocked=256 "
+    r"bus_masters_stopped=\d+ attached=0 te=1 ir=1$")
+AMD_CLOSED = re.compile(r"^WOLFOS_DEVICES_OK served=(\d+) family=amdvi domain_flushes=(\d+) canary_intact=1 te=0 ir=0$")
 FORBIDDEN = ("WOLFOS_DEVICES_ERROR", "WOLFOS_DEVICE_FAULT", "WOLFOS_DEVICE_NOT_ISOLATED", "WOLFOS_DISK_FAILED",
              "WOLFOS_NET_DEVICE_FAILED", "WOLFOS_AUDIO_DEVICE_FAILED", "WOLFOS_DESKTOP_ERROR",
              "WOLFOS_DESKTOP_UNAVAILABLE", "name=disk_check_damaged") + COMMON_FORBIDDEN
@@ -94,7 +102,7 @@ def check_left_out(output: str, reasons: dict[str, str]) -> str | None:
     return None
 
 
-def check_output(output: str, devices: tuple[str, ...]) -> str | None:
+def check_output(output: str, devices: tuple[str, ...], amd: bool = False) -> str | None:
     """The kernel's account of one boot behind the unit: `devices`, outermost
     first, attached apart, probed and detached; or what is wrong with it."""
     if "WOLFOS_DEVICE_LEFT_OUT" in output:
@@ -104,7 +112,8 @@ def check_output(output: str, devices: tuple[str, ...]) -> str | None:
     if problem:
         return problem
     found = {}
-    for name, pattern in (("begin", UNIT), ("attached", ATTACHED), ("served", SERVED), ("closed", CLOSED)):
+    begin, end = (AMD_UNIT, AMD_CLOSED) if amd else (UNIT, CLOSED)
+    for name, pattern in (("begin", begin), ("attached", ATTACHED), ("served", SERVED), ("closed", end)):
         found[name] = [(at, match) for at, line in enumerate(lines) if (match := pattern.match(line))]
     if len(found["begin"]) != 1 or len(found["closed"]) != 1:
         return "the unit was not set up and shut down once"
@@ -123,8 +132,10 @@ def check_output(output: str, devices: tuple[str, ...]) -> str | None:
         if tuple(map(int, frames)) != DEVICES[name]:
             return f"{name}: frames {frames}, want {DEVICES[name]}"
         served = found["served"][len(devices) - 1 - index][1]
-        # The outermost has no device outside it to aim at.
-        if served.groups()[1:] != (domain, "1" if index else "0", frames[0]):
+        # The outermost has no device outside it to aim at. VT-d records each
+        # of the three or two writes it refuses, QEMU's AMD-Vi none.
+        records = 0 if amd else 2 + bool(index)
+        if served.groups()[1:] != (domain, "1" if index else "0", frames[0], str(records)):
             return f"{name}: {served[0]}"
         mapped += int(frames[0])
     at = [place for name in ("begin", "attached", "served", "closed") for place, _ in found[name]]
@@ -194,6 +205,7 @@ class Desktop(NetDesktop):
 
 
 USB = ["-device", "qemu-xhci,id=usb", "-device", "usb-kbd,bus=usb.0"]
+AMD_UNIT_DEVICE = ["-device", "amd-iommu,intremap=on"]
 UNIT_DEVICE = ["-device", "intel-iommu,aw-bits=48,intremap=on,caching-mode=on"]
 NETWORK = ["-netdev", "user,id=n0,ipv6=off", "-device", f"e1000e,netdev=n0,mac={mac_text(GUEST_MAC)},id=nic0"]
 
@@ -312,6 +324,15 @@ def proof(iso: Path) -> None:
         output = boot("devices no driver can use", lambda desktop: desktop.halt(), [*UNIT_DEVICE, *unknown])
         require(check_left_out(output, {"ahci": "no_sata_disk", "hda": "not_synthetic_capture_codec"}))
         print("PASS: devices their drivers refused were detached and the desktop ran without them", flush=True)
+
+        output = boot("all of them behind AMD-Vi", again, [*AMD_UNIT_DEVICE, *whole], environment)
+        require(check_output(output, ("xhci", "nvme", "e1000e", "hda"), amd=True))
+        if "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk " not in output or "layout=us " not in output:
+            raise ValueError("the volume of the first boot was not mounted")
+        if len(web.received) != 3:
+            raise ValueError(f"the page was asked for as {web.received}")
+        print("PASS: the same machine behind AMD-Vi: disk, network and sound in domains of their own, "
+              "and no stray write got through", flush=True)
 
 
 def main() -> int:

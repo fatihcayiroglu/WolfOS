@@ -36,6 +36,17 @@ class Devices(unittest.TestCase):
         for gone in range(len(good)):
             self.assertIsNotNone(self.check(good[:gone] + good[gone + 1:]), good[gone])
 
+    def test_an_amd_unit_has_lines_of_its_own(self):
+        good = log(self.ALL)
+        mapped = sum(DEVICES[name][0] for name in self.ALL)
+        amd = ["WOLFOS_DEVICES_BEGIN unit=0xfed80000 family=amdvi efr=0x29d3 covered=256 blocked=256 bus_masters_stopped=2 attached=0 te=1 ir=1",
+               *good[1:-3], f"WOLFOS_DEVICES_OK served=3 family=amdvi domain_flushes={2 * mapped} canary_intact=1 te=0 ir=0", *good[-2:]]
+        check = lambda lines, amd: check_used("\r\n".join(lines) + "\r\n", self.ALL, OFF, amd=amd)
+        self.assertIsNone(check(amd, True))
+        self.assertIsNotNone(check(amd, False))
+        self.assertIsNotNone(check(good, True))
+        self.assertIn("mapping", check([line.replace(f"flushes={2 * mapped}", "flushes=1") for line in amd], True))
+
     def test_a_device_left_out_or_aimed_astray_is_no_normal_boot(self):
         good = log(self.ALL)
         for line in ("WOLFOS_DEVICE_LEFT_OUT name=hda reason=x", "WOLFOS_DEVICE_FAULT name=hda", "WOLFOS_DEVICE_OK name=hda unmapped_denied=1"):

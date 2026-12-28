@@ -56,9 +56,12 @@ use x86_64::structures::paging::OffsetPageTable;
 use crate::acpi_tables::{IvrsSpecialDevices, TranslatedEndpoint};
 use crate::amdvi_ir::{AMDVI_BLOCKING_IRT_ENTRIES, amdvi_blocking_irt_ok};
 use crate::amdvi_qemu_smoke::{
-    COMPLETION_MARKER, DEVICE_TABLE_PAGES, DOMAIN_ID, EVENT_LOG_RECORDS, MAX_REGISTER_POLLS,
-    PmmFrames, REGISTER_BYTES, StopFailure, UnitRegisters, ioapic_requesters,
-    prepare_device_table, sealed_invalidate, stop_unit, submit_with_completion,
+    COMPLETION_MARKER, DOMAIN_ID, PmmFrames, ioapic_requesters, prepare_device_table,
+    sealed_invalidate, submit_with_completion,
+};
+use crate::amdvi_unit::{
+    CONTROL_COMMAND_BUFFER_ENABLE, DEVICE_TABLE_PAGES, EVENT_LOG_RECORDS, MAX_REGISTER_POLLS,
+    REGISTER_BYTES, StopFailure, UnitRegisters, stop_unit,
 };
 use crate::dma_protection::{
     DmaAccess as PolicyAccess, DmaDomain, DmaMappingLease, DmaPermissions as PolicyPermissions,
@@ -106,7 +109,6 @@ const PHYSICAL_WIDTH: u8 = 52;
 const CANARY: u8 = 0x5a;
 /// What a frame holds before a read that must not reach it.
 const MARK: u8 = 0xee;
-const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
 /// Device table (two contiguous pages), four I/O page-table levels, the
 /// command buffer, the completion word, the event log, the blocking
 /// interrupt table and the canary.
@@ -498,7 +500,7 @@ fn translated(
             &mut owner,
             window,
             unit,
-            AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE,
+            CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE,
             MAX_REGISTER_POLLS,
             bases,
         )

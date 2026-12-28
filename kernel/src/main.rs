@@ -637,7 +637,11 @@ mod vtd_driver_proof;
 mod vtd_unit;
 // Several drivers behind the one unit, around the desktop (ADR-0435).
 #[cfg(protected_desktop)]
-mod vtd_devices;
+mod protected_devices;
+#[cfg(protected_desktop)]
+mod protected_units;
+#[cfg(protected_desktop)]
+mod amdvi_isolation_probe;
 #[cfg(all(
     feature = "ahci-iommu-smoke",
     any(
@@ -782,6 +786,8 @@ mod iommu_qemu_smoke;
 mod qemu_edu_msi;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_lapic_msi;
+#[cfg(amdvi_unit)]
+mod amdvi_unit;
 #[cfg(feature = "qemu-amdvi-smoke")]
 mod amdvi_qemu_smoke;
 #[cfg(feature = "acpi-s3-smoke")]
@@ -2510,7 +2516,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             desktop_session::prepare(boot);
             #[cfg(protected_desktop)]
             {
-                vtd_devices::run(hhdm.offset, entries);
+                protected_devices::run(hhdm.offset, entries);
                 desktop_session::leave();
             }
             #[cfg(not(protected_desktop))]

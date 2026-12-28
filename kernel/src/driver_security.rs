@@ -23,6 +23,9 @@ pub(crate) mod driver_admission;
 // Read by the boot DMA isolation map (ADR-0319) and the VT-d proofs.
 #[path = "vtd_isolation.rs"]
 pub(crate) mod vtd_isolation;
+#[cfg(any(test, protected_desktop))]
+#[path = "amdvi_isolation.rs"]
+pub(crate) mod amdvi_isolation;
 #[cfg(test)]
 #[path = "dma_protection.rs"]
 mod dma_protection;

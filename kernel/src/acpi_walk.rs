@@ -408,10 +408,10 @@ fn discover_inner(
                 if summary.remapping_units == 1
                     && let Some(unit) = dmar_declared.iter().next().filter(|unit| unit.segment == 0)
                 {
-                    crate::vtd_devices::record_unit(
-                        unit.register_base, unit.physical_address_width, table.bytes().get(10..16), summary.reserved_regions,
+                    crate::protected_devices::record_unit(
+                        crate::protected_devices::Family::Vtd, unit.register_base, unit.physical_address_width, table.bytes().get(10..16), summary.reserved_regions,
                     );
-                    crate::vtd_devices::record_endpoints(|function| {
+                    crate::protected_devices::record_endpoints(|function| {
                         let units = crate::acpi_tables::dmar_units(&table).ok()?;
                         crate::acpi_tables::dmar_translated_endpoint(units, 0, function.bus, function.device, function.function).ok()
                     });
@@ -660,6 +660,28 @@ fn discover_inner(
                     }
                 }
                 ivrs_specials = Some(specials);
+                // ADR-0470: as for a DMAR. An IVRS that names no I/O APIC is
+                // one of a unit that remaps no interrupts.
+                #[cfg(protected_desktop)]
+                if summary.hardware_blocks == 1
+                    && let Some(unit) = ivrs_declared.iter().next().filter(|unit| unit.segment == 0)
+                {
+                    let remaps = specials.as_ref().is_some_and(|all| {
+                        all.iter().any(|device| device.variety() == IvrsSpecialVariety::IoApic)
+                    });
+                    if remaps {
+                        crate::protected_devices::record_unit(
+                            crate::protected_devices::Family::AmdVi, unit.register_base, unit.physical_address_width,
+                            table.bytes().get(10..16), summary.structures - summary.hardware_blocks,
+                        );
+                        crate::protected_devices::record_endpoints(|function| {
+                            let units = ivrs_hardware_blocks(&table).ok()?;
+                            crate::acpi_tables::ivrs_translated_endpoint(units, 0, function.bus, function.device, function.function)
+                                .ok()
+                                .filter(|endpoint| endpoint.claim() == crate::acpi_tables::TranslationClaim::IvrsSpecific)
+                        });
+                    }
+                }
                 #[cfg(feature = "qemu-amdvi-smoke")]
                 serial::write_fmt(format_args!(
                     "WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device={:04x}:{:02x}:{:02x}.{} unit={:#x} claim=specific source=ivrs\n",

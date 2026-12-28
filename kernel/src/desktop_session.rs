@@ -1247,7 +1247,7 @@ enum Input {
 /// Whether a driver that needs DMA has this PCI function now.
 fn in_use(function: (u8, u8, u8)) -> bool {
     #[cfg(protected_desktop)]
-    return crate::vtd_devices::in_use(function);
+    return crate::protected_devices::in_use(function);
     #[cfg(not(protected_desktop))]
     {
         let _ = function;
@@ -1487,7 +1487,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
     match action {
         // Devices stop, and lose their way to memory, before the machine does.
         #[cfg(protected_desktop)]
-        Action::Poweroff | Action::Reboot if boot.power.is_some() && crate::vtd_devices::attached() => {
+        Action::Poweroff | Action::Reboot if boot.power.is_some() && crate::protected_devices::attached() => {
             // SAFETY: boot CPU only; `leave` reads it after the desktop.
             unsafe { LEAVING = boot.power.map(|plan| (action, plan)) };
             return true;

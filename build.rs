@@ -461,6 +461,12 @@ fn main() {
             println!("cargo::rustc-cfg=protected_desktop");
         }
     }
+    // The AMD-Vi unit's producers: the EDU proof and those after it, and the
+    // desktop's devices behind either maker's unit (ADR-0470).
+    println!("cargo::rustc-check-cfg=cfg(amdvi_unit)");
+    if protected || env::var_os("CARGO_FEATURE_QEMU_AMDVI_SMOKE").is_some() {
+        println!("cargo::rustc-cfg=amdvi_unit");
+    }
     if nic_desktop {
         println!("cargo::rustc-cfg=net_stack");
     }

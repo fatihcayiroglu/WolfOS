@@ -7,7 +7,9 @@ starts, on machines whose devices it may use and on some where it may not.
    recorded onto it; then the machine is powered off.
 2. The same image on a SATA disk beside the network: the files are there; then
    the machine is restarted. Both times every device is let go first.
-3. The machine of boot 1 without a remapping unit, with firmware tables of
+3. The machine of boot 1 with an AMD-Vi unit (ADR-0470): the files are there
+   again, the recording is played and the machine is powered off.
+4. The machine of boot 1 without a remapping unit, with firmware tables of
    another maker, and with a PCI bridge: no device is touched.
 
 The image, the host's server and the host's recording decide, not only what
@@ -23,7 +25,7 @@ import time
 from amdvi_driver_proof import COMMON_FORBIDDEN
 from e1000e_desktop_smoke import ONLINE, PAGE, Host, page
 from protected_desktop_smoke import (
-    ATTACHED, DEVICES, DISK_BYTES, FORBIDDEN, NETWORK, TONE, UNIT, UNIT_DEVICE, WAV_BYTES, Desktop, check_tone, nvme, require, sound)
+    AMD_CLOSED, AMD_UNIT, AMD_UNIT_DEVICE, ATTACHED, DEVICES, DISK_BYTES, FORBIDDEN, NETWORK, TONE, UNIT, UNIT_DEVICE, WAV_BYTES, Desktop, check_tone, nvme, require, sound)
 from wolfaudio_iommu_smoke import sample
 
 CLOSED = re.compile(r"^WOLFOS_DEVICE_CLOSED name=(\w+) domain=(\d+) mappings_revoked=(\d+) detached=1 bus_master_left=0$")
@@ -35,7 +37,7 @@ ELSEWHERE = {
 }
 
 
-def check_used(output: str, devices: tuple[str, ...], last: str) -> str | None:
+def check_used(output: str, devices: tuple[str, ...], last: str, amd: bool = False) -> str | None:
     """`devices`, outermost first, were attached apart before the desktop and
     let go after it, and only then `last` was done to the machine; or what is
     wrong with that."""
@@ -47,7 +49,7 @@ def check_used(output: str, devices: tuple[str, ...], last: str) -> str | None:
     def at(pattern):
         return [(place, match) for place, line in enumerate(lines) if (match := re.match(pattern, line))]
 
-    begun, attached, closed, off = at(UNIT), at(ATTACHED), at(CLOSED), at(UNIT_OFF)
+    begun, attached, closed, off = at(AMD_UNIT if amd else UNIT), at(ATTACHED), at(CLOSED), at(AMD_CLOSED if amd else UNIT_OFF)
     ready, ended = at("WOLFOS_DESKTOP_READY "), at("WOLFOS_DESKTOP_HALT$")
     returned, left = at("WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 "), at(last)
     if any(len(once) != 1 for once in (begun, off, ready, ended, returned, left)):
@@ -128,12 +130,12 @@ def proof(iso: Path) -> None:
             raise ValueError("the page or the recording is not on the image")
         print("PASS: a normal boot saved a page and a recording on its disk while a tone played, let its devices go and powered off", flush=True)
 
-        def again(desktop):
+        def again(desktop, command="reboot", last="WOLFOS_ACPI_RESET "):
             desktop.wait(ONLINE)
             desktop.enter("disk check", "WOLFOS_DESKTOP_COMMAND name=disk_check\r\n")
             desktop.enter("cat data/record/last.wav", "WOLFOS_DESKTOP_COMMAND name=cat\r\n")
             desktop.fetch(web.port)
-            return leave(desktop, "reboot", "WOLFOS_ACPI_RESET ")
+            return leave(desktop, command, last)
 
         sata = ["-drive", f"file={image},format=raw,if=none,id=disk", "-device", "ide-hd,drive=disk,bus=ide.0"]
         output = boot(again, [*UNIT_DEVICE, *sata, *NETWORK])
@@ -143,6 +145,16 @@ def proof(iso: Path) -> None:
         if [request for request, _ in web.received] != [b"GET /a/page HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n"] * 2:
             raise ValueError(f"the page was asked for as {web.received}")
         print("PASS: the same files on a SATA disk; the devices were let go before the restart", flush=True)
+
+        def on_amd(desktop):
+            desktop.enter("run play data/record/last.wav", "WOLFOS_APP_EXIT name=play ")
+            return again(desktop, "poweroff", "WOLFOS_ACPI_POWEROFF ")
+
+        output = boot(on_amd, [*AMD_UNIT_DEVICE, *whole], environment)
+        require(check_used(output, ("nvme", "e1000e", "hda"), "WOLFOS_ACPI_POWEROFF ", amd=True))
+        if "WOLFOS_DESKTOP_FILES volume=wolffs storage=disk " not in output or len(web.received) != 3:
+            raise ValueError("the volume was not mounted or the page not fetched behind AMD-Vi")
+        print("PASS: the same machine behind AMD-Vi used its disk, network and sound and let them go", flush=True)
 
         before = image.read_bytes()
         for what, (machine, reason) in ELSEWHERE.items():
