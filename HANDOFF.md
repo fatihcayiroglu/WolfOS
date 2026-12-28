@@ -1,3 +1,26 @@
+# Codex ek devri — 2026-12-28
+
+Bu dal `backup/codex-device-profile-length`, Claude'un yedeği `09a344d0` üzerine kurulmuş
+bağımsız bir inceleme dalıdır. **Main'e veya Claude'un dalına doğrudan katılmadı.**
+Yalnızca `658e0905` kod commit'ini, WolfDeviceProfile
+değişiklikleri entegre edilirken inceleyip cherry-pick edin.
+
+- ADR-0469 kapsamındaki SMBIOS 2.x entry point ayrıştırıcısı artık
+  0x1e tarihsel istisnası dışında 0x1f'ten küçük uzunlukları reddediyor.
+  Önceki `max(0x1f)` geçersiz uzunlukları da kabul ediyordu.
+- Geçerli iki checksum ile 32 uzunluk değerini kapsayan regresyon testi
+  eklendi; kesik 0x1e girişini de reddetmesi denetleniyor.
+- Fixture checksum'ları ve eski/yeni izin sınırı bağımsız olarak denetlendi.
+  **Rust testleri, QEMU ve P0 çalıştırılmadı:** bu çalışma ortamında rustc,
+  cargo ve QEMU yok; doğrudan git clone TLS sertifika hatası verdi.
+  Entegrasyon öncesinde mevcut hedefli model testleri ve tam paket kapılarını çalıştırın.
+- PR #693 main'e `9b0e6485` olarak birleşti; exact-main P0 (run 52369567064)
+  bu devir sırasında hâlâ çalışıyordu. Kırmızı ya da eksik gate ile merge yok.
+- Claude'un aygıt yöneticisi ve protected-desktop ses sorunu çalışmasına
+  müdahale edilmedi. O işleri aktif çalışma dalında sürdürün.
+
+---
+
 # Devir notu (yalnızca yedek dalda)
 
 Güncelleme: 2026-12-28. Bu dosya `backup/vigilant-curie` dalındadır; çalışma
