@@ -3,6 +3,9 @@
 SHELL := /bin/bash
 FLAVOR ?= normal
 OUT := out
+# Raised when a kernel mends something an attacker could use: an installed
+# disk that confirmed it starts no kernel with a lower one (ADR-0459).
+SECURITY_VERSION ?= 1
 TARGET := x86_64-unknown-none
 # Limine v10.8.5 (v10.x-binary). The commit pins the content; the second
 # address is the project's GitHub mirror.
@@ -393,18 +396,29 @@ limine/limine:
 	python3 scripts/fetch_limine.py $(LIMINE_COMMIT) limine $(LIMINE_REPOS)
 	$(MAKE) -C limine
 
+# WolfStart (ADR-0459), which installed disks start through. The keys it trusts
+# come from boot/image-keys.txt, or from the file WOLFOS_IMAGE_KEYS names.
+.PHONY: start
+start:
+	cargo build --release --target $(TARGET) -p wolfos-start --bin wolfos-start
+	mkdir -p $(OUT)
+	cp target/$(TARGET)/release/wolfos-start $(OUT)/wolfos-start
+
 kernel:
 	cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
 	mkdir -p $(OUT)
 	cp target/$(TARGET)/release/wolfos-kernel $(OUT)/wolfos-kernel-$(FLAVOR)
 
-iso: limine/limine kernel
+iso: limine/limine kernel start
 	mkdir -p $(OUT)
 	rm -rf $(OUT)/iso-root-$(FLAVOR)
 	mkdir -p $(OUT)/iso-root-$(FLAVOR)/boot/limine $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT
 	cp $(OUT)/wolfos-kernel-$(FLAVOR) $(OUT)/iso-root-$(FLAVOR)/boot/wolfos-kernel
 	cp boot/limine.conf $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine.conf
 	if grep -q wolf-fonts.ttc $(OUT)/wolfos-kernel-$(FLAVOR); then cat boot/wolf-fonts.ttc boot/NOTICES.txt boot/wolf-words.bin > $(OUT)/iso-root-$(FLAVOR)/boot/wolf-fonts.ttc && cp boot/NOTICES.txt $(OUT)/iso-root-$(FLAVOR)/; fi
+	# The desktop's kernels can install WolfOS, which takes WolfStart; and with
+	# IMAGE_KEY=FILE IMAGE_KEY_NUMBER=N the kernel is signed for it.
+	if grep -q wolfos-kernel.sig $(OUT)/wolfos-kernel-$(FLAVOR); then cp $(OUT)/wolfos-start $(OUT)/iso-root-$(FLAVOR)/boot/ && if [ -n "$(IMAGE_KEY)" ]; then python3 scripts/wolfos_sign.py sign --key "$(IMAGE_KEY)" --number "$(IMAGE_KEY_NUMBER)" --version $(SECURITY_VERSION) $(OUT)/iso-root-$(FLAVOR)/boot/wolfos-kernel $(OUT)/iso-root-$(FLAVOR)/boot/wolfos-kernel.sig; fi; fi
 	cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin $(OUT)/iso-root-$(FLAVOR)/boot/limine/
 	cp limine/BOOTX64.EFI $(OUT)/iso-root-$(FLAVOR)/EFI/BOOT/
 	python3 scripts/limine_bios_stages.py limine/limine-bios-hdd.h $(OUT)/iso-root-$(FLAVOR)/boot/limine/limine-bios-hdd.bin
@@ -1461,8 +1475,6 @@ test:
 	rustc --edition=2024 --test --crate-name wolfos_model model/src/lib.rs -o $(OUT)/wolfos_model_tests
 	$(OUT)/wolfos_model_tests
 	rustc --edition=2024 --crate-type lib --crate-name wolfos_model model/src/lib.rs -o $(OUT)/libwolfos_model.rlib
-	rustc --edition=2024 --test kernel/src/boot_slots.rs -o $(OUT)/boot_slots_tests
-	$(OUT)/boot_slots_tests
 	rustc --edition=2024 -O -C debug-assertions=on --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
 	$(OUT)/wolffs_tests
 	rustc --edition=2024 --test kernel/src/net.rs -o $(OUT)/net_tests
@@ -1516,7 +1528,8 @@ test:
 	rustc --edition=2024 --test kernel/src/vtd_ir_layout.rs -o $(OUT)/vtd_ir_layout_tests
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
-	cargo test --bin boot-image-check-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
@@ -1585,7 +1598,7 @@ test:
 	$(OUT)/ps2_scancode_queue_tests
 	rustc --edition=2024 --test kernel/src/ps2_keyboard.rs -o $(OUT)/ps2_keyboard_tests
 	$(OUT)/ps2_keyboard_tests
-	rustc --edition=2024 --test kernel/src/framebuffer_text.rs -o $(OUT)/framebuffer_text_tests
+	rustc --edition=2024 --test model/src/framebuffer_text.rs -o $(OUT)/framebuffer_text_tests
 	$(OUT)/framebuffer_text_tests
 	rustc --edition=2024 --test tests/framebuffer_console.rs -o $(OUT)/framebuffer_console_tests
 	$(OUT)/framebuffer_console_tests

@@ -39,11 +39,9 @@
 //! No allocation: the caller supplies one scratch block.
 
 #[cfg(test)]
-#[path = "boot_image_check.rs"]
-mod boot_image_check;
+use wolfos_image as boot_image_check;
 #[cfg(test)]
-#[path = "boot_slots.rs"]
-mod boot_slots;
+use wolfos_model::boot_slots;
 
 use wolfos_model::gpt::{self, Header, guid, read_header, u64_at};
 pub use wolfos_model::gpt::{BlockDevice, DATA_TYPE, Extent, GptError, IoError};

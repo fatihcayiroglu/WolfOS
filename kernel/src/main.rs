@@ -219,7 +219,7 @@ use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, MpRequest, RsdpRequest};
 
 mod serial;
-mod framebuffer_text;
+use wolfos_model::framebuffer_text;
 mod framebuffer_console;
 #[cfg(any(
     test,
@@ -232,9 +232,9 @@ mod shell_command;
 // WolfUpdate/Recovery boot-slot policy. Only the NVMe boot-volume runtime
 // and its recovery console use it; the host tests build it directly.
 #[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke"))]
-mod boot_image_check;
+use wolfos_image as boot_image_check;
 #[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke"))]
-mod boot_slots;
+use wolfos_model::boot_slots;
 #[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke"))]
 mod boot_volume;
 // The recovery console is reached by the NVMe boot-volume runtime. Host
@@ -280,6 +280,8 @@ mod desktop_output;
 mod desktop_screens;
 #[cfg(wolfos_desktop)]
 mod start_medium;
+#[cfg(wolfos_desktop)]
+mod trial;
 // Application packages for the desktop (ADR-0417).
 #[cfg(wolfos_desktop)]
 mod wolfpkg;
@@ -1436,6 +1438,11 @@ pub extern "C" fn kmain() -> ! {
 }
 
 extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
+    // From here on whatever stops this kernel says so to WolfStart.
+    #[cfg(wolfos_desktop)]
+    if start_medium::find().1.is_some_and(|(_, on_trial)| on_trial) {
+        trial::begin();
+    }
     let report = bsp_stack::report_from_word(report_word);
     if !bsp_stack::verify_active() {
         serial::write_line("WOLFOS_ERROR: BSP stack switch not verified");
@@ -2582,6 +2589,8 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
 }
 
 pub fn halt_forever() -> ! {
+    #[cfg(wolfos_desktop)]
+    trial::restart_if_on();
     loop {
         // SAFETY: interrupts are disabled before halting in P0.
         unsafe { asm!("cli; hlt", options(nomem, nostack)); }

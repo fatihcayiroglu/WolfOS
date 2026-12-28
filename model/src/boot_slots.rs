@@ -59,10 +59,30 @@ impl Slot {
         }
     }
 
-    const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             Slot::A => 0,
             Slot::B => 1,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Slot::A => "a",
+            Slot::B => "b",
+        }
+    }
+
+    /// The slot a kernel's command line says it was started from, and
+    /// whether on trial. A kernel started from anything but an installed
+    /// disk has no such line.
+    pub fn from_command_line(line: &str) -> Option<(Self, bool)> {
+        match line {
+            "slot=a" => Some((Self::A, false)),
+            "slot=b" => Some((Self::B, false)),
+            "slot=a trial" => Some((Self::A, true)),
+            "slot=b trial" => Some((Self::B, true)),
+            _ => None,
         }
     }
 }
@@ -113,20 +133,20 @@ pub struct Record {
 impl Record {
     /// A first install: `manifest` in slot A, already Good, floor at its
     /// version.
-    #[cfg(test)]
     pub fn install(manifest: Manifest) -> Record {
-        Record {
+        Self::installed(Slot::A, manifest)
+    }
+
+    /// The same for a system that is in `slot` already.
+    pub fn installed(slot: Slot, manifest: Manifest) -> Record {
+        let mut record = Record {
             generation: 0,
-            active: Slot::A,
+            active: slot,
             floor: manifest.version,
-            slots: [
-                SlotRecord {
-                    state: SlotState::Good,
-                    manifest,
-                },
-                EMPTY_SLOT,
-            ],
-        }
+            slots: [EMPTY_SLOT; 2],
+        };
+        *record.slot_mut(slot) = SlotRecord { state: SlotState::Good, manifest };
+        record
     }
 
     pub fn slot(&self, slot: Slot) -> &SlotRecord {
@@ -153,6 +173,8 @@ pub enum Refusal {
     ImageRejected,
     /// The record's generation cannot advance, so no state may change.
     RecordExhausted,
+    /// The record could not be written, so a trial could not be counted.
+    NotSaved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,18 +194,16 @@ pub enum Decision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyError {
-    // Only host tests and the isolated NVMe update proof stage or confirm.
     /// The version is below the anti-rollback floor.
-    #[cfg(any(test, feature = "nvme-update-smoke"))]
     Rollback,
     /// The active slot is unconfirmed: it may still need the other slot as
     /// its fallback.
-    #[cfg(any(test, feature = "nvme-update-smoke"))]
     ActiveUnconfirmed,
     /// Only the active, Pending slot can be confirmed.
-    #[cfg(any(test, feature = "nvme-update-smoke"))]
     NotPendingActive,
     GenerationExhausted,
+    /// The other slot holds nothing that may start.
+    NoPrevious,
 }
 
 fn refusal(record: &Record, slot: Slot, check: &impl ImageCheck) -> Option<Refusal> {
@@ -265,7 +285,6 @@ pub fn decide(record: &Record, check: &impl ImageCheck) -> Decision {
 /// Before the inactive slot's image is overwritten: record it as Empty,
 /// so no record ever names an image that is half written. Write this
 /// record, then the image, then the one from `stage`.
-#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
     if record.slot(record.active).state != SlotState::Good {
         return Err(PolicyError::ActiveUnconfirmed);
@@ -276,7 +295,6 @@ pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
 }
 
 /// Stage `manifest` into the inactive slot as the next system to start.
-#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError> {
     if manifest.version < record.floor {
         return Err(PolicyError::Rollback);
@@ -297,7 +315,6 @@ pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError>
 }
 
 /// The running system, started from `slot`, has proven itself.
-#[cfg(any(test, feature = "nvme-update-smoke"))]
 pub fn confirm(record: &Record, slot: Slot) -> Result<Record, PolicyError> {
     if slot != record.active || !matches!(record.slot(slot).state, SlotState::Pending { .. }) {
         return Err(PolicyError::NotPendingActive);
@@ -306,6 +323,71 @@ pub fn confirm(record: &Record, slot: Slot) -> Result<Record, PolicyError> {
     next.slot_mut(slot).state = SlotState::Good;
     next.floor = next.floor.max(record.slot(slot).manifest.version);
     Ok(next)
+}
+
+/// Start the other slot from now on. The one active until now keeps its
+/// state, so this can be undone the same way.
+pub fn switch_back(record: &Record) -> Result<Record, PolicyError> {
+    let other = record.slot(record.active.other());
+    if !matches!(other.state, SlotState::Good | SlotState::Pending { tries: 1.. }) {
+        return Err(PolicyError::NoPrevious);
+    }
+    if other.manifest.version < record.floor {
+        return Err(PolicyError::Rollback);
+    }
+    let mut next = next_generation(record)?;
+    next.active = record.active.other();
+    Ok(next)
+}
+
+/// What `choose` starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub slot: Slot,
+    /// It has not proven itself yet: one of its tries was used for this.
+    pub trial: bool,
+    /// Why the active slot was not started, if it was not.
+    pub refused: Option<Refusal>,
+}
+
+/// Pick the slot to start now (WolfStart, ADR-0459). `previous` asks for the
+/// slot that is not active, once. `save` makes a record durable and says
+/// whether it did: a slot on trial starts only after its try was counted, so
+/// without a disk to write to only a confirmed one starts.
+pub fn choose(
+    record: &Record,
+    check: &impl ImageCheck,
+    previous: bool,
+    mut save: impl FnMut(&Record) -> bool,
+) -> Result<Choice, [Refusal; 2]> {
+    let good = |slot: Slot| record.slot(slot).state == SlotState::Good && refusal(record, slot, check).is_none();
+    if previous && good(record.active.other()) {
+        return Ok(Choice { slot: record.active.other(), trial: false, refused: None });
+    }
+    match decide(record, check) {
+        Decision::Boot { slot, record: None, .. } => Ok(Choice { slot, trial: false, refused: None }),
+        Decision::Boot { slot, record: Some(next), fallback_from } => {
+            let refused = fallback_from.map(|(_, why)| why);
+            if save(&next) {
+                let trial = matches!(next.slot(slot).state, SlotState::Pending { .. });
+                return Ok(Choice { slot, trial, refused });
+            }
+            [slot, slot.other()]
+                .into_iter()
+                .find(|slot| good(*slot))
+                .map(|slot| Choice { slot, trial: false, refused: refused.or(Some(Refusal::NotSaved)) })
+                .ok_or([Refusal::NotSaved; 2])
+        }
+        Decision::Recovery { refusals } => {
+            // With the generation used up nothing is written any more, and a
+            // confirmed slot still starts.
+            [record.active, record.active.other()]
+                .into_iter()
+                .find(|slot| good(*slot))
+                .map(|slot| Choice { slot, trial: false, refused: Some(Refusal::RecordExhausted) })
+                .ok_or(refusals)
+        }
+    }
 }
 
 // ---- Persistence ----
@@ -777,5 +859,82 @@ mod tests {
         assert_eq!(last.active, Slot::B);
         assert_eq!(last.slot(Slot::A).state, SlotState::Bad);
         assert_eq!(last.floor, 2);
+    }
+
+    /// `choose`, with the record it saved.
+    fn chosen(record: &Record, check: &impl ImageCheck, previous: bool, disk: bool) -> (Result<Choice, [Refusal; 2]>, Option<Record>) {
+        let mut saved = None;
+        let choice = choose(record, check, previous, |next| {
+            if disk {
+                saved = Some(*next);
+            }
+            disk
+        });
+        (choice, saved)
+    }
+
+    #[test]
+    fn an_update_that_never_proves_itself_gives_way_after_its_tries() {
+        let mut record = stage(&Record::install(manifest(1)), manifest(2)).unwrap();
+        for left in (0..DEFAULT_TRIES).rev() {
+            let (choice, saved) = chosen(&record, &ALL, false, true);
+            assert_eq!(choice, Ok(Choice { slot: Slot::B, trial: true, refused: None }));
+            record = saved.expect("the try is counted before it starts");
+            assert_eq!(record.slot(Slot::B).state, SlotState::Pending { tries: left });
+        }
+        let (choice, saved) = chosen(&record, &ALL, false, true);
+        assert_eq!(choice, Ok(Choice { slot: Slot::A, trial: false, refused: Some(Refusal::OutOfTries) }));
+        let record = saved.unwrap();
+        assert_eq!((record.active, record.slot(Slot::B).state), (Slot::A, SlotState::Bad));
+        assert_eq!(chosen(&record, &ALL, false, true), (Ok(Choice { slot: Slot::A, trial: false, refused: None }), None));
+        assert_eq!(switch_back(&record), Err(PolicyError::NoPrevious));
+    }
+
+    #[test]
+    fn without_a_disk_to_write_to_only_a_confirmed_slot_starts() {
+        let installed = Record::install(manifest(1));
+        let staged = stage(&installed, manifest(2)).unwrap();
+        let old = Ok(Choice { slot: Slot::A, trial: false, refused: Some(Refusal::NotSaved) });
+        assert_eq!(chosen(&staged, &ALL, false, false).0, old);
+        // A refused image is named, saved or not.
+        let refuses = Check(&[(Slot::B, 2)]);
+        assert_eq!(chosen(&staged, &refuses, false, false).0, Ok(Choice { slot: Slot::A, trial: false, refused: Some(Refusal::ImageRejected) }));
+        // Neither may start: nothing does.
+        let neither = Check(&[(Slot::A, 1)]);
+        assert_eq!(chosen(&staged, &neither, false, false).0, Err([Refusal::NotSaved; 2]));
+        assert_eq!(chosen(&staged, &Check(&[(Slot::A, 1), (Slot::B, 2)]), false, true).0, Err([Refusal::ImageRejected; 2]));
+        // A record that cannot count any further starts what is confirmed.
+        let last = Record { generation: u32::MAX, ..staged };
+        assert_eq!(chosen(&last, &ALL, false, true), (Ok(Choice { slot: Slot::A, trial: false, refused: Some(Refusal::RecordExhausted) }), None));
+    }
+
+    #[test]
+    fn the_previous_version_is_started_once_or_from_now_on() {
+        let staged = stage(&Record::install(manifest(1)), manifest(2)).unwrap();
+        let previous = Ok(Choice { slot: Slot::A, trial: false, refused: None });
+        assert_eq!(chosen(&staged, &ALL, true, true), (previous, None));
+        // Without a confirmed one the menu's second entry is like the first.
+        let first = Record::install(manifest(1));
+        assert_eq!(chosen(&first, &ALL, true, true), (previous, None));
+        let back = switch_back(&staged).unwrap();
+        assert_eq!((back.active, back.generation), (Slot::A, staged.generation + 1));
+        assert_eq!(chosen(&back, &ALL, true, true).0.unwrap().slot, Slot::A, "one on trial is not started unasked");
+        assert_eq!(switch_back(&back).unwrap().active, Slot::B);
+        assert_eq!(switch_back(&first), Err(PolicyError::NoPrevious));
+        // Below the floor a confirmed update set, there is no way back.
+        let confirmed = confirm(&staged, Slot::B).unwrap();
+        assert_eq!(switch_back(&confirmed), Err(PolicyError::Rollback));
+        assert_eq!(chosen(&confirmed, &ALL, true, true).0.unwrap().slot, Slot::B);
+    }
+
+    #[test]
+    fn a_kernel_knows_its_slot_from_its_command_line() {
+        for slot in [Slot::A, Slot::B] {
+            assert_eq!(Slot::from_command_line(&format!("slot={}", slot.name())), Some((slot, false)));
+            assert_eq!(Slot::from_command_line(&format!("slot={} trial", slot.name())), Some((slot, true)));
+        }
+        for other in ["", "slot=c", "slot=a ", "trial"] {
+            assert_eq!(Slot::from_command_line(other), None);
+        }
     }
 }

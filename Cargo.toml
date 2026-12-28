@@ -14,10 +14,6 @@ name = "driver-security-tests"
 path = "kernel/src/driver_security.rs"
 
 [[bin]]
-name = "boot-image-check-tests"
-path = "kernel/src/boot_image_check.rs"
-
-[[bin]]
 name = "boot-volume-tests"
 path = "kernel/src/boot_volume.rs"
 
@@ -34,7 +30,7 @@ name = "wolfpkg-tests"
 path = "kernel/src/wolfpkg.rs"
 
 [workspace]
-members = ["model"]
+members = ["image", "model", "start"]
 
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
@@ -43,6 +39,8 @@ sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"
 x86_64 = { version = "=0.15.5", features = ["abi_x86_interrupt"] }
 # Pure WolfOS models the stages check their evidence against (ADR-0379).
 wolfos-model = { path = "model" }
+# Signatures of system images, shared with WolfStart (ADR-0459).
+wolfos-image = { path = "image" }
 
 [features]
 default = []

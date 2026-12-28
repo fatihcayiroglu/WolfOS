@@ -755,6 +755,7 @@ pub mod desk {
     use wolfos_model::display_viewport::{self, Area as PixelArea, Viewport};
     use wolfos_model::png;
     use wolfos_model::screenshot::{Shot, What};
+    use wolfos_model::boot_slots::SlotState;
     use wolfos_model::system_disk::{self, Slot};
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
     use wolfos_model::ease::Sticky;
@@ -1300,7 +1301,13 @@ pub mod desk {
 
     /// WolfFS as WolfShell's file commands use it.
     fn installed(state: system_disk::State) -> Installed {
-        Installed { active: state.active, previous: state.previous }
+        let standing = |slot| state.standing(slot);
+        Installed {
+            active: state.active,
+            previous: state.previous,
+            trial: matches!(standing(state.active), Some(SlotState::Pending { .. })),
+            gave_up: standing(state.active.other()) == Some(SlotState::Bad),
+        }
     }
 
     /// WolfFiles' volume, and a blank persistent disk waiting for
@@ -1437,6 +1444,9 @@ pub mod desk {
         }
         fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
             self.0.rollback_system().map(installed).map_err(wolf_files::system_error_name)
+        }
+        fn trust_medium(&mut self) -> Result<Installed, &'static [u8]> {
+            self.0.trust_medium().map(installed).map_err(wolf_files::system_error_name)
         }
         fn check_system(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
             let Some(state) = self.0.system() else { return Ok(()) };
@@ -2037,6 +2047,11 @@ pub mod desk {
             line.put(text.split(|&b| b == b'\r').next().unwrap_or(b""));
             self.notice = Some((line, self.now + NOTICE_TICKS));
             self.show_status()
+        }
+
+        /// The kernel that runs on trial works: tell the disk it came from.
+        pub fn confirm_start(&mut self) -> Result<bool, wolf_files::SystemError> {
+            self.files.confirm_start()
         }
 
         /// It is clock tick `now`: a size tried from here on has its time

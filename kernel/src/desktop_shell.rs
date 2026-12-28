@@ -41,7 +41,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font", b"access", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"date", b"date zone ", b"smp", b"taskset",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny",
 ];
@@ -696,6 +696,11 @@ pub trait Volume {
     fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
         Err(b"no_disk")
     }
+    /// Start the installed disk through this medium's WolfStart, with the
+    /// keys it trusts (ADR-0459).
+    fn trust_medium(&mut self) -> Result<Installed, &'static [u8]> {
+        Err(b"no_disk")
+    }
     /// Whether each kernel on the installed disk is whole, given to `each`
     /// by its slot, the one that starts first.
     fn check_system(&mut self, _each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
@@ -729,6 +734,10 @@ pub struct Installed {
     pub active: Slot,
     /// Whether the other one is kept as the previous version.
     pub previous: bool,
+    /// The one it starts has not proven itself yet.
+    pub trial: bool,
+    /// The other one was given up: it did not start, or was refused.
+    pub gave_up: bool,
 }
 
 /// No volume: every file command says so. The desk always has one; tests
@@ -949,6 +958,13 @@ impl Reply {
             self.put(b"; the previous version\r\nis kept in slot ");
             self.put(system.active.other().name().as_bytes());
             self.put(b" and in the start-up menu");
+        }
+        if system.trial {
+            self.put(b".\r\nit is on trial until it has run for half a minute; if it fails, the\r\nprevious version starts by itself");
+        } else if system.gave_up {
+            self.put(b".\r\nthe one in slot ");
+            self.put(system.active.other().name().as_bytes());
+            self.put(b" did not start and is not used");
         }
         self.put(b"\r\n");
     }
@@ -1264,6 +1280,21 @@ impl Shell {
                     Err(why) => {
                         reply.ran = Some(if update { "disk_update_refused" } else { "disk_rollback_refused" });
                         reply.put(if update { b"disk update: " } else { b"disk rollback: " });
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
+            b"disk trust" => {
+                match volume.trust_medium() {
+                    Ok(_) => {
+                        reply.ran = Some("disk_trust");
+                        reply.put(b"the disk starts through this medium's WolfStart now, and only\r\nkernels it accepts start: the previous version too must be one\r\n");
+                    }
+                    Err(why) => {
+                        reply.ran = Some("disk_trust_refused");
+                        reply.put(b"disk trust: ");
                         reply.put(why);
                         reply.put(b"\r\n");
                     }
@@ -2336,7 +2367,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date, date zone +HH:MM\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID\r\n  storage: disk, disk check, disk format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3762,12 +3793,12 @@ mod tests {
     impl Volume for Disk {
         fn install_system(&mut self) -> Result<u64, &'static [u8]> {
             let kib = self.format_spare()?;
-            self.1.as_mut().unwrap().system = Some(Ok(Installed { active: Slot::A, previous: false }));
+            self.1.as_mut().unwrap().system = Some(Ok(Installed { active: Slot::A, previous: false, trial: false, gave_up: false }));
             Ok(kib)
         }
         fn update_system(&mut self) -> Result<Installed, &'static [u8]> {
             let system = self.system()?;
-            *system = Installed { active: system.active.other(), previous: true };
+            *system = Installed { active: system.active.other(), previous: true, trial: true, gave_up: false };
             Ok(*system)
         }
         fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
@@ -3775,8 +3806,11 @@ mod tests {
             if !system.previous {
                 return Err(b"no previous");
             }
-            system.active = system.active.other();
+            *system = Installed { active: system.active.other(), previous: false, trial: false, gave_up: true };
             Ok(*system)
+        }
+        fn trust_medium(&mut self) -> Result<Installed, &'static [u8]> {
+            self.system().copied()
         }
         fn check_system(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
             if self.1.is_none_or(|storage| storage.system.is_none()) {
@@ -3893,7 +3927,7 @@ mod tests {
             (reply.ran.unwrap(), String::from_utf8(reply.as_bytes().to_vec()).unwrap())
         };
         let mut disk = Disk::default();
-        for (text, ran) in [("disk install", "disk_install_refused"), ("disk update", "disk_update_refused"), ("disk rollback", "disk_rollback_refused")] {
+        for (text, ran) in [("disk install", "disk_install_refused"), ("disk update", "disk_update_refused"), ("disk rollback", "disk_rollback_refused"), ("disk trust", "disk_trust_refused")] {
             let (got, shown) = cmd(&mut disk, text);
             assert_eq!(got, ran);
             assert!(shown.contains(&format!("{text}: no")), "{shown}");
@@ -3906,13 +3940,14 @@ mod tests {
         assert_eq!(cmd(&mut disk, "disk rollback").0, "disk_rollback_refused");
         let (ran, shown) = cmd(&mut disk, "disk update");
         assert_eq!(ran, "disk_update");
-        assert!(shown.contains("updated. the disk starts WolfOS from slot b; the previous version\r\nis kept in slot a and in"), "{shown}");
+        assert!(shown.contains("updated. the disk starts WolfOS from slot b; the previous version\r\nis kept in slot a and in") && shown.contains("on trial until"), "{shown}");
         let (ran, shown) = cmd(&mut disk, "disk check");
         assert_eq!(ran, "disk_check_damaged");
         assert!(shown.contains("WolfOS in slot b: whole\r\nWolfOS in slot a: damaged\r\n"), "{shown}");
         let (ran, shown) = cmd(&mut disk, "disk rollback");
         assert_eq!(ran, "disk_rollback");
-        assert!(shown.contains("rolled back. the disk starts WolfOS from slot a;"), "{shown}");
+        assert!(shown.contains("rolled back. the disk starts WolfOS from slot a.\r\nthe one in slot b did not start"), "{shown}");
+        assert_eq!(cmd(&mut disk, "disk trust").0, "disk_trust");
         disk.1.as_mut().unwrap().system = Some(Err(b"changed"));
         assert!(cmd(&mut disk, "disk").1.contains("WolfOS on it: changed\r\n"));
         assert!(cmd(&mut disk, "disk check").1.contains("WolfOS on it: changed\r\n"));

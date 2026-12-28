@@ -20,6 +20,7 @@ use wolffs::{Entry, IoError, NAME_BYTES};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::gpt::{self, Extent};
+use wolfos_model::boot_slots::Manifest;
 use wolfos_model::system_disk::{self, Slot};
 
 /// Bytes per RAM disk block.
@@ -126,10 +127,17 @@ impl gpt::BlockDevice for Whole<'_, '_> {
     }
 }
 
+/// Given the sector of a WolfStart that lists its keys, a kernel's version
+/// and digest, its size, and the signature that came with it.
+pub type Accepts = fn(&[u8], &Manifest, u64, &[u8; system_disk::SIGNATURE]) -> bool;
+
 /// What this start of WolfOS brings for a disk of its own.
 #[derive(Clone, Copy)]
 pub struct Medium {
-    pub files: system_disk::Files<'static>,
+    /// None if it came from an installed disk, or an older medium.
+    pub files: Option<system_disk::Files<'static>>,
+    /// Whether a WolfStart with these keys would start a kernel.
+    pub accepts: Accepts,
     /// The slot this kernel came from, if an installed disk started it.
     pub slot: Option<Slot>,
     /// Different at every start: an installed disk's identifiers.
@@ -186,6 +194,15 @@ pub enum DiskError {
     Fs(Error),
 }
 
+/// Whether a WolfStart with `keys` would start the medium's kernel.
+fn vouched(accepts: Accepts, keys: Option<&[u8]>, files: &system_disk::Files<'_>) -> bool {
+    let mut signature = [0; system_disk::SIGNATURE];
+    if files.signature.len() == signature.len() {
+        signature.copy_from_slice(files.signature);
+    }
+    keys.is_some_and(|keys| accepts(keys, &system_disk::manifest(files), files.kernel.len() as u64, &signature))
+}
+
 /// Why a disk was not made to start WolfOS, or not changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemError {
@@ -193,6 +210,8 @@ pub enum SystemError {
     NoMedium,
     /// This kernel came from an installed disk itself.
     FromDisk,
+    /// WolfStart on that disk would not start the kernel.
+    NotSigned,
     Disk(system_disk::Error),
     Volume(Error),
 }
@@ -202,6 +221,7 @@ pub fn system_error_name(error: SystemError) -> &'static [u8] {
     match error {
         SystemError::NoMedium => b"this start brought no files to install",
         SystemError::FromDisk => b"this WolfOS came from the installed disk; start the newer one from its own medium",
+        SystemError::NotSigned => b"no key that disk trusts signed the kernel",
         SystemError::Volume(error) => error_name(error),
         SystemError::Disk(why) => match why {
             Why::Io => b"the disk reported an error",
@@ -215,6 +235,8 @@ pub fn system_error_name(error: SystemError) -> &'static [u8] {
             Why::Same => b"it has this version already",
             Why::NoPrevious => b"there is no previous version",
             Why::Damaged => b"the previous version is damaged",
+            Why::TooOld => b"the disk had a version with security fixes that this one lacks",
+            Why::Unproven => b"the version in use is still on trial: start it first, or roll back",
         },
     }
 }
@@ -576,7 +598,10 @@ impl<'a> Files<'a> {
     /// itself, and use the new, empty volume on it. The RAM disk's files
     /// are not copied. Whatever fails, the disk starts nothing.
     pub fn install(&mut self, disk: &'a mut dyn Disk) -> Result<(), (&'a mut dyn Disk, SystemError)> {
-        let Some(Medium { files, seed, .. }) = self.medium else { return Err((disk, SystemError::NoMedium)) };
+        let Some(Medium { files: Some(files), seed, accepts, .. }) = self.medium else { return Err((disk, SystemError::NoMedium)) };
+        if !vouched(accepts, system_disk::keys_in(files.start), &files) {
+            return Err((disk, SystemError::NotSigned));
+        }
         let data = match system_disk::prepare(&mut Whole(disk), &files) {
             Ok(system) => system.data,
             Err(why) => return Err((disk, SystemError::Disk(why))),
@@ -617,7 +642,46 @@ impl<'a> Files<'a> {
         if medium.slot.is_some() {
             return Err(SystemError::FromDisk);
         }
-        system_disk::update(&mut Whole(*disk), medium.files.kernel, medium.files.fonts).map_err(SystemError::Disk)
+        let files = medium.files.as_ref().ok_or(SystemError::NoMedium)?;
+        let disk = &mut Whole(*disk);
+        let state = system_disk::state(disk).map_err(SystemError::Disk)?;
+        // A disk from before WolfStart gets this medium's.
+        let accepted = match state.standing(state.active) {
+            Some(_) => {
+                let keys = system_disk::start_keys(disk, &state).map_err(SystemError::Disk)?;
+                vouched(medium.accepts, keys.as_ref().map(|keys| &keys[..]), files)
+            }
+            None => vouched(medium.accepts, system_disk::keys_in(files.start), files),
+        };
+        if !accepted {
+            return Err(SystemError::NotSigned);
+        }
+        system_disk::update(disk, files).map_err(SystemError::Disk)
+    }
+
+    /// Start the installed disk through this medium's WolfStart from now on,
+    /// with the keys it trusts, if it would start the kernel in use there.
+    pub fn trust_medium(&mut self) -> Result<system_disk::State, SystemError> {
+        let Store::System(disk, _) = &mut self.disk else { return Err(SystemError::Disk(system_disk::Error::NotInstalled)) };
+        let medium = self.medium.as_ref().ok_or(SystemError::NoMedium)?;
+        if medium.slot.is_some() {
+            return Err(SystemError::FromDisk);
+        }
+        let files = medium.files.as_ref().ok_or(SystemError::NoMedium)?;
+        let disk = &mut Whole(*disk);
+        let state = system_disk::state(disk).map_err(SystemError::Disk)?;
+        let kept = system_disk::signature(disk, &state, state.active).map_err(SystemError::Disk)?;
+        let (signature, bytes, kernel) = kept.ok_or(SystemError::Disk(system_disk::Error::NotInstalled))?;
+        if !system_disk::keys_in(files.start).is_some_and(|keys| (medium.accepts)(keys, &kernel, bytes, &signature)) {
+            return Err(SystemError::NotSigned);
+        }
+        system_disk::renew(disk, files.start).map_err(SystemError::Disk)
+    }
+
+    /// This kernel, started on trial from the installed disk, works.
+    pub fn confirm_start(&mut self) -> Result<bool, SystemError> {
+        let (Store::System(disk, _), Some(Medium { slot: Some(slot), .. })) = (&mut self.disk, &self.medium) else { return Ok(false) };
+        system_disk::confirm(&mut Whole(*disk), *slot).map_err(SystemError::Disk)
     }
 
     /// Start the installed disk's previous kernel from now on.
@@ -2227,6 +2291,12 @@ mod tests {
         assert_eq!(&out[..n], b"kept across a reboot");
     }
 
+    fn started_with(medium: Medium) -> Files<'static> {
+        let mut files = started();
+        files.set_medium(medium);
+        files
+    }
+
     /// Installed, the disk holds the volume in its data partition; the
     /// kernels beside it change without touching the person's files.
     #[test]
@@ -2234,8 +2304,21 @@ mod tests {
         let mut stages = vec![0u8; 2000];
         stages[510..512].copy_from_slice(&[0x55, 0xaa]);
         let stages: &'static [u8] = stages.leak();
+        let start = |keys: u8| -> &'static [u8] {
+            let mut start = vec![0; 1024];
+            start[..4].copy_from_slice(b"\x7fELF");
+            start[512..528].copy_from_slice(system_disk::KEYS_MAGIC);
+            start[528] = keys;
+            start.leak()
+        };
+        // Keys of this test: 0 takes any kernel, others none but "signed" ones.
+        let accepts: Accepts = |keys, _, _, signature| keys[16] == 0 || signature[20] == keys[16];
+        let files_of = |kernel: &'static [u8]| system_disk::Files {
+            kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ", fonts: b"fonts", start: start(0), signature: b"",
+        };
         let medium = |kernel: &'static [u8], slot| Medium {
-            files: system_disk::Files { kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ", fonts: b"fonts" },
+            files: Some(files_of(kernel)),
+            accepts,
             slot,
             seed: [3; 16],
         };
@@ -2276,6 +2359,37 @@ mod tests {
         assert_eq!(files.rollback_system().unwrap().active, Slot::A);
         assert_eq!(files.read_file("keep.txt", &mut out), Ok(4));
         files.write_file("keep.txt", b"kept on").unwrap();
+        // Only the kernel that was started from there on trial is confirmed.
+        assert_eq!(files.confirm_start(), Ok(false));
+        assert_eq!(files.rollback_system().unwrap().active, Slot::B);
+        let mut files = started();
+        files.set_medium(Medium { files: None, ..medium(b"", Some(Slot::B)) });
+        files.use_disk(again()).ok().unwrap();
+        assert_eq!((files.confirm_start(), files.confirm_start()), (Ok(true), Ok(false)));
+        assert_eq!(files.trust_medium(), Err(SystemError::FromDisk));
+        // A medium whose WolfStart has a key: what is there must be signed.
+        let keyed = |kernel, signer: u8, version: u8| {
+            let mut signature = vec![0; system_disk::SIGNATURE];
+            signature[..5].copy_from_slice(b"WSIM\x01");
+            signature[5] = version;
+            signature[20] = signer;
+            Medium { files: Some(system_disk::Files { start: start(7), signature: signature.leak(), ..files_of(kernel) }), ..medium(b"", None) }
+        };
+        let with = |medium: Medium| {
+            let mut files = started();
+            files.set_medium(medium);
+            files.use_disk(again()).ok().unwrap();
+            files
+        };
+        assert_eq!(with(keyed(b"\x7fELF three", 7, 1)).trust_medium(), Err(SystemError::NotSigned));
+        assert_eq!(with(keyed(b"\x7fELF three", 7, 1)).update_system().unwrap().active, Slot::A);
+        assert_eq!(with(medium(b"", Some(Slot::A))).confirm_start(), Ok(true));
+        assert!(with(keyed(b"\x7fELF three", 7, 1)).trust_medium().is_ok());
+        // From now on the disk refuses what that key did not sign.
+        assert_eq!(with(medium(b"\x7fELF four", None)).update_system(), Err(SystemError::NotSigned));
+        assert_eq!(with(keyed(b"\x7fELF four", 8, 1)).update_system(), Err(SystemError::NotSigned));
+        assert_eq!(with(keyed(b"\x7fELF four", 7, 1)).update_system().unwrap().active, Slot::B);
+        assert!(matches!(started_with(keyed(b"\x7fELF four", 6, 1)).install(platter(blocks)), Err((_, SystemError::NotSigned))));
         // It is no blank disk any more, for either command.
         let mut files = started();
         files.set_medium(medium(b"\x7fELF two", None));

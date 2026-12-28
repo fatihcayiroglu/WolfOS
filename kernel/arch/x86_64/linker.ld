@@ -10,7 +10,8 @@ PHDRS {
 }
 
 SECTIONS {
-    . = 0xffffffff80000000;
+    /* WolfStart (ADR-0459) is linked with this script too, above the kernels. */
+    . = DEFINED(WOLFOS_BASE) ? WOLFOS_BASE : 0xffffffff80000000;
     .limine_requests : ALIGN(0x1000) {
         KEEP(*(.requests_start_marker))
         KEEP(*(.requests))

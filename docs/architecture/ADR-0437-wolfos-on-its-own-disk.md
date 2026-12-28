@@ -41,6 +41,8 @@ CI machine does not have, and `fsck.vfat` finds nothing wrong with its volume.
 
 ## Limits
 
+The first two are lifted by ADR-0459.
+
 - The digest finds damage. It does not prove who made a kernel: an update
   trusts the medium the person started from, as an installation does.
 - A kernel that starts but does not work is left by hand, from the menu or with

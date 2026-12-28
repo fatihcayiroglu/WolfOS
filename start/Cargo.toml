@@ -1,0 +1,17 @@
+[package]
+name = "wolfos-start"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfStart: checks the kernels of an installed disk and starts one (ADR-0459)"
+
+[[bin]]
+name = "wolfos-start"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+limine = "=0.6.5"
+wolfos-image = { path = "../image" }
+wolfos-model = { path = "../model" }

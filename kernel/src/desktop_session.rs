@@ -29,6 +29,7 @@ use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::screenshot::Shot;
+use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
@@ -59,7 +60,7 @@ pub struct Boot {
     pub fonts: Option<&'static [u8]>,
     /// The files that make a disk start WolfOS, and the slot of such a disk
     /// that this kernel came from.
-    pub medium: (Option<system_disk::Files<'static>>, Option<system_disk::Slot>),
+    pub medium: (Option<system_disk::Files<'static>>, Option<(system_disk::Slot, bool)>),
 }
 
 impl Boot {
@@ -1195,6 +1196,24 @@ fn save_screen(shot: Shot, desk: &mut Desk<'_>, shown: &mut Shown<'_>, path: &st
     Ok(())
 }
 
+/// How long the desktop runs before a kernel on trial counts as working.
+const PROVEN_TICKS: u64 = 30 * user_app::TICK_HZ as u64;
+
+/// A kernel on trial has shown the desktop, with the person's files, for long
+/// enough, or they used it to end the session: WolfStart keeps it (ADR-0459).
+fn prove(desk: &mut Desk<'_>) {
+    if !crate::trial::on() {
+        return;
+    }
+    crate::trial::end();
+    match desk.confirm_start() {
+        Ok(true) => serial::write_line("WOLFOS_SYSTEM_PROVEN"),
+        // They rolled back meanwhile.
+        Ok(false) => {}
+        Err(why) => serial::write_fmt(format_args!("WOLFOS_SYSTEM_NOT_PROVEN reason={why:?}\n")),
+    }
+}
+
 /// Do what a command asked of the machine; true when the desktop is to end.
 fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &RefCell<Services<'_>>) -> bool {
     if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
@@ -1346,12 +1365,13 @@ fn desktop(
     let buffers = unsafe { &mut *(&raw mut BUFFERS) };
     let wolf_files = start_files(&mut buffers.ram_disk);
     let (files, slot) = boot.medium;
-    if let Some(files) = files {
+    let slot = slot.map(|(slot, _)| slot);
+    if files.is_some() || slot.is_some() {
         let mut seed = [0; 16];
         // SAFETY: reading the time-stamp counter has no effect.
         seed[..8].copy_from_slice(&unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
         seed[8..].copy_from_slice(&read_clock(&boot).unwrap_or(0).to_le_bytes());
-        wolf_files.set_medium(wolf_files::Medium { files, slot, seed });
+        wolf_files.set_medium(wolf_files::Medium { files, accepts: crate::start_medium::accepts, slot, seed });
     }
     // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
     // disk waits for `disk format`; any other disk is left alone.
@@ -1365,13 +1385,18 @@ fn desktop(
             }
         }
     }
+    // The kernel WolfStart gave up on, which someone waits for.
+    let mut gave_up = false;
     if let Some(state) = wolf_files.system() {
         let from = slot.map_or("medium", system_disk::Slot::name);
         match state {
-            Ok(state) => serial::write_fmt(format_args!(
-                "WOLFOS_SYSTEM_DISK active={} previous={} started_from={from}\n",
-                state.active.name(), u8::from(state.previous),
-            )),
+            Ok(state) => {
+                gave_up = slot == Some(state.active) && state.standing(state.active.other()) == Some(SlotState::Bad);
+                serial::write_fmt(format_args!(
+                    "WOLFOS_SYSTEM_DISK active={} previous={} started_from={from} trial={} gave_up={}\n",
+                    state.active.name(), u8::from(state.previous), u8::from(crate::trial::on()), u8::from(gave_up),
+                ));
+            }
             Err(why) => serial::write_fmt(format_args!("WOLFOS_SYSTEM_DISK reason={why:?} started_from={from}\n")),
         }
     }
@@ -1482,6 +1507,11 @@ fn desktop(
         frame.width, frame.height, p.x, p.y, p.width, p.height, 4 * frame.stride,
     ));
 
+    if gave_up && let Err(error) = desk.notify(b"the update did not start: this is the version before it") {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=notice reason={error}\n"));
+    }
+    // From when on this kernel has shown that it works.
+    let proven = user_app::ticks() + PROVEN_TICKS;
     let mut set1 = Set1::new();
     let mut packets = ps2_mouse::Packets::new();
     let mut held = 0u8;
@@ -1520,6 +1550,9 @@ fn desktop(
                     look = now + CLOCK_TICKS;
                     set_clock(&boot);
                 }
+                if now >= proven {
+                    prove(&mut desk);
+                }
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, &mut shown)) {
@@ -1544,6 +1577,9 @@ fn desktop(
                             if let Action::Screenshot(shot) = action {
                                 screenshot(shot, &mut desk, &mut shown);
                             }
+                            if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+                                prove(&mut desk);
+                            }
                             if act(action, &boot, &packets, &services) {
                                 return halt(&mut desk, &services);
                             }
@@ -1561,6 +1597,9 @@ fn desktop(
                         let (ran, action) = desk.take_action();
                         if let Some(name) = ran {
                             serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+                        }
+                        if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+                            prove(&mut desk);
                         }
                         if act(action, &boot, &packets, &services) {
                             return halt(&mut desk, &services);

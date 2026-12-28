@@ -1,0 +1,15 @@
+[package]
+name = "wolfos-image"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "Signatures of WolfOS system images, for WolfStart and the kernel (ADR-0459)"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+wolfos-model = { path = "../model" }

@@ -19,11 +19,9 @@
 //! No allocation; output goes to any `core::fmt::Write`.
 
 #[cfg(test)]
-#[path = "boot_image_check.rs"]
-mod boot_image_check;
+use wolfos_image as boot_image_check;
 #[cfg(test)]
-#[path = "boot_slots.rs"]
-mod boot_slots;
+use wolfos_model::boot_slots;
 #[cfg(test)]
 #[path = "boot_volume.rs"]
 mod boot_volume;
