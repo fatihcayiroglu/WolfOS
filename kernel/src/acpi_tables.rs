@@ -48,13 +48,13 @@ pub struct Sdt<'a> {
 // Read by the boot walk, which the host checks do not build; they read
 // the fields directly.
 #[cfg(not(test))]
-impl Sdt<'_> {
+impl<'a> Sdt<'a> {
     pub const fn signature(&self) -> [u8; 4] {
         self.signature
     }
 
     /// The whole checksummed table, header included.
-    pub const fn bytes(&self) -> &[u8] {
+    pub const fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
 }

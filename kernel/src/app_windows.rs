@@ -23,6 +23,10 @@
 //! | 14 | events dropped so far, at most 255 (every kind) | | | | | |
 //! | 15 | events still waiting after this one, at most 255 (every kind) | | | | | |
 //!
+//! WHEEL (8, ADR-0468) has the pointer's place and the buttons held as
+//! POINTER has them, and in bytes 2-3 how many steps the wheel was turned,
+//! i16, positive towards the user. It goes to the window under the pointer.
+//!
 //! SCALE (ADR-0457) says how many pixels a hundred units of the window have
 //! now. What was drawn stays, as large as it was; a program that draws
 //! itself again shows with the detail of the new scale. A new window has
@@ -83,8 +87,16 @@ impl Event {
     /// `dy` steps of the wheel over the window, positive towards the user.
     pub fn wheel(x: i32, y: i32, dy: i32, buttons: u8) -> Self {
         let mut event = Self::at(WHEEL, x, y, buttons, 0, false);
-        event.bytes[2..4].copy_from_slice(&(dy.clamp(-127, 127) as i16).to_le_bytes());
+        event.set_steps(dy);
         event
+    }
+
+    fn steps(&self) -> i32 {
+        i32::from(i16::from_le_bytes([self.bytes[2], self.bytes[3]]))
+    }
+
+    fn set_steps(&mut self, steps: i32) {
+        self.bytes[2..4].copy_from_slice(&(steps.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes());
     }
 
     fn at(kind: u8, x: i32, y: i32, buttons: u8, button: u8, down: bool) -> Self {
@@ -248,14 +260,18 @@ impl AppWindows {
         true
     }
 
-    /// Queue pointer motion, folding it into a motion event still
-    /// waiting at the end of the queue, so moving the pointer never
-    /// crowds out keys and presses.
-    pub fn push_motion(&mut self, slot: usize, event: Event) -> bool {
+    /// Queue pointer motion or turns of the wheel, folding them into the
+    /// same still waiting at the end of the queue, so neither ever crowds
+    /// out keys and presses.
+    pub fn push_motion(&mut self, slot: usize, mut event: Event) -> bool {
         let Some(Some(record)) = self.slots.get_mut(slot) else { return false };
         if record.len > 0 {
             let last = (record.head + record.len - 1) % QUEUE;
-            if record.queue[last].bytes[0] == POINTER {
+            let kind = event.bytes[0];
+            if record.queue[last].bytes[0] == kind {
+                if kind == WHEEL {
+                    event.set_steps(event.steps() + record.queue[last].steps());
+                }
                 record.queue[last] = event;
                 return true;
             }
@@ -369,6 +385,23 @@ mod tests {
         // A destroyed window takes nothing.
         windows.destroy(slot);
         assert!(!windows.push(slot, Event::close()));
+        assert_eq!(windows.pop(slot), None);
+    }
+
+    #[test]
+    fn turns_of_the_wheel_add_up_and_keep_their_order() {
+        let mut windows = AppWindows::new();
+        let (slot, _) = windows.create(1, 100, 100, b"w").unwrap();
+        for steps in [1, 2, -1] {
+            assert!(windows.push_motion(slot, Event::wheel(5, 6, steps, 0)));
+        }
+        windows.push_motion(slot, Event::pointer(7, 8, 0));
+        windows.push_motion(slot, Event::wheel(7, 8, -40_000, 1));
+        windows.push_motion(slot, Event::wheel(9, 8, -40_000, 1));
+        let next = windows.pop(slot).unwrap();
+        assert_eq!((next.bytes[..9].to_vec(), next.steps()), (vec![WHEEL, 0, 2, 0, 5, 0, 6, 0, 0], 2));
+        assert_eq!(windows.pop(slot), Some(Event::pointer(7, 8, 0)));
+        assert_eq!(windows.pop(slot), Some(Event::wheel(9, 8, i32::from(i16::MIN), 1)));
         assert_eq!(windows.pop(slot), None);
     }
 }

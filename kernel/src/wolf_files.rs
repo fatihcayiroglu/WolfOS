@@ -965,6 +965,10 @@ impl<'a> Files<'a> {
                 let _ = self.key(if lines < 0 { UP } else { DOWN }, true, b"");
             }
         } else if self.volume.is_some() {
+            // A question to delete was about what was chosen until now.
+            if self.confirm.take().is_some() {
+                self.note = Note::None;
+            }
             let last = self.listing().len.saturating_sub(1);
             self.selected = self.selected.saturating_add_signed(lines as isize).min(last);
         }
@@ -1931,8 +1935,31 @@ mod tests {
         assert!(rows(&files, 40, 12)[..11].iter().any(|row| row.contains("line 39")));
         files.key(HOME, true, b"");
         assert_eq!(files.top, 0);
+        // The wheel goes by lines, and no further than an end.
+        files.scroll(6);
+        assert_eq!(files.top, 6);
+        files.scroll(-3);
+        assert_eq!(files.top, 3);
+        files.scroll(1000);
+        let end = files.top;
+        files.key(END, true, b"");
+        assert_eq!(files.top, end);
+        files.scroll(-1000);
+        assert_eq!(files.top, 0);
         // In the listing they go by pages too.
         files.key(ESCAPE, true, b"");
+        files.key(HOME, true, b"");
+        files.scroll(-1);
+        assert_eq!(files.selected, 0);
+        files.scroll(1);
+        assert_eq!(files.selected, 1);
+        // It takes back the question a first Delete asked, as a key does.
+        files.key(DELETE, true, b"");
+        assert!(files.confirm.is_some());
+        files.scroll(1);
+        assert!(files.confirm.is_none());
+        files.scroll(100);
+        assert_eq!(files.selected, files.listing().len - 1);
         files.key(END, true, b"");
         assert_eq!(files.selected, files.listing().len - 1);
         files.key(HOME, true, b"");

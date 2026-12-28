@@ -4,8 +4,8 @@
 //! FADT's preferred power profile, and whether there is a battery and a
 //! lid. None of them is trusted: every length is checked, a damaged table
 //! counts as a missing one, and sources that contradict each other are
-//! weighed by fixed rules. Where nothing is known, the machine is treated
-//! as a desktop, which promises the least. The user can choose instead.
+//! weighed by fixed rules. Where nothing is known, the machine is called
+//! unknown and treated as a desktop, which promises the least. The user can choose instead.
 //!
 //! A profile only says how to treat the machine. No driver is bound, and no
 //! check is left out, because of one. Serial numbers and the machine's UUID
@@ -15,7 +15,6 @@
 /// shown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Profile {
-    #[default]
     Desktop,
     Laptop,
     Tablet,
@@ -24,9 +23,13 @@ pub enum Profile {
     Workstation,
     Server,
     Virtual,
+    AllInOne,
+    /// Nothing says: it is treated as a desktop, and not called one.
+    #[default]
+    Unknown,
 }
 
-const PROFILES: [(Profile, &str, &str); 8] = [
+const PROFILES: [(Profile, &str, &str); 10] = [
     (Profile::Desktop, "desktop", "Desktop"),
     (Profile::Laptop, "laptop", "Laptop"),
     (Profile::Tablet, "tablet", "Tablet"),
@@ -35,11 +38,15 @@ const PROFILES: [(Profile, &str, &str); 8] = [
     (Profile::Workstation, "workstation", "Workstation"),
     (Profile::Server, "server", "Server"),
     (Profile::Virtual, "virtual", "Virtual PC"),
+    (Profile::AllInOne, "aio", "All-in-one"),
+    (Profile::Unknown, "unknown", "Unknown PC"),
 ];
+/// Those the user can choose: all but the last.
+const CHOICES: &[(Profile, &str, &str)] = PROFILES.split_at(PROFILES.len() - 1).0;
 
 impl Profile {
     pub fn all() -> impl Iterator<Item = Self> {
-        PROFILES.iter().map(|&(profile, ..)| profile)
+        CHOICES.iter().map(|&(profile, ..)| profile)
     }
 
     /// The word for it in `settings.conf` and in WolfTerminal.
@@ -52,15 +59,15 @@ impl Profile {
     }
 
     pub fn find(code: &[u8]) -> Option<Self> {
-        PROFILES.iter().find(|(_, own, _)| own.as_bytes() == code).map(|&(profile, ..)| profile)
+        CHOICES.iter().find(|(_, own, _)| own.as_bytes() == code).map(|&(profile, ..)| profile)
     }
 
     /// The next choice in WolfSettings: automatic, then each kind.
     pub fn step(chosen: Option<Self>, step: i8) -> Option<Self> {
         let at = chosen.map_or(0, |profile| profile as isize + 1);
-        match (at + isize::from(step)).rem_euclid(PROFILES.len() as isize + 1) {
+        match (at + isize::from(step)).rem_euclid(CHOICES.len() as isize + 1) {
             0 => None,
-            next => Some(PROFILES[next as usize - 1].0),
+            next => Some(CHOICES[next as usize - 1].0),
         }
     }
 }
@@ -68,7 +75,7 @@ impl Profile {
 /// What decided it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Source {
-    /// Nothing did: a desktop is assumed.
+    /// Nothing did.
     #[default]
     Fallback,
     /// The processor or the BIOS says it is a virtual machine.
@@ -152,9 +159,10 @@ impl Seen {
 /// "other", "embedded" or "docking station" name none.
 fn chassis_kind(chassis: u8) -> Option<Profile> {
     Some(match chassis {
-        // Desktop, low profile, pizza box, mini tower, tower, all in one,
-        // space-saving, sealed case.
-        0x03..=0x07 | 0x0d | 0x0f | 0x18 => Profile::Desktop,
+        // Desktop, low profile, pizza box, mini tower, tower, space-saving,
+        // sealed case.
+        0x03..=0x07 | 0x0f | 0x18 => Profile::Desktop,
+        0x0d => Profile::AllInOne,
         // Portable, laptop, notebook, sub notebook.
         0x08..=0x0a | 0x0e => Profile::Laptop,
         // Hand held, tablet.
@@ -453,7 +461,7 @@ mod tests {
     fn every_kind_is_found_and_the_rest_is_a_desktop() {
         let acpi = Acpi { power_profile: 0, battery: Some(false), lid: Some(false) };
         for (chassis, profile) in [
-            (0x03, Profile::Desktop), (0x0d, Profile::Desktop), (0x09, Profile::Laptop), (0x0a, Profile::Laptop), (0x1e, Profile::Tablet),
+            (0x03, Profile::Desktop), (0x0d, Profile::AllInOne), (0x09, Profile::Laptop), (0x0a, Profile::Laptop), (0x1e, Profile::Tablet),
             (0x1f, Profile::TwoInOne), (0x20, Profile::TwoInOne), (0x17, Profile::Server), (0x1c, Profile::Server), (0x23, Profile::MiniPc),
         ] {
             let smbios = Smbios { chassis, ..Smbios::default() };

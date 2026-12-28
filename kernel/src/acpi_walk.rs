@@ -408,8 +408,10 @@ fn discover_inner(
                 if summary.remapping_units == 1
                     && let Some(unit) = dmar_declared.iter().next().filter(|unit| unit.segment == 0)
                 {
-                    crate::vtd_devices::record_unit(unit.register_base, unit.physical_address_width);
-                    crate::vtd_devices::record_endpoints(|function| {
+                    crate::protected_devices::record_unit(
+                        crate::protected_devices::Family::Vtd, unit.register_base, unit.physical_address_width, table.bytes().get(10..16), summary.reserved_regions,
+                    );
+                    crate::protected_devices::record_endpoints(|function| {
                         let units = crate::acpi_tables::dmar_units(&table).ok()?;
                         crate::acpi_tables::dmar_translated_endpoint(units, 0, function.bus, function.device, function.function).ok()
                     });
@@ -658,6 +660,28 @@ fn discover_inner(
                     }
                 }
                 ivrs_specials = Some(specials);
+                // ADR-0475: as for a DMAR. An IVRS that names no I/O APIC is
+                // one of a unit that remaps no interrupts.
+                #[cfg(protected_desktop)]
+                if summary.hardware_blocks == 1
+                    && let Some(unit) = ivrs_declared.iter().next().filter(|unit| unit.segment == 0)
+                {
+                    let remaps = specials.as_ref().is_some_and(|all| {
+                        all.iter().any(|device| device.variety() == IvrsSpecialVariety::IoApic)
+                    });
+                    if remaps {
+                        crate::protected_devices::record_unit(
+                            crate::protected_devices::Family::AmdVi, unit.register_base, unit.physical_address_width,
+                            table.bytes().get(10..16), summary.structures - summary.hardware_blocks,
+                        );
+                        crate::protected_devices::record_endpoints(|function| {
+                            let units = ivrs_hardware_blocks(&table).ok()?;
+                            crate::acpi_tables::ivrs_translated_endpoint(units, 0, function.bus, function.device, function.function)
+                                .ok()
+                                .filter(|endpoint| endpoint.claim() == crate::acpi_tables::TranslationClaim::IvrsSpecific)
+                        });
+                    }
+                }
                 #[cfg(feature = "qemu-amdvi-smoke")]
                 serial::write_fmt(format_args!(
                     "WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device={:04x}:{:02x}:{:02x}.{} unit={:#x} claim=specific source=ivrs\n",
@@ -1544,13 +1568,77 @@ pub fn power_off_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
     crate::halt_forever();
 }
 
+/// Have the firmware hand ACPI over, if it still has it. What PM1a control
+/// said before, and whether it had to be asked.
+#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
+pub fn take_over(fadt: &crate::acpi_power::Fadt) -> Result<(u16, bool), &'static str> {
+    use crate::acpi_power::{needs_acpi_enable, SCI_EN};
+    use x86_64::instructions::port::Port;
+
+    let mut pm1a = Port::<u16>::new(fadt.pm1a_cnt);
+    // SAFETY: the FADT names this port as the PM1a control block; it is
+    // only read here.
+    let before = unsafe { pm1a.read() };
+    if !needs_acpi_enable(fadt, before) {
+        return Ok((before, false));
+    }
+    // SAFETY: the FADT names SMI_CMD and the value that asks firmware
+    // to hand ACPI over; this is the documented sequence.
+    unsafe { Port::<u8>::new(fadt.smi_cmd as u16).write(fadt.acpi_enable) };
+    let mut tries = 0u32;
+    // SAFETY: read-only polling of PM1a control.
+    while unsafe { pm1a.read() } & SCI_EN == 0 {
+        tries += 1;
+        if tries > 3_000_000 {
+            return Err("sci_en_timeout");
+        }
+        core::hint::spin_loop();
+    }
+    Ok((before, true))
+}
+
+/// The DSDT and then the SSDTs, each with its revision and without its
+/// header, until `each` wants no more. False if not all could be read.
+#[cfg(wolfos_desktop)]
+pub fn definitions(info: RsdpInfo, hhdm: u64, memmap: &[&Entry], each: &mut dyn FnMut(u8, &'static [u8]) -> bool) -> bool {
+    let root = match info.xsdt_physical {
+        Some(xsdt) if xsdt != 0 => xsdt,
+        _ => info.rsdt_physical.into(),
+    };
+    // SAFETY: as in `discover_inner`, every table is bounds- and
+    // checksum-checked inside mapped ACPI firmware RAM before it is read.
+    // That memory is never given to anything else, so it stays for good.
+    let load = |physical| unsafe { load_sdt(physical, hhdm, memmap) }.ok();
+    let Some(root) = load(root) else { return false };
+    let Ok(root) = RootTable::parse(&root) else { return false };
+    let count = root.len().min(MAX_ROOT_ENTRIES);
+    let Ok(fadt) = find_fadt(info, hhdm, memmap) else { return false };
+    let Some(first) = load(fadt.dsdt).filter(|table: &Sdt<'static>| table.signature() == *b"DSDT") else { return false };
+    if !each(first.bytes()[8], &first.bytes()[SDT_HEADER_LEN..]) {
+        return false;
+    }
+    let mut whole = count == root.len();
+    for index in 0..count {
+        match root.physical_at(index).and_then(load) {
+            Some(table) if table.signature() == *b"SSDT" => {
+                if !each(table.bytes()[8], &table.bytes()[SDT_HEADER_LEN..]) {
+                    return false;
+                }
+            }
+            Some(_) => {}
+            None => whole = false,
+        }
+    }
+    whole
+}
+
 /// Enter ACPI S5 (soft off) the way the FADT and DSDT describe: hand ACPI
 /// to the OS if firmware still owns it, then write SLP_TYP and SLP_EN to
 /// PM1a (and PM1b). Returns only if something stops it, with the reason; a
 /// working machine powers off.
 #[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn enter_s5(plan: &PowerPlan) -> &'static str {
-    use crate::acpi_power::{needs_acpi_enable, sleep_command, SCI_EN, SLP_EN};
+    use crate::acpi_power::{sleep_command, SCI_EN, SLP_EN};
     use x86_64::instructions::port::Port;
 
     let fadt = &plan.fadt;
@@ -1559,25 +1647,10 @@ pub fn enter_s5(plan: &PowerPlan) -> &'static str {
     };
     let mut pm1a = Port::<u16>::new(fadt.pm1a_cnt);
     let mut pm1b = fadt.pm1b_cnt.map(Port::<u16>::new);
-    // SAFETY: the FADT names these ports as the PM1 control blocks; they
-    // are only read here.
-    let before = unsafe { pm1a.read() };
-    let mut enabled_by_os = 0;
-    if needs_acpi_enable(fadt, before) {
-        // SAFETY: the FADT names SMI_CMD and the value that asks firmware
-        // to hand ACPI over; this is the documented sequence.
-        unsafe { Port::<u8>::new(fadt.smi_cmd as u16).write(fadt.acpi_enable) };
-        enabled_by_os = 1;
-        let mut tries = 0u32;
-        // SAFETY: read-only polling of PM1a control.
-        while unsafe { pm1a.read() } & SCI_EN == 0 {
-            tries += 1;
-            if tries > 3_000_000 {
-                return "sci_en_timeout";
-            }
-            core::hint::spin_loop();
-        }
-    }
+    let (before, enabled_by_os) = match take_over(fadt) {
+        Ok((before, asked)) => (before, u8::from(asked)),
+        Err(why) => return why,
+    };
     // SAFETY: read-only.
     let current = unsafe { pm1a.read() };
     let command = sleep_command(current, types.a);
