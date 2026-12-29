@@ -34,9 +34,9 @@ from wolffs_image import Volume
 #: What `kernel/src/terminal_window.rs` calls the applications.
 MONITOR, SETTINGS, FILES, EDITOR, PROGRAM = 3, 4, 7, 8, 9
 #: `user/apps/calc.rs`: its window's size, its keys and the colour of "=".
-CALC = (232, 330)
+CALC = (232, 346)
 CALC_KEYS = "C()/789*456-123+0.%="
-CALC_TOP, CALC_GAP = 76, 6
+CALC_TOP, CALC_GAP = 92, 6
 EQUALS = b"\xd9\x90\x4a"
 CELL = (6, 10)
 BAR = 20
@@ -310,7 +310,7 @@ def programs(guest, first):
     row = first
     start = guest.mark()
     command(guest, "run calc &")
-    guest.wait(r"WOLFOS_APP_WINDOW pid=\d+ handle=0x[0-9a-f]+ width=232 height=330 title=Calculator", start)
+    guest.wait(rf"WOLFOS_APP_WINDOW pid=\d+ handle=0x[0-9a-f]+ width={CALC[0]} height={CALC[1]} title=Calculator", start)
     time.sleep(0.5)
     done = []
     for screen, scales in ((None, SMALL), ("3840x2160", LARGE)):

@@ -32,7 +32,8 @@ use wolfos_model::usb_ledger::{self, Trouble};
 use wolfos_model::device_profile::{Profile, Seen};
 use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
-use wolfos_model::ease::POINTERS;
+use wolfos_model::ease::{Ease, POINTERS};
+use wolfos_model::vault::Purpose;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
 use wolfos_model::screen_keys;
@@ -54,10 +55,10 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
-    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
     b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
@@ -114,6 +115,8 @@ pub struct Facts {
     pub sound: bool,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
+    /// Whether there is a TPM the passphrase's key can be kept in (ADR-0525).
+    pub tpm: bool,
     /// Why the machine can't sleep, if it can't (ADR-0506).
     pub no_sleep: Option<&'static str>,
     /// How bright the machine's own screen is while it is used, where that
@@ -207,6 +210,11 @@ pub enum Action {
     Sleep,
     /// Switch off with the memory on the disk (ADR-0509).
     Hibernate,
+    /// Lock the desktop, or ask for a passphrase for this (ADR-0524).
+    Lock,
+    Ask(Purpose),
+    /// End what runs and have the next person in (ADR-0531).
+    SignOut,
     /// Open `Shell::edit_path` in WolfEditor.
     Edit,
     /// Open an application, or show it if it is open.
@@ -530,6 +538,92 @@ pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Argument
 #[cfg(protected_desktop)]
 pub const NOT_ALLOWED: &str = "the_disk_would_show_what_is_open";
 
+/// `people`: who uses this machine, and who else may (ADR-0531).
+#[inline(never)]
+fn people_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dyn Volume) {
+    reply.ran = Some("people");
+    let (verb, name) = wanted.split_at(wanted.iter().position(|&b| b == b' ').unwrap_or(wanted.len()));
+    let change = match (verb, trim(name)) {
+        (b"", _) => None,
+        (b"add", [_, ..]) if facts.setup.vault.is_none() => {
+            return reply.put(b"nobody was added: without a passphrase of your own your files would be\r\nanybody's. `vault set` chooses one\r\n");
+        }
+        (b"add", name @ [_, ..]) => Some((PeopleChange::Add, name)),
+        (b"remove", name @ [_, ..]) => Some((PeopleChange::Remove, name)),
+        (b"name", name @ [_, ..]) => Some((PeopleChange::Call, name)),
+        _ => return reply.put(b"people, people add|remove NAME, people name YOURS, signout\r\n"),
+    };
+    if let Some((change, name)) = change {
+        if let Err(why) = volume.change_people(change, core::str::from_utf8(name).unwrap_or("")) {
+            reply.ran = Some("people_failed");
+            reply.put(b"people: ");
+            reply.put(why);
+            return reply.put(b"\r\n");
+        }
+        reply.put(match change {
+            PeopleChange::Add => &b"added: they choose a passphrase when they first come; `signout` lets them\r\n"[..],
+            PeopleChange::Remove => b"gone, and their files are in the trash\r\n",
+            PeopleChange::Call => b"",
+        });
+    }
+    let mut first = true;
+    volume.people(&mut |name, here| {
+        reply.line(format_args!("  {name}{}{}", if first { ", the owner" } else { "" }, if here { " (here)" } else { "" }));
+        first = false;
+    });
+}
+
+/// `vault`: whether there is a passphrase, and what it guards (ADR-0524).
+#[inline(never)]
+fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("vault");
+    let mut setup = facts.setup;
+    let there = setup.vault.is_some();
+    match wanted {
+        b"" => {}
+        b"set tpm" if !facts.tpm => return reply.put(b"this machine has no TPM WolfOS can use\r\n"),
+        b"set" | b"set tpm" => {
+            let chip = wanted == b"set tpm";
+            reply.action = Action::Ask(if there { Purpose::Replace(chip) } else { Purpose::Set(chip) });
+            return;
+        }
+        b"remove" if there => {
+            reply.action = Action::Ask(Purpose::Remove);
+            return;
+        }
+        b"recovery" if there => {
+            reply.action = Action::Ask(Purpose::Spare);
+            return;
+        }
+        b"lock auto" | b"lock manual" => {
+            setup.patient = wanted == b"lock manual";
+            reply.action = Action::Setup(setup);
+        }
+        b"remove" | b"recovery" => {}
+        _ => return reply.put(b"vault set [tpm] | recovery | remove, vault lock auto | manual\r\n"),
+    }
+    let Some(vault) = &setup.vault else {
+        return reply.put(b"no passphrase: the desktop does not lock and nothing is kept secret\r\nfrom who has the disk. `vault set` chooses one\r\n");
+    };
+    reply.line(format_args!("passphrase: set; trying one takes {} MiB, {} times over", vault.cost.blocks / 1024, vault.cost.passes));
+    if vault.chip {
+        reply.put(b"a part of its key is in this machine's TPM: without that, or once it is\r\ncleared, only a recovery key opens, and the TPM stops who tries many passphrases\r\n");
+    } else if facts.tpm {
+        reply.put(b"`vault set tpm` keeps a part of its key in this machine's TPM\r\n");
+    }
+    reply.put(if vault.spare {
+        b"recovery key: there is one; `vault recovery` makes another in its place\r\n"
+    } else {
+        b"recovery key: none; `vault recovery` makes one, for a sheet of paper\r\n"
+    });
+    reply.put(if setup.patient {
+        b"locks: when told to (Wolf+L, `lock`)\r\n"
+    } else {
+        b"locks: when the screen goes dark, before sleep, and on Wolf+L or `lock`\r\n"
+    });
+    reply.put(b"hibernation: only the passphrase opens it\r\nthe files on the disk are not encrypted\r\n");
+}
+
 /// `power`: how the machine treats power (ADR-0487); `power saver` and the
 /// others choose, and `power lid off` what closing the lid does.
 #[inline(never)]
@@ -556,7 +650,7 @@ fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut R
         None => reply.line(format_args!("screen: stays on")),
     }
     reply.line(format_args!("lid closed: {}", setup.lid.name()));
-    reply.put(if setup.exposed { b"hibernation: allowed, readable by who has the disk\r\n" } else { b"hibernation: off\r\n" });
+    reply.put(if setup.vault.is_some() { b"hibernation: only the passphrase opens it\r\n" } else if setup.exposed { b"hibernation: allowed, readable by who has the disk\r\n" } else { b"hibernation: off\r\n" });
 }
 
 /// Milliwatts, shown in watts.
@@ -618,6 +712,24 @@ fn brightness_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     match chosen {
         Some(bright) => reply.action = Action::Setup(Setup { bright, ..facts.setup }),
         None => reply.put(b"brightness 1 to 100 | up | down | auto\r\n"),
+    }
+}
+
+/// `language`: what the desktop and its programs write (ADR-0533), and what
+/// the screen reader speaks with it; `language tr` changes both.
+fn language_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("language");
+    match Language::find(wanted) {
+        Some(language) => reply.action = Action::Setup(Setup { words: language, ease: Ease { language, ..facts.setup.ease }, ..facts.setup }),
+        None if wanted.is_empty() => reply.line(format_args!("language: {} ({})", facts.setup.words.code(), facts.setup.words.name())),
+        None => {
+            reply.put(b"language");
+            for (n, language) in Language::ALL.into_iter().enumerate() {
+                reply.put(if n == 0 { b" " } else { b" | " });
+                reply.put(language.code().as_bytes());
+            }
+            reply.put(b"\r\n");
+        }
     }
 }
 
@@ -1382,6 +1494,13 @@ pub trait Volume {
     fn trash_ready(&mut self) -> bool {
         true
     }
+    /// Give `each` who uses the machine, and whether that is who is here
+    /// (ADR-0531). The owner is the first.
+    fn people(&mut self, _each: &mut dyn FnMut(&str, bool)) {}
+    /// Change who uses it.
+    fn change_people(&mut self, _change: PeopleChange, _name: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_disk")
+    }
     /// Where the files live (ADR-0342).
     fn storage(&mut self) -> Storage {
         Storage::default()
@@ -1441,6 +1560,15 @@ pub trait Volume {
     fn check(&mut self, _bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
         Err(b"no_volume")
     }
+}
+
+/// What the owner does about who uses the machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeopleChange {
+    Add,
+    Remove,
+    /// The owner's own name.
+    Call,
 }
 
 /// Where the shell's files live, for `disk`.
@@ -3443,7 +3571,7 @@ impl Shell {
             if &copy[..n] == b"hibernate" {
                 reply.ran = Some("hibernate");
                 return match facts.no_sleep {
-                    None if !facts.setup.exposed => reply.put(b"not hibernated: whoever has the disk could read what is open.\r\n`power hibernate unprotected` allows it all the same\r\n"),
+                    None if facts.setup.vault.is_none() && !facts.setup.exposed => reply.put(b"not hibernated: whoever has the disk could read what is open.\r\n`vault set` chooses a passphrase that prevents it;\r\n`power hibernate unprotected` allows it all the same\r\n"),
                     None => {
                         reply.action = Action::Hibernate;
                         reply.put(b"saving the session: the next start goes on with it\r\n");
@@ -3451,8 +3579,43 @@ impl Shell {
                     Some(why) => reply.line(format_args!("this machine does not hibernate: {}", Spaced(why))),
                 };
             }
+            if &copy[..n] == b"lock" {
+                reply.ran = Some("lock");
+                reply.action = Action::Lock;
+                if facts.setup.vault.is_none() {
+                    reply.action = Action::None;
+                    reply.put(b"no passphrase to lock with: `vault set` chooses one\r\n");
+                }
+                return;
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"vault")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                let mut count = 0;
+                volume.people(&mut |_, _| count += 1);
+                if trim(rest) == b"remove" && count > 1 {
+                    reply.ran = Some("vault");
+                    return reply.put(b"it stays: this machine is not yours alone, see `people`\r\n");
+                }
+                return vault_command(trim(rest), facts, reply);
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"people")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return people_command(trim(rest), facts, reply, volume);
+            }
+            if &copy[..n] == b"signout" {
+                reply.ran = Some("signout");
+                reply.action = Action::SignOut;
+                return;
+            }
             if &copy[..n] == b"energy" {
                 return energy_command(procs, reply);
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"language")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return language_command(trim(rest), facts, reply);
             }
             if let Some(rest) = copy[..n].strip_prefix(b"brightness")
                 && rest.first().is_none_or(|&b| b == b' ')
@@ -3535,7 +3698,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault people signout sleep hibernate halt\r\n  poweroff reboot language\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes, Up/Down recall,\r\n    Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3699,6 +3862,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
+            tpm: false,
             cpus: 4,
             width: 1280,
             height: 800,
@@ -3791,6 +3955,34 @@ mod tests {
         let refused = shell.input(b"\r", || Facts { no_sleep: Some("untried_hardware"), ..facts() });
         assert_eq!(refused.action, Action::None);
         assert!(text(&refused).contains("does not sleep: untried hardware"));
+    }
+
+    #[test]
+    fn a_passphrase_is_asked_for_where_nobody_else_reads_it() {
+        use wolfos_model::{argon2id::Cost, vault::Record};
+        let set = Setup { vault: Some(Record { cost: Cost { blocks: 19 << 10, passes: 3 }, salt: [1; 16], public: [2; 32], chip: false, spare: false }), ..Setup::PLAIN };
+        let mut shell = Shell::new();
+        let mut run = |line: &str, setup| {
+            typed(&mut shell, line.as_bytes());
+            let reply = shell.input(b"\r", || Facts { setup, ..facts() });
+            (reply.action, text(&reply).to_string())
+        };
+        assert_eq!(run("lock", Setup::PLAIN).0, Action::None);
+        assert_eq!(run("lock", set).0, Action::Lock);
+        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set(false)));
+        assert_eq!(run("vault set tpm", Setup::PLAIN).0, Action::None);
+        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace(false)));
+        assert_eq!(run("vault remove", set).0, Action::Ask(Purpose::Remove));
+        assert_eq!(run("vault remove", Setup::PLAIN).0, Action::None);
+        assert_eq!((run("vault recovery", set).0, run("vault recovery", Setup::PLAIN).0), (Action::Ask(Purpose::Spare), Action::None));
+        assert_eq!(run("vault lock manual", set).0, Action::Setup(Setup { patient: true, ..set }));
+        assert_eq!(run("vault lock auto", Setup { patient: true, ..set }).0, Action::Setup(set));
+        // One typed behind the command is not taken: it would stay on the screen.
+        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm] | recovery | remove"));
+        assert!(run("vault", Setup::PLAIN).1.contains("no passphrase"));
+        assert!(run("vault", set).1.contains("19 MiB, 3 times over"));
+        assert_eq!(run("hibernate", set).0, Action::Hibernate);
+        assert!(run("power", set).1.contains("only the passphrase opens it"));
     }
 
     #[test]
@@ -4243,7 +4435,6 @@ mod tests {
             access_command(line, facts(), &mut reply);
             (reply.action, text(&reply).to_string())
         };
-        use wolfos_model::ease::Ease;
         let plain = Ease::PLAIN;
         for (line, ease) in [
             (&b"reader on"[..], Ease { reader: true, ..plain }), (b"keys on", Ease { keys: true, ..plain }),
@@ -4986,6 +5177,23 @@ mod tests {
         assert!(said.contains(" 3.7 s, about 15.0 J\r\n    9 ") && said.lines().count() == 12, "{said}");
         let said = ask(false);
         assert!(said.contains("the processors: not measured on this machine\r\n") && !said.contains(" W") && !said.contains(" J"), "{said}");
+    }
+
+    #[test]
+    fn a_language_is_chosen_for_what_is_written_and_spoken() {
+        let ask = |line: &str| {
+            let mut reply = Shell::new().input(line.as_bytes(), facts);
+            let action = core::mem::replace(&mut reply.action, Action::None);
+            (action, text(&reply).to_string())
+        };
+        assert!(ask("language\r").1.contains("language: en (English)\r\n"));
+        let turkish = Setup { words: Language::Turkish, ease: Ease { language: Language::Turkish, ..Ease::PLAIN }, ..Setup::PLAIN };
+        assert_eq!(ask("language tr\r").0, Action::Setup(turkish));
+        assert_eq!(ask("language en\r").0, Action::Setup(Setup::PLAIN));
+        for wrong in ["language xx\r", "language tr en\r"] {
+            let (action, said) = ask(wrong);
+            assert!(action == Action::None && said.contains("language en | tr\r\n"), "{wrong}");
+        }
     }
 
     #[test]

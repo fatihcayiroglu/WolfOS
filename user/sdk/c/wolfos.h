@@ -145,8 +145,10 @@ static inline i64 wolf_net_accept(i64 net, struct wolf_address *who) { return wo
 static inline i64 wolf_net_send_to(i64 net, const struct wolf_letter *letter, size_t n) { return wolf_call(SYS_NET_SEND_TO, (u64)net, (u64)letter, sizeof letter->peer + n); }
 static inline i64 wolf_net_receive_from(i64 net, struct wolf_letter *letter) { return wolf_call(SYS_NET_RECEIVE_FROM, (u64)net, (u64)letter, sizeof *letter); }
 
-/* Files of up to 4 MiB: read anywhere, write only in data/PROGRAM/. A read
- * or write moves up to 4096 bytes and returns how many (ADR-0440). */
+/* Files as large as the disk has room for (ADR-0532): read anywhere, write
+ * only in data/PROGRAM/. A read or write moves up to 4096 bytes and returns how
+ * many (ADR-0440). Opening a large one takes as long as reading it once: it is
+ * checked against its checksum first. */
 static inline i64 wolf_open(const char *path, size_t len) { return wolf_call(SYS_OPEN, (u64)path, len, 0); }
 static inline i64 wolf_create(const char *name, size_t len) { return wolf_call(SYS_CREATE, (u64)name, len, 0); }
 static inline i64 wolf_read(i64 fd, void *buf, size_t n) { return wolf_call(SYS_READ, (u64)fd, (u64)buf, n); }
@@ -399,6 +401,8 @@ enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, E
 /* EV_WHEEL (ADR-0468): (i16)code steps, positive towards the user, at x, y. */
 /* EV_LOOK (ADR-0505): the desktop looks as wolf_look says now. Start with
  * wolf_look(0): dark, moving, text at 100 percent. */
+/* More may come: a language a program does not have is written in English. */
+enum wolf_language { LANGUAGE_ENGLISH, LANGUAGE_TURKISH };
 enum wolf_theme { THEME_DARK, THEME_LIGHT, THEME_STRONG };
 struct wolf_look {
     enum wolf_theme theme;
@@ -407,6 +411,7 @@ struct wolf_look {
     /* Colours that can be read on each other: text on ground, field, button
      * and other; dim on ground and field; on_accent on accent. */
     u32 ground, field, button, other, accent, ink, dim, on_accent;
+    enum wolf_language language; /* what the desktop is written in (ADR-0533) */
 };
 struct wolf_look wolf_look(const struct wolf_event *event);
 /* The first pixel of unit `at` in such a window. */

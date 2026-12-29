@@ -436,7 +436,7 @@ fn said(w: &mut Writer<'_>, cols: usize, parts: &[Say<'_>]) -> Option<()> {
     let mut left = cols;
     for part in parts {
         match *part {
-            Say::Text(text) => left -= w.fit(text, left)?,
+            Say::Text(text) => left -= w.say_in(text, left)?,
             Say::Number(number) => {
                 let cells = number.checked_ilog10().unwrap_or(0) as usize + 1;
                 // Part of a number would be another one.

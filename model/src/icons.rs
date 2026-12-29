@@ -16,6 +16,8 @@ pub enum Icon {
     Program,
     Restart,
     Power,
+    /// An arrow out of a door.
+    Leave,
     /// The head of a wolf.
     Wolf,
     /// Notices, the network and none, sound and none, for the status bar
@@ -41,6 +43,7 @@ impl Icon {
             Self::Program => &[0b11111111, 0b11111111, 0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b10000001, 0b11111111],
             Self::Restart => &[0b00111101, 0b01000011, 0b10000111, 0b10000000, 0b10000001, 0b10000001, 0b01000010, 0b00111100],
             Self::Power => &[0b00011000, 0b01011010, 0b10011001, 0b10011001, 0b10000001, 0b10000001, 0b01000010, 0b00111100],
+            Self::Leave => &[0b11110000, 0b10000100, 0b10000010, 0b10111111, 0b10111111, 0b10000010, 0b10000100, 0b11110000],
             Self::Bell => &[0b00011000, 0b00111100, 0b01111110, 0b01111110, 0b01111110, 0b11111111, 0b00011000, 0b00011000],
             Self::Network => &[0b00111100, 0b00100100, 0b00111100, 0b00011000, 0b01111110, 0b01000010, 0b11100111, 0b11100111],
             Self::Offline => &[0b10111101, 0b01100100, 0b00111100, 0b00011000, 0b01111110, 0b01000110, 0b11100111, 0b11100101],
@@ -63,7 +66,7 @@ mod tests {
 
     #[test]
     fn signs_differ_and_are_as_wide_as_they_say() {
-        let icons = [Icon::Terminal, Icon::Monitor, Icon::Settings, Icon::Files, Icon::Editor, Icon::Program, Icon::Restart, Icon::Power, Icon::Wolf, Icon::Bell, Icon::Network, Icon::Offline, Icon::Sound, Icon::Silent];
+        let icons = [Icon::Terminal, Icon::Monitor, Icon::Settings, Icon::Files, Icon::Editor, Icon::Program, Icon::Restart, Icon::Power, Icon::Leave, Icon::Wolf, Icon::Bell, Icon::Network, Icon::Offline, Icon::Sound, Icon::Silent];
         for (n, icon) in icons.iter().enumerate() {
             assert!(icons[n + 1..].iter().all(|other| other.rows() != icon.rows()));
             assert!(icon.rows().iter().all(|&row| row != 0 && row < 256));

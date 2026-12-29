@@ -37,6 +37,9 @@ members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "
 # constant-time form without vector code: see .cargo/config.toml.
 aes = { version = "=0.9.1", default-features = false }
 cmac = { version = "=0.8.0", default-features = false }
+# X25519 for what a passphrase opens (ADR-0524): the arithmetic ed25519-dalek
+# stands on, already here with it.
+curve25519-dalek = { version = "=4.1.4", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

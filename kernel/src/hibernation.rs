@@ -13,7 +13,9 @@ use core::arch::{asm, global_asm};
 
 use limine::memmap::{Entry, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_USABLE};
 use wolfos_model::blake2b::Blake2b;
-use wolfos_model::hibernation::{self as image, BLOCK, Header, PAGE, PER_PAGE, Pages, Room, ZERO};
+use wolfos_model::hibernation::{self as image, BLOCK, Header, Lock, PAGE, PER_PAGE, Pages, Room, ZERO};
+
+use wolfos_model::vault::{self as secrets, Record};
 
 use crate::entropy::chacha20_block;
 use crate::wolf_files::{Files, Spare};
@@ -236,9 +238,10 @@ pub struct Stored {
 }
 
 /// Put the copies on the disk, and then the header that makes them count. The
-/// files on it are not touched. On a failure there is no header.
+/// files on it are not touched. On a failure there is no header. Where there
+/// is a passphrase only who knows it can read them again.
 #[inline(never)]
-pub fn write(files: &mut Files<'_>, stage: u64) -> Result<Stored, &'static str> {
+pub fn write(files: &mut Files<'_>, stage: u64, record: Option<Record>) -> Result<Stored, &'static str> {
     let memory = memory()?;
     // SAFETY: boot CPU only.
     let copies = unsafe { COPIES }.ok_or("no_copies")?;
@@ -273,12 +276,19 @@ pub fn write(files: &mut Files<'_>, stage: u64) -> Result<Stored, &'static str> 
         sum.update(hand);
     }
     (0..copies.count).filter(|&n| word(n) & ZERO == 0).for_each(|n| sum.update(copied(n)));
-    let header = Header { volume, machine, frames, stored, stage, digest: sum.finish() };
+    let (once, mut shared) = record.as_ref().map(crate::vault::share).transpose()?.unzip();
+    let lock = record.zip(once).map(|(record, once)| Lock { record, once });
+    let mut header = Header { volume, machine, frames, stored, stage, digest: sum.finish(), lock };
+    let key = header.turn(shared.as_ref()).ok_or("no_key");
+    if let Some(shared) = &mut shared {
+        secrets::wipe(shared);
+    }
+    let key = key?;
 
     let Spare { disk, free } = files.spare()?;
     let mut free = |from| free.next(from);
     let room = Room::of(&mut free).filter(|room| u64::from(header.pages()) <= room.pages).ok_or("not_enough_room_on_the_disk")?;
-    let mut pages = Pages::new(&mut free, room, &header.digest, chacha20_block);
+    let mut pages = Pages::new(&mut free, room, key, chacha20_block);
     let mut put = |hand: &mut Page| pages.write(hand, |block, bytes| disk.write(block, bytes).is_ok()).map_err(|_| "disk_write_failed");
     for page in 0..image::index_pages(frames) as usize {
         index(page, hand);
@@ -463,15 +473,26 @@ pub enum Found {
     /// The memory of another state, machine or kernel, or a damaged one. It is
     /// erased.
     Void(&'static str),
+    /// It opens only for who types the passphrase of this record. It is as it
+    /// was.
+    Asks(Record),
     /// It is in memory and gone from the disk: the devices are to be closed
     /// and then `leap` called, or `forget`.
     Ready,
 }
 
+/// Start without the machine that hibernated: nobody can bring it back after
+/// this.
+pub fn discard(files: &mut Files<'_>) -> bool {
+    let Ok(Spare { disk, free }) = files.spare() else { return false };
+    let Some(room) = Room::of(&mut |from| free.next(from)) else { return false };
+    disk.write(room.header, &[0; BLOCK]).is_ok() && disk.settle().is_ok()
+}
+
 /// Look for the memory of a machine that hibernated on `files`' disk and read
-/// it.
+/// it. `typed` says that its passphrase was typed and right.
 #[inline(never)]
-pub fn load(files: &mut Files<'_>) -> Found {
+pub fn load(files: &mut Files<'_>, typed: bool) -> Found {
     let Ok(memory) = memory() else { return Found::Nothing };
     if refusal(files).is_some() {
         return Found::Nothing;
@@ -484,7 +505,7 @@ pub fn load(files: &mut Files<'_>) -> Found {
     if disk.read(room.header, &mut block).is_err() {
         return Found::Nothing;
     }
-    let Some(header) = Header::decode(&block) else { return Found::Nothing };
+    let Some(mut header) = Header::decode(&block) else { return Found::Nothing };
     let fits = || {
         if header.volume != volume {
             return Err("files_changed");
@@ -494,8 +515,17 @@ pub fn load(files: &mut Files<'_>) -> Found {
         }
         Ok(())
     };
-    let read = fits().and_then(|()| {
-        let mut pages = Pages::new(&mut free, room, &header.digest, chacha20_block);
+    let fits = fits();
+    if fits.is_ok() && !typed && let Some(lock) = header.lock {
+        return Found::Asks(lock.record);
+    }
+    let read = fits.and_then(|()| {
+        let mut shared = header.lock.map(|lock| crate::vault::shared(lock.once));
+        let key = header.turn(shared.as_ref());
+        if let Some(shared) = &mut shared {
+            secrets::wipe(shared);
+        }
+        let mut pages = Pages::new(&mut free, room, key.ok_or("damaged")?, chacha20_block);
         bring(memory, &header, |page| pages.read(page, |block, bytes| disk.read(block, bytes).is_ok()).map_err(|_| "disk_read_failed"))
     });
     // Once only: a machine that was brought back twice would do what it did

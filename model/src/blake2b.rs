@@ -35,9 +35,16 @@ impl Default for Blake2b {
 
 impl Blake2b {
     pub const fn new() -> Self {
+        Self::sized(DIGEST)
+    }
+
+    /// One whose digest is the first `length` bytes of what `finish` gives:
+    /// 1 to `DIGEST`. Each length is a function of its own.
+    pub const fn sized(length: usize) -> Self {
+        assert!(length != 0 && length <= DIGEST);
         let mut state = IV;
-        // Digest length 64, no key, one leaf.
-        state[0] ^= 0x0101_0040;
+        // No key, one leaf.
+        state[0] ^= 0x0101_0000 | length as u64;
         Self { state, block: [0; BLOCK], held: 0, length: 0 }
     }
 
@@ -117,6 +124,16 @@ mod tests {
         let mut hash = Blake2b::new();
         pieces.iter().for_each(|piece| hash.update(piece));
         hash.finish().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn shorter_digests_are_functions_of_their_own() {
+        let mut hash = Blake2b::sized(32);
+        hash.update(b"abc");
+        assert_eq!(hash.finish()[..32], [
+            0xbd, 0xdd, 0x81, 0x3c, 0x63, 0x42, 0x39, 0x72, 0x31, 0x71, 0xef, 0x3f, 0xee, 0x98, 0x57, 0x9b,
+            0x94, 0x96, 0x4e, 0x3b, 0xb1, 0xcb, 0x3e, 0x42, 0x72, 0x62, 0xc8, 0xc0, 0x68, 0xd5, 0x23, 0x19,
+        ]);
     }
 
     /// The RFC's "abc", and values from Python's hashlib.

@@ -15,9 +15,9 @@ class Access(unittest.TestCase):
     def test_a_key_is_inside_the_calculator_and_alone_there(self):
         places = [key_place(key) for key in CALC_KEYS]
         self.assertEqual(len(set(places)), 20)
-        self.assertTrue(all(0 < x < CALC[0] and 76 < y < CALC[1] for x, y in places))
+        self.assertTrue(all(0 < x < CALC[0] and 92 < y < CALC[1] for x, y in places))
         # As in `user/apps/calc.rs::place`.
-        self.assertEqual((key_place("C"), key_place("=")), ((31, 103), (199, 299)))
+        self.assertEqual((key_place("C"), key_place("=")), ((31, 119), (199, 315)))
 
     def test_the_window_is_found_by_its_key_at_every_scale(self):
         for percent in (75, 100, 125, 200, 400):

@@ -34,6 +34,10 @@ mod wolf_settings;
 #[cfg(test)]
 #[path = "launcher.rs"]
 mod launcher;
+
+#[cfg(any(test, wolfos_desktop))]
+#[path = "lock_screen.rs"]
+mod lock_screen;
 #[cfg(test)]
 #[path = "wolf_files.rs"]
 mod wolf_files;
@@ -776,14 +780,17 @@ pub mod desk {
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
-    use wolfos_model::narrator::{self, Kind, Narrator, Place, lines};
+    use wolfos_model::narrator::{Kind, Narrator, Place, lines};
     use wolfos_model::snap::{self, Next, Way, Zone};
     use wolfos_model::motion::{Area, Glide, Step};
     use wolfos_model::notices::{self, Notices};
     use wolfos_model::arrangement::{self, Stood, Watch};
     use wolfos_model::spaces::{self, MOST, Spaces};
-    use wolfos_model::speech::Speaker;
+    use wolfos_model::speech::{Language, Speaker};
+    use wolfos_model::desk_words as words;
     use wolfos_model::screen_keys;
+    use wolfos_model::vault::{self, Asking, Purpose, Record, Verdict as Tried, Work};
+    use super::lock_screen;
     use wolfos_model::screen_setup::{self, LETTERS, Setup, Turn};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
@@ -813,6 +820,8 @@ pub mod desk {
     pub const SNAP_IDS: [u32; 4] = [42, 43, 44, 45];
     /// All open windows side by side (ADR-0495).
     pub const VIEW_ID: u32 = 46;
+    /// No window: what the screen reader calls the passphrase's place.
+    const ASKING: u32 = 45;
     pub const PANEL_ID: u32 = 47;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
@@ -962,6 +971,7 @@ pub mod desk {
     const PASTE_BYTES: usize = 120;
     const DELETE: u16 = 0x4c;
     const INSERT: u16 = 0x49;
+    const L: u16 = 0x0f;
     const N: u16 = 0x11;
     const F2: u16 = 0x3b;
     const BACKSPACE: u16 = 0x2a;
@@ -1215,6 +1225,20 @@ pub mod desk {
         lit: (u32, usize),
         /// What the status bar's signs show.
         signs: taskbar::Signs,
+        /// The passphrase being asked for (ADR-0524): nothing else is shown
+        /// or takes a key then. The seconds left as they were shown, and
+        /// whether the machine that hibernated is to come back, once that is
+        /// decided.
+        asking: Option<Asking>,
+        asked: u64,
+        letters: Keymap,
+        back: Option<bool>,
+        /// Nobody has been let in since the machine started or somebody
+        /// signed out (ADR-0531): another person may be chosen, and who has
+        /// no passphrase chooses one.
+        door: bool,
+        /// Who comes next, once this desktop is to end.
+        next: Option<usize>,
         /// The desktops the windows are on (ADR-0490).
         spaces: Spaces<{ APPS.len() }>,
         /// The screen whose desktop was changed last, while no window has
@@ -1250,6 +1274,12 @@ pub mod desk {
                 words: [const { Line::new() }; app_windows::SLOTS],
                 trees: [const { access_tree::Kept::new() }; app_windows::SLOTS],
                 listen: 0,
+                asking: None,
+                asked: 0,
+                letters: Keymap::new(Layout::Us),
+                back: None,
+                door: false,
+                next: None,
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
                 menu: Menu::new(),
@@ -1284,7 +1314,7 @@ pub mod desk {
 
     /// Draw one character on a `ground` of one colour: by its design here, or by a
     /// font.
-    fn paint_char(painter: &mut Painter<'_, '_>, x: i32, ch: char, (ink, ground): (u32, u32)) {
+    pub fn paint_char(painter: &mut Painter<'_, '_>, x: i32, ch: char, (ink, ground): (u32, u32)) {
         use super::terminal_render::{has_glyph, paint_glyph, unicode_glyph};
         if !has_glyph(ch) && let Some(setter) = painter.take_typesetter() {
             setter.begin();
@@ -1722,6 +1752,15 @@ pub mod desk {
             { false }
         }
 
+        /// The disk is everybody's: who is not the owner leaves it as it is.
+        fn owner_only(&self) -> Result<(), &'static [u8]> {
+            #[cfg(any(test, wolfos_desktop))]
+            if !self.0.all_seen() {
+                return Err(b"only_the_owner_may");
+            }
+            Ok(())
+        }
+
         fn system(&self, path: &str) -> bool {
             #[cfg(wolfos_desktop)]
             { self.mounted() && crate::app_files::mount::is_system_path(path) }
@@ -1839,6 +1878,7 @@ pub mod desk {
             self.0.checked()
         }
         fn eject(&mut self) -> Result<(), &'static [u8]> {
+            self.owner_only()?;
             self.0.eject().map_err(wolf_files::error_name)
         }
         fn settle(&mut self) -> Result<(), &'static [u8]> {
@@ -1847,6 +1887,26 @@ pub mod desk {
         fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
             let read = self.0.check(&mut |path, why| bad(path, wolf_files::error_name(why))).map_err(wolf_files::error_name)?;
             Ok((read.files, read.bytes, read.bad))
+        }
+        #[cfg(any(test, wolfos_desktop))]
+        fn people(&mut self, each: &mut dyn FnMut(&str, bool)) {
+            if self.0.all_seen() {
+                self.0.read_people();
+            }
+            let people = &self.0.people;
+            for person in 0..people.count() {
+                each(people.name(person), person == people.now());
+            }
+        }
+        #[cfg(any(test, wolfos_desktop))]
+        fn change_people(&mut self, change: super::desktop_shell::PeopleChange, name: &str) -> Result<(), &'static [u8]> {
+            use super::desktop_shell::PeopleChange;
+            self.owner_only()?;
+            match change {
+                PeopleChange::Add => self.0.add_person(name),
+                PeopleChange::Remove => self.0.remove_person(name),
+                PeopleChange::Call => self.0.name_owner(name),
+            }.map_err(wolf_files::error_name)
         }
         fn storage(&mut self) -> super::desktop_shell::Storage {
             super::desktop_shell::Storage {
@@ -1861,6 +1921,7 @@ pub mod desk {
             }
         }
         fn install_system(&mut self) -> Result<u64, &'static [u8]> {
+            self.owner_only()?;
             let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;
             match self.0.install(disk) {
                 Ok(()) => Ok(self.0.capacity_kib()),
@@ -1871,18 +1932,22 @@ pub mod desk {
             }
         }
         fn update_system(&mut self) -> Result<Installed, &'static [u8]> {
+            self.owner_only()?;
             self.0.update_system().map(installed).map_err(wolf_files::system_error_name)
         }
         fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
+            self.owner_only()?;
             self.0.rollback_system().map(installed).map_err(wolf_files::system_error_name)
         }
         fn trust_medium(&mut self) -> Result<Installed, &'static [u8]> {
+            self.owner_only()?;
             self.0.trust_medium().map(installed).map_err(wolf_files::system_error_name)
         }
         fn check_system(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
             self.0.check_kernels(each).map_err(wolf_files::system_error_name)
         }
         fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
+            self.owner_only()?;
             let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;
             match self.0.format_disk(disk) {
                 Ok(()) => Ok(self.0.capacity_kib()),
@@ -2170,6 +2235,13 @@ pub mod desk {
             self.files.room(who, bytes)
         }
 
+        /// The files themselves, for those programs read and write in parts
+        /// (ADR-0532).
+        #[cfg(wolfos_desktop)]
+        pub fn files(&mut self) -> &mut Files<'static> {
+            self.files
+        }
+
         /// Start the installed program at `path` for another program
         /// (ADR-0439), as `run` would.
         #[cfg(wolfos_desktop)]
@@ -2241,7 +2313,7 @@ pub mod desk {
         }
 
         /// WolfFiles itself, for its disk's sake.
-        #[cfg(protected_desktop)]
+        #[cfg(wolfos_desktop)]
         pub fn volume_files(&mut self) -> &mut crate::wolf_files::Files<'static> {
             self.files
         }
@@ -2560,7 +2632,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, exposed: before.exposed, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, words: before.words, exposed: before.exposed, vault: before.vault, patient: before.patient, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2599,7 +2671,9 @@ pub mod desk {
         /// want to be disturbed.
         pub fn notify(&mut self, text: &[u8]) -> Result<(), DeskError> {
             let minute = self.this_minute();
-            self.helper.notices.add(text, minute);
+            let mut line = Line::<256>::new();
+            line.say(text.split(|&b| b == b'\r').next().unwrap_or(b""), self.setup.words);
+            self.helper.notices.add(line.as_bytes(), minute);
             self.show_panel()?;
             if self.setup.quiet {
                 return self.show_signs();
@@ -2638,7 +2712,7 @@ pub mod desk {
         /// as an answer to what was done.
         fn hint(&mut self, text: &[u8]) -> Result<(), DeskError> {
             let mut line = Line::new();
-            line.put(text.split(|&b| b == b'\r').next().unwrap_or(b""));
+            line.say(text.split(|&b| b == b'\r').next().unwrap_or(b""), self.setup.words);
             self.hear(line.as_bytes());
             self.notice = Some((line, self.now + NOTICE_TICKS));
             self.show_status()
@@ -2656,11 +2730,13 @@ pub mod desk {
         }
 
         /// The tick by which something is to go on though no key is pressed: a
-        /// key held long enough, an outline on its way, a light to go out.
+        /// key held long enough, an outline on its way, a light to go out,
+        /// a passphrase being tried.
         pub fn wakes(&self) -> Option<u64> {
             let held = self.helper.patience.until(self.setup.ease.slow).map(|at| at.div_ceil(TICK_MS));
             let moves = self.helper.glide.map(|_| self.now + 1);
-            [held, moves, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
+            let tries = self.to_try().map(|_| self.now + 1);
+            [held, moves, tries, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
         }
 
         /// The size being tried, for the status bar.
@@ -2702,7 +2778,10 @@ pub mod desk {
         /// whoever has the disk could read it (ADR-0513).
         #[cfg(protected_desktop)]
         pub fn guarded(&self) -> Option<&'static str> {
-            (!self.setup.exposed).then_some(crate::desktop_shell::NOT_ALLOWED)
+            if self.comes_back() {
+                return Some("another_session_is_on_the_disk");
+            }
+            (self.setup.vault.is_none() && !self.setup.exposed).then_some(crate::desktop_shell::NOT_ALLOWED)
         }
 
         /// How bright the machine's own screen is to be, 0 as it was found.
@@ -2736,6 +2815,9 @@ pub mod desk {
                 (self.charge, self.watching) = (charge, watching);
                 self.show_status()?;
                 self.show_signs()?;
+                if self.helper.asking.is_some() {
+                    self.desktop.damage_all();
+                }
             }
             Ok(())
         }
@@ -2760,12 +2842,29 @@ pub mod desk {
             Ok(true)
         }
 
+        /// Have each window that is open write the language chosen.
+        #[inline(never)]
+        fn speak(&mut self) -> Result<(), DeskError> {
+            let words = self.setup.words;
+            if core::mem::replace(&mut self.files.words, words) == words {
+                return Ok(());
+            }
+            (self.editor.words, self.helper.menu.words) = (words, words);
+            self.show_status()?;
+            self.show_monitor()?;
+            self.show_settings()?;
+            self.show_files()?;
+            self.show_editor()?;
+            self.show_panel()
+        }
+
         /// Lay the desktop out for the screens and the scale there are now:
         /// windows keep their size and place on their screen where they fit,
         /// maximised ones fill its new work area, and nothing is left where
         /// it can't be reached. A scale the first screen has no room for
         /// becomes automatic.
         fn lay_out(&mut self) -> Result<(), DeskError> {
+            self.speak()?;
             if self.display.is_none() {
                 return Ok(());
             }
@@ -2936,12 +3035,16 @@ pub mod desk {
             self.show_settings()?;
             // Settings kept from before, if WolfFS holds them.
             self.apply_stored()?;
-            self.put_windows()?;
+            if !self.comes_back() {
+                self.put_windows()?;
+            }
             self.frames()?;
             self.taskbar()?;
             let (left, top) = self.corner();
             let (x, y) = (left + (self.width / 2) as i32, top + (self.height / 2) as i32);
             self.router.handle(&mut self.desktop, Event::PointerTo { x, y })?;
+            // Switching the machine off and on is no way around it.
+            self.meet()?;
             self.desktop.damage_all();
             self.compose(screen)
         }
@@ -2970,6 +3073,9 @@ pub mod desk {
 
         /// Draw what the painter's tile shows of the desktop.
         pub fn paint(&self, painter: &mut Painter<'_, '_>) {
+            if let Some(asking) = &self.helper.asking {
+                return self.paint_asking(asking, painter);
+            }
             // Everything below the topmost window that fills the tile is
             // hidden.
             let covers = |&(_, x, y, w, h): &(u32, i32, i32, u32, u32)| painter.covers(x, y, w, h);
@@ -3135,7 +3241,7 @@ pub mod desk {
         fn space_name<const L: usize>(&self, n: u8, line: &mut Line<L>) {
             match self.helper.spaces.name(n) {
                 "" => {
-                    line.put(b"Desktop ");
+                    line.say(b"Desktop ", self.setup.words);
                     line.number(u64::from(n) + 1);
                 }
                 name => line.put(name.as_bytes()),
@@ -3374,7 +3480,7 @@ pub mod desk {
         fn spaces_changed(&mut self, n: u8, done: &[u8]) -> Result<(), DeskError> {
             let mut line = Line::<64>::new();
             self.space_name(n, &mut line);
-            line.put(done);
+            line.say(done, self.setup.words);
             self.keep_spaces();
             self.hint(line.as_bytes())
         }
@@ -3416,7 +3522,7 @@ pub mod desk {
         /// so that a machine that loses its power has them too.
         #[inline(never)]
         fn watch_windows(&mut self) {
-            if !self.setup.keep || self.drag.is_some() || self.leaving.is_some() {
+            if !self.setup.keep || self.drag.is_some() || self.leaving.is_some() || self.comes_back() {
                 return;
             }
             let mut text = Line::<SPACES_BYTES>::new();
@@ -3516,7 +3622,7 @@ pub mod desk {
                 self.seen_or_not(app)?;
             }
             self.keep_spaces();
-            line.put(b" is gone, its windows are beside it");
+            line.say(b" is gone, its windows are beside it", self.setup.words);
             self.hint(line.as_bytes())?;
             self.view_settle()
         }
@@ -3774,6 +3880,14 @@ pub mod desk {
             if usage == LEFT_CTRL || usage == RIGHT_CTRL {
                 self.ctrl = down;
             }
+            if self.helper.asking.is_some() {
+                if u32::from(usage) == MOVE_KEY {
+                    self.gui = down;
+                }
+                self.gui_tap = false;
+                self.asking_key(usage, down)?;
+                return quiet(self, screen);
+            }
             // A tap of Left GUI alone opens or closes the launcher; with a
             // key or a press in between it was a modifier.
             let tapped = u32::from(usage) == MOVE_KEY && !down && core::mem::take(&mut self.gui_tap);
@@ -3980,6 +4094,10 @@ pub mod desk {
                 Change::Place(step) => self.change_setup(Setup { place: self.setup.place.step(step), ..self.setup })?,
                 Change::Primary => self.change_setup(Setup { primary: 1 - self.setup.primary, ..self.setup })?,
                 Change::Apart => self.change_setup(Setup { apart: !self.setup.apart, ..self.setup })?,
+                Change::Words(step) => {
+                    let next = (self.setup.words as isize + isize::from(step)).rem_euclid(Language::ALL.len() as isize) as usize;
+                    self.change_setup(Setup { words: Language::ALL[next], ..self.setup })?
+                }
                 Change::Quiet => self.change_setup(Setup { quiet: !self.setup.quiet, ..self.setup })?,
                 Change::Keep => {
                     self.change_setup(Setup { keep: !self.setup.keep, ..self.setup })?;
@@ -4168,13 +4286,17 @@ pub mod desk {
         /// `action`, unless it ends the session while the disk still writes:
         /// then nothing yet, and `left` gives it once the disk is done.
         fn leave(&mut self, action: Action, typed: bool) -> Result<Action, DeskError> {
-            if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+            // While a machine waits on the disk its files stay as it left them.
+            if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot | Action::SignOut) || self.comes_back() {
                 return Ok(action);
             }
             if self.setup.keep {
                 self.keep_spaces();
             }
-            self.files.close();
+            // The files go on with the next person.
+            if action != Action::SignOut {
+                self.files.close();
+            }
             let progress = self.files.progress();
             if !progress.waits() || progress.failed && self.told {
                 return Ok(action);
@@ -4217,20 +4339,21 @@ pub mod desk {
         #[inline(never)]
         pub fn check_report(&mut self) -> Option<Result<wolf_files::Verified, wolf_files::Error>> {
             let report = self.files.take_report()?;
-            let mut line = Line::<96>::new();
-            line.put(b"WolfOS was cut off: ");
+            let mut line = Line::<128>::new();
+            let own = self.setup.words;
+            line.say(b"WolfOS was cut off: ", own);
             match report {
                 Ok(read) if read.bad == 0 => {
                     line.number(read.files.into());
-                    line.put(b" files checked, all whole");
+                    line.say(b" files checked, all whole", own);
                 }
                 Ok(read) => {
                     line.number(read.bad.into());
-                    line.put(b" of ");
+                    line.say(b" of ", own);
                     line.number(read.files.into());
-                    line.put(b" files are damaged. disk check names them");
+                    line.say(b" files are damaged. disk check names them", own);
                 }
-                Err(_) => line.put(b"the files could not be checked"),
+                Err(_) => line.say(b"the files could not be checked", own),
             }
             // What the status bar says is all that could fail.
             let _ = self.notify(line.as_bytes());
@@ -4239,6 +4362,9 @@ pub mod desk {
 
         /// Say on the disk that the session ended as it should.
         pub fn close_files(&mut self) {
+            if self.comes_back() {
+                return;
+            }
             self.files.close();
         }
 
@@ -4253,11 +4379,17 @@ pub mod desk {
         pub fn go_on(&mut self, facts: impl FnOnce() -> Facts, screen: &mut dyn Output) -> Result<Option<Outcome>, DeskError> {
             let progress = self.follow_disk()?;
             self.checking = self.files.step_check() == wolf_files::Step::Went;
+            #[cfg(any(test, wolfos_desktop))]
+            self.files.forget_copy();
             let event = self.files.go_on();
             if let Some(event) = event {
                 self.files_event(event)?;
             }
             let entered = self.shell.may_go_on(&mut ShellVolume(&mut *self.files, &mut self.spare));
+            #[cfg(any(test, wolfos_desktop))]
+            {
+                self.checking |= self.files.copy_went();
+            }
             let leaves = self.left()?;
             if !progress && event.is_none() && !entered && leaves.is_none() {
                 return Ok(None);
@@ -4363,9 +4495,392 @@ pub mod desk {
                             Action::Edit => self.edit_file(true)?,
                             Action::Show(program) => self.show_file(program, true)?,
                             Action::Open(app) => self.open_app(app)?,
+                            Action::Lock => self.lock()?,
+                            Action::Ask(purpose) => self.ask(purpose, self.setup.vault)?,
                             _ => {}
                         }
                         Ok((ran, action))
+        }
+
+        /// Ask for a passphrase, in place of everything the desktop shows.
+        /// The one there is stands in `record`.
+        pub fn ask(&mut self, purpose: Purpose, record: Option<Record>) -> Result<(), DeskError> {
+            let Some(asking) = Asking::new(purpose, record) else { return Ok(()) };
+            #[cfg(any(test, wolfos_desktop))]
+            let asking = {
+                let mut asking = asking;
+                if purpose == Purpose::Unlock {
+                    asking.go_on_from(self.files.people.tries(self.files.people.now()));
+                }
+                asking
+            };
+            if self.trying.is_some() {
+                self.put_screen_back()?;
+            }
+            self.close_view(false)?;
+            self.close_launcher(true)?;
+            self.close_panel(true)?;
+            self.end_input()?;
+            self.outline(None)?;
+            (self.drag, self.helper.bar) = (None, None);
+            self.router.let_go();
+            self.speaker.borrow_mut().stop();
+            self.helper.letters = Keymap::new(self.layout.into());
+            self.helper.letters.set_caps_lock(self.caps);
+            (self.helper.asking, self.helper.asked) = (Some(asking), 0);
+            self.desktop.damage_all();
+            self.after()
+        }
+
+        /// Before `start`: a machine that hibernated is on the disk, and only
+        /// the passphrase of `record` brings it back.
+        #[cfg(any(test, protected_desktop))]
+        pub fn expect(&mut self, record: Record) {
+            self.helper.asking = Asking::new(Purpose::Resume, Some(record));
+            self.helper.letters = Keymap::new(self.layout.into());
+        }
+
+        /// The passphrase there is.
+        #[cfg(wolfos_desktop)]
+        pub fn passphrase(&self) -> Option<Record> {
+            self.setup.vault
+        }
+
+        /// Lock the desktop, if there is a passphrase and it is not locked.
+        pub fn lock(&mut self) -> Result<(), DeskError> {
+            match &self.helper.asking {
+                Some(asking) if asking.locks() => Ok(()),
+                _ if self.setup.vault.is_none() => Ok(()),
+                _ => self.ask(Purpose::Unlock, self.setup.vault),
+            }
+        }
+
+        fn lock_or_say(&mut self) -> Result<(), DeskError> {
+            if self.setup.vault.is_none() {
+                return self.hint(b"No passphrase to lock with: `vault set` in WolfTerminal chooses one");
+            }
+            self.lock()
+        }
+
+        /// Whoever is here next may be somebody else: the machine started, goes
+        /// to sleep, or its screen went dark.
+        pub fn left_alone(&mut self) -> Result<(), DeskError> {
+            if self.setup.patient { Ok(()) } else { self.lock() }
+        }
+
+        /// Somebody is to come in: on a machine that is not one person's
+        /// alone always with a passphrase.
+        #[cfg(any(test, wolfos_desktop))]
+        fn meet(&mut self) -> Result<(), DeskError> {
+            if self.comes_back() {
+                return Ok(());
+            }
+            if !self.files.people.several() {
+                self.left_alone()?;
+            } else if self.setup.vault.is_none() {
+                self.ask(Purpose::Set(false), None)?;
+            } else {
+                self.lock()?;
+            }
+            self.helper.door = self.helper.asking.is_some();
+            Ok(())
+        }
+        #[cfg(not(any(test, wolfos_desktop)))]
+        fn meet(&mut self) -> Result<(), DeskError> {
+            self.left_alone()
+        }
+
+        /// Whether who is asked may be somebody else.
+        pub fn at_door(&self) -> bool {
+            self.helper.door && self.helper.asking.is_some() && !self.comes_back()
+        }
+
+        /// Have `person` in place of who is here, once what runs has ended.
+        #[cfg(any(test, wolfos_desktop))]
+        fn have(&mut self, person: usize) {
+            let people = &mut self.files.people;
+            if let Some(asking) = &self.helper.asking {
+                people.tried(people.now(), asking.tries());
+            }
+            self.helper.next = Some(person);
+        }
+
+        /// Who is here now signs out.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn sign_out(&mut self) {
+            self.have(self.files.people.now());
+        }
+
+        /// Who comes in place of this desktop, if it is to end.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn next(&self) -> Option<usize> {
+            self.helper.next
+        }
+
+        /// The blank disk, for the next desktop.
+        #[cfg(wolfos_desktop)]
+        pub fn take_spare_disk(&mut self) -> Option<&'static mut dyn wolf_files::Disk> {
+            self.spare.take()
+        }
+
+        /// Show the desktop again.
+        pub fn unlock(&mut self) -> Result<(), DeskError> {
+            if self.helper.asking.take().is_none() {
+                return Ok(());
+            }
+            self.helper.door = false;
+            #[cfg(any(test, wolfos_desktop))]
+            self.files.people.tried(self.files.people.now(), (0, 0));
+            self.shown = None;
+            self.desktop.damage_all();
+            self.show_status()?;
+            self.show_signs()?;
+            self.after()
+        }
+
+        /// Whether a passphrase is asked for because the screen is locked.
+        #[cfg(any(test, protected_desktop))]
+        pub fn locked(&self) -> bool {
+            self.helper.asking.as_ref().is_some_and(Asking::locks)
+        }
+
+        /// Whether a machine that hibernated is on the disk and nobody has
+        /// said yet what is to become of it: until then nothing may be
+        /// written there.
+        pub fn comes_back(&self) -> bool {
+            self.helper.back.is_some() || self.helper.asking.as_ref().is_some_and(|asking| asking.purpose() == Purpose::Resume)
+        }
+
+        /// What was decided about it: true if it is to come back.
+        #[cfg(any(test, protected_desktop))]
+        pub fn decided(&self) -> Option<bool> {
+            self.helper.back
+        }
+
+        /// It is gone, or could not come back: this desktop is the one.
+        #[cfg(any(test, protected_desktop))]
+        pub fn go_on_alone(&mut self) -> Result<(), DeskError> {
+            let left = self.helper.back.take() == Some(false);
+            self.unlock()?;
+            self.put_windows()?;
+            // Who started without that session has said no passphrase.
+            if left {
+                self.meet()?;
+            }
+            self.after()
+        }
+
+        /// Why a passphrase is asked for, if one is.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn asks_for(&self) -> Option<Purpose> {
+            self.helper.asking.as_ref().map(Asking::purpose)
+        }
+
+        /// The passphrase to be tried, if one is.
+        pub fn to_try(&self) -> Option<Work<'_>> {
+            self.helper.asking.as_ref().and_then(Asking::work)
+        }
+
+        /// It could not be tried.
+        pub fn not_tried(&mut self, why: &'static str) -> Result<(), DeskError> {
+            if let Some(asking) = &mut self.helper.asking {
+                asking.failed(why);
+                self.desktop.damage_all();
+            }
+            self.after()
+        }
+
+        /// What came of trying it.
+        #[inline(never)]
+        pub fn tried(&mut self, made: Record) -> Result<Tried, DeskError> {
+            let now = self.now * TICK_MS / 1000;
+            let Some(asking) = &mut self.helper.asking else { return Ok(Tried::Wrong) };
+            let (purpose, tried) = (asking.purpose(), asking.answer(made, now));
+            self.desktop.damage_all();
+            match tried {
+                Tried::Wrong | Tried::Next | Tried::Spare => {}
+                // What is on the screen stays until that machine is back.
+                Tried::Open if purpose == Purpose::Resume => self.helper.back = Some(true),
+                Tried::Open => self.unlock()?,
+                Tried::Keep(_) | Tried::Remove => {
+                    let spare = self.setup.vault.is_some_and(|record| record.spare);
+                    self.setup.vault = if let Tried::Keep(record) = tried { Some(record) } else { None };
+                    self.unlock()?;
+                    self.store_settings()?;
+                    self.hint(if self.setup.vault.is_none() { b"There is no passphrase any more" } else if spare { b"The passphrase is set, and the old recovery key is void: `vault recovery` makes one" } else { b"The passphrase is set: Wolf+L locks" })?;
+                }
+            }
+            self.after()?;
+            Ok(tried)
+        }
+
+        /// The recovery key that was asked for is on the disk: it is shown
+        /// now and never again.
+        #[cfg(any(test, wolfos_desktop))]
+        #[inline(never)]
+        pub fn show_spare(&mut self, spare: &wolfos_model::recovery_key::Spare) -> Result<(), DeskError> {
+            if let Some(asking) = &mut self.helper.asking {
+                asking.show(spare);
+            }
+            if let Some(record) = &mut self.setup.vault {
+                record.spare = true;
+            }
+            self.store_settings()?;
+            self.desktop.damage_all();
+            self.after()
+        }
+
+        fn asking_key(&mut self, usage: u16, down: bool) -> Result<(), DeskError> {
+            let first = self.helper.letters.key(usage, down);
+            let second = self.helper.letters.pending();
+            if usage == SPACE && self.gui && down {
+                self.swap_layouts()?;
+                return Ok(self.desktop.damage_all());
+            }
+            #[cfg(any(test, wolfos_desktop))]
+            if down && matches!(usage, UP | DOWN | ESCAPE) && self.at_door() && self.files.people.several() {
+                let people = &self.files.people;
+                let next = match usage {
+                    // Who should choose a passphrase does not come in without.
+                    ESCAPE => (self.setup.vault.is_none() && self.helper.asking.as_ref().is_some_and(|asking| asking.stage() == vault::Stage::New && asking.count() == 0)).then_some(0),
+                    _ => Some(people.beside(people.now(), usage == UP)),
+                };
+                if let Some(next) = next {
+                    if next != people.now() && !self.helper.asking.as_ref().is_some_and(Asking::busy) {
+                        self.have(next);
+                    }
+                    return Ok(());
+                }
+            }
+            let now = self.now * TICK_MS / 1000;
+            let door = self.setup.vault.is_none() && self.at_door();
+            let Some(asking) = &mut self.helper.asking else { return Ok(()) };
+            let event = match usage {
+                _ if !down => vault::Event::None,
+                ENTER | launcher::KEYPAD_ENTER => asking.enter(now),
+                ESCAPE => asking.escape(),
+                BACKSPACE => asking.back(),
+                // A shortcut of the desktop, and it does nothing here.
+                _ if self.gui => vault::Event::None,
+                _ => {
+                    let mut event = vault::Event::None;
+                    for (key, mods) in first.into_iter().chain(second) {
+                        let typed = encode(key, mods, false);
+                        if let Ok(text) = core::str::from_utf8(typed.as_bytes())
+                            && asking.write(text) != vault::Event::None
+                        {
+                            event = vault::Event::Changed;
+                        }
+                    }
+                    event
+                }
+            };
+            match event {
+                vault::Event::Left if self.comes_back() => self.helper.back = Some(false),
+                // From the beginning: nobody comes in without one.
+                vault::Event::Left if door => return self.ask(Purpose::Set(false), None),
+                vault::Event::Left => self.unlock()?,
+                vault::Event::Changed => self.desktop.damage_all(),
+                vault::Event::None => {}
+            }
+            Ok(())
+        }
+
+        fn on_board(&self, (x, y): (i32, i32)) -> bool {
+            self.helper.boarded && self.desktop.bounds(BOARD_ID).is_ok_and(|(left, top, width, height)| {
+                x >= left && y >= top && x < left + width as i32 && y < top + height as i32
+            })
+        }
+
+        /// Only the keyboard on the screen takes a press.
+        fn asking_press(&mut self, buttons: u8, held: &mut u8, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            let changed = *held ^ buttons;
+            *held = buttons;
+            if changed & 1 != 0 {
+                let at = self.router.pointer();
+                if buttons & 1 == 0 {
+                    if self.helper.board.release() { self.show_board(true)? }
+                } else if self.on_board(at) {
+                    let (left, top, width, height) = self.desktop.bounds(BOARD_ID)?;
+                    if let Some(key) = screen_keys::at((at.0 - left, at.1 - top), width, height) {
+                        self.helper.board.press(key);
+                    }
+                    self.board_changed()?;
+                    self.show_board(true)?;
+                }
+            }
+            self.after()?;
+            self.compose(screen)
+        }
+
+        /// Have the pause count down on the screen.
+        fn count_down(&mut self) -> bool {
+            let now = self.now * TICK_MS / 1000;
+            let left = self.helper.asking.as_ref().map_or(0, |asking| asking.pause(now));
+            let changed = left != self.helper.asked;
+            if changed {
+                self.helper.asked = left;
+                self.desktop.damage_all();
+            }
+            changed
+        }
+
+        #[inline(never)]
+        fn paint_asking(&self, asking: &Asking, painter: &mut Painter<'_, '_>) {
+            let theme = self.theme();
+            painter.clear(taskbar::ground(theme).0);
+            let board = if self.helper.boarded { self.desktop.bounds(BOARD_ID).ok() } else { None };
+            if let Some(area) = self.outputs.area(self.main) {
+                let time = self.minute.and_then(|minute| Civil::at(minute * 60)).map(|now| {
+                    let mut text = [0; 16];
+                    now.text(&mut text);
+                    text
+                });
+                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, layout: self.layout.name(), caps: self.caps, language: self.setup.words, theme, person: self.person(), others: self.at_door() };
+                let high = area.h - board.map_or(0, |board| board.3.min(area.h));
+                lock_screen::paint(painter, (area.x, area.y), (area.w, high), &shown);
+            }
+            if let Some((x, y, width, height)) = board
+                && painter.covers(x, y, width, height) != Covers::Nothing
+            {
+                painter.enter(x, y, width, height);
+                self.paint_board((x, y), (width, height), painter);
+            }
+        }
+
+        /// Whose passphrase is asked for, on a machine that is not one person's
+        /// alone.
+        fn person(&self) -> Option<&str> {
+            #[cfg(any(test, wolfos_desktop))]
+            if self.files.people.several() && !self.comes_back() {
+                return Some(self.files.people.name(self.files.people.now()));
+            }
+            None
+        }
+
+        /// The screen reader says what is asked and what came of it, never
+        /// what is typed.
+        #[inline(never)]
+        fn voice_asking(&mut self) {
+            let Some(asking) = self.helper.asking.as_ref().filter(|_| self.setup.ease.reader) else { return };
+            // The recovery key is for who sits there, and heard or not at all.
+            let (title, line) = (lock_screen::title(asking), asking.key().unwrap_or_else(|| lock_screen::hint(asking)));
+            let language = self.setup.ease.language;
+            let mut heading = Line::<192>::new();
+            if let Some(person) = self.person() {
+                heading.put(person.as_bytes());
+                heading.put(b", ");
+            }
+            heading.put(words::own(title, language).as_bytes());
+            if self.person().is_some() && self.at_door() {
+                heading.put(b". ");
+                heading.put(words::own(lock_screen::OTHERS, language).as_bytes());
+            }
+            self.helper.narrator.look(Place {
+                window: ASKING, title: core::str::from_utf8(heading.as_bytes()).unwrap_or(""), role: "password", kind: Kind::List,
+                row: line.len() << 8 | usize::from(asking.busy()), col: 0, line: words::own(line, self.setup.ease.language), under: "",
+            });
+            self.voice();
         }
 
         /// Whether WolfFiles, an editor or a program takes text now: the
@@ -4559,6 +5074,7 @@ pub mod desk {
             self.files_window.keymap().set_layout(keys);
             self.editor_window.keymap().set_layout(keys);
             self.program_keys.set_layout(keys);
+            self.helper.letters.set_layout(keys);
             self.show_status()?;
             self.show_settings()
         }
@@ -4573,6 +5089,10 @@ pub mod desk {
             self.files_window.keymap().set_caps_lock(on);
             self.editor_window.keymap().set_caps_lock(on);
             self.program_keys.set_caps_lock(on);
+            self.helper.letters.set_caps_lock(on);
+            if self.helper.asking.is_some() {
+                self.desktop.damage_all();
+            }
         }
 
         /// Alt-Tab: focus and raise the shown application after the
@@ -4645,7 +5165,8 @@ pub mod desk {
                 Some(id) => id == TERMINAL_ID || id == EDITOR_ID || program(id).is_some(),
                 None => false,
             };
-            if writes && self.drag.is_none() && self.desktop.hit(x, y) == self.focused() {
+            let writes = writes && self.drag.is_none() && self.desktop.hit(x, y) == self.focused();
+            if writes || self.helper.asking.is_some() && !self.on_board((x, y)) {
                 self.helper.board.touched(self.now);
                 self.board_changed()?;
             }
@@ -5127,12 +5648,16 @@ pub mod desk {
             }
             let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
             let Helper { notices, panel, .. } = &mut *self.helper;
-            let mut out = |bytes: &[u8]| panel.term.feed(bytes);
-            out(b"\x1b[?25l\x1b[H\x1b[2J \x1b[1mQuick settings\x1b[m\r\n");
+            let own = self.setup.words;
+            let mut out = |bytes: &[u8]| words::say(bytes, own, &mut |part| panel.term.feed(part));
+            out(b"\x1b[?25l\x1b[H\x1b[2J \x1b[1m");
+            out(b"Quick settings");
+            out(b"\x1b[m\r\n");
             for n in 0..wolf_settings::QUICK.len() {
                 self.settings.quick(n, notices.setting() == Some(n), names, self.speed, self.audio, self.setup, screens, &mut out);
             }
-            out(b" \x1b[1mNotices\x1b[m");
+            out(b" \x1b[1mNotices");
+            out(b"\x1b[m");
             if notices.list().is_empty() {
                 out(b"\r\n   There are none");
             } else {
@@ -5140,11 +5665,13 @@ pub mod desk {
                 line.put(b"  ");
                 line.number(notices.list().len() as u64);
                 if notices.unseen() > 0 {
-                    line.put(b", new: ");
+                    line.say(b", new: ", own);
                     line.number(notices.unseen() as u64);
                 }
                 out(line.as_bytes());
-                out(if notices.clearing() { b"\r\n \x1b[7m> Clear all \x1b[m" } else { b"\r\n   Clear all" });
+                out(if notices.clearing() { b"\r\n \x1b[7m> " } else { b"\r\n   " });
+                out(b"Clear all");
+                out(b" \x1b[m");
             }
             let first = notices.first(PANEL_NOTICES);
             for (n, notice) in notices.list().iter().enumerate().skip(first).take(PANEL_NOTICES) {
@@ -5250,6 +5777,7 @@ pub mod desk {
                     self.launch_program(n)?;
                     (None, Action::None)
                 }
+                Entry::SignOut => (Some("signout"), self.leave(Action::SignOut, false)?),
                 Entry::Restart => (Some("reboot"), self.leave(Action::Reboot, false)?),
                 Entry::PowerOff => (Some("poweroff"), self.leave(Action::Poweroff, false)?),
             })
@@ -5533,6 +6061,11 @@ pub mod desk {
         /// After any input: frames follow their windows and show the
         /// focus, and the taskbar shows every application's state.
         fn after(&mut self) -> Result<(), DeskError> {
+            if self.helper.asking.is_some() {
+                self.show_board(false)?;
+                self.voice_asking();
+                return self.aim();
+            }
             // Text belongs to the window it was written in.
             if self.input.target.is_some() && self.input.target != self.writes_to() {
                 self.end_input()?;
@@ -5564,7 +6097,7 @@ pub mod desk {
 
         /// A word of the screen reader's own, in its language.
         fn own(&self, word: &'static str) -> &'static [u8] {
-            narrator::own(word, self.setup.ease.language).as_bytes()
+            words::own(word, self.setup.ease.language).as_bytes()
         }
 
         /// The screen reader is to say this too.
@@ -6052,6 +6585,7 @@ pub mod desk {
                     speaker.paused = !speaker.paused && speaker.speaking();
                 }
                 TAB => self.toggle_view()?,
+                L => self.lock_or_say()?,
                 N => self.toggle_panel()?,
                 T => {
                     self.close_view(true)?;
@@ -6397,6 +6931,9 @@ pub mod desk {
         /// Show what moves by itself where it is at `now`.
         #[inline(never)]
         pub fn step_motion(&mut self, now: u64, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            if self.count_down() {
+                return self.compose(screen);
+            }
             let Some(glide) = self.helper.glide.as_mut() else { return Ok(None) };
             match glide.step(now) {
                 Step::Rest => return Ok(None),
@@ -6629,6 +7166,11 @@ pub mod desk {
         ) -> Result<Option<Rect>, DeskError> {
             if let Some(event) = event {
                 self.helper.typed = false;
+                if self.helper.asking.is_some() {
+                    // It moves over windows nobody sees.
+                    self.router.handle(&mut self.desktop, event)?;
+                    return self.asking_press(buttons, held, screen);
+                }
                 let moved = self.router.handle(&mut self.desktop, event)?;
                 if let Some(Delivery::Pointer { id, x, y, buttons }) = moved {
                     match program(id) {
@@ -6644,6 +7186,9 @@ pub mod desk {
                     Some(drag) => self.drag_move(drag)?,
                     None => self.hover()?,
                 }
+            }
+            if self.helper.asking.is_some() {
+                return self.asking_press(buttons, held, screen);
             }
             let changed = *held ^ buttons;
             let mut pressed = false;
@@ -6701,7 +7246,7 @@ pub mod desk {
         /// windows go on as with the arrow keys, and a program is told. What
         /// changed is shown with the pointer movement that comes with it.
         pub fn wheel(&mut self, dy: i32) -> Result<(), DeskError> {
-            if self.trying.is_some() || self.drag.is_some() {
+            if self.trying.is_some() || self.drag.is_some() || self.helper.asking.is_some() {
                 return Ok(());
             }
             let Some(Delivery::Wheel { id, x, y, dy }) = self.router.handle(&mut self.desktop, Event::Wheel { dy })? else {
@@ -7072,7 +7617,7 @@ pub mod desk {
                 Theme::Light => 1,
                 Theme::Strong => 2,
             };
-            let look = (theme | u16::from(ease.calm) << 2, self.text_size());
+            let look = (theme | u16::from(ease.calm) << 2 | (self.setup.words as u16) << 3, self.text_size());
             for slot in 0..app_windows::SLOTS {
                 let plain = (0, 100);
                 if self.windows.owner(slot).is_none() {
@@ -7268,10 +7813,12 @@ pub mod desk {
         }
 
         fn show_status(&mut self) -> Result<(), DeskError> {
+            let own = self.setup.words;
             let facts = self.facts;
             let facts = &facts;
             let mut line = Line::<256>::new();
-            line.put(b"\x1b[?25l\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
+            line.put(b"\x1b[?25l\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m");
+            line.say(b"  layout ", own);
             line.put(self.layout.code().as_bytes());
             let (waiting, locked) = self.sticky.held();
             for (bit, name) in [&b"Ctrl"[..], b"Shift", b"Alt", b"", b"Ctrl", b"Shift", b"AltGr"].into_iter().enumerate() {
@@ -7281,11 +7828,11 @@ pub mod desk {
                     line.put(if locked & 1 << bit != 0 { b" locked]" } else { b"]" });
                 }
             }
-            line.put(b"  cpus ");
+            line.say(b"  cpus ", own);
             line.number(facts.cpus as u64);
-            line.put(b"  free ");
+            line.say(b"  free ", own);
             line.number(free_mib(facts));
-            line.put(b" MiB  display ");
+            line.say(b" MiB  display ", own);
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
@@ -7297,19 +7844,20 @@ pub mod desk {
                 line.put(&text[11..]);
             }
             if let Some((percent, flow)) = self.charge {
-                line.put(b"  battery ");
+                line.say(b"  battery ", own);
                 line.number(percent.into());
-                line.put(if flow == Flow::Charging { b"% charging" } else { b"%" });
+                line.say(if flow == Flow::Charging { b"% charging" } else { b"%" }, own);
             }
             if let Some(pid) = self.watching {
-                line.put(b"  \x1b[7m camera: PID ");
+                line.put(b"  \x1b[7m ");
+                line.say(b"camera: PID ", own);
                 line.number(pid);
                 line.put(b" \x1b[m");
             }
             // Only somebody who uses more than one reads of them.
             let now = self.space_now();
             if now > 0 || APPS.into_iter().any(|app| self.state(app) == State::Away) {
-                line.put(b"  desktop ");
+                line.say(b"  desktop ", own);
                 line.number(u64::from(now) + 1);
             }
             let trying = self.trying().map(|(screen, size)| {
@@ -7323,22 +7871,27 @@ pub mod desk {
                 _ if let Some((screen, size, left)) = trying => {
                     let mut text = [0u8; 11];
                     if self.trying.as_ref().is_some_and(|trying| trying.sized) {
-                        line.put(b"\r\n\x1b[2K \x1b[7m Screen ");
+                        line.say(b"\r\n\x1b[2K \x1b[7m Screen ", own);
                         line.number(screen as u64 + 1);
                         line.put(b" \x1b[m ");
                         line.put(screen_modes::text(size, &mut text));
                     } else {
-                        line.put(b"\r\n\x1b[2K \x1b[7m Screens \x1b[m as asked");
+                        line.put(b"\r\n\x1b[2K \x1b[7m ");
+                        line.say(b"Screens", own);
+                        line.put(b" \x1b[m ");
+                        line.say(b"as asked", own);
                     }
-                    line.put(b": Enter keeps it, Esc goes back. Back by itself in ");
+                    line.say(b": Enter keeps it, Esc goes back. Back by itself in ", own);
                     line.number(left);
                     line.put(b" s");
                 }
                 Some((notice, _)) => {
-                    line.put(b"\r\n\x1b[2K \x1b[7m Notice \x1b[m ");
+                    line.put(b"\r\n\x1b[2K \x1b[7m ");
+                    line.say(b"Notice", own);
+                    line.put(b" \x1b[m ");
                     line.put(notice.as_bytes());
                 }
-                None => line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher"),
+                None => line.say(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher", own),
             }
             self.status.write(&mut self.desktop, line.as_bytes())?;
             // Its text is not at the window's corner, where `write` takes it
@@ -7350,6 +7903,7 @@ pub mod desk {
         /// WolfMonitor: the machine at a glance, refreshed after commands;
         /// its processors, or where each program runs, on its other pages.
         fn show_monitor(&mut self) -> Result<(), DeskError> {
+            let own = self.setup.words;
             match self.monitor_page {
                 1 => return self.show_processors(),
                 2 => return self.show_placement(),
@@ -7360,7 +7914,7 @@ pub mod desk {
             let facts = self.facts;
             let facts = &facts;
             let mut text = Line::<768>::new();
-            text.put(b"\x1b[?25l\x1b[H\x1b[2J CPUs          ");
+            text.say(b"\x1b[?25l\x1b[H\x1b[2J CPUs          ", own);
             text.number(facts.cpus as u64);
             // Each processor's share of the last sample running programs
             // (ADR-0360), boot processor first: "2  40/100%". More than four
@@ -7369,9 +7923,9 @@ pub mod desk {
             let count = shown.clone().count();
             if count > 4 {
                 let sum: u64 = shown.clone().map(|p| u64::from(*p)).sum();
-                text.put(b"  avg ");
+                text.say(b"  avg ", own);
                 text.number(sum / count as u64);
-                text.put(b"% max ");
+                text.say(b"% max ", own);
                 text.number(u64::from(shown.max().copied().unwrap_or(0)));
                 text.put(b"%");
             } else {
@@ -7385,53 +7939,59 @@ pub mod desk {
                     text.put(b"%");
                 }
             }
-            text.put(b"\r\n Memory free   ");
+            text.say(b"\r\n Memory free   ", own);
             text.number(free_mib(facts));
-            text.put(b" of ");
+            text.say(b" of ", own);
             text.number(facts.total_frames as u64 / 256);
-            text.put(b" MiB\r\n PCI devices   ");
+            text.put(b" MiB");
+            text.say(b"\r\n PCI devices   ", own);
             text.number(facts.pci_devices as u64);
-            text.put(b"\r\n Display, net  ");
+            text.say(b"\r\n Display, net  ", own);
             text.number(facts.pci_displays as u64);
             text.put(b", ");
             text.number(facts.pci_networks as u64);
-            text.put(b"\r\n Storage       ");
+            text.say(b"\r\n Storage       ", own);
             text.number(facts.pci_storage as u64);
-            text.put(b"\r\n Screen        ");
+            text.say(b"\r\n Screen        ", own);
             text.number(facts.width);
             text.put(b"x");
             text.number(facts.height);
-            text.put(b"\r\n Commands run  ");
+            text.say(b"\r\n Commands run  ", own);
             text.number(self.commands);
-            text.put(b"\r\n Power         ");
-            text.put(if facts.power_plan { b"ACPI S5" } else { b"none" });
+            text.say(b"\r\n Power         ", own);
+            text.say(if facts.power_plan { b"ACPI S5" } else { b"none" }, own);
             // Live: what the desktop itself is using.
-            text.put(b"\r\n Key, mouse IRQ ");
+            text.say(b"\r\n Key, mouse IRQ ", own);
             text.number(self.irqs.0 as u64);
             text.put(b", ");
             text.number(self.irqs.1 as u64);
-            text.put(b"\r\n WolfFS (RAM)  ");
+            text.say(b"\r\n WolfFS (RAM)  ", own);
             match self.files.summary() {
                 Some((generation, files, free)) => {
                     let total = self.files.capacity_kib();
                     let free = free * wolf_files::BLOCK as u64 / 1024;
                     text.number(total.saturating_sub(free));
-                    text.put(b" of ");
+                    text.say(b" of ", own);
                     text.number(total);
-                    text.put(b" KiB\r\n Files, gen    ");
+                    text.put(b" KiB");
+                    text.say(b"\r\n Files, gen    ", own);
                     text.number(files as u64);
                     text.put(b", ");
                     text.number(generation);
                 }
-                None => text.put(b"none\r\n Files, gen    -"),
+                None => {
+                    text.say(b"none", own);
+                    text.say(b"\r\n Files, gen    ", own);
+                    text.put(b"-");
+                }
             }
-            text.put(b"\r\n Apps open     ");
+            text.say(b"\r\n Apps open     ", own);
             // The desktop's own applications; program windows show as
             // their processes below.
-            let own = APPS.iter().filter(|&&app| program(app).is_none());
-            text.number(own.clone().filter(|&&app| self.running[slot(app)]).count() as u64);
-            text.put(b" of ");
-            text.number(own.count() as u64);
+            let mine = APPS.iter().filter(|&&app| program(app).is_none());
+            text.number(mine.clone().filter(|&&app| self.running[slot(app)]).count() as u64);
+            text.say(b" of ", own);
+            text.number(mine.count() as u64);
             // Ring 3 processes (ADR-0341): Up/Down select, Delete ends.
             let mut rows = [None; MONITOR_PROCS];
             let mut live = 0;
@@ -7444,11 +8004,11 @@ pub mod desk {
                 });
             }
             self.selected = self.selected.min(live.min(MONITOR_PROCS).saturating_sub(1));
-            text.put(b"\r\n Processes     ");
+            text.say(b"\r\n Processes     ", own);
             text.number(live as u64);
-            text.put(b" live, ");
+            text.say(b" live, ", own);
             text.number(self.ended);
-            text.put(b" ended");
+            text.say(b" ended", own);
             for (row, info) in rows.iter().enumerate() {
                 text.put(b"\r\n");
                 let Some(info) = info else { continue };
@@ -7459,18 +8019,18 @@ pub mod desk {
                 for _ in info.name.as_str().len()..7 {
                     text.put(b" ");
                 }
-                text.put(match info.state {
+                text.say(match info.state {
                     ProcState::Ready => b"ready    ",
                     ProcState::Sleeping => b"sleeping ",
                     ProcState::Ended(_) => b"ended    ",
-                });
+                }, own);
                 // CPU share since the last sample, then memory in use.
                 let percent = self.cpu.percent(info.pid);
                 text.put(&b"  "[..usize::from(percent < 10) + usize::from(percent < 100)]);
                 text.number(u64::from(percent));
                 text.put(b"%  ");
                 text.number(info.frames as u64 * 4);
-                text.put(b" KiB");
+                text.say(b" KiB", own);
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -7480,18 +8040,20 @@ pub mod desk {
         /// queue, busy and waiting share, two to a row past eight; what
         /// moved and how the TLB and the FPU state are kept.
         fn show_processors(&mut self) -> Result<(), DeskError> {
+            let own = self.setup.words;
             let mut text = Line::<1024>::new();
             let report = self.procs.as_deref_mut().and_then(|p| p.smp());
             let Some(report) = report else {
-                text.put(b"\x1b[?25l\x1b[H\x1b[2J Processors (Left, Right)\r\n no processor report");
+                text.say(b"\x1b[?25l\x1b[H\x1b[2J Processors (Left, Right)", own);
+                text.say(b"\r\n no processor report", own);
                 self.monitor.write(&mut self.desktop, text.as_bytes())?;
                 return Ok(());
             };
             let present = report.cores.iter().filter(|c| c.state != CoreState::Absent).count();
             let faults = report.cores.iter().filter(|c| c.state == CoreState::Quarantined).count();
-            text.put(b"\x1b[?25l\x1b[H\x1b[2J Processors ");
+            text.say(b"\x1b[?25l\x1b[H\x1b[2J Processors ", own);
             text.number(present as u64);
-            text.put(b", faults ");
+            text.say(b", faults ", own);
             text.number(faults as u64);
             // Past eight, two to a row, without the waiting share.
             let wide = present > 8;
@@ -7529,9 +8091,9 @@ pub mod desk {
                     }
                 }
             }
-            text.put(b"\r\n Moves ");
+            text.say(b"\r\n Moves ", own);
             text.number(report.moves);
-            text.put(b", recalls ");
+            text.say(b", recalls ", own);
             text.number(report.recalls);
             text.put(b"\r\n TLB rounds ");
             text.number(report.rounds);
@@ -7540,9 +8102,9 @@ pub mod desk {
             text.put(b" acks)\r\n TLB ");
             text.put(report.tlb.as_bytes());
             if report.warm + report.cold > 0 {
-                text.put(b" kept ");
+                text.say(b" kept ", own);
                 text.number(report.warm);
-                text.put(b", dropped ");
+                text.say(b", dropped ", own);
                 text.number(report.cold);
             }
             text.put(b"\r\n FPU ");
@@ -7554,8 +8116,10 @@ pub mod desk {
         /// WolfMonitor's third page (ADR-0366): each live program's CPU,
         /// the CPUs it may run on, how often it moved and its CPU share.
         fn show_placement(&mut self) -> Result<(), DeskError> {
+            let own = self.setup.words;
             let mut text = Line::<1024>::new();
-            text.put(b"\x1b[?25l\x1b[H\x1b[2J Programs on CPUs\r\n PID NAME    CPU MASK   MOVES USE");
+            text.say(b"\x1b[?25l\x1b[H\x1b[2J Programs on CPUs", own);
+            text.say(b"\r\n PID NAME    CPU MASK   MOVES USE", own);
             let mut rows = [None; 15];
             let mut live = 0;
             if let Some(procs) = self.procs.as_deref_mut() {
@@ -7588,7 +8152,7 @@ pub mod desk {
                 text.put(b"%");
             }
             if live == 0 {
-                text.put(b"\r\n no programs running");
+                text.say(b"\r\n no programs running", own);
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -7662,6 +8226,7 @@ pub mod desk {
         /// All there is to know of one device, and what can be done with it.
         #[inline(never)]
         fn show_device(&mut self, at: DevicePlace) -> Result<(), DeskError> {
+            let own = self.setup.words;
             let mut text = Line::<1024>::new();
             text.put(b"\x1b[?25l\x1b[H\x1b[2J ");
             let mut there = false;
@@ -7694,16 +8259,17 @@ pub mod desk {
                 }
             }
             if !there {
-                text.put(b"It is no longer there.");
+                text.say(b"It is no longer there.", own);
             }
             if !self.device_said.is_empty() {
                 let _ = core::fmt::write(&mut text, format_args!("\r\n\r\n {:.32}", self.device_said));
             }
             text.put(b"\r\n");
             if there {
-                text.put(b"\r\n S  let go, to take it out\r\n R  reset");
+                text.say(b"\r\n S  let go, to take it out", own);
+                text.say(b"\r\n R  reset", own);
             }
-            text.put(b"\r\n Esc  the list");
+            text.say(b"\r\n Esc  the list", own);
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
         }
@@ -7711,8 +8277,9 @@ pub mod desk {
         /// What went wrong with devices, the newest first.
         #[inline(never)]
         fn show_troubles(&mut self) -> Result<(), DeskError> {
+            let own = self.setup.words;
             let mut text = Line::<1024>::new();
-            text.put(b"\x1b[?25l\x1b[H\x1b[2J Device errors, the newest last");
+            text.say(b"\x1b[?25l\x1b[H\x1b[2J Device errors, the newest last", own);
             // Two rows each; the first of them give way to later ones.
             const SHOWN: usize = (MONITOR_ROWS - 3) / 2;
             let (mut lines, mut count) = ([None; SHOWN], 0);
@@ -7731,9 +8298,9 @@ pub mod desk {
                 let _ = core::fmt::write(&mut text, format_args!("\r\n   {:.30}", Spaced(why)));
             }
             if count == 0 {
-                text.put(b"\r\n No device had trouble.");
+                text.say(b"\r\n No device had trouble.", own);
             }
-            text.put(b"\r\n Esc  the list");
+            text.say(b"\r\n Esc  the list", own);
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
         }
@@ -7819,6 +8386,10 @@ pub mod desk {
         /// Write the layout and pointer speed in use to WolfFS, in one
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
+            // Another machine waits on the disk: one change, and it is lost.
+            if self.comes_back() {
+                return Ok(());
+            }
             let mut text = [0u8; wolf_settings::FILE_BYTES];
             let n = wolf_settings::store((self.layout, self.other), self.speed, self.audio, self.setup, self.zone, self.chosen, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
@@ -8011,7 +8582,7 @@ pub mod desk {
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
             window.term.feed(b"\r\n");
-            window.term.feed(wolf_settings::stored_note(self.stored, self.stored_network, self.progress.waits()));
+            words::say(wolf_settings::stored_note(self.stored, self.stored_network, self.progress.waits()), self.setup.words, &mut |part| window.term.feed(part));
             self.settings_window.redraw(&mut self.desktop)?;
             self.show_panel()
         }
@@ -8168,6 +8739,11 @@ pub mod desk {
             self.len += take;
         }
 
+        /// Words of the desktop's own, in its language (ADR-0533).
+        fn say(&mut self, text: &[u8], language: Language) {
+            words::say(text, language, &mut |part| self.put(part));
+        }
+
         /// The text, up to where it is no longer whole characters.
         fn as_str(&self) -> &str {
             match core::str::from_utf8(self.as_bytes()) {
@@ -8222,6 +8798,7 @@ pub mod desk {
 
         fn facts() -> Facts {
             Facts {
+                tpm: false,
                 sound: false,
                 cpus: 2,
                 width: 1024,
@@ -9032,6 +9609,13 @@ pub mod desk {
             assert!(events(&mut desk, 6, first).contains(&Event::look(2 | 4, 100)));
             look(&mut desk, Ease::PLAIN, 100);
             assert!(events(&mut desk, 7, second).ends_with(&[Event::look(0, 100)]));
+            // And of the language it is to write.
+            desk.change_setup(Setup { words: Language::Turkish, ..desk.setup }).unwrap();
+            desk.after().unwrap();
+            assert!(events(&mut desk, 7, second).ends_with(&[Event::look(8, 100)]));
+            desk.change_setup(Setup { words: Language::English, ..desk.setup }).unwrap();
+            desk.after().unwrap();
+            assert!(events(&mut desk, 7, second).ends_with(&[Event::look(0, 100)]));
             // One notice at a time, under the window's title.
             desk.tell_ticks(2000);
             assert_eq!(desk.program_notice(7, first, "x"), Err(ProgramError::Window(app_windows::Fail::Handle)));
@@ -9045,6 +9629,36 @@ pub mod desk {
             assert_eq!(desk.program_notice(6, again, "again"), Err(ProgramError::Later));
             desk.tell_ticks(2500);
             desk.program_notice(6, again, "again").unwrap();
+        }
+
+        #[test]
+        fn the_desktop_writes_the_language_chosen_everywhere_at_once() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for id in [MONITOR_ID, SETTINGS_ID, FILES_ID, EDITOR_ID] {
+                desk.launch(id).unwrap();
+            }
+            desk.notify(b"The screens stand as before again").unwrap();
+            let all = |desk: &mut Desk<'_>| {
+                desk.show_launcher().unwrap();
+                macro_rules! text { ($window:ident) => { (0..desk.$window.grid().1).map(|n| latin5(&desk.$window.term.row_text(n)) + "\n").collect::<String>() } }
+                [text!(status), text!(monitor), text!(settings_window), text!(files_window), text!(editor_window), text!(launcher_window)]
+            };
+            let english = all(&mut desk);
+            desk.change_setup(Setup { words: Language::Turkish, ..desk.setup }).unwrap();
+            let turkish = all(&mut desk);
+            for (part, (words, english)) in turkish.iter().zip(["klavye", "Boş bellek", "Klavye düzeni", "dosya", "(dosya yok)", "Yeniden başlat"].into_iter().zip(&english)) {
+                assert!(part.contains(words) && !english.contains(words), "{words}: {part}");
+            }
+            assert!(!turkish.concat().contains("ended") && turkish[1].contains("bitti"), "{}", turkish[1]);
+            // Kept, and back again the same way.
+            desk.change_setup(Setup { words: Language::English, ..desk.setup }).unwrap();
+            let again = all(&mut desk);
+            assert_eq!((again[2].replace("Saved to", "Kept in"), &again[5]), (english[2].clone(), &english[5]));
+            for (part, words) in again.iter().zip(["klavye", "Boş bellek", "Klavye düzeni", "dosya", "(dosya yok)", "Yeniden başlat"]) {
+                assert!(!part.contains(words), "{words}: {part}");
+            }
         }
 
         #[test]
@@ -10089,7 +10703,7 @@ pub mod desk {
             assert_eq!(caption(&desk), "gizli");
             say(&mut desk, b"wordfsh\r", &mut b.screen);
             assert!(!caption(&desk).contains("swordf") && caption(&desk).contains("gizli"), "{}", caption(&desk));
-            assert!(read(&mut desk, "settings.conf").ends_with(b"voicespeed=300\nvoicevolume=040\nvoice=tr\n"));
+            assert!(read(&mut desk, "settings.conf").ends_with(b"voicespeed=300\nvoicevolume=040\nvoice=tr\nlanguage=en\n"));
             chord(&mut desk, &[GUI], 0x20, &mut b.screen);
             chord(&mut desk, &[GUI], 0x1e, &mut b.screen);
             say(&mut desk, b"access reader off\r", &mut b.screen);
@@ -12217,6 +12831,305 @@ pub mod desk {
             assert!(desk.helper.panel_from.is_none() && desk.launcher_open());
             press(&mut desk, ESCAPE, &mut b.screen);
             assert!(desk.focused().and_then(app_of).is_some());
+        }
+
+        /// What there is for the passphrase whose public key is all `n`.
+        fn record(n: u8) -> Record {
+            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32], chip: false, spare: false }
+        }
+
+        /// Press Enter, and have what was typed give the key `n`.
+        fn answer(desk: &mut Desk<'_>, typed: &str, n: u8, screen: &mut dyn Output) -> Tried {
+            press(desk, ENTER_KEY, screen);
+            assert_eq!(desk.to_try().map(|work| work.phrase.to_vec()), Some(typed.as_bytes().to_vec()));
+            assert_eq!(desk.wakes(), Some(desk.now + 1), "trying goes on at once");
+            let tried = desk.tried(record(n)).unwrap();
+            desk.compose(screen).unwrap();
+            tried
+        }
+
+        #[test]
+        fn a_locked_desktop_shows_and_takes_nothing_but_the_passphrase() {
+            const L_KEY: u16 = 0x0f;
+            let mut seen: Vec<Vec<u32>> = Vec::new();
+            for text in [&b"echo first secret"[..], b"ls"] {
+                let mut b = bufs();
+                let mut desk = open!(1280, 800, b).unwrap();
+                desk.start(facts(), &mut b.screen).unwrap();
+                desk.focus_app(TERMINAL_ID).unwrap();
+                // Without a passphrase there is nothing to lock with.
+                chord(&mut desk, &[LEFT_GUI], L_KEY, &mut b.screen);
+                assert!(!desk.locked() && hint(&desk).contains("vault set"));
+                desk.setup.vault = Some(record(1));
+                say(&mut desk, text, &mut b.screen);
+                let line = row(&desk, 1);
+                chord(&mut desk, &[LEFT_GUI], L_KEY, &mut b.screen);
+                assert!(desk.locked() && !desk.launcher_open());
+                desk.notify(b"a letter from somebody").unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                seen.push(b.screen.clone());
+                // No shortcut, picture or button of the desktop does a thing.
+                for (with, key) in [(0xe2, TAB), (LEFT_GUI, N), (LEFT_GUI, TAB), (0xe2, F4), (0xe0, 0x06)] {
+                    chord(&mut desk, &[with], key, &mut b.screen);
+                }
+                press(&mut desk, LEFT_GUI, &mut b.screen);
+                assert_eq!(press(&mut desk, PRINT_SCREEN, &mut b.screen).action, Action::None);
+                wolf_button(&mut desk, &mut b.screen);
+                assert!(desk.locked() && !desk.launcher_open() && desk.helper.view.is_none() && desk.focused() == Some(TERMINAL_ID));
+                assert!(b.screen == *seen.last().unwrap());
+                say(&mut desk, b"wrong one", &mut b.screen);
+                assert!(b.screen != *seen.last().unwrap());
+                assert_eq!(answer(&mut desk, "wrong one", 2, &mut b.screen), Tried::Wrong);
+                assert!(desk.locked());
+                say(&mut desk, b"right one", &mut b.screen);
+                assert_eq!(answer(&mut desk, "right one", 1, &mut b.screen), Tried::Open);
+                assert!(!desk.locked() && desk.focused() == Some(TERMINAL_ID));
+                // Nothing typed there came here, and here it goes on.
+                assert_eq!(row(&desk, 1), line);
+                say(&mut desk, b"x", &mut b.screen);
+                assert_eq!(row(&desk, 1), line.clone() + "x");
+                let mut whole = vec![0; b.screen.len()];
+                desk.desktop.damage_all();
+                desk.compose(&mut whole).unwrap();
+                assert!(whole == b.screen);
+            }
+            // Whatever was open, the locked screen is the same.
+            assert!(seen[0] == seen[1]);
+        }
+
+        #[test]
+        fn a_passphrase_is_chosen_kept_and_taken_back() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            let stored = |desk: &mut Desk<'_>| {
+                let mut text = [0; wolf_settings::FILE_BYTES];
+                let n = desk.files.read_file(wolf_settings::FILE, &mut text).unwrap_or(0);
+                wolf_settings::load(&text[..n]).setup.and_then(|setup| setup.vault)
+            };
+            say(&mut desk, b"vault set", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.asks_for() == Some(Purpose::Set(false)) && !desk.locked());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.asks_for().is_none() && stored(&mut desk).is_none());
+            say(&mut desk, b"vault set", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"a long one", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.to_try().is_none());
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Keep(record(5)));
+            assert!(desk.asks_for().is_none() && stored(&mut desk) == Some(record(5)));
+            assert_eq!(desk.setup.vault, Some(record(5)));
+            say(&mut desk, b"lock", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.locked());
+            say(&mut desk, b"a long one", &mut b.screen);
+            answer(&mut desk, "a long one", 5, &mut b.screen);
+            // A recovery key is shown until Enter, and kept only as a mark.
+            say(&mut desk, b"vault recovery", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Spare);
+            let before = b.screen.clone();
+            desk.show_spare(&wolfos_model::recovery_key::Spare::new([3; 16])).unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            assert!(b.screen != before && stored(&mut desk) == Some(Record { spare: true, ..record(5) }));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.asks_for() == Some(Purpose::Spare));
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.asks_for().is_none());
+            say(&mut desk, b"vault remove", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"not that", &mut b.screen);
+            assert_eq!(answer(&mut desk, "not that", 6, &mut b.screen), Tried::Wrong);
+            assert_eq!(stored(&mut desk), Some(Record { spare: true, ..record(5) }));
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Remove);
+            assert!(stored(&mut desk).is_none() && desk.setup.vault.is_none());
+        }
+
+        #[test]
+        fn a_desktop_with_a_passphrase_starts_locked() {
+            for patient in [false, true] {
+                let mut b = bufs();
+                let mut desk = open!(800, 600, b).unwrap();
+                let text = format!("layout=us\nspeed=1\nvault=010000010003{}{}\n{}", "01".repeat(16), "01".repeat(32), if patient { "autolock=0\n" } else { "" });
+                desk.files.write_file(wolf_settings::FILE, text.as_bytes()).unwrap();
+                desk.start(facts(), &mut b.screen).unwrap();
+                assert!(desk.locked() != patient);
+            }
+        }
+
+        /// A desktop as the next one is made: with what this one left.
+        fn settings_with(n: u8) -> String {
+            format!("layout=tr-q\nspeed=1\nvault=010000010003{}{}\nautolock=0\n", "01".repeat(16), format!("{n:02x}").repeat(32))
+        }
+
+        #[test]
+        fn at_the_door_of_a_machine_of_several_another_person_can_be_chosen() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.files.write_file(wolf_settings::FILE, settings_with(1).as_bytes()).unwrap();
+            desk.files.add_person("ada").unwrap();
+            desk.files.add_person("bora").unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // Told not to lock by itself, it does all the same here.
+            assert!(desk.locked() && desk.at_door() && desk.person() == Some("Owner"));
+            let first = b.screen.clone();
+            // Three wrong ones, and the pause is not got around by a look at
+            // somebody else.
+            for _ in 0..3 {
+                say(&mut desk, b"wrong one", &mut b.screen);
+                answer(&mut desk, "wrong one", 2, &mut b.screen);
+            }
+            say(&mut desk, b"half", &mut b.screen);
+            press(&mut desk, UP, &mut b.screen);
+            assert_eq!(desk.next(), Some(2));
+            assert_ne!(desk.files.people.tries(0), (0, 0));
+            desk.helper.next = None;
+            press(&mut desk, DOWN, &mut b.screen);
+            assert_eq!(desk.next(), Some(1));
+            desk.helper.next = None;
+            desk.unlock().unwrap();
+            assert_eq!(desk.files.people.tries(0), (0, 0));
+            desk.compose(&mut b.screen).unwrap();
+            assert!(b.screen != first);
+            // Once somebody is in, theirs is the only passphrase that opens.
+            desk.lock().unwrap();
+            for key in [UP, DOWN, ESCAPE] {
+                press(&mut desk, key, &mut b.screen);
+            }
+            assert!(desk.locked() && !desk.at_door() && desk.next().is_none());
+            desk.unlock().unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            for (line, words) in [(&b"people"[..], "Owner, the owner (here)"), (b"vault remove", "not yours alone"), (b"people add ada", "exists"), (b"people remove bora", "in the trash"), (b"people name can", "can, the owner")] {
+                say(&mut desk, line, &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+                let shown = (0..desk.grid().1).map(|y| row(&desk, y)).collect::<String>();
+                assert!(shown.contains(words), "{words}: {shown}");
+            }
+            assert_eq!((desk.files.people.count(), desk.asks_for()), (2, None));
+            say(&mut desk, b"signout", &mut b.screen);
+            assert_eq!(press(&mut desk, ENTER_KEY, &mut b.screen).action, Action::SignOut);
+            desk.sign_out();
+            assert_eq!(desk.next(), Some(0));
+        }
+
+        #[test]
+        fn who_comes_for_the_first_time_chooses_a_passphrase_and_has_their_own_files() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.files.write_file(wolf_settings::FILE, settings_with(1).as_bytes()).unwrap();
+            desk.files.add_person("ada").unwrap();
+            assert_eq!(desk.files.come(1), Ok(1));
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(desk.asks_for() == Some(Purpose::Set(false)) && desk.at_door() && desk.setup.vault.is_none());
+            // There is no way in without one.
+            say(&mut desk, b"a long one", &mut b.screen);
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.asks_for() == Some(Purpose::Set(false)) && desk.next().is_none());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_eq!(desk.next(), Some(0));
+            desk.helper.next = None;
+            say(&mut desk, b"a long one", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Keep(record(5)));
+            assert!(desk.asks_for().is_none() && desk.files.exists(wolf_settings::FILE));
+            // What is the machine's is the owner's to decide.
+            desk.focus_app(TERMINAL_ID).unwrap();
+            for line in [&b"disk format"[..], b"people add bora"] {
+                say(&mut desk, line, &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+                let shown = (0..desk.grid().1).map(|y| row(&desk, y)).collect::<String>();
+                assert!(shown.contains("only_the_owner_may"), "{shown}");
+                say(&mut desk, b"clear", &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+            }
+            // Away for a while, ada alone comes back; and the owner's
+            // passphrase is what it was.
+            desk.left_alone().unwrap();
+            assert!(desk.locked() && !desk.at_door());
+            assert_eq!(desk.files.come(0), Ok(0));
+            assert_eq!(read(&mut desk, wolf_settings::FILE), settings_with(1).as_bytes());
+        }
+
+        #[test]
+        fn while_another_session_waits_on_the_disk_nothing_is_written() {
+            for back in [true, false] {
+                let mut b = bufs();
+                let mut desk = open!(800, 600, b).unwrap();
+                desk.expect(record(1));
+                desk.start(facts(), &mut b.screen).unwrap();
+                let before = desk.files_summary();
+                assert!(desk.comes_back() && desk.locked());
+                chord(&mut desk, &[LEFT_GUI], SPACE, &mut b.screen);
+                desk.close_files();
+                desk.power_off().unwrap();
+                assert_eq!((desk.files_summary(), desk.decided()), (before, None));
+                if back {
+                    say(&mut desk, b"proper one", &mut b.screen);
+                    assert_eq!(answer(&mut desk, "proper one", 1, &mut b.screen), Tried::Open);
+                    // What is shown stays until that machine is there.
+                    assert!(desk.locked() && desk.decided() == Some(true));
+                } else {
+                    press(&mut desk, ESCAPE, &mut b.screen);
+                    assert_eq!(desk.decided(), None);
+                    press(&mut desk, ESCAPE, &mut b.screen);
+                    assert_eq!(desk.decided(), Some(false));
+                }
+                assert_eq!(desk.files_summary(), before);
+                desk.setup.vault = Some(record(1));
+                desk.go_on_alone().unwrap();
+                assert!(!desk.comes_back() && desk.locked() != back);
+                assert!(desk.store_settings().is_ok() && desk.files_summary() != before);
+            }
+        }
+
+        #[test]
+        fn a_locked_screen_fits_and_counts_down_and_its_keys_can_be_touched() {
+            for (w, h) in [(640, 480), (800, 600), (1280, 720), (1920, 1080)] {
+                let mut b = bufs();
+                let mut desk = open!(w, h, b).unwrap();
+                desk.set_display(w.into(), h.into());
+                desk.start(facts(), &mut b.screen).unwrap();
+                desk.setup.vault = Some(record(1));
+                desk.lock().unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                let plain = b.screen.clone();
+                for n in 0..3 {
+                    say(&mut desk, b"wrong", &mut b.screen);
+                    assert_eq!(answer(&mut desk, "wrong", 2, &mut b.screen), Tried::Wrong, "{n}");
+                }
+                let waiting = b.screen.clone();
+                desk.tell_ticks(200);
+                assert!(desk.step_motion(200, &mut b.screen).unwrap().is_some() && b.screen != waiting);
+                say(&mut desk, b"right", &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+                assert!(desk.to_try().is_none(), "too soon");
+                desk.tell_ticks(600);
+                desk.step_motion(600, &mut b.screen).unwrap();
+                assert_eq!(answer(&mut desk, "right", 1, &mut b.screen), Tried::Open);
+                desk.lock().unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                assert!(b.screen == plain, "{w}x{h}");
+                // A finger brings the keyboard on the screen, and it writes.
+                let mut held = 0;
+                to(&mut desk, 5, 5, &mut held, &mut b.screen);
+                desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+                desk.finger(&mut b.screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+                assert!(desk.helper.boarded);
+                let (x, y, bw, bh) = desk.window(BOARD_ID).unwrap();
+                let key = screen_keys::keys(bw, bh).find(|key| key.usage == usage(b'k')).unwrap();
+                click(&mut desk, x + key.x + 3, y + key.y + 3, &mut b.screen);
+                while let Some((usage, down)) = desk.take_typed() {
+                    desk.board_key(usage, down, facts, &mut b.screen).unwrap();
+                }
+                assert_eq!(answer(&mut desk, "k", 1, &mut b.screen), Tried::Open);
+            }
         }
 
         #[test]

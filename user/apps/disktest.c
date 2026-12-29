@@ -1,5 +1,5 @@
 /* Tests the storage through its own folder:
- *   disktest KIB FILES     write a file of KIB KiB (up to 4096) and FILES
+ *   disktest KIB FILES     write a file of KIB KiB (up to 1 GiB) and FILES
  *                          small ones into data/disktest, then check them
  *   disktest check KIB FILES     only check what is there
  *   disktest names         make, rename and remove files and folders
@@ -102,8 +102,8 @@ int main(int argc, char **argv) {
     argv += only_check;
     argc -= only_check;
     int kib = argc == 3 ? atoi(argv[1]) : -1, files = argc == 3 ? atoi(argv[2]) : -1;
-    if (kib < 0 || kib > 4096 || files < 0 || files > 900) {
-        printf("disktest names, or disktest [check] KIB FILES: up to 4096 KiB and 900 files\n");
+    if (kib < 0 || kib > 1048576 || files < 0 || files > 900) {
+        printf("disktest names, or disktest [check] KIB FILES: up to 1048576 KiB and 900 files\n");
         return 2;
     }
     u64 start = wolf_millis();

@@ -7,7 +7,7 @@ from qemu_desktop_hibernate_smoke import MAGIC, check_back, check_gone, check_vo
 ATTACHED = ("WOLFOS_DEVICE_ATTACHED name=nvme bdf=00:02.0 sid=0x0010 domain=1 iova_base=0x4000000000 mapped=8 read_only=2 "
             "write_only=5 read_write=1 isolation=111111 permits=1")
 GONE = """WOLFOS_SLEEPING state=disk pci=6 processors_stopped=1 vector=0x76000 trampoline_bytes=115
-WOLFOS_HIBERNATED frames=300 stored=200
+WOLFOS_HIBERNATED frames=300 stored=200 passphrase=0
 """
 BACK = """WOLFOS_DEVICE_CLOSED name=nvme domain=1 mappings_revoked=8 detached=1 bus_master_left=0
 WOLFOS_LEAP frames=300 tables=6 code=89

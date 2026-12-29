@@ -22,7 +22,7 @@ use wolfos_web::tls::{Secure, Trust};
 
 /// How often a page may say that it moved, and the most of it saved.
 const MOVES: usize = 5;
-const MOST: usize = 4 * 1024 * 1024;
+const MOST: usize = 1024 * 1024 * 1024;
 const MOST_AUTHORITIES: usize = 256 * 1024;
 
 fn file(path: &str) -> Result<Vec<u8>, u64> {

@@ -7,14 +7,16 @@
 //! the volume's state it belongs to: after any change to the volume it is void,
 //! before anything could read what is no longer there.
 //!
-//! The pages are the index, then what it says is stored. They are encrypted
-//! under their own digest, which stands in the header. It tells whether they
-//! are whole, and once the header is erased nobody can read what the memory
-//! held.
+//! The pages are the index, then what it says is stored. They are encrypted,
+//! and once the header is erased nobody can read what the memory held. Where
+//! there is a passphrase (ADR-0524) only who knows it can before that either:
+//! the header holds what is needed besides it, and the pages' digest hidden by
+//! the same secret. Without one their digest is the key, which stands there.
 //!
 //! No allocation.
 
 use crate::blake2b::{Blake2b, DIGEST};
+use crate::vault::{self, KEY, Record};
 
 pub const PAGE: usize = 4096;
 pub const BLOCK: usize = 512;
@@ -46,9 +48,22 @@ pub struct Header {
     pub stored: u32,
     /// The frame a processor is brought back from.
     pub stage: u64,
-    /// Of every page as it was in memory, and so the key.
+    /// Of every page as it was in memory. In a locked header it is hidden.
     pub digest: [u8; DIGEST],
+    pub lock: Option<Lock>,
 }
+
+/// Whose passphrase opens it, and the public half of a key made for this one
+/// time, whose other half nobody has any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lock {
+    pub record: Record,
+    pub once: [u8; KEY],
+}
+/// Where the lock is, if the byte says so.
+const LOCK: usize = 96 + DIGEST;
+const ONCE: usize = LOCK + 1 + Record::BYTES;
+const END: usize = ONCE + KEY;
 
 impl Header {
     pub fn encode(&self) -> [u8; BLOCK] {
@@ -59,26 +74,55 @@ impl Header {
         out[80..84].copy_from_slice(&self.frames.to_le_bytes());
         out[84..88].copy_from_slice(&self.stored.to_le_bytes());
         out[88..96].copy_from_slice(&self.stage.to_le_bytes());
-        out[96..96 + DIGEST].copy_from_slice(&self.digest);
+        out[96..LOCK].copy_from_slice(&self.digest);
+        if let Some(lock) = &self.lock {
+            out[LOCK] = 1;
+            out[LOCK + 1..ONCE].copy_from_slice(&lock.record.encode());
+            out[ONCE..END].copy_from_slice(&lock.once);
+        }
         let sum = digest(&[&out[..SUM]]);
         out[SUM..].copy_from_slice(&sum);
         out
     }
 
     pub fn decode(block: &[u8; BLOCK]) -> Option<Self> {
-        if block[..16] != MAGIC || block[SUM..] != digest(&[&block[..SUM]]) || block[96 + DIGEST..SUM].iter().any(|&byte| byte != 0) {
+        if block[..16] != MAGIC || block[SUM..] != digest(&[&block[..SUM]]) || block[END..SUM].iter().any(|&byte| byte != 0) {
             return None;
         }
         let four = |at: usize| u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+        let lock = match block[LOCK] {
+            0 if block[LOCK..END].iter().all(|&byte| byte == 0) => None,
+            1 => Some(Lock { record: Record::decode(&block[LOCK + 1..ONCE])?, once: block[ONCE..END].try_into().ok()? }),
+            _ => return None,
+        };
         let header = Self {
             volume: block[16..48].try_into().ok()?,
             machine: block[48..80].try_into().ok()?,
             frames: four(80),
             stored: four(84),
             stage: u64::from(four(92)) << 32 | u64::from(four(88)),
-            digest: block[96..96 + DIGEST].try_into().ok()?,
+            digest: block[96..LOCK].try_into().ok()?,
+            lock,
         };
         (header.stored <= header.frames && header.frames != 0 && header.stage.is_multiple_of(PAGE as u64)).then_some(header)
+    }
+
+    /// The key for the pages, given the secret `lock` is about. A digest that
+    /// is hidden is shown by this, and one that is not is hidden: what comes
+    /// of it depends on all the header says. None if there has to be a secret
+    /// and is none, or the other way round.
+    pub fn turn(&mut self, shared: Option<&[u8; KEY]>) -> Option<[u8; 32]> {
+        match (self.lock, shared) {
+            (None, None) => Some(name(self.digest)),
+            (Some(_), Some(shared)) => {
+                let open = Self { digest: [0; DIGEST], ..*self }.encode();
+                let mut hide = vault::keys(b"hibernation digest", shared, &[&open])?;
+                self.digest.iter_mut().zip(hide).for_each(|(byte, hide)| *byte ^= hide);
+                vault::wipe(&mut hide);
+                vault::keys(b"hibernation pages", shared, &[&open]).map(name)
+            }
+            _ => None,
+        }
     }
 
     /// The pages behind it.
@@ -171,9 +215,15 @@ pub enum Failure {
     Medium,
 }
 
+impl<F> Drop for Pages<F> {
+    fn drop(&mut self) {
+        vault::wipe(&mut self.key);
+    }
+}
+
 impl<F: Free> Pages<F> {
-    pub fn new(free: F, room: Room, digest: &[u8; DIGEST], stream: KeyStream) -> Self {
-        Self { free, room, run: (0, 0), key: name(*digest), stream, at: 0 }
+    pub fn new(free: F, room: Room, key: [u8; 32], stream: KeyStream) -> Self {
+        Self { free, room, run: (0, 0), key, stream, at: 0 }
     }
 
     fn block(&mut self) -> Option<u64> {
@@ -253,7 +303,38 @@ mod tests {
     }
 
     fn header() -> Header {
-        Header { volume: [1; ID], machine: [2; ID], frames: 513, stored: 3, stage: 0x9_f000, digest: [7; DIGEST] }
+        Header { volume: [1; ID], machine: [2; ID], frames: 513, stored: 3, stage: 0x9_f000, digest: [7; DIGEST], lock: None }
+    }
+
+    fn locked() -> Header {
+        let record = Record { cost: crate::argon2id::Cost { blocks: 64, passes: 3 }, salt: [3; vault::SALT], public: [4; KEY], chip: true, spare: false };
+        Header { lock: Some(Lock { record, once: [5; KEY] }), ..header() }
+    }
+
+    #[test]
+    fn a_locked_one_needs_its_secret_and_all_it_says() {
+        assert_eq!(header().turn(None), Some([7; 32]));
+        assert!(header().turn(Some(&[11; KEY])).is_none() && locked().turn(None).is_none() && locked().turn(Some(&[0; KEY])).is_none());
+        let mut there = locked();
+        let key = there.turn(Some(&[11; KEY])).unwrap();
+        assert!(there.digest != locked().digest && key != [7; 32]);
+        let block = there.encode();
+        assert!(!block.windows(32).any(|part| part == key || part == [7; 32] || part == [11; 32]));
+        let found = Header::decode(&block).unwrap();
+        assert_eq!(found, there);
+        let mut back = found;
+        assert_eq!(back.turn(Some(&[11; KEY])), Some(key));
+        assert_eq!(back, locked());
+        let lock = found.lock.unwrap();
+        for (other, secret) in [
+            (found, 2), (Header { stage: 0x8_f000, ..found }, 11), (Header { stored: 4, ..found }, 11),
+            (Header { lock: Some(Lock { once: [6; KEY], ..lock }), ..found }, 11),
+            (Header { lock: Some(Lock { record: Record { public: [6; KEY], ..lock.record }, ..lock }), ..found }, 11),
+        ] {
+            let mut other = other;
+            assert_ne!(other.turn(Some(&[secret; KEY])), Some(key));
+            assert_ne!(other.digest, locked().digest);
+        }
     }
 
     #[test]
@@ -275,13 +356,15 @@ mod tests {
 
     #[test]
     fn a_header_is_whole_or_none() {
-        let block = header().encode();
-        assert_eq!(Header::decode(&block), Some(header()));
-        assert_eq!(header().pages(), 2 + 3);
-        for at in 0..BLOCK {
-            let mut other = block;
-            other[at] ^= 4;
-            assert_eq!(Header::decode(&other), None, "{at}");
+        for header in [header(), locked()] {
+            let block = header.encode();
+            assert_eq!(Header::decode(&block), Some(header));
+            assert_eq!(header.pages(), 2 + 3);
+            for at in 0..BLOCK {
+                let mut other = block;
+                other[at] ^= 4;
+                assert_eq!(Header::decode(&other), None, "{at}");
+            }
         }
         assert_eq!(Header::decode(&[0; BLOCK]), None);
         for wrong in [Header { stored: 514, ..header() }, Header { frames: 0, stored: 0, ..header() }, Header { stage: 0x9_f008, ..header() }] {
@@ -302,7 +385,7 @@ mod tests {
         let mut disk = [[0xee_u8; BLOCK]; 64];
         let room = Room::of(&mut free).unwrap();
         let page = |n: u8| core::array::from_fn::<u8, PAGE, _>(|i| n ^ i as u8);
-        let mut out = Pages::new(free, room, &[7; DIGEST], stream);
+        let mut out = Pages::new(free, room, [7; 32], stream);
         for n in 0..4 {
             assert_eq!(out.write(&mut page(n), |block, bytes| { disk[block as usize].copy_from_slice(bytes); true }), Ok(()));
         }
@@ -313,8 +396,8 @@ mod tests {
             assert_eq!(bytes != &[0xee; BLOCK], used, "{block}");
             assert!(!(0..4).any(|n| page(n).chunks_exact(BLOCK).any(|plain| plain == bytes)));
         }
-        let mut back = Pages::new(free, room, &[7; DIGEST], stream);
-        let mut other = Pages::new(free, room, &[8; DIGEST], stream);
+        let mut back = Pages::new(free, room, [7; 32], stream);
+        let mut other = Pages::new(free, room, [8; 32], stream);
         for n in 0..4 {
             let mut got = [0; PAGE];
             assert_eq!(back.read(&mut got, |block, bytes| { bytes.copy_from_slice(&disk[block as usize]); true }), Ok(()));
@@ -322,8 +405,8 @@ mod tests {
             assert_eq!(other.read(&mut got, |block, bytes| { bytes.copy_from_slice(&disk[block as usize]); true }), Ok(()));
             assert_ne!(got, page(n));
         }
-        assert_eq!(Pages::new(free, room, &[7; DIGEST], stream).read(&mut [0; PAGE], |block, _| block != 20), Err(Failure::Medium));
-        assert_eq!(Pages::new(free, room, &[7; DIGEST], stream).write(&mut [0; PAGE], |block, _| block != 20), Err(Failure::Medium));
+        assert_eq!(Pages::new(free, room, [7; 32], stream).read(&mut [0; PAGE], |block, _| block != 20), Err(Failure::Medium));
+        assert_eq!(Pages::new(free, room, [7; 32], stream).write(&mut [0; PAGE], |block, _| block != 20), Err(Failure::Medium));
     }
 
     #[test]

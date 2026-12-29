@@ -86,6 +86,8 @@ pub fn write_line(s: &str) {
 struct Serial;
 impl Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        #[cfg(wolfos_desktop)]
+        crate::last_log::write(s);
         for b in s.bytes() {
             if b == b'\n' { send_byte(b'\r'); }
             send_byte(if b.is_ascii() { b } else { b'?' });

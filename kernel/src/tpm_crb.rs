@@ -19,7 +19,9 @@
 //! Command and response buffers must lie inside that one owned page; a
 //! buffer the TPM reports anywhere else is refused, never mapped.
 
-use crate::tpm_tis::{Exchange, HEADER_BYTES, MAX_RESPONSE_BYTES, TisError};
+#[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
+use crate::tpm_tis::{Exchange, MAX_RESPONSE_BYTES};
+use crate::tpm_tis::{HEADER_BYTES, TisError};
 
 /// Register offsets inside the locality-0 page (`acpi_tpm.h`).
 pub const REG_LOC_STATE: u16 = 0x00;
@@ -101,6 +103,7 @@ pub struct CrbLayout {
     pub rsp_size: u32,
 }
 
+#[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
 impl CrbLayout {
     pub const fn shared(self) -> bool {
         self.cmd_offset == self.rsp_offset
@@ -210,6 +213,7 @@ pub fn go_idle<B: CrbBus>(bus: &mut B, budget: u32) -> Result<(), TisError> {
 /// Send one command and read its whole response (Linux `crb_send`, the
 /// `crb_status` completion poll, and `crb_recv`). Locality 0 must be
 /// assigned and the TPM command-ready. Returns the response length.
+#[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
 pub fn transmit<B: CrbBus>(
     bus: &mut B,
     layout: CrbLayout,
@@ -217,6 +221,21 @@ pub fn transmit<B: CrbBus>(
     response: &mut [u8; MAX_RESPONSE_BYTES],
     budget: u32,
 ) -> Result<usize, TisError> {
+    send(bus, layout, command)?;
+    if !wait_reg(bus, REG_CTRL_START, START_INVOKE, 0, budget) {
+        cancel(bus);
+        return Err(TisError::ResponseTimeout);
+    }
+    receive(bus, layout, response)
+}
+
+/// Linux `tpm_try_transmit` cancels a command that timed out.
+pub fn cancel<B: CrbBus>(bus: &mut B) {
+    bus.write32(REG_CTRL_CANCEL, CANCEL_INVOKE);
+}
+
+/// Hand the TPM a whole command and have it begin.
+pub fn send<B: CrbBus>(bus: &mut B, layout: CrbLayout, command: &[u8]) -> Result<(), TisError> {
     if command.len() < HEADER_BYTES || command.len() > layout.cmd_size as usize {
         return Err(TisError::CommandSize);
     }
@@ -239,11 +258,17 @@ pub fn transmit<B: CrbBus>(
         bus.write8(layout.cmd_offset + index as u16, byte);
     }
     bus.write32(REG_CTRL_START, START_INVOKE);
-    if !wait_reg(bus, REG_CTRL_START, START_INVOKE, 0, budget) {
-        // Linux `tpm_try_transmit` cancels a command that timed out.
-        bus.write32(REG_CTRL_CANCEL, CANCEL_INVOKE);
-        return Err(TisError::ResponseTimeout);
-    }
+    Ok(())
+}
+
+/// Whether the TPM is done with the command.
+#[cfg(wolfos_desktop)]
+pub fn finished<B: CrbBus>(bus: &mut B) -> bool {
+    bus.read32(REG_CTRL_START) & START_INVOKE == 0
+}
+
+/// Take the answer that is there, and say how long it is.
+pub fn receive<B: CrbBus>(bus: &mut B, layout: CrbLayout, response: &mut [u8]) -> Result<usize, TisError> {
     // "If this bit is set, according to the spec, the TPM is in
     // unrecoverable condition."
     if bus.read32(REG_CTRL_STS) & CTRL_STS_ERROR != 0 {
@@ -254,7 +279,7 @@ pub fn transmit<B: CrbBus>(
     }
     let declared = u32::from_be_bytes([response[2], response[3], response[4], response[5]]);
     let size = declared as usize;
-    if size < HEADER_BYTES || size > MAX_RESPONSE_BYTES || size > layout.rsp_size as usize {
+    if size < HEADER_BYTES || size > response.len() || size > layout.rsp_size as usize {
         return Err(TisError::ResponseSize(declared));
     }
     for (index, slot) in response.iter_mut().enumerate().take(size).skip(HEADER_BYTES) {
@@ -263,6 +288,7 @@ pub fn transmit<B: CrbBus>(
     Ok(size)
 }
 
+#[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
 /// Commands over an assigned, command-ready locality 0.
 pub struct CrbLink<'a, B: CrbBus> {
     bus: &'a mut B,
@@ -270,12 +296,14 @@ pub struct CrbLink<'a, B: CrbBus> {
     budget: u32,
 }
 
+#[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
 impl<B: CrbBus> Exchange for CrbLink<'_, B> {
     fn exchange(&mut self, command: &[u8], response: &mut [u8; MAX_RESPONSE_BYTES]) -> Result<usize, TisError> {
         transmit(self.bus, self.layout, command, response, self.budget)
     }
 }
 
+#[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
 /// Take locality 0, wake the TPM, check the interface and both buffers,
 /// run `work`, then put the TPM to idle and give the locality back even
 /// when `work` or a check failed (Linux `crb_map_io` / `tpm_chip_start` /

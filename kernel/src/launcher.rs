@@ -6,7 +6,9 @@
 
 use wolfos_model::icons::Icon;
 use wolfos_model::paint::Painter;
+use wolfos_model::speech::Language;
 use wolfos_model::unicode_text;
+use wolfos_model::desk_words as words;
 
 /// What an entry does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,17 +17,20 @@ pub enum Entry {
     App(usize),
     /// The program at this place in the menu's own list.
     Program(usize),
+    /// Have somebody else at the machine (ADR-0531).
+    SignOut,
     Restart,
     PowerOff,
 }
 
 /// The menu's entries, top to bottom, with their labels.
-pub const ENTRIES: [(&[u8], Entry); 7] = [
+pub const ENTRIES: [(&[u8], Entry); 8] = [
     (b"WolfTerminal", Entry::App(0)),
     (b"WolfMonitor", Entry::App(1)),
     (b"WolfSettings", Entry::App(2)),
     (b"WolfFiles", Entry::App(3)),
     (b"WolfEditor", Entry::App(4)),
+    (b"Sign out", Entry::SignOut),
     (b"Restart", Entry::Restart),
     (b"Power off", Entry::PowerOff),
 ];
@@ -63,6 +68,7 @@ pub fn paint_icons(painter: &mut Painter<'_, '_>, menu: &Menu, (colour, inverse)
             Entry::App(3) => Icon::Files,
             Entry::App(4) => Icon::Editor,
             Entry::App(_) | Entry::Program(_) => Icon::Program,
+            Entry::SignOut => Icon::Leave,
             Entry::Restart => Icon::Restart,
             Entry::PowerOff => Icon::Power,
         };
@@ -86,7 +92,7 @@ pub enum Choice {
 const UP: u16 = 0x52;
 const DOWN: u16 = 0x51;
 const ENTER: u16 = 0x28;
-const KEYPAD_ENTER: u16 = 0x58;
+pub const KEYPAD_ENTER: u16 = 0x58;
 const ESCAPE: u16 = 0x29;
 
 /// The most programs the menu knows, and the most bytes of a name.
@@ -107,6 +113,8 @@ struct Name {
 
 /// Large: keep it static.
 pub struct Menu {
+    /// The language it writes; what is typed finds the English names too.
+    pub words: Language,
     selected: usize,
     query: [u8; QUERY],
     typed: usize,
@@ -116,7 +124,7 @@ pub struct Menu {
 
 impl Menu {
     pub const fn new() -> Self {
-        Self { selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, file: false }; PROGRAMS], count: 0 }
+        Self { words: Language::English, selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, file: false }; PROGRAMS], count: 0 }
     }
 
     /// As it is when it opens: nothing typed, and no programs yet.
@@ -153,6 +161,14 @@ impl Menu {
         }
     }
 
+    /// The label as it is written.
+    fn written(&self, entry: Entry) -> &str {
+        match entry {
+            Entry::Program(_) => self.label(entry),
+            _ => words::own(self.label(entry), self.words),
+        }
+    }
+
     /// The entries on its rows, and how many: those it opens with, or as
     /// many as fit of what has the words typed in its name.
     pub fn shown(&self) -> ([Entry; ENTRIES.len()], usize) {
@@ -163,7 +179,7 @@ impl Menu {
         }
         let mut count = 0;
         let all = ENTRIES.iter().map(|&(_, entry)| entry).chain((0..self.count).map(Entry::Program));
-        for entry in all.filter(|&entry| unicode_text::contains(self.label(entry), query)).take(rows.len()) {
+        for entry in all.filter(|&entry| unicode_text::contains(self.label(entry), query) || unicode_text::contains(self.written(entry), query)).take(rows.len()) {
             rows[count] = entry;
             count += 1;
         }
@@ -255,7 +271,8 @@ impl Menu {
         };
         put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m")?;
         if self.typed == 0 {
-            put(b"   Wolf\x1b[m type to find")?;
+            put(b"   Wolf\x1b[m ")?;
+            put(words::own("type to find", self.words).as_bytes())?;
         } else {
             // Its end, where it is longer than there is room for.
             let mut from = 0;
@@ -268,11 +285,12 @@ impl Menu {
         }
         let (rows, count) = self.shown();
         if count == 0 {
-            put(b"\r\n     nothing found")?;
+            put(b"\r\n     ")?;
+            put(words::own("nothing found", self.words).as_bytes())?;
         }
         for (index, &entry) in rows[..count].iter().enumerate() {
             put(if index == self.selected { b"\r\n\x1b[7m >   " } else { b"\r\n     " })?;
-            let label = self.label(entry);
+            let label = self.written(entry);
             let (end, cells) = unicode_text::fit(label, COLS - INDENT);
             put(&label.as_bytes()[..end])?;
             for _ in cells + INDENT..COLS {
@@ -311,10 +329,11 @@ mod tests {
         assert_eq!(menu.click(0), Choice::None, "the heading");
         assert_eq!(menu.click(4), Choice::Chosen(Entry::App(3)));
         assert_eq!(menu.click(5), Choice::Chosen(Entry::App(4)));
-        assert_eq!(menu.click(6), Choice::Chosen(Entry::Restart));
-        assert_eq!(menu.selected, 5);
+        assert_eq!(menu.click(6), Choice::Chosen(Entry::SignOut));
+        assert_eq!(menu.click(7), Choice::Chosen(Entry::Restart));
+        assert_eq!(menu.selected, 6);
         assert_eq!(menu.click(ROWS), Choice::None);
-        assert_eq!(menu.selected, 5);
+        assert_eq!(menu.selected, 6);
         assert_eq!(menu.click(1), Choice::Chosen(Entry::App(0)));
         // The pointer alone only marks an entry.
         assert!(menu.point(3) && !menu.point(3) && !menu.point(0) && !menu.point(ROWS));
@@ -335,7 +354,7 @@ mod tests {
         assert!(ENTRIES.iter().all(|(label, _)| label.len() + INDENT <= COLS));
         // Too small a buffer is refused, not cut.
         assert_eq!(menu.text(&mut out[..n - 1]), None);
-        assert!(matches!(ENTRIES[MACHINE].1, Entry::Restart) && matches!(ENTRIES[MACHINE - 1].1, Entry::App(_)));
+        assert!(matches!(ENTRIES[MACHINE].1, Entry::SignOut) && matches!(ENTRIES[MACHINE - 1].1, Entry::App(_)));
         // Every entry is reachable and distinct.
         let entries: Vec<Entry> = ENTRIES.iter().map(|e| e.1).collect();
         for (i, a) in entries.iter().enumerate() {

@@ -368,7 +368,7 @@ impl Files<'_> {
     pub(super) fn work_text(&self) -> Option<(&'static [u8], Held, u32)> {
         let work = self.work.as_ref()?;
         Some(match work.task {
-            Task::Erase(path) if path.as_str() == TRASH => (b" Emptying ", Held::of("the trash"), work.done),
+            Task::Erase(path) if path.as_str() == TRASH => (b" Emptying ", Held::of(words::own("the trash", self.words)), work.done),
             Task::Erase(path) => (b" Deleting ", path, work.done),
             Task::Copy { from, .. } => (b" Copying ", from, work.done),
         })

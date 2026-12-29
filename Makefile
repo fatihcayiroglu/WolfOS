@@ -500,6 +500,12 @@ desktop-session-smoke:
 	# Pictures of the desktop, large windows and the calculator (ADR-0444).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_pictures_smoke.py
 	python3 scripts/qemu_desktop_pictures_smoke.py $(OUT)/wolfos-normal.iso
+	# A picture turned, cut and saved as a copy (ADR-0529).
+	python3 scripts/qemu_desktop_photos_smoke.py $(OUT)/wolfos-normal.iso
+	python3 scripts/qemu_desktop_media_smoke.py $(OUT)/wolfos-normal.iso
+	python3 scripts/qemu_desktop_people_smoke.py $(OUT)/wolfos-normal.iso
+	# The calculator's kinds (ADR-0527).
+	python3 scripts/qemu_desktop_calc_smoke.py $(OUT)/wolfos-normal.iso
 	# Commands, the magnifier, the screen reader and the keyboard (ADR-0460).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_access_smoke.py
 	python3 scripts/qemu_desktop_access_smoke.py $(OUT)/wolfos-normal.iso
@@ -598,6 +604,12 @@ desktop-hibernate-smoke:
 	$(MAKE) iso FLAVOR=normal
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_hibernate_smoke.py
 	python3 scripts/qemu_desktop_hibernate_smoke.py $(OUT)/wolfos-normal.iso
+
+# What is left when the kernel stops itself or is reset (ADR-0526).
+.PHONY: desktop-stop-smoke
+desktop-stop-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_stop_smoke.py $(OUT)/wolfos-normal.iso
 
 .PHONY: desktop-idle-smoke
 desktop-idle-smoke:

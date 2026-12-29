@@ -5,6 +5,7 @@
 
 use crate::speech::Language;
 use crate::unicode_text::{cluster_width, next_cluster};
+use crate::desk_words::own;
 
 /// The most it says at once, in bytes, and the longest line it compares.
 pub const TEXT: usize = crate::speech::TEXT;
@@ -312,28 +313,6 @@ fn secret_at(line: &str, added: &str) -> bool {
     // The word after it, begun or not.
     let last = if before.ends_with(char::is_whitespace) { last } else { words.next().unwrap_or("") };
     secret_from(last).is_some_and(|at| at == last.len()) || matches!(last, "=" | ":") && secret_name(words.next().unwrap_or(""))
-}
-
-/// One of the narrator's words in `language`: itself where there is no other.
-pub fn own(word: &str, language: Language) -> &str {
-    const TURKISH: [(&str, &str); 65] = [
-        ("list", "liste"), ("label", "etiket"), ("group", "grup"), ("menu", "menü"), ("text", "metin"), ("buttons", "düğmeler"), ("button", "düğme"), ("program", "program"),
-        ("nothing chosen", "seçili öğe yok"), ("edit", "düzenleme"), ("item", "öğe"), ("heading", "başlık"), ("check box", "onay kutusu"),
-        ("slider", "kaydırıcı"), ("password", "parola"), ("picture", "resim"), ("on", "açık"), ("off", "kapalı"), ("not available", "kullanılamaz"),
-        ("Taskbar", "Görev çubuğu"), ("Wolf menu", "Wolf menüsü"), ("Task view", "Görev görünümü"), ("Notices", "Bildirimler"), ("windows", "pencereler"), ("no windows", "pencere yok"), ("Desktop", "Masaüstü"), ("closed", "kapalı"), ("minimised", "küçültülmüş"), ("on another desktop", "başka masaüstünde"),
-        ("open", "açık"), ("blank", "boş"), ("deleted", "silindi"), ("hidden", "gizli"), ("capital", "büyük"), ("end of line", "satır sonu"),
-        ("space", "boşluk"), ("full stop", "nokta"), ("comma", "virgül"), ("colon", "iki nokta"), ("semicolon", "noktalı virgül"),
-        ("exclamation mark", "ünlem"), ("question mark", "soru işareti"), ("apostrophe", "kesme"), ("quotation mark", "tırnak"),
-        ("hyphen", "tire"), ("underscore", "alt çizgi"), ("slash", "bölü"), ("backslash", "ters bölü"), ("bar", "dik çizgi"),
-        ("opening bracket", "parantez aç"), ("closing bracket", "parantez kapat"), ("opening square bracket", "köşeli parantez aç"),
-        ("closing square bracket", "köşeli parantez kapat"), ("opening brace", "süslü parantez aç"), ("closing brace", "süslü parantez kapat"),
-        ("less than", "küçüktür"), ("greater than", "büyüktür"), ("equals", "eşittir"), ("plus", "artı"), ("asterisk", "yıldız"),
-        ("ampersand", "ve işareti"), ("percent", "yüzde"), ("number sign", "kare"), ("at sign", "et işareti"), ("tilde", "tilde"),
-    ];
-    match language {
-        Language::English => word,
-        Language::Turkish => TURKISH.iter().find(|(english, _)| *english == word).map_or(word, |(_, turkish)| turkish),
-    }
 }
 
 /// The lines `text` takes in rows of `cols` cells, broken between words where
