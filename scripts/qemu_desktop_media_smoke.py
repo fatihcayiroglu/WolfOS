@@ -176,6 +176,13 @@ def proof(iso: Path) -> None:
 
             before = len(heard())
             pid = play("sounds/a-tone.wav")
+            # A slow machine hears nothing yet when the window is there: what
+            # it is before the keys is part of the proof.
+            end = time.monotonic() + 30
+            while sum(map(len, sounds(heard()[before:]))) < 4800:
+                if time.monotonic() > end:
+                    raise ValueError("it is not heard")
+                time.sleep(0.05)
             press("minus", "minus", "minus", "minus", "minus")
             time.sleep(1.5)
             press("q")
@@ -184,7 +191,7 @@ def proof(iso: Path) -> None:
             loud = [abs(value) for part in sounds(heard()[before:]) for value in mono(part)]
             top = max(whole)
             if max(loud[:480]) != top or max(loud[-9600:]) != top // 4:
-                raise ValueError(f"at half the loudness it has {max(loud[-9600:])} of {top}")
+                raise ValueError(f"of {top} it begins with {max(loud[:480])}, and has {max(loud[-9600:])} at half the loudness")
             print("PASS: at half the loudness a quarter of the height is heard", flush=True)
             desktop.halt()
         except BaseException:
