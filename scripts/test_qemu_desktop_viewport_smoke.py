@@ -4,7 +4,7 @@ from qemu_desktop_viewport_smoke import (
     BAR, BAR_EDGE, BG, FRAME, GREY, PERCENT, SCALE, canvas_of, check_scale, letters_on, validate_capture)
 
 
-def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 50), change=None, large=False):
+def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 50), change=None, large=False, signs=True):
     """A desktop as the guest should show it, `change` = (x, y, colour) apart."""
     width, height = screen
     lw, lh = canvas_of(screen, percent)
@@ -23,6 +23,9 @@ def fixture(percent=150, screen=(960, 720), smooth=True, terminal=(20, 50), chan
         row[:] = BAR_EDGE * width
     # Text on the status bar.
     fill(10, 8, 20, 14, GREY)
+    # The signs at its end.
+    if signs:
+        fill(lw - 40, 10, lw - 12, 18, GREY)
     tx, ty = terminal
     gw, gh = (900, 600) if large else (600, 400)
     fill(tx - 1, ty - 16, tx + gw + 1, ty + gh + 5, FRAME)
@@ -67,6 +70,14 @@ class DesktopViewportTests(unittest.TestCase):
         ):
             with self.subTest(change), self.assertRaisesRegex(ValueError, message):
                 validate_capture(*fixture(change=change))
+
+    def test_the_status_bar_ends_with_its_signs_and_nothing_else(self):
+        with self.assertRaisesRegex(ValueError, "has no signs"):
+            validate_capture(*fixture(signs=False))
+        with self.assertRaisesRegex(ValueError, "not empty beside its text in row 12"):
+            validate_capture(*fixture(100, (1280, 800), smooth=False, change=(900, 12, GREY)))
+        with self.assertRaisesRegex(ValueError, "does not reach both screen edges in row 12"):
+            validate_capture(*fixture(100, (1280, 800), smooth=False, change=(1272, 12, GREY)))
 
     def test_an_enlarged_picture_is_not_native(self):
         with self.assertRaisesRegex(ValueError, "at the screen's resolution"):

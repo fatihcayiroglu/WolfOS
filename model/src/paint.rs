@@ -10,6 +10,7 @@
 //! drawn point by point; at any other size the points become the joints of
 //! strokes, whose edges are smoothed ([`Glyphs`]). Whole numbers only.
 
+use crate::comfort::Edges;
 use crate::fit::Fit;
 use crate::font::{Filler, Font, Scale};
 use crate::typeset::Typesetter;
@@ -72,6 +73,7 @@ pub const SLOTS: usize = 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     points: u128,
+    edges: Edges,
     shape: (u8, u8, u8),
     size: (u16, u16),
 }
@@ -94,21 +96,23 @@ pub struct Glyphs<'a> {
     pool: &'a mut [u8],
     /// The fonts, for characters the patterns have no design of (ADR-0449).
     pub type_setter: Option<&'a mut Typesetter>,
+    /// How what is drawn next is smoothed (ADR-0503).
+    pub edges: Edges,
 }
 
 impl<'a> Glyphs<'a> {
     /// In the caller's memory: `SLOTS`, `SAMPLES` and `POOL` long.
     pub fn new(slots: &'a mut [Option<Slot>], samples: &'a mut [u16], pool: &'a mut [u8]) -> Self {
         slots.fill(None);
-        Self { slots, count: 0, used: 0, samples, pool, type_setter: None }
+        Self { slots, count: 0, used: 0, samples, pool, type_setter: None, edges: Edges::Grey }
     }
 
     /// How much of each of `width` x `height` pixels the pattern covers, in
-    /// 255ths; none for a pattern or size that cannot be kept.
+    /// 255ths, or of each of its stripes; none for a pattern or size that cannot be kept.
     fn mask(&mut self, pattern: Pattern<'_>, width: u32, height: u32) -> Option<&[u8]> {
         let size = width as usize * height as usize;
         let cols = usize::from(pattern.cols);
-        if size == 0 || size > self.samples.len() || size > self.pool.len() || cols == 0 || cols > 16 || cols * pattern.rows.len() > POINTS
+        if size == 0 || size > self.samples.len() || size * parts(self.edges) > self.pool.len() || cols == 0 || cols > 16 || cols * pattern.rows.len() > POINTS
             || pattern.pitch.0 < pattern.cols || usize::from(pattern.pitch.1) < pattern.rows.len()
         {
             return None;
@@ -116,11 +120,15 @@ impl<'a> Glyphs<'a> {
         let points = pattern.rows.iter().fold(0u128, |bits, &row| bits << cols | u128::from(row & ((1u32 << cols) - 1) as u16));
         let key = Key {
             points,
+            edges: self.edges,
             shape: (pattern.cols, pattern.pitch.0, pattern.pitch.1),
             size: (width as u16, height as u16),
         };
         self.kept(key, |samples, mask| {
             smooth(pattern, width, height, &mut samples[..size]);
+            if key.edges != Edges::Grey {
+                return stripes(&samples[..size], width as usize, mask, key.edges);
+            }
             for (out, samples) in mask.iter_mut().zip(samples) {
                 *out = (samples.count_ones() * 255 / 16) as u8;
             }
@@ -130,7 +138,7 @@ impl<'a> Glyphs<'a> {
     /// The mask of `key`, made if it is not there. Its size is at most
     /// [`SAMPLES`] pixels, and not none.
     fn kept(&mut self, key: Key, make: impl FnOnce(&mut [u16], &mut [u8])) -> Option<&[u8]> {
-        let size = usize::from(key.size.0) * usize::from(key.size.1);
+        let size = usize::from(key.size.0) * usize::from(key.size.1) * parts(key.edges);
         let mut at = self.place(&key);
         if self.slots[at].is_none() {
             if self.used + size > self.pool.len() || self.count >= self.slots.len() * 3 / 4 {
@@ -151,12 +159,50 @@ impl<'a> Glyphs<'a> {
     /// Where a key is, or the free place it goes to.
     fn place(&self, key: &Key) -> usize {
         let folded = (key.points as u64) ^ (key.points >> 61) as u64
-            ^ u64::from(key.size.0) << 48 ^ u64::from(key.size.1) << 32 ^ u64::from(key.shape.0) << 56;
+            ^ u64::from(key.size.0) << 48 ^ u64::from(key.size.1) << 32 ^ u64::from(key.shape.0) << 56 ^ (key.edges as u64) << 44;
         let mut at = (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize % self.slots.len();
         while self.slots[at].is_some_and(|slot| slot.key != *key) {
             at = (at + 1) % self.slots.len();
         }
         at
+    }
+}
+
+/// Bytes of a mask for each pixel.
+const fn parts(edges: Edges) -> usize {
+    if matches!(edges, Edges::Grey) { 1 } else { 3 }
+}
+
+/// How much of each pixel's stripes a pattern covers, from the samples of its
+/// pixels: a stripe tells what is within half a pixel of its middle, so that
+/// the three together are as light as the pixel was.
+fn stripes(samples: &[u16], width: usize, mask: &mut [u8], edges: Edges) {
+    for (row, out) in samples.chunks_exact(width).zip(mask.chunks_exact_mut(3 * width)) {
+        // Samples covered, of four, in a column that may lie outside.
+        let column = |at: isize| usize::try_from(at).ok().and_then(|at| row.get(at / 4).map(|bits| (bits >> (at % 4) & 0x1111).count_ones())).unwrap_or(0);
+        for (n, out) in out.chunks_exact_mut(3).enumerate() {
+            let at = |by: isize| column(4 * n as isize + by);
+            let left = at(-2) + 3 * (at(-1) + at(0) + at(1)) + 2 * at(2);
+            let right = 2 * at(1) + 3 * (at(2) + at(3) + at(4)) + at(5);
+            let middle = 3 * (at(0) + at(1) + at(2) + at(3));
+            let [left, middle, right] = [left, middle, right].map(|sum| (sum * 255 / 48) as u8);
+            out.copy_from_slice(&if edges == Edges::Rgb { [left, middle, right] } else { [right, middle, left] });
+        }
+    }
+}
+
+/// The same from how much of each third of a pixel is covered.
+fn thirds(mask: &mut [u8], width: usize, edges: Edges) {
+    for row in mask.chunks_exact_mut(3 * width) {
+        let mut before = 0;
+        for n in 0..row.len() {
+            let (own, after) = (row[n], row.get(n + 1).copied().unwrap_or(0));
+            row[n] = ((u32::from(before) + u32::from(own) + u32::from(after)) / 3) as u8;
+            before = own;
+        }
+        if edges == Edges::Bgr {
+            row.chunks_exact_mut(3).for_each(<[u8]>::reverse);
+        }
     }
 }
 
@@ -494,8 +540,9 @@ impl<'a, 'g> Painter<'a, 'g> {
             }
             return;
         }
+        let edges = self.glyphs.edges;
         let Some(mask) = self.glyphs.mask(pattern, w, h) else { return };
-        cover(self.pixels, tile_width, self.tile, (left, top, w), part, mask, (colour, self.strength));
+        cover(self.pixels, tile_width, self.tile, (left, top, w), part, (mask, edges), (colour, self.strength));
     }
 
     /// The typesetter, to draw with here, if there is one. It goes back with
@@ -527,23 +574,34 @@ impl<'a, 'g> Painter<'a, 'g> {
         &mut self, font: (u8, &Font<'_>), glyph: u16, scale: Scale, area: (i32, i32, u32, u32), (x, y): (i32, i32), rows: (i32, i32),
         cells: &mut [i32], colour: u32,
     ) {
+        // The stripes next to it tell a third of a pixel of it too.
+        let mut edges = self.glyphs.edges;
+        let area = if edges == Edges::Grey { area } else { (area.0 - 1, area.1, area.2 + 2, area.3) };
         let (left, top) = (x.div_euclid(256) + area.0, y + area.1);
         let part = Span { x0: left, y0: top.max(rows.0), x1: left + area.2 as i32, y1: (top + area.3 as i32).min(rows.1) }.within(self.clip);
-        if part.empty() || area.2.max(area.3) > 1 << 12 || area.2 as usize * area.3 as usize > SAMPLES.min(self.glyphs.pool.len()) {
+        if part.empty() || area.2.max(area.3) > 1 << 12 || area.2 as usize * area.3 as usize > SAMPLES.min(self.glyphs.pool.len() / 3) {
             return;
         }
-        let key = Key { points: glyph_key(glyph, scale), shape: (0xff, font.0, 0), size: (area.2 as u16, area.3 as u16) };
+        if crate::font::cells(3 * area.2, area.3) > cells.len() {
+            edges = Edges::Grey;
+        }
+        let key = Key { points: glyph_key(glyph, scale), edges, shape: (0xff, font.0, 0), size: (area.2 as u16, area.3 as u16) };
         let made = self.glyphs.kept(key, |_, mask| {
             mask.fill(0);
-            if let Some(mut filler) = Filler::new(cells, area, Fit::new(font.1, glyph, scale)) {
+            let fit = Fit::new(font.1, glyph, scale);
+            let filler = if edges == Edges::Grey { Filler::new(cells, area, fit) } else { Filler::thirds(cells, area, fit) };
+            if let Some(mut filler) = filler {
                 // A damaged outline shows as far as it goes.
                 let _ = font.1.draw(glyph, &mut filler);
                 filler.finish(mask);
             }
+            if edges != Edges::Grey {
+                thirds(mask, area.2 as usize, edges);
+            }
         });
         let Some(mask) = made else { return };
         let tile_width = (self.tile.x1 - self.tile.x0) as usize;
-        cover(self.pixels, tile_width, self.tile, (left, top, area.2), part, mask, (colour, self.strength));
+        cover(self.pixels, tile_width, self.tile, (left, top, area.2), part, (mask, edges), (colour, self.strength));
     }
 
     /// Show an image in `width` x `height` units from the window's corner. It
@@ -610,9 +668,23 @@ pub(crate) fn glyph_key(glyph: u16, scale: Scale) -> u128 {
 }
 
 /// Draw the `part` of a mask at (`left`, `top`), `width` pixels wide, that a
-/// tile shows.
-fn cover(pixels: &mut [u32], tile_width: usize, tile: Span, (left, top, width): (i32, i32, u32), part: Span, mask: &[u8], (colour, strength): (u32, u8)) {
+/// tile shows, or of one with a byte for each stripe.
+fn cover(pixels: &mut [u32], tile_width: usize, tile: Span, (left, top, width): (i32, i32, u32), part: Span, (mask, edges): (&[u8], Edges), (colour, strength): (u32, u8)) {
     let count = (part.x1 - part.x0) as usize;
+    if edges != Edges::Grey {
+        for row in part.y0..part.y1 {
+            let from = (row - top) as usize * width as usize + (part.x0 - left) as usize;
+            let at = (row - tile.y0) as usize * tile_width + (part.x0 - tile.x0) as usize;
+            for (pixel, cover) in pixels[at..at + count].iter_mut().zip(mask[3 * from..3 * (from + count)].chunks_exact(3)) {
+                *pixel = match (cover, strength) {
+                    ([0, 0, 0], _) => continue,
+                    ([255, 255, 255], 255) => colour,
+                    _ => mix_each(colour, *pixel, [cover[0], cover[1], cover[2]].map(|cover| u32::from(cover) * u32::from(strength) / 255)),
+                };
+            }
+        }
+        return;
+    }
     for row in part.y0..part.y1 {
         let from = (row - top) as usize * width as usize + (part.x0 - left) as usize;
         let at = (row - tile.y0) as usize * tile_width + (part.x0 - tile.x0) as usize;
@@ -649,6 +721,11 @@ fn average(texels: &[u32], width: u32, (x0, x1): (u32, u32), (y0, y1): (u32, u32
     0xff00_0000 | r << 16 | g << 8 | b
 }
 
+/// `covers` 255ths of `over`'s red, green and blue, the rest of `under`.
+fn mix_each(over: u32, under: u32, covers: [u32; 3]) -> u32 {
+    [16, 8, 0].into_iter().zip(covers).fold(0xff00_0000, |all, (shift, cover)| all | (mix(over >> shift & 0xff, under >> shift & 0xff, cover) & 0xff) << shift)
+}
+
 /// `cover` 255ths of `over`, the rest of `under`.
 pub fn mix(over: u32, under: u32, cover: u32) -> u32 {
     let part = |shift: u32| {
@@ -661,6 +738,59 @@ pub fn mix(over: u32, under: u32, cover: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stripes_tell_thirds_of_a_pixel_and_are_as_light_as_the_pixel() {
+        // One pixel wide and four, the second all covered.
+        let mut mask = [0; 12];
+        stripes(&[0, 0xffff, 0, 0], 4, &mut mask, Edges::Rgb);
+        assert_eq!(mask, [0, 0, 85, 170, 255, 170, 85, 0, 0, 0, 0, 0]);
+        let mut other = [0; 12];
+        stripes(&[0, 0xffff, 0, 0], 4, &mut other, Edges::Bgr);
+        assert_eq!(other, [85, 0, 0, 170, 255, 170, 0, 0, 85, 0, 0, 0]);
+        // The same from thirds.
+        let mut wide = [0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0];
+        thirds(&mut wide, 4, Edges::Rgb);
+        assert_eq!(wide, mask);
+        // The colour's sum is that of whole pixels.
+        assert_eq!(mask.iter().map(|&c| u32::from(c)).sum::<u32>(), 3 * 255);
+        assert_eq!(mix_each(0xff10_2030, 0xffff_8000, [255, 0, 255]), 0xff10_8030);
+        assert_eq!(Edges::Rgb.turned(crate::screen_setup::Turn::Half), Edges::Bgr);
+        assert_eq!(Edges::Rgb.turned(crate::screen_setup::Turn::Quarter), Edges::Grey);
+    }
+
+    #[test]
+    fn letters_drawn_by_stripes_are_the_same_letters() {
+        use crate::font::tests::font_with;
+        let view = Viewport::scaled(800, 600, 100).unwrap();
+        let area = Area { x: 0, y: 0, width: 100, height: 60 };
+        let font = font_with('W');
+        let drawn = |edges: Edges, pattern: bool| {
+            let mut glyphs = glyphs();
+            glyphs.edges = edges;
+            let mut pixels = vec![0xff00_0000; 6000];
+            let mut painter = Painter::new(&mut pixels, Map::new(view, 0, 0), area, &mut glyphs).unwrap();
+            if pattern {
+                painter.pattern(10, 10, 24, 40, Pattern { rows: &[0b10001, 0b01010, 0b00100, 0b01010, 0b10001], cols: 5, pitch: (6, 10) }, 0xffff_ffff);
+            } else {
+                let scale = Scale { across: 40, down: 40, per: font.units.into(), shift: 0, fit: 0 };
+                let glyph = font.glyph('W').unwrap();
+                let area = Fit::none(scale).pixels(font.bounds(glyph).unwrap());
+                let mut cells = vec![0; crate::font::cells(3 * (area.2 + 2), area.3)];
+                painter.outline_glyph((0, &font), glyph, scale, area, (10 * 256, 45), (0, 60), &mut cells, 0xffff_ffff);
+            }
+            pixels
+        };
+        for pattern in [false, true] {
+            let sums = |pixels: &[u32]| [16, 8, 0].map(|shift| pixels.iter().map(|p| p >> shift & 0xff).sum::<u32>());
+            let (grey, rgb, bgr) = (drawn(Edges::Grey, pattern), drawn(Edges::Rgb, pattern), drawn(Edges::Bgr, pattern));
+            // Green tells the pixel itself, and no colour is stronger.
+            let [r, g, b] = sums(&rgb);
+            let all = sums(&grey)[1];
+            assert!(all > 20_000 && [r, g, b].iter().all(|&sum| sum.abs_diff(all) * 50 < all), "{r} {g} {b} of {all}");
+            assert!(rgb != grey && rgb.iter().zip(&bgr).all(|(a, b)| a.swap_bytes() >> 8 == b & 0xff_ffff));
+        }
+    }
 
     const CROSS: [u16; 9] = [0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0, 0b11111, 0, 0b00100];
 

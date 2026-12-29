@@ -6,7 +6,7 @@
 use crate::display_layout::{Arrangement, Layout};
 use crate::display_viewport::{AUTO, Area, SCALES};
 use crate::device_profile::Profile;
-use crate::comfort::{Alert, Filter, Ink, PAUSES};
+use crate::comfort::{Alert, Edges, Filter, Ink, PAUSES};
 use crate::ease::{Ease, POINTERS};
 use crate::lens::{Look, ZOOMS};
 use crate::speech::{Language, RATES};
@@ -263,6 +263,7 @@ impl Setup {
             (self.ease.look == Look::Screen, self.ease.look.name(), b"magnifier="),
             (self.ease.ink == Ink::White, self.ease.ink.name(), b"pointercolour="),
             (self.ease.filter == Filter::Plain, self.ease.filter.name(), b"colourfilter="),
+            (self.ease.edges == Edges::Grey, self.ease.edges.name(), b"letteredges="),
             (self.ease.alert == Alert::Line, self.ease.alert.name(), b"alerts="),
         ] {
             if !own {
@@ -312,6 +313,7 @@ impl Setup {
             b"magnifier" => Look::find(value).map(|look| self.ease.look = look),
             b"pointercolour" => Ink::find(value).map(|ink| self.ease.ink = ink),
             b"colourfilter" => Filter::find(value).map(|filter| self.ease.filter = filter),
+            b"letteredges" => Edges::find(value).map(|edges| self.ease.edges = edges),
             b"alerts" => Alert::find(value).map(|alert| self.ease.alert = alert),
             b"motion" => switch(value).map(|on| self.ease.calm = !on),
             b"slowkeys" => number().filter(|v| PAUSES.contains(v)).map(|v| self.ease.slow = v),
@@ -440,14 +442,14 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, apart: turn == Turn::Half, keep: turn == Turn::Quarter, quiet: turn == Turn::None, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { light: turn == Turn::Quarter, contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below, slow: 600, bounce: 0, ink: Ink::Pink, filter: Filter::Blue, alert: Alert::Flash, calm: turn == Turn::Half } };
+                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, apart: turn == Turn::Half, keep: turn == Turn::Quarter, quiet: turn == Turn::None, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { light: turn == Turn::Quarter, contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below, slow: 600, bounce: 0, ink: Ink::Pink, filter: Filter::Blue, alert: Alert::Flash, calm: turn == Turn::Half, edges: Edges::Bgr } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, device: Some(Profile::Server), apart: true, keep: true, quiet: true, ease: Ease { light: true, contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 300, ink: Ink::Yellow, filter: Filter::Green, alert: Alert::Both, calm: true } };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=300\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nalerts=both\ndevice=server\n");
+        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, device: Some(Profile::Server), apart: true, keep: true, quiet: true, ease: Ease { light: true, contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 300, ink: Ink::Yellow, filter: Filter::Green, alert: Alert::Both, calm: true, edges: Edges::Rgb } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=300\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=rgb\nalerts=both\ndevice=server\n");
         let mut setup = all;
         for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("theme", "blue"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("slowkeys", "250"), ("bouncekeys", "x"), ("pointercolour", "mauve"), ("colourfilter", ""), ("alerts", "1"), ("device", "toaster"), ("colour", "1")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");

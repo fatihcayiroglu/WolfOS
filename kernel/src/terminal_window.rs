@@ -772,7 +772,7 @@ pub mod desk {
     use wolfos_model::device_profile::Profile;
     use wolfos_model::theme::Theme;
     use wolfos_model::usb_ledger;
-    use wolfos_model::comfort::{Filter, Ink, Patience};
+    use wolfos_model::comfort::{Edges, Filter, Ink, Patience};
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
@@ -2824,11 +2824,11 @@ pub mod desk {
             Ok(bounds)
         }
 
-        /// The pointer's size, in percent, and its colour, and what is done
-        /// to every colour on the screens.
-        pub fn looks(&self) -> (u16, Ink, Filter) {
-            let Ease { pointer, ink, filter, .. } = self.setup.ease;
-            (pointer, ink, filter)
+        /// The pointer's size, in percent, and its colour; and what is done
+        /// to every colour on the screens, and to letters' edges.
+        pub fn looks(&self) -> ((u16, Ink), (Filter, Edges)) {
+            let Ease { pointer, ink, filter, edges, .. } = self.setup.ease;
+            ((pointer, ink), (filter, edges))
         }
 
         fn theme(&self) -> Theme {
@@ -10355,7 +10355,7 @@ pub mod desk {
             assert!(seen.iter().all(|&colour| colour == 0xff00_0000 || wolfos_model::ease::contrast(colour, 0xff00_0000) >= 70), "{seen:x?}");
 
             say(&mut desk, b"access pointer 200\r", &mut b.screen);
-            assert_eq!(desk.looks().0, 200);
+            assert_eq!(desk.looks().0.0, 200);
             assert_eq!(desk.trying(), None, "none of these needs an answer");
             assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("contrast=1\nsticky=1\npointer=200\n"));
             say(&mut desk, b"access sticky off\r", &mut b.screen);

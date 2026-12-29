@@ -248,9 +248,13 @@ pub const SIGNS_END: i32 = 10;
 
 /// Whether `x` of a bar `width` wide is on the signs or beside them.
 pub fn on_signs(x: i32, width: u32, signs: Signs) -> bool {
-    let count = 1 + i32::from(signs.network.is_some()) + i32::from(signs.sound.is_some()) + 2 * i32::from(signs.battery.is_some());
-    let wide = SIGNS_END + SIGN_STEP * (count + i32::from(signs.notices > 0));
-    (width as i32 - wide..width as i32).contains(&x)
+    (width as i32 - signs_width(signs)..width as i32).contains(&x)
+}
+
+/// How far they reach from the bar's right end.
+const fn signs_width(signs: Signs) -> i32 {
+    let count = 1 + signs.network.is_some() as i32 + signs.sound.is_some() as i32 + 2 * signs.battery.is_some() as i32;
+    SIGNS_END + SIGN_STEP * (count + (signs.notices > 0) as i32)
 }
 
 /// A battery's sign: this wide with its end.
@@ -263,6 +267,9 @@ pub fn paint_signs(painter: &mut Painter<'_, '_>, (right, y): (i32, i32), signs:
     let bar = ground(theme).0;
     let (plain, dim) = (colours_of(State::Open, theme).text, colours_of(State::Closed, theme).text);
     let accent = if theme == Theme::Light { LIGHT_ACCENT } else { ACCENT };
+    // Text that is too long ends here.
+    let wide = signs_width(signs);
+    painter.fill(right + SIGNS_END - wide, y - 1, wide as u32, Icon::SIDE + 2, bar);
     let mut x = right;
     if let Some((percent, charging)) = signs.battery {
         x -= BATTERY_W as i32;

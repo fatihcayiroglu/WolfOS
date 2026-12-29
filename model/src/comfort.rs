@@ -72,6 +72,31 @@ choice! {
     }
 }
 
+choice! {
+    /// How the edges of letters are smoothed (ADR-0503): by whole pixels, or by
+    /// the stripes of red, green and blue a flat screen's pixels are made of,
+    /// in the order they stand.
+    Edges {
+        Grey = "grey",
+        Rgb = "rgb",
+        Bgr = "bgr",
+    }
+}
+
+impl Edges {
+    /// The same on a screen that stands upside down, or on its side, where
+    /// the stripes lie across.
+    pub const fn turned(self, turn: crate::screen_setup::Turn) -> Self {
+        use crate::screen_setup::Turn;
+        match (turn, self) {
+            (Turn::None, _) => self,
+            (Turn::Half, Self::Rgb) => Self::Bgr,
+            (Turn::Half, Self::Bgr) => Self::Rgb,
+            _ => Self::Grey,
+        }
+    }
+}
+
 /// How much of red, green and blue goes into each, in 1024ths.
 type Matrix = [[i32; 3]; 3];
 
