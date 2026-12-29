@@ -48,7 +48,10 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
 3. Benim paketim (paket 6, masaüstü), dal `claude/vigilant-curie-djd7ef`:
    - ADR-0489 bitti (`3aa41ee`): WolfFiles çöp kutusu, klasör kopyalama, alt klasörlerde arama,
      `trash` komutu. Host testleri ve QEMU masaüstü oturumu geçti; `make test` ve öteki sürümler paket sonunda.
-   - Sıradaki: sanal masaüstleri (ADR-0490), sonra çoklu seçim, köşelere yaslama.
+   - ADR-0490 bitti (`1141408`): dört sanal masaüstü. Host testleri ve QEMU geçti.
+   - ADR-0491 bitti (`136d553`): fare WolfFiles, WolfEditor, WolfSettings ve WolfMonitor içinde çalışıyor.
+     Host testleri ve QEMU (PS/2 fareyle taşıma, çift tık) geçti.
+   - Sıradaki: çoklu seçim, köşelere yaslama; paket sonunda `make test`, dört sürüm, tüm masaüstü testleri, PR.
 
-Boş ADR numarası: 0490. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
+Boş ADR numarası: 0492. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
 QEMU kanıtı fiziksel donanım desteği değildir.
