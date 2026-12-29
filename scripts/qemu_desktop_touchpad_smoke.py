@@ -193,7 +193,9 @@ def glass(desktop: Desktop, screen: Screen, root: Path) -> str:
     x, y = moves(desktop.output[start:].decode(errors="replace"))[-1]
     for left_by in (screen.lift, screen.unplug):
         start = len(desktop.output)
-        for step in range(21):
+        # What the system had not fetched when the screen is pulled out is lost
+        # with it: the finger rests where it is to end.
+        for step in [*range(21), *[20] * 20]:
             screen.frame([at(x + 60 + 5 * step, y - 8 - 2 * step)])
         left_by()
         end = f"WOLFOS_DESKTOP_MOVED window=7 x={x + 100} y={y - 40}\r\n"
