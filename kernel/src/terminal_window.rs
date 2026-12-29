@@ -2200,6 +2200,12 @@ pub mod desk {
             self.files.entry(path).map(|entry| (entry.size, entry.is_dir()))
         }
 
+        /// When what is at `path` was last written, if that is known.
+        #[cfg(wolfos_desktop)]
+        pub fn entry_date(&self, path: &str) -> Option<u64> {
+            self.files.entry(path)?.date()
+        }
+
         /// Check the primary volume for a mount-name collision.
         #[cfg(wolfos_desktop)]
         pub fn primary_entry_exists(&self, path: &str) -> bool {

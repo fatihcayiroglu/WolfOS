@@ -171,6 +171,10 @@ impl Store for MountedStore<'_> {
         self.primary.rename(from, to)
     }
 
+    fn changed(&mut self, path: &str) -> Option<u64> {
+        if self.system(path) { None } else { self.primary.changed(path) }
+    }
+
     fn ready(&mut self, who: u64, path: &str) -> bool {
         self.system(path) || self.primary.ready(who, path)
     }

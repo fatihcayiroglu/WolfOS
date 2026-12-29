@@ -24,7 +24,8 @@
 .equ SYS_REMOVE, 77        # (name, length) -> 0; in data/PROGRAM/ (ADR-0442)
 .equ SYS_RENAME, 78        # (name, length | new length << 16, new name) -> 0
 .equ SYS_MAKE_FOLDER, 79   # (name, length) -> 0
-.equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0
+.equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0; with 1 << 16 in the
+                          # length also when it was written, in seconds since 1970, or 0 (ADR-0516)
 .equ SYS_SYNC, 88          # (ticks to wait, 0 to 1000) -> 0 once every change is on the disk (ADR-0482)
 .equ SYS_WIN_NOTICE, 37    # (window, text, length) -> 0, or -EAGAIN within 5 s (ADR-0505)
 .equ SYS_WIN_ACCESS, 81    # (window, list of its parts, length) -> 0
@@ -117,6 +118,11 @@
 // Memory (ADR-0350): fresh zeroed pages in a heap window, never
 // executable, with a guard page around each region; at most 4096
 // pages a call and 8192 a process (ADR-0456).
+.equ SYS_TRAPS, 38         # (entry | 1 for the clock too, record, GS base) -> 0 (ADR-0514): a fault, and
+                          # with bit 0 the end of each turn, writes 21 words to the record (R15 to R8,
+                          # RDI, RSI, RBP, RBX, RDX, RCX, RAX, RIP, RFLAGS, RSP, vector, error, address)
+                          # and goes on at entry, RDI = record, on the stack below it; entry 0 ends that
+.equ SYS_TRAP_RETURN, 39   # (record) -> goes on with its first 18 words
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0

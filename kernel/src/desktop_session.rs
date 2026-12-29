@@ -468,6 +468,9 @@ impl app_files::Store for DeskFiles<'_, '_> {
     fn info(&mut self, path: &str) -> Result<(u64, bool), app_files::Fail> {
         self.0.entry_info(path).ok_or(app_files::Fail::NotFound)
     }
+    fn changed(&mut self, path: &str) -> Option<u64> {
+        self.0.entry_date(path)
+    }
     fn ready(&mut self, who: u64, path: &str) -> bool {
         self.0.ready(who, path)
     }
@@ -1348,6 +1351,7 @@ fn start_files(ram: &'static mut [u8]) -> &'static mut Files<'static> {
     // to WOLF_FILES.
     let files = unsafe { &mut *(&raw mut WOLF_FILES) };
     files.start_in_place(ram);
+    files.clock = user_app::wall;
     files.attach_archive(wolf_files::Archive::new(archive_read, archive_list));
     files
 }

@@ -56,6 +56,9 @@ pub const SYS_FILE_INFO: u64 = 80;
 /// one whatever happens; only SYNC says that the new one stays.
 pub const SYS_SYNC: u64 = 88;
 pub const INFO_BYTES: usize = 16;
+/// With this in the length, a third u64 follows: when it was last written,
+/// in seconds since 1970, or 0 if that is not known (ADR-0516).
+pub const INFO_DATE: u64 = 1 << 16;
 /// It is a folder; its size is 0.
 pub const INFO_FOLDER: u64 = 1;
 /// It is in the program's own folder, where the program may change it.
@@ -190,6 +193,11 @@ pub trait Store {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail>;
     /// The size of what is at `path`, and whether it is a folder.
     fn info(&mut self, path: &str) -> Result<(u64, bool), Fail>;
+    /// When what is at `path` was last written, in seconds since 1970, if
+    /// that is known (ADR-0516).
+    fn changed(&mut self, _path: &str) -> Option<u64> {
+        None
+    }
     /// Whether `read_file` of `path` would not wait for the disk (ADR-0481).
     /// If not, it is on its way: ask again as `who`.
     fn ready(&mut self, _who: u64, _path: &str) -> bool {
@@ -648,8 +656,9 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         memory: &mut dyn UserMemory,
         store: &mut dyn Store,
     ) -> u64 {
+        let with_date = len & INFO_DATE != 0;
         let mut raw = [0u8; MAX_PATH];
-        let len = match Self::path_arg(memory, addr, len, &mut raw) {
+        let len = match Self::path_arg(memory, addr, len & !INFO_DATE, &mut raw) {
             Ok(len) => len,
             Err(errno) => return errno,
         };
@@ -663,10 +672,12 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
             Err(fail) => return errno(fail),
         };
         let bits = if folder { INFO_FOLDER } else { 0 } | if mine { INFO_OWN } else { 0 };
-        let mut out = [0u8; INFO_BYTES];
+        let mut out = [0u8; INFO_BYTES + 8];
         out[..8].copy_from_slice(&if folder { 0 } else { size }.to_le_bytes());
-        out[8..].copy_from_slice(&bits.to_le_bytes());
-        if memory.write(record, &out) { 0 } else { EFAULT }
+        out[8..INFO_BYTES].copy_from_slice(&bits.to_le_bytes());
+        out[INFO_BYTES..].copy_from_slice(&store.changed(path).unwrap_or(0).to_le_bytes());
+        let bytes = if with_date { out.len() } else { INFO_BYTES };
+        if memory.write(record, &out[..bytes]) { 0 } else { EFAULT }
     }
 
     /// A new version of `data/PROGRAM/NAME`.
@@ -944,6 +955,9 @@ mod tests {
     }
 
     impl Store for Files {
+        fn changed(&mut self, path: &str) -> Option<u64> {
+            path.starts_with("data/note/").then_some(1_800_000_000)
+        }
         fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail> {
             match path {
                 "huge.bin" => return Err(Fail::TooLarge),
@@ -1444,6 +1458,19 @@ mod tests {
         assert_eq!(info(5, "docs", BASE + 2048), (0, 0, INFO_FOLDER));
         assert_eq!(info(5, "data/note", BASE + 2048), (0, 0, INFO_FOLDER | INFO_OWN));
         assert_eq!(info(5, "data/note/n", BASE + 2048), (0, 5, INFO_OWN));
+        // With the date, if there is one: the test's volume says when.
+        for (path, date) in [("data/note/n", 1_800_000_000), ("docs/big.txt", 0)] {
+            let mut page = page_with(path);
+            let args = [BASE, path.len() as u64 | INFO_DATE, BASE + 2048];
+            assert_eq!(call(&mut files, &mut store, 5, SYS_FILE_INFO, args, &mut page), 0);
+            assert_eq!(page.0[2064..2072], u64::to_le_bytes(date));
+        }
+        let mut info = |pid, path: &str, to: u64| {
+            let mut page = page_with(path);
+            let answer = call(&mut files, &mut store, pid, SYS_FILE_INFO, [BASE, path.len() as u64, to], &mut page);
+            (answer, page.0[2048], page.0[2064])
+        };
+        assert_eq!(info(5, "data/note/n", BASE + 2048), (0, 5, 0));
         assert_eq!(info(5, "nope", BASE + 2048), (ENOENT, 0, 0));
         assert_eq!(info(5, "../x", BASE + 2048), (EINVAL, 0, 0));
         assert_eq!(info(5, "hello.txt", BASE), (EFAULT, 0, 0));

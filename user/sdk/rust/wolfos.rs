@@ -76,6 +76,8 @@ pub mod sys {
     pub const IMAGE_WRITE: u64 = 35;
     pub const IMAGE_DESTROY: u64 = 36;
     pub const WIN_NOTICE: u64 = 37;
+    pub const TRAPS: u64 = 38;
+    pub const TRAP_RETURN: u64 = 39;
     pub const MEM_MAP: u64 = 40;
     pub const MEM_UNMAP: u64 = 41;
     pub const MEM_PROTECT: u64 = 42;
@@ -561,11 +563,13 @@ pub struct Info {
     pub folder: bool,
     /// Whether this program may change it.
     pub own: bool,
+    /// When it was last written, in seconds since 1970; 0 if not known.
+    pub date: u64,
 }
 pub fn file_info(path: &str) -> Result<Info, u64> {
-    let mut words = [0u64; 2];
-    check(call(sys::FILE_INFO, path.as_ptr() as u64, path.len() as u64, words.as_mut_ptr() as u64))?;
-    Ok(Info { size: words[0], folder: words[1] & 1 != 0, own: words[1] & 2 != 0 })
+    let mut words = [0u64; 3];
+    check(call(sys::FILE_INFO, path.as_ptr() as u64, path.len() as u64 | 1 << 16, words.as_mut_ptr() as u64))?;
+    Ok(Info { size: words[0], folder: words[1] & 1 != 0, own: words[1] & 2 != 0, date: words[2] })
 }
 /// Wait at most `ticks` (0 to 1000, 100 a second) until every file saved before
 /// is on the disk and stays there if the power goes (ADR-0482); saving one only

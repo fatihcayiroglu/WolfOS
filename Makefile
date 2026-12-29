@@ -548,6 +548,13 @@ desktop-touchpad-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_touchpad_smoke.py
 	python3 scripts/qemu_desktop_touchpad_smoke.py $(OUT)/wolfos-normal.iso
 
+# Programs that raise every exception they can, on one processor and two (ADR-0514).
+.PHONY: desktop-fault-smoke
+desktop-fault-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_fault_smoke.py
+	python3 scripts/qemu_desktop_fault_smoke.py $(OUT)/wolfos-normal.iso
+
 # A USB camera's pictures and microphone on the desktop (ADR-0486).
 .PHONY: desktop-camera-smoke
 desktop-camera-smoke:
