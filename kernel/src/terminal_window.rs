@@ -1239,6 +1239,9 @@ pub mod desk {
         door: bool,
         /// Who comes next, once this desktop is to end.
         next: Option<usize>,
+        /// The files are to be sealed, or opened (ADR-0534).
+        #[cfg(any(test, wolfos_desktop))]
+        seal: Option<bool>,
         /// The desktops the windows are on (ADR-0490).
         spaces: Spaces<{ APPS.len() }>,
         /// The screen whose desktop was changed last, while no window has
@@ -1280,6 +1283,8 @@ pub mod desk {
                 back: None,
                 door: false,
                 next: None,
+                #[cfg(any(test, wolfos_desktop))]
+                seal: None,
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
                 menu: Menu::new(),
@@ -1887,6 +1892,10 @@ pub mod desk {
         fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
             let read = self.0.check(&mut |path, why| bad(path, wolf_files::error_name(why))).map_err(wolf_files::error_name)?;
             Ok((read.files, read.bytes, read.bad))
+        }
+        #[cfg(any(test, wolfos_desktop))]
+        fn sealing(&mut self) -> wolfos_model::file_seal::Kind {
+            self.0.seal_kind()
         }
         #[cfg(any(test, wolfos_desktop))]
         fn people(&mut self, each: &mut dyn FnMut(&str, bool)) {
@@ -4389,6 +4398,7 @@ pub mod desk {
             #[cfg(any(test, wolfos_desktop))]
             {
                 self.checking |= self.files.copy_went();
+                self.checking |= self.files.step_seal() == wolf_files::Step::Went;
             }
             let leaves = self.left()?;
             if !progress && event.is_none() && !entered && leaves.is_none() {
@@ -4497,6 +4507,8 @@ pub mod desk {
                             Action::Open(app) => self.open_app(app)?,
                             Action::Lock => self.lock()?,
                             Action::Ask(purpose) => self.ask(purpose, self.setup.vault)?,
+                            #[cfg(any(test, wolfos_desktop))]
+                            Action::Seal(on) => self.helper.seal = Some(on),
                             _ => {}
                         }
                         Ok((ran, action))
@@ -4575,7 +4587,21 @@ pub mod desk {
             if self.comes_back() {
                 return Ok(());
             }
-            if !self.files.people.several() {
+            if core::mem::take(&mut self.files.let_in) {
+                self.files.people.tried(self.files.people.now(), (0, 0));
+                if self.files.files_locked() {
+                    self.notify(b"Your files stay sealed: the file with their key is gone or damaged")?;
+                }
+                return Ok(());
+            }
+            if self.files.files_locked() {
+                // The record beside the key, if the settings are not what they
+                // were: nothing else opens the files.
+                if self.setup.vault.is_none() {
+                    self.setup.vault = self.files.read_key(None).map(|(_, record)| record);
+                }
+                self.lock()?;
+            } else if !self.files.people.several() {
                 self.left_alone()?;
             } else if self.setup.vault.is_none() {
                 self.ask(Purpose::Set(false), None)?;
@@ -4615,6 +4641,20 @@ pub mod desk {
         #[cfg(any(test, wolfos_desktop))]
         pub fn next(&self) -> Option<usize> {
             self.helper.next
+        }
+
+        /// Whoever typed the passphrase has their files now: the desktop
+        /// begins again with them (ADR-0534).
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn let_in(&mut self) {
+            self.files.let_in = true;
+            self.have(self.files.people.now());
+        }
+
+        /// Whether the files are to be sealed, or opened, if that was asked.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn to_seal(&mut self) -> Option<bool> {
+            self.helper.seal.take()
         }
 
         /// The blank disk, for the next desktop.
@@ -4664,6 +4704,9 @@ pub mod desk {
             self.unlock()?;
             self.put_windows()?;
             // Who started without that session has said no passphrase.
+            // Nor is what they said for that kept for their files.
+            #[cfg(any(test, wolfos_desktop))]
+            let left = left || self.files.files_locked();
             if left {
                 self.meet()?;
             }
@@ -13054,6 +13097,67 @@ pub mod desk {
             assert!(desk.locked() && !desk.at_door());
             assert_eq!(desk.files.come(0), Ok(0));
             assert_eq!(read(&mut desk, wolf_settings::FILE), settings_with(1).as_bytes());
+        }
+
+        /// No cipher, but nothing it turns can be read.
+        struct Turned;
+        impl wolfos_model::file_seal::Cipher for Turned {
+            fn block(&self, _lba: u64, bytes: &mut [u8], _seal: bool) {
+                bytes.iter_mut().for_each(|byte| *byte ^= 0x5a);
+            }
+            fn name(&self, _parent: u16, name: &mut [u8; 32], _seal: bool) {
+                name.iter_mut().for_each(|byte| *byte ^= 0xa5);
+            }
+        }
+
+        #[test]
+        fn sealed_files_are_there_once_the_passphrase_opened_them() {
+            use wolfos_model::file_seal::{Kept, Stage};
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.setup.vault = Some(record(1));
+            desk.focus_app(TERMINAL_ID).unwrap();
+            let mut ask = |desk: &mut Desk<'_>, line: &[u8], words: &str| {
+                say(desk, b"clear", &mut b.screen);
+                press(desk, ENTER_KEY, &mut b.screen);
+                say(desk, line, &mut b.screen);
+                press(desk, ENTER_KEY, &mut b.screen);
+                let shown = (0..desk.grid().1).map(|y| row(desk, y)).collect::<String>();
+                assert!(shown.contains(words), "{words}: {shown}");
+            };
+            ask(&mut desk, b"vault files", "whoever has the disk reads them");
+            ask(&mut desk, b"vault files on", "no disk");
+            assert_eq!(desk.to_seal(), None);
+            let kept = Kept::new(&[7; 32], Stage::Sealed, [1; 32], &record(1).public, &[3; 32]).unwrap();
+            desk.files.keep_key(&record(1), &kept).unwrap();
+            desk.files.give_keys(&Turned, false, true);
+            ask(&mut desk, b"vault files", "being sealed");
+            while desk.files.sealing_ended().is_none() {
+                desk.files.step_seal();
+            }
+            ask(&mut desk, b"vault", "sees only sizes and dates");
+            ask(&mut desk, b"vault remove", "it stays");
+            assert_eq!(desk.asks_for(), None);
+            ask(&mut desk, b"vault files off", "being opened");
+            assert_eq!((desk.to_seal(), desk.to_seal()), (Some(false), None));
+
+            // It starts again, and the settings are not what they were: the
+            // record beside the key is asked for.
+            desk.files.come(0).unwrap();
+            desk.setup.vault = None;
+            desk.meet().unwrap();
+            assert!(desk.locked() && desk.at_door() && desk.files.files_locked());
+            assert_eq!(desk.setup.vault, Some(record(1)));
+            say(&mut desk, b"a long one", &mut b.screen);
+            // As the kernel does it with the key at hand.
+            desk.files.give_keys(&Turned, false, false);
+            desk.let_in();
+            assert_eq!(answer(&mut desk, "a long one", 1, &mut b.screen), Tried::Open);
+            assert_eq!(desk.next(), Some(0));
+            desk.files.come(0).unwrap();
+            desk.helper.next = None;
+            desk.meet().unwrap();
+            assert!(!desk.locked() && desk.files.exists("hello.txt") && !desk.files.let_in);
         }
 
         #[test]

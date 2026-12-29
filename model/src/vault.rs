@@ -41,6 +41,13 @@ pub struct Record {
     pub spare: bool,
 }
 
+pub struct FileName([u8; 18]);
+impl FileName {
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
 /// The most memory a record may ask for: 256 MiB.
 const MOST_BLOCKS: u32 = 256 << 10;
 const MOST_PASSES: u32 = 16;
@@ -69,6 +76,18 @@ impl Record {
         let cost = Cost { blocks: u32::from_le_bytes(bytes[1..5].try_into().ok()?), passes: bytes[5].into() };
         let known = matches!(bytes[0], 1..=4) && Argon2id::takes(cost) && cost.blocks <= MOST_BLOCKS && cost.passes <= MOST_PASSES;
         known.then_some(Self { cost, salt: bytes[6..6 + SALT].try_into().ok()?, public: bytes[6 + SALT..].try_into().ok()?, chip: bytes[0] % 2 == 0, spare: bytes[0] > 2 })
+    }
+
+    /// The file with something that belongs to this passphrase, by its ending:
+    /// another passphrase has another one, so that either is whole whenever the
+    /// power goes.
+    pub fn file(&self, ending: [u8; 3]) -> FileName {
+        let mut name = *b"vault-00000000.---";
+        for (pair, byte) in name[6..14].as_chunks_mut::<2>().0.iter_mut().zip(self.salt) {
+            *pair = [byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[usize::from(digit)]);
+        }
+        name[15..].copy_from_slice(&ending);
+        FileName(name)
     }
 
     /// As a line of `settings.conf` has it.
@@ -131,7 +150,7 @@ fn half(mut long: [u8; 64]) -> Option<[u8; KEY]> {
 }
 
 /// Whether two keys are the same, without telling by the time it takes.
-fn same(one: &[u8; KEY], other: &[u8; KEY]) -> bool {
+pub(crate) fn same(one: &[u8; KEY], other: &[u8; KEY]) -> bool {
     core::hint::black_box(one.iter().zip(other).fold(0, |all, (a, b)| all | (a ^ b))) == 0
 }
 

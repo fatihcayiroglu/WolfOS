@@ -33,6 +33,7 @@ use wolfos_model::device_profile::{Profile, Seen};
 use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::{Ease, POINTERS};
+use wolfos_model::file_seal::Kind;
 use wolfos_model::vault::Purpose;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
@@ -55,7 +56,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"vault files", b"vault files on", b"vault files off", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
@@ -213,6 +214,8 @@ pub enum Action {
     /// Lock the desktop, or ask for a passphrase for this (ADR-0524).
     Lock,
     Ask(Purpose),
+    /// Seal the files on the disk, or open them for good (ADR-0534).
+    Seal(bool),
     /// End what runs and have the next person in (ADR-0531).
     SignOut,
     /// Open `Shell::edit_path` in WolfEditor.
@@ -575,7 +578,7 @@ fn people_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut d
 
 /// `vault`: whether there is a passphrase, and what it guards (ADR-0524).
 #[inline(never)]
-fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dyn Volume) {
     reply.ran = Some("vault");
     let mut setup = facts.setup;
     let there = setup.vault.is_some();
@@ -586,6 +589,9 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             let chip = wanted == b"set tpm";
             reply.action = Action::Ask(if there { Purpose::Replace(chip) } else { Purpose::Set(chip) });
             return;
+        }
+        b"remove" if there && volume.sealing() != Kind::Open => {
+            return reply.put(b"it stays: only it opens your files. `vault files off` opens them for good\r\n");
         }
         b"remove" if there => {
             reply.action = Action::Ask(Purpose::Remove);
@@ -599,8 +605,9 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             setup.patient = wanted == b"lock manual";
             reply.action = Action::Setup(setup);
         }
-        b"remove" | b"recovery" => {}
-        _ => return reply.put(b"vault set [tpm] | recovery | remove, vault lock auto | manual\r\n"),
+        b"files" | b"files on" | b"files off" if there => return files_command(wanted, vault_spare(facts), reply, volume),
+        b"remove" | b"recovery" | b"files" | b"files on" | b"files off" => {}
+        _ => return reply.put(b"vault set [tpm] | recovery | remove, vault lock auto | manual,\r\nvault files [on | off]\r\n"),
     }
     let Some(vault) = &setup.vault else {
         return reply.put(b"no passphrase: the desktop does not lock and nothing is kept secret\r\nfrom who has the disk. `vault set` chooses one\r\n");
@@ -621,7 +628,49 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     } else {
         b"locks: when the screen goes dark, before sleep, and on Wolf+L or `lock`\r\n"
     });
-    reply.put(b"hibernation: only the passphrase opens it\r\nthe files on the disk are not encrypted\r\n");
+    reply.put(b"hibernation: only the passphrase opens it\r\n");
+    say_sealing(volume.sealing(), reply);
+}
+
+fn vault_spare(facts: Facts) -> bool {
+    facts.setup.vault.is_some_and(|vault| vault.spare)
+}
+
+/// `vault files`: whether the files on the disk are sealed (ADR-0534).
+#[inline(never)]
+fn files_command(wanted: &[u8], spare: bool, reply: &mut Reply, volume: &mut dyn Volume) {
+    let now = volume.sealing();
+    let begun = match (wanted, now) {
+        (b"files on" | b"files off", Kind::Locked) => return reply.put(b"they are sealed: `lock` and your passphrase open them first\r\n"),
+        (b"files on", _) if !volume.storage().persistent => return reply.put(b"there is no disk: these files are only in memory\r\n"),
+        (b"files on", Kind::Open | Kind::Turning { opening: true, .. }) => true,
+        (b"files off", Kind::Sealed | Kind::Erasing(_) | Kind::Turning { opening: false, .. }) => false,
+        _ => return say_sealing(now, reply),
+    };
+    reply.action = Action::Seal(begun);
+    if begun {
+        reply.put(b"your files are being sealed, their names too; go on with your work.\r\n`vault files` says how far it is\r\n");
+        if !spare {
+            reply.put(b"Without the passphrase nobody ever reads them again: `vault recovery`\r\nmakes a key for a sheet of paper\r\n");
+        }
+    } else {
+        reply.put(b"your files are being opened: then whoever has the disk reads them\r\n");
+    }
+}
+
+fn say_sealing(now: Kind, reply: &mut Reply) {
+    match now {
+        Kind::Open => reply.put(b"files: whoever has the disk reads them; `vault files on` seals them\r\n"),
+        Kind::Locked => reply.put(b"files: sealed, and locked: `lock` and your passphrase open them\r\n"),
+        Kind::Sealed => reply.put(b"files: sealed; whoever has the disk sees only sizes and dates\r\n"),
+        Kind::Turning { opening, turned, left } => {
+            reply.line(format_args!("files: being {}, {turned} so far", if opening { "opened" } else { "sealed" }));
+            if left != 0 {
+                reply.line(format_args!("{left} could not be: they are damaged, or there is no room"));
+            }
+        }
+        Kind::Erasing(done) => reply.line(format_args!("files: sealed; what lay there before is being erased, {done} %")),
+    }
 }
 
 /// `power`: how the machine treats power (ADR-0487); `power saver` and the
@@ -1500,6 +1549,10 @@ pub trait Volume {
     /// Change who uses it.
     fn change_people(&mut self, _change: PeopleChange, _name: &str) -> Result<(), &'static [u8]> {
         Err(b"no_disk")
+    }
+    /// How the files of whoever is here are kept (ADR-0534).
+    fn sealing(&mut self) -> Kind {
+        Kind::Open
     }
     /// Where the files live (ADR-0342).
     fn storage(&mut self) -> Storage {
@@ -3597,7 +3650,7 @@ impl Shell {
                     reply.ran = Some("vault");
                     return reply.put(b"it stays: this machine is not yours alone, see `people`\r\n");
                 }
-                return vault_command(trim(rest), facts, reply);
+                return vault_command(trim(rest), facts, reply, volume);
             }
             if let Some(rest) = copy[..n].strip_prefix(b"people")
                 && rest.first().is_none_or(|&b| b == b' ')
