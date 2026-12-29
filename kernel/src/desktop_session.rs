@@ -2108,7 +2108,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
             return true;
         }
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) | Action::Lock | Action::Ask(_) | Action::SignOut => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) | Action::Lock | Action::Ask(_) | Action::Seal(_) | Action::SignOut => {}
         Action::Halt => {
             return true;
         }
@@ -2408,7 +2408,7 @@ fn keep_log(desk: &mut Desk<'_>) {
     const OLDER: &str = "logs/stop-before.txt";
     static mut TEXT: [u8; 64 << 10] = [0; 64 << 10];
     // It tells what everybody did: it waits for the owner.
-    if desk.comes_back() || !desk.volume_files().all_seen() {
+    if desk.comes_back() || !desk.volume_files().all_seen() || desk.volume_files().files_locked() {
         return;
     }
     // SAFETY: boot CPU only, and nothing below comes back here.
@@ -2731,6 +2731,7 @@ struct Begun {
 #[inline(never)]
 fn come(files: &mut Files<'static>, person: usize) {
     let come = files.come(person);
+    crate::file_keys::forget(files);
     let (now, of) = (files.people.now(), files.people.count());
     if of > 1 {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_PERSON place={now} of={of}\n"));

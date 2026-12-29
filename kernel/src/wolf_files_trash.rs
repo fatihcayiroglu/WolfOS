@@ -116,7 +116,7 @@ impl Files<'_> {
 
     /// Move `path` to the trash, a folder with all that is in it.
     pub fn trash(&mut self, path: &str) -> Result<(), Error> {
-        if self.archive_path(path) {
+        if self.archive_path(path) || is_key(path) {
             return Err(Error::ReadOnly);
         }
         if within(path, TRASH) {

@@ -504,6 +504,8 @@ desktop-session-smoke:
 	python3 scripts/qemu_desktop_photos_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_media_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_people_smoke.py $(OUT)/wolfos-normal.iso
+	# Files only their person can read, and the power cut meanwhile (ADR-0534).
+	python3 scripts/qemu_desktop_seal_smoke.py $(OUT)/wolfos-normal.iso
 	# The calculator's kinds (ADR-0527).
 	python3 scripts/qemu_desktop_calc_smoke.py $(OUT)/wolfos-normal.iso
 	# Commands, the magnifier, the screen reader and the keyboard (ADR-0460).
@@ -1668,6 +1670,7 @@ test:
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin wolfpkg-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin file-cipher-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/line_input.rs -o $(OUT)/line_input_tests
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests

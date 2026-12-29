@@ -58,6 +58,7 @@ pub mod disk_pattern;
 pub mod argon2id;
 pub mod blake2b;
 pub mod boot_slots;
+pub mod file_seal;
 pub mod framebuffer_text;
 pub mod sha256;
 pub mod handoff;

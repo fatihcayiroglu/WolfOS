@@ -311,6 +311,11 @@ mod last_log;
 // The passphrase: Argon2id and X25519 (ADR-0524).
 #[cfg(wolfos_desktop)]
 mod vault;
+// The files only their person can read (ADR-0534).
+#[cfg(wolfos_desktop)]
+mod file_cipher;
+#[cfg(wolfos_desktop)]
+mod file_keys;
 // WolfFiles over a WolfFS volume on a RAM disk (ADR-0335).
 #[cfg(any(test, wolfos_desktop))]
 mod wolf_files;

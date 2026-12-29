@@ -22,6 +22,11 @@ mod tabs;
 #[cfg(any(test, wolfos_desktop))]
 #[path = "wolf_files_people.rs"]
 mod whose;
+#[cfg(any(test, wolfos_desktop))]
+#[path = "wolf_files_seal.rs"]
+mod sealing;
+#[cfg(any(test, wolfos_desktop))]
+use wolffs::{Seal, Turning};
 pub use trash_folder::TRASH;
 use marks::{Marks, Slots};
 pub use marks::Pick;
@@ -32,6 +37,12 @@ pub use wolffs::Disk;
 pub use wolffs::Error;
 use wolffs::{Entry, IoError, NAME_BYTES, Progress};
 pub use wolffs::{Step, Verified};
+#[cfg(any(test, wolfos_desktop))]
+use sealing::is_key;
+#[cfg(not(any(test, wolfos_desktop)))]
+const fn is_key(_path: &str) -> bool {
+    false
+}
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
@@ -385,6 +396,9 @@ impl Prompt {
 /// Who asks for a file with `Files::ready`: a program by its pid, and these.
 pub const BY_FILES: u64 = u64::MAX;
 pub const BY_SHELL: u64 = u64::MAX - 1;
+/// The work of sealing files, which nobody waits for (ADR-0534).
+#[cfg(any(test, wolfos_desktop))]
+const BY_SEALING: u64 = u64::MAX - 3;
 
 /// A path held between WolfFS calls.
 #[derive(Clone, Copy)]
@@ -591,6 +605,16 @@ pub struct Files<'a> {
     /// Who uses the machine, and whose files these are (ADR-0531).
     #[cfg(any(test, wolfos_desktop))]
     pub people: People,
+    /// Whether whoever is here has sealed files, and the keys were given
+    /// (ADR-0534).
+    #[cfg(any(test, wolfos_desktop))]
+    sealed: Option<bool>,
+    #[cfg(any(test, wolfos_desktop))]
+    sealing: Option<sealing::Sealing>,
+    /// Whoever is here typed their passphrase, and the desktop begins again
+    /// for them, with their files.
+    #[cfg(any(test, wolfos_desktop))]
+    pub let_in: bool,
     /// The number of the last file held (ADR-0532): none is used twice.
     #[cfg(any(test, wolfos_desktop))]
     holds: u64,
@@ -743,6 +767,12 @@ impl<'a> Files<'a> {
             origins: [0; ORIGINS_BYTES],
             #[cfg(any(test, wolfos_desktop))]
             people: People::new(),
+            #[cfg(any(test, wolfos_desktop))]
+            sealed: None,
+            #[cfg(any(test, wolfos_desktop))]
+            sealing: None,
+            #[cfg(any(test, wolfos_desktop))]
+            let_in: false,
             #[cfg(any(test, wolfos_desktop))]
             holds: 0,
             #[cfg(any(test, wolfos_desktop))]
@@ -1005,10 +1035,14 @@ impl<'a> Files<'a> {
 
     /// Use `store`, whose volume is mounted as `next`.
     fn switch(&mut self, store: Store<'a>) {
+        #[cfg(any(test, wolfos_desktop))]
+        self.stop_sealing();
         self.disk = store;
         self.check = None;
         core::mem::swap(&mut self.volume, &mut self.next);
         self.next = None;
+        #[cfg(any(test, wolfos_desktop))]
+        self.lock_files();
         self.error = None;
         self.home();
         self.cut = None;
@@ -1231,7 +1265,11 @@ impl<'a> Files<'a> {
 
     /// Write a whole file for WolfEditor, in one WolfFS transaction.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
-        if self.archive_path(path) { return Err(Error::ReadOnly); }
+        if self.archive_path(path) || is_key(path) { return Err(Error::ReadOnly); }
+        self.write_whole(path, data)
+    }
+
+    fn write_whole(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.date_changes(dated(self.clock, path));
         volume.write(&mut self.disk, &mut self.scratch, path, data)
@@ -1241,7 +1279,7 @@ impl<'a> Files<'a> {
     /// checked, written in one transaction, whatever its size. Folders and
     /// names already taken are refused.
     pub fn copy_file(&mut self, from: &str, to: &str) -> Result<(), Error> {
-        if self.archive_path(to) { return Err(Error::ReadOnly); }
+        if self.archive_path(to) || is_key(to) { return Err(Error::ReadOnly); }
         if self.archive_path(from) {
             if self.exists(to) { return Err(Error::AlreadyExists); }
             let bytes = (self.archive.ok_or(Error::NotFound)?.read)(from)?;
@@ -1285,6 +1323,11 @@ impl<'a> Files<'a> {
         }
         self.close();
         self.settle()?;
+        #[cfg(any(test, wolfos_desktop))]
+        {
+            self.stop_sealing();
+            self.sealed = None;
+        }
         (self.check, self.volume, self.error) = (None, None, Some(Error::Ejected));
         self.home();
         Ok(())
@@ -1442,7 +1485,7 @@ impl<'a> Files<'a> {
 
     /// Delete the file or empty folder `path`, in one transaction.
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {
-        if self.archive_path(path) { return Err(Error::ReadOnly); }
+        if self.archive_path(path) || is_key(path) { return Err(Error::ReadOnly); }
         let (slot, id) = (self.slot_of(path), self.entry(path).and_then(|entry| entry.id()));
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.remove(&mut self.disk, &mut self.scratch, path)?;
@@ -1453,7 +1496,7 @@ impl<'a> Files<'a> {
 
     /// Move or rename `from` to `to`, in one transaction.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
-        if self.archive_path(from) || self.archive_path(to) { return Err(Error::ReadOnly); }
+        if self.archive_path(from) || self.archive_path(to) || is_key(from) || is_key(to) { return Err(Error::ReadOnly); }
         let slots = [self.slot_of(from), self.slot_of(to)];
         // An empty folder there is replaced; to its own name nothing goes.
         let id = self.entry(to).and_then(|entry| entry.id()).filter(|_| slots[0] != slots[1]);
@@ -2654,6 +2697,8 @@ pub const fn error_name(error: Error) -> &'static [u8] {
         Error::Geometry => b"geometry",
         Error::NotFormatted => b"not_formatted",
         Error::Ejected => b"ejected",
+        #[cfg(any(test, wolfos_desktop))]
+        Error::Locked => b"locked",
         Error::Busy => b"busy",
         Error::Corrupt => b"corrupt",
         Error::NotFound => b"not_found",
