@@ -469,7 +469,7 @@ fn give_way(now: Now) {
             });
             let sleep = first.min().unwrap_or(FOREVER).saturating_sub(ticks);
             if sleep != 0 {
-                let outside = crate::process::outside();
+                let outside = crate::process::outside() || crate::socket::any();
                 drop(threads);
                 wolfos::sleep(if outside { 1 } else { sleep.min(100) });
                 threads = THREADS.get();

@@ -132,6 +132,13 @@ struct wolf_address { u8 family /* 4 or 6 */, zero; u16 port; u32 zeros; u8 ip[1
 struct wolf_letter { struct wolf_address peer; u8 data[NET_DATAGRAM]; };
 static inline i64 wolf_net_datagram(const char *host, size_t len, u32 port) { return wolf_call(SYS_NET_DATAGRAM, (u64)host, len, port); }
 static inline i64 wolf_net_listen(int kind, u32 port) { return wolf_call(SYS_NET_LISTEN, (u64)kind, port, 0); }
+/* Who is at the other side (ADR-0519), its name's n-th address, 0 the one in
+ * use: 0, -EAGAIN while the name is looked up, -ENOENT if there are not so
+ * many. And this side's. */
+static inline i64 wolf_net_other(i64 net, u8 n, struct wolf_address *who) { return wolf_call(SYS_NET_STATUS, 3 | (u64)n << 8, (u64)net, (u64)who); }
+static inline i64 wolf_net_own(i64 net, struct wolf_address *who) { return wolf_call(SYS_NET_STATUS, 4, (u64)net, (u64)who); }
+/* This side of a stream has sent everything; it still hears the other. */
+static inline i64 wolf_net_finish(i64 net) { return wolf_call(SYS_NET_CLOSE, (u64)net, 1, 0); }
 /* The next caller's handle, and who it is unless `who` is 0. */
 static inline i64 wolf_net_accept(i64 net, struct wolf_address *who) { return wolf_call(SYS_NET_ACCEPT, (u64)net, (u64)who, 0); }
 /* For a listener of datagrams: n bytes of `letter->data`; how many came. */

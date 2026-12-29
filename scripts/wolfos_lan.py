@@ -275,15 +275,16 @@ class Lan:
         elif key in self.streams:
             self.streams[key].segment(seq, ack, flags, window, data)
 
-    def check(self) -> str | None:
-        """What was wrong with what the guest sent, if anything."""
+    def check(self, unknown: int = 1) -> str | None:
+        """What was wrong with what the guest sent, if anything; it asked
+        `unknown` times for a name that does not exist."""
         if self.problems:
             return "; ".join(self.problems[:5])
         if self.leased != 1:
             return f"{self.leased} leases for one"
-        if [name for name, _, _ in self.names] != ["wolfos.test", "wolfos.test", "nobody.test"]:
+        if [name for name, _, _ in self.names] != ["wolfos.test", "wolfos.test"] + ["nobody.test"] * unknown:
             return f"names asked for: {self.names}"
-        (_, first, one), _, (_, second, two) = self.names
+        (_, first, one), _, (_, second, two) = self.names[:3]
         if first == second or one == two or min(one, two) < 49152:
             return f"predictable DNS questions: {self.names}"
         if len(self.streams) != 1:

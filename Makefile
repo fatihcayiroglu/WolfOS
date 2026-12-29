@@ -1177,11 +1177,12 @@ protected-desktop-smoke:
 	python3 scripts/protected_desktop_load_smoke.py $(OUT)/wolfos-protected-desktop.iso
 
 .PHONY: e1000e-desktop-smoke
-e1000e-desktop-smoke:
+e1000e-desktop-smoke: windows-programs
 	$(MAKE) iso FLAVOR=e1000e-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_e1000e_desktop_smoke.py
 	python3 scripts/e1000e_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
 	python3 scripts/https_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
+	python3 scripts/windows_net_smoke.py $(OUT)/wolfos-e1000e-desktop.iso $(OUT)/windows
 
 .PHONY: e1000e-smoke
 e1000e-smoke:

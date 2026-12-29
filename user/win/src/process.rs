@@ -434,6 +434,7 @@ fn region() -> Result<(u64, *mut u8), u32> {
 
 /// Carry what is on its way between programs, and see who has ended.
 pub fn pump() {
+    crate::socket::look();
     if window::any_shown() {
         // What the person does, and what is to be seen of the windows.
         message::pull();
