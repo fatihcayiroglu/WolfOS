@@ -4,6 +4,8 @@
 #![no_std]
 #![no_main]
 
+mod more;
+
 use core::ffi::c_void;
 use core::fmt::Write;
 use core::ptr::{null, null_mut};
@@ -86,6 +88,9 @@ struct Bars {
 unsafe extern "system" {
     fn GetStdHandle(which: u32) -> usize;
     fn WriteFile(file: usize, from: *const u8, bytes: u32, done: *mut u32, overlapped: usize) -> i32;
+    /// FILE_APPEND_DATA, OPEN_ALWAYS
+    fn CreateFileW(name: *const u16, rights: u32, share: u32, security: usize, how: u32, flags: u32, like: usize) -> usize;
+    fn CloseHandle(handle: usize) -> i32;
     fn ExitProcess(code: u32) -> !;
     fn GetModuleHandleW(name: *const u16) -> usize;
     fn GlobalAlloc(flags: u32, bytes: usize) -> usize;
@@ -265,6 +270,12 @@ fn say(words: core::fmt::Arguments<'_>) {
     let mut line = Line([0; 160], 0);
     let _ = writeln!(line, "{words}");
     let _ = Out.write_str(core::str::from_utf8(&line.0[..line.1]).unwrap_or("?\n"));
+    // And at the end of a file, where who runs the check can read it.
+    unsafe {
+        let file = CreateFileW(wide("C:\\gui.txt").at(), 4, 3, 0, 4, 0, 0);
+        WriteFile(file, line.0.as_ptr(), line.1 as u32, &mut 0, 0);
+        CloseHandle(file);
+    }
 }
 static FAILED: AtomicU32 = AtomicU32::new(0);
 fn check(what: &str, fine: bool) {
@@ -697,7 +708,7 @@ fn controls() {
         check("GetSystemMetrics", GetSystemMetrics(0) >= 640 && GetSystemMetrics(1) >= 480);
         let found = FindResourceW(module(), 14, 9);
         let keys = LockResource(LoadResource(module(), found));
-        same("FindResource", (SizeofResource(module(), found), keys.add(2).read()), (16, b'S'));
+        same("FindResource", (SizeofResource(module(), found), keys.add(2).read()), (24, b'S'));
     }
     say(format_args!("GUI controls"));
 }
@@ -845,6 +856,7 @@ extern "system" fn main_window(window: Window, what: u32, w: usize, l: isize) ->
                     let answer = MessageBoxW(window, wide("Shall this window stay?").at(), wide("About").at(), 0x24);
                     say(format_args!("GUI box={answer}"));
                 }
+                106 => more::choose(window),
                 id => {
                     let mut line = [0u8; 64];
                     GetWindowTextA(FIELD.load(SeqCst), line.as_mut_ptr(), 64);
@@ -869,6 +881,8 @@ extern "system" fn WinMainCRTStartup() -> ! {
     menus();
     controls();
     dialogs();
+    more::system();
+    more::common();
     say(format_args!("GUI failed={}", FAILED.load(SeqCst)));
     register("Main", main_window);
     unsafe {
