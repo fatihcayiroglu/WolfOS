@@ -1,0 +1,13 @@
+[package]
+name = "wolfos-wolfdx"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfDX: draws what Direct3D 11 programs say, without a GPU and without the machine (ADR-0522)"
+
+[lib]
+doctest = false
+
+[dependencies]
+libm = "0.2.16"
