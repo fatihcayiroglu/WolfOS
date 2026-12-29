@@ -10,7 +10,7 @@ import time
 
 from qemu_desktop_session_smoke import (
     APP_EXIT, APP_SPAWN, BELOW_STATUS, CELL, FRAME_OFFSET, HELLO_TEXT, Qmp, button, reader_run, rel,
-    seeded_size, wait_for,
+    ready, seeded_size, wait_for,
 )
 from qemu_wolfdisplay_dual_head_smoke import connected_loopback
 
@@ -155,6 +155,30 @@ def carried(proc, qmp, out, deadline, notes, hello):
     wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path=notes/hello.txt bytes={size} crc=ok\r\n".encode(), deadline, start)
     print("PASS: the mouse carried a file into a folder and opened both", flush=True)
 
+    # ADR-0492: both files of that folder to the trash together, and back.
+    def tap(*names):
+        for name in names:
+            qmp.keys(name)
+            time.sleep(0.2)
+
+    def opened(path):
+        size = seeded_size(FILES_SOURCE.read_text(), path.split("/", 1)[1] if path.endswith("hello.txt") else "notes/today.txt")
+        wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path={path} bytes={size} crc=ok\r\n".encode(), deadline, start)
+
+    start = len(out)
+    tap("backspace", "ctrl-a", "delete", "delete")
+    time.sleep(1)
+    tap("t", "ret")
+    opened(".trash/hello.txt")
+    tap("backspace", "down", "ret")
+    opened(".trash/today.txt")
+    tap("backspace", "z")
+    time.sleep(1)
+    tap("t", "f3", *keys("today.txt"), "ret")
+    opened("notes/today.txt")
+    tap("backspace", "esc")
+    print("PASS: two marked files went to the trash together and came back", flush=True)
+
 
 def desktops(proc, qmp, out, deadline):
     # ADR-0490: which of WolfTerminal (2), WolfMonitor (3) and WolfFiles (7),
@@ -175,6 +199,38 @@ def desktops(proc, qmp, out, deadline):
         if len(rows) != len(want):
             raise ValueError(f"unexpected windows after {chord}: {rows}")
     print("PASS: windows went to another desktop and came back, WolfFiles was taken along", flush=True)
+
+
+def snapped(proc, qmp, out, deadline):
+    # ADR-0493: WolfTerminal carried by its title bar to the left edge gets that
+    # half, the keys give the lower quarter, and Down where it was. The log has
+    # the corner of what is in the frame.
+    r = ready(out.decode(errors="replace"))
+    for _ in range(4):
+        qmp.send(*rel(-1000, -1000))
+    qmp.send(*rel(r.tx + 100, r.ty - FRAME_OFFSET[1] // 2))
+    cols = (r.width // 2 - 2 * FRAME_OFFSET[0]) // CELL[0]
+
+    def step(act, corner):
+        start = len(out)
+        act()
+        wait_for(proc, out, f"WOLFOS_DESKTOP_MOVED window=2 x={corner[0]} y={corner[1]}\r\n".encode(), deadline, start)
+        return out[start:].decode(errors="replace")
+
+    def carry():
+        qmp.send(button(True))
+        qmp.send(*rel(-r.width, 200))
+        qmp.send(button(False))
+
+    log = step(carry, (FRAME_OFFSET[0], BELOW_STATUS + FRAME_OFFSET[1]))
+    if not re.search(rf"^WOLFOS_DESKTOP_RESIZE window=2 cols={cols} rows=\d+ maximized=0\r$", log, re.MULTILINE):
+        raise ValueError(f"WolfTerminal did not get half of the screen: {log}")
+    start = len(out)
+    qmp.keys("meta_l-down")
+    wait_for(proc, out, f"WOLFOS_DESKTOP_RESIZE window=2 cols={cols} rows=".encode(), deadline, start)
+    time.sleep(0.3)
+    step(lambda: qmp.keys("meta_l-down"), (r.tx, r.ty))
+    print("PASS: a window carried to the edge filled that half, then a quarter, and went back", flush=True)
 
 
 def main():
@@ -208,6 +264,7 @@ def main():
                 # docs, notes, system, hello.txt, from the third row on.
                 carried(proc, qmp, out, deadline, 3, 5)
                 desktops(proc, qmp, out, deadline)
+                snapped(proc, qmp, out, deadline)
                 return 0
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 1, "reader",
                     0, reader_run(1, len(README))[3])
@@ -245,6 +302,7 @@ def main():
             # data, docs, notes, system, bootcopy.txt, hello.txt.
             carried(proc, qmp, out, time.monotonic() + 30, 4, 7)
             desktops(proc, qmp, out, time.monotonic() + 30)
+            snapped(proc, qmp, out, time.monotonic() + 30)
             return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         print(f"FAIL: {error}\n{out[-3000:].decode(errors='replace')}", file=sys.stderr)

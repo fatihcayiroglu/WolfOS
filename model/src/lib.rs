@@ -77,6 +77,7 @@ pub mod typeset;
 pub mod unicode_tables;
 pub mod words;
 pub mod unicode_text;
+pub mod snap;
 pub mod spaces;
 pub mod trash;
 pub mod display_scale;
