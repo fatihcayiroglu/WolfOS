@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 — sorular, güvenilen yayıncılar, WolfStore
+
+- PR #703 (0524..0533) yeşil P0 ve uyarı denetimiyle birleşti: main `6587f2c`. Main P0 koşusu 52640573414 izleniyor;
+  bitmeden yeni birleştirme yok.
+- Yerel `wolfbridge` = bu yedek (`fdd7de9`, main içinde): 0534 şifreli dosyalar, 0535 WolfFS'te 16384 kayıt,
+  0536 programların soruları (çağrı 96) ve kişinin seçtiği yayıncılar, 0537 WolfStore (`user/store`, `user/web/src/catalog.rs`).
+- Geçenler: wolfos-web 7+, terminal_window 137, desktop_shell 73, wolfpkg 12, `qemu_desktop_questions_smoke.py`,
+  `store_desktop_smoke.py` (protected-desktop). fdd7de9'da tam yerel sınama koşuyor (`make test` ve 12 masaüstü hedefi).
+- Boş: ADR 0538, sistem çağrısı 97.
+- Sırada: yerel sınama geçince yeni PR; ölçülü önyükleme (PCR), WolfBrowser, WolfSettings'te kasa/kişi, donanım, uzun süreli kararlılık;
+  WolfBridge'de PE32, D3DCompile, DirectSound/WASAPI, WolfDX hızı.
+
 ## Güncelleme 2026-12-29 (son) — WolfVault, TPM ve çökme kaydı
 
 - PR #702 (ADR-0514..0523) yeşil P0 ve uyarı denetimiyle birleşti: main `4370cc6`. Main P0 koşusu 52596004144 yeşil bitti.
