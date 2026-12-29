@@ -72,7 +72,7 @@ impl Below {
 }
 
 /// Whether `path` is `folder` or in it.
-fn within(path: &str, folder: &str) -> bool {
+pub(super) fn within(path: &str, folder: &str) -> bool {
     path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
