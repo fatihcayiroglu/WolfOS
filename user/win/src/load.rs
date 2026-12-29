@@ -239,7 +239,8 @@ pub fn load(name: &str, beside: Option<&str>) -> Result<u64, Problem> {
             return Ok(module.base);
         }
     }
-    if let Some(own) = library::by_name(&short) {
+    let own = library::by_name(&short);
+    if let Some(own) = own.filter(|_| !library::replaced(&short)) {
         return Ok(own);
     }
     let path = if name.contains(['\\', '/']) {
@@ -250,6 +251,9 @@ pub fn load(name: &str, beside: Option<&str>) -> Result<u64, Problem> {
         let here = alloc::format!("{folder}\\{short}");
         if files::exists(&here) { here } else { files::full(&short) }
     };
+    if let Some(own) = own.filter(|_| !files::exists(&path)) {
+        return Ok(own);
+    }
     let base = place_file(&path, short)?;
     if LOADED.get().runs {
         tell_of(base, 1);
@@ -496,6 +500,7 @@ pub fn run(base: u64) -> ! {
         loaded.modules.iter().find(|m| m.base == base).map_or(0, |m| m.base + m.image.entry as u64)
     };
     LOADED.get().runs = true;
+    crate::crt::begin();
     tell_all(1);
     // SAFETY: the entry of the image, checked to be inside it.
     let start: extern "win64" fn(u64) -> u32 = unsafe { core::mem::transmute(entry) };

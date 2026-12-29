@@ -303,7 +303,7 @@ pub struct Start<'a> {
 }
 
 /// The file a command line means by its first word.
-fn find(command: &str) -> Option<String> {
+pub fn find(command: &str) -> Option<String> {
     let command = command.trim_start();
     let ending = |path: &str| {
         let last = path.rsplit(['\\', '/']).next().unwrap_or(path);

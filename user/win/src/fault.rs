@@ -21,6 +21,7 @@ const FAST_FAIL: u32 = 0xc000_0409;
 const UNWIND: u32 = 0xc000_0027;
 /// C++: where to go on is asked of a function of the program.
 const CONSOLIDATE: u32 = 0x8000_0029;
+const LONG_JUMP: u32 = 0x8000_0026;
 
 const NONCONTINUABLE: u32 = 1;
 const UNWINDING: u32 = 2;
@@ -206,6 +207,45 @@ global_asm!(
     "    mov rdi, rsp",
     "    call {unwound}",
     "    ud2",
+    // `_setjmp(buffer, frame)`: what a function keeps for its caller, as
+    // _JUMP_BUFFER has it. And `longjmp(buffer, value)`.
+    ".global win_setjmp",
+    "win_setjmp:",
+    "    mov [rcx], rdx",
+    "    mov [rcx + 8], rbx",
+    "    lea rax, [rsp + 8]",
+    "    mov [rcx + 0x10], rax",
+    "    mov [rcx + 0x18], rbp",
+    "    mov [rcx + 0x20], rsi",
+    "    mov [rcx + 0x28], rdi",
+    "    mov [rcx + 0x30], r12",
+    "    mov [rcx + 0x38], r13",
+    "    mov [rcx + 0x40], r14",
+    "    mov [rcx + 0x48], r15",
+    "    mov rax, [rsp]",
+    "    mov [rcx + 0x50], rax",
+    "    stmxcsr [rcx + 0x58]",
+    "    fnstcw [rcx + 0x5c]",
+    "    movdqu [rcx + 0x60], xmm6",
+    "    movdqu [rcx + 0x70], xmm7",
+    "    movdqu [rcx + 0x80], xmm8",
+    "    movdqu [rcx + 0x90], xmm9",
+    "    movdqu [rcx + 0xa0], xmm10",
+    "    movdqu [rcx + 0xb0], xmm11",
+    "    movdqu [rcx + 0xc0], xmm12",
+    "    movdqu [rcx + 0xd0], xmm13",
+    "    movdqu [rcx + 0xe0], xmm14",
+    "    movdqu [rcx + 0xf0], xmm15",
+    "    xor eax, eax",
+    "    ret",
+    ".global win_longjmp",
+    "win_longjmp:",
+    "    sub rsp, 1240",
+    "    KEEP_CONTEXT rsp, 1240",
+    "    mov rdi, rsp",
+    "    call {jumped}",
+    "    ud2",
+    jumped = sym jumped,
     raised = sym raised,
     unwound = sym unwound,
 );
@@ -216,6 +256,9 @@ unsafe extern "C" {
     pub fn win_capture();
     pub fn win_raise();
     pub fn win_unwind();
+    /// `_setjmp` and `longjmp`.
+    pub fn win_setjmp();
+    pub fn win_longjmp();
 }
 
 /// This thread's stack.
@@ -416,6 +459,36 @@ extern "C" fn unwound(context: *mut Context) -> ! {
     unwind_to(context, frame, target, context.general[8] as *mut Record, context.general[9])
 }
 
+/// `longjmp(buffer, value)`: with a frame in the buffer, those above it are
+/// told that they are left.
+extern "C" fn jumped(context: *mut Context) -> ! {
+    // SAFETY: on this stack, written by `win_longjmp`.
+    let context = unsafe { *context };
+    let [_, buffer, value, ..] = context.general;
+    let value = u64::from((value as u32).max(1));
+    let frame = crate::raw::get(buffer as *const u64);
+    if frame == 0 {
+        jump(context, buffer, value);
+    }
+    let mut record = Record { code: LONG_JUMP, flags: 0, next: 0, address: context.rip, count: 1, gap: 0, information: [0; 15] };
+    record.information[0] = buffer;
+    let target = crate::raw::get((buffer + 0x50) as *const u64);
+    unwind_to(context, frame, target, &mut record, value)
+}
+
+/// Go on where `setjmp` returned, which now returns `value`.
+fn jump(mut context: Context, buffer: u64, value: u64) -> ! {
+    let word = |at: u64| crate::raw::get((buffer + at) as *const u64);
+    context.general[RAX] = value;
+    // RBX, RSP, RBP, RSI, RDI and R12 to R15.
+    for (n, register) in [3, 4, 5, 6, 7, 12, 13, 14, 15].into_iter().enumerate() {
+        context.general[register] = word(8 + 8 * n as u64);
+    }
+    context.rip = word(0x50);
+    context.float[256..416].copy_from_slice(crate::raw::bytes((buffer + 0x60) as *const u8, 160));
+    go_on(&context)
+}
+
 /// Leave every frame up to `frame`, telling each, and go on at `target` there.
 fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, value: u64) -> ! {
     let mut own = Record { code: UNWIND, flags: 0, next: 0, address: at.rip, count: 0, gap: 0, information: [0; 15] };
@@ -452,6 +525,9 @@ fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, valu
         if last {
             // SAFETY: as above.
             let told = unsafe { *record };
+            if told.code == LONG_JUMP {
+                jump(at, told.information[0], value);
+            }
             at.rip = if told.code == CONSOLIDATE && told.count != 0 {
                 // SAFETY: C++'s own convention: the first argument is the
                 // function that says where to go on.
