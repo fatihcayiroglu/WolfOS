@@ -2626,7 +2626,9 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
+        | win_calls::SYS_WIN_TITLE..=win_calls::SYS_WIN_SIZE
         | wolfos_model::random_service::SYS_RANDOM
+        | wolfos_model::font_service::SYS_FONTS
         | wolfos_model::camera_service::SYS_CAMERA_STATUS..=wolfos_model::camera_service::SYS_CAMERA_CLOSE
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
         | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM

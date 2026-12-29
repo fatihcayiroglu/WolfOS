@@ -261,6 +261,20 @@ impl AppWindows {
         }
     }
 
+    /// Another title; false if it is the one it had.
+    pub fn set_title(&mut self, slot: usize, title: &[u8]) -> Result<bool, Fail> {
+        if title.is_empty() || title.len() > TITLE_BYTES || core::str::from_utf8(title).is_err() {
+            return Err(Fail::Title);
+        }
+        let Some(Some(record)) = self.slots.get_mut(slot) else { return Err(Fail::Handle) };
+        if &record.title[..record.title_len] == title {
+            return Ok(false);
+        }
+        record.title[..title.len()].copy_from_slice(title);
+        record.title_len = title.len();
+        Ok(true)
+    }
+
     /// Queue `event` for the window; false if it was dropped.
     pub fn push(&mut self, slot: usize, event: Event) -> bool {
         let Some(Some(record)) = self.slots.get_mut(slot) else { return false };

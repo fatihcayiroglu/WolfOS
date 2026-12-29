@@ -75,6 +75,7 @@ pub mod paint;
 pub mod bidi;
 pub mod fit;
 pub mod font;
+pub mod font_service;
 pub mod key_layouts;
 mod key_sheets;
 pub mod input_method;
