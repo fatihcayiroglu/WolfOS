@@ -710,9 +710,9 @@ def with_tpm(installed, device):
                 command(desktop.qmp, WRONG)
                 desktop.wait(f"WOLFOS_VAULT_NOT_TRIED reason={why}", start)
                 # The paper opens it without that TPM's part.
-                for _ in WRONG:
-                    desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "backspace"}])
-                    time.sleep(.1)
+                # What could not be tried is still there.
+                desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "esc"}])
+                time.sleep(.5)
                 say(desktop, keys[0], "unlock", "open", True)
             return body
 

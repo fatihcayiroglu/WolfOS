@@ -178,7 +178,7 @@ fn rust_apps(path: &std::path::Path) {
         "user/sdk/rust/wolfos.rs"]);
     checked(&rustc, &args);
     let extern_sdk = format!("wolfos={}", sdk.display());
-    for shared in ["bmp", "calculator", "deflate", "formula", "integers", "jpeg", "picture_view", "png", "real", "units", "yuv"].map(|name| format!("model/src/{name}.rs")) {
+    for shared in ["bmp", "calculator", "deflate", "formula", "integers", "jpeg", "jpeg_writer", "picture_edit", "picture_view", "png", "png_writer", "real", "units", "yuv"].map(|name| format!("model/src/{name}.rs")) {
         println!("cargo:rerun-if-changed={shared}");
     }
     for name in ["rinfo", "peek", "cube", "gallery", "ask", "serve", "family", "calc", "view", "camera"] {
