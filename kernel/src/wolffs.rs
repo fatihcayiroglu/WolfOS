@@ -775,6 +775,7 @@ pub struct VolumeOf<const FILES: usize> {
     #[cfg(any(test, wolffs_writer))]
     files: u32,
     entries: Table<FILES>,
+    root: Root,
     /// The committed superblock carries `TREE`.
     #[cfg(any(test, wolffs_writer))]
     tree: bool,
@@ -928,19 +929,30 @@ fn levels<const FILES: usize>(entries: &Table<FILES>, index: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// The directory paths begin in, and how many names lead to it: the root of
+/// the volume, or that of the person who uses it (ADR-0531).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Root {
+    id: u16,
+    depth: u8,
+}
+
+/// The parent of what is not below the root in use: no directory's id.
+const OUTSIDE: u16 = u16::MAX;
+
 /// Split `path` into its directory's id and its last name. Every name must
 /// be valid; every name but the last must be an existing directory.
-fn resolve<'p, const FILES: usize>(entries: &Table<FILES>, path: &'p str) -> Result<(u16, &'p str), Error> {
+fn resolve<'p, const FILES: usize>(entries: &Table<FILES>, root: Root, path: &'p str) -> Result<(u16, &'p str), Error> {
     // The whole path is checked before any of it is looked up, so a bad
     // name is reported as one wherever it stands.
     if !path.split('/').all(valid_name) {
         return Err(Error::BadName);
     }
-    if path.split('/').count() > MAX_DEPTH {
+    if usize::from(root.depth) + path.split('/').count() > MAX_DEPTH {
         return Err(Error::TooDeep);
     }
     let (directories, last) = path.rsplit_once('/').unwrap_or(("", path));
-    let mut parent = 0u16;
+    let mut parent = root.id;
     for name in directories.split('/').filter(|_| !directories.is_empty()) {
         let index = lookup(entries, parent, name).ok_or(Error::NotFound)?;
         parent = entries.get(index).id().ok_or(Error::NotADirectory)?;
@@ -1099,6 +1111,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             #[cfg(any(test, wolffs_writer))]
             files: sb.files,
             entries: Table::EMPTY,
+            root: Root::default(),
             #[cfg(any(test, wolffs_writer))]
             tree: sb.tree,
             #[cfg(any(test, wolffs_writer))]
@@ -1227,37 +1240,62 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.entries.iter().filter(|e| e.record).count()
     }
 
+    /// From now on every path begins in the directory at `path` of the whole
+    /// volume, and nothing outside it can be named; with an empty one, the
+    /// whole volume is seen again (ADR-0531). A volume that is mounted anew
+    /// is seen whole.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn enter(&mut self, path: &str) -> Result<(), Error> {
+        let mut root = Root::default();
+        if !path.is_empty() {
+            let (parent, name) = resolve(&self.entries, root, path)?;
+            let index = lookup(&self.entries, parent, name).ok_or(Error::NotFound)?;
+            root = Root { id: self.entries.get(index).id().ok_or(Error::NotADirectory)?, depth: path.split('/').count() as u8 };
+        }
+        self.root = root;
+        Ok(())
+    }
+
+    /// An entry of the table as whoever is in `root` sees it: in it, below it
+    /// or outside. A directory below keeps its id, so its children do too.
+    pub fn seen(&self, entry: Entry) -> Entry {
+        let parent = match entry.parent {
+            parent if parent == self.root.id => 0,
+            0 => OUTSIDE,
+            parent => parent,
+        };
+        Entry { parent, ..entry }
+    }
+
     /// Every file and directory, wherever it is.
     #[cfg(any(test, wolffs_writer))]
     pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
-        self.entries.iter().filter(|e| e.used())
+        self.entries.iter().filter(|e| e.used()).map(|e| self.seen(e))
     }
 
     /// The files and directories directly in directory `parent`; 0 is the
     /// root.
     #[cfg(any(test, wolffs_writer))]
     pub fn children(&self, parent: u16) -> impl Iterator<Item = Entry> + '_ {
-        self.entries
-            .iter()
-            .filter(move |e| e.used() && e.parent == parent)
+        self.entries().filter(move |e| e.parent == parent)
     }
 
     /// `children`, each with the slot it stands in.
     #[cfg(any(test, wolfos_desktop))]
     pub fn children_at(&self, parent: u16) -> impl Iterator<Item = (usize, Entry)> + '_ {
-        self.entries.iter().enumerate().filter(move |(_, e)| e.used() && e.parent == parent)
+        self.entries.iter().enumerate().filter(|(_, e)| e.used()).map(|(slot, e)| (slot, self.seen(e))).filter(move |(_, e)| e.parent == parent)
     }
 
     /// The file or directory in `slot`.
     #[cfg(any(test, wolfos_desktop))]
     pub fn at(&self, slot: usize) -> Option<Entry> {
-        (slot < FILES).then(|| self.entries.get(slot)).filter(Entry::used)
+        (slot < FILES).then(|| self.entries.get(slot)).filter(Entry::used).map(|e| self.seen(e))
     }
 
     /// The file or directory at `path`, names joined by '/'.
     pub fn find(&self, path: &str) -> Option<Entry> {
-        let (parent, name) = resolve(&self.entries, path).ok()?;
-        lookup(&self.entries, parent, name).map(|index| self.entries.get(index))
+        let (parent, name) = resolve(&self.entries, self.root, path).ok()?;
+        lookup(&self.entries, parent, name).map(|index| self.seen(self.entries.get(index)))
     }
 
     /// `entry`'s path from the root, written into `out`, which
@@ -1276,7 +1314,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             }
             at = at.checked_sub(1)?;
             out[at] = b'/';
-            current = self.entries.get(directory_index(&self.entries, current.parent)?);
+            current = self.seen(self.entries.get(directory_index(&self.entries, current.parent)?));
         }
         let len = out.len() - at;
         out.copy_within(at.., 0);
@@ -1304,7 +1342,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if scratch.len() != self.block_size {
             return Err(Error::Geometry);
         }
-        let (parent, last) = resolve(&self.entries, name)?;
+        let (parent, last) = resolve(&self.entries, self.root, name)?;
         let entry = self.entries.get(lookup(&self.entries, parent, last).ok_or(Error::NotFound)?);
         if entry.dir {
             return Err(Error::IsADirectory);
@@ -1327,7 +1365,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// for `dev` (ADR-0481); see `Disk::ready`. True if there is no such file.
     #[cfg(any(test, wolfos_desktop))]
     pub fn ready(&self, dev: &mut impl Disk, who: u64, name: &str, copies: bool) -> bool {
-        let found = resolve(&self.entries, name).ok().and_then(|(parent, last)| lookup(&self.entries, parent, last));
+        let found = resolve(&self.entries, self.root, name).ok().and_then(|(parent, last)| lookup(&self.entries, parent, last));
         let Some(index) = found.filter(|&index| self.entries.get(index).file()) else { return true };
         let room = if copies { self.room(self.entries.get(index).size) } else { 0 };
         dev.ready(who, room, &|each| runs_of(&self.entries, index).for_each(|(first, count)| each(first, count)))
@@ -1354,7 +1392,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     ) -> Result<(), Error> {
         if self.stale { return Err(Error::Remount); }
         if scratch.len() != self.block_size { return Err(Error::Geometry); }
-        let (parent, last) = resolve(&self.entries, name)?;
+        let (parent, last) = resolve(&self.entries, self.root, name)?;
         let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
         let entry = self.entries.get(index);
         if entry.dir { return Err(Error::IsADirectory); }
@@ -1391,7 +1429,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     ) -> Result<u32, Error> {
         if self.stale { return Err(Error::Remount); }
         if scratch.len() != self.block_size { return Err(Error::Geometry); }
-        let (parent, last) = resolve(&self.entries, name)?;
+        let (parent, last) = resolve(&self.entries, self.root, name)?;
         let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
         let entry = self.entries.get(index);
         if entry.dir { return Err(Error::IsADirectory); }
@@ -1436,7 +1474,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     ) -> Result<(Entry, u32), Error> {
         if self.stale { return Err(Error::Remount); }
         if scratch.len() != self.block_size { return Err(Error::Geometry); }
-        let (parent, last) = resolve(&self.entries, name)?;
+        let (parent, last) = resolve(&self.entries, self.root, name)?;
         let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
         let entry = self.entries.get(index);
         if entry.dir { return Err(Error::IsADirectory); }
@@ -1916,7 +1954,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         size: u64,
         crc: u32,
     ) -> Result<Placed, Error> {
-        let (parent, name) = resolve(&self.entries, path)?;
+        let (parent, name) = resolve(&self.entries, self.root, path)?;
         if self.generation == u64::MAX {
             return Err(Error::GenerationExhausted);
         }
@@ -2002,7 +2040,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             }
             let placed = volume.place_file(before, to, source.size, source.crc)?;
             // The source's slot is not one this change set.
-            let (parent, name) = resolve(&volume.entries, from)?;
+            let (parent, name) = resolve(&volume.entries, volume.root, from)?;
             let index = lookup(&volume.entries, parent, name).ok_or(Error::NotFound)?;
             let old = runs_of(&volume.entries, index).flat_map(|(first, count)| first..first + count);
             let (mut crc, mut left) = (!0u32, source.size);
@@ -2028,7 +2066,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     #[cfg(any(test, wolffs_writer))]
     pub fn mkdir(&mut self, dev: &mut impl Disk, scratch: &mut [u8], path: &str) -> Result<(), Error> {
         self.change(dev, scratch, |volume, before, _, _| {
-            let (parent, name) = resolve(&volume.entries, path)?;
+            let (parent, name) = resolve(&volume.entries, volume.root, path)?;
             if lookup(&volume.entries, parent, name).is_some() {
                 return Err(Error::AlreadyExists);
             }
@@ -2047,7 +2085,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     #[cfg(any(test, wolffs_writer))]
     pub fn remove(&mut self, dev: &mut impl Disk, scratch: &mut [u8], path: &str) -> Result<(), Error> {
         self.change(dev, scratch, |volume, before, _, _| {
-            let (parent, name) = resolve(&volume.entries, path)?;
+            let (parent, name) = resolve(&volume.entries, volume.root, path)?;
             let index = lookup(&volume.entries, parent, name).ok_or(Error::NotFound)?;
             if let Some(id) = volume.entries.get(index).id()
                 && volume.children(id).next().is_some()
@@ -2079,7 +2117,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         to: &str,
     ) -> Result<(), Error> {
         self.usable(scratch)?;
-        if self.find(from).is_some() && resolve(&self.entries, from) == resolve(&self.entries, to) {
+        if self.find(from).is_some() && resolve(&self.entries, self.root, from) == resolve(&self.entries, self.root, to) {
             return Ok(());
         }
         self.change(dev, scratch, |volume, before, _, _| volume.move_entry(before, from, to).map(|()| None))
@@ -2087,9 +2125,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
 
     #[cfg(any(test, wolffs_writer))]
     fn move_entry(&mut self, before: &mut Before, from: &str, to: &str) -> Result<(), Error> {
-        let (from_parent, from_name) = resolve(&self.entries, from)?;
+        let (from_parent, from_name) = resolve(&self.entries, self.root, from)?;
         let source = lookup(&self.entries, from_parent, from_name).ok_or(Error::NotFound)?;
-        let (parent, name) = resolve(&self.entries, to)?;
+        let (parent, name) = resolve(&self.entries, self.root, to)?;
         let moving = self.entries.get(source).id();
         if let Some(id) = moving {
             let mut above = parent;
@@ -3459,6 +3497,58 @@ mod tests {
     }
 
     #[test]
+    fn whoever_is_in_a_directory_sees_and_changes_nothing_outside_it() {
+        let (mut dev, mut volume, mut scratch) = tree(48);
+        let mut out = [0u8; 1024];
+        let list = |volume: &Volume| {
+            let mut buf = [0u8; PATH_BYTES];
+            let mut seen: Vec<String> = volume.entries().filter_map(|entry| volume.path(&entry, &mut buf).map(str::to_string)).collect();
+            seen.sort();
+            seen
+        };
+        assert_eq!(volume.enter("top"), Err(Error::NotADirectory));
+        assert_eq!(volume.enter("nowhere"), Err(Error::NotFound));
+        assert_eq!(list(&volume).len(), 5);
+        volume.enter("docs").unwrap();
+        assert_eq!(list(&volume), ["old", "old/plan", "plan"]);
+        assert_eq!(volume.children_at(0).count(), 2);
+        assert_eq!(volume.children(0).count(), 2);
+        let old = volume.find("old").unwrap();
+        assert_eq!((old.parent(), volume.find("old/plan").unwrap().parent()), (0, old.id().unwrap()));
+        // What is outside has no name here.
+        for path in ["top", "docs", "docs/plan", "/top", "../top", "old/../../top", "", "."] {
+            assert!(volume.find(path).is_none(), "{path}");
+            assert!(volume.read(&mut dev, &mut scratch, path, &mut out).is_err());
+            assert!(volume.remove(&mut dev, &mut scratch, path).is_err());
+            assert!(volume.rename(&mut dev, &mut scratch, path, "mine").is_err());
+            assert!(volume.copy(&mut dev, &mut scratch, path, "mine").is_err());
+        }
+        assert_eq!(volume.read(&mut dev, &mut scratch, "plan", &mut out), Ok(700));
+        // The same names as outside are others.
+        volume.write(&mut dev, &mut scratch, "top", b"mine").unwrap();
+        volume.mkdir(&mut dev, &mut scratch, "docs").unwrap();
+        volume.rename(&mut dev, &mut scratch, "plan", "docs/plan").unwrap();
+        volume.copy(&mut dev, &mut scratch, "docs/plan", "again").unwrap();
+        volume.remove(&mut dev, &mut scratch, "old/plan").unwrap();
+        assert_eq!(list(&volume), ["again", "docs", "docs/plan", "old", "top"]);
+        // As deep as the whole volume may be, and no deeper.
+        let mut path = String::from("d");
+        for _ in 2..MAX_DEPTH {
+            volume.mkdir(&mut dev, &mut scratch, &path).unwrap();
+            path += "/d";
+        }
+        assert_eq!(volume.mkdir(&mut dev, &mut scratch, &path), Ok(()));
+        path += "/d";
+        assert_eq!(volume.mkdir(&mut dev, &mut scratch, &path), Err(Error::TooDeep));
+        // Seen whole again, and mounted anew.
+        volume.enter("").unwrap();
+        assert_eq!(volume.read(&mut dev, &mut scratch, "top", &mut out), Ok(300));
+        assert_eq!(volume.read(&mut dev, &mut scratch, "docs/top", &mut out), Ok(4));
+        let again = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(list(&again), list(&volume));
+    }
+
+    #[test]
     fn directories_hold_files_by_path_and_survive_a_mount() {
         let (mut dev, volume, mut scratch) = tree(48);
         assert_eq!(
@@ -3773,7 +3863,7 @@ mod tests {
         let mut probe = dev.clone();
         let volume = Volume::mount(&mut probe, &mut scratch).unwrap();
         let at = |path: &str| {
-            let (parent, name) = resolve(&volume.entries, path).unwrap();
+            let (parent, name) = resolve(&volume.entries, volume.root, path).unwrap();
             lookup(&volume.entries, parent, name).unwrap()
         };
         let (docs, old, plan, top) = (at("docs"), at("docs/old"), at("docs/plan"), at("top"));
@@ -3884,7 +3974,7 @@ mod tests {
     }
 
     fn runs_at(volume: &Volume, path: &str) -> Vec<(u64, u64)> {
-        let (parent, name) = resolve(&volume.entries, path).unwrap();
+        let (parent, name) = resolve(&volume.entries, volume.root, path).unwrap();
         runs_of(&volume.entries, lookup(&volume.entries, parent, name).unwrap()).collect()
     }
 
@@ -4150,7 +4240,7 @@ mod tests {
     fn records_that_break_the_rules_are_corrupt() {
         let (dev, volume, _, _) = split(64);
         let big = {
-            let (parent, name) = resolve(&volume.entries, "big").unwrap();
+            let (parent, name) = resolve(&volume.entries, volume.root, "big").unwrap();
             lookup(&volume.entries, parent, name).unwrap()
         };
         let first = volume.entries.iter().position(|e| e.record).unwrap();

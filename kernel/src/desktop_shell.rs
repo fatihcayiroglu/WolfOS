@@ -55,7 +55,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
@@ -213,6 +213,8 @@ pub enum Action {
     /// Lock the desktop, or ask for a passphrase for this (ADR-0524).
     Lock,
     Ask(Purpose),
+    /// End what runs and have the next person in (ADR-0531).
+    SignOut,
     /// Open `Shell::edit_path` in WolfEditor.
     Edit,
     /// Open an application, or show it if it is open.
@@ -535,6 +537,41 @@ pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Argument
 /// without a key that is kept elsewhere (ADR-0513).
 #[cfg(protected_desktop)]
 pub const NOT_ALLOWED: &str = "the_disk_would_show_what_is_open";
+
+/// `people`: who uses this machine, and who else may (ADR-0531).
+#[inline(never)]
+fn people_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dyn Volume) {
+    reply.ran = Some("people");
+    let (verb, name) = wanted.split_at(wanted.iter().position(|&b| b == b' ').unwrap_or(wanted.len()));
+    let change = match (verb, trim(name)) {
+        (b"", _) => None,
+        (b"add", [_, ..]) if facts.setup.vault.is_none() => {
+            return reply.put(b"nobody was added: without a passphrase of your own your files would be\r\nanybody's. `vault set` chooses one\r\n");
+        }
+        (b"add", name @ [_, ..]) => Some((PeopleChange::Add, name)),
+        (b"remove", name @ [_, ..]) => Some((PeopleChange::Remove, name)),
+        (b"name", name @ [_, ..]) => Some((PeopleChange::Call, name)),
+        _ => return reply.put(b"people, people add|remove NAME, people name YOURS, signout\r\n"),
+    };
+    if let Some((change, name)) = change {
+        if let Err(why) = volume.change_people(change, core::str::from_utf8(name).unwrap_or("")) {
+            reply.ran = Some("people_failed");
+            reply.put(b"people: ");
+            reply.put(why);
+            return reply.put(b"\r\n");
+        }
+        reply.put(match change {
+            PeopleChange::Add => &b"added: they choose a passphrase when they first come; `signout` lets them\r\n"[..],
+            PeopleChange::Remove => b"gone, and their files are in the trash\r\n",
+            PeopleChange::Call => b"",
+        });
+    }
+    let mut first = true;
+    volume.people(&mut |name, here| {
+        reply.line(format_args!("  {name}{}{}", if first { ", the owner" } else { "" }, if here { " (here)" } else { "" }));
+        first = false;
+    });
+}
 
 /// `vault`: whether there is a passphrase, and what it guards (ADR-0524).
 #[inline(never)]
@@ -1439,6 +1476,13 @@ pub trait Volume {
     fn trash_ready(&mut self) -> bool {
         true
     }
+    /// Give `each` who uses the machine, and whether that is who is here
+    /// (ADR-0531). The owner is the first.
+    fn people(&mut self, _each: &mut dyn FnMut(&str, bool)) {}
+    /// Change who uses it.
+    fn change_people(&mut self, _change: PeopleChange, _name: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_disk")
+    }
     /// Where the files live (ADR-0342).
     fn storage(&mut self) -> Storage {
         Storage::default()
@@ -1498,6 +1542,15 @@ pub trait Volume {
     fn check(&mut self, _bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
         Err(b"no_volume")
     }
+}
+
+/// What the owner does about who uses the machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeopleChange {
+    Add,
+    Remove,
+    /// The owner's own name.
+    Call,
 }
 
 /// Where the shell's files live, for `disk`.
@@ -3520,7 +3573,23 @@ impl Shell {
             if let Some(rest) = copy[..n].strip_prefix(b"vault")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
+                let mut count = 0;
+                volume.people(&mut |_, _| count += 1);
+                if trim(rest) == b"remove" && count > 1 {
+                    reply.ran = Some("vault");
+                    return reply.put(b"it stays: this machine is not yours alone, see `people`\r\n");
+                }
                 return vault_command(trim(rest), facts, reply);
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"people")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return people_command(trim(rest), facts, reply, volume);
+            }
+            if &copy[..n] == b"signout" {
+                reply.ran = Some("signout");
+                reply.action = Action::SignOut;
+                return;
             }
             if &copy[..n] == b"energy" {
                 return energy_command(procs, reply);
@@ -3606,7 +3675,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes, Up/Down recall,\r\n    Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault people signout sleep hibernate halt\r\n  poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes, Up/Down recall,\r\n    Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",

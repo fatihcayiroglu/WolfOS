@@ -1377,14 +1377,15 @@ struct ProgramMemory {
     depth: &'static mut [u16],
 }
 
-/// The frames of `program_memory`: the first one's address, and how many.
-static mut PROGRAM_FRAMES: (u64, usize) = (0, 0);
+/// The frames of `program_memory`: the first one's address, how many, and the
+/// pixels of a window in them.
+static mut PROGRAM_FRAMES: (u64, usize, usize) = (0, 0, 0);
 
 /// Give them back once the desktop has ended.
 fn free_program_memory() {
     // SAFETY: boot CPU only; the desktop that had them has returned, and the
     // programs drew into them through it alone.
-    let (at, count) = unsafe { core::mem::replace(&mut *(&raw mut PROGRAM_FRAMES), (0, 0)) };
+    let (at, count, _) = unsafe { core::mem::replace(&mut *(&raw mut PROGRAM_FRAMES), (0, 0, 0)) };
     let freed = (0..count as u64).filter(|n| crate::pmm::free_frame(at + n * 4096).is_ok()).count();
     if freed != count {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=memory freed={freed} of={count}\n"));
@@ -1393,37 +1394,52 @@ fn free_program_memory() {
 
 /// Memory for the programs' windows, kept while the desktop runs: a 64th of
 /// what is free for each, from what the largest window needs at 100 percent
-/// to what it needs at 400 (ADR-0457). None if there is not even the least.
-fn program_memory(hhdm: u64) -> Option<ProgramMemory> {
+/// to what it needs at 400 (ADR-0457). False if there is not even the least.
+fn program_memory(hhdm: u64) -> bool {
     const PAGE: usize = 4096;
     let free = crate::pmm::statistics().free_frames() / 64 * PAGE / 4;
     // At most the largest window at 400 percent.
     let mut pixels = (free / desk::PROGRAM_PIXELS).clamp(1, 16) * desk::PROGRAM_PIXELS;
     loop {
-        // Four bytes a pixel for each window, two for the depths.
-        let bytes = pixels * (4 * app_windows::SLOTS + 2);
-        if let Some(at) = crate::pmm::allocate_run(bytes.div_ceil(PAGE)) {
+        let frames = program_bytes(pixels).div_ceil(PAGE);
+        if let Some(at) = crate::pmm::allocate_run(frames) {
             // SAFETY: boot CPU only.
-            unsafe { PROGRAM_FRAMES = (at, bytes.div_ceil(PAGE)) };
-            let at = hhdm.checked_add(at)? as *mut u32;
-            // SAFETY: these frames are this call's alone until the
-            // desktop has ended; the HHDM maps all of RAM, and what is written first is zeros.
-            let all = unsafe {
-                core::ptr::write_bytes(at.cast::<u8>(), 0, bytes);
-                core::slice::from_raw_parts_mut(at, bytes / 4)
-            };
-            let (windows, depth) = all.split_at_mut(pixels * app_windows::SLOTS);
-            let mut windows = windows.chunks_exact_mut(pixels);
-            let windows = core::array::from_fn(|_| windows.next().unwrap_or_default());
-            // SAFETY: two depths in each word, all of them zero.
-            let depth = unsafe { core::slice::from_raw_parts_mut(depth.as_mut_ptr().cast(), pixels) };
-            return Some(ProgramMemory { windows, depth });
+            unsafe { PROGRAM_FRAMES = (at, frames, pixels) };
+            return hhdm.checked_add(at).is_some();
         }
         if pixels == desk::PROGRAM_PIXELS {
-            return None;
+            return false;
         }
         pixels = (pixels / 2).max(desk::PROGRAM_PIXELS);
     }
+}
+
+/// Four bytes a pixel for each window, two for the depths.
+const fn program_bytes(pixels: usize) -> usize {
+    pixels * (4 * app_windows::SLOTS + 2)
+}
+
+/// That memory for one desktop, with nothing in it.
+///
+/// # Safety
+///
+/// `program_memory` got it, and nothing of a desktop before is in use.
+unsafe fn program_windows(hhdm: u64) -> ProgramMemory {
+    // SAFETY: boot CPU only.
+    let (at, _, pixels) = unsafe { PROGRAM_FRAMES };
+    let (at, bytes) = ((hhdm + at) as *mut u32, program_bytes(pixels));
+    // SAFETY: these frames are the desktop's alone until it has ended, as the
+    // caller says; the HHDM maps all of RAM, and what is written first is zeros.
+    let all = unsafe {
+        core::ptr::write_bytes(at.cast::<u8>(), 0, bytes);
+        core::slice::from_raw_parts_mut(at, bytes / 4)
+    };
+    let (windows, depth) = all.split_at_mut(pixels * app_windows::SLOTS);
+    let mut windows = windows.chunks_exact_mut(pixels);
+    let windows = core::array::from_fn(|_| windows.next().unwrap_or_default());
+    // SAFETY: two depths in each word, all of them zero.
+    let depth = unsafe { core::slice::from_raw_parts_mut(depth.as_mut_ptr().cast(), pixels) };
+    ProgramMemory { windows, depth }
 }
 
 static mut BUFFERS: Buffers = Buffers {
@@ -2020,6 +2036,9 @@ fn ran(
     if let Action::Screenshot(shot) = action {
         screenshot(shot, desk, shown);
     }
+    if matches!(action, Action::SignOut) {
+        desk.sign_out();
+    }
     if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
         prove(desk);
         desk.close_files();
@@ -2047,7 +2066,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
             return true;
         }
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) | Action::Lock | Action::Ask(_) => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) | Action::Lock | Action::Ask(_) | Action::SignOut => {}
         Action::Halt => {
             return true;
         }
@@ -2346,7 +2365,8 @@ fn keep_log(desk: &mut Desk<'_>) {
     const FILE: &str = "logs/last-stop.txt";
     const OLDER: &str = "logs/stop-before.txt";
     static mut TEXT: [u8; 64 << 10] = [0; 64 << 10];
-    if desk.comes_back() {
+    // It tells what everybody did: it waits for the owner.
+    if desk.comes_back() || !desk.volume_files().all_seen() {
         return;
     }
     // SAFETY: boot CPU only, and nothing below comes back here.
@@ -2391,7 +2411,24 @@ fn report_check(desk: &mut Desk<'_>) {
 /// End every program and report it, so nothing runs, and no frame stays
 /// leased, in a halted machine. A program stranded on a lost AP keeps its
 /// frames, as always. Interrupts are off on return.
-fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
+fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> Option<usize> {
+    end_programs(desk, services);
+    desk.close_files();
+    crate::desktop_disk::settle();
+    crate::tpm_desk::rest();
+    crate::last_log::ordered();
+    x86_64::instructions::interrupts::disable();
+    crate::idle_clock::report();
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_STACK deepest_kib={} of={}\n",
+        crate::bsp_stack::deepest().div_ceil(1024), crate::bsp_stack::BSP_STACK_SIZE / 1024,
+    ));
+    serial::write_line("WOLFOS_DESKTOP_HALT");
+    None
+}
+
+/// End every program, and what the devices do for them.
+fn end_programs(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     let start = user_app::ticks();
     loop {
         let mut live = [0u64; user_app::MAX];
@@ -2414,17 +2451,6 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     }
     // A call answered above may have opened the device again.
     services.borrow_mut().stop();
-    desk.close_files();
-    crate::desktop_disk::settle();
-    crate::tpm_desk::rest();
-    crate::last_log::ordered();
-    x86_64::instructions::interrupts::disable();
-    crate::idle_clock::report();
-    serial::write_fmt(format_args!(
-        "WOLFOS_DESKTOP_STACK deepest_kib={} of={}\n",
-        crate::bsp_stack::deepest().div_ceil(1024), crate::bsp_stack::BSP_STACK_SIZE / 1024,
-    ));
-    serial::write_line("WOLFOS_DESKTOP_HALT");
 }
 
 /// An application's place in its lifecycle, as the serial log names it.
@@ -2537,10 +2563,9 @@ fn desktop(
     // SAFETY: boot CPU only, once; it is only ever shared from here on.
     let speaker: &RefCell<Speaker> = unsafe { &*(&raw const SPEAKER) };
     let services = RefCell::new(Services { service, queues, device, network, link, speaker, spoken: Spoken::default(), volume: Controls::new() });
-    let Some(view) = Viewport::chosen(boot.width, boot.height, AUTO, None) else {
-        unavailable("unsupported_screen")
-    };
-    let (width, height) = view.logical_size();
+    if Viewport::chosen(boot.width, boot.height, AUTO, None).is_none() {
+        unavailable("unsupported_screen");
+    }
     // The composed pixels are 0xAARRGGBB, written as they are.
     if boot.shifts != (16, 8, 0) {
         unavailable("pixel_format");
@@ -2606,45 +2631,13 @@ fn desktop(
     // The word lists the input methods choose from stand behind the fonts.
     let words = boot.fonts.and_then(Words::find).unwrap_or(Words::NONE);
     serial::write_fmt(format_args!("WOLFOS_DESKTOP_WORDS found={}\n", u8::from(!words.is_empty())));
-    let Some(memory) = program_memory(boot.hhdm) else { unavailable("memory") };
-    serial::write_fmt(format_args!("WOLFOS_DESKTOP_PROGRAM_MEMORY windows={} pixels={}\n", app_windows::SLOTS, memory.depth.len()));
-    let windows = desk::Buffers {
-        // SAFETY: BSP only, once; the desk exclusively owns its cells.
-        settings_window: desk::SettingsWindow::closed(unsafe { &mut *(&raw mut SETTINGS_WINDOW) }, Layout::Us),
-        // SAFETY: boot CPU only, once; nothing else refers to these.
-        terminal_window: desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ),
-        wolf_files,
-        files_window: desk::FilesWindow::closed(unsafe { &mut *(&raw mut FILES_WINDOW) }, Layout::Us),
-        editor_window: desk::EditorWindow::closed(unsafe { &mut *(&raw mut EDITOR_WINDOW) }, Layout::TurkishQ),
-        wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
-        programs: memory.windows,
-        program_depth: memory.depth,
-        program_images: &mut buffers.program_images,
-        // SAFETY: as for the windows above.
-        image_memory: unsafe { &mut *(&raw mut IMAGE_MEMORY) },
-        // SAFETY: as for the windows above.
-        program_windows: unsafe { &mut *(&raw mut PROGRAM_WINDOWS) },
-        // SAFETY: as for the windows above.
-        input: unsafe { &mut *(&raw mut INPUT_METHOD) },
-        // SAFETY: as for the windows above.
-        reader: unsafe { &mut *(&raw mut INPUT_READER) },
-        // SAFETY: as for the windows above.
-        helper: unsafe { &mut *(&raw mut HELPER) },
-        speaker,
-        words,
-    };
-    let mut kernel = KernelProcs { services: &services };
-    let mut screens = Shared(adapters);
-    let mut desk = open(width, height, windows);
-    HHDM.store(boot.hhdm, Ordering::Release);
-    if let Some(disk) = spare {
-        desk.set_spare_disk(disk);
+    if !program_memory(boot.hhdm) {
+        unavailable("memory");
     }
-    let mut on_disk = desk.files_on_disk();
-    desk.set_programs(&user_app::PROGRAMS, &mut kernel);
-    desk.set_screens(&mut screens);
+    // SAFETY: boot CPU only.
+    serial::write_fmt(format_args!("WOLFOS_DESKTOP_PROGRAM_MEMORY windows={} pixels={}\n", app_windows::SLOTS, unsafe { PROGRAM_FRAMES.2 }));
+    HHDM.store(boot.hhdm, Ordering::Release);
     let mut shown = Shown::new(adapters, boot.fonts);
-    desk.set_glyphs(shown.glyphs());
     // The mouse is set up while every PS/2 IRQ is still masked.
     x86_64::instructions::interrupts::disable();
     let found = mouse(&boot);
@@ -2666,11 +2659,120 @@ fn desktop(
         None => serial::write_line("WOLFOS_DESKTOP_CLOCK_UNAVAILABLE"),
     }
     shown.arrow = found.is_ok();
+    // What was there from the start is no news.
     #[cfg(protected_desktop)]
-    if let Before::Asks(record) = before {
+    while crate::device_watch::heard().is_some() {}
+    crate::cpu_speed::start();
+    crate::energy::start();
+    crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
+    #[cfg(protected_desktop)]
+    let _kept = sounding::Kept::new(&services);
+    let mut begun = Some(Begun { #[cfg(protected_desktop)] before, gave_up });
+    // One desktop after the other, for as long as somebody comes (ADR-0531).
+    let mut next = Some(wolf_files.read_people());
+    while let Some(person) = next {
+        // SAFETY: boot CPU only; the desktop before has ended.
+        come(unsafe { &mut *(&raw mut WOLF_FILES) }, person);
+        next = session(&boot, adapters, &services, (&mut shown, found == Ok(true)), words, &mut spare, begun.take());
+    }
+}
+
+/// What the first desktop has to say.
+struct Begun {
+    #[cfg(protected_desktop)]
+    before: Before,
+    /// The kernel WolfStart gave up on, which someone waits for.
+    gave_up: bool,
+}
+
+/// Have `person`'s files, or the owner's if those are not there.
+#[inline(never)]
+fn come(files: &mut Files<'static>, person: usize) {
+    let come = files.come(person);
+    let (now, of) = (files.people.now(), files.people.count());
+    if of > 1 {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_PERSON place={now} of={of}\n"));
+    }
+    if let Err(why) = come && files.summary().is_some() {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_PERSON_ERROR reason={why:?}\n"));
+    }
+}
+
+/// What is at `place`, as it is when WolfOS starts: nothing of whoever had it
+/// before. Copied from where it is kept, for it is too large for the stack.
+///
+/// # Safety
+///
+/// Nothing refers to it, and nothing will but by what this returns.
+unsafe fn anew<T>(place: *mut T, first: &'static T) -> &'static mut T {
+    // SAFETY: as the caller says; the types here own nothing that is dropped.
+    unsafe {
+        core::ptr::copy_nonoverlapping(first, place, 1);
+        &mut *place
+    }
+}
+
+/// The desktop for one person, until the machine stops or somebody else comes:
+/// then who that is.
+#[inline(never)]
+fn session(
+    boot: &Boot,
+    adapters: &'static RefCell<Adapters>,
+    services: &RefCell<Services<'_>>,
+    (shown, wheel): (&mut Shown<'static>, bool),
+    words: Words<'static>,
+    spare: &mut Option<&'static mut dyn wolf_files::Disk>,
+    begun: Option<Begun>,
+) -> Option<usize> {
+    let Some(view) = Viewport::chosen(boot.width, boot.height, AUTO, None) else {
+        unavailable("unsupported_screen")
+    };
+    let (width, height) = view.logical_size();
+    // SAFETY: boot CPU only; it is only ever shared.
+    let speaker: &RefCell<Speaker> = unsafe { &*(&raw const SPEAKER) };
+    // SAFETY: `desktop` got it, and has one session at a time.
+    let memory = unsafe { program_windows(boot.hhdm) };
+    let windows = desk::Buffers {
+        // SAFETY: BSP only, once; the desk exclusively owns its cells.
+        settings_window: desk::SettingsWindow::closed(unsafe { &mut *(&raw mut SETTINGS_WINDOW) }, Layout::Us),
+        // SAFETY: boot CPU only, once; nothing else refers to these.
+        terminal_window: desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ),
+        // SAFETY: as for the windows above; `desktop` is done with it.
+        wolf_files: unsafe { &mut *(&raw mut WOLF_FILES) },
+        files_window: desk::FilesWindow::closed(unsafe { &mut *(&raw mut FILES_WINDOW) }, Layout::Us),
+        editor_window: desk::EditorWindow::closed(unsafe { &mut *(&raw mut EDITOR_WINDOW) }, Layout::TurkishQ),
+        wolf_editor: unsafe { anew(&raw mut WOLF_EDITOR, const { &Editor::new() }) },
+        programs: memory.windows,
+        program_depth: memory.depth,
+        program_images: unsafe { &mut *(&raw mut BUFFERS.program_images) },
+        // SAFETY: as for the windows above.
+        image_memory: unsafe { &mut *(&raw mut IMAGE_MEMORY) },
+        // SAFETY: as for the windows above.
+        program_windows: unsafe { anew(&raw mut PROGRAM_WINDOWS, const { &app_windows::AppWindows::new() }) },
+        // SAFETY: as for the windows above.
+        input: unsafe { anew(&raw mut INPUT_METHOD, const { &desk::Input::new() }) },
+        // SAFETY: as for the windows above.
+        reader: unsafe { &mut *(&raw mut INPUT_READER) },
+        // SAFETY: as for the windows above.
+        helper: unsafe { anew(&raw mut HELPER, const { &desk::Helper::new() }) },
+        speaker,
+        words,
+    };
+    let mut kernel = KernelProcs { services: services };
+    let mut screens = Shared(adapters);
+    let mut desk = open(width, height, windows);
+    if let Some(disk) = spare.take() {
+        desk.set_spare_disk(disk);
+    }
+    let mut on_disk = desk.files_on_disk();
+    desk.set_programs(&user_app::PROGRAMS, &mut kernel);
+    desk.set_screens(&mut screens);
+    desk.set_glyphs(shown.glyphs());
+    #[cfg(protected_desktop)]
+    if let Some(Begun { before: Before::Asks(record), .. }) = begun {
         desk.expect(record);
     }
-    match desk.start(facts(&boot), &mut shown) {
+    match desk.start(facts(boot), shown) {
         Ok(_) => user_app::set_zone(desk.zone()),
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={error}\n"));
@@ -2701,16 +2803,16 @@ fn desktop(
     ));
 
     #[cfg(protected_desktop)]
-    if let Before::Lost(why) = before {
+    if let Some(Begun { before: Before::Lost(why), .. }) = begun {
         tell(&mut desk, format_args!("The saved session did not come back: {}", crate::desktop_shell::Spaced(why)));
     }
-    if gave_up && let Err(error) = desk.notify(b"the update did not start: this is the version before it") {
+    if begun.is_some_and(|begun| begun.gave_up) && let Err(error) = desk.notify(b"the update did not start: this is the version before it") {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=notice reason={error}\n"));
     }
     // From when on this kernel has shown that it works.
     let mut proven = user_app::ticks() + PROVEN_TICKS;
     let mut set1 = Set1::new();
-    let mut packets = if found == Ok(true) { ps2_mouse::Packets::with_wheel() } else { ps2_mouse::Packets::new() };
+    let mut packets = if wheel { ps2_mouse::Packets::with_wheel() } else { ps2_mouse::Packets::new() };
     let mut held = 0u8;
     // What the PS/2 mouse holds, and what USB pointers do.
     let mut buttons = (0u8, 0u8);
@@ -2731,23 +2833,21 @@ fn desktop(
     let mut speed = desk.speed();
     let mut audio = desk.audio_controls();
     services.borrow_mut().volume = audio;
-    #[cfg(protected_desktop)]
-    let _kept = sounding::Kept::new(&services);
     let mut grid = (desk.grid(), desk.maximized());
     // Ticks when WolfMonitor last showed the processes.
     let mut refreshed = 0u64;
     // And when it next looks at the clock chip, which counts better.
     let mut look = CLOCK_TICKS;
     let mut watch = crate::device_watch::Watch::new();
-    // What was there from the start is no news.
-    #[cfg(protected_desktop)]
-    while crate::device_watch::heard().is_some() {}
-    crate::cpu_speed::start();
-    crate::energy::start();
-    crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     light_panel(&mut desk, power_policy::Light::On);
     loop {
-        let input = next(&mut keyboard, &mut pointer, &services, desk.wakes(), || shown.present(&desk));
+        if let Some(next) = desk.next() {
+            end_programs(&mut desk, services);
+            speaker.borrow_mut().stop();
+            *spare = desk.take_spare_disk();
+            return Some(next);
+        }
+        let input = next(&mut keyboard, &mut pointer, services, desk.wakes(), || shown.present(&desk));
         // Two presses are one double click only if they are close in time.
         desk.tell_ticks(user_app::ticks());
         match input {
@@ -2761,7 +2861,7 @@ fn desktop(
                 let now = user_app::ticks();
                 if now >= look {
                     look = now + CLOCK_TICKS;
-                    set_clock(&boot);
+                    set_clock(boot);
                 }
                 if now >= proven {
                     prove(&mut desk);
@@ -2776,36 +2876,36 @@ fn desktop(
                 }
                 #[cfg(protected_desktop)]
                 start_without(&mut desk);
-                if let Err(error) = desk.step_motion(now, &mut shown) {
+                if let Err(error) = desk.step_motion(now, shown) {
                     serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=motion reason={error}\n"));
                 }
-                let done = desk.held_key(|| facts(&boot), &mut shown);
-                if ran(done, "key", &boot, &packets, &services, &mut desk, &mut shown) {
-                    return halt(&mut desk, &services);
+                let done = desk.held_key(|| facts(boot), shown);
+                if ran(done, "key", boot, &packets, services, &mut desk, shown) {
+                    return halt(&mut desk, services);
                 }
-                let done = desk.go_on(|| facts(&boot), &mut shown);
+                let done = desk.go_on(|| facts(boot), shown);
                 report_check(&mut desk);
-                if ran(done, "disk", &boot, &packets, &services, &mut desk, &mut shown) {
-                    return halt(&mut desk, &services);
+                if ran(done, "disk", boot, &packets, services, &mut desk, shown) {
+                    return halt(&mut desk, services);
                 }
                 let pressed = watch_power(now, &mut desk);
                 if pressed {
                     serial::write_line("WOLFOS_POWER_BUTTON");
                 }
                 #[cfg(protected_desktop)]
-                doze(&mut desk, &mut shown, &boot, &services, (&mut packets, &mut keyboard, &mut pointer, &mut look));
+                doze(&mut desk, shown, boot, services, (&mut packets, &mut keyboard, &mut pointer, &mut look));
                 let busy = services.borrow_mut().watched();
-                save_power(busy, &mut desk, &mut shown);
+                save_power(busy, &mut desk, shown);
                 let due = OFF.compare_exchange(NOW, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
                 if pressed || due {
                     let done = desk.power_off().map(Some);
-                    if ran(done, "power", &boot, &packets, &services, &mut desk, &mut shown) {
-                        return halt(&mut desk, &services);
+                    if ran(done, "power", boot, &packets, services, &mut desk, shown) {
+                        return halt(&mut desk, services);
                     }
                 }
-                if pump(&mut desk, &services) || now >= refreshed + 25 {
+                if pump(&mut desk, services) || now >= refreshed + 25 {
                     refreshed = now;
-                    match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, &mut shown)) {
+                    match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, shown)) {
                         Ok(_) => {}
                         Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=process reason={error}\n")),
                     }
@@ -2813,7 +2913,7 @@ fn desktop(
                 continue;
             }
             Input::Key(byte) => {
-                let lit = used(&mut desk, &mut shown);
+                let lit = used(&mut desk, shown);
                 for event in set1.feed(byte).as_slice() {
                     if lit && event.down {
                         continue;
@@ -2822,53 +2922,53 @@ fn desktop(
                     if event.down && event.usage < 0xe0 {
                         crate::usb_host::typed();
                     }
-                    if real_key(event.down, &mut desk) || typed((event.usage, event.down), &mut desk, &mut shown, &boot, &packets, &services) {
-                        return halt(&mut desk, &services);
+                    if real_key(event.down, &mut desk) || typed((event.usage, event.down), &mut desk, shown, boot, &packets, services) {
+                        return halt(&mut desk, services);
                     }
                 }
             }
             Input::Mouse(byte) => {
                 let Some(motion) = packets.feed(byte) else { continue };
                 buttons.0 = motion.buttons;
-                if used(&mut desk, &mut shown) {
+                if used(&mut desk, shown) {
                     continue;
                 }
                 let done = desk.wheel(motion.wheel).and_then(|()| {
-                    desk.pointer(motion.dx, motion.dy, buttons.0 | buttons.1, &mut held, &mut shown)
+                    desk.pointer(motion.dx, motion.dy, buttons.0 | buttons.1, &mut held, shown)
                 });
-                if pointed(done, &mut desk, &mut shown, &boot, &packets, &services) {
-                    return halt(&mut desk, &services);
+                if pointed(done, &mut desk, shown, boot, &packets, services) {
+                    return halt(&mut desk, services);
                 }
             }
             #[cfg(protected_desktop)]
             Input::Usb(event) => {
-                if used(&mut desk, &mut shown) && !matches!(event, UsbEvent::Key { down: false, .. }) {
+                if used(&mut desk, shown) && !matches!(event, UsbEvent::Key { down: false, .. }) {
                     continue;
                 }
                 let done = match event {
                     UsbEvent::Key { usage, down } => {
-                        if real_key(down, &mut desk) || typed((usage, down), &mut desk, &mut shown, &boot, &packets, &services) {
-                            return halt(&mut desk, &services);
+                        if real_key(down, &mut desk) || typed((usage, down), &mut desk, shown, boot, &packets, services) {
+                            return halt(&mut desk, services);
                         }
                         None
                     }
                     UsbEvent::Motion { dx, dy, buttons: now } => {
                         buttons.1 = now;
-                        Some(desk.pointer(dx, dy, buttons.0 | now, &mut held, &mut shown))
+                        Some(desk.pointer(dx, dy, buttons.0 | now, &mut held, shown))
                     }
                     UsbEvent::Wheel { steps } => Some(
-                        desk.wheel(steps).and_then(|()| desk.pointer(0, 0, buttons.0 | buttons.1, &mut held, &mut shown)),
+                        desk.wheel(steps).and_then(|()| desk.pointer(0, 0, buttons.0 | buttons.1, &mut held, shown)),
                     ),
                     UsbEvent::Place { x, y, buttons: now } => {
                         buttons.1 = now;
                         let before = held;
-                        let done = desk.pointer_at_glass((x, y), buttons.0 | now, &mut held, &mut shown);
+                        let done = desk.pointer_at_glass((x, y), buttons.0 | now, &mut held, shown);
                         let finger = !before & held & 1 != 0 && crate::usb_host::touched();
-                        Some(if finger { done.and_then(|_| desk.finger(&mut shown)) } else { done })
+                        Some(if finger { done.and_then(|_| desk.finger(shown)) } else { done })
                     }
                 };
-                if done.is_some_and(|done| pointed(done, &mut desk, &mut shown, &boot, &packets, &services)) {
-                    return halt(&mut desk, &services);
+                if done.is_some_and(|done| pointed(done, &mut desk, shown, boot, &packets, services)) {
+                    return halt(&mut desk, services);
                 }
             }
         }
@@ -2876,20 +2976,20 @@ fn desktop(
         shown.arrow = pointer || desk.pointer_by_keys() || usb_points();
         shown.move_arrow(&desk);
         // A command may have ended a process (kill, Ctrl-C): report it.
-        pump(&mut desk, &services);
+        pump(&mut desk, services);
         if desk.files_on_disk() != on_disk {
             on_disk = desk.files_on_disk();
             serial::write_line("WOLFOS_DESKTOP_STORAGE storage=disk formatted=1");
         }
         // WolfMonitor follows the machine and the desktop as they change.
         let irqs = x86_64::instructions::interrupts::without_interrupts(|| (ps2_irq::evidence().0, ps2_irq::aux_evidence().0));
-        match desk.sample(facts(&boot), irqs, &mut shown) {
+        match desk.sample(facts(boot), irqs, shown) {
             Ok(_) => {}
             Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=sample reason={error}\n")),
         }
         // Input that never stops must not hold up the end of a trial.
         if desk.trying().is_some() {
-            match desk.after_processes(user_app::ticks(), &mut shown) {
+            match desk.after_processes(user_app::ticks(), shown) {
                 Ok(_) => {}
                 Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=trial reason={error}\n")),
             }

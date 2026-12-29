@@ -22,7 +22,14 @@ pub struct Shown<'a> {
     pub caps: bool,
     pub language: Language,
     pub theme: Theme,
+    /// Whose passphrase it is, if there are several people, and whether
+    /// another one may be chosen (ADR-0531).
+    pub person: Option<&'a str>,
+    pub others: bool,
 }
+
+/// How another person is chosen.
+pub const OTHERS: &str = "Up and Down choose who you are";
 
 pub const fn title(asking: &Asking) -> &'static str {
     match (asking.stage(), asking.purpose()) {
@@ -102,11 +109,14 @@ pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high
     let large = high >= 320;
     let clock = if large { 600 } else { 200 };
     // The time, the date, the title, the box and what is said below it.
-    let needed = height(clock) + 24 + 170;
+    let needed = height(clock) + 24 + 170 + if shown.person.is_some() { 60 } else { 0 };
     let mut y = top + ((high as i32 - needed) / 2).max(4);
     if let Some(time) = shown.time.as_ref().and_then(|time| core::str::from_utf8(time).ok()) {
         y = write(painter, all, y, &time[11..], clock, (white, ground));
         y = write(painter, all, y, &time[..10], 100, (plain, ground)) + if large { 24 } else { 6 };
+    }
+    if let Some(person) = shown.person {
+        y = write(painter, all, y, person, 200, (taskbar::accent(shown.theme), ground));
     }
     y = write(painter, all, y, own(title(shown.asking), shown.language), 200, (white, ground)) + 4;
     if let Some(key) = shown.asking.key() {
@@ -128,6 +138,9 @@ pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high
     y += box_h as i32 + 8;
     let text = (left + 8, wide.saturating_sub(16));
     y = write(painter, text, y, own(hint(shown.asking), shown.language), 100, (plain, ground));
+    if shown.person.is_some() && shown.others {
+        y = write(painter, text, y, own(OTHERS, shown.language), 100, (plain, ground));
+    }
     if shown.pause != 0 {
         let mut digits = *b"000";
         for (digit, place) in digits.iter_mut().zip([100, 10, 1]) {
@@ -179,7 +192,7 @@ mod tests {
         same(&asking);
         asking.show(&wolfos_model::recovery_key::Spare::new([1; 16]));
         same(&asking);
-        for word in ["Seconds until the next try", "Caps Lock is on"] {
+        for word in [OTHERS, "Seconds until the next try", "Caps Lock is on"] {
             assert!(own(word, Language::Turkish) != word);
         }
     }

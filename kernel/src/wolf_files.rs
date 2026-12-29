@@ -19,6 +19,9 @@ mod trash_folder;
 mod marks;
 #[path = "wolf_files_tabs.rs"]
 mod tabs;
+#[cfg(any(test, wolfos_desktop))]
+#[path = "wolf_files_people.rs"]
+mod whose;
 pub use trash_folder::TRASH;
 use marks::{Marks, Slots};
 pub use marks::Pick;
@@ -34,6 +37,8 @@ use wolfos_model::unicode_text;
 use wolfos_model::file_kinds::{KIND, kind, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::people::People;
 use wolfos_model::system_disk::{self, Slot};
 
 /// Bytes per RAM disk block.
@@ -579,6 +584,9 @@ pub struct Files<'a> {
     work: Option<Work>,
     /// `ORIGINS` as it was read last.
     origins: [u8; ORIGINS_BYTES],
+    /// Who uses the machine, and whose files these are (ADR-0531).
+    #[cfg(any(test, wolfos_desktop))]
+    pub people: People,
 }
 
 /// A check of the volume, some blocks at a time (ADR-0483).
@@ -704,6 +712,8 @@ impl<'a> Files<'a> {
             last: None,
             work: None,
             origins: [0; ORIGINS_BYTES],
+            #[cfg(any(test, wolfos_desktop))]
+            people: People::new(),
         }
     }
 
@@ -1217,7 +1227,8 @@ impl<'a> Files<'a> {
         }
         for (entry, why) in check.files.bad.iter().flatten() {
             let mut path = [0u8; PATH_BYTES];
-            bad(volume.path(entry, &mut path).unwrap_or(entry.name()), *why);
+            // Whoever is not the owner is not told what others call theirs.
+            bad(volume.path(&volume.seen(*entry), &mut path).unwrap_or("another person's"), *why);
         }
         Ok(check.files.verified)
     }
@@ -2632,7 +2643,7 @@ mod tests {
         files.attach_archive(Archive::new(boot_read, boot_list));
     }
 
-    fn names(files: &Files<'_>) -> Vec<String> {
+    pub(super) fn names(files: &Files<'_>) -> Vec<String> {
         files.listing().as_slice().iter()
             .map(|&row| files.row(usize::from(row)).unwrap())
             .map(|e| format!("{}{}", e.name(), if e.is_dir() { "/" } else { "" })).collect()

@@ -15,17 +15,20 @@ pub enum Entry {
     App(usize),
     /// The program at this place in the menu's own list.
     Program(usize),
+    /// Have somebody else at the machine (ADR-0531).
+    SignOut,
     Restart,
     PowerOff,
 }
 
 /// The menu's entries, top to bottom, with their labels.
-pub const ENTRIES: [(&[u8], Entry); 7] = [
+pub const ENTRIES: [(&[u8], Entry); 8] = [
     (b"WolfTerminal", Entry::App(0)),
     (b"WolfMonitor", Entry::App(1)),
     (b"WolfSettings", Entry::App(2)),
     (b"WolfFiles", Entry::App(3)),
     (b"WolfEditor", Entry::App(4)),
+    (b"Sign out", Entry::SignOut),
     (b"Restart", Entry::Restart),
     (b"Power off", Entry::PowerOff),
 ];
@@ -63,6 +66,7 @@ pub fn paint_icons(painter: &mut Painter<'_, '_>, menu: &Menu, (colour, inverse)
             Entry::App(3) => Icon::Files,
             Entry::App(4) => Icon::Editor,
             Entry::App(_) | Entry::Program(_) => Icon::Program,
+            Entry::SignOut => Icon::Leave,
             Entry::Restart => Icon::Restart,
             Entry::PowerOff => Icon::Power,
         };
@@ -311,10 +315,11 @@ mod tests {
         assert_eq!(menu.click(0), Choice::None, "the heading");
         assert_eq!(menu.click(4), Choice::Chosen(Entry::App(3)));
         assert_eq!(menu.click(5), Choice::Chosen(Entry::App(4)));
-        assert_eq!(menu.click(6), Choice::Chosen(Entry::Restart));
-        assert_eq!(menu.selected, 5);
+        assert_eq!(menu.click(6), Choice::Chosen(Entry::SignOut));
+        assert_eq!(menu.click(7), Choice::Chosen(Entry::Restart));
+        assert_eq!(menu.selected, 6);
         assert_eq!(menu.click(ROWS), Choice::None);
-        assert_eq!(menu.selected, 5);
+        assert_eq!(menu.selected, 6);
         assert_eq!(menu.click(1), Choice::Chosen(Entry::App(0)));
         // The pointer alone only marks an entry.
         assert!(menu.point(3) && !menu.point(3) && !menu.point(0) && !menu.point(ROWS));
@@ -335,7 +340,7 @@ mod tests {
         assert!(ENTRIES.iter().all(|(label, _)| label.len() + INDENT <= COLS));
         // Too small a buffer is refused, not cut.
         assert_eq!(menu.text(&mut out[..n - 1]), None);
-        assert!(matches!(ENTRIES[MACHINE].1, Entry::Restart) && matches!(ENTRIES[MACHINE - 1].1, Entry::App(_)));
+        assert!(matches!(ENTRIES[MACHINE].1, Entry::SignOut) && matches!(ENTRIES[MACHINE - 1].1, Entry::App(_)));
         // Every entry is reachable and distinct.
         let entries: Vec<Entry> = ENTRIES.iter().map(|e| e.1).collect();
         for (i, a) in entries.iter().enumerate() {
