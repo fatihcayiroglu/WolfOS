@@ -75,6 +75,7 @@ pub mod paint;
 pub mod bidi;
 pub mod fit;
 pub mod font;
+pub mod font_service;
 pub mod key_layouts;
 mod key_sheets;
 pub mod input_method;
@@ -154,3 +155,5 @@ pub mod net_policy;
 pub mod net_service;
 // Programs that start programs.
 pub mod process_calls;
+// A program that handles its own faults (ADR-0514).
+pub mod program_trap;

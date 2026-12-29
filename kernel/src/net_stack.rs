@@ -676,6 +676,28 @@ impl Stack {
         }
     }
 
+    /// The addresses of the other end: the one in use, then those its name has
+    /// besides.
+    pub fn known_as(&self, at: usize, n: usize) -> Option<End> {
+        let partner = self.partner(at)?;
+        let Some(n) = n.checked_sub(1) else { return Some(partner) };
+        let others = &self.slots[at].others;
+        others.list[..others.count].get(n).map(|ip| (*ip, partner.1))
+    }
+
+    /// This end of a connection; of one for everybody only the port.
+    pub fn own(&self, at: usize) -> Option<End> {
+        match self.owned(at)?.stage {
+            Stage::Tcp => Some(self.slots[at].tcp.ends().0),
+            Stage::Post { port, partner, .. } => match partner {
+                Some((ip, _)) => Some((self.source(ip)?, port)),
+                None => Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)),
+            },
+            Stage::Listening { port, .. } => Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)),
+            _ => None,
+        }
+    }
+
     /// A connection is held, or has not yet said goodbye.
     pub fn busy(&self) -> bool {
         self.slots.iter().any(|slot| match slot.stage {
@@ -725,9 +747,18 @@ impl Stack {
                 (Some(Ended::Reset), _) => Err(Failure::Reset),
                 (Some(Ended::TimedOut), _) => Err(Failure::TimedOut),
                 (None, State::SynSent) => Ok(Phase::Connecting),
-                (None, State::Established) => Ok(Phase::Open),
+                // This side may be done while the other is not.
+                (None, State::Established | State::FinWait1 | State::FinWait2) => Ok(Phase::Open),
                 (None, _) => Ok(Phase::Finished),
             },
+        }
+    }
+
+    /// This side of a stream sends nothing after what it has written; what the
+    /// other still sends is heard.
+    pub fn finish(&mut self, at: usize) {
+        if let Some(slot) = self.slots.get_mut(at).filter(|slot| matches!(slot.stage, Stage::Tcp)) {
+            slot.tcp.close();
         }
     }
 
@@ -1861,6 +1892,8 @@ mod tests {
             if segment.flags & FIN != 0 {
                 p.next = p.next.wrapping_add(1);
                 p.finished = true;
+                // One that says something after hearing the end, later more.
+                if local.1 == 11 { return self.tcp(at, ACK, b"the rest") }
                 return self.tcp(at, FIN | ACK, &[]);
             }
             let echo = segment.payload.to_vec();
@@ -1942,6 +1975,28 @@ mod tests {
         lan.run(12_000);
         assert!(lan.peers[0].finished && free(&lan.stack.slots[at]));
         assert_eq!(lan.peers[0].got, data);
+    }
+
+    #[test]
+    fn one_side_may_be_done_while_the_other_goes_on() {
+        let mut lan = Lan::online();
+        let at = lan.connect("wolfos.test", 11).unwrap();
+        lan.run(100);
+        lan.stack.send(at, b"question").unwrap();
+        lan.stack.finish(at);
+        lan.run(100);
+        assert!(lan.peers[0].finished);
+        assert_eq!((lan.stack.phase(at), lan.stack.received(at).ends_with(b"the rest")), (Ok(Phase::Open), true));
+        assert_eq!(lan.stack.send(at, b"more"), Ok(0), "it said that there is none");
+        // As long as the other side takes.
+        lan.run(60_000);
+        assert_eq!(lan.stack.phase(at), Ok(Phase::Open));
+        lan.tcp(0, FIN | ACK, &[]);
+        lan.run(100);
+        assert_eq!((lan.stack.phase(at), lan.stack.received(at).ends_with(b"the rest")), (Ok(Phase::Finished), true));
+        lan.stack.close(lan.now, at);
+        lan.run(100);
+        assert!(!lan.peers[0].reset);
     }
 
     #[test]
@@ -2283,6 +2338,8 @@ mod tests {
         assert_eq!((lan.stack.send(at, &[2; MAX_LETTER + 1]), lan.stack.unsent(at)), (Ok(0), MAX_LETTER + 3));
         let Stage::Post { port, .. } = lan.stack.slots[at].stage else { panic!() };
         let guest = lan.stack.source(FAR6.into()).unwrap();
+        assert_eq!((lan.stack.known_as(at, 0), lan.stack.own(at)), (lan.stack.partner(at), Some((guest, port))));
+        assert_eq!((lan.stack.known_as(at, 1), lan.stack.known_as(at, 2)), (Some((FAR.into(), 7)), None), "it has an older address too");
         for from in [(FAR6, 8), (six("2a00::8"), 7), (DNS6, 53)] { lan.udp(from, (guest, port), b"forged"); }
         lan.udp((FAR6, 7), (guest, port ^ 1), b"another port");
         lan.run(100);

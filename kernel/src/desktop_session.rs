@@ -32,7 +32,7 @@ use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
 use wolfos_model::power_policy;
-use wolfos_model::random_service;
+use wolfos_model::{font_service, random_service};
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot::Shot;
 use wolfos_model::speech::Speaker;
@@ -468,6 +468,9 @@ impl app_files::Store for DeskFiles<'_, '_> {
     fn info(&mut self, path: &str) -> Result<(u64, bool), app_files::Fail> {
         self.0.entry_info(path).ok_or(app_files::Fail::NotFound)
     }
+    fn changed(&mut self, path: &str) -> Option<u64> {
+        self.0.entry_date(path)
+    }
     fn ready(&mut self, who: u64, path: &str) -> bool {
         self.0.ready(who, path)
     }
@@ -496,6 +499,12 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     }
     fn notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), win_calls::Refused> {
         self.0.program_notice(pid, handle, text).map_err(refused)
+    }
+    fn title(&mut self, pid: u64, handle: u64, title: &[u8]) -> Result<(), win_calls::Refused> {
+        self.0.program_title(pid, handle, title).map_err(refused)
+    }
+    fn size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), win_calls::Refused> {
+        self.0.program_size(pid, handle, width, height).map_err(refused)
     }
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
         Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))
@@ -1145,6 +1154,14 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let _ = user_app::answer(request.pid, value);
             continue;
         }
+        if request.number == font_service::SYS_FONTS {
+            // Much at once: interrupts stay on between its pieces.
+            let mut memory = user_app::WaitingMemory(request.pid);
+            let memory: &mut dyn app_files::UserMemory = &mut memory;
+            let value = font_service::call(request.args, crate::start_medium::fonts(), memory);
+            let _ = user_app::answer(request.pid, value);
+            continue;
+        }
         if win_calls::is_window_call(request.number) {
             let mut answer = win_calls::Answer::Now(app_files::EFAULT);
             user_app::user_memory(request.pid, |memory| {
@@ -1262,10 +1279,10 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                 ));
                 // Its parent can wait for that now (ADR-0439).
                 // SAFETY: as above.
-                unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
+                let heard = unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
                 // SAFETY: as above.
                 unsafe { (*(&raw mut SYNCS)).ended(p.pid) };
-                desk.process_ended(&info(p))
+                desk.process_ended(&info(p), heard)
             }
         };
         if let Err(error) = result {
@@ -1348,6 +1365,7 @@ fn start_files(ram: &'static mut [u8]) -> &'static mut Files<'static> {
     // to WOLF_FILES.
     let files = unsafe { &mut *(&raw mut WOLF_FILES) };
     files.start_in_place(ram);
+    files.clock = user_app::wall;
     files.attach_archive(wolf_files::Archive::new(archive_read, archive_list));
     files
 }

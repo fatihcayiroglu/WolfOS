@@ -548,6 +548,22 @@ desktop-touchpad-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_touchpad_smoke.py
 	python3 scripts/qemu_desktop_touchpad_smoke.py $(OUT)/wolfos-normal.iso
 
+# Programs that raise every exception they can, on one processor and two (ADR-0514).
+.PHONY: desktop-fault-smoke
+desktop-fault-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_fault_smoke.py
+	python3 scripts/qemu_desktop_fault_smoke.py $(OUT)/wolfos-normal.iso
+
+# Windows programs on the desktop: our own, Ninja and YASM (ADR-0515).
+.PHONY: desktop-windows-smoke windows-programs
+windows-programs:
+	python3 scripts/windows_programs.py $(OUT)/windows
+desktop-windows-smoke: windows-programs
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_windows_smoke.py
+	python3 scripts/qemu_desktop_windows_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/windows
+
 # A USB camera's pictures and microphone on the desktop (ADR-0486).
 .PHONY: desktop-camera-smoke
 desktop-camera-smoke:
@@ -1152,20 +1168,24 @@ desktop-disk-iommu-smoke:
 	python3 scripts/desktop_disk_iommu_smoke.py ahci $(OUT)/wolfos-ahci-desktop.iso
 
 .PHONY: protected-desktop-smoke
-protected-desktop-smoke:
+protected-desktop-smoke: windows-programs
 	$(MAKE) iso FLAVOR=protected-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_protected_desktop_smoke.py
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-protected-desktop --max-kib 32
 	python3 scripts/protected_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
 	# Everything at once, and a cut in the middle of it (ADR-0483).
 	python3 scripts/protected_desktop_load_smoke.py $(OUT)/wolfos-protected-desktop.iso
+	# A Windows program plays and records (ADR-0521).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_windows_sound_smoke.py
+	python3 scripts/windows_sound_smoke.py $(OUT)/wolfos-protected-desktop.iso $(OUT)/windows
 
 .PHONY: e1000e-desktop-smoke
-e1000e-desktop-smoke:
+e1000e-desktop-smoke: windows-programs
 	$(MAKE) iso FLAVOR=e1000e-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_e1000e_desktop_smoke.py
 	python3 scripts/e1000e_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
 	python3 scripts/https_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
+	python3 scripts/windows_net_smoke.py $(OUT)/wolfos-e1000e-desktop.iso $(OUT)/windows
 
 .PHONY: e1000e-smoke
 e1000e-smoke:
@@ -1630,7 +1650,7 @@ test:
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
-	cargo test -p wolfos-web -p wolfos-wlan --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')

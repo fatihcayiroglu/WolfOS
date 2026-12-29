@@ -45,9 +45,16 @@ pub const SYS_WIN_NOTICE: u64 = 37;
 /// who hear it (ADR-0460), in place of what it said before. 0.
 pub const SYS_WIN_ACCESS: u64 = 81;
 
+/// `WIN_TITLE(handle, title, len)`: another title (ADR-0517). 0.
+pub const SYS_WIN_TITLE: u64 = 93;
+/// `WIN_SIZE(handle, width << 16 | height)`: another size, as when the person
+/// drags the window's corner: it becomes as large as there is room for, is
+/// cleared, and a RESIZE event says how large (ADR-0517). 0.
+pub const SYS_WIN_SIZE: u64 = 94;
+
 /// Whether `number` is one of these calls.
 pub const fn is_window_call(number: u64) -> bool {
-    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS)
+    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS | SYS_WIN_TITLE | SYS_WIN_SIZE)
 }
 
 /// The longest wait one `WIN_EVENT` may ask for, in ticks.
@@ -99,6 +106,10 @@ pub trait Windows {
     fn access(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<(), Refused>;
     /// Tell the person `text`, one line that can be shown.
     fn notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), Refused>;
+    /// Another title for the window.
+    fn title(&mut self, pid: u64, handle: u64, title: &[u8]) -> Result<(), Refused>;
+    /// Another size.
+    fn size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), Refused>;
     /// The next waiting event, if any.
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused>;
     fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
@@ -134,6 +145,10 @@ pub fn call(
         SYS_WIN_DRAW => draw(pid, args, memory, windows, list),
         SYS_WIN_ACCESS => access(pid, args, memory, windows, list),
         SYS_WIN_NOTICE => notice(pid, args, memory, windows, list),
+        SYS_WIN_TITLE => title(pid, args, memory, windows),
+        SYS_WIN_SIZE if args[1] >> 32 == 0 && args[2] == 0 => {
+            windows.size(pid, args[0], (args[1] >> 16) as u32, (args[1] & 0xffff) as u32).map(|()| 0)
+        }
         SYS_WIN_EVENT => return event(pid, args, since, now, memory, windows),
         SYS_WIN_DESTROY if args[1] == 0 && args[2] == 0 => windows.destroy(pid, args[0]).map(|()| 0),
         SYS_IMAGE_CREATE if args[0] >> 32 == 0 && args[1] == 0 && args[2] == 0 => {
@@ -158,6 +173,15 @@ fn create(pid: u64, args: [u64; 3], memory: &mut dyn UserMemory, windows: &mut d
         return Ok(EFAULT);
     }
     windows.create(pid, width, height, text)
+}
+
+fn title(pid: u64, [handle, at, len]: [u64; 3], memory: &mut dyn UserMemory, windows: &mut dyn Windows) -> Result<u64, Refused> {
+    let mut text = [0u8; TITLE_BYTES];
+    let Some(text) = text.get_mut(..len as usize).filter(|text| !text.is_empty()) else { return Err(Refused::Invalid) };
+    if !memory.read(at, text) {
+        return Ok(EFAULT);
+    }
+    windows.title(pid, handle, text).map(|()| 0)
 }
 
 fn draw(
@@ -348,6 +372,17 @@ mod tests {
             self.drawn.push(text.as_bytes().to_vec());
             Ok(())
         }
+        fn title(&mut self, pid: u64, handle: u64, title: &[u8]) -> Result<(), Refused> {
+            self.mine(pid, handle)?;
+            self.drawn.push(title.to_vec());
+            Ok(())
+        }
+        fn size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), Refused> {
+            self.mine(pid, handle)?;
+            if width < 64 || height < 48 { return Err(Refused::Invalid); }
+            self.drawn.push(vec![width as u8, height as u8]);
+            Ok(())
+        }
         fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused> {
             self.mine(pid, handle)?;
             Ok((!self.queue.is_empty()).then(|| self.queue.remove(0)))
@@ -471,6 +506,7 @@ mod tests {
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, u64::MAX - 8, 300], (0, 0)), Answer::Now(EFAULT));
         assert_eq!(desk.drawn.len(), 1);
         assert!(is_window_call(SYS_WIN_NOTICE) && !is_window_call(SYS_WIN_NOTICE + 1));
+        assert!(is_window_call(SYS_WIN_TITLE) && is_window_call(SYS_WIN_SIZE) && !is_window_call(SYS_WIN_SIZE + 1));
         assert!(is_window_call(SYS_WIN_ACCESS) && !is_window_call(SYS_WIN_ACCESS + 1));
     }
 
@@ -517,5 +553,27 @@ mod tests {
         }
         assert_eq!(say(5, &[b'x'; NOTICE_BYTES]), Answer::Now(0));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_NOTICE, [handle, u64::MAX - 8, 9], (0, 0)), Answer::Now(EFAULT));
+    }
+
+    #[test]
+    fn a_window_takes_another_title_and_size() {
+        let (mut desk, mut page) = (Desk::default(), Page([b'x'; 4096]));
+        let Answer::Now(handle) = run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [(64 << 16) | 48, 0x1000, 1], (0, 0)) else { panic!() };
+        let mut now = |pid, number, args| match run(&mut desk, &mut page, pid, number, args, (0, 0)) {
+            Answer::Now(value) => value,
+            Answer::Wait => panic!("neither waits"),
+        };
+        assert_eq!(now(5, SYS_WIN_TITLE, [handle, 0x1000, 32]), 0);
+        assert_eq!(now(5, SYS_WIN_SIZE, [handle, 100 << 16 | 70, 0]), 0);
+        for len in [0, 33, u64::MAX] {
+            assert_eq!(now(5, SYS_WIN_TITLE, [handle, 0x1000, len]), EINVAL);
+        }
+        assert_eq!(now(5, SYS_WIN_TITLE, [handle, 0, 4]), EFAULT);
+        for args in [[handle, 1 << 32 | 100 << 16 | 70, 0], [handle, 100 << 16 | 70, 1], [handle, 9 << 16 | 70, 0]] {
+            assert_eq!(now(5, SYS_WIN_SIZE, args), EINVAL);
+        }
+        assert_eq!(now(6, SYS_WIN_TITLE, [handle, 0x1000, 4]), EBADF);
+        assert_eq!(now(6, SYS_WIN_SIZE, [handle, 100 << 16 | 70, 0]), EBADF);
+        assert_eq!(desk.drawn, [vec![b'x'; 32], vec![100, 70]]);
     }
 }

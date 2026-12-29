@@ -30,7 +30,7 @@ name = "wolfpkg-tests"
 path = "kernel/src/wolfpkg.rs"
 
 [workspace]
-members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "user/wlan"]
+members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "user/wlan", "user/winpe", "user/wolfdx", "user/win"]
 
 [dependencies]
 # AES-128 and its CMAC for pairing with Bluetooth devices (ADR-0484), in the
@@ -397,3 +397,7 @@ panic = "abort"
 lto = true
 codegen-units = 1
 opt-level = "s"
+
+# Its pictures are drawn by the processor, in the program that asks for them.
+[profile.release.package.wolfos-wolfdx]
+opt-level = 3

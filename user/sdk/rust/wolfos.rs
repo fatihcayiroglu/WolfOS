@@ -76,6 +76,8 @@ pub mod sys {
     pub const IMAGE_WRITE: u64 = 35;
     pub const IMAGE_DESTROY: u64 = 36;
     pub const WIN_NOTICE: u64 = 37;
+    pub const TRAPS: u64 = 38;
+    pub const TRAP_RETURN: u64 = 39;
     pub const MEM_MAP: u64 = 40;
     pub const MEM_UNMAP: u64 = 41;
     pub const MEM_PROTECT: u64 = 42;
@@ -100,6 +102,9 @@ pub mod sys {
     pub const FILE_INFO: u64 = 80;
     pub const SYNC: u64 = 88;
     pub const WIN_ACCESS: u64 = 81;
+    pub const WIN_TITLE: u64 = 93;
+    pub const WIN_SIZE: u64 = 94;
+    pub const FONTS: u64 = 95;
     pub const AUDIO_STATUS: u64 = 63;
     pub const AUDIO_OPEN: u64 = 64;
     pub const AUDIO_WRITE: u64 = 65;
@@ -359,6 +364,17 @@ pub mod net {
                 _ => State::Finished,
             })
         }
+        /// The other side's `n`-th address, the one in use first (ADR-0519):
+        /// EAGAIN while its name is looked up, ENOENT if it has not so many.
+        pub fn other(&self, n: u8) -> Result<Address, u64> { self.end(3 | u64::from(n) << 8) }
+        /// This side's address.
+        pub fn own(&self) -> Result<Address, u64> { self.end(4) }
+        fn end(&self, what: u64) -> Result<Address, u64> {
+            let mut who = Address([0; 24]);
+            check(call(sys::NET_STATUS, what, self.0, who.0.as_mut_ptr() as u64)).map(|_| who)
+        }
+        /// This side has sent everything; the other may go on.
+        pub fn finish(&self) -> Result<(), u64> { check(call(sys::NET_CLOSE, self.0, 1, 0)).map(|_| ()) }
         /// Bytes the other side has not acknowledged.
         pub fn unsent(&self) -> Result<usize, u64> { check(call(sys::NET_STATUS, 2, self.0, 0)).map(|n| n as usize) }
         /// Send all of `data`, sleeping while there is no room.
@@ -561,11 +577,13 @@ pub struct Info {
     pub folder: bool,
     /// Whether this program may change it.
     pub own: bool,
+    /// When it was last written, in seconds since 1970; 0 if not known.
+    pub date: u64,
 }
 pub fn file_info(path: &str) -> Result<Info, u64> {
-    let mut words = [0u64; 2];
-    check(call(sys::FILE_INFO, path.as_ptr() as u64, path.len() as u64, words.as_mut_ptr() as u64))?;
-    Ok(Info { size: words[0], folder: words[1] & 1 != 0, own: words[1] & 2 != 0 })
+    let mut words = [0u64; 3];
+    check(call(sys::FILE_INFO, path.as_ptr() as u64, path.len() as u64 | 1 << 16, words.as_mut_ptr() as u64))?;
+    Ok(Info { size: words[0], folder: words[1] & 1 != 0, own: words[1] & 2 != 0, date: words[2] })
 }
 /// Wait at most `ticks` (0 to 1000, 100 a second) until every file saved before
 /// is on the disk and stays there if the power goes (ADR-0482); saving one only
@@ -684,6 +702,18 @@ pub fn shm_detach(at: *mut u8) -> Result<(), u64> {
     check(call(sys::SHM_DETACH, at as u64, 0, 0)).map(|_| ())
 }
 
+/// The fonts WolfOS starts with (ADR-0517): part of a TrueType collection from
+/// `offset` on, as much as fits `to` and 64 KiB; how many bytes it was. ENODEV
+/// (19) if there are none.
+pub fn fonts(offset: u64, to: &mut [u8]) -> Result<usize, u64> {
+    if to.is_empty() {
+        return Ok(0);
+    }
+    check(call(sys::FONTS, offset, to.as_mut_ptr() as u64, to.len().min(64 * 1024) as u64)).map(|n| n as usize)
+}
+/// How large that collection is.
+pub fn fonts_size() -> Result<u64, u64> { check(call(sys::FONTS, 0, 0, 0)) }
+
 /// A window of the program's own (ADR-0349).
 pub struct Window(u64);
 
@@ -751,6 +781,15 @@ impl Window {
     /// of up to 96 bytes. EAGAIN (11) within five seconds of the last.
     pub fn notice(&self, text: &str) -> Result<(), u64> {
         check(call(sys::WIN_NOTICE, self.0, text.as_ptr() as u64, text.len() as u64)).map(|_| ())
+    }
+    /// Another title, of 1 to 32 bytes (ADR-0517).
+    pub fn title(&self, title: &str) -> Result<(), u64> {
+        check(call(sys::WIN_TITLE, self.0, title.as_ptr() as u64, title.len() as u64)).map(|_| ())
+    }
+    /// Another size, as when the person drags its corner: it is cleared, and
+    /// an EV_RESIZE says how large it became (ADR-0517).
+    pub fn size(&self, width: u32, height: u32) -> Result<(), u64> {
+        check(call(sys::WIN_SIZE, self.0, ((width as u64) << 16) | height as u64, 0)).map(|_| ())
     }
     /// The next event, waiting up to `timeout` ticks; None if none came.
     pub fn event(&self, timeout: u64) -> Result<Option<Event>, u64> {
@@ -826,6 +865,17 @@ impl Gfx {
     pub fn line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16, colour: u32) -> &mut Self {
         self.put(&[3]).put(&x0.to_le_bytes()).put(&y0.to_le_bytes()).put(&x1.to_le_bytes()).put(&y1.to_le_bytes()).put(&colour.to_le_bytes())
     }
+    /// Pixels, `w` to a row and at most 1000 to a list.
+    pub fn bitmap(&mut self, x: i16, y: i16, w: u8, colours: impl ExactSizeIterator<Item = u32>) -> &mut Self {
+        let h = colours.len() / usize::from(w).max(1);
+        self.put(&[5]).put(&x.to_le_bytes()).put(&y.to_le_bytes()).put(&[w, h as u8]);
+        for colour in colours.take(h * usize::from(w)) {
+            self.put(&colour.to_le_bytes());
+        }
+        self
+    }
+    /// How many bytes there is still room for.
+    pub fn left(&self) -> usize { self.bytes.len() - self.len }
     pub fn text(&mut self, x: i16, y: i16, colour: u32, scale: u8, text: &str) -> &mut Self {
         let n = text.len().min(255);
         if self.len + 11 + n > self.bytes.len() {

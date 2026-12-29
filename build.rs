@@ -35,6 +35,7 @@ fn desktop_apps() {
     packages(&path);
     rust_apps(&path);
     web_app(&path);
+    windows_app(&path);
 }
 
 /// `ring`'s assembly for x86-64 ELF: its build script assembles none for a
@@ -70,13 +71,36 @@ fn ring_objects(path: &std::path::Path, cargo: &str) -> Vec<PathBuf> {
 /// kernel keeps for each program (ADR-0369). The library is built once for
 /// all flavors, in a folder of its own, and linked like every program.
 fn web_app(path: &std::path::Path) {
-    for file in ["Cargo.lock", "user/x86_64-wolfos.json", "user/get", "user/web/src", "user/web/Cargo.toml", "user/sdk/rust"] {
+    println!("cargo:rerun-if-changed=user/web/src");
+    println!("cargo:rerun-if-changed=user/web/Cargo.toml");
+    let library = cargo_app("get");
+    let objects = ring_objects(path, &env::var("CARGO").expect("Cargo names itself"));
+    link_library(path, "get", &library, &objects);
+}
+
+/// `win`, the desktop's program that runs Windows programs (ADR-0515): built
+/// as `get` is, as Windows programs use vector registers.
+fn windows_app(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed=user/winpe");
+    println!("cargo:rerun-if-changed=user/wolfdx/src");
+    println!("cargo:rerun-if-changed=user/wolfdx/Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    // The fonts are read as the desktop reads them.
+    println!("cargo:rerun-if-changed=model/src/font.rs");
+    println!("cargo:rerun-if-changed=model/src/fit.rs");
+    link_library(path, "win", &cargo_app("win"), &[]);
+}
+
+/// Build the crate in `user/NAME` as a static library for our own target.
+fn cargo_app(name: &str) -> PathBuf {
+    for file in ["Cargo.lock", "user/x86_64-wolfos.json", "user/sdk/rust", &format!("user/{name}")] {
         println!("cargo:rerun-if-changed={file}");
     }
     let cargo = env::var("CARGO").expect("Cargo names itself");
     let target = env::current_dir().unwrap().join("target/programs");
+    let package = format!("wolfos-{name}");
     let mut build = Command::new(&cargo);
-    build.args(["build", "--locked", "--release", "-p", "wolfos-get", "--target", "user/x86_64-wolfos.json",
+    build.args(["build", "--locked", "--release", "-p", &package, "--target", "user/x86_64-wolfos.json",
         "-Z", "json-target-spec", "-Z", "build-std=core,alloc,compiler_builtins", "-Z", "build-std-features=compiler-builtins-mem"])
         .arg("--target-dir").arg(&target)
         // The kernel's own flags and wrappers are not for a program.
@@ -84,12 +108,15 @@ fn web_app(path: &std::path::Path) {
         .env_remove("RUSTC_WORKSPACE_WRAPPER").env_remove("CARGO_BUILD_TARGET")
         .env("TARGET_CFLAGS", "-ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -mno-red-zone -Os \
 -ffunction-sections -fdata-sections");
-    let status = build.status().expect("run cargo for wolfos-get");
-    assert!(status.success(), "cargo build wolfos-get returned {status}");
-    let library = target.join("x86_64-wolfos/release/libwolfos_get.a");
-    let objects = ring_objects(path, &cargo);
-    let elf = path.join("wolfos-app-get.elf");
-    link_movable(path, "get", &elf, &|script, table, out, emit| {
+    let status = build.status().unwrap_or_else(|e| panic!("run cargo for {package}: {e}"));
+    assert!(status.success(), "cargo build {package} returned {status}");
+    target.join(format!("x86_64-wolfos/release/libwolfos_{name}.a"))
+}
+
+/// Link such a library, and what it needs besides, like every program.
+fn link_library(path: &std::path::Path, name: &str, library: &std::path::Path, objects: &[PathBuf]) {
+    let elf = path.join(format!("wolfos-app-{name}.elf"));
+    link_movable(path, name, &elf, &|script, table, out, emit| {
         let mut args = vec!["-m", "elf_x86_64", "-nostdlib", "-static", "--gc-sections", "-T", script.to_str().unwrap(),
             "-o", out.to_str().unwrap(), table.to_str().unwrap(), "--start-group", library.to_str().unwrap()];
         args.extend(objects.iter().map(|object| object.to_str().unwrap()));
@@ -209,7 +236,17 @@ fn data_relocations(elf: &std::path::Path) -> Vec<u64> {
             "{}: {kind} in {section} would be wrong wherever the kernel places the program", elf.display());
         words.push(u64::from_str_radix(pieces[0], 16).expect("relocation offset"));
     }
-    // Every GOT word holds an address the linker resolved.
+    // Every GOT word holds an address the linker resolved, but for the three
+    // at its beginning that are a dynamic linker's, of which there is none:
+    // those are 0 and stay so.
+    let segments = load_segments(elf);
+    let filled = |word: &u64| {
+        let inside = |(vaddr, bytes): &(u64, Vec<u8>)| {
+            let at = word.checked_sub(*vaddr)? as usize;
+            Some(bytes.get(at..at + 8)?.iter().any(|&b| b != 0))
+        };
+        segments.iter().find_map(inside).expect("a GOT word is in the file")
+    };
     let out = Command::new("readelf").args(["-SW", elf.to_str().unwrap()]).output().expect("run readelf");
     let text = String::from_utf8(out.stdout).expect("readelf output");
     for line in text.lines() {
@@ -219,7 +256,7 @@ fn data_relocations(elf: &std::path::Path) -> Vec<u64> {
         let address = u64::from_str_radix(pieces[at + 2], 16).expect("GOT address");
         let size = u64::from_str_radix(pieces[at + 4], 16).expect("GOT size");
         assert_eq!(size % 8, 0);
-        words.extend((0..size / 8).map(|i| address + 8 * i));
+        words.extend((0..size / 8).map(|i| address + 8 * i).filter(filled));
     }
     words.sort_unstable();
     words

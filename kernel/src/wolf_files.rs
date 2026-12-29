@@ -504,7 +504,18 @@ pub enum Note {
     Reading,
 }
 
+/// The folder whose files get dates (ADR-0516): Windows programs need them,
+/// and a volume with dates is refused by WolfOS from before it, to which a
+/// person may want to go back.
+const DATED: &str = "data/win/";
+
+fn dated(clock: fn() -> Option<u64>, path: &str) -> Option<u64> {
+    path.starts_with(DATED).then(clock).flatten()
+}
+
 pub struct Files<'a> {
+    /// The time, in seconds since 1970.
+    pub clock: fn() -> Option<u64>,
     disk: Store<'a>,
     scratch: [u8; BLOCK],
     volume: Option<Volume>,
@@ -654,6 +665,7 @@ impl<'a> Files<'a> {
     /// the stack.
     pub const fn closed() -> Self {
         Self {
+            clock: || None,
             disk: Store::Ram(RamDisk { bytes: &mut [] }),
             scratch: [0; BLOCK],
             volume: None,
@@ -1077,6 +1089,7 @@ impl<'a> Files<'a> {
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         if self.archive_path(path) { return Err(Error::ReadOnly); }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.date_changes(dated(self.clock, path));
         volume.write(&mut self.disk, &mut self.scratch, path, data)
     }
 
@@ -1091,6 +1104,7 @@ impl<'a> Files<'a> {
             return self.write_file(to, bytes);
         }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.date_changes(dated(self.clock, to));
         volume.copy(&mut self.disk, &mut self.scratch, from, to)
     }
 
@@ -1270,6 +1284,7 @@ impl<'a> Files<'a> {
     pub fn make_folder(&mut self, path: &str) -> Result<(), Error> {
         if self.archive_path(path) { return Err(Error::ReadOnly); }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.date_changes(dated(self.clock, path));
         volume.mkdir(&mut self.disk, &mut self.scratch, path)
     }
 
@@ -3045,6 +3060,26 @@ mod tests {
             files.key(0x04, true, &[b]);
         }
         files.key(ENTER, true, b"\r")
+    }
+
+    #[test]
+    fn only_what_windows_programs_write_gets_a_date() {
+        let mut files = started();
+        files.clock = || Some(1_800_000_000);
+        for folder in ["data", "data/win", "data/win/src", "data/window"] {
+            files.make_folder(folder).unwrap();
+        }
+        for file in ["data/win/a.c", "data/window/a.c", "a.c"] {
+            files.write_file(file, b"int a;").unwrap();
+        }
+        files.copy_file("a.c", "data/win/src/b.c").unwrap();
+        files.copy_file("data/win/a.c", "c.c").unwrap();
+        files.rename("data/win/a.c", "data/win/src/a.c").unwrap();
+        let date = |path: &str| files.entry(path).unwrap().date().is_some();
+        for (path, dated) in [("data/win", false), ("data/win/src", true), ("data/win/src/a.c", true), ("data/win/src/b.c", true),
+            ("data/window/a.c", false), ("a.c", false), ("c.c", false)] {
+            assert_eq!(date(path), dated, "{path}");
+        }
     }
 
     #[test]

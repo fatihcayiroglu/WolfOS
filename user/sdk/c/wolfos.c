@@ -339,6 +339,7 @@ i64 wolf_spawn(int argc, const char *const *argv) {
 
 i64 wolf_remove(const char *name) { return wolf_call(SYS_REMOVE, (u64)name, strlen(name), 0); }
 i64 wolf_make_folder(const char *name) { return wolf_call(SYS_MAKE_FOLDER, (u64)name, strlen(name), 0); }
+i64 wolf_dated_file_info(const char *path, struct wolf_dated_info *out) { return wolf_call(SYS_FILE_INFO, (u64)path, strlen(path) | 1 << 16, (u64)out); }
 i64 wolf_file_info(const char *path, struct wolf_info *out) { return wolf_call(SYS_FILE_INFO, (u64)path, strlen(path), (u64)out); }
 
 i64 wolf_rename(const char *from, const char *to) {

@@ -66,11 +66,19 @@
 //! A change edits the directory in memory and keeps the slots it changed,
 //! to put them back if the change fails (ADR-0440): no working copy.
 //!
+//! An entry may carry when it was last written (ADR-0516), in the half of its
+//! block count that no file reaches. Older kernels would call such a volume
+//! damaged, so while one entry has a date the volume is sealed with `DATED`,
+//! and dates are only written where the caller sets one (`date_changes`).
+//!
 //! Not yet: concurrent access. No allocation, no unsafe.
 
 
 pub const MAGIC: [u8; 8] = *b"WOLFFS01";
 pub const ENTRY_BYTES: usize = 64;
+/// Dates count seconds from the start of 2000, which is itself "unknown".
+#[cfg(any(test, wolfos_desktop))]
+const DATES_FROM: u64 = 946_684_800;
 pub const NAME_BYTES: usize = 32;
 /// Entries in the directory, at every block size: two 4096-byte blocks,
 /// or sixteen 512-byte blocks (ADR-0220).
@@ -258,6 +266,8 @@ pub struct Entry {
     parent: u16,
     /// A directory: no contents, and its id kept in `first` (ADR-0209).
     dir: bool,
+    /// When it was last written, in seconds since `DATES_FROM`; 0 if unknown.
+    date: u32,
     /// An extent record (ADR-0210): no name, `parent` holds the index of
     /// the file it continues, and `runs` the next of its runs.
     record: bool,
@@ -276,6 +286,7 @@ impl Entry {
         dir: false,
         record: false,
         runs: [(0, 0); RUNS_PER_RECORD],
+        date: 0,
     };
 
     pub fn name(&self) -> &str {
@@ -290,6 +301,12 @@ impl Entry {
     /// A file, a directory or an extent record: the slot is taken.
     fn occupied(&self) -> bool {
         self.used() || self.record
+    }
+
+    /// When it was last written, in seconds since 1970, if that is known.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn date(&self) -> Option<u64> {
+        (self.date != 0).then(|| DATES_FROM + u64::from(self.date))
     }
 
     pub fn is_dir(&self) -> bool {
@@ -326,7 +343,7 @@ impl Entry {
         out[..NAME_BYTES].copy_from_slice(&self.name);
         out[32..40].copy_from_slice(&self.size.to_le_bytes());
         out[40..48].copy_from_slice(&self.first.to_le_bytes());
-        out[48..56].copy_from_slice(&self.count.to_le_bytes());
+        out[48..56].copy_from_slice(&(self.count | u64::from(self.date) << 32).to_le_bytes());
         out[56..60].copy_from_slice(&self.crc.to_le_bytes());
         out[60..62].copy_from_slice(&self.parent.to_le_bytes());
         out[62] = u8::from(self.dir);
@@ -396,7 +413,8 @@ impl Entry {
             name_len: name_len as u8,
             size: u64_at(bytes, 32),
             first: u64_at(bytes, 40),
-            count: u64_at(bytes, 48),
+            count: u64::from(u32_at(bytes, 48)),
+            date: u32_at(bytes, 52),
             crc: u32_at(bytes, 56),
             parent: u16::from_le_bytes([bytes[60], bytes[61]]),
             dir: bytes[62] == 1,
@@ -606,6 +624,8 @@ struct Super {
     /// before that skip such a slot by its length, and find the same contents
     /// in the other one.
     clean: bool,
+    /// An entry has a date (ADR-0516).
+    dated: bool,
 }
 
 /// A look at every file against its checksum, some blocks at a time.
@@ -655,6 +675,9 @@ const WIDE: u32 = 1 << 30;
 const LONG: u32 = 1 << 29;
 /// The bit of a volume that was closed.
 const CLEAN: u32 = 1 << 28;
+/// The bit that seals a volume with dates against kernels that know none
+/// (ADR-0516). It stays while an entry has one.
+const DATED: u32 = 1 << 27;
 
 impl Super {
     #[cfg(any(test, wolffs_writer))]
@@ -667,7 +690,8 @@ impl Super {
             | if self.tree { TREE } else { 0 }
             | if self.wide { WIDE } else { 0 }
             | if self.long { LONG } else { 0 }
-            | if self.clean { CLEAN } else { 0 };
+            | if self.clean { CLEAN } else { 0 }
+            | if self.dated { DATED } else { 0 };
         out[20..24].copy_from_slice(&extra.to_le_bytes());
         out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
         out[32..40].copy_from_slice(&self.directory.to_le_bytes());
@@ -697,13 +721,14 @@ impl Super {
             block_size: u32_at(bytes, 16),
             blocks: u64_at(bytes, 24),
             directory: u64_at(bytes, 32),
-            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN)) + 1,
+            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN | DATED)) + 1,
             directory_crc: u32_at(bytes, 40),
             files: u32_at(bytes, 44),
             tree: u32_at(bytes, 20) & TREE != 0,
             wide: u32_at(bytes, 20) & WIDE != 0,
             long: u32_at(bytes, 20) & LONG != 0,
             clean: u32_at(bytes, 20) & CLEAN != 0,
+            dated: u32_at(bytes, 20) & DATED != 0,
         };
         let fits = found.block_size as usize == block_size
             && found.blocks >= SLOTS + 1
@@ -759,6 +784,12 @@ pub struct VolumeOf<const FILES: usize> {
     /// The committed superblock carries `LONG`.
     #[cfg(any(test, wolffs_writer))]
     long: bool,
+    /// The committed superblock carries `DATED`.
+    #[cfg(any(test, wolffs_writer))]
+    dated: bool,
+    /// The date of what is written from now on; 0 for none.
+    #[cfg(any(test, wolffs_writer))]
+    date: u32,
     #[cfg(any(test, wolfos_desktop))]
     clean: bool,
     stale: bool,
@@ -963,6 +994,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         wide: false,
         long: false,
         clean: false,
+        dated: false,
     }
     .encode(scratch);
     dev.write(0, scratch)?;
@@ -1073,6 +1105,10 @@ impl<const FILES: usize> VolumeOf<FILES> {
             wide: sb.wide,
             #[cfg(any(test, wolffs_writer))]
             long: sb.long,
+            #[cfg(any(test, wolffs_writer))]
+            dated: sb.dated,
+            #[cfg(any(test, wolffs_writer))]
+            date: 0,
             #[cfg(any(test, wolfos_desktop))]
             clean: sb.clean,
             stale: false,
@@ -1105,8 +1141,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
         }
         // A volume with a directory or an extent record must say so where an
         // older kernel will refuse it. `TREE` without one is a seal (see
-        // `commit`).
-        if files != sb.files || (needs_tree(&volume.entries) && !sb.tree) || !volume.consistent() {
+        // `commit`), and so is `DATED`.
+        let undated = sb.dated || volume.entries.iter().all(|e| e.date == 0);
+        if files != sb.files || !undated || (needs_tree(&volume.entries) && !sb.tree) || !volume.consistent() {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -1664,7 +1701,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let older_reads_committed = !self.tree && narrow_reads_committed;
         let older_reads_new = !tree && count <= narrow && (count == 1 || self.directory_blocks > 1);
         let wide = narrow_reads_committed && count > narrow;
-        if (older_reads_committed && !older_reads_new) || wide || long {
+        // Every kernel before ADR-0516 refuses `DATED`, whatever else is set.
+        let dated = self.entries.iter().any(|e| e.date != 0);
+        if (older_reads_committed && !older_reads_new && !self.dated) || wide || long || (dated && !self.dated) {
             if self.generation == u64::MAX - 1 {
                 return Err(Error::GenerationExhausted);
             }
@@ -1680,6 +1719,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 wide,
                 long,
                 clean: false,
+                dated: dated || self.dated,
             }
             .encode(scratch);
             let other = 1 - self.slot;
@@ -1692,6 +1732,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             self.tree = true;
             self.wide = wide;
             self.long = long;
+            self.dated |= dated;
         }
         let generation = self.generation + 1;
         let (directory_crc, files) =
@@ -1712,6 +1753,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             wide: false,
             long: false,
             clean,
+            dated,
         }
         .encode(scratch);
         if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
@@ -1727,6 +1769,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.tree = tree;
         self.wide = false;
         self.long = false;
+        self.dated = dated;
         #[cfg(any(test, wolfos_desktop))]
         {
             self.clean = clean;
@@ -1882,7 +1925,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             Some(index) => index,
             None => self.entries.free_slot()?,
         };
-        let file = Entry { size, crc, ..named(name, parent) };
+        let file = Entry { size, crc, date: self.date_now(), ..named(name, parent) };
         let count = blocks_for(size, self.block_size);
         let mut runs = [(0u64, 0u64); MAX_RUNS];
         let mut taken = self.place(count, (0, 0), &mut runs)?;
@@ -1908,6 +1951,19 @@ impl<const FILES: usize> VolumeOf<FILES> {
             }
         }
         Ok(Placed { runs, taken, directory: (directory.ok_or(Error::NoSpace)?, directory_count) })
+    }
+
+    /// What is written from now on gets this date, in seconds since 1970;
+    /// None writes none.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn date_changes(&mut self, unix: Option<u64>) {
+        self.date = unix.and_then(|unix| u32::try_from(unix.checked_sub(DATES_FROM)?).ok()).unwrap_or(0);
+    }
+
+    /// A volume whose files could need the upper half of a count has none.
+    #[cfg(any(test, wolffs_writer))]
+    fn date_now(&self) -> u32 {
+        if self.blocks >> 32 == 0 { self.date } else { 0 }
     }
 
     /// Create the file at `path`, or replace its contents, in one
@@ -1981,7 +2037,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             let id = (1..=u16::MAX)
                 .find(|&id| directory_index(&volume.entries, id).is_none())
                 .ok_or(Error::DirectoryFull)?;
-            let directory = Entry { first: u64::from(id), dir: true, ..named(name, parent) };
+            let directory = Entry { first: u64::from(id), dir: true, date: volume.date_now(), ..named(name, parent) };
             volume.edit(before).set(index, &directory);
             Ok(None)
         })
@@ -4538,7 +4594,7 @@ mod tests {
     #[test]
     fn the_directory_in_memory_is_its_bytes_on_disk() {
         assert_eq!(core::mem::size_of::<Table<MAX_FILES>>(), MAX_FILES * ENTRY_BYTES);
-        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * ENTRY_BYTES + 64);
+        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * ENTRY_BYTES + 72);
     }
 
     /// The generation a kernel from ADR-0209 to ADR-0219 would mount: it
@@ -4830,6 +4886,105 @@ mod tests {
                     assert!(now.1 == before.1 || (cut + 1 >= writes && now == after), "{tear:?} cut at {cut}");
                     if let Some(seen) = middle_kernel_mounts(&mut back) {
                         assert!(now.1 == before.1 && seen >= before.0, "{tear:?} cut at {cut}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The generation a kernel from before ADR-0516 would mount: `DATED` is
+    /// part of an impossible length to it.
+    fn dateless_kernel_mounts(dev: &mut Mem) -> Option<u64> {
+        (0..SLOTS)
+            .filter_map(|slot| {
+                let raw = dev.block(slot).to_vec();
+                (u32_at(&raw, 20) & DATED == 0).then(|| Super::decode(&raw, dev.size, dev.blocks()))?
+            })
+            .map(|found| found.generation)
+            .max()
+    }
+
+    #[test]
+    fn dates_are_kept_and_seal_the_volume_while_there_is_one() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        volume.write(&mut dev, &mut scratch, "old", b"1").unwrap();
+        let date = |dev: &mut Mem, name: &str| Volume::mount(dev, &mut [0; BS]).unwrap().find(name).unwrap().date();
+        let before = volume.generation();
+        assert_eq!((date(&mut dev, "old"), dateless_kernel_mounts(&mut dev)), (None, Some(before)));
+
+        // The first date: the state before, sealed, then the new one.
+        volume.date_changes(Some(1_800_000_000));
+        volume.write(&mut dev, &mut scratch, "new", &pattern(700, 3)).unwrap();
+        volume.mkdir(&mut dev, &mut scratch, "box").unwrap();
+        assert_eq!(volume.generation(), before + 3);
+        assert_eq!(dateless_kernel_mounts(&mut dev), None);
+        volume.date_changes(None);
+        volume.write(&mut dev, &mut scratch, "dateless", b"2").unwrap();
+        // Dates on neither side of what fits are none.
+        for never in [0, DATES_FROM, DATES_FROM + (1 << 32)] {
+            volume.date_changes(Some(never));
+            volume.write(&mut dev, &mut scratch, "never", b"3").unwrap();
+            assert_eq!(date(&mut dev, "never"), None);
+        }
+        // Moved it keeps its date, and nobody else gets one.
+        volume.rename(&mut dev, &mut scratch, "new", "box/moved").unwrap();
+        for (name, when) in [("box/moved", Some(1_800_000_000)), ("box", Some(1_800_000_000)), ("old", None), ("dateless", None)] {
+            assert_eq!(date(&mut dev, name), when, "{name}");
+        }
+        let mut out = [0u8; 700];
+        assert_eq!(volume.read(&mut dev, &mut scratch, "box/moved", &mut out), Ok(700));
+        assert_eq!(out[..], pattern(700, 3));
+        assert_eq!(dateless_kernel_mounts(&mut dev), None);
+
+        // With the last date gone an older kernel reads it again.
+        volume.remove(&mut dev, &mut scratch, "box/moved").unwrap();
+        volume.remove(&mut dev, &mut scratch, "box").unwrap();
+        assert_eq!(dateless_kernel_mounts(&mut dev), Some(volume.generation()));
+        Volume::mount(&mut dev, &mut scratch).unwrap();
+    }
+
+    #[test]
+    fn a_date_without_its_seal_is_damage() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        volume.date_changes(Some(1_800_000_000));
+        volume.write(&mut dev, &mut scratch, "f", b"1").unwrap();
+        let slot = volume.slot;
+        let raw = dev.block(slot);
+        let word = u32_at(raw, 20) & !DATED;
+        raw[20..24].copy_from_slice(&word.to_le_bytes());
+        let crc = crc32(&raw[..SUPER_BYTES]);
+        raw[SUPER_BYTES..SUPER_BYTES + 4].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(Volume::mount(&mut dev, &mut scratch).err(), Some(Error::Corrupt));
+    }
+
+    /// Cut at any write of the first dated change, the volume is the old or
+    /// the new one, and an older kernel never mounts one that is behind.
+    #[test]
+    fn power_cut_at_every_write_of_the_first_date() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        volume.write(&mut dev, &mut scratch, "a", b"old").unwrap();
+        let before = snapshot(&mut dev);
+        let old = volume.generation();
+        let change = |dev: &mut Mem, scratch: &mut [u8]| {
+            let mut volume = Volume::mount(dev, scratch).unwrap();
+            volume.date_changes(Some(1_800_000_000));
+            dev.writes.clear();
+            volume.write(dev, scratch, "a", b"new")
+        };
+        let mut done = dev.clone();
+        change(&mut done, &mut scratch).unwrap();
+        let (writes, after) = (done.writes.len(), snapshot(&mut done));
+        for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage, Tear::Whole] {
+            for cut in 0..writes {
+                let mut dev = dev.clone();
+                dev.tear = tear;
+                dev.writes_left = Some(cut);
+                assert!(change(&mut dev, &mut scratch).is_err());
+                for mut back in dev.outcomes() {
+                    let now = snapshot(&mut back);
+                    assert!(now == before || (cut + 1 == writes && now == after), "{tear:?} cut at {cut}");
+                    if let Some(seen) = dateless_kernel_mounts(&mut back) {
+                        assert!(now == before && seen >= old, "{tear:?} cut at {cut}");
                     }
                 }
             }

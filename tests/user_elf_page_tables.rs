@@ -1,7 +1,7 @@
 //! Exact no_std mapper, checked with independent page walks and corruptions.
 use crate::{elf64_preflight, user_elf_launch_layout, elf64_page_image, pmm_frame_batch, user_elf_page_tables};
 
-use user_elf_launch_layout::{LaunchError, plan_bounded_with_budget};
+use user_elf_launch_layout::{LaunchError, MAX_BOUNDED_LOAD_PAGES, plan_bounded_with_budget};
 use user_elf_page_tables::{ElfPageTables, MappingError, OwnedLeafPage, StageError, TableBuffers};
 use elf64_page_image::PAGE_SIZE;
 
@@ -40,15 +40,17 @@ fn image(text: u64, text_pages: u64, data: Option<u64>) -> Vec<u8> {
 fn frames(count: usize) -> Vec<u64> {
     (0..count).map(|i| 0x10000 + i as u64 * 4096).collect()
 }
-type Bank = [[u64; 512]; 5];
+type Bank = [[u64; 512]; 6];
 fn buffers(bank: &mut Bank, two: bool) -> TableBuffers<'_> {
-    let [pml4, pdpt, pd, pt0, pt1] = bank;
+    tables(bank, 1 + usize::from(two))
+}
+fn tables(bank: &mut Bank, count: usize) -> TableBuffers<'_> {
+    let [pml4, pdpt, pd, pt0, pt1, pt2] = bank;
     TableBuffers {
         pml4,
         pdpt,
         pd,
-        pt0,
-        pt1: if two { Some(pt1) } else { None },
+        pts: [Some(pt0), (count > 1).then_some(pt1), (count > 2).then_some(pt2)],
     }
 }
 
@@ -63,7 +65,7 @@ fn walk(bank: &Bank, owned: &[u64], va: u64) -> Option<u64> {
         table = owned
             .iter()
             .position(|frame| *frame == entry & 0x000f_ffff_ffff_f000)?;
-        if table >= 5 {
+        if table >= 6 {
             return None;
         }
     }
@@ -85,7 +87,7 @@ fn one_recipe_drives_exact_six_seven_eight_and_nine_frame_images() {
         assert_eq!(mapper.launch().frames.load_frames, loads);
         assert_eq!(mapper.launch().frames.total_frames, total);
         assert_eq!(mapper.entry(), (7 << 39) + 0x401200);
-        let mut bank = [[0; 512]; 5];
+        let mut bank = [[0; 512]; 6];
         mapper
             .populate(&mut buffers(&mut bank, tables == 5))
             .unwrap();
@@ -116,10 +118,39 @@ fn stack_alone_can_require_the_second_pt() {
     assert_eq!(plan.frames.table_frames, 5);
     let owned = frames(7);
     let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
-    let mut bank = [[0; 512]; 5];
+    let mut bank = [[0; 512]; 6];
     mapper.populate(&mut buffers(&mut bank, true)).unwrap();
     assert_eq!(bank[3][511] & (2 | (1 << 63)), 0); // RX
     assert_eq!(bank[4][0] & (2 | (1 << 63)), 2 | (1 << 63)); // RW/NX stack
+}
+
+/// The largest program there may be, that begins at the end of a table's
+/// 2 MiB: all three tables, and every page where it belongs.
+#[test]
+fn the_largest_program_takes_three_tables() {
+    let loads = MAX_BOUNDED_LOAD_PAGES;
+    let elf = image(0x5ff000, loads as u64 - 1, Some(0x5ff000 + (loads as u64 - 1) * 4096));
+    let owned = frames(6 + loads + 1);
+    let mapper = ElfPageTables::bind(&elf, 3, &owned).unwrap();
+    assert_eq!(mapper.launch().frames.table_frames, 6);
+    let mut bank = [[0; 512]; 6];
+    for count in [1, 2] {
+        assert_eq!(mapper.populate(&mut tables(&mut bank, count)), Err(MappingError::TableCount));
+    }
+    bank[5][511] = 1;
+    assert_eq!(mapper.populate(&mut tables(&mut bank, 3)), Err(MappingError::DirtyTable));
+    bank[5][511] = 0;
+    mapper.populate(&mut tables(&mut bank, 3)).unwrap();
+    mapper.audit(&tables(&mut bank, 3)).unwrap();
+    for (i, leaf) in mapper.launch().layout.leaves().enumerate() {
+        let actual = walk(&bank, &owned, (3 << 39) + leaf.virtual_address).unwrap();
+        assert_eq!(actual & 0x000f_ffff_ffff_f000, owned[6 + i]);
+    }
+    assert_eq!(bank[3..].iter().flatten().filter(|e| **e != 0).count(), loads + 1);
+    bank[5][510] ^= 2;
+    assert_eq!(mapper.audit(&tables(&mut bank, 3)), Err(MappingError::MismatchedTable));
+    let far = image(0x401000, 1, Some(0xa00000));
+    assert!(plan_bounded_with_budget(&far).is_ok(), "gaps take no table");
 }
 
 #[test]
@@ -130,7 +161,7 @@ fn header_order_and_nonfixture_table_indices_remain_byte_derived() {
     elf[120..176].copy_from_slice(&first);
     let owned = frames(8);
     let mapper = ElfPageTables::bind(&elf, 255, &owned).unwrap();
-    let mut bank = [[0; 512]; 5];
+    let mut bank = [[0; 512]; 6];
     mapper.populate(&mut buffers(&mut bank, true)).unwrap();
     assert_eq!(
         walk(&bank, &owned, (255 << 39) + 0x12603000),
@@ -185,12 +216,12 @@ fn wrong_table_bank_shape_never_writes_any_entry() {
         let elf = image(0x401000, 1, Some(if two { 0x600000 } else { 0x403000 }));
         let owned = frames(if two { 8 } else { 7 });
         let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
-        let mut bank = [[0; 512]; 5];
+        let mut bank = [[0; 512]; 6];
         assert_eq!(
             mapper.populate(&mut buffers(&mut bank, !two)),
             Err(MappingError::TableCount)
         );
-        assert_eq!(bank, [[0; 512]; 5]);
+        assert_eq!(bank, [[0; 512]; 6]);
     }
 }
 
@@ -200,7 +231,7 @@ fn dirty_last_entry_of_any_destination_is_transactionally_rejected() {
     let owned = frames(9);
     let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
     for table in 0..5 {
-        let mut bank = [[0; 512]; 5];
+        let mut bank = [[0; 512]; 6];
         bank[table][511] = 0x1234005;
         let before = bank;
         assert_eq!(
@@ -216,7 +247,7 @@ fn audit_rejects_permission_escalation_missing_mappings_and_extra_aliases() {
     let elf = image(0x401000, 2, Some(0x600000));
     let owned = frames(9);
     let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
-    let mut good = [[0; 512]; 5];
+    let mut good = [[0; 512]; 6];
     mapper.populate(&mut buffers(&mut good, true)).unwrap();
     // RX made writable; stack made executable; parent U removed; extra
     // supervisor mapping; swapped PT pointer; absent second RX leaf.
@@ -285,7 +316,7 @@ fn high_physical_addresses_are_never_truncated_to_32_bits() {
     let elf = image(0x401000, 1, None);
     let owned: Vec<_> = frames(6).iter().map(|p| p + (1 << 36)).collect();
     let mapper = ElfPageTables::bind(&elf, 1, &owned).unwrap();
-    let mut bank = [[0; 512]; 5];
+    let mut bank = [[0; 512]; 6];
     mapper.populate(&mut buffers(&mut bank, false)).unwrap();
     assert_eq!(
         walk(&bank, &owned, (1 << 39) + 0x401000),

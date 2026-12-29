@@ -33,8 +33,8 @@ enum {
     SYS_NET_STATUS = 68, SYS_NET_CONNECT = 69, SYS_NET_SEND = 70, SYS_NET_RECEIVE = 71, SYS_NET_CLOSE = 72,
     SYS_TIME = 73,
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
-    SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
-    SYS_RANDOM = 82,
+    SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
+    SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
@@ -132,6 +132,13 @@ struct wolf_address { u8 family /* 4 or 6 */, zero; u16 port; u32 zeros; u8 ip[1
 struct wolf_letter { struct wolf_address peer; u8 data[NET_DATAGRAM]; };
 static inline i64 wolf_net_datagram(const char *host, size_t len, u32 port) { return wolf_call(SYS_NET_DATAGRAM, (u64)host, len, port); }
 static inline i64 wolf_net_listen(int kind, u32 port) { return wolf_call(SYS_NET_LISTEN, (u64)kind, port, 0); }
+/* Who is at the other side (ADR-0519), its name's n-th address, 0 the one in
+ * use: 0, -EAGAIN while the name is looked up, -ENOENT if there are not so
+ * many. And this side's. */
+static inline i64 wolf_net_other(i64 net, u8 n, struct wolf_address *who) { return wolf_call(SYS_NET_STATUS, 3 | (u64)n << 8, (u64)net, (u64)who); }
+static inline i64 wolf_net_own(i64 net, struct wolf_address *who) { return wolf_call(SYS_NET_STATUS, 4, (u64)net, (u64)who); }
+/* This side of a stream has sent everything; it still hears the other. */
+static inline i64 wolf_net_finish(i64 net) { return wolf_call(SYS_NET_CLOSE, (u64)net, 1, 0); }
 /* The next caller's handle, and who it is unless `who` is 0. */
 static inline i64 wolf_net_accept(i64 net, struct wolf_address *who) { return wolf_call(SYS_NET_ACCEPT, (u64)net, (u64)who, 0); }
 /* For a listener of datagrams: n bytes of `letter->data`; how many came. */
@@ -160,6 +167,11 @@ struct wolf_info {
 enum { INFO_FOLDER = 1, INFO_OWN = 2 };
 /* About the file or folder at `path`, anywhere on the volume. */
 i64 wolf_file_info(const char *path, struct wolf_info *out);
+struct wolf_dated_info {
+    struct wolf_info info;
+    u64 date;                  /* last written, seconds since 1970; 0: not known */
+};
+i64 wolf_dated_file_info(const char *path, struct wolf_dated_info *out);
 /* 0 once every file saved before is on the disk and stays there if the power
  * goes; closing one only makes sure that a reader finds the old or the new one.
  * -EAGAIN if that takes over `ticks` (0 to 1000, 100 a second), -EIO if the
@@ -193,6 +205,13 @@ static inline i64 wolf_win_event(i64 win, void *record16, u64 timeout) { return 
 /* Tell the person something under the window's title (ADR-0505), one line of
  * up to 96 bytes; -EAGAIN within five seconds of the last. */
 static inline i64 wolf_win_notice(i64 win, const char *text, size_t len) { return wolf_call(SYS_WIN_NOTICE, (u64)win, (u64)text, len); }
+/* Another title, of 1 to 32 bytes, or another size: the window is cleared and
+ * an EV_RESIZE says how large it became (ADR-0517). */
+static inline i64 wolf_win_title(i64 win, const char *title, size_t len) { return wolf_call(SYS_WIN_TITLE, (u64)win, (u64)title, len); }
+static inline i64 wolf_win_size(i64 win, u32 w, u32 h) { return wolf_call(SYS_WIN_SIZE, (u64)win, ((u64)w << 16) | h, 0); }
+/* Part of the TrueType collection WolfOS starts with, at most 64 KiB; with
+ * nothing but zeros the size of it (ADR-0517). */
+static inline i64 wolf_fonts(u64 offset, void *to, size_t len) { return wolf_call(SYS_FONTS, offset, (u64)to, len); }
 static inline i64 wolf_win_destroy(i64 win) { return wolf_call(SYS_WIN_DESTROY, (u64)win, 0, 0); }
 
 /* What a window is made of, told to the screen reader and the magnifier, and

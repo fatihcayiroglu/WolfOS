@@ -356,6 +356,9 @@ mod shared_memory;
 // A desktop program's argc and argv on its stack (ADR-0344).
 #[cfg(wolfos_desktop)]
 mod user_args;
+// A desktop program's faults, with its registers (ADR-0514).
+#[cfg(wolfos_desktop)]
+mod user_trap;
 // Weighted round robin over the desktop's processes (ADR-0346).
 #[cfg(wolfos_desktop)]
 mod run_queue;

@@ -2,7 +2,7 @@
 
 `get`, the program that speaks HTTPS (ADR-0462), is linked with these
 crates, unchanged, at the versions `Cargo.lock` names. Their licenses are in
-this folder under each crate's name.
+this folder under each crate's name. `win` (ADR-0515) is linked with `libm`.
 
 | Crate | What it does | License |
 |---|---|---|
@@ -12,3 +12,4 @@ this folder under each crate's name.
 | webpki-roots | Mozilla's list of certificate authorities | CDLA-Permissive-2.0 |
 | subtle | comparisons that take the same time | BSD-3-Clause |
 | rustls-pki-types, zeroize, once_cell, cfg-if, getrandom | small helpers | MIT or Apache-2.0 |
+| libm | functions of numbers with a point | MIT |

@@ -24,7 +24,8 @@
 .equ SYS_REMOVE, 77        # (name, length) -> 0; in data/PROGRAM/ (ADR-0442)
 .equ SYS_RENAME, 78        # (name, length | new length << 16, new name) -> 0
 .equ SYS_MAKE_FOLDER, 79   # (name, length) -> 0
-.equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0
+.equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0; with 1 << 16 in the
+                          # length also when it was written, in seconds since 1970, or 0 (ADR-0516)
 .equ SYS_SYNC, 88          # (ticks to wait, 0 to 1000) -> 0 once every change is on the disk (ADR-0482)
 .equ SYS_WIN_NOTICE, 37    # (window, text, length) -> 0, or -EAGAIN within 5 s (ADR-0505)
 .equ SYS_WIN_ACCESS, 81    # (window, list of its parts, length) -> 0
@@ -56,6 +57,9 @@
 .equ SYS_CAMERA_OPEN, 90   # (width, height) -> width | height << 16
 .equ SYS_CAMERA_READ, 91   # (buffer, length, last) -> the picture's number
 .equ SYS_CAMERA_CLOSE, 92  # () -> 0
+.equ SYS_WIN_TITLE, 93     # (window, title, length 1..32) -> 0 (ADR-0517)
+.equ SYS_WIN_SIZE, 94      # (window, width << 16 | height) -> 0; EV_RESIZE follows
+.equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
@@ -84,7 +88,8 @@
 .equ SYS_NET_CONNECT, 69   # (host, length 1..253, port 1..65535) -> handle
 .equ SYS_NET_SEND, 70      # (handle, buffer, bytes 1..1024) -> bytes taken
 .equ SYS_NET_RECEIVE, 71   # same -> bytes, or 0 at the end of the stream
-.equ SYS_NET_CLOSE, 72     # (handle) -> 0; what was taken is still sent
+.equ SYS_NET_CLOSE, 72     # (handle) -> 0; what was taken is still sent. (handle, 1): only
+                           # this side is done, and still hears the other (ADR-0519)
 # Datagrams and callers (ADR-0463). An address is 24 bytes: 4 or 6, 0, the
 # port as a little endian word, a zero long, and 4 or 16 bytes.
 .equ SYS_NET_DATAGRAM, 83  # as CONNECT -> handle; SEND and RECEIVE move one
@@ -98,6 +103,8 @@
 .equ NET_OF_NETWORK, 0
 .equ NET_OF_CONNECTION, 1
 .equ NET_OF_UNSENT, 2
+.equ NET_OF_OTHER, 3         # + 256 * n; (what, handle, address): who is there, n: its name's others
+.equ NET_OF_OWN, 4           # likewise: this side
 .equ NET_DEVICE, 1
 .equ NET_LINK, 2
 .equ NET_ONLINE, 4
@@ -117,6 +124,11 @@
 // Memory (ADR-0350): fresh zeroed pages in a heap window, never
 // executable, with a guard page around each region; at most 4096
 // pages a call and 8192 a process (ADR-0456).
+.equ SYS_TRAPS, 38         # (entry | 1 for the clock too, record, GS base) -> 0 (ADR-0514): a fault, and
+                          # with bit 0 the end of each turn, writes 21 words to the record (R15 to R8,
+                          # RBP, RDI, RSI, RDX, RCX, RBX, RAX, RIP, RFLAGS, RSP, vector, error, address)
+                          # and goes on at entry, RDI = record, on the stack below it; entry 0 ends that
+.equ SYS_TRAP_RETURN, 39   # (record) -> goes on with its first 18 words
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0

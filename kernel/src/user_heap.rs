@@ -6,8 +6,9 @@
 //!   from the image's own page directory when its first page is mapped,
 //!   and only if that entry is free. The image, its stack and the kernel
 //!   half are never touched.
-//! - Every heap page is fresh, zeroed, user, never executable (NX), and
-//!   writable only while the program asks for it: W^X always holds.
+//! - Every heap page is fresh, zeroed, user and writable only while the program
+//!   asks for it. None is executable, but for the one program that loads others
+//!   (ADR-0515), and then not writable: W^X always holds.
 //! - A region always has an unmapped guard page on each side, so running
 //!   off its end faults instead of reaching the next region.
 //! - A process has at most `QUOTA` pages. The frames are recorded beside
@@ -56,6 +57,8 @@ pub const fn is_memory_call(number: u64) -> bool {
 /// `prot` bits a program passes.
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
+/// With PROT_READ alone, for the one program that loads others (ADR-0515).
+pub const PROT_EXEC: u64 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
@@ -251,8 +254,8 @@ impl Heap {
     }
 
     /// Give `count` mapped pages from `addr` the protection `prot`.
-    pub fn protect(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<(), Fail> {
-        let leaf = leaf_flags(prot)?;
+    pub fn protect(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64, run: bool) -> Result<(), Fail> {
+        let leaf = if run && prot == PROT_READ | PROT_EXEC { PRESENT | USER } else { leaf_flags(prot)? };
         let (first, count) = self.mapped_range(addr, count)?;
         for at in first..first + count {
             let table = self.tables[at / ENTRIES];
@@ -405,14 +408,22 @@ mod tests {
             assert_eq!(m.read(record, index), frame_of(entry));
         }
         // Read-only, then back.
-        heap.protect(&mut m, a + PAGE, 1, PROT_READ).unwrap();
+        heap.protect(&mut m, a + PAGE, 1, PROT_READ, false).unwrap();
         assert_eq!(m.read(table, 1) & !ADDRESS, PRESENT | USER | NX);
-        heap.protect(&mut m, a + PAGE, 1, PROT_READ | PROT_WRITE).unwrap();
+        heap.protect(&mut m, a + PAGE, 1, PROT_READ | PROT_WRITE, false).unwrap();
         assert_eq!(m.read(table, 1) & !ADDRESS, PRESENT | USER | WRITE | NX);
-        // No executable or write-only page, ever.
+        // Executable only for the loader, and then not writable.
+        heap.protect(&mut m, a, 1, PROT_READ | PROT_EXEC, true).unwrap();
+        assert_eq!(m.read(table, 0) & !ADDRESS, PRESENT | USER);
+        for prot in [0, PROT_WRITE, PROT_EXEC, PROT_WRITE | PROT_EXEC, 7, 8 | PROT_READ | PROT_EXEC] {
+            assert_eq!(heap.protect(&mut m, a, 1, prot, true), Err(Fail::Invalid));
+        }
+        heap.protect(&mut m, a, 1, PROT_READ | PROT_WRITE, true).unwrap();
+        assert_eq!(m.read(table, 0) & !ADDRESS, PRESENT | USER | WRITE | NX);
+        // No executable or write-only page for any other, ever.
         for prot in [0, PROT_WRITE, 4, PROT_READ | 4, 7] {
             assert_eq!(heap.map(&mut m, 1, prot), Err(Fail::Invalid));
-            assert_eq!(heap.protect(&mut m, a, 1, prot), Err(Fail::Invalid));
+            assert_eq!(heap.protect(&mut m, a, 1, prot, false), Err(Fail::Invalid));
         }
         assert_eq!(heap.mapped, 2);
     }
@@ -441,7 +452,7 @@ mod tests {
         let a = heap.map(&mut m, 2, PROT_READ | PROT_WRITE).unwrap();
         for (addr, count) in [(a + 1, 1), (a, 3), (a + 2 * PAGE, 1), (IMAGE, 1), (a, 0), (0, 1), (u64::MAX, 1)] {
             assert_eq!(heap.unmap(&mut m, addr, count), Err(Fail::Invalid), "{addr:#x} {count}");
-            assert_eq!(heap.protect(&mut m, addr, count, PROT_READ), Err(Fail::Invalid));
+            assert_eq!(heap.protect(&mut m, addr, count, PROT_READ, false), Err(Fail::Invalid));
         }
         assert_eq!(heap.map(&mut m, 0, PROT_READ), Err(Fail::Invalid));
         assert_eq!(heap.map(&mut m, MAX_MAP as u64 + 1, PROT_READ), Err(Fail::Invalid));
@@ -486,7 +497,7 @@ mod tests {
         assert_eq!(heap.mapped, 3);
         // A read-only attachment can't be made writable, unmapped (which
         // would free the region's frames) or mixed with the heap's own.
-        assert_eq!(heap.protect(&mut m, at, 2, PROT_READ | PROT_WRITE), Err(Fail::Invalid));
+        assert_eq!(heap.protect(&mut m, at, 2, PROT_READ | PROT_WRITE, false), Err(Fail::Invalid));
         assert_eq!(heap.unmap(&mut m, at, 1), Err(Fail::Invalid));
         assert_eq!(heap.detach(&mut m, own, 1), Err(Fail::Invalid));
         for bad in [&[][..], &[0][..], &[shared[0] + 1][..]] {
@@ -521,11 +532,11 @@ mod tests {
         assert_eq!(heap.record_of(DIRECTORY), None);
         assert_eq!(heap.record_of(5), None, "a table never made is not at 0");
         // Part of it, across the boundary.
-        heap.protect(&mut m, a + 10 * PAGE, 2, PROT_READ).unwrap();
+        heap.protect(&mut m, a + 10 * PAGE, 2, PROT_READ, false).unwrap();
         assert_eq!(m.read(second, 0) & !ADDRESS, PRESENT | USER | NX);
         heap.unmap(&mut m, a + 10 * PAGE, 2).unwrap();
         assert_eq!((m.read(second, 0), m.read(record, 0)), (0, 0));
-        assert_eq!(heap.protect(&mut m, a, 600, PROT_READ), Err(Fail::Invalid), "a hole in it");
+        assert_eq!(heap.protect(&mut m, a, 600, PROT_READ, false), Err(Fail::Invalid), "a hole in it");
         assert_eq!(heap.release(&mut m), 1098 + 2 * 3);
         assert!(m.live.is_empty());
         assert!((0..TABLES).all(|i| m.read(DIRECTORY, WINDOW_INDEX + i) == 0));

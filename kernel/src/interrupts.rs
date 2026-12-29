@@ -385,6 +385,7 @@ pub fn initialize_secondary(index: usize) -> bool {
         }
         idt[crate::ap_desktop::WAKE_VECTOR].set_handler_fn(crate::ap_desktop::wake);
         idt[crate::ap_desktop::SPURIOUS_VECTOR].set_handler_fn(crate::ap_desktop::spurious);
+        crate::user_trap::install(&mut idt, true);
     }
     // SAFETY: AP owns a unique, permanently reserved double-fault IST.
     unsafe {
@@ -543,6 +544,8 @@ pub fn initialize() {
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
     #[cfg(wolfos_desktop)]
     idt[crate::ps2_irq::AUX_VECTOR].set_handler_fn(crate::ps2_irq::irq12);
+    #[cfg(wolfos_desktop)]
+    crate::user_trap::install(&mut idt, false);
     // The other processors and its own timer wake it (ADR-0507).
     #[cfg(wolfos_desktop)]
     {
@@ -772,18 +775,14 @@ extern "x86-interrupt" fn breakpoint(_frame: InterruptStackFrame) {
     serial::write_line("WOLFOS_EXCEPTION_BP vector=3");
 }
 
-extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
-    #[cfg(wolfos_desktop)]
-    crate::user_app::retire_on_user_fault(&frame, 0, 0);
+pub extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
     serial::write_fmt(format_args!("WOLFOS_EXCEPTION_DE vector=0 rip={:?}\n", frame.instruction_pointer));
     crate::halt_forever();
 }
 
-extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
+pub extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
     #[cfg(feature = "user-invalid-opcode-retire-smoke")]
     crate::user_elf_run_smoke::retire_user_invalid_opcode(&frame);
-    #[cfg(wolfos_desktop)]
-    crate::user_app::retire_on_user_fault(&frame, 6, 0);
     #[cfg(not(feature = "user-invalid-opcode-retire-smoke"))]
     {
         serial::write_fmt(format_args!("WOLFOS_EXCEPTION_UD vector=6 rip={:?}\n", frame.instruction_pointer));
@@ -794,7 +793,7 @@ extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
     }
 }
 
-extern "x86-interrupt" fn general_protection_fault(
+pub extern "x86-interrupt" fn general_protection_fault(
     #[cfg_attr(not(any(wolfos_desktop, feature = "exception-smoke")), expect(unused_mut, reason = "changed only where registers may be missing"))]
     mut frame: InterruptStackFrame,
     code: u64,
@@ -803,8 +802,6 @@ extern "x86-interrupt" fn general_protection_fault(
     if crate::msr::refused(&mut frame) {
         return;
     }
-    #[cfg(wolfos_desktop)]
-    crate::user_app::retire_on_user_fault(&frame, 13, code);
     serial::write_fmt(format_args!(
         "WOLFOS_EXCEPTION_GP vector=13 error={:#x} rip={:?}\n",
         code, frame.instruction_pointer
@@ -812,11 +809,9 @@ extern "x86-interrupt" fn general_protection_fault(
     crate::halt_forever();
 }
 
-extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
+pub extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
     #[cfg(feature = "user-page-fault-retire-smoke")]
     crate::user_elf_run_smoke::retire_user_page_fault(&frame, code);
-    #[cfg(wolfos_desktop)]
-    crate::user_app::retire_on_user_fault(&frame, 14, code.bits());
     #[cfg(not(feature = "user-page-fault-retire-smoke"))]
     {
         let address = x86_64::registers::control::Cr2::read();
@@ -994,42 +989,31 @@ extern "x86-interrupt" fn ap_breakpoint(_frame: InterruptStackFrame) {
     AP_BREAKPOINTS.fetch_add(1, Ordering::Release);
 }
 
-/// A desktop program's fault on an AP ends its slice (ADR-0360); any
-/// other fault there halts the AP, as before.
-fn ap_user_fault(_frame: &InterruptStackFrame, _vector: u8, _error: u64) {
-    #[cfg(wolfos_desktop)]
-    crate::ap_desktop::user_fault(
-        u64::from(_frame.code_segment.0), _frame.instruction_pointer.as_u64(), _vector, _error,
-    );
-}
-
-extern "x86-interrupt" fn ap_divide_error(frame: InterruptStackFrame) {
-    ap_user_fault(&frame, 0, 0);
+pub extern "x86-interrupt" fn ap_divide_error(_frame: InterruptStackFrame) {
     crate::halt_forever();
 }
 
-extern "x86-interrupt" fn ap_invalid_opcode(frame: InterruptStackFrame) {
-    ap_user_fault(&frame, 6, 0);
+pub extern "x86-interrupt" fn ap_invalid_opcode(_frame: InterruptStackFrame) {
     crate::halt_forever();
 }
 
-extern "x86-interrupt" fn ap_general_protection_fault(
+pub extern "x86-interrupt" fn ap_general_protection_fault(
     #[cfg_attr(not(wolfos_desktop), expect(unused_mut, reason = "changed only where registers may be missing"))]
     mut frame: InterruptStackFrame,
-    code: u64,
+    _code: u64,
 ) {
     #[cfg(wolfos_desktop)]
     if crate::msr::refused(&mut frame) {
         return;
     }
-    ap_user_fault(&frame, 13, code);
+    #[cfg(not(wolfos_desktop))]
+    let _ = frame;
     crate::halt_forever();
 }
 
-extern "x86-interrupt" fn ap_page_fault(
-    frame: InterruptStackFrame, code: PageFaultErrorCode
+pub extern "x86-interrupt" fn ap_page_fault(
+    _frame: InterruptStackFrame, _code: PageFaultErrorCode
 ) {
-    ap_user_fault(&frame, 14, code.bits());
     crate::halt_forever();
 }
 

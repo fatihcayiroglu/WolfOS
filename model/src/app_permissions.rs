@@ -63,9 +63,9 @@ pub struct AppPermissions<const SLOTS: usize> {
     entries: [Entry; SLOTS],
     last_pid: u64,
 }
-/// As large as the largest program the kernel loads, 510 pages (ADR-0462)
+/// As large as the largest program the kernel loads, 1022 pages (ADR-0522)
 /// and its headers, so what is compared stays bounded.
-const MAX_APPROVED_IMAGE: usize = 512 * 4096;
+const MAX_APPROVED_IMAGE: usize = 1024 * 4096;
 
 impl<const SLOTS: usize> AppPermissions<SLOTS> {
     pub const fn new() -> Self {

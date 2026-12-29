@@ -224,7 +224,17 @@ pub fn desktop_irq_rflags(flags: u64) -> Option<u64> {
     const IF: u64 = 1 << 9;
     const RF: u64 = 1 << 16;
     let normalized = flags & !RF;
-    (normalized & IF != 0 && valid_user_rflags(normalized & !IF)).then_some(normalized)
+    (normalized & IF != 0 && desktop_rflags(normalized)).then_some(normalized)
+}
+
+/// The flags a desktop program may have when it is interrupted or calls, with
+/// interrupts on: the ALU's, and the direction flag, which any program sets to
+/// copy backwards. Every entry from Ring 3 clears that one before Rust runs.
+#[cfg(any(test, wolfos_desktop))]
+pub fn desktop_rflags(flags: u64) -> bool {
+    const IF: u64 = 1 << 9;
+    const DF: u64 = 1 << 10;
+    valid_user_rflags(flags & !(IF | DF))
 }
 
 
@@ -429,7 +439,10 @@ mod tests {
             assert_eq!(desktop_irq_rflags(flags | 0x10000), Some(flags));
             assert!(!valid_user_rflags((flags | 0x10000) & !0x200));
         }
-        for unsafe_flags in [0, 0x2, 0x200, 0x302, 0x602, 0x1202,
+        // Copying backwards when the clock ticks is no offence.
+        assert_eq!(desktop_irq_rflags(0x10602), Some(0x602));
+        assert!(desktop_rflags(0x602) && !valid_user_rflags(0x402));
+        for unsafe_flags in [0, 0x2, 0x200, 0x302, 0x402, 0x1202, 0x1602,
             0x2202, 0x4202, 0x20202, 0x40202, 0x200202, u64::MAX] {
             assert_eq!(desktop_irq_rflags(unsafe_flags), None);
             assert_eq!(desktop_irq_rflags(unsafe_flags | 0x10000), None);

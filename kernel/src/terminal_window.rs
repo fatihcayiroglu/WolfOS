@@ -2200,6 +2200,12 @@ pub mod desk {
             self.files.entry(path).map(|entry| (entry.size, entry.is_dir()))
         }
 
+        /// When what is at `path` was last written, if that is known.
+        #[cfg(wolfos_desktop)]
+        pub fn entry_date(&self, path: &str) -> Option<u64> {
+            self.files.entry(path)?.date()
+        }
+
         /// Check the primary volume for a mount-name collision.
         #[cfg(wolfos_desktop)]
         pub fn primary_entry_exists(&self, path: &str) -> bool {
@@ -2253,8 +2259,13 @@ pub mod desk {
         }
 
         /// A process ended: WolfTerminal says how, and the prompt returns
-        /// if it was the foreground.
-        pub fn process_ended(&mut self, info: &ProcInfo) -> Result<(), DeskError> {
+        /// if it was the foreground. The program that started it (`heard`)
+        /// says itself what came of one it uses, unless it broke.
+        pub fn process_ended(&mut self, info: &ProcInfo, heard: bool) -> Result<(), DeskError> {
+            if heard && info.exited() {
+                self.ended += 1;
+                return Ok(());
+            }
             let background = self.shell.foreground() != Some(info.pid);
             let reply = self.shell.ended(info);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
@@ -7021,6 +7032,37 @@ pub mod desk {
             self.notify(line.as_bytes()).map_err(|_| ProgramError::Desk)
         }
 
+        /// Give `pid`'s window `handle` another title (ADR-0517).
+        pub fn program_title(&mut self, pid: u64, handle: u64, title: &[u8]) -> Result<(), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            if self.windows.set_title(slot, title).map_err(ProgramError::Window)? {
+                let frame = PROGRAM_IDS[slot] + FRAME;
+                let (_, _, width, height) = self.desktop.bounds(frame).map_err(|_| ProgramError::Desk)?;
+                self.desktop.changed(frame, Rect { x: 0, y: 0, width, height }).map_err(|_| ProgramError::Desk)?;
+                // Its button on the taskbar has it, too.
+                self.shown = None;
+                self.after().map_err(|_| ProgramError::Desk)?;
+            }
+            Ok(())
+        }
+
+        /// Give `pid`'s window `handle` another size (ADR-0517), as large as
+        /// there is room for on its screen; it fills no part of that any more.
+        #[inline(never)]
+        pub fn program_size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            if !(app_windows::MIN_W..=app_windows::MAX_W).contains(&width) || !(app_windows::MIN_H..=app_windows::MAX_H).contains(&height) {
+                return Err(ProgramError::Window(app_windows::Fail::Size));
+            }
+            let app = PROGRAM_IDS[slot];
+            let on = self.home(app).map_err(|_| ProgramError::Desk)?;
+            self.unsnap(app);
+            self.program_resize(slot, on, width, height)
+                .and_then(|()| self.settle_on(app, on, true))
+                .and_then(|()| self.after())
+                .map_err(|_| ProgramError::Desk)
+        }
+
         /// Tell each program's window how the desktop looks, if it was told
         /// otherwise last.
         fn tell_looks(&mut self) {
@@ -9003,6 +9045,50 @@ pub mod desk {
             assert_eq!(desk.program_notice(6, again, "again"), Err(ProgramError::Later));
             desk.tell_ticks(2500);
             desk.program_notice(6, again, "again").unwrap();
+        }
+
+        #[test]
+        fn a_program_gives_its_window_another_title_and_size() {
+            use app_windows::Event;
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let handle = desk.program_create(6, 200, 120, b"One").unwrap();
+            let app = PROGRAM_IDS[0];
+            desk.compose(&mut b.screen).unwrap();
+            events(&mut desk, 6, handle);
+            let bar = |screen: &[u32]| screen[800 * (600 - taskbar::HEIGHT as usize)..].to_vec();
+            let before = (bar(&b.screen), b.screen.clone());
+            desk.program_title(6, handle, "Two şey".as_bytes()).unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            assert_ne!(bar(&b.screen), before.0, "the taskbar has the new title");
+            let (fx, fy, fw, _) = desk.window(app + FRAME).unwrap();
+            let title = |screen: &[u32]| {
+                (fy as usize..fy as usize + 14).flat_map(|y| screen[800 * y + fx as usize..][..fw as usize].to_vec()).collect::<Vec<u32>>()
+            };
+            assert_ne!(title(&b.screen), title(&before.1));
+            assert_eq!(events(&mut desk, 6, handle), [], "no event comes of it");
+            assert_eq!(desk.program_title(6, handle, b""), Err(ProgramError::Window(app_windows::Fail::Title)));
+            assert_eq!(desk.program_title(6, handle, &[0xff]), Err(ProgramError::Window(app_windows::Fail::Title)));
+            assert_eq!(desk.program_title(7, handle, b"x"), Err(ProgramError::Window(app_windows::Fail::Handle)));
+
+            desk.program_size(6, handle, 300, 200).unwrap();
+            assert_eq!(events(&mut desk, 6, handle), [Event::resize(300, 200)]);
+            // As large as the work area at most, and whole on the screen.
+            desk.program_size(6, handle, 1024, 768).unwrap();
+            let (_, _, work_w, work_h) = desk.work(0);
+            let room = window_frame::inner_resizable(work_w, work_h);
+            assert_eq!(events(&mut desk, 6, handle), [Event::resize(room.0, room.1)]);
+            let (x, y, w, h) = desk.window(app + FRAME).unwrap();
+            assert!(x >= 0 && y >= 0 && x + w as i32 <= 800 && y + h as i32 <= 600);
+            assert_eq!(desk.program_size(6, handle, 10, 200), Err(ProgramError::Window(app_windows::Fail::Size)));
+            assert_eq!(desk.program_size(7, handle, 100, 200), Err(ProgramError::Window(app_windows::Fail::Handle)));
+            // One that filled the screen does not any more.
+            desk.program_size(6, handle, 200, 120).unwrap();
+            frame_button(&mut desk, app, CLOSE + 14, &mut b.screen);
+            assert!(desk.program_restore[0].is_some());
+            desk.program_size(6, handle, 200, 120).unwrap();
+            assert!(desk.program_restore[0].is_none());
         }
 
         #[test]
@@ -13500,7 +13586,7 @@ pub mod desk {
             press(&mut desk, DELETE, &mut b.screen);
             let ended = list.borrow()[0];
             assert!(matches!(ended.state, ProcState::Ended(_)));
-            desk.process_ended(&ended).unwrap();
+            desk.process_ended(&ended, false).unwrap();
             desk.after_processes(60, &mut b.screen).unwrap();
             assert!(rows(&desk).iter().any(|r| r == "[1] spin was killed"));
             assert_eq!(mon_row(&desk, 12), " Processes     0 live, 1 ended");
@@ -13524,7 +13610,7 @@ pub mod desk {
             // three seconds of ticks pass.
             let status = |desk: &Desk<'_>| String::from_utf8_lossy(&desk.status().row_text(1)).trim_end().to_string();
             let ended = list.borrow()[1];
-            desk.process_ended(&ended).unwrap();
+            desk.process_ended(&ended, false).unwrap();
             assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
             while desk.focused() != Some(TERMINAL_ID) {
                 alt_tab(&mut desk, &mut b.screen);
@@ -13538,8 +13624,12 @@ pub mod desk {
             assert_eq!(list.borrow().len(), 3);
             list.borrow_mut()[2].state = ProcState::Ended(super::super::desktop_shell::RunEnd::Exited(0));
             let ended = list.borrow()[2];
-            desk.process_ended(&ended).unwrap();
+            desk.process_ended(&ended, false).unwrap();
             assert_eq!(status(&desk), "  Notice  [3] spin exited with status 0");
+            // One that another program started and hears of is only counted.
+            let before = rows(&desk);
+            desk.process_ended(&ended, true).unwrap();
+            assert_eq!(rows(&desk), before);
             desk.after_processes(60 + NOTICE_TICKS - 1, &mut b.screen).unwrap();
             assert!(status(&desk).contains("Notice"));
             desk.after_processes(60 + NOTICE_TICKS, &mut b.screen).unwrap();

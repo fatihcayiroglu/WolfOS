@@ -225,6 +225,16 @@ impl<N: Nic> Backend for Online<'_, N> {
         Ok(Some((address(from), letter.len())))
     }
 
+    fn other(&self, connection: usize, n: usize) -> Result<Option<Address>, Error> {
+        self.phase(connection)?;
+        Ok(self.stack.known_as(connection, n).map(address))
+    }
+
+    fn own(&self, connection: usize) -> Result<Option<Address>, Error> {
+        self.phase(connection)?;
+        Ok(self.stack.own(connection).map(address))
+    }
+
     fn phase(&self, connection: usize) -> Result<Phase, Error> {
         self.working()?;
         match self.stack.phase(connection).map_err(error)? {
@@ -255,6 +265,12 @@ impl<N: Nic> Backend for Online<'_, N> {
 
     fn consume(&mut self, connection: usize, bytes: usize) {
         self.stack.consume(connection, bytes);
+    }
+
+    fn finish(&mut self, connection: usize) -> Result<(), Error> {
+        self.phase(connection)?;
+        self.stack.finish(connection);
+        Ok(())
     }
 
     fn close(&mut self, connection: usize) {

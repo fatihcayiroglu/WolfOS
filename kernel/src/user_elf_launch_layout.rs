@@ -36,10 +36,10 @@ pub const MAX_LOAD_PAGES: usize = 3;
     feature = "user-vfs-smoke",
     wolfos_desktop,
 ))]
-/// The bounded launch's own limit (ADR-0355, ADR-0462): LOAD pages for the
-/// desktop's programs, 2 MiB less two pages, still within two page tables of
-/// one page directory.
-pub const MAX_BOUNDED_LOAD_PAGES: usize = 510;
+/// The bounded launch's own limit (ADR-0355, ADR-0462, ADR-0522): LOAD pages
+/// for the desktop's programs, 4 MiB less two pages, still within three page
+/// tables of one page directory.
+pub const MAX_BOUNDED_LOAD_PAGES: usize = 1022;
 #[cfg(any(
     test,
     wolfos_contract,
@@ -70,7 +70,23 @@ pub const MAX_LEAVES: usize = MAX_BOUNDED_LOAD_PAGES + 1;
     ),
 ))]
 pub const ONE_PT_TABLE_FRAMES: usize = 4;
+#[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub const TWO_PT_TABLE_FRAMES: usize = 5;
+/// How many page tables a bounded launch takes at most: its pages with the
+/// stack are 4 MiB less one, which may begin anywhere in a table's 2 MiB.
+pub const MAX_PAGE_TABLES: usize = 3;
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
+pub const BOUNDED_TABLE_FRAMES: usize = 3 + MAX_PAGE_TABLES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchError {
@@ -189,7 +205,7 @@ impl StaticLaunchLayout {
 
 /// Exact nonallocating PMM requirement derived from validated ELF leaves.
 /// The sole stack occupies one independent RW+NX page; the paging hierarchy
-/// consumes either four (one PT) or five (two PTs) distinct table frames.
+/// consumes four to six (one to three PTs) distinct table frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(
     test,
@@ -352,7 +368,7 @@ pub fn plan_two_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchErr
 
 /// Choose the exact hierarchy from ELF leaves, including the fresh stack.
 /// Unlike the fixed one/two-PT contracts, no fixture flag chooses the budget.
-/// At most two distinct 2-MiB regions inside one 1-GiB directory are supported.
+/// At most three distinct 2-MiB regions inside one 1-GiB directory are supported.
 #[cfg(any(
     test,
     wolfos_contract,
@@ -365,8 +381,8 @@ pub fn plan_two_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchErr
     wolfos_desktop,
 ))]
 pub fn plan_bounded_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
-    let layout = plan_with_table_limit(input, 2, MAX_BOUNDED_LOAD_PAGES)?;
-    let mut regions = [None; 2];
+    let layout = plan_with_table_limit(input, MAX_PAGE_TABLES, MAX_BOUNDED_LOAD_PAGES)?;
+    let mut regions = [None; MAX_PAGE_TABLES];
     let mut used = 0;
     for leaf in layout.leaves() {
         let region = Some(leaf.virtual_address >> 21);
@@ -444,7 +460,7 @@ fn plan_with_table_limit(input: &[u8], table_limit: usize, page_limit: usize)
     // preserves its original CrossesPageTable rejection.
     let first = layout.leaf(0)
         .ok_or(LaunchError::TooManyLoadPages)?.virtual_address;
-    let mut regions = [0u64; 2];
+    let mut regions = [0u64; MAX_PAGE_TABLES];
     let mut used = 0usize;
     for leaf in layout.leaves() {
         if leaf.virtual_address >> 30 != first >> 30 {

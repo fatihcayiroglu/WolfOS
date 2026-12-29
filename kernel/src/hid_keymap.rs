@@ -953,6 +953,12 @@ mod tests {
         let mut us = Keymap::new(Layout::Us);
         us.key(CAPS_LOCK, true);
         assert_eq!(typed(&mut us, &[k(I), s(I), k(0x1e)]), "Ii1");
+        // Another window's map is told, and its key then turns it back.
+        let mut other = Keymap::new(Layout::Us);
+        other.set_caps_lock(true);
+        assert_eq!(typed(&mut other, &[k(I)]), "I");
+        other.key(CAPS_LOCK, true);
+        assert_eq!(typed(&mut other, &[k(I)]), "i");
     }
 
     #[test]
