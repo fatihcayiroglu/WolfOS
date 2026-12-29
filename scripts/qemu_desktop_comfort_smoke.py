@@ -229,7 +229,9 @@ def language(guest):
         raise ValueError(f"the screen is not as it was in English: {again} differs")
     guest.press("alt", "f4")
     guest.wait(f"WOLFOS_DESKTOP_WINDOW app={SETTINGS} state=closed\r?\n", begun)
-    guest.press("meta_l", "6")
+    # Only WolfTerminal and the calculator are open now.
+    guest.press("meta_l", "1")
+    guest.press("alt", "tab")
     guest.press("alt", "f4")
     guest.wait(EXIT.format("calc"), begun)
     guest.press("meta_l", "1")
