@@ -3,7 +3,7 @@
 //!
 //! Limine starts the BSP on a bootloader stack with nothing below it that
 //! faults on overflow. Early in `kmain`, after the IDT and its IST stacks
-//! are live, the BSP removes the 4 KiB guard page under a 128 KiB stack in
+//! are live, the BSP removes the 4 KiB guard page under a 256 KiB stack in
 //! kernel BSS from the active page tables, reads that back, and moves onto
 //! that stack for good through a never-returning switch. An overflow then
 //! raises #PF on the guard; pushing that frame also faults, so the CPU
@@ -16,7 +16,7 @@ use core::cell::UnsafeCell;
 
 use crate::ap_stack::{self, GuardRefusal};
 
-pub const BSP_STACK_SIZE: usize = 128 * 1024;
+pub const BSP_STACK_SIZE: usize = 256 * 1024;
 pub const BSP_GUARD_SIZE: usize = ap_stack::GUARD_SIZE;
 const BSP_STACK_CANARY: u64 = 0x574F_4C46_4253_5053;
 
@@ -102,6 +102,18 @@ pub unsafe fn enter(hhdm_offset: Option<u64>, next: extern "C" fn(u64) -> !) -> 
             options(noreturn),
         )
     }
+}
+
+/// The most this stack has held since it was entered: it was all zeros, so
+/// what is still zero from the canary up was never used.
+#[cfg(wolfos_desktop)]
+pub fn deepest() -> usize {
+    let words = BSP_STACK_SIZE / 8;
+    let unused = (1..words)
+        // SAFETY: mapped memory of this stack, read a word at a time.
+        .take_while(|&at| unsafe { (bottom() as *const u64).add(at).read_volatile() } == 0)
+        .count();
+    BSP_STACK_SIZE - 8 * (unused + 1)
 }
 
 // `BspStackReport` crosses the switch in RDI as one word.

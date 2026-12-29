@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 31] = [
+pub static PROGRAMS: [(&str, &str); 32] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -91,10 +91,11 @@ pub static PROGRAMS: [(&str, &str); 31] = [
     ("disktest", "writes files, reads them back and checks them (C)"),
     ("calc", "a calculator: calc, or calc SUM to print the answer (Rust)"),
     ("view", "shows a picture: view FILE.bmp (Rust)"),
+    ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 31] = [
+static IMAGES: [&[u8]; 32] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -126,6 +127,7 @@ static IMAGES: [&[u8]; 31] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -2420,6 +2422,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | wolfos_model::random_service::SYS_RANDOM
+        | wolfos_model::camera_service::SYS_CAMERA_STATUS..=wolfos_model::camera_service::SYS_CAMERA_CLOSE
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
         | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM
         | wolfos_model::process_calls::SYS_SPAWN..=wolfos_model::process_calls::SYS_KILL => {

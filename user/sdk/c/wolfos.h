@@ -35,6 +35,7 @@ enum {
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
     SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_WIN_ACCESS = 81,
     SYS_RANDOM = 82,
+    SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
 
@@ -290,6 +291,16 @@ static inline i64 wolf_local_time(void) { return wolf_call(SYS_TIME, 1, 0, 0); }
 /* Fill 1 to 256 bytes with random numbers fit for keys: how many, or
  * -ENODEV on a processor without a source of them. */
 static inline i64 wolf_random(void *out, size_t length) { return wolf_call(SYS_RANDOM, (u64)out, length, 0); }
+
+/* The camera (ADR-0486), once the user typed `camera allow PID`; one program
+ * at a time has it. open: its largest pictures within this size, or its
+ * smallest, as width | height << 16. read: the newest picture in YUY2, 2 bytes
+ * a pixel, and its number from 1; -EAGAIN while there is none after `last`. */
+enum { CAMERA_PRESENT = 1, CAMERA_ALLOWED = 2, CAMERA_IN_USE = 4 };
+static inline i64 wolf_camera_status(void) { return wolf_call(SYS_CAMERA_STATUS, 0, 0, 0); }
+static inline i64 wolf_camera_open(u32 width, u32 height) { return wolf_call(SYS_CAMERA_OPEN, width, height, 0); }
+static inline i64 wolf_camera_read(void *yuyv, size_t size, u64 last) { return wolf_call(SYS_CAMERA_READ, (u64)yuyv, size, last); }
+static inline i64 wolf_camera_close(void) { return wolf_call(SYS_CAMERA_CLOSE, 0, 0, 0); }
 struct wolf_date {
     int year, month, day;      /* 2026, 1 to 12, 1 to 31 */
     int hour, minute, second;

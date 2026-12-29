@@ -110,6 +110,10 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 86 | NET_SEND_TO | handle, address and data, 25 to 1256 bytes | bytes sent, or -EAGAIN |
 | 87 | NET_RECEIVE_FROM | handle, buffer, 1256 bytes or more | the data's length; the sender's address stands before it |
 | 82 | RANDOM | buffer, length 1 to 256 | the length; random numbers fit for keys, or -ENODEV on a processor without a source of them (ADR-0462) |
+| 89 | CAMERA_STATUS | 0, 0, 0 | bits: 1 there is a camera, 2 this program may use it, 4 some program does (ADR-0486) |
+| 90 | CAMERA_OPEN | width, height, 0 | width \| height << 16 of the camera's largest pictures within that size, or of its smallest; -EACCES until `camera allow PID`, -EBUSY while another program has it |
+| 91 | CAMERA_READ | buffer, length, last | the newest picture's number, from 1, and the picture in YUY2, 2 bytes a pixel; -EAGAIN while there is none after `last`, -ENODEV once the camera is gone |
+| 92 | CAMERA_CLOSE | 0, 0, 0 | 0; it is switched off and what it saw is wiped |
 | 81 | WIN_ACCESS | handle, list, length | 0; what the window is made of, in place of what it said before; length 0 takes it back (ADR-0460) |
 
 ## For those who hear the screen, or use no mouse

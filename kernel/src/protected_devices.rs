@@ -249,12 +249,6 @@ fn retire<const N: usize>(domain: &mut Option<DmaDomain<N>>) -> Result<RetiredDo
 }
 
 /// How many frames the device may only read, only write, or both.
-/// End the ledger; its large copies are gone again on return.
-#[inline(never)]
-fn retire<const N: usize>(domain: &mut Option<DmaDomain<N>>) -> Result<RetiredDomainId, &'static str> {
-    domain.take().ok_or("ledger_new")?.retire().map_err(|_| "ledger_retire")
-}
-
 fn kinds(access: &[(bool, bool)]) -> (usize, usize, usize) {
     let count = |kind: (bool, bool)| access.iter().filter(|&&frame| frame == kind).count();
     (count((true, false)), count((false, true)), count((true, true)))

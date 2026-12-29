@@ -145,7 +145,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
 
     /// A window on no desktop yet, built where it stays until
     /// [`open_painted`](Self::open_painted): a large one never passes
-    /// through the stack, which is 128 KiB at boot.
+    /// through the stack, which is 256 KiB at boot.
     #[cfg(any(test, wolfos_desktop))]
     pub fn closed(slot: &mut core::mem::MaybeUninit<Self>, layout: Layout) -> &mut Self {
         use core::mem::MaybeUninit;
@@ -1328,6 +1328,8 @@ pub mod desk {
         device_said: &'static str,
         /// The batteries' charge as the status bar shows it.
         charge: Option<(u8, Flow)>,
+        /// The program that sees through the camera.
+        watching: Option<u64>,
         /// CPU use per process: the ticks each had at the last sample,
         /// the tick that sample was taken at, and the share each used
         /// since the one before, in percent.
@@ -1859,6 +1861,7 @@ pub mod desk {
                 device_row: 0,
                 device_said: "",
                 charge: None,
+                watching: None,
                 cpu: CpuSample::new(),
                 cores: CoreSample::new(),
                 now: 0,
@@ -2347,8 +2350,9 @@ pub mod desk {
         pub fn tell_time(&mut self, unix: Option<u64>) -> Result<(), DeskError> {
             self.facts.unix = unix;
             let charge = self.procs.as_deref_mut().and_then(|procs| procs.sensors().charge()).map(|charge| (charge.percent, charge.flow));
-            if self.minute != self.this_minute() || self.charge != charge {
-                self.charge = charge;
+            let watching = self.procs.as_deref_mut().and_then(|procs| procs.watching());
+            if self.minute != self.this_minute() || self.charge != charge || self.watching != watching {
+                (self.charge, self.watching) = (charge, watching);
                 self.show_status()?;
             }
             Ok(())
@@ -5136,6 +5140,11 @@ pub mod desk {
                 line.put(b"  battery ");
                 line.number(percent.into());
                 line.put(if flow == Flow::Charging { b"% charging" } else { b"%" });
+            }
+            if let Some(pid) = self.watching {
+                line.put(b"  \x1b[7m camera: PID ");
+                line.number(pid);
+                line.put(b" \x1b[m");
             }
             let trying = self.trying().map(|(screen, size)| {
                 let left = self.trying.as_mut().map_or(0, |trying| {
@@ -8736,7 +8745,7 @@ pub mod desk {
 
         #[test]
         fn the_desk_fits_comfortably_on_the_kernel_stack() {
-            // The session keeps the desk on the 128 KiB boot stack.
+            // The session keeps the desk on the 256 KiB boot stack.
             // WolfTerminal's window, tens of KiB at the largest grid, lives
             // in the caller's static instead (`Buffers::terminal_window`).
             let size = core::mem::size_of::<Desk<'static>>();
@@ -9625,6 +9634,9 @@ pub mod desk {
                 let battery = Battery { full: Some(100), remaining: Some(self.1 as u32), flow: Flow::Charging, ..Battery::default() };
                 Readings { batteries: [Some(battery), None], adapter: Some(true), ..Readings::default() }
             }
+            fn watching(&mut self) -> Option<u64> {
+                (self.1 == 4).then_some(5)
+            }
             fn devices(&mut self, each: &mut dyn FnMut(&super::super::desktop_shell::DeviceInfo)) -> usize {
                 for n in 0..16 {
                     let (kind, word, dma) = if n % 2 == 0 { ("Ethernet", "none", Dma::On) } else { ("wireless or other network", "in use", Dma::Isolated) };
@@ -9748,6 +9760,7 @@ pub mod desk {
             desk.tell_time(None).unwrap();
             let status = String::from_utf8_lossy(&desk.status().row_text(0)).to_string();
             assert!(status.contains("  battery 4% charging"), "{status}");
+            assert!(status.contains("  camera: PID 5 "), "{status}");
             desk.monitor_key(RIGHT).unwrap();
             assert!(mon_row(&desk, 0).starts_with(" CPUs"));
             for _ in 0..3 {
@@ -9764,6 +9777,8 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             desk.set_programs(PROGS, &mut procs);
+            desk.tell_time(None).unwrap();
+            assert!(!String::from_utf8_lossy(&desk.status().row_text(0)).contains("camera"));
             desk.monitor_key(RIGHT).unwrap();
             assert_eq!(mon_row(&desk, 0).trim_end(), " Processors 16, faults 1");
             assert_eq!(mon_row(&desk, 1).trim_end(), "  # STATE  Q BUSY  # STATE  Q BUSY");

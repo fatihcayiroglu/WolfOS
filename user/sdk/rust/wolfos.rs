@@ -114,6 +114,10 @@ pub mod sys {
     pub const NET_RECEIVE_FROM: u64 = 87;
     pub const TIME: u64 = 73;
     pub const RANDOM: u64 = 82;
+    pub const CAMERA_STATUS: u64 = 89;
+    pub const CAMERA_OPEN: u64 = 90;
+    pub const CAMERA_READ: u64 = 91;
+    pub const CAMERA_CLOSE: u64 = 92;
 }
 
 /// A system call: the result, or a negative errno.
@@ -222,6 +226,28 @@ pub mod audio {
         while queued(handle)? > 0 { super::sleep(1); }
         Ok(())
     }
+}
+
+/// The camera (ADR-0486), once the user typed `camera allow PID`. One program
+/// at a time has it. Errors are errnos as positive numbers.
+pub mod camera {
+    use super::{call, check, sys};
+    /// There is one; this program may use it; some program does.
+    pub const PRESENT: u64 = 1;
+    pub const ALLOWED: u64 = 2;
+    pub const IN_USE: u64 = 4;
+    pub fn status() -> Result<u64, u64> { check(call(sys::CAMERA_STATUS, 0, 0, 0)) }
+    /// Switch it on, with its largest pictures within this size, or its
+    /// smallest: the size they have.
+    pub fn open((width, height): (u32, u32)) -> Result<(u32, u32), u64> {
+        check(call(sys::CAMERA_OPEN, width.into(), height.into(), 0)).map(|size| (size as u32 & 0xffff, (size >> 16) as u32))
+    }
+    /// The newest picture, in YUY2: Y U Y V for two pixels, 2 bytes each.
+    /// Its number, from 1; Err(11) while there is none after number `last`.
+    pub fn read(yuyv: &mut [u8], last: u64) -> Result<u64, u64> {
+        check(call(sys::CAMERA_READ, yuyv.as_mut_ptr() as u64, yuyv.len() as u64, last))
+    }
+    pub fn close() -> Result<(), u64> { check(call(sys::CAMERA_CLOSE, 0, 0, 0)).map(|_| ()) }
 }
 
 /// WolfTerminal output, through `core::fmt`.

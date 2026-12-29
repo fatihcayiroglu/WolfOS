@@ -807,7 +807,8 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
     if interfaces != summary.interfaces {
         return Err(DeviceError::InterfaceCountMismatch);
     }
-    if summary.endpoints == 0 && summary.interface_class != AUDIO_CLASS {
+    // What controls sound or pictures may have none of its own.
+    if summary.endpoints == 0 && !matches!(summary.interface_class, AUDIO_CLASS | wolfos_model::usb_video::CLASS) {
         return Err(DeviceError::NoEndpoint);
     }
     Ok(summary)

@@ -1033,8 +1033,8 @@ fn run(
     );
 
     let event_base = caps.reachable(frames.dma[EVENTS]).map_err(error)?;
-    let events = EventRing::new(event_base, EVENT_ENTRIES).map_err(error)?;
-    let entry = layout::erst_entry(event_base, EVENT_ENTRIES).map_err(error)?;
+    let events = EventRing::new(event_base, EVENT_ENTRIES, 1).map_err(error)?;
+    let entry = layout::erst_entry(event_base, EVENT_ENTRIES, 1).map_err(error)?;
     let erst = frames.page(ERST);
     for (index, word) in entry.iter().enumerate() {
         erst[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());

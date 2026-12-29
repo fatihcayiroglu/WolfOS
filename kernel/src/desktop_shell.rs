@@ -53,7 +53,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
-    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
     b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
@@ -435,6 +435,30 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
 fn percent(text: &[u8], sizes: &[u16]) -> Option<u16> {
     let text = core::str::from_utf8(text.strip_suffix(b"%").unwrap_or(text)).ok()?;
     sizes.iter().copied().find(|size| text.parse() == Ok(*size))
+}
+
+/// `mic allow PID` or `deny`, and the same for the camera: the user's word,
+/// which `grant` keeps.
+#[inline(never)]
+fn consent(reply: &mut Reply, name: &'static str, rest: &[u8], grant: &mut dyn FnMut(u64, bool) -> Result<(), &'static str>) {
+    reply.ran = Some(name);
+    let mut parts = words(trim(rest));
+    let allow = parts.next().and_then(|verb| match verb {
+        b"allow" => Some(true),
+        b"deny" => Some(false),
+        _ => None,
+    });
+    let pid = parts.next().and_then(|part| core::str::from_utf8(part).ok())
+        .and_then(|part| part.parse::<u64>().ok()).filter(|&pid| pid != 0);
+    let (Some(allow), Some(pid), None) = (allow, pid, parts.next()) else {
+        return reply.line(format_args!("{name} allow PID | {name} deny PID (verified built-in only)"));
+    };
+    match grant(pid, allow) {
+        Ok(()) => reply.line(format_args!(
+            "{name} consent {} PID {pid} (until exit or revoke)", if allow { "granted to" } else { "revoked for" },
+        )),
+        Err(why) => reply.line(format_args!("{name}: {why}")),
+    }
 }
 
 /// What the sensors say, a line each and in at most 33 columns; false if
@@ -858,6 +882,14 @@ pub trait Processes {
     /// Explicit trusted desktop consent for one live, verified PID.
     fn microphone(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
         Err("microphone consent unavailable")
+    }
+    /// The same for the camera (ADR-0486).
+    fn camera(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
+        Err("camera consent unavailable")
+    }
+    /// The program that sees through the camera now.
+    fn watching(&mut self) -> Option<u64> {
+        None
     }
     /// The devices there are; how many, which can be more than are
     /// given.
@@ -1942,24 +1974,11 @@ impl Shell {
                 return true;
             }
             [b'm', b'i', b'c', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
-                reply.ran = Some("mic");
-                let mut parts = words(trim(rest));
-                let verb = parts.next();
-                let pid = parts.next().and_then(|part| core::str::from_utf8(part).ok())
-                    .and_then(|part| part.parse::<u64>().ok()).filter(|&pid| pid != 0);
-                if let (Some(verb @ (b"allow" | b"deny")), Some(pid), None) = (verb, pid, parts.next()) {
-                    let allow = verb == b"allow";
-                    match procs.microphone(pid, allow) {
-                        Ok(()) => {
-                            reply.put(if allow { b"mic consent granted to PID " } else { b"mic consent revoked for PID " });
-                            reply.number(pid);
-                            reply.put(b" (until exit or revoke)\r\n");
-                        }
-                        Err(why) => { reply.put(b"mic: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
-                    }
-                } else {
-                    reply.put(b"mic allow PID | mic deny PID (verified built-in only)\r\n");
-                }
+                consent(reply, "mic", rest, &mut |pid, allow| procs.microphone(pid, allow));
+                return true;
+            }
+            [b'c', b'a', b'm', b'e', b'r', b'a', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                consent(reply, "camera", rest, &mut |pid, allow| procs.camera(pid, allow));
                 return true;
             }
             b"sensors" => {
@@ -3137,7 +3156,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4417,6 +4436,8 @@ mod tests {
         run("mic allow 3", &mut procs);
         run("mic deny 3", &mut procs);
         assert_eq!(procs.mic, [(3, true), (3, false)]);
+        assert!(run("camera allow 3", &mut procs).contains("camera: camera consent unavailable\r\n"));
+        assert!(run("camera allow", &mut procs).contains("camera allow PID | camera deny PID"));
         assert!(run("devices", &mut procs).contains("no devices here\r\n"));
         assert!(run("bluetooth", &mut procs).contains("bluetooth: there is no Bluetooth adapter\r\n"));
         for (words, ask) in [

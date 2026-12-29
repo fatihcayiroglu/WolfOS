@@ -53,7 +53,7 @@ TONE = (440, 4000)  # Hz, ms
 # one file takes far longer than the sound that is ever queued.
 SLOW = ",throttling.iops-write=2"
 # name: frames in all, read-only, write-only and both
-DEVICES = {"xhci": (61, 34, 19, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
+DEVICES = {"xhci": (95, 35, 52, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
 ATTACHED = re.compile(
     r"^WOLFOS_DEVICE_ATTACHED name=(\w+) bdf=00:([0-9a-f]{2})\.([0-7]) sid=0x([0-9a-f]{4}) domain=(\d+) iova_base=0x([0-9a-f]+) "
     r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) isolation=111111 permits=1$")
@@ -69,6 +69,9 @@ AMD_UNIT = re.compile(
     r"^WOLFOS_DEVICES_BEGIN unit=0x[0-9a-f]+ family=amdvi efr=0x[0-9a-f]+ covered=256 blocked=256 "
     r"bus_masters_stopped=\d+ attached=0 te=1 ir=1$")
 AMD_CLOSED = re.compile(r"^WOLFOS_DEVICES_OK served=(\d+) family=amdvi domain_flushes=(\d+) canary_intact=1 te=0 ir=0$")
+STACK = re.compile(r"^WOLFOS_DESKTOP_STACK deepest_kib=(\d+) of=(\d+)$")
+# What the deepest calls of a desktop with all its devices must leave free.
+SPARE_KIB = 96
 FORBIDDEN = ("WOLFOS_DEVICES_ERROR", "WOLFOS_DEVICE_FAULT", "WOLFOS_DEVICE_NOT_ISOLATED", "WOLFOS_DISK_FAILED",
              "WOLFOS_NET_DEVICE_FAILED", "WOLFOS_AUDIO_DEVICE_FAILED", "WOLFOS_DESKTOP_ERROR",
              "WOLFOS_DESKTOP_UNAVAILABLE", "name=disk_check_damaged") + COMMON_FORBIDDEN
@@ -84,6 +87,9 @@ def check_common(output: str, lines: list[str]) -> str | None:
     for row in lines:
         if row.startswith("WOLFOS_APP_EXIT ") and not row.endswith("pmm_no_leak=1"):
             return f"a program leaked frames: {row}"
+    stack = [match for line in lines if (match := STACK.match(line))]
+    if len(stack) != 1 or int(stack[0][2]) - int(stack[0][1]) < SPARE_KIB:
+        return f"the kernel's stack: {[line[0] for line in stack]}"
     return None
 
 

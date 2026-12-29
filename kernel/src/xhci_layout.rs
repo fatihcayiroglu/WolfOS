@@ -628,11 +628,18 @@ pub fn dcbaap(base: u64) -> Result<u64, LayoutError> {
 }
 
 /// One Event Ring Segment Table entry.
-pub fn erst_entry(base: u64, size: u16) -> Result<[u32; 4], LayoutError> {
+///
+/// `pages` follow each other for the controller; a segment may not cross 64 KiB
+/// (Table 6-1).
+pub fn erst_entry(base: u64, size: u16, pages: usize) -> Result<[u32; 4], LayoutError> {
     if base % 64 != 0 {
         return Err(LayoutError::MisalignedAddress);
     }
-    if !(SEGMENT_MIN..=SEGMENT_MAX).contains(&size) || usize::from(size) * TRB_BYTES > PAGE_BYTES {
+    let bytes = usize::from(size) * TRB_BYTES;
+    if !(SEGMENT_MIN..=SEGMENT_MAX).contains(&size)
+        || bytes > pages * PAGE_BYTES
+        || (base & 0xffff) + bytes as u64 > 0x1_0000
+    {
         return Err(LayoutError::SegmentSizeOutOfRange);
     }
     Ok([base as u32, (base >> 32) as u32, u32::from(size), 0])
@@ -650,8 +657,9 @@ pub struct EventRing {
 }
 
 impl EventRing {
-    pub fn new(base: u64, entries: u16) -> Result<Self, LayoutError> {
-        erst_entry(base, entries)?;
+    /// Over `pages` that follow each other for the controller.
+    pub fn new(base: u64, entries: u16, pages: usize) -> Result<Self, LayoutError> {
+        erst_entry(base, entries, pages)?;
         Ok(Self {
             base,
             entries,
@@ -1016,21 +1024,24 @@ mod tests {
         assert_eq!(crcr(0x1020, true), Err(LayoutError::MisalignedAddress));
         assert_eq!(dcbaap(0x2000), Ok(0x2000));
         assert_eq!(dcbaap(0x2010), Err(LayoutError::MisalignedAddress));
-        assert_eq!(erst_entry(0x1_0000_3000, 16), Ok([0x3000, 1, 16, 0]));
+        assert_eq!(erst_entry(0x1_0000_3000, 16, 1), Ok([0x3000, 1, 16, 0]));
         assert_eq!(
-            erst_entry(0x3000, 15),
+            erst_entry(0x3000, 15, 1),
             Err(LayoutError::SegmentSizeOutOfRange)
         );
         assert_eq!(
-            erst_entry(0x3000, 257),
+            erst_entry(0x3000, 257, 1),
             Err(LayoutError::SegmentSizeOutOfRange)
         );
-        assert_eq!(erst_entry(0x3008, 16), Err(LayoutError::MisalignedAddress));
+        assert_eq!(erst_entry(0x3008, 16, 1), Err(LayoutError::MisalignedAddress));
+        assert_eq!(erst_entry(0x3000, 512, 2), Ok([0x3000, 0, 512, 0]));
+        assert_eq!(erst_entry(0x3000, 513, 2), Err(LayoutError::SegmentSizeOutOfRange));
+        assert_eq!(erst_entry(0xf000, 512, 2), Err(LayoutError::SegmentSizeOutOfRange));
     }
 
     #[test]
     fn event_ring_consumes_and_flips_cycle() {
-        let mut ring = EventRing::new(0x8000, 16).unwrap();
+        let mut ring = EventRing::new(0x8000, 16, 1).unwrap();
         let owned = Trb {
             parameter: 0,
             status: 0,
@@ -1053,7 +1064,7 @@ mod tests {
         assert!(!ring.is_new(&owned));
         assert_eq!(ring.consumed, 16);
         assert_eq!(
-            EventRing::new(0x8000, 8),
+            EventRing::new(0x8000, 8, 1),
             Err(LayoutError::SegmentSizeOutOfRange)
         );
     }

@@ -30,6 +30,7 @@ use wolfos_model::net_service;
 use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
+use wolfos_model::camera_service;
 use wolfos_model::random_service;
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot::Shot;
@@ -200,6 +201,19 @@ static mut CHILDREN: process_calls::Children<{ user_app::MAX * process_calls::PE
 static mut AUDIO: audio_service::Service<32> = audio_service::Service::new();
 static mut AUDIO_QUEUES: Queues = Queues::new();
 static mut NETWORK: net_service::Service<32> = net_service::Service::new();
+/// Who may see through the camera, and who does (ADR-0486).
+static mut CAMERAS: camera_service::Service<32> = camera_service::Service::new();
+
+/// `work` with that and the camera there is, if one is.
+fn cameras<T>(work: impl FnOnce(&mut camera_service::Service<32>, &mut dyn camera_service::Backend) -> T) -> T {
+    #[cfg(protected_desktop)]
+    let mut camera = crate::usb_host::camera::Shown;
+    #[cfg(not(protected_desktop))]
+    let mut camera = camera_service::NoCamera;
+    // SAFETY: boot CPU only, no interrupt handler comes here, and no `work`
+    // below calls this again.
+    work(unsafe { &mut *(&raw mut CAMERAS) }, &mut camera)
+}
 
 /// The devices for one run of the desktop, and who may use them. Every
 /// program reaches the audio device only through the mixer (ADR-0425) and
@@ -246,6 +260,7 @@ impl<'d> Services<'d> {
         let (service, mut mixer) = self.parts();
         service.end_all(&mut mixer);
         mixer.stop();
+        cameras(|service, camera| service.end_all(camera));
         self.network.end_all(self.link);
         self.link.stop();
     }
@@ -305,13 +320,16 @@ impl<'d> Services<'d> {
     }
     /// The process was admitted: it may be given consent from now on.
     fn enroll(&mut self, pid: u64, name: &str, image: &[u8], approved: Option<&'static [u8]>) -> bool {
-        self.service.enroll(pid, image, approved).is_ok() && self.network.enroll(pid, name, image, approved).is_ok()
+        self.service.enroll(pid, image, approved).is_ok()
+            && self.network.enroll(pid, name, image, approved).is_ok()
+            && cameras(|service, _| service.enroll(pid, image, approved)).is_ok()
     }
     /// Consent, streams and connections end with the process.
     fn retire(&mut self, pid: u64) {
         let (service, mut mixer) = self.parts();
         service.retire(pid, &mut mixer);
         self.network.retire(pid, self.link);
+        cameras(|service, camera| service.retire(pid, camera));
     }
 }
 
@@ -606,6 +624,19 @@ impl Processes for KernelProcs<'_, '_> {
             })?;
         serial::write_fmt(format_args!("WOLFOS_AUDIO_MIC pid={pid} allowed={}\n", u8::from(allow)));
         Ok(())
+    }
+    fn camera(&mut self, pid: u64, allow: bool) -> Result<(), &'static str> {
+        if !live(pid) {
+            return Err("no such live process");
+        }
+        // Only this trusted desktop command can grant consent.
+        cameras(|service, camera| service.allow(pid, allow, camera))
+            .map_err(|_| "only a verified built-in process can receive consent")?;
+        serial::write_fmt(format_args!("WOLFOS_CAMERA pid={pid} allowed={}\n", u8::from(allow)));
+        Ok(())
+    }
+    fn watching(&mut self) -> Option<u64> {
+        cameras(|service, camera| service.user(camera))
     }
     fn network(&mut self, each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
         let services = self.services.borrow_mut();
@@ -1027,6 +1058,14 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let value = user_app::user_memory(request.pid, |memory| {
                 services.network.call(request.pid, request.number, request.args, services.link, memory)
             });
+            let _ = user_app::answer(request.pid, value);
+            continue;
+        }
+        if camera_service::is_camera_call(request.number) {
+            // A picture is large: interrupts stay on between its pieces.
+            let mut memory = user_app::WaitingMemory(request.pid);
+            let memory: &mut dyn app_files::UserMemory = &mut memory;
+            let value = cameras(|service, camera| service.call(request.pid, request.number, request.args, camera, memory));
             let _ = user_app::answer(request.pid, value);
             continue;
         }
@@ -1813,6 +1852,10 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     services.borrow_mut().stop();
     crate::desktop_disk::settle();
     x86_64::instructions::interrupts::disable();
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_STACK deepest_kib={} of={}\n",
+        crate::bsp_stack::deepest().div_ceil(1024), crate::bsp_stack::BSP_STACK_SIZE / 1024,
+    ));
     serial::write_line("WOLFOS_DESKTOP_HALT");
 }
 
