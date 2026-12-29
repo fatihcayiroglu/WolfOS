@@ -209,3 +209,26 @@ written_as! {
     date_w date_a date_ex date_picture true;
     time_w time_a time_ex time_picture false;
 }
+
+pub extern "win64" fn local_to_file(from: *const u64, to: *mut u64) -> u32 {
+    crate::raw::put(to, crate::raw::get(from).wrapping_add_signed(-zone() * 10_000_000));
+    1
+}
+/// A file's time as DOS has it: a date and a time of 16 bits each, of 1980 to
+/// 2107, in steps of two seconds.
+pub extern "win64" fn file_to_dos(from: *const u64, date: *mut u16, time: *mut u16) -> u32 {
+    // Archives name the even second after one that is not.
+    let up = crate::raw::get(from).saturating_add(19_999_999);
+    let [year, month, _, day, hour, minute, second, _] = parts(up);
+    if !(1980..=2107).contains(&year) {
+        set_error(87);
+        return 0;
+    }
+    crate::raw::put(date, (year - 1980) << 9 | month << 5 | day);
+    crate::raw::put(time, hour << 11 | minute << 5 | second / 2);
+    1
+}
+pub extern "win64" fn dos_to_file(date: u16, time: u16, to: *mut u64) -> u32 {
+    let parts: Parts = [1980 + (date >> 9), date >> 5 & 15, 0, date & 31, time >> 11, time >> 5 & 63, (time & 31) * 2, 0];
+    system_to_file(&parts, to)
+}

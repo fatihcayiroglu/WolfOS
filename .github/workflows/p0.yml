@@ -33,7 +33,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm 7zip
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
@@ -443,7 +443,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm 7zip
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.

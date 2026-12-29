@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Windows programs run on the desktop (WolfBridge, ADR-0515 and ADR-0518).
 
-`check.exe` asks for what Windows programs rely on. Then Ninja, as it was
+`check.exe` asks for what Windows programs rely on, `throw.exe` throws and
+catches as C++ does. Then Ninja, as it was
 published for Windows, builds tests/windows/hello with YASM, as that was: four
 programs it starts and listens to. What comes out runs, and a second Ninja
-finds nothing to do. Another program that is called win may not do what win
+finds nothing to do. 7-Zip, as it was published, packs two files and unpacks
+them. Another program that is called win may not do what win
 may. `gui.exe` checks windows, drawing, controls and settings,
 and then says what a person does with its window by keys and mouse. In
 Notepad2, as it was published, a program is written, saved, opened again and
@@ -24,15 +26,20 @@ from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
+    ("win throw", 0, []),
     ("win yasm --version", 0, []),
     ("win ninja", 0, [0, 0, 0, 0]),
     ("win hello", 36, []),
     ("win ninja", 0, []),
     ("win nobody", 1, []),
+    ("win 7za a wolf.7z check.exe part.dll", 0, []),
+    ("win 7za x -oback wolf.7z", 0, []),
+    # It throws its complaint, and catches it.
+    ("win 7za nonsense", 7, []),
     ("apps/win.elf", 22, []),
     ("win gui", 0, []),
     ("win notepad2", 0, []),
@@ -276,12 +283,16 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         finally:
             desktop.stop()
         built, wrote = volume.get("data/win/hello.exe"), volume.get("data/win/wolf.c")
+        back = [volume.get(f"data/win/back/{name}") for name in ("check.exe", "part.dll")]
+        packed = len(volume.get("data/win/wolf.7z"))
         heard = volume.get("data/win/gui.txt").decode()
     if problem := check(text, RUNS):
         print(text[-6000:], file=sys.stderr)
         raise ValueError(f"{cpus} processors: {problem}")
     if len(built) != 0x800 or built[:2] != b"MZ" or b"Built inside WolfOS by Ninja and YASM\r\n" not in built:
         raise ValueError(f"{cpus} processors: hello.exe is not what its sources say")
+    if back != [(programs / name).read_bytes() for name in ("check.exe", "part.dll")] or not 0 < packed < sum(map(len, back)):
+        raise ValueError(f"{cpus} processors: 7-Zip gave {[len(b) for b in back]} bytes back from {packed}")
     if heard != said:
         raise ValueError(f"{cpus} processors: gui.exe said {heard!r}, not {said!r}")
     if wrote != WRITTEN.encode():

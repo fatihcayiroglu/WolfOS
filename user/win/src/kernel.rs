@@ -1335,3 +1335,64 @@ pub extern "win64" fn random_prng(to: *mut u8, bytes: u64) -> u32 {
 pub extern "win64" fn random_bcrypt(_with: u64, to: *mut u8, bytes: u32, _flags: u32) -> u32 {
     if random(to, bytes as usize) { 0 } else { 0xc000_0001 }
 }
+
+// Processors, and what WolfOS's volumes do not have.
+
+pub extern "win64" fn affinity(_process: u64, ours: *mut u64, all: *mut u64) -> u32 {
+    crate::raw::put(ours, wolfos::affinity());
+    crate::raw::put(all, wolfos::affinity());
+    1
+}
+/// `SetProcessAffinityMask`, for the program itself.
+pub extern "win64" fn set_affinity(process: u64, mask: u64) -> u32 {
+    if process != u64::MAX {
+        set_error(NOT_SUPPORTED);
+        return 0;
+    }
+    match wolfos::set_affinity(mask) {
+        Ok(_) => 1,
+        Err(_) => {
+            set_error(INVALID_PARAMETER);
+            0
+        }
+    }
+}
+/// `SetThreadAffinityMask`: a program's threads share its processor, so none
+/// can have one for itself. All of them is what it has already.
+pub extern "win64" fn set_thread_affinity(_thread: u64, mask: u64) -> u64 {
+    let all = wolfos::affinity();
+    if mask & all == all {
+        return all;
+    }
+    set_error(NOT_SUPPORTED);
+    0
+}
+/// `GetLargePageMinimum`: there are none.
+pub extern "win64" fn no_large_pages() -> u64 {
+    0
+}
+/// `DeviceIoControl` and `CreateHardLink`, as a volume says that knows no such
+/// thing: ERROR_INVALID_FUNCTION.
+pub extern "win64" fn no_such_function() -> u32 {
+    set_error(1);
+    0
+}
+/// `FindFirstStreamW`: files have one stream, without a name.
+pub extern "win64" fn no_streams() -> u64 {
+    set_error(INVALID_PARAMETER);
+    u64::MAX
+}
+/// `SetFileApisToOEM`: both narrow alphabets are UTF-8.
+pub extern "win64" fn same_alphabet() {}
+pub extern "win64" fn drive_names(room: u32, to: *mut u16) -> u32 {
+    let names: Vec<u16> = (0..26u8).filter(|n| drives() >> n & 1 != 0).flat_map(|n| [u16::from(b'A' + n), 58, 92, 0]).collect();
+    let count = names.len() as u32;
+    if room <= count {
+        return count + 1;
+    }
+    crate::raw::give(to, &names);
+    count
+}
+pub extern "win64" fn open_mapping_w(_access: u32, inherit: u32, name: *const u16) -> u64 {
+    sync::open(maybe_wide(name), |kind| matches!(kind, Kind::Mapping { .. }), inherit != 0)
+}

@@ -239,18 +239,22 @@ pub extern "win64" fn drag(data: u64, source: u64, allowed: u32, done: *mut u32)
 // Texts that know how long they are: four bytes before the first letter.
 
 pub extern "win64" fn text_of(from: *const u16, count: u32) -> u64 {
-    let size = count as usize * 2;
+    text_of_bytes(from.cast(), count.saturating_mul(2))
+}
+/// `SysAllocStringByteLen`: any bytes.
+pub extern "win64" fn text_of_bytes(from: *const u8, count: u32) -> u64 {
+    let size = count as usize;
     let at = memory::take(size + 10, 0);
     if at == 0 {
         return 0;
     }
     // Kept where eight bytes begin.
     put((at + 4) as *mut u32, size as u32);
-    let to = (at + 8) as *mut u16;
+    let to = (at + 8) as *mut u8;
     if !from.is_null() {
-        (0..count as usize).for_each(|n| put(to.wrapping_add(n), get(from.wrapping_add(n))));
+        crate::raw::room(to, size).copy_from_slice(crate::raw::bytes(from, size));
     }
-    put(to.wrapping_add(count as usize), 0);
+    put(to.wrapping_add(size).cast(), [0u8; 2]);
     to as u64
 }
 pub extern "win64" fn new_text(from: *const u16) -> u64 {
@@ -310,6 +314,32 @@ pub extern "win64" fn default_keyboard_window(_window: u64) -> u64 {
     0
 }
 
+/// `VariantCopy`: what the old one owned goes, and what the new one owns is its
+/// own.
+pub extern "win64" fn copy_variant(to: *mut [u64; 3], from: *const [u64; 3]) -> u32 {
+    if to.cast_const() == from {
+        return 0;
+    }
+    let mut new = get(from);
+    match new[0] as u16 {
+        8 if new[1] != 0 => {
+            new[1] = text_of_bytes(new[1] as *const u8, text_bytes(new[1]));
+            if new[1] == 0 {
+                return NO_MEMORY;
+            }
+        }
+        9 | 13 if new[1] != 0 => {
+            method!(new[1], 1, ());
+        }
+        ..=25 | 0x4000..=0x5fff => {}
+        _ => return 0x8002_0008,
+    }
+    let answer = clear_variant(to);
+    if answer == 0 {
+        put(to, new);
+    }
+    answer
+}
 /// PropVariantClear: the kinds that own something.
 pub extern "win64" fn clear_property(at: *mut [u64; 3]) -> u32 {
     let value = get(at.wrapping_byte_add(8).cast::<u64>());

@@ -2,7 +2,7 @@
 //! gives them. What is not here is not there: a program that calls it is ended
 //! with its name (`load::place_file`).
 
-use crate::{ask, common, control, crt, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, stdio, stream, sync, text, time, user, version, window};
+use crate::{ask, common, control, crt, cxx, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, stdio, stream, sync, text, time, user, version, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
@@ -39,7 +39,7 @@ static ALL: [Own; 19] = [
     Own { name: "shell32.dll", also: &[], numbers: &[], functions: || &SHELL.0 },
     Own { name: "comdlg32.dll", also: &[], numbers: &[], functions: || &ASK.0 },
     Own { name: "ole32.dll", also: &["api-ms-win-core-com-"], numbers: &[], functions: || &OLE.0 },
-    Own { name: "oleaut32.dll", also: &[], numbers: &[(2, "SysAllocString"), (3, "SysReAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"), (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear"), (149, "SysStringByteLen")], functions: || &AUTOMATION.0 },
+    Own { name: "oleaut32.dll", also: &[], numbers: &[(2, "SysAllocString"), (3, "SysReAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"), (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")], functions: || &AUTOMATION.0 },
     Own { name: "version.dll", also: &["api-ms-win-core-version-"], numbers: &[], functions: || &VERSION.0 },
     Own { name: "uxtheme.dll", also: &[], numbers: &[], functions: || &THEME.0 },
     Own {
@@ -118,7 +118,7 @@ impl Own {
 }
 
 // In the order of their bytes, for the search.
-static KERNEL: Table<368> = Table([
+static KERNEL: Table<386> = Table([
     ("AcquireSRWLockExclusive", sync::slim_take as *const ()),
     ("AcquireSRWLockShared", sync::slim_take_shared as *const ()),
     ("AddVectoredExceptionHandler", fault::add_vectored as *const ()),
@@ -144,6 +144,7 @@ static KERNEL: Table<368> = Table([
     ("CreateFileMappingA", kernel::mapping_a as *const ()),
     ("CreateFileMappingW", kernel::mapping_w as *const ()),
     ("CreateFileW", io::create_file_w as *const ()),
+    ("CreateHardLinkW", kernel::no_such_function as *const ()),
     ("CreateIoCompletionPort", io::create_port as *const ()),
     ("CreateJobObjectW", kernel::create_job as *const ()),
     ("CreateMutexA", kernel::mutex_a as *const ()),
@@ -166,7 +167,9 @@ static KERNEL: Table<368> = Table([
     ("DeleteCriticalSection", sync::section_drop as *const ()),
     ("DeleteFileA", io::delete_a as *const ()),
     ("DeleteFileW", io::delete_w as *const ()),
+    ("DeviceIoControl", kernel::no_such_function as *const ()),
     ("DisableThreadLibraryCalls", load::quiet as *const ()),
+    ("DosDateTimeToFileTime", time::dos_to_file as *const ()),
     ("DuplicateHandle", io::duplicate as *const ()),
     ("EncodePointer", kernel::same as *const ()),
     ("EnterCriticalSection", sync::section_enter as *const ()),
@@ -176,6 +179,7 @@ static KERNEL: Table<368> = Table([
     ("ExitProcess", kernel::exit as *const ()),
     ("ExitThread", kernel::exit_thread as *const ()),
     ("ExpandEnvironmentStringsW", kernel::expand_w as *const ()),
+    ("FileTimeToDosDateTime", time::file_to_dos as *const ()),
     ("FileTimeToLocalFileTime", time::file_to_local as *const ()),
     ("FileTimeToSystemTime", time::file_to_system as *const ()),
     ("FindClose", io::close as *const ()),
@@ -186,9 +190,11 @@ static KERNEL: Table<368> = Table([
     ("FindFirstFileExA", io::find_first_ex_a as *const ()),
     ("FindFirstFileExW", io::find_first_ex_w as *const ()),
     ("FindFirstFileW", io::find_first_w as *const ()),
+    ("FindFirstStreamW", kernel::no_streams as *const ()),
     ("FindNextChangeNotification", kernel::watch_on as *const ()),
     ("FindNextFileA", io::find_next_a as *const ()),
     ("FindNextFileW", io::find_next_w as *const ()),
+    ("FindNextStreamW", kernel::not_supported as *const ()),
     ("FindResourceA", sign::find_a as *const ()),
     ("FindResourceExA", sign::find_ex_a as *const ()),
     ("FindResourceExW", sign::find_ex_w as *const ()),
@@ -226,6 +232,8 @@ static KERNEL: Table<368> = Table([
     ("GetDateFormatA", time::date_a as *const ()),
     ("GetDateFormatEx", time::date_ex as *const ()),
     ("GetDateFormatW", time::date_w as *const ()),
+    ("GetDiskFreeSpaceExW", kernel::not_supported as *const ()),
+    ("GetDiskFreeSpaceW", kernel::not_supported as *const ()),
     ("GetDriveTypeA", kernel::drive_a as *const ()),
     ("GetDriveTypeW", kernel::drive_w as *const ()),
     ("GetEnvironmentStrings", kernel::environment_a as *const ()),
@@ -248,11 +256,13 @@ static KERNEL: Table<368> = Table([
     ("GetFullPathNameA", kernel::full_path_a as *const ()),
     ("GetFullPathNameW", kernel::full_path_w as *const ()),
     ("GetHandleInformation", io::handle_information as *const ()),
+    ("GetLargePageMinimum", kernel::no_large_pages as *const ()),
     ("GetLastError", kernel::last_error as *const ()),
     ("GetLocalTime", time::local_time as *const ()),
     ("GetLocaleInfoA", kernel::language_info_a as *const ()),
     ("GetLocaleInfoEx", kernel::language_info_ex as *const ()),
     ("GetLocaleInfoW", kernel::language_info_w as *const ()),
+    ("GetLogicalDriveStringsW", kernel::drive_names as *const ()),
     ("GetLogicalDrives", kernel::drives as *const ()),
     ("GetLongPathNameW", kernel::long_path_w as *const ()),
     ("GetModuleFileNameA", kernel::module_path_a as *const ()),
@@ -271,8 +281,10 @@ static KERNEL: Table<368> = Table([
     ("GetPrivateProfileStringA", profile::get_a as *const ()),
     ("GetPrivateProfileStringW", profile::get_w as *const ()),
     ("GetProcAddress", kernel::function as *const ()),
+    ("GetProcessAffinityMask", kernel::affinity as *const ()),
     ("GetProcessHeap", memory::process_heap as *const ()),
     ("GetProcessId", kernel::process_id_of as *const ()),
+    ("GetProcessTimes", kernel::not_supported as *const ()),
     ("GetQueuedCompletionStatus", io::port_status as *const ()),
     ("GetQueuedCompletionStatusEx", io::port_status_ex as *const ()),
     ("GetShortPathNameW", kernel::long_path_w as *const ()),
@@ -353,6 +365,7 @@ static KERNEL: Table<368> = Table([
     ("LoadLibraryW", kernel::library_w as *const ()),
     ("LoadResource", sign::load as *const ()),
     ("LocalAlloc", memory::local_alloc as *const ()),
+    ("LocalFileTimeToFileTime", time::local_to_file as *const ()),
     ("LocalFree", memory::local_free as *const ()),
     ("LocalLock", memory::local_lock as *const ()),
     ("LocalReAlloc", memory::local_realloc as *const ()),
@@ -364,9 +377,11 @@ static KERNEL: Table<368> = Table([
     ("MoveFileExA", io::rename_ex_a as *const ()),
     ("MoveFileExW", io::rename_ex_w as *const ()),
     ("MoveFileW", io::rename_w as *const ()),
+    ("MoveFileWithProgressW", io::rename_telling as *const ()),
     ("MulDiv", kernel::scale as *const ()),
     ("MultiByteToWideChar", text::multi_byte_to_wide as *const ()),
     ("OpenEventW", kernel::open_event_w as *const ()),
+    ("OpenFileMappingW", kernel::open_mapping_w as *const ()),
     ("OpenMutexW", kernel::open_mutex_w as *const ()),
     ("OpenProcess", kernel::open_process as *const ()),
     ("OpenSemaphoreW", kernel::open_semaphore_w as *const ()),
@@ -413,6 +428,7 @@ static KERNEL: Table<368> = Table([
     ("SetEnvironmentVariableW", kernel::set_variable_w as *const ()),
     ("SetErrorMode", kernel::no as *const ()),
     ("SetEvent", sync::set_event as *const ()),
+    ("SetFileApisToOEM", kernel::same_alphabet as *const ()),
     ("SetFileAttributesA", io::set_attributes_a as *const ()),
     ("SetFileAttributesW", io::set_attributes_w as *const ()),
     ("SetFileInformationByHandle", io::set_information as *const ()),
@@ -422,7 +438,9 @@ static KERNEL: Table<368> = Table([
     ("SetHandleInformation", io::set_handle_information as *const ()),
     ("SetLastError", kernel::set_last_error as *const ()),
     ("SetNamedPipeHandleState", io::pipe_state as *const ()),
+    ("SetProcessAffinityMask", kernel::set_affinity as *const ()),
     ("SetStdHandle", kernel::set_standard as *const ()),
+    ("SetThreadAffinityMask", kernel::set_thread_affinity as *const ()),
     ("SetThreadDescription", kernel::describe_thread as *const ()),
     ("SetThreadPriority", kernel::set_thread_priority as *const ()),
     ("SetUnhandledExceptionFilter", fault::set_last as *const ()),
@@ -525,8 +543,9 @@ static NATIVE: Table<35> = Table([
     ("RtlWakeAddressSingle", sync::wake_one as *const ()),
     ("__C_specific_handler", fault::c_handler as *const ()),
 ]);
-static ADVAPI: Table<36> = Table([
+static ADVAPI: Table<38> = Table([
     ("AdjustTokenPrivileges", registry::adjust as *const ()),
+    ("GetFileSecurityW", kernel::not_supported as *const ()),
     ("GetTokenInformation", registry::token_information as *const ()),
     ("GetUserNameW", kernel::user_name_w as *const ()),
     ("IsTextUnicode", registry::is_unicode as *const ()),
@@ -561,6 +580,7 @@ static ADVAPI: Table<36> = Table([
     ("RegQueryValueExW", registry::query_w as *const ()),
     ("RegSetValueExA", registry::set_a as *const ()),
     ("RegSetValueExW", registry::set_w as *const ()),
+    ("SetFileSecurityW", kernel::not_supported as *const ()),
     ("SystemFunction036", kernel::random_bytes as *const ()),
 ]);
 static BCRYPT: Table<1> = Table([
@@ -739,7 +759,7 @@ static GDI: Table<168> = Table([
     ("TextOutW", gdi::text_out_w as *const ()),
     ("TranslateCharsetInfo", gdi::charset_info as *const ()),
 ]);
-static USER: Table<396> = Table([
+static USER: Table<397> = Table([
     ("AddClipboardFormatListener", user::add_listener as *const ()),
     ("AdjustWindowRect", window::adjust_rect as *const ()),
     ("AdjustWindowRectEx", window::adjust_rect_ex as *const ()),
@@ -761,6 +781,7 @@ static USER: Table<396> = Table([
     ("CharNextExA", user::next_ex_a as *const ()),
     ("CharNextW", user::next_w as *const ()),
     ("CharPrevA", user::before_a as *const ()),
+    ("CharPrevExA", user::before_ex as *const ()),
     ("CharPrevW", user::before_w as *const ()),
     ("CharUpperA", user::upper_a as *const ()),
     ("CharUpperBuffA", user::upper_buffer_a as *const ()),
@@ -1143,7 +1164,8 @@ static IMAGE: Table<3> = Table([
     ("TransparentBlt", gdi::transparent_blt as *const ()),
 ]);
 /// Microsoft's C library, under all the names it has had.
-static C: Table<502> = Table([
+static C: Table<515> = Table([
+    ("??1type_info@@UEAA@XZ", kernel::same_alphabet as *const ()),
     ("??2@YAPEAX_K@Z", crt::new as *const ()),
     ("??3@YAXPEAX@Z", crt::free as *const ()),
     ("??3@YAXPEAX_K@Z", crt::free as *const ()),
@@ -1151,8 +1173,16 @@ static C: Table<502> = Table([
     ("??_V@YAXPEAX@Z", crt::free as *const ()),
     ("??_V@YAXPEAX_K@Z", crt::free as *const ()),
     ("?terminate@@YAXXZ", crt::abort as *const ()),
+    ("_CxxThrowException", fault::win_throw as *const ()),
     ("_XcptFilter", crt::filter as *const ()),
     ("__C_specific_handler", fault::c_handler as *const ()),
+    ("__CxxFrameHandler", cxx::handler as *const ()),
+    ("__CxxFrameHandler2", cxx::handler as *const ()),
+    ("__CxxFrameHandler3", cxx::handler as *const ()),
+    ("__CxxFrameHandler4", cxx::handler_packed as *const ()),
+    ("__RTCastToVoid", cxx::whole as *const ()),
+    ("__RTDynamicCast", cxx::cast as *const ()),
+    ("__RTtypeid", cxx::type_of as *const ()),
     ("___mb_cur_max_func", crt::most_bytes as *const ()),
     ("__acrt_iob_func", stdio::standard_stream as *const ()),
     ("__argc", crt::ARGC.at() as *const ()),
@@ -1180,6 +1210,7 @@ static C: Table<502> = Table([
     ("__p__wenviron", crt::wenviron_at as *const ()),
     ("__set_app_type", crt::nothing as *const ()),
     ("__setusermatherr", crt::nothing as *const ()),
+    ("__std_terminate", crt::abort as *const ()),
     ("__stdio_common_vfprintf", stdio::common_vfprintf as *const ()),
     ("__stdio_common_vfprintf_s", stdio::common_vfprintf as *const ()),
     ("__stdio_common_vfscanf", stdio::common_vfscanf as *const ()),
@@ -1191,6 +1222,8 @@ static C: Table<502> = Table([
     ("__stdio_common_vsscanf", stdio::common_vsscanf as *const ()),
     ("__stdio_common_vswprintf", stdio::common_vswprintf as *const ()),
     ("__stdio_common_vswprintf_s", stdio::common_vswprintf_s as *const ()),
+    ("__uncaught_exception", cxx::any_flying as *const ()),
+    ("__uncaught_exceptions", cxx::flying as *const ()),
     ("__wgetmainargs", crt::main_words_wide as *const ()),
     ("_abs64", crt::abs64 as *const ()),
     ("_access", stdio::access as *const ()),
@@ -1303,6 +1336,7 @@ static C: Table<502> = Table([
     ("_open_osfhandle", stdio::number_of as *const ()),
     ("_pgmptr", crt::PROGRAM.at() as *const ()),
     ("_pipe", stdio::pipe as *const ()),
+    ("_purecall", cxx::no_function as *const ()),
     ("_putenv", crt::putenv as *const ()),
     ("_putenv_s", crt::putenv_s as *const ()),
     ("_read", stdio::read as *const ()),
@@ -1808,14 +1842,16 @@ static OLE: Table<21> = Table([
     ("StringFromCLSID", ole::guid_as_text as *const ()),
     ("StringFromGUID2", ole::guid_to_text as *const ()),
 ]);
-static AUTOMATION: Table<8> = Table([
+static AUTOMATION: Table<10> = Table([
     ("SysAllocString", ole::new_text as *const ()),
+    ("SysAllocStringByteLen", ole::text_of_bytes as *const ()),
     ("SysAllocStringLen", ole::text_of as *const ()),
     ("SysFreeString", ole::free_text as *const ()),
     ("SysReAllocString", ole::again as *const ()),
     ("SysStringByteLen", ole::text_bytes as *const ()),
     ("SysStringLen", ole::text_length as *const ()),
     ("VariantClear", ole::clear_variant as *const ()),
+    ("VariantCopy", ole::copy_variant as *const ()),
     ("VariantInit", ole::new_variant as *const ()),
 ]);
 static INPUT: Table<13> = Table([

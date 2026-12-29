@@ -78,6 +78,8 @@ unsafe extern "system" {
     fn RemoveVectoredExceptionHandler(handler: usize) -> u32;
     fn RaiseException(code: u32, flags: u32, count: u32, information: *const usize);
     fn CloseHandle(handle: Handle) -> i32;
+    fn DosDateTimeToFileTime(date: u16, time: u16, to: *mut u64) -> i32;
+    fn FileTimeToDosDateTime(from: *const u64, date: *mut u16, time: *mut u16) -> i32;
     fn ConnectNamedPipe(pipe: Handle, overlapped: *mut Overlapped) -> i32;
     fn CreateDirectoryW(path: *const u16, security: usize) -> i32;
     fn CreateEventW(security: usize, manual: i32, set: i32, name: *const u16) -> Handle;
@@ -650,6 +652,12 @@ unsafe fn exceptions() {
 
 unsafe fn files() {
     unsafe {
+        // 29 February 2024, 12:34:56, and a moment later.
+        let (mut time, mut date, mut clock) = (0, 0, 0);
+        DosDateTimeToFileTime(44 << 9 | 2 << 5 | 29, 12 << 11 | 34 << 5 | 28, &mut time);
+        check("a file's time of DOS", time == 133_536_836_960_000_000);
+        time += 1;
+        check("and back", FileTimeToDosDateTime(&time, &mut date, &mut clock) != 0 && (date, clock) == (44 << 9 | 2 << 5 | 29, 12 << 11 | 34 << 5 | 29));
         let folder = wide("made");
         check("a folder", CreateDirectoryW(folder.at(), 0) != 0 && CreateDirectoryW(folder.at(), 0) == 0 && GetLastError() == 183);
         let name = wide("made\\one.txt");
