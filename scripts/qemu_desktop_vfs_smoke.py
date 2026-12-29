@@ -117,6 +117,27 @@ def browser_mount(proc, qmp, out, deadline):
     print("PASS: graphical WolfFiles boot archive read, mutation refusal, and CRC-checked copy to WolfFS", flush=True)
 
 
+def desktops(proc, qmp, out, deadline):
+    # ADR-0490: which of WolfTerminal (2), WolfMonitor (3) and WolfFiles (7),
+    # which has the keyboard, each step must take away and bring back. The log
+    # names only what changed.
+    for chord, want in (
+        ("meta_l-ctrl-right", {2: "away", 3: "away", 7: "away"}),
+        ("meta_l-ctrl-left", {2: "open", 3: "open", 7: "open"}),
+        ("meta_l-ctrl-shift-2", {2: "away", 3: "away"}),
+        ("meta_l-ctrl-1", {2: "open", 3: "open", 7: "away"}),
+    ):
+        start = len(out)
+        qmp.keys(chord)
+        for app, state in want.items():
+            wait_for(proc, out, f"WOLFOS_DESKTOP_WINDOW app={app} state={state}\r\n".encode(), deadline, start)
+        time.sleep(0.3)
+        rows = [row for row in out[start:].decode(errors="replace").splitlines() if row.startswith("WOLFOS_DESKTOP_WINDOW ")]
+        if len(rows) != len(want):
+            raise ValueError(f"unexpected windows after {chord}: {rows}")
+    print("PASS: windows went to another desktop and came back, WolfFiles was taken along", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
@@ -145,6 +166,7 @@ def main():
             wait_for(proc, out, b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n", deadline)
             if args.browser_only:
                 browser_mount(proc, qmp, out, deadline)
+                desktops(proc, qmp, out, deadline)
                 return 0
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 1, "reader",
                     0, reader_run(1, len(README))[3])
@@ -179,6 +201,7 @@ def main():
                     0, reader_run(8, len(README))[3])
             print("PASS: offline desktop VFS through Ring 3 and WolfShell; boot ELF launch, WolfFS copy/write/read and read-only mount")
             browser_mount(proc, qmp, out, time.monotonic() + 90)
+            desktops(proc, qmp, out, time.monotonic() + 30)
             return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         print(f"FAIL: {error}\n{out[-3000:].decode(errors='replace')}", file=sys.stderr)

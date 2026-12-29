@@ -1893,6 +1893,7 @@ fn lifecycle(state: State) -> &'static str {
     match state {
         State::Closed => "closed",
         State::Minimized => "minimized",
+        State::Away => "away",
         State::Open | State::Focused => "open",
     }
 }

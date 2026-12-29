@@ -52,7 +52,7 @@ pub const SEED: [(&str, Option<&[u8]>); 6] = [
     ),
     (
         "docs/keys.txt",
-        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it; with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
+        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it; with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
     ),
     ("notes/today.txt", Some(b"Try WolfFiles from the taskbar or the launcher.\n")),
     ("hello.txt", Some(b"Hello from WolfFS.\n")),
@@ -1146,7 +1146,7 @@ impl<'a> Files<'a> {
         for (slot, _) in volume.children_at(dir) {
             rows.push(slot);
         }
-        rows.sort(|slot| volume.at(slot).map(BrowserEntry::Primary), false);
+        rows.sort(|slot| volume.at(slot).map(BrowserEntry::Primary), false, dir);
         for entry in rows.as_slice().iter().filter_map(|&slot| volume.at(usize::from(slot))) {
             each(&entry);
         }
@@ -1519,7 +1519,7 @@ impl<'a> Files<'a> {
             });
             if result.is_err() || refused { return Rows::new(); }
         }
-        rows.sort(|row| self.row(row), self.by_size);
+        rows.sort(|row| self.row(row), self.by_size, self.dir);
         rows
     }
 
@@ -2165,12 +2165,14 @@ impl Rows {
         &self.row[..self.len]
     }
 
-    /// Folders first, then files by name, or by size, largest first.
-    fn sort(&mut self, entry: impl Fn(usize) -> Option<BrowserEntry>, by_size: bool) {
-        self.row[..self.len].sort_unstable_by(|a, b| {
-            let (Some(a), Some(b)) = (entry(usize::from(*a)), entry(usize::from(*b))) else { return a.cmp(b) };
+    /// Folders first, then files by name, or by size, largest first. What a
+    /// search found below the folder `here` comes after what is in it.
+    fn sort(&mut self, entry: impl Fn(usize) -> Option<BrowserEntry>, by_size: bool, here: u16) {
+        let below = |entry: &BrowserEntry| matches!(entry, BrowserEntry::Primary(entry) if entry.parent() != here);
+        self.row[..self.len].sort_unstable_by(|at, other| {
+            let (Some(a), Some(b)) = (entry(usize::from(*at)), entry(usize::from(*other))) else { return at.cmp(other) };
             let size = if by_size { b.size().cmp(&a.size()) } else { core::cmp::Ordering::Equal };
-            b.is_dir().cmp(&a.is_dir()).then(size).then_with(|| a.name().cmp(b.name()))
+            below(&a).cmp(&below(&b)).then(b.is_dir().cmp(&a.is_dir())).then(size).then_with(|| a.name().cmp(b.name())).then(at.cmp(other))
         });
     }
 }
@@ -3131,6 +3133,10 @@ mod tests {
         // The trash is not looked through from outside it.
         assert_eq!(names(&files), ["today's.txt", "today.txt"]);
         assert!(text(&files).contains("docs/old/today's.txt") && text(&files).contains("notes/today.txt"));
+        // What is in the folder shown comes first.
+        files.write_file("yesterday and today", b"x").unwrap();
+        assert_eq!(names(&files), ["yesterday and today", "today's.txt", "today.txt"]);
+        files.remove("yesterday and today").unwrap();
         // Renamed where it is, not into the folder shown.
         files.key(F2, true, b"");
         files.key(0x04, true, b"2");

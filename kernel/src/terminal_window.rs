@@ -773,6 +773,7 @@ pub mod desk {
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
     use wolfos_model::narrator::{self, Kind, Narrator, Place, lines};
+    use wolfos_model::spaces::{SPACES, Spaces};
     use wolfos_model::speech::Speaker;
     use wolfos_model::screen_setup::{self, LETTERS, Setup, Turn};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
@@ -911,6 +912,7 @@ pub mod desk {
     const F4: u16 = 0x3d;
     const ESCAPE: u16 = 0x29;
     const LEFT_CTRL: u16 = 0xe0;
+    const RIGHT_CTRL: u16 = 0xe4;
     const P: u16 = 0x13;
     const R: u16 = 0x15;
     const T: u16 = 0x17;
@@ -1142,6 +1144,11 @@ pub mod desk {
         /// Until when changes of a program's words are said: a while after a
         /// key or a click.
         listen: u64,
+        /// The desktops the windows are on (ADR-0490).
+        spaces: Spaces<{ APPS.len() }>,
+        /// Programs' images (ADR-0382): WolfGPU textures, each in the range
+        /// of `image_pixels` that `image_memory` gave it (ADR-0389).
+        images: [Option<Image>; IMAGES],
     }
 
     impl Helper {
@@ -1164,6 +1171,8 @@ pub mod desk {
                 words: [const { Line::new() }; app_windows::SLOTS],
                 trees: [const { access_tree::Kept::new() }; app_windows::SLOTS],
                 listen: 0,
+                spaces: Spaces::new(),
+                images: [None; IMAGES],
             }
         }
     }
@@ -1313,6 +1322,7 @@ pub mod desk {
         speaker: &'a RefCell<Speaker>,
         alt: bool,
         shift: bool,
+        ctrl: bool,
         /// Left GUI is held.
         gui: bool,
         /// Modifiers that wait for the next key (ADR-0458).
@@ -1366,9 +1376,7 @@ pub mod desk {
         /// submission the software renderer finishes at once.
         gpu: wolfgpu::Gpu<{ app_windows::SLOTS + IMAGES }, 1>,
         surfaces: [Option<wolfgpu::Handle>; app_windows::SLOTS],
-        /// Programs' images (ADR-0382): WolfGPU textures, each in the range
-        /// of `image_pixels` that `image_memory` gave it (ADR-0389).
-        images: [Option<Image>; IMAGES],
+        /// The pixels of `Helper::images`.
         image_pixels: &'a mut [u32],
         image_memory: &'a mut ImageMemory,
         /// What text in programs' lists is set with, as the screens' is.
@@ -1883,6 +1891,7 @@ pub mod desk {
                 speaker,
                 alt: false,
                 shift: false,
+                ctrl: false,
                 gui: false,
                 sticky: Sticky::NEW,
                 swallow_tab: false,
@@ -1912,7 +1921,6 @@ pub mod desk {
                 program_depth,
                 gpu: wolfgpu::Gpu::new(gpu_quota(surface(room))),
                 surfaces: [None; app_windows::SLOTS],
-                images: [None; IMAGES],
                 image_pixels: program_images,
                 image_memory: {
                     *image_memory = ImageMemory::new(IMAGE_POOL as u32, IMAGE_ALIGN);
@@ -2143,6 +2151,8 @@ pub mod desk {
         pub fn state(&self, app: u32) -> State {
             if !self.running[slot(app)] {
                 State::Closed
+            } else if self.helper.spaces.away(slot(app)) {
+                State::Away
             } else if self.desktop.hidden(app).unwrap_or(true) {
                 State::Minimized
             } else if self.focused() == Some(app) {
@@ -2783,6 +2793,9 @@ pub mod desk {
             }
             if usage == LEFT_SHIFT || usage == RIGHT_SHIFT {
                 self.shift = down;
+            }
+            if usage == LEFT_CTRL || usage == RIGHT_CTRL {
+                self.ctrl = down;
             }
             // A tap of Left GUI alone opens or closes the launcher; with a
             // key or a press in between it was a modifier.
@@ -3474,18 +3487,65 @@ pub mod desk {
         /// topmost application still shown.
         fn hide(&mut self, app: u32) -> Result<(), DeskError> {
             let had_focus = self.focused() == Some(app);
+            self.helper.spaces.minimise(slot(app), true);
             self.desktop.set_hidden(app, true)?;
             self.desktop.set_hidden(app + FRAME, true)?;
-            if had_focus {
-                let top = self.desktop.order().filter(|&id| APPS.contains(&id)).filter(|&id| self.desktop.hidden(id) == Ok(false)).last();
-                if let Some(top) = top {
-                    self.focus_app(top)?;
-                }
+            if had_focus && let Some(top) = self.topmost() {
+                self.focus_app(top)?;
             }
             Ok(())
         }
 
+        /// The application above all others that are shown.
+        fn topmost(&self) -> Option<u32> {
+            self.desktop.order().filter(|&id| APPS.contains(&id)).filter(|&id| self.desktop.hidden(id) == Ok(false)).last()
+        }
+
+        /// Show desktop `to`: its windows as they were left, and the keyboard
+        /// where it was.
+        #[inline(never)]
+        fn go_to_space(&mut self, to: u8) -> Result<(), DeskError> {
+            self.drag = None;
+            self.close_launcher(true)?;
+            let focused = self.focused().and_then(app_of).map(slot);
+            let last = self.helper.spaces.go(to, focused);
+            for app in APPS {
+                let hidden = !(self.running[slot(app)] && self.helper.spaces.shows(slot(app)));
+                self.desktop.set_hidden(app + FRAME, hidden)?;
+                self.desktop.set_hidden(app, hidden)?;
+            }
+            if let Some(app) = last.map(|at| APPS[at]).or_else(|| self.topmost()) {
+                self.focus_app(app)?;
+            }
+            let mut line = Line::<48>::new();
+            line.put(b"desktop ");
+            line.number(u64::from(self.helper.spaces.now()) + 1);
+            line.put(b" of ");
+            line.number(SPACES.into());
+            self.notify(line.as_bytes())
+        }
+
+        /// Left GUI and Ctrl with an arrow or a number: go to a desktop, with
+        /// Shift the window that has the keyboard along.
+        fn space_key(&mut self, usage: u16) -> Result<(), DeskError> {
+            let to = match usage {
+                LEFT | RIGHT => self.helper.spaces.beside(usage == RIGHT),
+                _ => Some((usage - DIGIT_1) as u8),
+            };
+            let Some(to) = to else { return Ok(()) };
+            let app = self.focused().and_then(app_of).filter(|_| self.shift);
+            if let Some(app) = app {
+                self.helper.spaces.send(slot(app), to);
+            }
+            self.go_to_space(to)?;
+            app.map_or(Ok(()), |app| self.focus_app(app))
+        }
+
         fn show(&mut self, app: u32) -> Result<(), DeskError> {
+            self.helper.spaces.minimise(slot(app), false);
+            if self.helper.spaces.away(slot(app)) {
+                self.go_to_space(self.helper.spaces.of(slot(app)))?;
+            }
             self.desktop.set_hidden(app + FRAME, false)?;
             self.desktop.set_hidden(app, false)?;
             self.focus_app(app)
@@ -3579,6 +3639,7 @@ pub mod desk {
             }
             if !running {
                 self.running[slot(EDITOR_ID)] = true;
+                self.helper.spaces.open(slot(EDITOR_ID));
             }
             self.show_editor()?;
             self.show(EDITOR_ID)
@@ -3635,6 +3696,7 @@ pub mod desk {
         fn launch(&mut self, app: u32) -> Result<(), DeskError> {
             if !self.running[slot(app)] {
                 self.running[slot(app)] = true;
+                self.helper.spaces.open(slot(app));
                 match app {
                     TERMINAL_ID => {
                         let reply = self.shell.start();
@@ -3655,7 +3717,7 @@ pub mod desk {
         /// application that has the focus.
         fn activate(&mut self, app: u32) -> Result<(), DeskError> {
             match self.state(app) {
-                State::Closed | State::Minimized => self.launch(app),
+                State::Closed | State::Minimized | State::Away => self.launch(app),
                 State::Open => self.focus_app(app),
                 State::Focused => self.hide(app),
             }
@@ -3709,10 +3771,7 @@ pub mod desk {
             self.desktop.set_hidden(LAUNCHER_ID, true)?;
             if refocus {
                 let back = from.filter(|&id| id != LAUNCHER_ID && self.desktop.hidden(id) == Ok(false));
-                let top = || {
-                    self.desktop.order().filter(|&id| APPS.contains(&id)).filter(|&id| self.desktop.hidden(id) == Ok(false)).last()
-                };
-                if let Some(id) = back.or_else(top) {
+                if let Some(id) = back.or_else(|| self.topmost()) {
                     self.desktop.focus(id)?;
                 }
             }
@@ -4080,6 +4139,7 @@ pub mod desk {
                     line.put(self.own(match self.state(app) {
                         State::Closed => "closed",
                         State::Minimized => "minimised",
+                        State::Away => "on another desktop",
                         State::Open | State::Focused => "open",
                     }));
                 }
@@ -4446,6 +4506,8 @@ pub mod desk {
                     self.close_launcher(true)?;
                     self.helper.bar = Some(0);
                 }
+                LEFT | RIGHT if self.ctrl => self.space_key(usage)?,
+                _ if self.ctrl && (DIGIT_1..DIGIT_1 + u16::from(SPACES)).contains(&usage) => self.space_key(usage)?,
                 _ if (DIGIT_1..DIGIT_1 + 5).contains(&usage) => {
                     self.close_launcher(false)?;
                     self.launch(APPS[usize::from(usage - DIGIT_1)])?;
@@ -5080,6 +5142,7 @@ pub mod desk {
             // An empty list is always taken.
             let _ = self.helper.trees[slot].set(b"");
             self.running[self::slot(app)] = true;
+            self.helper.spaces.open(self::slot(app));
             // The new window draws as focused once the frames are redrawn.
             self.active = None;
             self.show(app).map_err(|_| ProgramError::Desk)?;
@@ -5141,7 +5204,7 @@ pub mod desk {
             let mut kept = self.glyphs.and_then(|glyphs| glyphs.try_borrow_mut().ok());
             let mut none = Glyphs::new(&mut [], &mut [], &mut []);
             let (gpu, desktop, depth) = (&mut self.gpu, &mut self.desktop, &mut *self.program_depth);
-            let own = OwnImages { pid, images: &self.images, pixels: &*self.image_pixels };
+            let own = OwnImages { pid, images: &self.helper.images, pixels: &*self.image_pixels };
             let (edited, _fence) = gpu
                 .run_now(owner, &[surface], || {
                     desktop.edit(app, |pixels, _| {
@@ -5173,7 +5236,7 @@ pub mod desk {
             if !(1..=IMAGE_SIDE).contains(&width) || !(1..=IMAGE_SIDE).contains(&height) {
                 return Err(ProgramError::ImageSize);
             }
-            let slot = self.images.iter().position(Option::is_none).ok_or(ProgramError::Gpu(wolfgpu::Error::Full))?;
+            let slot = self.helper.images.iter().position(Option::is_none).ok_or(ProgramError::Gpu(wolfgpu::Error::Full))?;
             let kind = wolfgpu::Kind::Texture { width: width as u16, height: height as u16 };
             self.reclaim_image_memory();
             let handle = self.gpu.create(owner, kind).map_err(ProgramError::Gpu)?;
@@ -5187,12 +5250,12 @@ pub mod desk {
             };
             let offset = range.offset as usize;
             self.image_pixels[offset..offset + range.len as usize].fill(0);
-            self.images[slot] = Some(Image { handle, pid, width, height, offset });
+            self.helper.images[slot] = Some(Image { handle, pid, width, height, offset });
             Ok(u64::from(handle.raw()))
         }
 
         fn image_slot(&self, pid: u64, handle: u64) -> Result<usize, ProgramError> {
-            self.images
+            self.helper.images
                 .iter()
                 .position(|image| image.is_some_and(|image| image.pid == pid && u64::from(image.handle.raw()) == handle))
                 .ok_or(ProgramError::NoImage)
@@ -5203,7 +5266,7 @@ pub mod desk {
         pub fn image_write(&mut self, pid: u64, handle: u64, y: u32, rows: &[u32]) -> Result<(), ProgramError> {
             let slot = self.image_slot(pid, handle)?;
             let owner = wolfgpu::Pid::try_from(pid).map_err(|_| ProgramError::Desk)?;
-            let image = self.images[slot].ok_or(ProgramError::NoImage)?;
+            let image = self.helper.images[slot].ok_or(ProgramError::NoImage)?;
             let count = rows.len() as u32;
             if count == 0 || count % image.width != 0 || y + count / image.width > image.height {
                 return Err(ProgramError::ImageSize);
@@ -5221,7 +5284,7 @@ pub mod desk {
         }
 
         fn release_image(&mut self, slot: usize) -> Result<(), ProgramError> {
-            let image = self.images[slot].take().ok_or(ProgramError::NoImage)?;
+            let image = self.helper.images[slot].take().ok_or(ProgramError::NoImage)?;
             let owner = wolfgpu::Pid::try_from(image.pid).map_err(|_| ProgramError::Desk)?;
             self.gpu.destroy(owner, image.handle).map_err(ProgramError::Gpu)?;
             // Its pixels wait until WolfGPU has finished every submission
@@ -5269,7 +5332,7 @@ pub mod desk {
             }
             // Its images go with it.
             for slot in 0..IMAGES {
-                if self.images[slot].is_some_and(|image| image.pid == pid) {
+                if self.helper.images[slot].is_some_and(|image| image.pid == pid) {
                     let _ = self.release_image(slot);
                 }
             }
@@ -5332,6 +5395,11 @@ pub mod desk {
                 line.put(b"  battery ");
                 line.number(percent.into());
                 line.put(if flow == Flow::Charging { b"% charging" } else { b"%" });
+            }
+            // Only somebody who uses more than one reads of them.
+            if self.helper.spaces.now() > 0 || APPS.into_iter().any(|app| self.state(app) == State::Away) {
+                line.put(b"  desktop ");
+                line.number(u64::from(self.helper.spaces.now()) + 1);
             }
             let trying = self.trying().map(|(screen, size)| {
                 let left = self.trying.as_mut().map_or(0, |trying| {
@@ -9194,6 +9262,74 @@ pub mod desk {
             }
             let out = press(&mut desk, ENTER_KEY, &mut b.screen);
             assert_eq!((out.ran, out.action), (Some("poweroff"), Action::Poweroff));
+        }
+
+        /// `usage` with Left GUI and Ctrl held, and Shift with `along`.
+        fn space_keys(desk: &mut Desk<'_>, usage: u16, along: bool, screen: &mut dyn Output) {
+            let held = [LEFT_GUI, 0xe0, SHIFT];
+            let held = &held[..if along { 3 } else { 2 }];
+            for &key in held {
+                desk.key(key, true, facts, screen).unwrap();
+            }
+            press(desk, usage, screen);
+            for &key in held {
+                desk.key(key, false, facts, screen).unwrap();
+            }
+        }
+
+        #[test]
+        fn windows_are_spread_over_desktops() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let states = |desk: &Desk<'_>| [TERMINAL_ID, MONITOR_ID, FILES_ID].map(|app| desk.state(app));
+            let status = |desk: &Desk<'_>, row: usize| latin5(&desk.status.terminal().row_text(row));
+            assert!(!status(&desk, 0).contains("desktop"));
+            let first = b.screen.clone();
+            // The second one is empty; what is launched there opens there.
+            space_keys(&mut desk, RIGHT, false, &mut b.screen);
+            assert_eq!(states(&desk), [State::Away, State::Away, State::Closed]);
+            assert_eq!(desk.focused(), None);
+            assert!(status(&desk, 1).contains("desktop 2 of 4") && status(&desk, 0).contains("desktop 2"));
+            assert!(!desk.launcher_open());
+            // Without a window to tell, keys and Alt-Tab do nothing.
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            alt_tab(&mut desk, &mut b.screen);
+            assert_eq!(states(&desk), [State::Away, State::Away, State::Closed]);
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            assert_eq!(states(&desk), [State::Away, State::Away, State::Focused]);
+            // Back, all is as it was, the keyboard and what is on top too.
+            space_keys(&mut desk, LEFT, false, &mut b.screen);
+            assert_eq!(states(&desk), [State::Focused, State::Open, State::Away]);
+            space_keys(&mut desk, LEFT, false, &mut b.screen);
+            assert_eq!(desk.helper.spaces.now(), 0);
+            // A taskbar button goes where its window is.
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            assert_eq!((desk.helper.spaces.now(), states(&desk)), (1, [State::Away, State::Away, State::Focused]));
+            // Taken along to the fourth, by its number.
+            space_keys(&mut desk, DIGIT_1 + 3, true, &mut b.screen);
+            assert_eq!((desk.helper.spaces.now(), desk.state(FILES_ID)), (3, State::Focused));
+            // Minimised there it stays there, and comes back there.
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            assert_eq!(desk.state(FILES_ID), State::Minimized);
+            space_keys(&mut desk, DIGIT_1, false, &mut b.screen);
+            space_keys(&mut desk, DIGIT_1 + 3, false, &mut b.screen);
+            assert_eq!(desk.state(FILES_ID), State::Minimized);
+            space_keys(&mut desk, DIGIT_1, false, &mut b.screen);
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            assert_eq!((desk.helper.spaces.now(), desk.state(FILES_ID)), (3, State::Focused));
+            // Closed, it opens where the person is; then nothing tells of
+            // desktops, and the first looks as it did.
+            desk.close(FILES_ID).unwrap();
+            space_keys(&mut desk, DIGIT_1, false, &mut b.screen);
+            assert_eq!(states(&desk), [State::Focused, State::Open, State::Closed]);
+            desk.notice = None;
+            desk.show_status().unwrap();
+            assert!(!status(&desk, 0).contains("desktop"));
+            desk.compose(&mut b.screen).unwrap();
+            assert!(b.screen == first);
+            // The keys were nobody else's.
+            assert_eq!(row(&desk, 1), "wolf:~$");
         }
 
         fn files_row(desk: &Desk<'_>, row: usize) -> String {
