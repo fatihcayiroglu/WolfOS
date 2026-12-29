@@ -11,6 +11,9 @@ the normal ISO with a WolfFS disk.
 - The pointer has the colour chosen.
 - Programs have the desktop's colours and can tell the person something
   (ADR-0505).
+- In Turkish the settings and the calculator say something else, the
+  calculator's window has its Turkish name, and in English all is as before
+  (ADR-0533).
 - With slow keys a short press writes nothing and a long one does; with bounce
   keys the second of two quick presses is left out.
 - A desktop is added and named, and it, its name, the windows' places and all
@@ -41,7 +44,7 @@ LIGHT_KEYS = bytes((0xd3, 0xda, 0xe4))
 LIGHT_GROUND = bytes((0xff, 0xff, 0xff))
 START = "layout=us\nwindows=kept\n"
 #: What is chosen before the machine is started again.
-KEPT = ("motion=0", "slowkeys=300", "bouncekeys=600", "pointercolour=yellow", "colourfilter=red", "letteredges=bgr", "alerts=both")
+KEPT = ("motion=0", "slowkeys=300", "bouncekeys=600", "pointercolour=yellow", "colourfilter=red", "letteredges=bgr", "alerts=both", "voice=tr")
 
 
 def below(shot):
@@ -191,6 +194,48 @@ def programs(guest):
     print("PASS: a Rust and a C program have the desktop's light colours, and the C one told the person something")
 
 
+def language(guest):
+    """WolfSettings and the calculator, while the language changes."""
+    begun = guest.mark()
+    command(guest, "run calc &")
+    guest.wait(WINDOW.format('"?Calculator"?'), begun)
+
+    def shown(name):
+        """The screen in that language, WolfSettings above WolfTerminal."""
+        guest.press("meta_l", "1")
+        run_line(guest, f"language {name}", "language")
+        run_line(guest, "clear", "clear")
+        guest.press("meta_l", "3")
+        corner(guest)
+        time.sleep(1.5)
+        return below(guest.capture("one"))
+
+    # Opened before the first picture, so that WolfSettings says the same of
+    # where it is written in all of them.
+    guest.press("meta_l", "3")
+    guest.wait(f"WOLFOS_DESKTOP_WINDOW app={SETTINGS} state=open\r?\n", begun)
+    shown("tr")
+    english = shown("en")
+    turkish = shown("tr")
+    bar = lambda shot: crop(shot, 0, shot[1] - BAR, shot[0], BAR)
+    if bar(turkish) == bar(english):
+        raise ValueError("the calculator's window has its English name still")
+    changed = sum(turkish[2][i:i + 3] != english[2][i:i + 3] for i in range(0, len(english[2]), 3))
+    # A few hundred letters in WolfSettings alone.
+    if changed < 3000:
+        raise ValueError(f"only {changed} pixels are not as in English")
+    begun = guest.mark()
+    if again := apart(shown("en"), english):
+        raise ValueError(f"the screen is not as it was in English: {again} differs")
+    guest.press("alt", "f4")
+    guest.wait(f"WOLFOS_DESKTOP_WINDOW app={SETTINGS} state=closed\r?\n", begun)
+    guest.press("meta_l", "6")
+    guest.press("alt", "f4")
+    guest.wait(EXIT.format("calc"), begun)
+    guest.press("meta_l", "1")
+    print(f"PASS: {changed} pixels said it in Turkish, in WolfSettings and in the calculator, and all was English again after it")
+
+
 def keys(guest):
     """What two presses write: a picture of the line tells."""
     corner(guest)
@@ -280,10 +325,12 @@ def run(iso, work):
         looks(guest)
         run_line(guest, "install plot", "install")
         programs(guest)
+        language(guest)
         keys(guest)
         desktops(guest)
         for line in ("motion off", "alerts both", "edges bgr", "filter red", "bounce 600"):
             run_line(guest, f"access {line}", "access")
+        run_line(guest, "language tr", "language")
         settle(guest, "access slow 300")
         # The windows' places are written once they stood still.
         time.sleep(5)

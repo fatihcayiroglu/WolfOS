@@ -32,7 +32,7 @@ use wolfos_model::usb_ledger::{self, Trouble};
 use wolfos_model::device_profile::{Profile, Seen};
 use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
-use wolfos_model::ease::POINTERS;
+use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::vault::Purpose;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
@@ -58,7 +58,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
-    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
     b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
@@ -712,6 +712,24 @@ fn brightness_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     match chosen {
         Some(bright) => reply.action = Action::Setup(Setup { bright, ..facts.setup }),
         None => reply.put(b"brightness 1 to 100 | up | down | auto\r\n"),
+    }
+}
+
+/// `language`: what the desktop and its programs write (ADR-0533), and what
+/// the screen reader speaks with it; `language tr` changes both.
+fn language_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("language");
+    match Language::find(wanted) {
+        Some(language) => reply.action = Action::Setup(Setup { words: language, ease: Ease { language, ..facts.setup.ease }, ..facts.setup }),
+        None if wanted.is_empty() => reply.line(format_args!("language: {} ({})", facts.setup.words.code(), facts.setup.words.name())),
+        None => {
+            reply.put(b"language");
+            for (n, language) in Language::ALL.into_iter().enumerate() {
+                reply.put(if n == 0 { b" " } else { b" | " });
+                reply.put(language.code().as_bytes());
+            }
+            reply.put(b"\r\n");
+        }
     }
 }
 
@@ -3594,6 +3612,11 @@ impl Shell {
             if &copy[..n] == b"energy" {
                 return energy_command(procs, reply);
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"language")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return language_command(trim(rest), facts, reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"brightness")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
@@ -3675,7 +3698,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault people signout sleep hibernate halt\r\n  poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes, Up/Down recall,\r\n    Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault people signout sleep hibernate halt\r\n  poweroff reboot language\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes, Up/Down recall,\r\n    Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4412,7 +4435,6 @@ mod tests {
             access_command(line, facts(), &mut reply);
             (reply.action, text(&reply).to_string())
         };
-        use wolfos_model::ease::Ease;
         let plain = Ease::PLAIN;
         for (line, ease) in [
             (&b"reader on"[..], Ease { reader: true, ..plain }), (b"keys on", Ease { keys: true, ..plain }),
@@ -5155,6 +5177,23 @@ mod tests {
         assert!(said.contains(" 3.7 s, about 15.0 J\r\n    9 ") && said.lines().count() == 12, "{said}");
         let said = ask(false);
         assert!(said.contains("the processors: not measured on this machine\r\n") && !said.contains(" W") && !said.contains(" J"), "{said}");
+    }
+
+    #[test]
+    fn a_language_is_chosen_for_what_is_written_and_spoken() {
+        let ask = |line: &str| {
+            let mut reply = Shell::new().input(line.as_bytes(), facts);
+            let action = core::mem::replace(&mut reply.action, Action::None);
+            (action, text(&reply).to_string())
+        };
+        assert!(ask("language\r").1.contains("language: en (English)\r\n"));
+        let turkish = Setup { words: Language::Turkish, ease: Ease { language: Language::Turkish, ..Ease::PLAIN }, ..Setup::PLAIN };
+        assert_eq!(ask("language tr\r").0, Action::Setup(turkish));
+        assert_eq!(ask("language en\r").0, Action::Setup(Setup::PLAIN));
+        for wrong in ["language xx\r", "language tr en\r"] {
+            let (action, said) = ask(wrong);
+            assert!(action == Action::None && said.contains("language en | tr\r\n"), "{wrong}");
+        }
     }
 
     #[test]

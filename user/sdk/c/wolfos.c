@@ -698,20 +698,21 @@ int wolf_access_key(struct wolf_access *a, u32 usage, int down) {
 struct wolf_look wolf_look(const struct wolf_event *event) {
     struct wolf_look look = {
         THEME_DARK, 0, 100,
-        0xff1e2430, 0xff11151d, 0xff333d50, 0xff3f4f6e, 0xffd9904a, 0xfff0f0f0, 0xff93a0b8, 0xff11151d,
+        0xff1e2430, 0xff11151d, 0xff333d50, 0xff3f4f6e, 0xffd9904a, 0xfff0f0f0, 0xff93a0b8, 0xff11151d, LANGUAGE_ENGLISH,
     };
     if (!event || event->kind != EV_LOOK) return look;
     if ((event->code & 3) == THEME_LIGHT) {
         look = (struct wolf_look){
             THEME_LIGHT, 0, 100,
-            0xffe9edf2, 0xffffffff, 0xffd3dae4, 0xffb9c6d8, 0xff1b4f8c, 0xff1d222a, 0xff4e5663, 0xffffffff,
+            0xffe9edf2, 0xffffffff, 0xffd3dae4, 0xffb9c6d8, 0xff1b4f8c, 0xff1d222a, 0xff4e5663, 0xffffffff, LANGUAGE_ENGLISH,
         };
     } else if ((event->code & 3) == THEME_STRONG) {
         look = (struct wolf_look){
             THEME_STRONG, 0, 100,
-            0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xffffff00, 0xffffffff, 0xffffffff, 0xff000000,
+            0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xffffff00, 0xffffffff, 0xffffffff, 0xff000000, LANGUAGE_ENGLISH,
         };
     }
+    if ((event->code >> 3 & 15) == LANGUAGE_TURKISH) look.language = LANGUAGE_TURKISH;
     look.still = (event->code & 4) != 0;
     if (event->x > 0) look.text = event->x;
     return look;

@@ -5,6 +5,7 @@
 
 use crate::speech::Language;
 use crate::unicode_text::{cluster_width, next_cluster};
+use crate::desk_words::own;
 
 /// The most it says at once, in bytes, and the longest line it compares.
 pub const TEXT: usize = crate::speech::TEXT;
@@ -312,49 +313,6 @@ fn secret_at(line: &str, added: &str) -> bool {
     // The word after it, begun or not.
     let last = if before.ends_with(char::is_whitespace) { last } else { words.next().unwrap_or("") };
     secret_from(last).is_some_and(|at| at == last.len()) || matches!(last, "=" | ":") && secret_name(words.next().unwrap_or(""))
-}
-
-/// One of the narrator's words in `language`: itself where there is no other.
-pub fn own(word: &str, language: Language) -> &str {
-    const TURKISH: [(&str, &str); 86] = [
-        ("list", "liste"), ("label", "etiket"), ("group", "grup"), ("menu", "menü"), ("text", "metin"), ("buttons", "düğmeler"), ("button", "düğme"), ("program", "program"),
-        ("nothing chosen", "seçili öğe yok"), ("edit", "düzenleme"), ("item", "öğe"), ("heading", "başlık"), ("check box", "onay kutusu"),
-        ("slider", "kaydırıcı"), ("password", "parola"), ("picture", "resim"), ("on", "açık"), ("off", "kapalı"), ("not available", "kullanılamaz"),
-        ("Taskbar", "Görev çubuğu"), ("Wolf menu", "Wolf menüsü"), ("Task view", "Görev görünümü"), ("Notices", "Bildirimler"), ("windows", "pencereler"), ("no windows", "pencere yok"), ("Desktop", "Masaüstü"), ("closed", "kapalı"), ("minimised", "küçültülmüş"), ("on another desktop", "başka masaüstünde"),
-        // The locked screen.
-        ("Seconds until the next try", "Yeni denemeye kalan saniye"), ("Caps Lock is on", "Caps Lock açık"),
-        ("Up and Down choose who you are", "Yukarı ve Aşağı oklarıyla kim olduğunuzu seçin"),
-        ("Choose a passphrase", "Bir parola seçin"),
-        ("Your recovery key", "Kurtarma anahtarınız"),
-        ("The same once more", "Aynısını bir daha yazın"),
-        ("Locked", "Kilitli"),
-        ("This machine hibernated", "Bu makine oturumu diske kaydetti"),
-        ("The passphrase there is now", "Şimdiki parola"),
-        ("One moment", "Bir saniye"),
-        ("That is not the passphrase", "Parola bu değil"),
-        ("It takes 8 characters or more", "En az 8 karakter gerekli"),
-        ("They were not the same. Once more from the beginning", "İkisi aynı değildi. Baştan bir daha"),
-        ("Esc again starts without it: what was open is lost", "Bir daha Esc onsuz başlatır: açık olanlar kaybolur"),
-        ("8 characters or more. If it is forgotten nobody can open what it locks", "En az 8 karakter. Unutulursa kilitlediğini kimse açamaz"),
-        ("Enter keeps it, Esc leaves everything as it was", "Enter kaydeder, Esc her şeyi olduğu gibi bırakır"),
-        ("Type the passphrase, then Enter", "Parolayı yazıp Enter'a basın"),
-        ("Type the passphrase or the recovery key, then Enter", "Parolayı ya da kurtarma anahtarını yazıp Enter'a basın"),
-        ("Write it down and keep it away from this machine: it opens what the passphrase opens, and is not shown again. Enter ends", "Yazıp bu makineden uzakta saklayın: parolanın açtığını açar ve bir daha gösterilmez. Enter bitirir"),
-        ("Its passphrase, then Enter, goes on with it. Esc starts without it", "Parolası ve Enter oturumu sürdürür. Esc onsuz başlatır"),
-        ("Enter goes on, Esc leaves everything as it was", "Enter sürdürür, Esc her şeyi olduğu gibi bırakır"),
-        ("open", "açık"), ("blank", "boş"), ("deleted", "silindi"), ("hidden", "gizli"), ("capital", "büyük"), ("end of line", "satır sonu"),
-        ("space", "boşluk"), ("full stop", "nokta"), ("comma", "virgül"), ("colon", "iki nokta"), ("semicolon", "noktalı virgül"),
-        ("exclamation mark", "ünlem"), ("question mark", "soru işareti"), ("apostrophe", "kesme"), ("quotation mark", "tırnak"),
-        ("hyphen", "tire"), ("underscore", "alt çizgi"), ("slash", "bölü"), ("backslash", "ters bölü"), ("bar", "dik çizgi"),
-        ("opening bracket", "parantez aç"), ("closing bracket", "parantez kapat"), ("opening square bracket", "köşeli parantez aç"),
-        ("closing square bracket", "köşeli parantez kapat"), ("opening brace", "süslü parantez aç"), ("closing brace", "süslü parantez kapat"),
-        ("less than", "küçüktür"), ("greater than", "büyüktür"), ("equals", "eşittir"), ("plus", "artı"), ("asterisk", "yıldız"),
-        ("ampersand", "ve işareti"), ("percent", "yüzde"), ("number sign", "kare"), ("at sign", "et işareti"), ("tilde", "tilde"),
-    ];
-    match language {
-        Language::English => word,
-        Language::Turkish => TURKISH.iter().find(|(english, _)| *english == word).map_or(word, |(_, turkish)| turkish),
-    }
 }
 
 /// The lines `text` takes in rows of `cols` cells, broken between words where

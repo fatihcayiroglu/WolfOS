@@ -10,7 +10,9 @@
 //! transaction. Pure: no devices, no allocation.
 
 use wolfos_model::line_edit::{self, Step};
+use wolfos_model::speech::Language;
 use wolfos_model::unicode_text;
+use wolfos_model::desk_words as words;
 
 /// The most text one file can hold in the editor.
 pub const TEXT_BYTES: usize = 8192;
@@ -106,6 +108,8 @@ impl Edit {
 }
 
 pub struct Editor {
+    /// The language it writes (ADR-0533).
+    pub words: Language,
     text: [u8; TEXT_BYTES],
     len: usize,
     /// Byte offset, always on a character boundary.
@@ -136,6 +140,7 @@ impl Editor {
     /// An empty editor, usable in a static.
     pub const fn new() -> Self {
         Self {
+            words: Language::English,
             text: [0; TEXT_BYTES],
             len: 0,
             cursor: 0,
@@ -622,10 +627,11 @@ impl Editor {
         let mut w = Writer { sink, n: 0 };
         w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[7m ")?;
         let mut used = 1;
-        for part in [self.path().as_bytes(), if self.path.len == 0 { b"(no file)" } else { b"" }, if self.dirty { b" *" } else { b"" }] {
-            let take = part.len().min(cols.saturating_sub(used));
-            w.put(&part[..take])?;
-            used += take;
+        let none = if self.path.len == 0 { words::own("(no file)", self.words) } else { "" };
+        for part in [self.path(), none, if self.dirty { " *" } else { "" }] {
+            let (take, cells) = unicode_text::fit(part, cols.saturating_sub(used));
+            w.put(&part.as_bytes()[..take])?;
+            used += cells;
         }
         for _ in used..cols {
             w.put(b" ")?;
@@ -687,7 +693,13 @@ impl Editor {
             w.put(b"\x1b[")?;
             w.number(rows)?;
             w.put(b";1H\x1b[7m")?;
-            w.put(&note[..note.len().min(cols)])?;
+            let mut left = cols;
+            for part in words::parts(note, self.words) {
+                let part = core::str::from_utf8(part).unwrap_or("");
+                let (take, cells) = unicode_text::fit(part, left);
+                w.put(&part.as_bytes()[..take])?;
+                left -= cells;
+            }
             w.put(b"\x1b[m")?;
         }
         w.put(b"\x1b[")?;
