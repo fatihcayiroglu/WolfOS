@@ -14,7 +14,8 @@ pub const NAME: u32 = 14;
 
 pub type Place = (i32, i32, u32, u32);
 
-fn within((x, y, w, h): Place, (px, py): (i32, i32)) -> bool {
+/// Whether a point is in it.
+pub fn within((x, y, w, h): Place, (px, py): (i32, i32)) -> bool {
     (x..x.saturating_add_unsigned(w)).contains(&px) && (y..y.saturating_add_unsigned(h)).contains(&py)
 }
 
@@ -27,6 +28,13 @@ pub fn space(n: u8, count: u8, width: u32) -> Place {
 
 pub fn space_at(at: (i32, i32), count: u8, width: u32) -> Option<u8> {
     (0..count).find(|&n| within(space(n, count, width), at))
+}
+
+/// Where the button that removes that desktop is, at the end of its box, if
+/// the box is wide enough to be gone to beside it.
+pub fn closes_space(n: u8, count: u8, width: u32) -> Option<Place> {
+    let (x, y, w, h) = space(n, count, width);
+    (w >= 2 * h + 8).then_some((x + (w - h) as i32, y, h, h))
 }
 
 /// Which way to the next window.
@@ -181,11 +189,16 @@ mod tests {
 
     #[test]
     fn the_desktops_are_side_by_side() {
+        // Eight and the button for more on the narrowest screen.
+        assert!((0..9).all(|n| closes_space(n, 9, 640).is_some()));
         for width in [200, 640, 1280, 7680] {
             for n in 0..4 {
                 let (x, y, w, h) = space(n, 4, width);
                 assert!(inside((x, y, w, h), (0, 0, width, STRIP)));
                 assert_eq!(space_at((x + w as i32 / 2, y + h as i32 / 2), 4, width), Some(n));
+                let closes = closes_space(n, 4, width);
+                assert_eq!(closes.is_some(), width > 200);
+                assert!(closes.is_none_or(|place| inside(place, (x, y, w, h)) && !within(place, (x + w as i32 / 2, y + 2))));
             }
             assert_eq!(space_at((0, 0), 4, width), None);
         }

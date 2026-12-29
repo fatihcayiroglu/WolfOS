@@ -55,6 +55,8 @@ pub enum Row {
     Place,
     /// The screen with the bars.
     Primary,
+    /// Whether each screen shows a desktop of its own (ADR-0497).
+    Apart,
     /// How large text windows write.
     Letters,
     /// Dark or light (ADR-0496).
@@ -104,14 +106,20 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 32] = [
+const ROWS: [Row; 33] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
-    Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Letters,
+    Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Letters,
     Row::Colours, Row::Contrast, Row::Sticky, Row::Pointer, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys,
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
     Row::Device,
 ];
+
+/// How many rows are above this one.
+#[cfg(test)]
+pub fn above(row: Row) -> usize {
+    ROWS.iter().position(|&own| own == row).unwrap()
+}
 
 /// What a key asks the desktop to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +142,8 @@ pub enum Change {
     Turn(usize, i8),
     Place(i8),
     Primary,
+    /// Each screen its own desktops, or all the same.
+    Apart,
     /// Switch the network on or off.
     Network,
     /// Another access for one of `NET_APPS`.
@@ -343,6 +353,7 @@ impl Settings {
             Row::Turn(screen) => Change::Turn(screen, step as i8),
             Row::Place => Change::Place(step as i8),
             Row::Primary => Change::Primary,
+            Row::Apart => Change::Apart,
             Row::Network => Change::Network,
             Row::App(app) => Change::App(app, step as i8),
             Row::Rules => Change::None,
@@ -468,6 +479,10 @@ impl Settings {
                 Row::Primary => {
                     out(b"Bars and menu on screen ");
                     out(&[b'1' + setup.primary]);
+                }
+                Row::Apart => {
+                    out(b"Desktops         ");
+                    out(if setup.apart { b"Each screen's" } else { b"All screens" });
                 }
                 Row::Letters => {
                     out(b"Text size        ");
@@ -626,9 +641,9 @@ mod tests {
         s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN);
         assert_eq!((s.selected(), s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Other, Change::Other(1)));
         // The last row is where Down ends.
-        for _ in 0..27 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
+        for _ in above(Row::Other)..ROWS.len() { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
         assert_eq!((s.selected(), s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Device, Change::Device(-1)));
-        for _ in 0..24 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
+        for _ in above(Row::Second) + 1..above(Row::Device) { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         // Releases and other keys do nothing.
         assert_eq!(s.key(UP, false, 1, Controls::new(), Ease::PLAIN), Change::None);
@@ -759,14 +774,15 @@ mod audio_tests {
         };
         let lines = shown(&s).lines().count();
         assert_eq!(lines, SHOWN + 7);
-        assert!(shown(&s).contains("\r\n   ↓ 12 more\r\n") && !shown(&s).contains('↑'));
-        for key in [DOWN; 31].into_iter().chain([UP; 31]).chain([END, HOME, PAGE_DOWN, PAGE_DOWN, PAGE_UP, PAGE_UP]) {
+        let rest = ROWS.len() - SHOWN;
+        assert!(shown(&s).contains(&format!("\r\n   ↓ {rest} more\r\n")) && !shown(&s).contains('↑'));
+        for key in [DOWN; ROWS.len() - 1].into_iter().chain([UP; ROWS.len() - 1]).chain([END, HOME, PAGE_DOWN, PAGE_DOWN, PAGE_UP, PAGE_UP]) {
             assert_eq!(s.key(key, true, 1, Controls::new(), Ease::PLAIN), Change::Selection);
             let text = shown(&s);
             assert_eq!((text.matches("\x1b[7m> ").count(), text.lines().count()), (1, lines), "{text}");
         }
         s.key(END, true, 1, Controls::new(), Ease::PLAIN);
-        assert!(shown(&s).contains("\r\n   ↑ 12 more\r\n") && !shown(&s).contains('↓') && s.selected() == Row::Device);
+        assert!(shown(&s).contains(&format!("\r\n   ↑ {rest} more\r\n")) && !shown(&s).contains('↓') && s.selected() == Row::Device);
         assert!(shown(&s).contains("no admitted device"));
         s.sound = true;
         assert!(shown(&s).contains("Audio: WolfAudio\r\n"));
@@ -777,10 +793,10 @@ mod audio_tests {
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, letters: 200, device: Some(Profile::Workstation), ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
+        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, letters: 200, device: Some(Profile::Workstation), ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=workstation\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=workstation\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
@@ -788,17 +804,17 @@ mod audio_tests {
     #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, letters: 150, device: Some(Profile::TwoInOne), ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false } };
+        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, letters: 150, device: Some(Profile::TwoInOne), ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         s.all((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         let shown = String::from_utf8(shown).unwrap();
-        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Text size        150%", "Colours          Light", "High contrast    On", "Sticky keys      Off", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Device           2-in-1"] {
+        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Text size        150%", "Colours          Light", "High contrast    On", "Sticky keys      Off", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Device           2-in-1"] {
             assert!(shown.contains(&format!("   {row}\r\n")), "{row}: {shown}");
         }
         assert!(shown.contains("Refresh rate: the screen's own"));
         for _ in 0..8 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
-        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Letters(1),
+        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Apart, Change::Letters(1),
             Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }),
             Change::Ease(Ease { zoom: 150, ..Ease::PLAIN }), Change::Ease(Ease { look: Look::Glass, ..Ease::PLAIN }), Change::Ease(Ease { reader: true, ..Ease::PLAIN }),
             Change::Ease(Ease { language: Language::Turkish, ..Ease::PLAIN }), Change::Ease(Ease { rate: 150, ..Ease::PLAIN }), Change::Ease(Ease::PLAIN), Change::Ease(Ease { keys: true, ..Ease::PLAIN }),
