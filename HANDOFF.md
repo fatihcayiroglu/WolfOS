@@ -52,8 +52,8 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
      Host testleri ve QEMU (PS/2 fareyle taşıma, çift tık) geçti.
    - ADR-0492 bitti (`00c2f5b`): WolfFiles'ta çoklu seçim, toplu silme/taşıma/kopyalama/geri alma.
    - ADR-0493 bitti: pencereler yarım ve çeyrek ekran (tuşlar, fareyle kenara taşıma).
-   - Paket birleşti: PR 699, main `62d1d89`. Main P0 koşusu 52448915637 izleniyor; yeşil olmadan yeni PR birleştirme.
-   - Sıradaki: main P0'ı doğrula; WolfFiles sekmeleri, görev görünümü.
+   - Paket birleşti: PR 699, main `62d1d89`. Main P0 koşusu 52448915637 YEŞİL.
+   - Yeni paket: ADR-0494 bitti (WolfFiles sekmeleri; host ve QEMU vfs testi geçti). Sıradaki: görev görünümü (ADR-0495).
 
-Boş ADR numarası: 0494. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
+Boş ADR numarası: 0495. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
 QEMU kanıtı fiziksel donanım desteği değildir.
