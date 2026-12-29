@@ -5614,16 +5614,19 @@ pub mod desk {
             let readings = self.procs.as_deref_mut().map(|procs| procs.sensors()).unwrap_or_default();
             // One more would scroll the first away.
             let mut left = MONITOR_ROWS;
-            let any = sensor_lines(&readings, &mut |line| {
+            let mut put = |line: core::fmt::Arguments<'_>| {
                 if left == 0 {
                     return;
                 }
                 text.put(if left == MONITOR_ROWS { b" " } else { b"\r\n " });
                 let _ = core::fmt::write(&mut text, line);
                 left -= 1;
-            });
-            if !any {
-                text.put(b" No battery, temperature or fan");
+            };
+            if !sensor_lines(&readings, &mut put) {
+                put(format_args!("No battery, temperature or fan"));
+            }
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.speeds(&mut put);
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -9641,6 +9644,9 @@ pub mod desk {
                 let battery = Battery { full: Some(100), remaining: Some(self.1 as u32), flow: Flow::Charging, ..Battery::default() };
                 Readings { batteries: [Some(battery), None], adapter: Some(true), ..Readings::default() }
             }
+            fn speeds(&mut self, line: &mut dyn FnMut(core::fmt::Arguments<'_>)) {
+                line(format_args!("Speed by Intel SpeedStep, to 100%"));
+            }
             fn watching(&mut self) -> Option<u64> {
                 (self.1 == 4).then_some(5)
             }
@@ -9762,8 +9768,8 @@ pub mod desk {
             desk.monitor_key(BACKSPACE).unwrap();
             assert_eq!(page(&desk)[0], " Unknown PC");
             desk.monitor_key(RIGHT).unwrap();
-            let page: Vec<String> = (0..3).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
-            assert_eq!(page, [" Battery 1   4%, charging", " Charger     connected", ""]);
+            let page: Vec<String> = (0..4).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
+            assert_eq!(page, [" Battery 1   4%, charging", " Charger     connected", " Speed by Intel SpeedStep, to 100%", ""]);
             desk.tell_time(None).unwrap();
             let status = String::from_utf8_lossy(&desk.status().row_text(0)).to_string();
             assert!(status.contains("  battery 4% charging"), "{status}");

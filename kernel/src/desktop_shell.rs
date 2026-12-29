@@ -924,6 +924,9 @@ pub trait Processes {
     fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         0
     }
+    /// How the processors' speed is set, and what it is (ADR-0488), a line
+    /// each and in at most 33 columns.
+    fn speeds(&mut self, _line: &mut dyn FnMut(core::fmt::Arguments<'_>)) {}
     /// What the machine says of its power and temperature (ADR-0478).
     fn sensors(&mut self) -> Readings {
         Readings::default()
@@ -3120,7 +3123,11 @@ impl Shell {
             if let Some(rest) = copy[..n].strip_prefix(b"power")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
-                return power_command(trim(rest), facts, &procs.sensors(), reply);
+                power_command(trim(rest), facts, &procs.sensors(), reply);
+                if rest.is_empty() {
+                    procs.speeds(&mut |text| reply.line(text));
+                }
+                return;
             }
             if let Some(rest) = copy[..n].strip_prefix(b"access")
                 && rest.first().is_none_or(|&b| b == b' ')

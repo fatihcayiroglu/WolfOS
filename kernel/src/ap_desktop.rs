@@ -364,12 +364,16 @@ pub fn secondary(index: usize) {
     }
     // SAFETY: AP-only field, written before `online` publishes this AP.
     unsafe { *mailbox.per_tick.get() = per_tick };
+    let mut pace = crate::cpu_speed::Pace::start(cpu_of(slot));
     mailbox.online.store(true, Ordering::Release);
     let mut linger = 0;
     loop {
         mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
-            ORDERED => slice(mailbox),
+            ORDERED => {
+                pace.follow();
+                slice(mailbox);
+            }
             FLUSH => flush(mailbox, cpu_of(slot)),
             _ if linger > 0 => {
                 linger -= 1;
@@ -377,6 +381,7 @@ pub fn secondary(index: usize) {
                 continue;
             }
             _ => {
+                pace.follow();
                 mailbox.rest.sleep(|| matches!(mailbox.state.load(Ordering::SeqCst), ORDERED | FLUSH), halt);
                 continue;
             }
@@ -389,11 +394,8 @@ pub fn secondary(index: usize) {
 /// are off before and after: `sti` lets none in before the `hlt`, so one
 /// that came since the last look for work ends the halt at once.
 fn halt() {
-    // SAFETY: this AP's vectors return from CPL0 (`wake`, and the timer and
-    // the recall IPI for an interrupt that outlived its slice), on this
-    // stack, which has no red zone. The block may change memory, so the
-    // accesses around it stay where they are.
-    unsafe { asm!("sti", "hlt", "cli") };
+    crate::cpu_speed::sleep();
+    x86_64::instructions::interrupts::disable();
 }
 
 fn identity_ok(mailbox: &Mailbox) -> bool {

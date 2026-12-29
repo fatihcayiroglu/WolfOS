@@ -1117,6 +1117,10 @@ mod acpi_walk;
 #[cfg(wolfos_desktop)]
 mod acpi_sensors;
 #[cfg(wolfos_desktop)]
+mod cpu_speed;
+#[cfg(any(wolfos_desktop, feature = "exception-smoke"))]
+mod msr;
+#[cfg(wolfos_desktop)]
 mod device_watch;
 #[cfg(wolfos_desktop)]
 mod machine_profile;
@@ -1440,6 +1444,13 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_RING_PREP_TEST_FAILED");
         halt_forever();
     }
+    #[cfg(feature = "exception-smoke")]
+    if !msr::prove() {
+        serial::write_line("WOLFOS_MSR_REFUSAL_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "exception-smoke")]
+    serial::write_line("WOLFOS_MSR_REFUSAL_OK");
     #[cfg(feature = "exception-smoke")]
     interrupts::trigger_invalid_opcode();
 

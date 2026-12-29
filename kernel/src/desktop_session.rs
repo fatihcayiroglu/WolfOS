@@ -703,6 +703,20 @@ impl Processes for KernelProcs<'_, '_> {
             ));
         }
     }
+    fn speeds(&mut self, line: &mut dyn FnMut(core::fmt::Arguments<'_>)) {
+        let Some(told) = crate::cpu_speed::told() else { return };
+        if told.means.works() {
+            line(format_args!("{}, to {}%", told.means.text(), told.ceiling));
+        } else {
+            line(format_args!("{}", told.means.text()));
+        }
+        for (cpu, mhz) in told.mhz.into_iter().enumerate() {
+            if let Some(mhz) = mhz {
+                line(format_args!("  CPU {cpu:<2}    {mhz} MHz"));
+            }
+        }
+        line(format_args!("Idle        {}", if told.deep { "deep sleep" } else { "halted" }));
+    }
     fn sensors(&mut self) -> wolfos_model::power_sensors::Readings {
         crate::acpi_sensors::readings()
     }
@@ -1534,6 +1548,14 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) -> bool {
     // SAFETY: as in `used`, which is done with it.
     let policy = unsafe { &mut *(&raw mut POLICY) };
     let (profile, lid) = desk.power();
+    // Once a second is enough for the rest.
+    static mut STEPPED: u32 = 0;
+    // SAFETY: as above.
+    let last = unsafe { &mut *(&raw mut STEPPED) };
+    if *last != seconds() {
+        *last = seconds();
+        crate::cpu_speed::step(policy.ceiling(), profile);
+    }
     let step = policy.step(seconds(), profile, lid, &crate::acpi_sensors::readings(), busy);
     if let Some(light) = step.light {
         shown.set_light(desk, light);
@@ -1651,7 +1673,7 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
         // The CPU sleeps until an IRQ: input, or the clock, which also
         // wakes sleeping processes. With both ports stopped the desktop
         // stays shown.
-        x86_64::instructions::interrupts::enable_and_hlt();
+        crate::cpu_speed::sleep();
     }
 }
 
@@ -2191,6 +2213,7 @@ fn desktop(
     // What was there from the start is no news.
     #[cfg(protected_desktop)]
     while crate::device_watch::heard().is_some() {}
+    crate::cpu_speed::start();
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     loop {
         match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {

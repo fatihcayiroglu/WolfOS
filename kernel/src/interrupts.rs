@@ -782,7 +782,15 @@ extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
     }
 }
 
-extern "x86-interrupt" fn general_protection_fault(frame: InterruptStackFrame, code: u64) {
+extern "x86-interrupt" fn general_protection_fault(
+    #[cfg_attr(not(any(wolfos_desktop, feature = "exception-smoke")), expect(unused_mut, reason = "changed only where registers may be missing"))]
+    mut frame: InterruptStackFrame,
+    code: u64,
+) {
+    #[cfg(any(wolfos_desktop, feature = "exception-smoke"))]
+    if crate::msr::refused(&mut frame) {
+        return;
+    }
     #[cfg(wolfos_desktop)]
     crate::user_app::retire_on_user_fault(&frame, 13, code);
     serial::write_fmt(format_args!(
@@ -994,8 +1002,14 @@ extern "x86-interrupt" fn ap_invalid_opcode(frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn ap_general_protection_fault(
-    frame: InterruptStackFrame, code: u64
+    #[cfg_attr(not(wolfos_desktop), expect(unused_mut, reason = "changed only where registers may be missing"))]
+    mut frame: InterruptStackFrame,
+    code: u64,
 ) {
+    #[cfg(wolfos_desktop)]
+    if crate::msr::refused(&mut frame) {
+        return;
+    }
     ap_user_fault(&frame, 13, code);
     crate::halt_forever();
 }
