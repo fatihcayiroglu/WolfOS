@@ -15,7 +15,7 @@ machine. The firmware says it in several places, none of them reliable.
   type; then the power profile; then a battery together with a lid. The
   chassis type is overruled only where the other sources agree against it.
 - **Fallback**: with nothing known, or tables that are damaged, the machine is
-  treated as a desktop. No boot fails because of these tables.
+  called unknown and treated as a desktop. No boot fails because of these tables.
 - **Bounds**: checksums and every length are checked, at most 16 KiB are read,
   and pages Limine did not map are mapped read-only for the copy alone, never
   where the kernel has RAM.

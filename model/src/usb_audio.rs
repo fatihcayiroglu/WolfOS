@@ -512,8 +512,8 @@ impl Function {
 pub struct Pace { nominal: u32, now: u32, part: u32 }
 
 impl Pace {
-    pub fn new(per_ms: u8) -> Self {
-        let nominal = (48 << 16) / u32::from(per_ms.max(1));
+    pub const fn new(per_ms: u8) -> Self {
+        let nominal = (48 << 16) / if per_ms == 0 { 1 } else { per_ms as u32 };
         Self { nominal, now: nominal, part: 0 }
     }
 

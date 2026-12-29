@@ -110,6 +110,7 @@ fn state<R>(what: impl FnOnce(&mut Behind<WAITING, KEPT>, &mut dyn Drive) -> R) 
     if let Some(why) = state.queue.ended() && !state.said {
         state.said = true;
         serial::write_fmt(format_args!("WOLFOS_DISK_FAILED reason={why}\n"));
+        crate::device_watch::note(wolfos_model::usb_ledger::What::Disk, why);
     }
     Some(result)
 }

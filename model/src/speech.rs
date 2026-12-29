@@ -500,6 +500,11 @@ impl Speaker {
         self.begun
     }
 
+    /// About where in the text the voice is, inside a phrase too.
+    pub fn around(&self) -> usize {
+        self.begun + self.phrase.said_of(self.at - self.begun)
+    }
+
     /// Say no more, and keep nothing of it.
     pub fn stop(&mut self) {
         self.finish();
@@ -712,7 +717,13 @@ mod tests {
         while speaker.at() == 0 {
             assert!(speaker.frame(&mut [0; OUT_FRAME]));
         }
-        assert_eq!(speaker.at(), 12, "the second phrase");
+        assert_eq!((speaker.at(), speaker.around()), (12, 12), "the second phrase");
+        let mut around = vec![12];
+        while speaker.frame(&mut [0; OUT_FRAME]) {
+            around.push(speaker.around());
+        }
+        assert!(around.is_sorted() && around.iter().any(|at| (18..24).contains(at)) && around.last() == Some(&27), "{around:?}");
+        speaker.say("a long text");
         speaker.stop();
         assert!(speaker.take_cut());
         assert!(!speaker.speaking() && !speaker.frame(&mut [0; OUT_FRAME]));

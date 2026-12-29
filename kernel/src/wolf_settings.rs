@@ -295,7 +295,7 @@ pub struct Settings {
 
 impl Settings {
     pub const fn new() -> Self {
-        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, device: Decision { profile: Profile::Desktop, source: wolfos_model::device_profile::Source::Fallback } }
+        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback } }
     }
 
     pub const fn selected(&self) -> Row {

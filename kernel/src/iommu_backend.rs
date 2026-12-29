@@ -2,17 +2,17 @@
 //! translation-table preparation. No production path maps or accesses IOMMU
 //! registers, and no table is published.
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 use core::sync::atomic::{AtomicBool, AtomicU64};
 use core::sync::atomic::{Ordering, fence};
 use core::{marker::PhantomData, ptr::NonNull};
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 use crate::dma_protection::{DetachTarget, DmaPermissions as PolicyPermissions, InvalidationKind, InvalidationRequest, IommuFamily, PciDevice};
 #[cfg(any(test, vtd_driver_proof, feature = "qemu-iommu-smoke"))]
 use crate::dma_protection::DomainIdReleased;
 
 const PAGE_SIZE: u64 = 4096;
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 const ENTRY_PRESENT: u64 = 1;
@@ -25,41 +25,41 @@ const SL_PERMISSIONS: u64 = ENTRY_READ | ENTRY_WRITE;
 const VTD_MIN_REGISTER_WINDOW: u64 = 0x1000;
 const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
 const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTE_BYTES: usize = 32;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTES_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_DTE_BYTES;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_COMMAND_BYTES: usize = 16;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_COMMANDS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_COMMAND_BUFFER_LENGTH_SHIFT: u32 = 56;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE: u64 = 0x2 << 60;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_COMMAND_COMPLETION_WAIT: u64 = 0x1 << 60;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_COMMAND_INVALIDATE_IOMMU_PAGES: u64 = 0x3 << 60;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_INVALIDATE_SIZE: u64 = 1;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_INVALIDATE_PDE: u64 = 1 << 1;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_EVENT_BYTES: usize = 16;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_EVENTS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_EVENT_BYTES;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_EVENT_LOG_LENGTH_SHIFT: u32 = 56;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTE_VALID: u64 = 1;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTE_TRANSLATION_VALID: u64 = 1 << 1;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTE_MODE_4_LEVEL: u64 = 4 << 9;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTE_READ: u64 = 1 << 61;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTE_WRITE: u64 = 1 << 62;
 /// Device-table entry word 0 that blocks a device (ADR-0156): V=1 and
 /// TV=1 with paging mode 0 and IR=IW=0, so the IOMMU translates nothing
@@ -68,7 +68,7 @@ const AMDVI_DTE_WRITE: u64 = 1 << 62;
 /// 8.2.2 `amdvi_page_walk` (TV=1, mode 0: permissions from IR/IW only).
 /// V=0 is never used to detach: QEMU 8.2.2 `amdvi_do_translate` passes a
 /// V=0 device through untranslated with read and write allowed.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DTE_BLOCKED: u64 = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID;
 
 /// Word 2 (interrupt remapping) of a device-table entry this OS
@@ -76,7 +76,7 @@ const AMDVI_DTE_BLOCKED: u64 = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID;
 /// IV=1, IntCtl=remap, a 128-byte aligned table root inside
 /// `physical_width`, a length field of at most 9, every pass-through
 /// and reserved bit clear).
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn amdvi_interrupt_word_ok(word2: u64, physical_width: u8) -> bool {
     word2 == 0
         || crate::amdvi_ir::amdvi_dte_interrupt_readback(word2)
@@ -86,7 +86,7 @@ fn amdvi_interrupt_word_ok(word2: u64, physical_width: u8) -> bool {
 /// The four words are exactly the blocking entry: V|TV in word 0, no
 /// domain id, word 3 zero, and word 2 either zero or an interrupt
 /// table this OS wrote.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn amdvi_blocked_words(entry: &[u64], physical_width: u8) -> bool {
     entry.len() == 4
         && entry[0] == AMDVI_DTE_BLOCKED
@@ -99,7 +99,7 @@ fn amdvi_blocked_words(entry: &[u64], physical_width: u8) -> bool {
 /// mode 4, a table-page root inside `physical_width`, at least one of
 /// IR/IW and no other word-0 bit; a non-zero domain id alone in word 1;
 /// word 2 zero or an interrupt table this OS wrote; word 3 zero.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn amdvi_installed_translation_words(entry: &[u64], physical_width: u8) -> bool {
     let word0 = entry[0];
     let flags = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
@@ -129,46 +129,46 @@ pub const VTD_REG_CCMD: u64 = 0x0028;
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof, feature = "vtd-ir-smoke"))]
 pub const VTD_REG_FSTS: u64 = 0x0034;
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_REG_DEVICE_TABLE_BASE: u64 = 0x0000;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_REG_COMMAND_BUFFER_BASE: u64 = 0x0008;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_REG_EVENT_LOG_BASE: u64 = 0x0010;
 pub const AMDVI_REG_CONTROL: u64 = 0x0018;
 // 0x0020 and 0x0028 hold the exclusion range base and limit. A device
 // reaches that range untranslated, so WolfOS never programs it.
 pub const AMDVI_REG_EXTENDED_FEATURES: u64 = 0x0030;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_REG_COMMAND_BUFFER_HEAD: u64 = 0x2000;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_REG_COMMAND_BUFFER_TAIL: u64 = 0x2008;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_REG_EVENT_LOG_HEAD: u64 = 0x2010;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_REG_EVENT_LOG_TAIL: u64 = 0x2018;
 pub const AMDVI_REG_STATUS: u64 = 0x2020;
 /// Control register EventLogEn (AMD IOMMU specification 48882, 3.4.6).
 pub const AMDVI_CONTROL_EVENT_LOG_ENABLE: u64 = 1 << 2;
 /// Control register CmdBufEn (AMD IOMMU specification 48882, 3.4.6).
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
 /// The only CONTROL bits beyond IommuEn a runtime enable may set
 /// via `extra_control_bits`: command-buffer and event-log enable,
 /// each requiring its buffer published by the caller first.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_EXTRA_CONTROL_BITS_MASK: u64 =
     AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE;
 /// Status register EventOverflow; any lost event invalidates a proof.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_STATUS_EVENT_OVERFLOW: u64 = 1;
 /// Status register EventLogRun.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_STATUS_EVENT_LOG_RUNNING: u64 = 1 << 3;
 /// Status register CmdBufRun (AMD IOMMU specification 48882,
 /// STATUS register; same encoding the AMD-Vi QEMU smoke has
 /// poll-verified against QEMU hardware since its introduction).
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub const AMDVI_STATUS_COMMAND_BUFFER_RUNNING: u64 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,29 +177,29 @@ pub enum IommuError {
     InvalidPhysicalAddressWidth,
     InvalidRegisterVersion,
     UnsupportedGuestWidth,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     InvalidDevice,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     InvalidDomain,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     InvalidPage,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     InvalidPermissions,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     TableFull,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     EntryAlreadyPresent,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     MappingMismatch,
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, amdvi_unit))]
     InvalidEventRecord,
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, amdvi_unit))]
     InvalidEventTail,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     ForeignTable,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     CorruptTable,
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     DeviceMismatch,
     InvalidMmioMapping,
     RegisterOutOfRange,
@@ -208,39 +208,39 @@ pub enum IommuError {
     /// A runtime enable producer found the unit already enabled in
     /// its fresh before-snapshot (firmware or a prior OS write), so
     /// no OS transition can be claimed for it.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     UnitAlreadyEnabled,
     /// The bounded enable poll exhausted its budget without the
     /// hardware readback showing the unit enabled.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     EnableTimeout,
     /// Caller supplied a zero poll budget for a runtime enable.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     InvalidPollBudget,
     /// Caller asked a runtime enable to set CONTROL bits outside
     /// the allowlisted enable-class mask.
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, amdvi_unit))]
     InvalidControlBits,
     /// AMD-Vi base registers did not read back equal to the
     /// published words (at publish time or at enable re-check), or
     /// a bases token is stale for its owner/generation.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     BasesVerificationFailed,
     /// Another [`AmdViUnitOwner`] currently holds the unit (claims
     /// never wait), or an owner's global record no longer names it.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     UnitBusy,
     /// The unit's owner was dropped while published frames may
     /// still be visible to it; it can never be claimed again.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     UnitOwnershipPoisoned,
     /// A publication generation or owner epoch reached its limit;
     /// the counter is now terminal and never wraps.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     PublicationGenerationExhausted,
     /// Shutdown readbacks did not show the unit stopped with its
     /// original registers restored; frames must stay pinned.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     ShutdownNotVerified,
     /// ECAP does not report both queued invalidation and interrupt
     /// remapping, so no remapping table can be published.
@@ -566,7 +566,7 @@ pub struct IommuMmioWindow<'a> {
     virtual_base: NonNull<u8>,
     /// Read back only by the QEMU translation proofs' register identity
     /// checks; detection keeps the declared unit base itself.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     physical_base: u64,
     mapped_bytes: usize,
     _exclusive_mapping: PhantomData<&'a mut [u8]>,
@@ -601,14 +601,14 @@ impl<'a> IommuMmioWindow<'a> {
         }
         Ok(Self {
             virtual_base,
-            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+            #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
             physical_base,
             mapped_bytes,
             _exclusive_mapping: PhantomData,
         })
     }
 
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     pub const fn physical_base(&self) -> u64 {
         self.physical_base
     }
@@ -666,7 +666,7 @@ impl<'a> IommuMmioWindow<'a> {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof, feature = "vtd-ir-smoke"))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof, feature = "vtd-ir-smoke"))]
     pub fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
         let register = self.register_ptr::<u64>(offset)?;
         fence(Ordering::SeqCst);
@@ -924,7 +924,7 @@ pub fn count_amdvi_os_enabled(
 /// accessor to a declared unit's identity: an accessor over a
 /// different aperture must never enable — or be counted as — the
 /// declared unit.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub trait IommuUnitRegisters {
     fn register_base(&self) -> u64;
     #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
@@ -935,7 +935,7 @@ pub trait IommuUnitRegisters {
     fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError>;
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl IommuUnitRegisters for IommuMmioWindow<'_> {
     fn register_base(&self) -> u64 {
         self.physical_base()
@@ -964,7 +964,7 @@ impl IommuUnitRegisters for IommuMmioWindow<'_> {
 /// helpers receive `&mut &mut R`. This impl lets those call sites
 /// pass the iterated reference directly; identity and bound
 /// semantics are exactly the underlying accessor's.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl<R: IommuUnitRegisters + ?Sized> IommuUnitRegisters for &mut R {
     fn register_base(&self) -> u64 {
         (**self).register_base()
@@ -989,7 +989,7 @@ impl<R: IommuUnitRegisters + ?Sized> IommuUnitRegisters for &mut R {
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 fn check_unit_identity<R: IommuUnitRegisters>(
     regs: &R,
     unit: DeclaredUnit,
@@ -1019,7 +1019,7 @@ fn snapshot_vtd<R: IommuUnitRegisters>(
 /// other live bit from the same read sequence instead of
 /// re-reading racily, and publication checks can verify the
 /// engines are quiescent from that same sequence.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn snapshot_amdvi<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1054,7 +1054,7 @@ fn snapshot_amdvi<R: IommuUnitRegisters>(
 /// calls this before writing bases and again after the write
 /// readbacks, so a unit that starts translating or running an
 /// engine mid-publish fails closed instead of minting a token.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn amdvi_require_publish_quiescent<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1107,7 +1107,7 @@ fn poll_vtd_enabled<R: IommuUnitRegisters>(
     Err(IommuError::EnableTimeout)
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn poll_amdvi_enabled<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1220,7 +1220,7 @@ fn enable_amdvi_unit_os<R: IommuUnitRegisters>(
 /// all of those operations require `&mut AmdViUnitOwner`, the
 /// owner is unique per unit (see [`claim_amdvi_unit`]), and the
 /// gated callers hold that exclusive borrow across this call.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1264,7 +1264,7 @@ fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
 /// marks an unclaimed slot (validated register bases are never
 /// zero). AMD-Vi and VT-d keep separate tables, so a token of one
 /// family can never be checked against the other's state.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 struct UnitOwnershipTable {
     bases: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
     /// Publication generation per slot. Monotonic and never wraps:
@@ -1292,7 +1292,7 @@ struct UnitOwnershipTable {
     ir_generations: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl UnitOwnershipTable {
     const fn new() -> Self {
         Self {
@@ -1450,7 +1450,7 @@ impl UnitOwnershipTable {
     }
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 static AMDVI_OWNERSHIP: UnitOwnershipTable = UnitOwnershipTable::new();
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 static VTD_OWNERSHIP: UnitOwnershipTable = UnitOwnershipTable::new();
@@ -1458,7 +1458,7 @@ static VTD_OWNERSHIP: UnitOwnershipTable = UnitOwnershipTable::new();
 /// Highest generation or owner epoch that may be minted.
 /// `u64::MAX` is reserved as the terminal value: once a counter
 /// reaches it, no token for that unit can ever be valid again.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 const OWNERSHIP_COUNTER_LIMIT: u64 = u64::MAX - 1;
 
 /// Mint the next value of a monotonic counter without wrapping.
@@ -1468,7 +1468,7 @@ const OWNERSHIP_COUNTER_LIMIT: u64 = u64::MAX - 1;
 /// token at the limit dies too). The counter therefore never
 /// returns to a value it has left: a token can match only while
 /// the counter still holds exactly the value it was minted at.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 fn mint_ownership_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
     let mut current = counter.load(Ordering::SeqCst);
     loop {
@@ -1490,7 +1490,7 @@ fn mint_ownership_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
 
 /// Advance a monotonic counter by one, saturating at the terminal
 /// `u64::MAX` (never wrapping back to a previously minted value).
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 fn advance_ownership_counter(counter: &AtomicU64) {
     let mut current = counter.load(Ordering::SeqCst);
     while current != u64::MAX {
@@ -1526,7 +1526,7 @@ fn advance_ownership_counter(counter: &AtomicU64) {
 /// retained by the caller, and the unit can never be claimed (and
 /// so never re-published or re-enabled) again.
 #[derive(Debug)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViUnitOwner {
     slot: usize,
     register_base: u64,
@@ -1535,7 +1535,7 @@ pub struct AmdViUnitOwner {
     bases_may_be_live: bool,
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl AmdViUnitOwner {
     /// Register base of the owned unit.
     pub const fn register_base(&self) -> u64 {
@@ -1550,7 +1550,7 @@ impl AmdViUnitOwner {
     }
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl Drop for AmdViUnitOwner {
     fn drop(&mut self) {
         AMDVI_OWNERSHIP.release(self.slot, self.bases_may_be_live);
@@ -1566,7 +1566,7 @@ impl Drop for AmdViUnitOwner {
 /// publication generation, so no token minted before the claim
 /// is ever valid under the new owner. Performs no register
 /// access.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn claim_amdvi_unit(unit: DeclaredUnit) -> Result<AmdViUnitOwner, IommuError> {
     let (slot, epoch) = AMDVI_OWNERSHIP.claim(unit.register_base)?;
     Ok(AmdViUnitOwner {
@@ -1580,7 +1580,7 @@ pub fn claim_amdvi_unit(unit: DeclaredUnit) -> Result<AmdViUnitOwner, IommuError
 
 /// The owner must name this exact declared unit and accessor.
 /// Zero register accesses.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn amdvi_owner_binds<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     regs: &R,
@@ -1598,7 +1598,7 @@ fn amdvi_owner_binds<R: IommuUnitRegisters>(
 /// Defensive check that the global ownership record still names
 /// this owner (it always does while the owner exists; a mismatch
 /// means the state was corrupted and refuses fail-closed).
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn amdvi_owner_is_live(owner: &AmdViUnitOwner) -> Result<(), IommuError> {
     if !AMDVI_OWNERSHIP.owner_is_live(owner.slot, owner.register_base, owner.epoch) {
         return Err(IommuError::UnitBusy);
@@ -1608,7 +1608,7 @@ fn amdvi_owner_is_live(owner: &AmdViUnitOwner) -> Result<(), IommuError> {
 
 /// The token must have been minted for this owner's unit, under
 /// this owner's epoch, at the unit's current generation.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 fn amdvi_token_binds(
     owner: &AmdViUnitOwner,
     token: &AmdViBasesVerified,
@@ -1632,7 +1632,7 @@ fn amdvi_token_binds(
 /// in-flight publish or gated enable for the same unit: when this
 /// returns, no enable using an earlier token is running or can
 /// start. Idempotent. Performs no register access.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn revoke_amdvi_bases_verified(owner: &mut AmdViUnitOwner) {
     AMDVI_OWNERSHIP.advance_generation(owner.slot);
 }
@@ -1650,7 +1650,7 @@ pub fn revoke_amdvi_bases_verified(owner: &mut AmdViUnitOwner) {
 /// writes on any mismatch). A token alone is not a proof of
 /// hardware isolation: it attests base publication only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViBasesVerified {
     register_base: u64,
     segment: u16,
@@ -1681,7 +1681,7 @@ pub struct AmdViBasesVerified {
 /// generation refuses with `PublicationGenerationExhausted`
 /// before any base write and leaves the unit permanently
 /// unpublishable.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
     owner: &mut AmdViUnitOwner,
     regs: &mut R,
@@ -1733,7 +1733,7 @@ pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
 /// Because the owner is borrowed exclusively for the whole call,
 /// no publish or revoke for the unit can run between those checks
 /// and the write.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn enable_amdvi_unit_os_after_bases_verified<R: IommuUnitRegisters>(
     owner: &mut AmdViUnitOwner,
     regs: &mut R,
@@ -1768,7 +1768,7 @@ pub fn enable_amdvi_unit_os_after_bases_verified<R: IommuUnitRegisters>(
 /// Register values a verified AMD-Vi shutdown must read back.
 /// `control` must have IommuEn and every enable-class bit clear.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViShutdownTarget {
     pub control: u64,
     pub device_table_base: u64,
@@ -1782,14 +1782,14 @@ pub struct AmdViShutdownTarget {
 /// constructor is [`verify_amdvi_unit_shutdown`]; callers release
 /// pinned table/ring frames only on this proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViShutdownVerified {
     register_base: u64,
     segment: u16,
     owner_epoch: u64,
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl AmdViShutdownVerified {
     /// Register base of the unit whose shutdown was verified.
     pub const fn register_base(self) -> u64 {
@@ -1808,7 +1808,7 @@ impl AmdViShutdownVerified {
 /// stops recording live frames (so its drop no longer poisons the
 /// unit), and the sealed proof is returned. On failure nothing is
 /// changed: frames must stay pinned.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn verify_amdvi_unit_shutdown<R: IommuUnitRegisters>(
     owner: &mut AmdViUnitOwner,
     regs: &mut R,
@@ -2011,13 +2011,13 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
 mod vtd_ir_runtime;
 // The kernel smokes reach the runtime through these re-exports; the host
 // checks use the module itself.
-#[cfg(any(feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", vtd_driver_proof)))]
 pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
 #[cfg(feature = "qemu-iommu-smoke")]
 pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte};
-#[cfg(any(feature = "qemu-iommu-smoke", protected_desktop))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", protected_desktop)))]
 pub use vtd_ir_runtime::attach_vtd_domain_queued;
-#[cfg(any(feature = "qemu-iommu-smoke", vtd_driver_proof))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", vtd_driver_proof)))]
 pub use vtd_ir_runtime::VTD_IR_TABLE_ENTRIES;
 #[cfg(test)]
 pub use vtd_ir_runtime::OsRemappedInterrupts;
@@ -2173,7 +2173,7 @@ pub enum VtdContextCacheGranularity {
 /// constructor is [`flush_vtd_domain_iotlb`].
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub struct VtdDomainIotlbFlushed {
     request: InvalidationRequest,
@@ -2435,7 +2435,7 @@ fn vtd_domain_iotlb_issue<R: IommuUnitRegisters>(
 /// accepts it, for exactly the retirement it names.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub struct VtdDomainDetached {
     target: DetachTarget,
@@ -2498,7 +2498,7 @@ impl VtdDomainDetached {
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 fn function_of(device: PciDevice) -> PciFunction {
     PciFunction {
         segment: device.segment,
@@ -3544,7 +3544,7 @@ impl AmdViCapabilities {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub struct PciFunction {
     pub segment: u16,
     pub bus: u8,
@@ -3555,7 +3555,7 @@ pub struct PciFunction {
 /// One ordinary, non-PASID AMD-Vi memory fault from a single event record.
 /// The event log's IOMMU supplies the segment, which is outside the record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit))]
 pub struct AmdViDmaFault {
     pub requester: PciFunction,
     pub domain_id: u16,
@@ -3565,9 +3565,9 @@ pub struct AmdViDmaFault {
     pub permission_denied: Option<bool>,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit))]
 impl AmdViDmaFault {
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, amdvi_unit))]
     pub fn from_event(segment: u16, bytes: &[u8; 16]) -> Result<Self, IommuError> {
         // AMD IOMMU specification 48882, section 2.5.3, figure 56.
         const IO_PAGE_FAULT: u32 = 2;
@@ -3625,7 +3625,7 @@ impl AmdViDmaFault {
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl PciFunction {
     fn validate(self) -> Result<(), IommuError> {
         if self.device >= 32 || self.function >= 8 {
@@ -3640,19 +3640,19 @@ impl PciFunction {
 /// the frame behind it with `frames_identified` and a
 /// [`TableFrameOracle`] (ADR-0169). Pinning stays the caller's.
 #[repr(C, align(4096))]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub struct IommuTablePage {
     entries: [u64; 512],
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl IommuTablePage {
     pub const fn zeroed() -> Self {
         Self { entries: [0; 512] }
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl Default for IommuTablePage {
     fn default() -> Self {
         Self::zeroed()
@@ -3671,7 +3671,7 @@ impl Default for IommuTablePage {
 /// currently hold as allocated, so a second release of one frame fails.
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 pub unsafe trait TablePageSource {
-    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
     fn allocate(&mut self) -> Option<(NonNull<IommuTablePage>, u64)>;
     fn release(&mut self, physical: u64) -> bool;
 }
@@ -3819,7 +3819,7 @@ impl<'s, const N: usize> PinnedPages<'s, N> {
 /// covered entry at V=0 either (`clear_dte_entry` writes V|TV).
 /// Interrupt routing counts over a whole device table (ADR-0179).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViInterruptAudit {
     /// Entries on the shared all-invalid table.
     pub blocking: usize,
@@ -3829,7 +3829,7 @@ pub struct AmdViInterruptAudit {
     pub untranslated: usize,
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViDeviceTable<'a> {
     pages: &'a mut [IommuTablePage],
     physical_pages: &'a [u64],
@@ -3837,7 +3837,7 @@ pub struct AmdViDeviceTable<'a> {
     physical_width: u8,
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl<'a> AmdViDeviceTable<'a> {
     pub fn new(
         pages: &'a mut [IommuTablePage],
@@ -4082,6 +4082,7 @@ impl<'a> AmdViDeviceTable<'a> {
     /// The device-table cache and any interrupt-table cache still hold
     /// the old state until INVALIDATE_DEVTAB_ENTRY and
     /// INVALIDATE_INTERRUPT_TABLE complete.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub fn set_interrupt_table(
         &mut self,
         device: PciFunction,
@@ -4133,6 +4134,7 @@ impl<'a> AmdViDeviceTable<'a> {
     /// IV=0 forwards the device's MSIs untranslated again (QEMU 8.2.2
     /// `amdvi_int_remap_msi`), so callers do this only while tearing the
     /// unit down, never to block a device.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub fn clear_interrupt_table(&mut self, device: PciFunction, table: u64) -> Result<(), IommuError> {
         let Some((current, _)) = self.interrupt_table(device) else {
             return Err(IommuError::MappingMismatch);
@@ -4209,6 +4211,7 @@ impl<'a> AmdViDeviceTable<'a> {
     /// The device-table and interrupt-table caches hold the old state
     /// until INVALIDATE_DEVTAB_ENTRY and INVALIDATE_INTERRUPT_TABLE
     /// complete.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub fn replace_interrupt_table(
         &mut self,
         device: PciFunction,
@@ -4266,6 +4269,7 @@ impl<'a> AmdViDeviceTable<'a> {
 
     /// Whether `device` is exempt from the blocking table: its entry is
     /// one this OS wrote and word 2 is zero.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub fn interrupts_untranslated(&self, device: PciFunction) -> bool {
         if device.validate().is_err() || device.segment != self.segment {
             return false;
@@ -4298,12 +4302,12 @@ impl<'a> AmdViDeviceTable<'a> {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 struct AmdViCommand {
     words: [u64; 2],
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl AmdViCommand {
     const fn zeroed() -> Self {
         Self { words: [0; 2] }
@@ -4312,12 +4316,12 @@ impl AmdViCommand {
 
 /// One page of 16-byte AMD-Vi command descriptors.
 #[repr(C, align(4096))]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViCommandPage {
     entries: [AmdViCommand; AMDVI_COMMANDS_PER_PAGE],
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl AmdViCommandPage {
     #[cfg(test)]
     pub const fn zeroed() -> Self {
@@ -4330,7 +4334,7 @@ impl AmdViCommandPage {
 /// Bounded producer for an AMD-Vi command ring. Construct only for memory
 /// owned by this ring while it is not active. The caller must read the real
 /// hardware head, submit the returned tail, and separately verify completion.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViCommandBuffer<'a> {
     page: &'a mut AmdViCommandPage,
     physical_address: u64,
@@ -4339,7 +4343,7 @@ pub struct AmdViCommandBuffer<'a> {
     tail: u16,
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl<'a> AmdViCommandBuffer<'a> {
     pub fn new(
         page: &'a mut AmdViCommandPage,
@@ -4400,6 +4404,7 @@ impl<'a> AmdViCommandBuffer<'a> {
     /// changed IRTE or DTE word 2 takes effect. Encoding from
     /// `amdvi_cmd_invalidate_interrupt_table` (ADR-0174). Must be
     /// followed by a completion wait before the change is relied on.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub fn invalidate_interrupt_table(
         &mut self,
         device: PciFunction,
@@ -4461,6 +4466,12 @@ impl<'a> AmdViCommandBuffer<'a> {
         )
     }
 
+    /// COMPLETION_WAIT storing `completion_data` at `completion_address` once
+    /// every earlier command is done. It is never the ring's last command:
+    /// one that stores nothing goes there first, so that a caller waiting for
+    /// the head never waits for it to wrap to zero just then. QEMU 8.2.2
+    /// publishes the head before it wraps it and would show the ring's size
+    /// until the next command (ADR-0475).
     pub fn completion_wait(
         &mut self,
         completion_address: u64,
@@ -4476,6 +4487,9 @@ impl<'a> AmdViCommandBuffer<'a> {
             return Err(IommuError::InvalidPage);
         }
         let address_field = (completion_address >> 3) << 3;
+        if usize::from(self.tail) == MMIO_PAGE_SIZE - AMDVI_COMMAND_BYTES {
+            self.push([AMDVI_COMMAND_COMPLETION_WAIT, 0], hardware_head)?;
+        }
         self.push(
             [
                 AMDVI_COMMAND_COMPLETION_WAIT | address_field | 1,
@@ -4509,15 +4523,15 @@ impl<'a> AmdViCommandBuffer<'a> {
 /// Memory word an AMD-Vi COMPLETION_WAIT stores into. The IOMMU writes
 /// it, so it is interior-mutable and read only with volatile loads.
 #[repr(C, align(8))]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViCompletionWord(core::cell::UnsafeCell<u64>);
 
 // SAFETY: the word is only accessed with volatile loads and stores; the
 // producer that arms it is serialized by the exclusive unit owner.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 unsafe impl Sync for AmdViCompletionWord {}
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl AmdViCompletionWord {
     #[cfg(test)]
     pub const fn new() -> Self {
@@ -4542,7 +4556,7 @@ impl AmdViCompletionWord {
 }
 
 /// Value the domain invalidation's completion wait stores ("WOLFINVD").
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DOMAIN_INVALIDATION_MARKER: u64 = 0x5752_4f4c_4649_4e56;
 
 /// Sealed proof that this OS issued INVALIDATE_IOMMU_PAGES for every
@@ -4558,7 +4572,7 @@ const AMDVI_DOMAIN_INVALIDATION_MARKER: u64 = 0x5752_4f4c_4649_4e56;
 /// production constructor is [`invalidate_amdvi_domain`] (ADR-0152).
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub struct AmdViDomainInvalidated {
     request: InvalidationRequest,
     register_base: u64,
@@ -4566,7 +4580,7 @@ pub struct AmdViDomainInvalidated {
     generation: u64,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl AmdViDomainInvalidated {
     pub const fn request(&self) -> InvalidationRequest {
         self.request
@@ -4608,7 +4622,7 @@ impl AmdViDomainInvalidated {
 /// wait (a wrong address times out). Command encodings are the existing
 /// [`AmdViCommandBuffer`] ones, which the QEMU smoke already exercises.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
@@ -4714,8 +4728,11 @@ pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
 }
 
 /// Value the detach's completion wait stores ("WOLFDETA").
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_DOMAIN_DETACH_MARKER: u64 = 0x5752_4f4c_4644_4554;
+/// Value the attach's completion wait stores.
+#[cfg(any(test, protected_desktop))]
+const AMDVI_DOMAIN_ATTACH_MARKER: u64 = 0x5752_4f4c_4641_5454;
 
 /// Sealed proof that this OS detached one retired domain's device on the
 /// AMD-Vi unit it owns (ADR-0156): the device-table entry that routed
@@ -4727,7 +4744,7 @@ const AMDVI_DOMAIN_DETACH_MARKER: u64 = 0x5752_4f4c_4644_4554;
 /// `Copy`; the only production constructor is [`detach_amdvi_domain`].
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub struct AmdViDomainDetached {
     target: DetachTarget,
     register_base: u64,
@@ -4735,7 +4752,7 @@ pub struct AmdViDomainDetached {
     generation: u64,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl AmdViDomainDetached {
     pub const fn target(&self) -> DetachTarget {
         self.target
@@ -4752,6 +4769,216 @@ impl AmdViDomainDetached {
     }
 }
 
+/// The owned AMD-Vi unit translates with exactly the bases `bases`
+/// attests, `ring` and `device_table` are those, and the command ring is
+/// running and idle. Register reads only.
+#[cfg(any(test, amdvi_unit))]
+fn amdvi_tables_are_live<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    regs: &mut R,
+    ring: &AmdViCommandBuffer<'_>,
+    device_table: &AmdViDeviceTable<'_>,
+) -> Result<(), IommuError> {
+    amdvi_token_binds(owner, bases)?;
+    if ring.register_value() != bases.command_buffer_base || ring.segment != owner.segment {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE)? != bases.device_table_base
+        || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE)? != bases.command_buffer_base
+        || regs.read64(AMDVI_REG_EVENT_LOG_BASE)? != bases.event_log_base
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if device_table.register_value() != bases.device_table_base
+        || device_table.segment != owner.segment
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, amdvi_unit))]
+fn amdvi_ring_is_idle<R: IommuUnitRegisters>(
+    regs: &mut R,
+    ring: &AmdViCommandBuffer<'_>,
+    completion_phys: u64,
+) -> Result<(), IommuError> {
+    let control = regs.read64(AMDVI_REG_CONTROL)?;
+    let status = regs.read64(AMDVI_REG_STATUS)?;
+    if control == u64::MAX || status == u64::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    let running = AMDVI_CONTROL_IOMMU_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
+    if control & running != running || status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING == 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let head = regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)?;
+    let tail = regs.read64(AMDVI_REG_COMMAND_BUFFER_TAIL)?;
+    if head != tail || tail != u64::from(ring.tail()) {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if completion_phys == 0
+        || completion_phys & 7 != 0
+        || completion_phys >> ring.physical_width != 0
+    {
+        return Err(IommuError::InvalidPage);
+    }
+    Ok(())
+}
+
+/// Append a COMPLETION_WAIT storing `marker` to what `ring` holds since the
+/// unit's `head`, ring the doorbell and wait until the unit stored it.
+#[allow(clippy::too_many_arguments)]
+#[cfg(any(test, amdvi_unit))]
+fn amdvi_run_commands<R: IommuUnitRegisters>(
+    regs: &mut R,
+    ring: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    head: u16,
+    marker: u64,
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    completion.store(0);
+    let new_tail = ring.completion_wait(completion_phys, marker, head)?;
+    fence(Ordering::SeqCst);
+    regs.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(new_tail))?;
+    for _ in 0..max_polls {
+        if regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)? == u64::from(new_tail)
+            && completion.load() == marker
+        {
+            fence(Ordering::SeqCst);
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(IommuError::EnableTimeout)
+}
+
+/// INVALIDATE_DEVTAB_ENTRY for `device`, INVALIDATE_IOMMU_PAGES for every
+/// page of `domain_id`, then a COMPLETION_WAIT storing `marker`, waited for.
+#[allow(clippy::too_many_arguments)]
+#[cfg(any(test, amdvi_unit))]
+fn amdvi_flush_entry_and_domain<R: IommuUnitRegisters>(
+    regs: &mut R,
+    ring: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    device: PciFunction,
+    domain_id: u16,
+    marker: u64,
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    let head = ring.tail();
+    ring.invalidate_device_table_entry(device, head)?;
+    ring.invalidate_iommu_domain(domain_id, head)?;
+    amdvi_run_commands(regs, ring, completion, completion_phys, head, marker, max_polls)
+}
+
+/// Have the owned, translating AMD-Vi unit drop what it may still hold of
+/// every device id its table covers, from before that table was this one
+/// (ADR-0475). Returns how many ids there are.
+#[allow(clippy::too_many_arguments)]
+#[cfg(any(test, protected_desktop))]
+pub fn forget_amdvi_devices<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    regs: &mut R,
+    ring: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    device_table: &AmdViDeviceTable<'_>,
+    max_polls: usize,
+) -> Result<usize, IommuError> {
+    /// A quarter of the ring, so that a batch always fits.
+    const AT_ONCE: usize = 64;
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    amdvi_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    amdvi_tables_are_live(owner, bases, regs, ring, device_table)?;
+    let covered = device_table.covered_device_ids();
+    for first in (0..covered).step_by(AT_ONCE) {
+        amdvi_ring_is_idle(regs, ring, completion_phys)?;
+        let head = ring.tail();
+        for id in first..covered.min(first + AT_ONCE) {
+            let device = PciFunction {
+                segment: owner.segment,
+                bus: (id >> 8) as u8,
+                device: (id >> 3) as u8 & 0x1f,
+                function: id as u8 & 7,
+            };
+            ring.invalidate_device_table_entry(device, head)?;
+        }
+        // Each batch has a marker of its own, never the zero stored first.
+        amdvi_run_commands(regs, ring, completion, completion_phys, head, first as u64 + 1, max_polls)?;
+    }
+    Ok(covered)
+}
+
+/// Route a blocked device to `target`'s domain id and to its page tables at
+/// `root_address` on the owned, translating AMD-Vi unit (ADR-0475), and wait
+/// until the unit has dropped what it cached of the device and of the id.
+///
+/// Refuses, without writing anything, everything [`detach_amdvi_domain`]
+/// refuses, a device whose entry is not the blocking one, and a device whose
+/// interrupts are not blocked or remapped by a table of this OS. The entry
+/// allows both directions; each leaf narrows them. A refusal after the entry
+/// was written puts the blocking entry back; the unit may then hold the
+/// other until the caller has shut it down.
+#[allow(clippy::too_many_arguments)]
+#[cfg(any(test, protected_desktop))]
+pub fn attach_amdvi_domain<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    regs: &mut R,
+    ring: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    device_table: &mut AmdViDeviceTable<'_>,
+    target: DetachTarget,
+    root_address: u64,
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if target.family() != IommuFamily::AmdVi {
+        return Err(IommuError::ForeignTable);
+    }
+    amdvi_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base || target.unit_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    amdvi_tables_are_live(owner, bases, regs, ring, device_table)?;
+    let device = function_of(target.device());
+    if !device_table.is_blocked(device) {
+        return Err(IommuError::EntryAlreadyPresent);
+    }
+    if device_table.interrupt_table(device).is_none() {
+        return Err(IommuError::MappingMismatch);
+    }
+    amdvi_ring_is_idle(regs, ring, completion_phys)?;
+    let domain_id = target.domain_id();
+    let both = DmaPermissions { device_read: true, device_write: true };
+    device_table.install_translation(device, domain_id, root_address, both)?;
+    let flushed = if device_table.contains_translation(device, domain_id, root_address, both) {
+        amdvi_flush_entry_and_domain(
+            regs, ring, completion, completion_phys, device, domain_id, AMDVI_DOMAIN_ATTACH_MARKER, max_polls,
+        )
+    } else {
+        Err(IommuError::CorruptTable)
+    };
+    if flushed.is_err() {
+        device_table.block_translation(device, domain_id, root_address)?;
+    }
+    flushed
+}
+
 /// Detach a retired domain's device from its id on the owned AMD-Vi unit
 /// and return sealed evidence (ADR-0156).
 ///
@@ -4764,7 +4991,7 @@ impl AmdViDomainDetached {
 /// refusal after the entry was written leaves the device blocked and
 /// returns no evidence, so the id stays leased.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn detach_amdvi_domain<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
@@ -4791,70 +5018,19 @@ pub fn detach_amdvi_domain<R: IommuUnitRegisters>(
     if domain_id == 0 {
         return Err(IommuError::InvalidDomain);
     }
-    amdvi_token_binds(owner, bases)?;
-    if ring.register_value() != bases.command_buffer_base || ring.segment != owner.segment {
-        return Err(IommuError::BasesVerificationFailed);
-    }
-    if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE)? != bases.device_table_base
-        || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE)? != bases.command_buffer_base
-        || regs.read64(AMDVI_REG_EVENT_LOG_BASE)? != bases.event_log_base
-    {
-        return Err(IommuError::BasesVerificationFailed);
-    }
-    if device_table.register_value() != bases.device_table_base
-        || device_table.segment != owner.segment
-    {
-        return Err(IommuError::BasesVerificationFailed);
-    }
+    amdvi_tables_are_live(owner, bases, regs, ring, device_table)?;
     let device = function_of(target.device());
     if !device_table.routes(device, domain_id, root_address) {
         return Err(IommuError::MappingMismatch);
     }
-    let control = regs.read64(AMDVI_REG_CONTROL)?;
-    let status = regs.read64(AMDVI_REG_STATUS)?;
-    if control == u64::MAX || status == u64::MAX {
-        return Err(IommuError::UnresponsiveRegisters);
-    }
-    let running = AMDVI_CONTROL_IOMMU_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
-    if control & running != running || status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING == 0 {
-        return Err(IommuError::DeviceMismatch);
-    }
-    let head = regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)?;
-    let tail = regs.read64(AMDVI_REG_COMMAND_BUFFER_TAIL)?;
-    if head != tail || tail != u64::from(ring.tail()) {
-        return Err(IommuError::DeviceMismatch);
-    }
-    if completion_phys == 0
-        || completion_phys & 7 != 0
-        || completion_phys >> ring.physical_width != 0
-    {
-        return Err(IommuError::InvalidPage);
-    }
+    amdvi_ring_is_idle(regs, ring, completion_phys)?;
     device_table.block_translation(device, domain_id, root_address)?;
     if !device_table.is_blocked(device) {
         return Err(IommuError::CorruptTable);
     }
-    let head = ring.tail();
-    completion.store(0);
-    ring.invalidate_device_table_entry(device, head)?;
-    ring.invalidate_iommu_domain(domain_id, head)?;
-    let new_tail = ring.completion_wait(completion_phys, AMDVI_DOMAIN_DETACH_MARKER, head)?;
-    fence(Ordering::SeqCst);
-    regs.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(new_tail))?;
-    let mut done = false;
-    for _ in 0..max_polls {
-        if regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)? == u64::from(new_tail)
-            && completion.load() == AMDVI_DOMAIN_DETACH_MARKER
-        {
-            done = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !done {
-        return Err(IommuError::EnableTimeout);
-    }
-    fence(Ordering::SeqCst);
+    amdvi_flush_entry_and_domain(
+        regs, ring, completion, completion_phys, device, domain_id, AMDVI_DOMAIN_DETACH_MARKER, max_polls,
+    )?;
     Ok(AmdViDomainDetached {
         target,
         register_base: owner.register_base,
@@ -4865,12 +5041,12 @@ pub fn detach_amdvi_domain<R: IommuUnitRegisters>(
 
 /// One page of 16-byte AMD-Vi event-log records written by the IOMMU.
 #[repr(C, align(4096))]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViEventPage {
     entries: [[u8; AMDVI_EVENT_BYTES]; AMDVI_EVENTS_PER_PAGE],
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl AmdViEventPage {
     #[cfg(test)]
     pub const fn zeroed() -> Self {
@@ -4882,7 +5058,7 @@ impl AmdViEventPage {
 
 /// One record drained from the AMD-Vi event log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub enum AmdViEvent {
     /// An ordinary I/O page fault that the decoder fully understands.
     DmaFault(AmdViDmaFault),
@@ -4900,7 +5076,7 @@ pub enum AmdViEvent {
 /// may write it by DMA; every access goes through a raw pointer. An overflow
 /// in the status register means records were lost and no proof may rely on
 /// what remains.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViEventLog<'a> {
     page: NonNull<AmdViEventPage>,
     physical_address: u64,
@@ -4909,7 +5085,7 @@ pub struct AmdViEventLog<'a> {
     _page: PhantomData<&'a mut AmdViEventPage>,
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 impl<'a> AmdViEventLog<'a> {
     pub fn new(
         page: &'a mut AmdViEventPage,
@@ -5029,21 +5205,21 @@ impl<'a> AmdViEventLog<'a> {
 /// DMA fault only in this form, never as a caller's bare report.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit))]
 pub struct AmdViLoggedFault {
     fault: AmdViDmaFault,
     register_base: u64,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit))]
 impl AmdViLoggedFault {
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, amdvi_unit))]
     pub const fn fault(&self) -> AmdViDmaFault {
         self.fault
     }
 
     /// Register base of the unit whose event log held the record.
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, amdvi_unit))]
     pub const fn register_base(&self) -> u64 {
         self.register_base
     }
@@ -5057,7 +5233,7 @@ impl AmdViLoggedFault {
 
 /// What one [`drain_amdvi_dma_faults`] call consumed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub struct AmdViFaultDrain {
     /// Ordinary DMA faults handed to the sink.
     pub faults: usize,
@@ -5080,7 +5256,7 @@ pub struct AmdViFaultDrain {
 /// the live event-log base register both equal the token's). Reads
 /// STATUS and the event-log tail, consumes records, then writes the new
 /// head back. Does not clear the overflow bit.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 pub fn drain_amdvi_dma_faults<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
@@ -5186,7 +5362,7 @@ pub enum LoggedDmaFault {
     Vtd(VtdLoggedFault),
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit))]
 #[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl LoggedDmaFault {
     pub const fn family(&self) -> IommuFamily {
@@ -5220,7 +5396,7 @@ impl LoggedDmaFault {
 }
 
 #[cfg(any(test, feature = "qemu-iommu-smoke"))]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit))]
 impl From<AmdViLoggedFault> for LoggedDmaFault {
     fn from(fault: AmdViLoggedFault) -> Self {
         Self::AmdVi(fault)
@@ -5392,7 +5568,7 @@ fn frame_identified(
     oracle.backs(page as *const IommuTablePage as u64, physical)
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 fn validate_table_page(address: u64, width: u8) -> Result<(), IommuError> {
     if !(32..=52).contains(&width) {
         return Err(IommuError::InvalidPhysicalAddressWidth);
@@ -5621,7 +5797,7 @@ impl<'a> VtdContextTable<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub struct DmaPermissions {
     pub device_read: bool,
     pub device_write: bool,
@@ -5629,27 +5805,27 @@ pub struct DmaPermissions {
 
 /// Hardware encoding of a four-level DMA page-table hierarchy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub enum DmaTableFormat {
     /// Intel VT-d second-level tables: bit 0 read, bit 1 write.
     #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
     VtdSecondLevel,
     /// AMD-Vi I/O page tables for DTE mode 4 (48-bit IOVA): bit 0 present,
     /// bits 11:9 next level, bit 61 IR, bit 62 IW (spec 48882, 2.2.3).
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, amdvi_unit))]
     AmdViMode4,
 }
 
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_PTE_PRESENT: u64 = 1;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_PTE_NEXT_LEVEL_SHIFT: u32 = 9;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_PTE_READ: u64 = 1 << 61;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, amdvi_unit))]
 const AMDVI_PTE_WRITE: u64 = 1 << 62;
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl DmaTableFormat {
     /// Directory entry in the table at `depth` (0 = root) pointing at the
     /// next table. AMD-Vi ANDs permissions along the walk, so directories
@@ -5660,7 +5836,7 @@ impl DmaTableFormat {
         match self {
             #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::VtdSecondLevel => address | SL_PERMISSIONS,
-            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+            #[cfg(any(test, amdvi_unit))]
             Self::AmdViMode4 => {
                 address
                     | AMDVI_PTE_PRESENT
@@ -5675,7 +5851,7 @@ impl DmaTableFormat {
         let (read, write, present) = match self {
             #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::VtdSecondLevel => (ENTRY_READ, ENTRY_WRITE, 0),
-            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+            #[cfg(any(test, amdvi_unit))]
             Self::AmdViMode4 => (AMDVI_PTE_READ, AMDVI_PTE_WRITE, AMDVI_PTE_PRESENT),
         };
         let access = (u64::from(permissions.device_read) * read)
@@ -5687,7 +5863,7 @@ impl DmaTableFormat {
         match self {
             #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::VtdSecondLevel => leaf & SL_PERMISSIONS != 0,
-            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+            #[cfg(any(test, amdvi_unit))]
             Self::AmdViMode4 => leaf & AMDVI_PTE_PRESENT != 0,
         }
     }
@@ -5697,7 +5873,7 @@ impl DmaTableFormat {
         let (read, write) = match self {
             #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             Self::VtdSecondLevel => (ENTRY_READ, ENTRY_WRITE),
-            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+            #[cfg(any(test, amdvi_unit))]
             Self::AmdViMode4 => (AMDVI_PTE_READ, AMDVI_PTE_WRITE),
         };
         match access {
@@ -5708,7 +5884,7 @@ impl DmaTableFormat {
 }
 
 /// The PCI function a ledger request names, in backend terms.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 fn request_function(request: InvalidationRequest) -> PciFunction {
     let device = request.device();
     PciFunction {
@@ -5725,14 +5901,14 @@ fn request_function(request: InvalidationRequest) -> PciFunction {
 /// follow the table change it is meant to make visible. Not `Clone`.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub struct DmaTablesApplied {
     request: InvalidationRequest,
     root: u64,
     format: DmaTableFormat,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl DmaTablesApplied {
     pub const fn request(&self) -> InvalidationRequest {
         self.request
@@ -5761,12 +5937,12 @@ impl DmaTablesApplied {
 /// Most table pages one [`DmaPageTables`] may own, so that
 /// [`DmaPageTables::installed_exactly`] can keep its reach bitmap on
 /// the stack.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub const MAX_DMA_TABLE_PAGES: usize = 4096;
 
 /// Device-bound four-level DMA page-table builder. Supplied frames are
 /// caller-owned, pinned 4-KiB pages; this builder never activates them.
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub struct DmaPageTables<'a> {
     format: DmaTableFormat,
     device: PciFunction,
@@ -5778,7 +5954,7 @@ pub struct DmaPageTables<'a> {
     pinned_for: Option<DetachTarget>,
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 impl<'a> DmaPageTables<'a> {
     /// Tables over a pinned set's pages (ADR-0171). They record the
     /// domain the set is pinned for; the frames cannot go back to their
@@ -6048,7 +6224,7 @@ impl<'a> DmaPageTables<'a> {
         let family_matches = match (self.format, request.family()) {
             #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
             (DmaTableFormat::VtdSecondLevel, IommuFamily::IntelVtd) => true,
-            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+            #[cfg(any(test, amdvi_unit))]
             (DmaTableFormat::AmdViMode4, IommuFamily::AmdVi) => true,
             _ => false,
         };
@@ -6259,7 +6435,7 @@ impl<'a> DmaPageTables<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", vtd_driver_proof))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", amdvi_unit, vtd_driver_proof))]
 pub enum DmaAccess {
     DeviceRead,
     DeviceWrite,
@@ -11424,6 +11600,147 @@ mod tests {
         );
         assert_eq!(result.err(), Some(IommuError::EnableTimeout));
         assert!(table.is_blocked(function_of(device)));
+    }
+
+    #[test]
+    fn amdvi_attach_routes_a_blocked_device_and_flushes_before_it_returns() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let device = PciDevice { segment: 1, bus: 0, device: 3, function: 0 };
+        let target = DetachTarget::host_test_fixture(AMD_BASE, IommuFamily::AmdVi, device, 5);
+        let mut pages = [IommuTablePage::zeroed()];
+        let physical = [bases.device_table_base & !0xfff];
+        let mut table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+        table.block_interrupts(0x7000, &[]).unwrap();
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        attach_amdvi_domain(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, target, 0x9000, 8,
+        )
+        .unwrap();
+        assert!(table.contains_translation(function_of(device), 5, 0x9000, LEDGER_RW));
+        // Its interrupts stay blocked, and it is the only one let through.
+        assert_eq!(table.interrupt_table(function_of(device)), Some((0x7000, 9)));
+        assert_eq!(table.default_deny_audit(), Some(1));
+        assert_eq!(
+            fake.executed,
+            vec![
+                [(0x2 << 60) | 0x18, 0],
+                [(0x3 << 60) | (5 << 32), 0x7fff_ffff_ffff_f000 | 0b11],
+                [(0x1 << 60) | COMPLETION_PHYS | 1, AMDVI_DOMAIN_ATTACH_MARKER],
+            ]
+        );
+    }
+
+    #[test]
+    fn amdvi_attach_refuses_before_any_write_and_blocks_again_without_its_marker() {
+        let _state = amdvi_state_guard();
+        let device = PciDevice { segment: 1, bus: 0, device: 3, function: 0 };
+        let target = DetachTarget::host_test_fixture(AMD_BASE, IommuFamily::AmdVi, device, 5);
+        let vtd = DetachTarget::host_test_fixture(AMD_BASE, IommuFamily::IntelVtd, device, 5);
+        let other_unit = DetachTarget::host_test_fixture(AMD_BASE + 0x1000, IommuFamily::AmdVi, device, 5);
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        // (target, root, already routed, interrupts blocked, ring busy, polls, expected)
+        let cases = [
+            (vtd, 0x9000, false, true, false, 8, IommuError::ForeignTable),
+            (other_unit, 0x9000, false, true, false, 8, IommuError::DeviceMismatch),
+            (target, 0x9000, true, true, false, 8, IommuError::EntryAlreadyPresent),
+            (target, 0x9000, false, false, false, 8, IommuError::MappingMismatch),
+            (target, 0x9000, false, true, true, 8, IommuError::DeviceMismatch),
+            (target, 0x9000, false, true, false, 0, IommuError::InvalidPollBudget),
+            (target, 0x9001, false, true, false, 8, IommuError::InvalidPage),
+        ];
+        for (target, root, routed, interrupts, busy, polls, expected) in cases {
+            let mut pages = [IommuTablePage::zeroed()];
+            let physical = [bases.device_table_base & !0xfff];
+            let mut table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+            if interrupts {
+                table.block_interrupts(0x7000, &[]).unwrap();
+            }
+            if routed {
+                table.install_translation(function_of(device), 6, 0x1000, LEDGER_RW).unwrap();
+            }
+            let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+            if busy {
+                fake.head = 0x10;
+            }
+            let result = attach_amdvi_domain(
+                &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, target, root, polls,
+            );
+            assert_eq!(result, Err(expected));
+            assert_eq!((fake.writes, ring.tail()), (0, 0));
+            assert_eq!(table.default_deny_audit(), Some(usize::from(routed)));
+        }
+        let mut pages = [IommuTablePage::zeroed()];
+        let physical = [bases.device_table_base & !0xfff];
+        let mut table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+        table.block_interrupts(0x7000, &[]).unwrap();
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        fake.stores_completion = false;
+        let result = attach_amdvi_domain(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, target, 0x9000, 8,
+        );
+        assert_eq!(result, Err(IommuError::EnableTimeout));
+        assert!(table.is_blocked(function_of(device)));
+        assert_eq!(table.interrupt_table(function_of(device)), Some((0x7000, 9)));
+    }
+
+    #[test]
+    fn amdvi_completion_wait_never_ends_on_the_rings_last_command() {
+        let last = (MMIO_PAGE_SIZE - AMDVI_COMMAND_BYTES) as u16;
+        for (tail, head, expected) in [(last, last, 0x10), (last - 0x10, last - 0x10, last), (0, 0, 0x10)] {
+            let mut page = AmdViCommandPage::zeroed();
+            let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, tail).unwrap();
+            assert_eq!(ring.completion_wait(COMPLETION_PHYS, 7, head), Ok(expected));
+            let at = |offset: u16| page.entries[usize::from(offset) / AMDVI_COMMAND_BYTES].words;
+            if tail == last {
+                assert_eq!(at(last), [0x1 << 60, 0]);
+            }
+            assert_eq!(at(expected - 0x10), [(0x1 << 60) | COMPLETION_PHYS | 1, 7]);
+        }
+        // Full but for the last slot: refused, as any other command is.
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, last).unwrap();
+        assert_eq!(ring.completion_wait(COMPLETION_PHYS, 7, 0x10), Err(IommuError::TableFull));
+    }
+
+    #[test]
+    fn amdvi_forgets_every_covered_device_in_batches_each_waited_for() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let mut pages = [IommuTablePage::zeroed()];
+        let physical = [bases.device_table_base & !0xfff];
+        let table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        let forgotten = forget_amdvi_devices(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &table, 80,
+        );
+        assert_eq!(forgotten, Ok(128));
+        let mut expected = vec![];
+        for id in 0..128u64 {
+            expected.push([(0x2 << 60) | id, 0]);
+            if id % 64 == 63 {
+                expected.push([(0x1 << 60) | COMPLETION_PHYS | 1, id - 62]);
+            }
+        }
+        assert_eq!(fake.executed, expected);
+        // A unit that never answers is an error, not a success.
+        let mut silent = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        silent.head = u64::from(ring.tail());
+        silent.tail = silent.head;
+        silent.stores_completion = false;
+        let refused = forget_amdvi_devices(
+            &owner, &bases, &mut silent, &mut ring, &completion, COMPLETION_PHYS, &table, 80,
+        );
+        assert_eq!(refused, Err(IommuError::EnableTimeout));
     }
 
     /// Event-log register model for the ADR-0181 drain.

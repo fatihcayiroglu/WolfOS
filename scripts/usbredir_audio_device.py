@@ -6,11 +6,14 @@ QEMU's own usb-audio is a full-speed UAC1 speaker. This device
 endpoint, one 24-bit microphone, a clock behind a selector, and feature
 units, one of which it refuses to describe.
 
-It has no clock of its own. The guest's playback packets, one every
-microframe, pace the microphone and the feedback, so a slow host delays
-both ways alike and loses nothing.
+While the guest plays, its packets, one every microframe, pace the microphone
+and the feedback, so a slow host delays both ways alike and loses nothing.
+While it only records there are none: the host's clock paces the microphone
+then, if `own_clock` is asked for.
 """
 import struct
+import threading
+import time
 
 from usbredir_device import Device, SUCCESS, descriptor
 
@@ -73,11 +76,13 @@ class Headset(Device):
     IDENTITY = (VENDOR, PRODUCT, 0x100)
     INTERFACES = ((0, 1, 1, 0x20), (1, 1, 2, 0x20), (2, 1, 2, 0x20))
 
-    def __init__(self, listener):
+    def __init__(self, listener, own_clock=False):
         # What the guest did, for the host's checks.
         self.played = []  # one bytearray of S32 stereo per plugging in
         self.packets = []  # and its packets' frame counts
         super().__init__(listener)
+        if own_clock:
+            threading.Thread(target=self.tick, daemon=True).start()
 
     def plugged(self):
         self.played.append(bytearray())
@@ -135,6 +140,19 @@ class Headset(Device):
         if FEEDBACK in self.streaming and self.owed >= 8:
             self.owed -= 8
             self.send(ISO, struct.pack("<BBH", FEEDBACK, SUCCESS, 4) + FEEDBACK_VALUE)
+
+    def tick(self):
+        told = time.monotonic()
+        while not self.failure:
+            time.sleep(0.005)
+            with self.lock:
+                now = time.monotonic()
+                if not self.connected or IN not in self.streaming or self.alternates[1]:
+                    told = now
+                    continue
+                microframes = int((now - told) * 8000)
+                told += microframes / 8000
+                self.pace(microframes)
 
     def start_iso(self, ident, endpoint):
         self.send(ISO_STATUS, bytes([SUCCESS, endpoint]), ident)

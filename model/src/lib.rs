@@ -14,9 +14,14 @@
 // Ring-3 processes: ownership, the multi-resident table, the ready queue
 // and the event wait gate built on them.
 pub mod access_tree;
+pub mod acpi_access;
+pub mod aml_vm;
 pub mod ati_2d;
 pub mod device_manager;
+pub mod embedded_controller;
 pub mod device_profile;
+pub mod power_sensors;
+pub mod usb_ledger;
 pub mod display_features;
 pub mod bmp;
 pub mod deflate;
@@ -109,11 +114,14 @@ pub mod vfs_path;
 // WolfAudio: the PCM service with its consent and volumes, the mixer that
 // shares a device, and the cursors of a device's never-stopping buffer.
 pub mod audio_mixer;
+pub mod audio_route;
 pub mod audio_ring;
 pub mod audio_service;
 pub mod random_service;
 // USB Audio Class descriptors, requests and packets.
 pub mod usb_audio;
+pub mod touchpad;
+pub mod usb_input;
 // Intel 82574L Ethernet: registers and descriptor rings.
 pub mod bluetooth;
 pub mod e1000e;

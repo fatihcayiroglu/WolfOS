@@ -156,6 +156,14 @@ pub(crate) fn qemu_quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, 
     quiesce_bus_masters(Some(keep))
 }
 
+/// Whether functions may be out of reach of a look at bus 0 alone.
+#[cfg(protected_desktop)]
+pub(crate) fn bridge_on_bus0() -> bool {
+    (0..32u8).flat_map(|device| (0..8u8).map(move |function| (device, function))).any(|(device, function)| {
+        read_u32(0, device, function, 0x00) != u32::MAX && read_u32(0, device, function, 0x08) >> 16 == 0x06_04
+    })
+}
+
 /// The same for every bus-0 function.
 #[cfg(protected_desktop)]
 pub(crate) fn qemu_quiesce_bus_masters() -> Result<usize, &'static str> {

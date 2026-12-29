@@ -12,18 +12,18 @@ pub const TRB_SETUP_STAGE: u32 = 2;
 pub const TRB_DATA_STAGE: u32 = 3;
 pub const TRB_STATUS_STAGE: u32 = 4;
 pub const TRB_NORMAL: u32 = 1;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub const TRB_ISOCH: u32 = 5;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_EVALUATE_CONTEXT: u32 = 13;
 #[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
 const TRB_NOOP_TRANSFER: u32 = 8;
-#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated, protected_desktop))]
 const TRB_RESET_ENDPOINT: u32 = 14;
-#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated, protected_desktop))]
 const TRB_STOP_ENDPOINT: u32 = 15;
-#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated, protected_desktop))]
 const TRB_SET_DEQUEUE: u32 = 16;
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_SHIFT: u32 = 10;
@@ -32,7 +32,7 @@ pub const TRB_IOC: u32 = 1 << 5;
 pub const TRB_IDT: u32 = 1 << 6;
 pub const TRB_BSR: u32 = 1 << 9;
 /// Start an isochronous transfer as soon as possible, not in a named frame.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub const TRB_SIA: u32 = 1 << 31;
 pub const TRB_DIR_IN: u32 = 1 << 16;
 pub const TRB_EVENT_DATA: u32 = 1 << 2;
@@ -43,7 +43,7 @@ const TRT_IN: u32 = 3;
 
 pub const CC_SUCCESS: u8 = 1;
 pub const CC_SHORT_PACKET: u8 = 13;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub const CC_STALL: u8 = 6;
 
 pub const CONTEXT_BYTES: usize = 32;
@@ -60,9 +60,9 @@ const EP_TYPE_CONTROL: u32 = 4;
 const EP_TYPE_INTERRUPT_OUT: u32 = 3;
 const EP_TYPE_INTERRUPT_IN: u32 = 7;
 const EP_TYPE_BULK_OUT: u32 = 2;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 const EP_TYPE_ISOCH_OUT: u32 = 1;
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 const EP_TYPE_ISOCH_IN: u32 = 5;
 const EP_TYPE_BULK_IN: u32 = 6;
 /// Average TRB Length for a bulk endpoint (xHCI 4.14.1.1 suggests 3 KiB).
@@ -75,11 +75,15 @@ const CERR_MAX: u32 = 3;
 
 // Slot State (xHCI 1.2, 6.2.2): 0 is Disabled/Enabled and 1 is Default.
 // Only the states this driver checks for are named.
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const SLOT_STATE_ADDRESSED: u32 = 2;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const SLOT_STATE_CONFIGURED: u32 = 3;
 pub const EP_STATE_RUNNING: u32 = 1;
 
 pub const DESCRIPTOR_DEVICE: u8 = 1;
+#[cfg(any(test, protected_desktop))]
+pub const DESCRIPTOR_STRING: u8 = 3;
 pub const DESCRIPTOR_CONFIGURATION: u8 = 2;
 pub const DESCRIPTOR_INTERFACE: u8 = 4;
 pub const DESCRIPTOR_ENDPOINT: u8 = 5;
@@ -88,6 +92,8 @@ pub const DESCRIPTOR_HID_REPORT: u8 = 0x22;
 pub const REQUEST_GET_DESCRIPTOR: u8 = 6;
 pub const REQUEST_SET_CONFIGURATION: u8 = 9;
 /// HID class requests (HID 1.11, 7.2).
+#[cfg(any(test, protected_desktop))]
+const HID_SET_REPORT: u8 = 0x09;
 pub const HID_SET_IDLE: u8 = 0x0a;
 pub const HID_SET_PROTOCOL: u8 = 0x0b;
 /// Its control interface has no endpoint, and its streaming interfaces have
@@ -114,11 +120,14 @@ pub const REQUEST_CLEAR_FEATURE: u8 = 1;
 pub const REQUEST_SET_FEATURE: u8 = 3;
 pub const PORT_RESET: u16 = 4;
 pub const PORT_POWER: u16 = 8;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const C_PORT_CONNECTION: u16 = 16;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const C_PORT_RESET: u16 = 20;
 pub const PORT_STATUS_CONNECTION: u16 = 1 << 0;
 pub const PORT_STATUS_ENABLE: u16 = 1 << 1;
 pub const PORT_STATUS_RESET: u16 = 1 << 4;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const PORT_STATUS_POWER: u16 = 1 << 8;
 pub const PORT_STATUS_LOW_SPEED: u16 = 1 << 9;
 pub const PORT_STATUS_HIGH_SPEED: u16 = 1 << 10;
@@ -319,6 +328,13 @@ pub fn get_descriptor(kind: u8, index: u8, length: u16) -> SetupPacket {
     }
 }
 
+/// GET_DESCRIPTOR of string `index` in US English, which every device that
+/// has strings has.
+#[cfg(any(test, protected_desktop))]
+pub fn get_string(index: u8, length: u16) -> SetupPacket {
+    SetupPacket { index: 0x0409, ..get_descriptor(DESCRIPTOR_STRING, index, length) }
+}
+
 /// GET_DESCRIPTOR of the hub descriptor, a class request to the device.
 pub fn get_hub_descriptor() -> SetupPacket {
     SetupPacket {
@@ -409,6 +425,19 @@ pub fn route_context(context: &mut [u32], route: u32) -> Result<(), DeviceError>
     }
     let slot = CONTEXT_BYTES / 4;
     context[slot] = (context[slot] & !0xf_ffff) | route;
+    Ok(())
+}
+
+/// Say in the slot context of an input context whose transaction translator
+/// a low- or full-speed device is reached through: the high-speed hub in
+/// `slot`, by its `port` (xHCI 6.2.2: TT Hub Slot ID, TT Port Number).
+#[cfg(any(test, protected_desktop))]
+pub fn translator_context(context: &mut [u32], (slot, port): (u8, u8)) -> Result<(), DeviceError> {
+    if slot == 0 || port == 0 || port > HUB_MAX_PORTS || context.len() < 2 * CONTEXT_BYTES / 4 {
+        return Err(DeviceError::PortOutOfRange);
+    }
+    let at = CONTEXT_BYTES / 4 + 2;
+    context[at] = (context[at] & !0xffff) | u32::from(port) << 8 | u32::from(slot);
     Ok(())
 }
 
@@ -541,6 +570,7 @@ impl TransferRing {
     }
 
     /// Reserve `count` consecutive entries; the first index is returned.
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn reserve(&mut self, count: u16) -> Result<u16, DeviceError> {
         if self.entries < 2
             || u32::from(self.enqueue) + u32::from(count) > u32::from(self.entries - 1)
@@ -554,6 +584,7 @@ impl TransferRing {
 }
 
 /// Slot state and USB device address from output slot context dword 3.
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub fn slot_output(dword3: u32) -> (u32, u8) {
     (dword3 >> 27, dword3 as u8)
 }
@@ -750,7 +781,8 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
                     }
                 }
             }
-            DESCRIPTOR_HID if interfaces == 1 => {
+            // Other classes use the same number for descriptors of their own.
+            DESCRIPTOR_HID if interfaces == 1 && summary.interface_class == HID_CLASS => {
                 // bLength, bDescriptorType, bcdHID, bCountryCode,
                 // bNumDescriptors, then (bDescriptorType, wDescriptorLength)
                 // per class descriptor; the report descriptor comes first.
@@ -941,6 +973,19 @@ pub fn hid_set_protocol(interface: u8, boot: bool) -> SetupPacket {
     }
 }
 
+/// HID SET_REPORT of feature report `id` (0 where reports have none), with
+/// `length` bytes, its ID the first of them (HID 1.11, 7.2.2).
+#[cfg(any(test, protected_desktop))]
+pub fn hid_set_feature(interface: u8, id: u8, length: u16) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x21,
+        request: HID_SET_REPORT,
+        value: 3 << 8 | u16::from(id),
+        index: u16::from(interface),
+        length,
+    }
+}
+
 /// Device Context Index of a non-zero endpoint address (xHCI 4.5.1).
 pub fn endpoint_dci(address: u8) -> Result<u8, DeviceError> {
     let number = address & 0x0f;
@@ -1036,7 +1081,7 @@ pub fn configure_endpoint(input: u64, slot: u8, cycle: bool) -> Result<[u32; 4],
 
 /// An isochronous endpoint: its address, wMaxPacketSize, additional
 /// transactions in a microframe, and bInterval.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Isoch {
     pub address: u8,
@@ -1050,7 +1095,7 @@ pub struct Isoch {
 /// transfer ring, consumer cycle state 1. `last` is the highest context
 /// index in use afterwards. Isochronous transfers are not retried (CErr 0,
 /// xHCI 6.2.3); their interval is a power of two at either speed.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub fn configure_isoch_input(
     port: u8,
     speed: u32,
@@ -1107,7 +1152,7 @@ pub fn configure_isoch_input(
 /// One isochronous transfer, a service interval's, of `length` bytes at
 /// `buffer`, as soon as the endpoint can (SIA). TLBPC is the packets of its
 /// last burst less one (xHCI 4.11.2.3); an empty transfer is one packet.
-#[cfg(any(test, feature = "usb-audio-smoke"))]
+#[cfg(any(test, feature = "usb-audio-smoke", protected_desktop))]
 pub fn isoch_trb(endpoint: &Isoch, buffer: u64, length: u16, event: bool, cycle: bool) -> Result<[u32; 4], DeviceError> {
     let most = u32::from(endpoint.max_packet) * (u32::from(endpoint.burst) + 1);
     // A buffer may not cross 64 KiB; ours stay within a page.
@@ -1124,7 +1169,7 @@ pub fn isoch_trb(endpoint: &Isoch, buffer: u64, length: u16, event: bool, cycle:
 }
 
 /// Reset Endpoint: a halted endpoint is Stopped again (xHCI 4.6.8).
-#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated, protected_desktop))]
 pub fn reset_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
     let mut trb = stop_endpoint(slot, dci, cycle)?;
     trb[3] = (trb[3] & !(0x3f << TRB_TYPE_SHIFT)) | (TRB_RESET_ENDPOINT << TRB_TYPE_SHIFT);
@@ -1133,7 +1178,7 @@ pub fn reset_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], Device
 
 /// Set TR Dequeue Pointer: a stopped endpoint goes on at `at`, where the
 /// producer's cycle state is `dcs` (xHCI 4.6.10).
-#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated, protected_desktop))]
 pub fn set_dequeue(slot: u8, dci: u8, at: u64, dcs: bool, cycle: bool) -> Result<[u32; 4], DeviceError> {
     if at % 16 != 0 {
         return Err(DeviceError::MisalignedAddress);
@@ -1151,7 +1196,7 @@ pub fn noop_transfer(cycle: bool) -> [u32; 4] {
 }
 
 /// Stop Endpoint: its ring is the driver's again once this completes.
-#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated))]
+#[cfg(any(test, feature = "usb-audio-smoke", xhci_translated, protected_desktop))]
 pub fn stop_endpoint(slot: u8, dci: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
     if slot == 0 || dci == 0 || dci > MAX_DCI {
         return Err(DeviceError::SlotOutOfRange);
@@ -1194,15 +1239,18 @@ pub struct BootKeyboardReport {
 
 impl BootKeyboardReport {
     /// Keys held, in report order; 0 entries are empty slots.
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn pressed(&self) -> impl Iterator<Item = u8> + '_ {
         self.keys.iter().copied().filter(|key| *key != 0)
     }
 
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn is_empty(&self) -> bool {
         self.modifiers == 0 && self.pressed().next().is_none()
     }
 
     /// Phantom state: every slot reports ErrorRollOver (usage 1).
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn rollover(&self) -> bool {
         self.keys.iter().all(|key| *key == 1)
     }
@@ -1223,13 +1271,14 @@ pub fn parse_boot_keyboard(report: &[u8]) -> Result<BootKeyboardReport, DeviceEr
 /// A lower-case letter for usages 0x04..=0x1d (a..z), the only ones this
 /// layer names. The boot-keyboard proof prints them; the desktop flavors
 /// type through the keymap instead.
-#[cfg(any(test, not(feature = "usb-desktop-terminal-smoke")))]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub fn usage_letter(usage: u8) -> Option<char> {
     (0x04..=0x1d)
         .contains(&usage)
         .then(|| (b'a' + (usage - 0x04)) as char)
 }
 
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub fn endpoint_type_name(attributes: u8) -> &'static str {
     match attributes & 0x3 {
         0 => "control",
@@ -1242,6 +1291,35 @@ pub fn endpoint_type_name(attributes: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slower_device_names_the_hub_that_translates_for_it() {
+        let mut context = input_context(3, SPEED_LOW, 0x1000, true).unwrap();
+        let plain = context;
+        translator_context(&mut context, (5, 2)).unwrap();
+        let at = CONTEXT_BYTES / 4 + 2;
+        assert_eq!(context[at], 0x0205);
+        context[at] = plain[at];
+        assert_eq!(context, plain);
+        for (slot, port) in [(0, 1), (1, 0), (1, HUB_MAX_PORTS + 1)] {
+            assert_eq!(translator_context(&mut context, (slot, port)), Err(DeviceError::PortOutOfRange));
+        }
+        assert_eq!(translator_context(&mut [0; 15], (1, 1)), Err(DeviceError::PortOutOfRange));
+    }
+
+    #[test]
+    fn another_classs_own_descriptor_is_not_taken_for_hids() {
+        // A smart card reader's functional descriptor is of type 0x21 too.
+        let mut bytes = std::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 0x0b, 0, 0, 0];
+        bytes.extend([54, 0x21]);
+        bytes.extend([0u8; 52]);
+        bytes.extend([7, 5, 0x81, 3, 8, 0, 10]);
+        bytes[2] = bytes.len() as u8;
+        let summary = parse_configuration(&bytes).unwrap();
+        assert_eq!((summary.interface_class, summary.hid_descriptors), (0x0b, 0));
+        bytes[14] = HID_CLASS;
+        assert_eq!(parse_configuration(&bytes), Err(DeviceError::BadHidDescriptor));
+    }
 
     #[test]
     fn alternate_settings_are_not_interfaces() {
