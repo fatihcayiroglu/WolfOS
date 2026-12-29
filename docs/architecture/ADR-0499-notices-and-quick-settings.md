@@ -33,5 +33,6 @@ screen and text size.
 
 ## Limits
 
-- Notices are not kept over a restart, and programs can't send any yet.
+- Notices are not kept over a restart, and programs could not
+  send any before ADR-0505.
 - QEMU evidence only.

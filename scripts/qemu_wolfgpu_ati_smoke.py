@@ -91,8 +91,17 @@ def bus_master(guest):
                 slot = device["slot"]
                 # Configuration mechanism 1, as the guest's own reads.
                 ask = lambda line: guest.qmp.run("human-monitor-command", **{"command-line": line})
-                ask(f"o /4 0xcf8 {0x80000000 | slot << 11 | 4:#x}")
-                return int(ask("i /2 0xcfc").split("=")[1], 16)
+                # The guest looks for new devices through the same two ports:
+                # it stands still meanwhile, and finds its address as it was.
+                guest.qmp.run("stop")
+                try:
+                    was = int(ask("i /4 0xcf8").split("=")[1], 16)
+                    ask(f"o /4 0xcf8 {0x80000000 | slot << 11 | 4:#x}")
+                    command = int(ask("i /2 0xcfc").split("=")[1], 16)
+                    ask(f"o /4 0xcf8 {was:#x}")
+                finally:
+                    guest.qmp.run("cont")
+                return command
     raise ValueError("no display on the PCI bus")
 
 

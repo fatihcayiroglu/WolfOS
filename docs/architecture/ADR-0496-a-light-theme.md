@@ -28,6 +28,7 @@ dark, high contrast and light in turn gives each; and the settings file.
 
 ## Limits
 
-- What programs draw in their own windows is theirs, and stays dark.
+- What programs draw in their own windows is theirs; since ADR-0505
+  they can know the theme.
 - It is not chosen by the time of day, and single colours can't be changed.
 - QEMU evidence only.
