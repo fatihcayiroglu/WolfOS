@@ -114,6 +114,7 @@ impl Adapters {
     // Its own frame: the desktop's session loop is large enough.
     #[inline(never)]
     pub fn find(boot: Frame, millimetres: Option<(u32, u32)>, hhdm: u64, entries: &[&Entry]) -> Self {
+        crate::last_log::screen(Some(boot));
         let mut found = Self { boot, millimetres, cards: [None, None] };
         let mut at = [None; SCREENS];
         let start = (boot.pixels as u64).wrapping_sub(hhdm);

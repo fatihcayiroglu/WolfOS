@@ -307,7 +307,7 @@ mod tests {
     }
 
     fn locked() -> Header {
-        let record = Record { cost: crate::argon2id::Cost { blocks: 64, passes: 3 }, salt: [3; vault::SALT], public: [4; KEY] };
+        let record = Record { cost: crate::argon2id::Cost { blocks: 64, passes: 3 }, salt: [3; vault::SALT], public: [4; KEY], chip: true };
         Header { lock: Some(Lock { record, once: [5; KEY] }), ..header() }
     }
 

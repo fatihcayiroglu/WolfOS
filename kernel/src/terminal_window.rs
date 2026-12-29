@@ -2262,7 +2262,7 @@ pub mod desk {
         }
 
         /// WolfFiles itself, for its disk's sake.
-        #[cfg(protected_desktop)]
+        #[cfg(wolfos_desktop)]
         pub fn volume_files(&mut self) -> &mut crate::wolf_files::Files<'static> {
             self.files
         }
@@ -2973,6 +2973,8 @@ pub mod desk {
             let (left, top) = self.corner();
             let (x, y) = (left + (self.width / 2) as i32, top + (self.height / 2) as i32);
             self.router.handle(&mut self.desktop, Event::PointerTo { x, y })?;
+            // Switching the machine off and on is no way around it.
+            self.left_alone()?;
             self.desktop.damage_all();
             self.compose(screen)
         }
@@ -4447,7 +4449,7 @@ pub mod desk {
         }
 
         /// The passphrase there is.
-        #[cfg(protected_desktop)]
+        #[cfg(wolfos_desktop)]
         pub fn passphrase(&self) -> Option<Record> {
             self.setup.vault
         }
@@ -4468,9 +4470,8 @@ pub mod desk {
             self.lock()
         }
 
-        /// The person left the machine: it goes to sleep, or its screen went
-        /// dark.
-        #[cfg(wolfos_desktop)]
+        /// Whoever is here next may be somebody else: the machine started, goes
+        /// to sleep, or its screen went dark.
         pub fn left_alone(&mut self) -> Result<(), DeskError> {
             if self.setup.patient { Ok(()) } else { self.lock() }
         }
@@ -4509,9 +4510,13 @@ pub mod desk {
         /// It is gone, or could not come back: this desktop is the one.
         #[cfg(any(test, protected_desktop))]
         pub fn go_on_alone(&mut self) -> Result<(), DeskError> {
-            self.helper.back = None;
+            let left = self.helper.back.take() == Some(false);
             self.unlock()?;
             self.put_windows()?;
+            // Who started without that session has said no passphrase.
+            if left {
+                self.left_alone()?;
+            }
             self.after()
         }
 
@@ -8552,6 +8557,7 @@ pub mod desk {
 
         fn facts() -> Facts {
             Facts {
+                tpm: false,
                 sound: false,
                 cpus: 2,
                 width: 1024,
@@ -12551,7 +12557,7 @@ pub mod desk {
 
         /// What there is for the passphrase whose public key is all `n`.
         fn record(n: u8) -> Record {
-            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32] }
+            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32], chip: false }
         }
 
         /// Press Enter, and have what was typed give the key `n`.
@@ -12626,7 +12632,7 @@ pub mod desk {
             };
             say(&mut desk, b"vault set", &mut b.screen);
             press(&mut desk, ENTER_KEY, &mut b.screen);
-            assert!(desk.asks_for() == Some(Purpose::Set) && !desk.locked());
+            assert!(desk.asks_for() == Some(Purpose::Set(false)) && !desk.locked());
             press(&mut desk, ESCAPE, &mut b.screen);
             assert!(desk.asks_for().is_none() && stored(&mut desk).is_none());
             say(&mut desk, b"vault set", &mut b.screen);
@@ -12654,6 +12660,18 @@ pub mod desk {
         }
 
         #[test]
+        fn a_desktop_with_a_passphrase_starts_locked() {
+            for patient in [false, true] {
+                let mut b = bufs();
+                let mut desk = open!(800, 600, b).unwrap();
+                let text = format!("layout=us\nspeed=1\nvault=010000010003{}{}\n{}", "01".repeat(16), "01".repeat(32), if patient { "autolock=0\n" } else { "" });
+                desk.files.write_file(wolf_settings::FILE, text.as_bytes()).unwrap();
+                desk.start(facts(), &mut b.screen).unwrap();
+                assert!(desk.locked() != patient);
+            }
+        }
+
+        #[test]
         fn while_another_session_waits_on_the_disk_nothing_is_written() {
             for back in [true, false] {
                 let mut b = bufs();
@@ -12678,8 +12696,9 @@ pub mod desk {
                     assert_eq!(desk.decided(), Some(false));
                 }
                 assert_eq!(desk.files_summary(), before);
+                desk.setup.vault = Some(record(1));
                 desk.go_on_alone().unwrap();
-                assert!(!desk.comes_back() && !desk.locked());
+                assert!(!desk.comes_back() && desk.locked() != back);
                 assert!(desk.store_settings().is_ok() && desk.files_summary() != before);
             }
         }

@@ -41,6 +41,7 @@ pub enum ProbeError {
     InterruptsEnabled,
     PatNotUncached,
     Misaligned,
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
     OverlapsRam,
     HhdmAliasOutOfRange,
     CacheableAlias,
@@ -90,12 +91,12 @@ pub fn probe_locality0(hhdm: u64, entries: &[&Entry], base: u64) -> Result<TisId
 /// Locality 0 registers through the dedicated slot (ADR-0148). Only
 /// built by [`with_locality0_writable`], so it exists only while the
 /// page is mapped writable and uncached.
-#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub struct MappedLocality0 {
     page: u64,
 }
 
-#[cfg(feature = "qemu-tpm-tis-smoke")]
+#[cfg(any(wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 impl crate::tpm_tis::TisBus for MappedLocality0 {
     fn read8(&mut self, offset: u16) -> u8 {
         // SAFETY: offset is one of the TIS registers inside the mapped page.
@@ -117,7 +118,7 @@ impl crate::tpm_tis::TisBus for MappedLocality0 {
 /// The CRB registers and buffers of the same locality-0 page (ADR-0163).
 /// Only the CRB transport in `crate::tpm_crb` uses it, and its layout
 /// check keeps every buffer access inside this one mapped page.
-#[cfg(feature = "qemu-tpm-crb-smoke")]
+#[cfg(any(wolfos_desktop, feature = "qemu-tpm-crb-smoke"))]
 impl crate::tpm_crb::CrbBus for MappedLocality0 {
     fn read32(&mut self, offset: u16) -> u32 {
         assert!(offset % 4 == 0 && u64::from(offset) + 4 <= PAGE_BYTES);
@@ -163,6 +164,20 @@ pub fn with_locality0_writable<R>(
     with_locality0(hhdm, entries, base, true, |page| exchange(&mut MappedLocality0 { page }))
 }
 
+/// Whether locality 0 at `base` can be mapped: nothing else is there.
+#[cfg(wolfos_desktop)]
+pub fn is_apart_from_memory(base: u64, entries: &[&Entry]) -> bool {
+    base != 0 && base.is_multiple_of(PAGE_BYTES) && aperture_is_not_ram(base, PAGE_BYTES, entries)
+}
+
+/// [`with_locality0_writable`] for a `base` that [`is_apart_from_memory`] at
+/// the start, when the memory map was there (ADR-0525).
+#[cfg(wolfos_desktop)]
+pub fn with_known_locality0<R>(hhdm: u64, base: u64, exchange: impl FnOnce(&mut MappedLocality0) -> R) -> Result<R, ProbeError> {
+    with_mapped(hhdm, base, true, |page| exchange(&mut MappedLocality0 { page }))
+}
+
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 fn with_locality0<R>(
     hhdm: u64,
     entries: &[&Entry],
@@ -170,6 +185,13 @@ fn with_locality0<R>(
     writable: bool,
     access: impl FnOnce(u64) -> R,
 ) -> Result<R, ProbeError> {
+    if !aperture_is_not_ram(base, PAGE_BYTES, entries) {
+        return Err(ProbeError::OverlapsRam);
+    }
+    with_mapped(hhdm, base, writable, access)
+}
+
+fn with_mapped<R>(hhdm: u64, base: u64, writable: bool, access: impl FnOnce(u64) -> R) -> Result<R, ProbeError> {
     if x86_64::instructions::interrupts::are_enabled() {
         return Err(ProbeError::InterruptsEnabled);
     }
@@ -178,9 +200,6 @@ fn with_locality0<R>(
     }
     if base == 0 || base % PAGE_BYTES != 0 {
         return Err(ProbeError::Misaligned);
-    }
-    if !aperture_is_not_ram(base, PAGE_BYTES, entries) {
-        return Err(ProbeError::OverlapsRam);
     }
     // SAFETY: interrupts are disabled (checked above) and only the BSP
     // changes the page tables; `access` only touches the TPM page; holding

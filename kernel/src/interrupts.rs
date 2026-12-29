@@ -495,6 +495,8 @@ pub fn initialize() {
 
     let mut idt = InterruptDescriptorTable::new();
     idt.divide_error.set_handler_fn(divide_error);
+    #[cfg(wolfos_desktop)]
+    idt.non_maskable_interrupt.set_handler_fn(broken_hardware);
     idt.breakpoint.set_handler_fn(breakpoint);
     idt.invalid_opcode.set_handler_fn(invalid_opcode);
     idt.general_protection_fault.set_handler_fn(general_protection_fault);
@@ -773,6 +775,13 @@ pub fn breakpoint_count() -> usize {
 extern "x86-interrupt" fn breakpoint(_frame: InterruptStackFrame) {
     BREAKPOINTS.fetch_add(1, Ordering::Release);
     serial::write_line("WOLFOS_EXCEPTION_BP vector=3");
+}
+
+/// What the hardware can't put right: memory or a bus that failed, mostly.
+#[cfg(wolfos_desktop)]
+extern "x86-interrupt" fn broken_hardware(frame: InterruptStackFrame) {
+    serial::write_fmt(format_args!("WOLFOS_EXCEPTION_NMI vector=2 rip={:?}\n", frame.instruction_pointer));
+    crate::halt_forever();
 }
 
 pub extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {

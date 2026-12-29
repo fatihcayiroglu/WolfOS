@@ -1482,6 +1482,7 @@ fn facts(boot: &Boot) -> Facts {
         zone: 0,
         device: boot.device,
         power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
+        tpm: crate::tpm_desk::there(),
         #[cfg(protected_desktop)]
         no_sleep: crate::desktop_sleep::refusal(),
         #[cfg(not(protected_desktop))]
@@ -2161,6 +2162,7 @@ fn doze<'d>(
     services.borrow_mut().stop();
     crate::desktop_disk::settle();
     let mark = desk.disk_mark();
+    crate::tpm_desk::rest();
     crate::acpi_sensors::sleeping();
     x86_64::instructions::interrupts::disable();
     let mode = ps2_mouse::mode();
@@ -2335,6 +2337,34 @@ fn tell(desk: &mut Desk<'_>, text: core::fmt::Arguments<'_>) {
     }
 }
 
+/// Put into a file what the last start said, if it did not end in order, and
+/// tell. Not while a session that hibernated waits on the disk.
+#[inline(never)]
+fn keep_log(desk: &mut Desk<'_>) {
+    const FILE: &str = "logs/last-stop.txt";
+    const OLDER: &str = "logs/stop-before.txt";
+    static mut TEXT: [u8; 64 << 10] = [0; 64 << 10];
+    if desk.comes_back() {
+        return;
+    }
+    // SAFETY: boot CPU only, and nothing below comes back here.
+    let text = unsafe { &mut *(&raw mut TEXT) };
+    let Some((last, len)) = crate::last_log::left(text) else { return };
+    let stopped = last.end == wolfos_model::kept_log::End::Stopped;
+    let files = desk.volume_files();
+    let kept = if files.exists("logs") { Ok(()) } else { files.make_folder("logs") }
+        .and_then(|()| if files.exists(OLDER) { files.remove(OLDER) } else { Ok(()) })
+        .and_then(|()| if files.exists(FILE) { files.rename(FILE, OLDER) } else { Ok(()) })
+        .and_then(|()| files.write_file(FILE, &text[..len]));
+    serial::write_fmt(format_args!("WOLFOS_LAST_LOG_SAVED stopped={} bytes={len} saved={}\n", u8::from(stopped), u8::from(kept.is_ok())));
+    let what = if stopped { "WolfOS had to stop last time" } else { "The machine was cut off last time" };
+    if kept.is_ok() {
+        tell(desk, format_args!("{what}: {FILE} has its last log"));
+    } else {
+        tell(desk, format_args!("{what}, and its last log could not be saved"));
+    }
+}
+
 /// How long `halt` waits for the last programs to end: well past the stall
 /// check that gives up on an AP (ADR-0367).
 const HALT_TICKS: u64 = 1000;
@@ -2384,6 +2414,8 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     services.borrow_mut().stop();
     desk.close_files();
     crate::desktop_disk::settle();
+    crate::tpm_desk::rest();
+    crate::last_log::ordered();
     x86_64::instructions::interrupts::disable();
     crate::idle_clock::report();
     serial::write_fmt(format_args!(
@@ -2469,6 +2501,16 @@ pub fn run(
     };
     desktop(boot, adapters, devices, disk);
     free_program_memory();
+}
+
+/// The desk, made where it stays: the session's frame has no room for it
+/// twice.
+#[inline(never)]
+fn open(width: u32, height: u32, windows: desk::Buffers<'_>) -> Desk<'_> {
+    Desk::open(width, height, windows).unwrap_or_else(|error| {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={error}\n"));
+        crate::halt_forever()
+    })
 }
 
 /// The screens' adapters, out of the session's own frame.
@@ -2591,13 +2633,7 @@ fn desktop(
     };
     let mut kernel = KernelProcs { services: &services };
     let mut screens = Shared(adapters);
-    let mut desk = match Desk::open(width, height, windows) {
-        Ok(desk) => desk,
-        Err(error) => {
-            serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={error}\n"));
-            crate::halt_forever()
-        }
-    };
+    let mut desk = open(width, height, windows);
     HHDM.store(boot.hhdm, Ordering::Release);
     if let Some(disk) = spare {
         desk.set_spare_disk(disk);
@@ -2670,7 +2706,7 @@ fn desktop(
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=notice reason={error}\n"));
     }
     // From when on this kernel has shown that it works.
-    let proven = user_app::ticks() + PROVEN_TICKS;
+    let mut proven = user_app::ticks() + PROVEN_TICKS;
     let mut set1 = Set1::new();
     let mut packets = if found == Ok(true) { ps2_mouse::Packets::with_wheel() } else { ps2_mouse::Packets::new() };
     let mut held = 0u8;
@@ -2727,7 +2763,11 @@ fn desktop(
                 }
                 if now >= proven {
                     prove(&mut desk);
+                    crate::last_log::settled();
+                    proven = u64::MAX;
                 }
+                crate::last_log::screen(adapters.borrow().frame(0));
+                keep_log(&mut desk);
                 watch_devices(&mut watch, now, &mut desk);
                 if let Err(error) = crate::vault::step(&mut desk, boot.hhdm) {
                     serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=vault reason={error}\n"));

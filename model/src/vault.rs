@@ -34,6 +34,8 @@ pub struct Record {
     pub cost: Cost,
     pub salt: [u8; SALT],
     pub public: [u8; KEY],
+    /// Whether a part of the key is in the machine's TPM (ADR-0525).
+    pub chip: bool,
 }
 
 /// The most memory a record may ask for: 256 MiB.
@@ -44,6 +46,7 @@ impl Record {
     pub const BYTES: usize = 1 + 4 + 1 + SALT + KEY;
     pub const TEXT: usize = 2 * Self::BYTES;
     const VERSION: u8 = 1;
+    const WITH_CHIP: u8 = 2;
 
     /// What a machine with `mib` of memory can always spare again.
     pub const fn cost(mib: u64) -> Cost {
@@ -52,7 +55,7 @@ impl Record {
 
     pub fn encode(&self) -> [u8; Self::BYTES] {
         let mut out = [0; Self::BYTES];
-        out[0] = Self::VERSION;
+        out[0] = if self.chip { Self::WITH_CHIP } else { Self::VERSION };
         out[1..5].copy_from_slice(&self.cost.blocks.to_le_bytes());
         out[5] = self.cost.passes as u8;
         out[6..6 + SALT].copy_from_slice(&self.salt);
@@ -63,8 +66,8 @@ impl Record {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; Self::BYTES] = bytes.try_into().ok()?;
         let cost = Cost { blocks: u32::from_le_bytes(bytes[1..5].try_into().ok()?), passes: bytes[5].into() };
-        let known = bytes[0] == Self::VERSION && Argon2id::takes(cost) && cost.blocks <= MOST_BLOCKS && cost.passes <= MOST_PASSES;
-        known.then_some(Self { cost, salt: bytes[6..6 + SALT].try_into().ok()?, public: bytes[6 + SALT..].try_into().ok()? })
+        let known = matches!(bytes[0], Self::VERSION | Self::WITH_CHIP) && Argon2id::takes(cost) && cost.blocks <= MOST_BLOCKS && cost.passes <= MOST_PASSES;
+        known.then_some(Self { cost, salt: bytes[6..6 + SALT].try_into().ok()?, public: bytes[6 + SALT..].try_into().ok()?, chip: bytes[0] == Self::WITH_CHIP })
     }
 
     /// As a line of `settings.conf` has it.
@@ -109,6 +112,23 @@ pub fn keys(use_for: &[u8], shared: &[u8; KEY], open: &[&[u8]]) -> Option<[u8; 6
     Some(hash.finish())
 }
 
+/// What the TPM asks for before it gives its part of the key, of what the
+/// passphrase gave: it says nothing about the rest.
+pub fn chip_password(phrase: &[u8; KEY]) -> Option<[u8; KEY]> {
+    half(keys(b"TPM password", phrase, &[])?)
+}
+
+/// The private key of both parts: neither says anything without the other.
+pub fn joined(phrase: &[u8; KEY], chip: &[u8; KEY]) -> Option<[u8; KEY]> {
+    half(keys(b"passphrase and TPM", phrase, &[chip])?)
+}
+
+fn half(mut long: [u8; 64]) -> Option<[u8; KEY]> {
+    let short = long.first_chunk::<KEY>().copied();
+    wipe(&mut long);
+    short
+}
+
 /// Whether two keys are the same, without telling by the time it takes.
 fn same(one: &[u8; KEY], other: &[u8; KEY]) -> bool {
     core::hint::black_box(one.iter().zip(other).fold(0, |all, (a, b)| all | (a ^ b))) == 0
@@ -122,8 +142,9 @@ pub enum Purpose {
     /// There is a machine that hibernated; without the passphrase it is lost.
     Resume,
     /// A first passphrase, another one, or none any more.
-    Set,
-    Replace,
+    /// With a part of the key in the TPM, if so.
+    Set(bool),
+    Replace(bool),
     Remove,
 }
 
@@ -176,8 +197,8 @@ impl Purpose {
         match self {
             Self::Unlock => "unlock",
             Self::Resume => "resume",
-            Self::Set => "set",
-            Self::Replace => "replace",
+            Self::Set(_) => "set",
+            Self::Replace(_) => "replace",
             Self::Remove => "remove",
         }
     }
@@ -196,10 +217,12 @@ impl Verdict {
 }
 
 /// What is to be tried: Argon2id of `phrase`. Without a salt it is a new
-/// passphrase, and salt and cost are the caller's to choose.
+/// passphrase, and salt and cost are the caller's to choose. With `chip` the
+/// TPM has a part in it.
 pub struct Work<'a> {
     pub phrase: &'a [u8],
     pub known: Option<(Cost, [u8; SALT])>,
+    pub chip: bool,
 }
 
 /// The passphrase being asked for. It shows itself to nobody and is wiped as
@@ -234,7 +257,7 @@ const FREE: u32 = 3;
 impl Asking {
     /// None if there is no passphrase to ask for, or one already.
     pub fn new(purpose: Purpose, record: Option<Record>) -> Option<Self> {
-        if (purpose == Purpose::Set) == record.is_some() {
+        if matches!(purpose, Purpose::Set(_)) == record.is_some() {
             return None;
         }
         let stage = if record.is_some() { Stage::Current } else { Stage::New };
@@ -307,7 +330,7 @@ impl Asking {
         let empty = self.len == 0;
         self.clear();
         match self.purpose {
-            Purpose::Set | Purpose::Replace | Purpose::Remove => Event::Left,
+            Purpose::Set(_) | Purpose::Replace(_) | Purpose::Remove => Event::Left,
             Purpose::Resume if empty && self.said == Said::Leaving => Event::Left,
             Purpose::Resume if empty => {
                 self.said = Said::Leaving;
@@ -350,7 +373,12 @@ impl Asking {
     /// What is to be tried now, if anything is.
     pub fn work(&self) -> Option<Work<'_>> {
         let known = self.record.filter(|_| self.stage == Stage::Current).map(|record| (record.cost, record.salt));
-        self.waits.then_some(Work { phrase: &self.typed[..self.len], known })
+        let chip = match (self.record, self.purpose) {
+            (Some(record), _) if known.is_some() => record.chip,
+            (_, Purpose::Set(chip) | Purpose::Replace(chip)) => chip,
+            _ => false,
+        };
+        self.waits.then_some(Work { phrase: &self.typed[..self.len], known, chip })
     }
 
     /// It could not be tried: what was typed stays.
@@ -383,7 +411,7 @@ impl Asking {
                 Verdict::Open
             }
             Purpose::Remove => Verdict::Remove,
-            Purpose::Set | Purpose::Replace => {
+            Purpose::Set(_) | Purpose::Replace(_) => {
                 self.stage = Stage::New;
                 Verdict::Next
             }
@@ -395,15 +423,43 @@ impl Asking {
 mod tests {
     use super::*;
 
-    const RECORD: Record = Record { cost: Cost { blocks: 64, passes: 3 }, salt: [7; SALT], public: [9; KEY] };
+    const RECORD: Record = Record { cost: Cost { blocks: 64, passes: 3 }, salt: [7; SALT], public: [9; KEY], chip: false };
     const OTHER: Record = Record { public: [8; KEY], ..RECORD };
+
+    #[test]
+    fn both_parts_make_the_key_and_the_tpm_sees_neither() {
+        let made = [joined(&[1; KEY], &[2; KEY]), joined(&[1; KEY], &[3; KEY]), joined(&[4; KEY], &[2; KEY]), chip_password(&[1; KEY]), chip_password(&[4; KEY]), Some([1; KEY]), Some([2; KEY])];
+        for (n, one) in made.iter().enumerate() {
+            assert!(one.is_some() && made[n + 1..].iter().all(|other| other != one), "{n}");
+        }
+        for (purpose, record, chip) in [
+            (Purpose::Set(true), None, true), (Purpose::Set(false), None, false), (Purpose::Unlock, Some(Record { chip: true, ..RECORD }), true),
+            (Purpose::Replace(true), Some(RECORD), false), (Purpose::Replace(false), Some(Record { chip: true, ..RECORD }), true),
+        ] {
+            let mut asking = Asking::new(purpose, record).unwrap();
+            let try_it = |asking: &mut Asking| {
+                asking.write("long enough");
+                asking.enter(0);
+                asking.work().map(|work| work.chip)
+            };
+            let first = try_it(&mut asking).or_else(|| try_it(&mut asking));
+            assert_eq!(first, Some(chip), "{purpose:?}");
+            if let Purpose::Replace(new) = purpose {
+                assert_eq!(asking.answer(record.unwrap(), 0), Verdict::Next);
+                try_it(&mut asking);
+                assert_eq!(try_it(&mut asking), Some(new));
+            }
+        }
+    }
 
     #[test]
     fn a_record_is_read_as_it_was_written_and_nothing_else_is() {
         let text = RECORD.text();
         assert_eq!(Record::read(&text), Some(RECORD));
         assert_eq!(Record::read(&text[..text.len() - 2]), None);
-        for (at, byte) in [(0, b'1'), (0, b'x'), (1, b'2'), (10, b'f'), (11, b'0'), (3, b'1'), (8, b'f')] {
+        let chip = Record { chip: true, ..RECORD };
+        assert_eq!(Record::read(&chip.text()), Some(chip));
+        for (at, byte) in [(0, b'1'), (0, b'x'), (1, b'3'), (10, b'f'), (11, b'0'), (3, b'1'), (8, b'f')] {
             let mut other = text;
             other[at] = byte;
             assert_eq!(Record::read(&other), None, "{at}");
@@ -428,8 +484,8 @@ mod tests {
 
     #[test]
     fn a_new_one_is_typed_twice() {
-        assert!(Asking::new(Purpose::Set, Some(RECORD)).is_none() && Asking::new(Purpose::Unlock, None).is_none());
-        let mut asking = Asking::new(Purpose::Set, None).unwrap();
+        assert!(Asking::new(Purpose::Set(false), Some(RECORD)).is_none() && Asking::new(Purpose::Unlock, None).is_none());
+        let mut asking = Asking::new(Purpose::Set(true), None).unwrap();
         typed(&mut asking, "şşşşşşş");
         assert_eq!((asking.said(), asking.stage(), asking.count()), (Said::TooShort, Stage::New, 0));
         typed(&mut asking, "a long one");
@@ -487,14 +543,14 @@ mod tests {
         assert_eq!(back.answer(RECORD, 0), Verdict::Open);
         assert!(back.busy() && back.work().is_none());
         assert_eq!([back.write("x"), back.escape(), back.enter(0)], [Event::None; 3]);
-        for purpose in [Purpose::Replace, Purpose::Remove] {
+        for purpose in [Purpose::Replace(true), Purpose::Remove] {
             assert_eq!(Asking::new(purpose, Some(RECORD)).unwrap().escape(), Event::Left);
         }
     }
 
     #[test]
     fn another_one_or_none_needs_the_present_one() {
-        for (purpose, want) in [(Purpose::Replace, Verdict::Next), (Purpose::Remove, Verdict::Remove)] {
+        for (purpose, want) in [(Purpose::Replace(true), Verdict::Next), (Purpose::Remove, Verdict::Remove)] {
             let mut asking = Asking::new(purpose, Some(RECORD)).unwrap();
             asking.write("x");
             asking.enter(0);

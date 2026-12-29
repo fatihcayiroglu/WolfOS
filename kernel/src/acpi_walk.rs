@@ -767,7 +767,9 @@ fn discover_inner(
             false
         }
     };
-    #[cfg(not(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke")))]
+    #[cfg(wolfos_desktop)]
+    crate::tpm_desk::found(hhdm, memmap, tpm2, tpm_clear_of_ecam);
+    #[cfg(not(any(wolfos_desktop, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke")))]
     let _ = tpm_clear_of_ecam;
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");

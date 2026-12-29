@@ -305,6 +305,9 @@ mod launcher;
 mod taskbar;
 #[cfg(any(test, wolfos_desktop))]
 mod wolf_settings;
+// What is left when the kernel stops (ADR-0526).
+#[cfg(wolfos_desktop)]
+mod last_log;
 // The passphrase: Argon2id and X25519 (ADR-0524).
 #[cfg(wolfos_desktop)]
 mod vault;
@@ -1144,13 +1147,15 @@ mod device_watch;
 mod machine_profile;
 mod ecam_window;
 mod bar_window;
-#[cfg(feature = "qemu-tpm-crb-smoke")]
+#[cfg(any(wolfos_desktop, feature = "qemu-tpm-crb-smoke"))]
 mod tpm_crb;
+#[cfg(wolfos_desktop)]
+mod tpm_desk;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_nv;
-#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
+#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke", wolfos_desktop))]
 mod tpm_tis;
-#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_tis_probe;
 mod pcie_port_report;
 mod smp;
@@ -1569,6 +1574,8 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_fmt(format_args!("WOLFOS_PMM_ERROR {error:?}\n"));
         halt_forever();
     }
+    #[cfg(wolfos_desktop)]
+    last_log::begin(hhdm.offset);
     let stats = pmm::statistics();
     serial::write_fmt(format_args!(
         "WOLFOS_PMM_OK regions={} total_frames={} free_frames={} metadata_frames={} bitmap_bytes={}\n",
@@ -2665,7 +2672,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
 
 pub fn halt_forever() -> ! {
     #[cfg(wolfos_desktop)]
-    trial::restart_if_on();
+    {
+        last_log::stop();
+        trial::restart_if_on();
+    }
     loop {
         // SAFETY: interrupts are disabled before halting in P0.
         unsafe { asm!("cli; hlt", options(nomem, nostack)); }
