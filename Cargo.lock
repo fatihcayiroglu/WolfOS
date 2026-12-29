@@ -228,6 +228,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -889,6 +890,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "cmac",
+ "curve25519-dalek",
  "ed25519-dalek",
  "limine",
  "sha2",

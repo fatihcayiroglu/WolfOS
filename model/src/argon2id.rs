@@ -184,28 +184,49 @@ impl Argon2id {
 }
 
 /// BLAKE2b's round with multiplications, over the rows and then the columns.
+/// Its words are taken out first and put back after: this is where all the
+/// time goes, also in a kernel built to be small.
 fn permute(block: &mut Block) {
-    let mut round = |at: &dyn Fn(usize) -> usize| {
-        let mut mix = |a: usize, b: usize, c: usize, d: usize| {
-            let [a, b, c, d] = [a, b, c, d].map(at);
-            let step = |x: u64, y: u64| x.wrapping_add(y).wrapping_add(2u64.wrapping_mul((x & 0xffff_ffff).wrapping_mul(y & 0xffff_ffff)));
-            for (first, second) in [(32, 24), (16, 63)] {
-                block[a] = step(block[a], block[b]);
-                block[d] = (block[d] ^ block[a]).rotate_right(first);
-                block[c] = step(block[c], block[d]);
-                block[b] = (block[b] ^ block[c]).rotate_right(second);
-            }
-        };
-        for (a, b, c, d) in [(0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15), (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14)] {
-            mix(a, b, c, d);
-        }
-    };
-    for row in 0..8 {
-        round(&|n| 16 * row + n);
+    for row in block.as_chunks_mut::<16>().0 {
+        round(row);
     }
     for column in 0..8 {
-        round(&|n| n / 2 * 16 + 2 * column + n % 2);
+        let mut words = [0; 16];
+        for (n, pair) in words.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = [block[16 * n + 2 * column], block[16 * n + 2 * column + 1]];
+        }
+        round(&mut words);
+        for (n, pair) in words.as_chunks::<2>().0.iter().enumerate() {
+            [block[16 * n + 2 * column], block[16 * n + 2 * column + 1]] = *pair;
+        }
     }
+}
+
+#[inline(always)]
+fn mix(mut a: u64, mut b: u64, mut c: u64, mut d: u64) -> [u64; 4] {
+    let step = |x: u64, y: u64| x.wrapping_add(y).wrapping_add(2u64.wrapping_mul((x & 0xffff_ffff).wrapping_mul(y & 0xffff_ffff)));
+    a = step(a, b);
+    d = (d ^ a).rotate_right(32);
+    c = step(c, d);
+    b = (b ^ c).rotate_right(24);
+    a = step(a, b);
+    d = (d ^ a).rotate_right(16);
+    c = step(c, d);
+    b = (b ^ c).rotate_right(63);
+    [a, b, c, d]
+}
+
+fn round(words: &mut [u64; 16]) {
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut i, mut j, mut k, mut l, mut m, mut n, mut o, mut p] = *words;
+    [a, e, i, m] = mix(a, e, i, m);
+    [b, f, j, n] = mix(b, f, j, n);
+    [c, g, k, o] = mix(c, g, k, o);
+    [d, h, l, p] = mix(d, h, l, p);
+    [a, f, k, p] = mix(a, f, k, p);
+    [b, g, l, m] = mix(b, g, l, m);
+    [c, h, i, n] = mix(c, h, i, n);
+    [d, e, j, o] = mix(d, e, j, o);
+    *words = [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p];
 }
 
 /// The RFC's hash of any length: `put` is given each piece and its place.
