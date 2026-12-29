@@ -912,6 +912,12 @@ pub struct ProcInfo {
     pub affinity: u64,
     pub migrations: u32,
 }
+impl ProcInfo {
+    /// It ended by itself, well or not, and was not stopped.
+    pub fn exited(&self) -> bool {
+        matches!(self.state, ProcState::Ended(RunEnd::Exited(_)))
+    }
+}
 
 /// How much of the CPU a process gets (ADR-0346): the slices it runs in
 /// a row in each round.

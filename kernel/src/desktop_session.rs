@@ -1265,10 +1265,10 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                 ));
                 // Its parent can wait for that now (ADR-0439).
                 // SAFETY: as above.
-                unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
+                let heard = unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
                 // SAFETY: as above.
                 unsafe { (*(&raw mut SYNCS)).ended(p.pid) };
-                desk.process_ended(&info(p))
+                desk.process_ended(&info(p), heard)
             }
         };
         if let Err(error) = result {

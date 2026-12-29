@@ -104,15 +104,18 @@ impl<const SLOTS: usize> Children<SLOTS> {
     }
 
     /// Process `pid` ended with `status`: its parent can wait for it, and
-    /// its own children go on without one.
-    pub fn ended(&mut self, pid: u64, status: i32) {
+    /// its own children go on without one. Whether there is a parent to hear it.
+    pub fn ended(&mut self, pid: u64, status: i32) -> bool {
+        let mut heard = false;
         for slot in &mut self.slots {
             if slot.is_some_and(|c| c.parent == pid) {
                 *slot = None;
             } else if let Some(child) = slot.as_mut().filter(|c| c.pid == pid) {
                 child.ended = Some(status);
+                heard = true;
             }
         }
+        heard
     }
 
     /// Serve `pid`'s call, made at tick `since`; it is `now`.
@@ -321,7 +324,7 @@ mod tests {
         // Any child, whichever ends.
         let (a, b) = (w.spawn(1, b"hello\0").unwrap(), w.spawn(1, b"hello\0").unwrap());
         assert_eq!(w.now(1, SYS_WAIT, [0, 0, 0], b""), Ok(0));
-        w.children.ended(b, 0);
+        assert!(w.children.ended(b, 0));
         assert_eq!(w.now(1, SYS_WAIT, [0, 0, 0], b""), Ok(b << 32));
         w.children.ended(a, 3);
         assert_eq!(w.now(1, SYS_WAIT, [0, 0, 0], b""), Ok(a << 32 | 3));
@@ -343,9 +346,9 @@ mod tests {
         assert_eq!(w.kernel.killed, [child], "an ended one is not ended again");
         // A parent's end leaves its children running, with no parent.
         let orphan = w.spawn(1, b"spin\0").unwrap();
-        w.children.ended(1, 0);
+        assert!(!w.children.ended(1, 0), "nobody started it");
         assert_eq!(w.now(1, SYS_WAIT, [orphan, 0, 0], b""), Err(-10));
-        w.children.ended(orphan, 0);
+        assert!(!w.children.ended(orphan, 0));
         assert!(w.children.slots.iter().all(Option::is_none));
     }
 
