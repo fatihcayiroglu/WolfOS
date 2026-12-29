@@ -28,7 +28,7 @@ use wolfos_model::usb_audio;
 use wolfos_model::usb_input::{self, Queue, Repeat};
 use wolfos_model::usb_ledger::{self, Entry, Name, State, What, class_name};
 
-use crate::desktop_disk::{BLOCK, Drive, Failure};
+use crate::desktop_disk::{BLOCK, Command, Drive, Failure};
 use crate::hid_report::{self, PointerLayout, touchpad};
 use crate::device_watch;
 use crate::pci::PciAddress;
@@ -1569,13 +1569,6 @@ impl<'a> Host<'a> {
         }
     }
 
-    /// One command to the disk in `spot`, from its volume, waited for.
-    fn disk_command(&mut self, spot: usize, command: storage::Command) -> Result<(), Failure> {
-        let index = self.disk_in(spot)?;
-        let done = self.piped(index, |host, slot, pipes| host.scsi(slot, pipes, command));
-        self.judge(index, command, done)
-    }
-
     /// Start one there; `disk_ended` tells how it went.
     fn disk_start(&mut self, spot: usize, command: storage::Command) -> Result<(), Failure> {
         let index = self.disk_in(spot)?;
@@ -1889,6 +1882,7 @@ impl audio_service::Backend for Sound {
 pub(crate) struct Stick {
     spot: usize,
     blocks: u64,
+    under_way: Command,
 }
 
 pub(crate) fn stick() -> Option<Stick> {
@@ -1896,26 +1890,30 @@ pub(crate) fn stick() -> Option<Stick> {
         let (index, blocks) = host.disk()?;
         let spot = host.devices[index].as_ref()?.way.spot;
         host.lent = Some(spot);
-        Some(Stick { spot, blocks })
+        Some(Stick { spot, blocks, under_way: Command::Flush })
     })
     .flatten()
 }
 
+/// One command at a time: the stick's protocol has no other way.
 impl Drive for Stick {
     fn blocks(&self) -> u64 {
         self.blocks
     }
-    fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure> {
-        let command = storage::read10(lba, (blocks.len() / BLOCK) as u16, BLOCK as u32).map_err(|_| Failure::Refused)?;
-        with(|host| {
-            host.disk_command(self.spot, command)?;
-            fence(Ordering::Acquire);
-            blocks.copy_from_slice(&host.frames.page(FROM_DISK)[..blocks.len()]);
-            Ok(())
-        })
-        .unwrap_or(Err(Failure::Refused))
+    fn start_read(&mut self, _: usize, lba: u64, count: usize) -> Result<(), Failure> {
+        self.under_way = Command::Read(0);
+        let command = storage::read10(lba, count as u16, BLOCK as u32).map_err(|_| Failure::Refused)?;
+        with(|host| host.disk_start(self.spot, command)).unwrap_or(Err(Failure::Refused))
     }
-    fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
+    fn take(&mut self, _: usize, blocks: &mut [u8]) {
+        with(|host| {
+            fence(Ordering::Acquire);
+            let length = blocks.len().min(PAGE_BYTES);
+            blocks[..length].copy_from_slice(&host.frames.page(FROM_DISK)[..length]);
+        });
+    }
+    fn start_write(&mut self, _: usize, lba: u64, blocks: &[u8], _: bool) -> Result<(), Failure> {
+        self.under_way = Command::Write(0);
         let command = storage::write10(lba, (blocks.len() / BLOCK) as u16, BLOCK as u32).map_err(|_| Failure::Refused)?;
         with(|host| {
             host.frames.page(TO_DISK)[..blocks.len()].copy_from_slice(blocks);
@@ -1924,10 +1922,16 @@ impl Drive for Stick {
         .unwrap_or(Err(Failure::Refused))
     }
     fn start_flush(&mut self) -> Result<(), Failure> {
+        self.under_way = Command::Flush;
         with(|host| host.disk_start(self.spot, storage::synchronize_cache())).unwrap_or(Err(Failure::Refused))
     }
-    fn finished(&mut self) -> Option<Result<(), Failure>> {
-        with(|host| host.disk_ended(self.spot)).unwrap_or(Some(Err(Failure::Broken("host_gone"))))
+    fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
+        let ended = with(|host| host.disk_ended(self.spot)).unwrap_or(Some(Err(Failure::Broken("host_gone"))))?;
+        Some((self.under_way, ended))
+    }
+    /// It was unplugged or given up: another one in the port is not this disk.
+    fn restart(&mut self) -> Result<(), &'static str> {
+        Err("unplugged")
     }
     /// The keyboard is heard, and a transfer that never ends is given up.
     fn waiting(&mut self) {

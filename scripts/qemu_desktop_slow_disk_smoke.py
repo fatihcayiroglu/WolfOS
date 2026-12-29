@@ -6,11 +6,13 @@ One 8 MiB image on the normal ISO's IDE disk goes through these boots:
 1. formatted, and a program installed on it;
 2. with a disk held to 8 writes a second, the program is copied four times:
    the desktop takes command after command while the disk is still busy, and
-   `disk sync` returns once the image has them;
+   `disk sync` returns once the image has them; a program that saves is told
+   whether its file is on the disk, and `halt` waits for the last copy;
 3. copied again and the power cut with writes still waiting;
-4. whole by `disk check`, with everything synced before;
+4. read by itself, as the volume was not closed, and whole; one damaged after
+   that is named, and one that was closed is not read (ADR-0483);
 5. the disk refuses every superblock, after the save was promised: the desktop
-   says so, writes nothing more, and still reads;
+   says so, writes nothing more, still reads, and halts when asked again;
 6. whole again, with what was there before the refusals.
 
 QEMU's disk only: this proves nothing about a physical one.
@@ -25,7 +27,7 @@ import time
 from qemu_desktop_screens_smoke import KEYS, READY, Guest
 
 DISK_BYTES = 8 << 20
-RATE = 8
+RATE = 2
 SLOW = f",throttling.iops-write={RATE}"
 
 
@@ -50,6 +52,11 @@ def boot(iso, work, name, drive, steps, dies=False, fails=False):
         steps(guest)
         if not dies:
             start = enter(guest, "halt")
+            if fails:
+                # What is lost is said first.
+                guest.wait("WOLFOS_DESKTOP_STAYS until=saved", start, 10)
+                time.sleep(2)
+                start = enter(guest, "halt")
             guest.wait("WOLFOS_DESKTOP_HALT", start, 60)
         if ("WOLFOS_DISK_FAILED" in guest.text) != fails or "WOLFOS_DESKTOP_ERROR" in guest.text:
             raise ValueError("the disk or the desktop said an error" if not fails else "the disk's failure was not said")
@@ -59,6 +66,11 @@ def boot(iso, work, name, drive, steps, dies=False, fails=False):
         raise
     finally:
         guest.close()
+
+
+def today(guest, status):
+    start = enter(guest, "run today x", "run")
+    guest.wait(rf"WOLFOS_APP_EXIT name=today pid=\d+ exit={status} ", start, 30)
 
 
 def files(text):
@@ -88,14 +100,19 @@ def main():
             for copy in "abde":
                 enter(guest, f"cp hello.elf {copy}")
                 held.append(guest.held)
+            today(guest, 3)
             enter(guest, "disk sync", "disk_sync", 120)
+            today(guest, 0)
             if image.read_bytes().count(b"\x7fELF") != elf + 4:
                 raise ValueError("a copy is not on the image after disk sync")
+            enter(guest, "cp hello.elf i")
 
         text = boot(iso, work, "slow", plain + SLOW, slow)
+        if text.count("WOLFOS_DESKTOP_STAYS until=saved") != 1 or image.read_bytes().count(b"\x7fELF") != elf + 5:
+            raise ValueError("halt did not wait for the last copy")
         said = re.search(r"WOLFOS_DISK_QUEUE writes=(\d+) flushes=\d+ promised=(\d+) ", text)
         # The first second's writes are free of the limit.
-        disk = (int(said[1]) - RATE) / RATE / len(held)
+        disk = (int(said[1]) - RATE) / RATE / (len(held) + 3)
         if not int(said[2]) or disk < 1 or max(held) > disk / 2:
             raise ValueError(f"a copy held the desktop for {max(held):.2f} s, and the disk for {disk:.1f} s: {said[0]}")
         print(f"PASS: a copy held the desktop for {max(held):.2f} s at most, and the disk for {disk:.1f} s", flush=True)
@@ -104,17 +121,39 @@ def main():
             enter(guest, "cd apps")
             for copy in "fgh":
                 enter(guest, f"cp hello.elf {copy}")
+                if copy == "f":
+                    # From here on the volume is not a closed one.
+                    enter(guest, "disk sync", "disk_sync", 60)
 
         boot(iso, work, "cut", plain + SLOW, cut, dies=True)
 
         def check(guest):
             enter(guest, "disk check", "disk_check")
 
-        text = boot(iso, work, "whole", plain, check)
+        def cut_off(guest):
+            # By itself, and once more when asked.
+            guest.wait(r"WOLFOS_DISK_CHECK reason=not_closed files=\d+ bytes=\d+ damaged=0\s", 0, 30)
+            check(guest)
+
+        if "WOLFOS_DISK_CHECK" in text:
+            raise ValueError("a volume that was closed, or is new, was read")
+        text = boot(iso, work, "whole", plain, cut_off)
         kept = files(text)
-        if image.read_bytes().count(b"\x7fELF") < elf + 4:
+        if image.read_bytes().count(b"\x7fELF") < elf + 5:
             raise ValueError("a synced copy is gone")
         print(f"PASS: the power cut with writes waiting left a whole volume of {kept} files", flush=True)
+
+        # One bit of the first program changes while the volume is closed: only who asks
+        # hears of it. The same after a cut: it is said at once.
+        whole = image.read_bytes()
+        at = whole.index(b"\x7fELF") + 100
+        image.write_bytes(whole[:at] + bytes([whole[at] ^ 1]) + whole[at + 1:])
+        damaged = lambda guest: enter(guest, "disk check", "disk_check_damaged") and enter(guest, "mkdir q")
+        if "WOLFOS_DISK_CHECK" in boot(iso, work, "damaged", plain, damaged, dies=True):
+            raise ValueError("a volume that was closed was read")
+        boot(iso, work, "said", plain, lambda guest: guest.wait("WOLFOS_DISK_CHECK reason=not_closed .* damaged=1\\s", 0, 30))
+        image.write_bytes(whole)
+        print("PASS: a damaged file is found by itself after a cut", flush=True)
 
         rule = work / "fault.conf"
         rule.write_text("".join(f'[inject-error]\nevent = "none"\niotype = "write"\nerrno = "5"\nsector = "{n}"\n' for n in (0, 1)))

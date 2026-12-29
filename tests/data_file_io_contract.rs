@@ -390,7 +390,7 @@ fn errno_values_are_distinct_and_negative() {
         (DataError::TooLarge, EFBIG), (DataError::NotMounted, ENODEV),
         (DataError::Fs(FsError::NotFound), ENOENT), (DataError::Fs(FsError::BadName), EINVAL),
         (DataError::Fs(FsError::Remount), EIO), (DataError::Fs(FsError::Corrupt), EIO),
-        (DataError::Fs(FsError::Io), EIO),
+        (DataError::Fs(FsError::Io), EIO), (DataError::Fs(FsError::Ejected), EIO),
     ];
     for (error, want) in all {
         assert_eq!(errno(error), want, "{error:?}");

@@ -50,6 +50,15 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
     access[DATA_A] = (false, true);
     access[DATA_B] = (false, true);
     access[DATA_C] = (true, true);
+    #[cfg(nvme_desktop)]
+    {
+        let mut more = 0;
+        while more < wolfos_model::write_behind::LANES - 1 {
+            access[nvme::MORE_IN + more] = (false, true);
+            access[nvme::MORE_OUT + more] = (true, false);
+            more += 1;
+        }
+    }
     access
 };
 
@@ -129,8 +138,9 @@ pub(crate) fn report(evidence: &Evidence, controller_was_enabled: bool, (read_on
 
 #[cfg(nvme_desktop)]
 mod desktop {
-    use super::{DATA_A, DATA_C, Frames, Io, NSID, Queue, Regs, layout, nvme};
-    use crate::desktop_disk::{BLOCK, Drive, Failure};
+    use super::{DATA_A, DATA_C, Frames, Io, NSID, Regs, layout, nvme};
+    use crate::nvme_driver_smoke::PolledController;
+    use crate::desktop_disk::{BLOCK, Command, Drive, Failure, LANES};
     use crate::patience::Patience;
     #[cfg(not(protected_desktop))]
     use crate::desktop_disk;
@@ -143,73 +153,122 @@ mod desktop {
     }
 
     struct Namespace<'a> {
-        io: &'a mut Queue,
-        regs: Regs,
+        controller: &'a mut PolledController,
         frames: &'a Frames,
-        blocks: u64,
-        under_way: Option<UnderWay>,
+        under_way: [Option<UnderWay>; 2 * LANES + 1],
     }
 
-    /// The command the controller has, and how long it has had it.
+    /// A command the controller has, and how long it has had it.
     struct UnderWay {
         cid: u16,
         patience: Patience,
-        looks: u64,
+    }
+
+    const _: () = assert!(nvme::MORE_OUT - nvme::MORE_IN == LANES - 1 && 2 * LANES + 1 < nvme::IO_ENTRIES as usize);
+
+    /// The page a lane reads into, and the one it writes from.
+    const fn page_in(lane: usize) -> usize {
+        if lane == 0 { DATA_A } else { nvme::MORE_IN + lane - 1 }
+    }
+    const fn page_out(lane: usize) -> usize {
+        if lane == 0 { DATA_C } else { nvme::MORE_OUT + lane - 1 }
     }
 
     impl Namespace<'_> {
-        fn command(&mut self, build: impl FnOnce(u16) -> layout::Command) -> Result<(), Failure> {
-            let completion = self.io.execute(self.regs, build).map_err(Failure::Broken)?;
-            if completion.succeeded() { Ok(()) } else { Err(Failure::Refused) }
-        }
-
-        fn start(&mut self, build: impl FnOnce(u16) -> layout::Command) -> Result<(), Failure> {
-            let cid = self.io.cid();
-            let tail = self.io.push(build(cid)).map_err(Failure::Broken)?;
-            self.regs.ring_submission(self.io.qid, tail);
-            self.under_way = Some(UnderWay { cid, patience: Patience::new(nvme::WAIT_SPINS), looks: 0 });
+        /// `at` is the command's place in `under_way`.
+        fn start(&mut self, at: usize, build: impl FnOnce(u16) -> layout::Command) -> Result<(), Failure> {
+            let (io, regs) = (&mut self.controller.io, self.controller.regs);
+            let cid = io.cid();
+            let tail = io.push(build(cid)).map_err(Failure::Broken)?;
+            regs.ring_submission(io.qid, tail);
+            self.under_way[at] = Some(UnderWay { cid, patience: Patience::new(nvme::WAIT_SPINS) });
             Ok(())
         }
 
-        fn look(&mut self) -> Result<Option<layout::Completion>, &'static str> {
-            let Some(command) = &mut self.under_way else { return Ok(None) };
-            if let Some(completion) = self.io.take(self.regs)? {
-                return if completion.cid == command.cid { Ok(Some(completion)) } else { Err("completion_for_other_command") };
+        /// A command that has ended: its place, and whether it did what was asked.
+        fn look(&mut self) -> Result<Option<(usize, bool)>, &'static str> {
+            if let Some(completion) = self.controller.io.take(self.controller.regs)? {
+                let at = self.under_way.iter().position(|command| command.as_ref().is_some_and(|command| command.cid == completion.cid));
+                let at = at.ok_or("completion_for_other_command")?;
+                self.under_way[at] = None;
+                return Ok(Some((at, completion.succeeded())));
             }
-            if command.looks % nvme::FATAL_CHECK_EVERY == 0 && layout::fatal(Regs::csts()) {
+            if layout::fatal(Regs::csts()) {
                 return Err("controller_fatal_status");
             }
-            command.looks += 1;
-            if command.patience.still() { Ok(None) } else { Err("command_timeout") }
+            let mut patient = true;
+            for command in self.under_way.iter_mut().flatten() {
+                patient &= command.patience.still();
+            }
+            if patient { Ok(None) } else { Err("command_timeout") }
         }
     }
 
     impl Drive for Namespace<'_> {
         fn blocks(&self) -> u64 {
-            self.blocks
+            self.controller.namespace.size_blocks
         }
-        fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure> {
-            let buffer = self.frames.dma[DATA_A];
-            self.command(|cid| layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, (blocks.len() / BLOCK) as u32))?;
-            blocks.copy_from_slice(&self.frames.page(DATA_A)[..blocks.len()]);
-            Ok(())
+        fn lanes(&self) -> usize {
+            LANES
         }
-        fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
-            self.frames.page(DATA_C)[..blocks.len()].copy_from_slice(blocks);
-            let buffer = self.frames.dma[DATA_C];
-            self.start(|cid| layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, (blocks.len() / BLOCK) as u32))
+        fn start_read(&mut self, lane: usize, lba: u64, count: usize) -> Result<(), Failure> {
+            let buffer = self.frames.dma[page_in(lane)];
+            self.start(lane, |cid| layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, count as u32))
+        }
+        fn take(&mut self, lane: usize, blocks: &mut [u8]) {
+            blocks.copy_from_slice(&self.frames.page(page_in(lane))[..blocks.len()]);
+        }
+        fn start_write(&mut self, lane: usize, lba: u64, blocks: &[u8], through: bool) -> Result<(), Failure> {
+            self.frames.page(page_out(lane))[..blocks.len()].copy_from_slice(blocks);
+            let buffer = self.frames.dma[page_out(lane)];
+            self.start(LANES + lane, |cid| {
+                let write = layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, (blocks.len() / BLOCK) as u32);
+                if through { layout::through(write) } else { write }
+            })
+        }
+        fn writes_through(&self) -> bool {
+            true
         }
         fn start_flush(&mut self) -> Result<(), Failure> {
-            self.start(|cid| layout::flush(cid, NSID))
+            self.start(2 * LANES, |cid| layout::flush(cid, NSID))
         }
-        fn finished(&mut self) -> Option<Result<(), Failure>> {
-            let ended = match self.look() {
-                Ok(completion) if completion?.succeeded() => Ok(()),
-                Ok(_) => Err(Failure::Refused),
-                Err(why) => Err(Failure::Broken(why)),
+        fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
+            let (at, ended) = match self.look() {
+                Ok(ended) => ended.map(|(at, well)| (at, if well { Ok(()) } else { Err(Failure::Refused) }))?,
+                // Which one it says it of makes no difference.
+                Err(why) => (2 * LANES, Err(Failure::Broken(why))),
             };
-            self.under_way = None;
-            Some(ended)
+            let command = match at {
+                0..LANES => Command::Read(at),
+                at if at < 2 * LANES => Command::Write(at - LANES),
+                _ => Command::Flush,
+            };
+            Some((command, ended))
+        }
+        /// A controller reset: once it says it is not ready it has dropped
+        /// every command and touches no page any more.
+        fn restart(&mut self) -> Result<(), &'static str> {
+            Regs::write32(layout::REG_CC, 0);
+            let mut patience = Patience::new(nvme::WAIT_SPINS / 64);
+            while layout::ready(Regs::csts()) {
+                if !patience.more() {
+                    return Err("reset_timeout");
+                }
+                core::hint::spin_loop();
+            }
+            for role in [super::ASQ, super::ACQ, super::IOSQ, super::IOCQ, super::IDENTIFY] {
+                self.frames.page(role).fill(0);
+            }
+            self.under_way = [const { None }; 2 * LANES + 1];
+            let mut again = nvme::bring_up_polled(self.frames, &mut false)?;
+            if again.namespace.size_blocks != self.controller.namespace.size_blocks || again.namespace.block_bytes as usize != BLOCK {
+                return Err("other_namespace_after_reset");
+            }
+            again.admin.commands += self.controller.admin.commands;
+            again.io.commands += self.controller.io.commands;
+            *self.controller = again;
+            serial::write_line("WOLFOS_DISK_RESTARTED bus=nvme");
+            Ok(())
         }
         #[cfg(protected_desktop)]
         fn waiting(&mut self) {
@@ -241,11 +300,12 @@ mod desktop {
         probes: impl FnOnce(&mut Io<'_>, &Frames) -> Result<(), &'static str>,
     ) -> Result<Evidence, &'static str> {
         let mut controller = nvme::bring_up_polled(frames, controller_was_enabled)?;
-        let (regs, namespace) = (controller.regs, controller.namespace);
+        let namespace = controller.namespace;
         if namespace.block_bytes as usize != BLOCK {
             return Err("namespace_blocks_not_512_bytes");
         }
-        desktop(&mut Namespace { io: &mut controller.io, regs, frames, blocks: namespace.size_blocks, under_way: None })?;
+        desktop(&mut Namespace { controller: &mut controller, frames, under_way: [const { None }; 2 * LANES + 1] })?;
+        let regs = controller.regs;
         let mut io = Io { queue: &mut controller.io, regs, blocks: (layout::PAGE_BYTES / BLOCK) as u32 };
         if io.read(frames.dma[DATA_C])? != 0 {
             return Err("reference_read_failed");

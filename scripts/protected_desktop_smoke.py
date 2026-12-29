@@ -53,7 +53,7 @@ TONE = (440, 4000)  # Hz, ms
 # one file takes far longer than the sound that is ever queued.
 SLOW = ",throttling.iops-write=2"
 # name: frames in all, read-only, write-only and both
-DEVICES = {"xhci": (61, 34, 19, 8), "nvme": (8, 2, 5, 1), "ahci": (6, 1, 3, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
+DEVICES = {"xhci": (61, 34, 19, 8), "nvme": (14, 5, 8, 1), "ahci": (12, 4, 6, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
 ATTACHED = re.compile(
     r"^WOLFOS_DEVICE_ATTACHED name=(\w+) bdf=00:([0-9a-f]{2})\.([0-7]) sid=0x([0-9a-f]{4}) domain=(\d+) iova_base=0x([0-9a-f]+) "
     r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) isolation=111111 permits=1$")
@@ -246,10 +246,10 @@ def require(problem: str | None):
         raise ValueError(problem)
 
 
-def check_tone(sink: Path):
+def check_tone(sink: Path, played: tuple[int, int] = TONE):
     """The whole tone and nothing else, sample for sample."""
     heard = sounds(sink.read_bytes()[:sink.stat().st_size // 4 * 4])
-    expected, _ = trimmed(tone(*TONE))
+    expected, _ = trimmed(tone(*played))
     if len(heard) != 1 or mono(heard[0]) != expected:
         raise ValueError(f"heard {[len(one) for one in heard]} frames, want the {len(expected)} of one tone")
 

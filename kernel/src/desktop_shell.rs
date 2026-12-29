@@ -21,6 +21,7 @@ mod shell_command;
 #[cfg(not(test))]
 use crate::shell_command;
 use shell_command::Command;
+use wolfos_model::write_behind::Progress;
 use wolfos_model::screen_modes::{self, SCREENS};
 use wolfos_model::screenshot::Shot;
 use wolfos_model::display_features::Features;
@@ -52,7 +53,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
     b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
@@ -1173,6 +1174,11 @@ pub trait Volume {
     fn storage(&mut self) -> Storage {
         Storage::default()
     }
+    /// Whether reading `path`, or with `copies` copying it, would not wait for
+    /// the disk (ADR-0481). If not, it is on its way: ask again.
+    fn ready(&mut self, _path: &str, _copies: bool) -> bool {
+        true
+    }
     /// Make the waiting blank disk the volume; its size in KiB.
     fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
         Err(b"no_disk")
@@ -1200,6 +1206,20 @@ pub trait Volume {
     fn check_system(&mut self, _each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
         Ok(())
     }
+    /// Whether every change is on the disk, or never will be: `settle` does
+    /// not wait then. If not, ask again (ADR-0482).
+    fn settled(&mut self) -> bool {
+        true
+    }
+    /// Whether `check` and `check_system` have their answer. If not, ask again
+    /// (ADR-0483).
+    fn checked(&mut self) -> bool {
+        true
+    }
+    /// Let go of the disk, so that it can be taken out.
+    fn eject(&mut self) -> Result<(), &'static [u8]> {
+        Err(b"no_disk")
+    }
     /// Wait until every change is on the disk.
     fn settle(&mut self) -> Result<(), &'static [u8]> {
         Ok(())
@@ -1220,6 +1240,8 @@ pub struct Storage {
     pub kib: u64,
     /// A disk found at boot and not yet a WolfFS volume: its sectors.
     pub spare_sectors: Option<u64>,
+    /// How far what it was given has come.
+    pub progress: Progress,
     /// What the disk starts, if WolfOS is installed on it: `Err` if its
     /// start-up files make no sense.
     pub system: Option<Result<Installed, &'static [u8]>>,
@@ -1555,6 +1577,8 @@ pub struct Shell {
     foreground: Option<u64>,
     /// The last key was Tab.
     tabbed: bool,
+    /// The line was entered, and runs once what it reads is in memory.
+    parked: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1578,7 +1602,7 @@ impl Shell {
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
             history: [Line::EMPTY; HISTORY], history_count: 0,
             history_next: 0, history_pos: 0, draft: Line::EMPTY,
-            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None, tabbed: false,
+            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None, tabbed: false, parked: false,
         }
     }
 
@@ -1718,6 +1742,11 @@ impl Shell {
                 });
                 reply.number(storage.kib);
                 reply.put(b" KiB\r\n");
+                if storage.progress.failed {
+                    reply.put(b"it FAILED: nothing is written any more\r\n");
+                } else if storage.progress.waits() {
+                    reply.put(b"it is still writing; disk sync waits for that\r\n");
+                }
                 match storage.spare_sectors {
                     Some(sectors) => {
                         reply.put(b"blank disk waiting: ");
@@ -1747,6 +1776,18 @@ impl Shell {
                     Err(why) => {
                         reply.ran = Some("disk_sync_failed");
                         reply.put(b"disk sync: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
+            b"disk eject" => {
+                reply.ran = Some("disk_eject");
+                match volume.eject() {
+                    Ok(()) => reply.put(b"every change is on the disk and nothing is written any more:\r\nit can be taken out. Start again to use it\r\n"),
+                    Err(why) => {
+                        reply.put(b"disk eject: ");
                         reply.put(why);
                         reply.put(b"\r\n");
                     }
@@ -2384,6 +2425,16 @@ impl Shell {
     ) -> Reply {
         let mut reply = Reply::new();
         let mut facts = Some(facts);
+        if self.parked {
+            // As for a program in the foreground.
+            if bytes.contains(&0x03) {
+                self.parked = false;
+                reply.put(b"^C\r\n");
+                reply.put(PROMPT);
+                self.reset_line();
+            }
+            return reply;
+        }
         if let Some(pid) = self.foreground {
             if bytes.contains(&0x03) {
                 reply.put(b"^C\r\n");
@@ -2468,16 +2519,14 @@ impl Shell {
                         reply.ran = Some("unknown");
                         reply.put(b"invalid UTF-8 input\r\n");
                     } else {
+                        self.parked = !self.overflow && !self.ready(volume);
+                        if self.parked {
+                            break;
+                        }
                         let read = facts.take().map(|facts| facts());
                         self.run(read.unwrap_or_default(), &mut reply, volume, procs);
                     }
-                    if !self.overflow && !self.invalid {
-                        self.remember();
-                    }
-                    self.reset_line();
-                    if !matches!(reply.action, Action::Halt | Action::Wait) {
-                        reply.put(PROMPT);
-                    }
+                    self.ran(&mut reply);
                     break;
                 }
                 0x0c => {
@@ -2527,6 +2576,64 @@ impl Shell {
             }
         }
         reply
+    }
+
+    fn ran(&mut self, reply: &mut Reply) {
+        if !self.overflow && !self.invalid {
+            self.remember();
+        }
+        self.reset_line();
+        if !matches!(reply.action, Action::Halt | Action::Wait) {
+            reply.put(PROMPT);
+        }
+    }
+
+    /// Whether a line that was entered waits for the disk and need not any
+    /// more: `go_on` runs it.
+    pub fn may_go_on(&self, volume: &mut dyn Volume) -> bool {
+        self.parked && self.ready(volume)
+    }
+
+    /// Run the line that waited.
+    pub fn go_on(&mut self, facts: impl FnOnce() -> Facts, volume: &mut dyn Volume, procs: &mut dyn Processes) -> Reply {
+        let mut reply = Reply::new();
+        if core::mem::take(&mut self.parked) {
+            self.run(facts(), &mut reply, volume, procs);
+            self.ran(&mut reply);
+        }
+        reply
+    }
+
+    /// Whether the line reads no file that is still on its way from the disk.
+    fn ready(&self, volume: &mut dyn Volume) -> bool {
+        let mut copy = [0u8; LINE];
+        let line = self.spelled(&mut copy);
+        match line {
+            b"disk sync" | b"disk eject" => return volume.settled(),
+            b"disk check" => return volume.checked(),
+            _ => {}
+        }
+        let mut words = words(line);
+        let first = words.next().unwrap_or(b"");
+        let file = match first {
+            b"cat" | b"edit" | b"cp" | b"open" | b"editor" => words.next(),
+            b"run" => words.next().filter(|name| name.ends_with(b".elf")),
+            b"pkg" => words.next().filter(|&verb| verb == b"info" || verb == b"install").and_then(|_| words.next()),
+            _ => None,
+        };
+        let Some(path) = file.and_then(|file| self.resolve(unquote(file).0)) else { return true };
+        volume.ready(path.as_str(), first == b"cp")
+    }
+
+    /// The line, one spelling for a name however it was typed.
+    fn spelled<'c>(&self, copy: &'c mut [u8; LINE]) -> &'c [u8] {
+        let line = trim(self.line.as_str().as_bytes());
+        let spelled = core::str::from_utf8(line).ok().and_then(|line| unicode_text::nfc(line, copy)).map(str::len);
+        let n = spelled.unwrap_or(line.len());
+        if spelled.is_none() {
+            copy[..n].copy_from_slice(line);
+        }
+        &copy[..n]
     }
 
     fn reset_line(&mut self) {
@@ -3027,13 +3134,7 @@ impl Shell {
     fn run(&mut self, facts: Facts, reply: &mut Reply, volume: &mut dyn Volume, procs: &mut dyn Processes) {
         if !self.overflow {
             let mut copy = [0u8; LINE];
-            let line = trim(self.line.as_str().as_bytes());
-            // One spelling for a name, however it was typed.
-            let spelled = core::str::from_utf8(line).ok().and_then(|line| unicode_text::nfc(line, &mut copy)).map(str::len);
-            let n = spelled.unwrap_or(line.len());
-            if spelled.is_none() {
-                copy[..n].copy_from_slice(line);
-            }
+            let n = self.spelled(&mut copy).len();
             if self.app_command(&copy[..n], reply, volume)
                 || self.file_command(&copy[..n], reply, volume)
                 || self.process_command(&copy[..n], reply, procs, volume)
@@ -3137,7 +3238,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format,\r\n    disk install|update|rollback|trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4495,6 +4596,103 @@ mod tests {
         assert_eq!(shell.line(), "漢x".as_bytes());
     }
 
+    /// One file, not in memory until asked for `late` times more.
+    struct Slow {
+        late: usize,
+        asked: Vec<(String, bool)>,
+        fails: bool,
+    }
+
+    impl Volume for Slow {
+        fn checked(&mut self) -> bool {
+            self.settled()
+        }
+        fn settled(&mut self) -> bool {
+            let late = self.late > 0;
+            self.late -= usize::from(late);
+            !late
+        }
+        fn settle(&mut self) -> Result<(), &'static [u8]> {
+            assert_eq!(self.late, 0, "it would wait");
+            if self.fails { Err(b"io") } else { Ok(()) }
+        }
+        fn eject(&mut self) -> Result<(), &'static [u8]> {
+            self.settle()
+        }
+        fn ready(&mut self, path: &str, copies: bool) -> bool {
+            self.asked.push((path.into(), copies));
+            let late = self.late > 0;
+            self.late -= usize::from(late);
+            !late
+        }
+        fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> { Ok(()) }
+        fn kind(&mut self, _: &str) -> Option<bool> { Some(false) }
+        fn read(&mut self, _: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            out[..4].copy_from_slice(b"text");
+            Ok(4)
+        }
+        fn write(&mut self, _: &str, _: &[u8]) -> Result<(), &'static [u8]> { Ok(()) }
+        fn make_folder(&mut self, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+        fn remove(&mut self, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+        fn copy(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> { Ok(()) }
+    }
+
+    #[test]
+    fn disk_sync_and_eject_wait_without_holding_the_desktop() {
+        for (line, fails, ran, said) in [
+            ("disk sync\r", false, "disk_sync", "every change is on the disk\r\n"),
+            ("disk sync\r", true, "disk_sync_failed", "disk sync: io\r\n"),
+            ("disk eject\r", false, "disk_eject", "it can be taken out"),
+            ("disk eject\r", true, "disk_eject", "disk eject: io\r\n"),
+        ] {
+            let (mut shell, mut disk) = (Shell::new(), Slow { late: 2, asked: Vec::new(), fails });
+            assert_eq!(shell.input_on(line.as_bytes(), facts, &mut disk).ran, None);
+            assert!(!shell.may_go_on(&mut disk));
+            assert!(shell.may_go_on(&mut disk));
+            let reply = shell.go_on(facts, &mut disk, &mut NoProcesses);
+            assert_eq!(reply.ran, Some(ran));
+            assert!(text(&reply).contains(said), "{}", text(&reply));
+        }
+        // What `disk` says of it.
+        for (progress, said) in [
+            (Progress { given: 3, kept: 1, failed: false }, "still writing"),
+            (Progress { given: 3, kept: 1, failed: true }, "FAILED"),
+        ] {
+            let mut disk = Disk(Vec::new(), Some(Storage { persistent: true, kib: 256, progress, spare_sectors: None, system: None }));
+            let reply = Shell::new().input_on(b"disk\r", facts, &mut disk);
+            assert!(text(&reply).contains(said), "{}", text(&reply));
+        }
+    }
+
+    #[test]
+    fn a_line_whose_file_is_still_on_the_disk_runs_later() {
+        let mut shell = Shell::new();
+        let mut disk = Slow { late: 2, asked: Vec::new(), fails: false };
+        let reply = shell.input_on(b"cat a.txt\r", facts, &mut disk);
+        assert_eq!((reply.as_bytes(), reply.ran), (&b"cat a.txt\r\n"[..], None));
+        // Nothing typed meanwhile is taken, as while a program runs.
+        assert_eq!(shell.input_on(b"ls\r", facts, &mut disk).as_bytes(), b"");
+        assert!(!shell.may_go_on(&mut disk));
+        assert!(shell.may_go_on(&mut disk));
+        let reply = shell.go_on(facts, &mut disk, &mut NoProcesses);
+        assert!(reply.as_bytes().starts_with(b"text\r\n") && reply.as_bytes().ends_with(PROMPT) && reply.ran == Some("cat"));
+        assert!(!shell.may_go_on(&mut disk));
+        assert_eq!(shell.go_on(facts, &mut disk, &mut NoProcesses).as_bytes(), b"");
+        // Ctrl-C gives it up.
+        disk.late = 1;
+        shell.input_on(b"cat a.txt\r", facts, &mut disk);
+        assert_eq!(shell.input_on(b"\x03", facts, &mut disk).as_bytes(), [b"^C\r\n", PROMPT].concat());
+        assert!(!shell.may_go_on(&mut disk) && shell.line().is_empty());
+        // Which lines read what.
+        disk.asked.clear();
+        for line in ["cp \"a b\" c", "run apps/x.elf 1", "run hello", "edit n", "open p.png", "pkg info q.wpkg", "pkg list", "rm r", "ls", "cat"] {
+            shell.input_on(format!("{line}\r").as_bytes(), facts, &mut disk);
+        }
+        let asked: Vec<_> = disk.asked.iter().map(|(path, copies)| (path.as_str(), *copies)).collect();
+        assert_eq!(asked, [("a b", true), ("apps/x.elf", false), ("n", false), ("p.png", false), ("q.wpkg", false)]);
+    }
+
     const PROGRAMS: Programs = &[("hello", "prints a greeting"), ("spin", "loops")];
 
     /// Processes kept in a list, as the kernel's table would.
@@ -4917,7 +5115,7 @@ mod tests {
         fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
             let storage = self.1.as_mut().ok_or(&b"no_disk"[..])?;
             let sectors = storage.spare_sectors.take().ok_or(&b"no_blank_disk"[..])?;
-            *storage = Storage { persistent: true, kib: sectors / 2, spare_sectors: None, system: None };
+            *storage = Storage { persistent: true, kib: sectors / 2, progress: Progress::default(), spare_sectors: None, system: None };
             self.0.clear();
             Ok(sectors / 2)
         }
@@ -4959,7 +5157,7 @@ mod tests {
         assert_eq!(ran, Some("disk"));
         assert!(shown.contains("on the RAM disk (lost at power off), 0 KiB\r\nno persistent disk attached"), "{shown}");
         assert!(cmd(&mut none, "disk format").1.contains("disk format: no_disk"));
-        let mut waiting = Disk(Vec::new(), Some(Storage { persistent: false, kib: 256, spare_sectors: Some(16384), system: None }));
+        let mut waiting = Disk(Vec::new(), Some(Storage { persistent: false, kib: 256, progress: Progress::default(), spare_sectors: Some(16384), system: None }));
         assert!(cmd(&mut waiting, "disk").1.contains("blank disk waiting: 8192 KiB; disk install puts WolfOS and\r\nyour files on it, disk format your files alone\r\n"));
         let (ran, shown) = cmd(&mut waiting, "disk format");
         assert_eq!(ran, Some("disk_format"));
@@ -4984,7 +5182,7 @@ mod tests {
             assert_eq!(got, ran);
             assert!(shown.contains(&format!("{text}: no")), "{shown}");
         }
-        disk.1 = Some(Storage { persistent: false, kib: 256, spare_sectors: Some(16384), system: None });
+        disk.1 = Some(Storage { persistent: false, kib: 256, progress: Progress::default(), spare_sectors: Some(16384), system: None });
         let (ran, shown) = cmd(&mut disk, "disk install");
         assert_eq!(ran, "disk_install");
         assert!(shown.contains("can start WolfOS from the disk now.\r\nYour files live there too, 8192 KiB"), "{shown}");
