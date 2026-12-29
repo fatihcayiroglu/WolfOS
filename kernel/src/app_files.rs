@@ -20,7 +20,8 @@
 //! root (to the program's folder for the calls that change it); `.` and `..` are refused, so
 //! a program cannot name anything outside. Each process has its own
 //! descriptors. Readers hold an immutable open-time snapshot, and only one
-//! writer may stage each path. A descriptor of another process, or one already closed
+//! writer may stage each path. Files over `WHOLE` stay on the volume, which
+//! holds them as they were (ADR-0532). A descriptor of another process, or one already closed
 //! (its slot reused), is refused. Errors are negative errno values in
 //! RAX, as in the base ABI.
 
@@ -65,12 +66,20 @@ pub const INFO_FOLDER: u64 = 1;
 pub const INFO_OWN: u64 = 2;
 /// The buffer LIST fills.
 pub const LIST_BYTES: usize = 256;
-/// The largest file a program reads or writes (ADR-0440).
+/// The largest file that is kept here whole while it is open (ADR-0440). Where
+/// the volume takes files in parts (ADR-0532) only `WHOLE` is.
 pub const MAX_FILE: usize = 4 * 1024 * 1024;
 /// Open files' contents are kept in pieces of this size from one pool, so
 /// a small file takes little of it.
 pub const CHUNK: usize = 4096;
 const FILE_CHUNKS: usize = MAX_FILE / CHUNK;
+/// A larger file is read from the volume as the program asks for it, and goes
+/// there so much at a time while it is written (ADR-0532).
+pub const WHOLE: usize = 1024 * 1024;
+/// What is brought from the disk at once for a program that reads on.
+const WINDOW: u64 = 64 * 1024;
+/// Parts of a file that are checked before the desktop goes on.
+const CHECKS: usize = 8;
 /// The folder every program writes in, one folder per program name.
 pub const DATA: &str = "data";
 /// Longest path OPEN takes, in bytes.
@@ -207,6 +216,50 @@ pub trait Store {
     fn room(&mut self, _who: u64, _bytes: usize) -> bool {
         true
     }
+    /// Files in parts, if the volume `path` is on, or for `None` the one
+    /// programs write on, has them.
+    fn parts(&mut self, _path: Option<&str>) -> Option<&mut dyn Parts> {
+        None
+    }
+}
+
+/// How the check of a file that is being opened went on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// The next part is on its way from the disk.
+    Waits,
+    Went,
+    Whole,
+}
+
+/// Files of any size, a part at a time (ADR-0532). What is held is known by a
+/// number that is never 0.
+pub trait Parts {
+    /// Hold the file at `path` as it is now, whatever happens to it; its
+    /// number and size. Not to be read before `check` found it whole.
+    fn hold(&mut self, path: &str) -> Result<(u64, u64), Fail>;
+    fn check(&mut self, who: u64, id: u64) -> Result<Checked, Fail>;
+    /// Whether `read` of that would not wait for the disk.
+    fn ready(&mut self, who: u64, id: u64, offset: u64, len: usize) -> bool;
+    fn read(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Fail>;
+    /// Begin a file nobody sees before `finish`.
+    fn draft(&mut self) -> Result<u64, Fail>;
+    /// Add to it: whole chunks, but for the last time. All or nothing.
+    fn append(&mut self, id: u64, data: &[u8]) -> Result<(), Fail>;
+    /// Put it at `path`, in one transaction. It is held no longer then.
+    fn finish(&mut self, id: u64, path: &str) -> Result<(), Fail>;
+    fn let_go(&mut self, id: u64);
+}
+
+/// A file being opened by a process, which makes one call at a time; `pid` 0
+/// is a free place.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Opening {
+    pid: u64,
+    id: u64,
+    size: u64,
+    /// The errno it ends with, once that is known.
+    failed: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +273,10 @@ struct Open {
     /// Snapshot length for a reader, independent of later volume changes.
     snapshot_len: usize,
     writer: bool,
+    /// Its number, if the volume holds it (ADR-0532); else 0.
+    part: u64,
+    /// The bytes from its start that are with the volume, not in chunks.
+    away: usize,
 }
 
 impl Open {
@@ -229,7 +286,7 @@ impl Open {
 
     /// How many bytes of it are kept.
     fn bytes(&self) -> usize {
-        if self.writer { self.offset } else { self.snapshot_len }
+        (if self.writer { self.offset } else { self.snapshot_len }) - self.away
     }
 }
 
@@ -274,6 +331,9 @@ pub struct AppFiles<const N: usize, const W: usize, const C: usize> {
     saved: Option<Saved>,
     /// Processes that read only their own folder; 0 is a free place.
     confined: [u64; CONFINED],
+    opening: [Opening; CONFINED],
+    /// What ended processes held: the volume is told with the next call.
+    dropped: [u64; 2 * CONFINED],
 }
 
 struct Pool<const C: usize> {
@@ -347,7 +407,8 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         const { assert!(C <= u16::MAX as usize) };
         Self { open: [None; N], pool: Pool { bytes: [[0; CHUNK]; C], used: [false; C] },
             chunks: [[0; FILE_CHUNKS]; N], generation: 0, saved: None,
-            confined: [0; CONFINED] }
+            confined: [0; CONFINED],
+            opening: [Opening { pid: 0, id: 0, size: 0, failed: 0 }; CONFINED], dropped: [0; 2 * CONFINED] }
     }
 
     /// No file open, in place: the pool is megabytes, which must neither
@@ -385,20 +446,96 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
 
     /// Whether `call` would not wait for the disk now. If not, what it needs
     /// is on its way, and the program goes on waiting (ADR-0481).
-    pub fn ready(&self, pid: u64, program: &str, number: u64, args: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> bool {
+    pub fn ready(&mut self, pid: u64, program: &str, number: u64, args: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> bool {
         match number {
             SYS_OPEN => {
                 let mut raw = [0u8; MAX_PATH];
                 let Ok(len) = Self::path_arg(memory, args[0], args[1], &mut raw) else { return true };
                 // One it may not read is refused, not fetched.
                 let may = |path: &&str| !self.is_confined(pid) || own_folder(path, program);
-                inside(&raw[..len]).filter(may).is_none_or(|path| store.ready(pid, path))
+                let Some(path) = inside(&raw[..len]).filter(may) else { return true };
+                // One that was begun goes on, whatever became of the name.
+                let large = self.opening.iter().any(|opening| opening.pid == pid) || args[2] == 0 && store.info(path).is_ok_and(|(size, folder)| !folder && size > WHOLE as u64);
+                match store.parts(Some(path)).filter(|_| large) {
+                    Some(parts) => self.check(pid, path, parts),
+                    None => store.ready(pid, path),
+                }
             }
+            SYS_READ => match self.find(pid, args[0]).and_then(|slot| self.open[slot]) {
+                Some(open) if !open.writer && open.part != 0 => {
+                    let at = open.offset as u64 / WINDOW * WINDOW;
+                    // A read across the end of the window needs the next too.
+                    let len = open.offset as u64 % WINDOW + args[2].min(MAX_READ as u64);
+                    store.parts(None).is_none_or(|parts| parts.ready(pid, open.part, at, len.next_multiple_of(WINDOW) as usize))
+                }
+                _ => true,
+            },
+            SYS_WRITE => match self.find(pid, args[0]).and_then(|slot| self.open[slot]) {
+                Some(open) if open.writer && open.bytes() + (args[2] as usize).min(MAX_READ) > WHOLE => {
+                    store.parts(None).is_none() || store.room(pid, open.bytes())
+                }
+                _ => true,
+            },
             SYS_CLOSE => match self.find(pid, args[0]).and_then(|slot| self.open[slot]) {
-                Some(open) if open.writer => store.room(pid, open.offset),
+                Some(open) if open.writer => store.room(pid, open.bytes()),
                 _ => true,
             },
             _ => true,
+        }
+    }
+
+    /// Go on with the check of the large file `pid` opens; whether it ended.
+    fn check(&mut self, pid: u64, path: &str, parts: &mut dyn Parts) -> bool {
+        let place = match self.opening.iter().position(|opening| opening.pid == pid) {
+            Some(place) => place,
+            None => {
+                // There are more places than processes.
+                let Some(place) = self.opening.iter().position(|opening| opening.pid == 0) else { return true };
+                let (id, size, failed) = match parts.hold(path) {
+                    Ok((id, size)) => (id, size, 0),
+                    Err(fail) => (0, 0, errno(fail)),
+                };
+                self.opening[place] = Opening { pid, id, size, failed };
+                place
+            }
+        };
+        let opening = &mut self.opening[place];
+        for _ in 0..CHECKS {
+            if opening.failed != 0 {
+                return true;
+            }
+            match parts.check(pid, opening.id) {
+                Ok(Checked::Whole) => return true,
+                Ok(Checked::Waits) => return false,
+                Ok(Checked::Went) => {}
+                Err(fail) => opening.failed = errno(fail),
+            }
+        }
+        opening.failed != 0
+    }
+
+    /// Tell the volume what nobody holds any more.
+    pub fn let_go(&mut self, store: &mut dyn Store) {
+        for id in self.dropped.iter_mut().filter(|id| **id != 0) {
+            let id = core::mem::take(id);
+            if let Some(parts) = store.parts(None) {
+                parts.let_go(id);
+            }
+        }
+    }
+
+    fn drop_opening(&mut self, opening: Option<Opening>, store: &mut dyn Store) {
+        if let Some(opening) = opening {
+            self.drop_part(opening.id);
+            self.let_go(store);
+        }
+    }
+
+    fn drop_part(&mut self, id: u64) {
+        if id != 0
+            && let Some(place) = self.dropped.iter_mut().find(|place| **place == 0)
+        {
+            *place = id;
         }
     }
 
@@ -421,15 +558,27 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
     ) -> u64 {
         if pid == 0 { return EINVAL; }
         let own = self.is_confined(pid).then_some(program);
+        self.let_go(store);
         match number {
-            SYS_OPEN => self.open(pid, own, args, memory, store, scratch),
-            SYS_READ => self.read(pid, args, memory),
+            SYS_OPEN => {
+                let opening = self.opening.iter_mut().find(|opening| opening.pid == pid).map(core::mem::take);
+                if let Some(Opening { failed: failed @ 1.., .. }) = opening {
+                    self.drop_opening(opening, store);
+                    return failed;
+                }
+                let answer = self.open(pid, own, args, memory, store, scratch, opening);
+                if answer > i64::MAX as u64 {
+                    self.drop_opening(opening, store);
+                }
+                answer
+            }
+            SYS_READ => self.read(pid, args, memory, store, scratch),
             SYS_CREATE => self.create(pid, program, args, memory, store),
             SYS_REMOVE | SYS_RENAME | SYS_MAKE_FOLDER => {
                 self.change(pid, program, number, args, memory, store).err().unwrap_or(0)
             }
             SYS_FILE_INFO => Self::info(own, program, args, memory, store),
-            SYS_WRITE => self.write(pid, args, memory),
+            SYS_WRITE => self.write(pid, args, memory, store, scratch),
             SYS_SEEK => self.seek(pid, args),
             SYS_LIST => Self::list(own, args, memory, store),
             SYS_CLOSE if args[1] == 0 && args[2] == 0 => match self.find(pid, args[0]) {
@@ -446,6 +595,12 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
     pub fn close_all(&mut self, pid: u64) -> usize {
         for place in self.confined.iter_mut().filter(|p| **p == pid) {
             *place = 0;
+        }
+        for place in 0..self.opening.len() {
+            if self.opening[place].pid == pid && pid != 0 {
+                self.drop_part(self.opening[place].id);
+                self.opening[place].pid = 0;
+            }
         }
         let mut closed = 0;
         for slot in 0..N {
@@ -465,6 +620,7 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
 
     fn release(&mut self, slot: usize) {
         if let Some(open) = self.open[slot].take() {
+            self.drop_part(open.part);
             for chunk in &self.chunks[slot][..open.bytes().div_ceil(CHUNK)] {
                 self.pool.give(*chunk);
             }
@@ -475,23 +631,32 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         let Some(open) = self.open[slot] else { return EBADF };
         if !open.writer {
             self.release(slot);
+            self.let_go(store);
             return 0;
         }
-        let Some(whole) = scratch.get_mut(..open.offset) else {
+        let Some(whole) = self.gather(slot, open.bytes(), scratch) else {
             self.release(slot);
+            self.let_go(store);
             return EFBIG;
         };
-        for (part, chunk) in whole.chunks_mut(CHUNK).zip(&self.chunks[slot]) {
-            part.copy_from_slice(&self.pool.bytes[usize::from(*chunk)][..part.len()]);
-        }
         // The program's folder, then the whole file in one transaction.
         let path = open.path();
         let folder = &path[..path.rfind('/').unwrap_or(0)];
         let result = store
             .make_folder(DATA)
             .and_then(|()| store.make_folder(folder))
-            .and_then(|()| store.write_file(path, whole));
+            .and_then(|()| match open.part {
+                0 => store.write_file(path, whole),
+                id => {
+                    let parts = store.parts(None).ok_or(Fail::Io)?;
+                    if !whole.is_empty() {
+                        parts.append(id, whole)?;
+                    }
+                    parts.finish(id, path)
+                }
+            });
         self.release(slot);
+        self.let_go(store);
         match result {
             Ok(()) => {
                 self.saved = Some(Saved { pid: open.pid, did: Did::Saved, bytes: open.offset, path: open.path, len: open.len });
@@ -499,6 +664,39 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
             }
             Err(fail) => errno(fail),
         }
+    }
+
+    /// The first `len` bytes in the chunks of `slot`, in one piece.
+    fn gather<'s>(&self, slot: usize, len: usize, scratch: &'s mut [u8]) -> Option<&'s [u8]> {
+        let whole = scratch.get_mut(..len)?;
+        for (part, chunk) in whole.chunks_mut(CHUNK).zip(&self.chunks[slot]) {
+            part.copy_from_slice(&self.pool.bytes[usize::from(*chunk)][..part.len()]);
+        }
+        Some(whole)
+    }
+
+    /// Give the volume the whole chunks of the file `slot` writes, which make
+    /// room for more.
+    fn spill(&mut self, slot: usize, store: &mut dyn Store, scratch: &mut [u8]) -> Result<(), Fail> {
+        let Some(open) = self.open[slot] else { return Err(Fail::Io) };
+        let parts = store.parts(None).ok_or(Fail::TooLarge)?;
+        let chunks = open.bytes() / CHUNK;
+        let data = self.gather(slot, chunks * CHUNK, scratch).ok_or(Fail::TooLarge)?;
+        let id = if open.part == 0 { parts.draft()? } else { open.part };
+        let done = parts.append(id, data);
+        if let Some(open) = &mut self.open[slot] {
+            open.part = id;
+            if done.is_ok() {
+                open.away += chunks * CHUNK;
+            }
+        }
+        done?;
+        for at in 0..chunks {
+            self.pool.give(self.chunks[slot][at]);
+        }
+        // What is left is less than a chunk.
+        self.chunks[slot][0] = self.chunks[slot][chunks];
+        Ok(())
     }
 
     fn path_arg(memory: &mut dyn UserMemory, addr: u64, len: u64, out: &mut [u8; MAX_PATH]) -> Result<usize, u64> {
@@ -540,6 +738,7 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         memory: &mut dyn UserMemory,
         store: &mut dyn Store,
         scratch: &mut [u8],
+        opening: Option<Opening>,
     ) -> u64 {
         if zero != 0 {
             return EINVAL;
@@ -554,6 +753,13 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
             return EACCES;
         }
         let slot = match self.free_slot() { Ok(slot) => slot, Err(error) => return error };
+        // `ready` has checked a large one, and it is held.
+        if let Some(Opening { id, size, .. }) = opening {
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            let open = Open { pid, path: [0; PATH_BYTES], len: 0, offset: 0,
+                generation: 0, snapshot_len: size, writer: false, part: id, away: size };
+            return self.add(slot, open, name);
+        }
         let size = match store.read_file(name, scratch) {
             Ok(size) if size <= scratch.len() && size <= MAX_FILE => size,
             Ok(_) => return EFBIG,
@@ -568,7 +774,7 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
             self.chunks[slot][at] = chunk;
         }
         let open = Open { pid, path: [0; PATH_BYTES], len: 0, offset: 0,
-            generation: 0, snapshot_len: size, writer: false };
+            generation: 0, snapshot_len: size, writer: false, part: 0, away: 0 };
         self.add(slot, open, name)
     }
 
@@ -708,24 +914,40 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
             return EMFILE;
         }
         let open = Open { pid, path: [0; PATH_BYTES], len: 0, offset: 0,
-            generation: 0, snapshot_len: 0, writer: true };
+            generation: 0, snapshot_len: 0, writer: true, part: 0, away: 0 };
         self.add(slot, open, path)
     }
 
-    fn write(&mut self, pid: u64, [fd, addr, count]: [u64; 3], memory: &mut dyn UserMemory) -> u64 {
+    fn write(
+        &mut self,
+        pid: u64,
+        [fd, addr, count]: [u64; 3],
+        memory: &mut dyn UserMemory,
+        store: &mut dyn Store,
+        scratch: &mut [u8],
+    ) -> u64 {
         let Some(slot) = self.find(pid, fd) else { return EBADF };
-        let Some(open) = self.open[slot].as_mut() else { return EBADF };
-        if !open.writer {
-            return EBADF;
-        }
         let take = (count as usize).min(MAX_READ);
-        if open.offset + take > MAX_FILE {
+        match &self.open[slot] {
+            Some(open) if open.writer => {
+                if open.bytes() + take > WHOLE && store.parts(None).is_some()
+                    && let Err(fail) = self.spill(slot, store, scratch)
+                {
+                    return errno(fail);
+                }
+            }
+            _ => return EBADF,
+        }
+        let Some(open) = self.open[slot].as_mut() else { return EBADF };
+        // What of it is here; the rest is with the volume.
+        let here = open.bytes();
+        if here + take > MAX_FILE {
             return EFBIG;
         }
         // Chunks the file has, and those it needs now: they are its own
         // only once every byte is there.
-        let have = open.offset.div_ceil(CHUNK);
-        let need = (open.offset + take).div_ceil(CHUNK);
+        let have = here.div_ceil(CHUNK);
+        let need = (here + take).div_ceil(CHUNK);
         if need - have > self.pool.free() {
             return ENOMEM;
         }
@@ -734,7 +956,7 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
             self.chunks[slot][at] = chunk;
         }
         let mut from = addr;
-        for (chunk, at, len) in pieces(open.offset, take) {
+        for (chunk, at, len) in pieces(here, take) {
             let place = usize::from(self.chunks[slot][chunk]);
             if !memory.read(from, &mut self.pool.bytes[place][at..at + len]) {
                 for chunk in &self.chunks[slot][have..need] {
@@ -753,6 +975,8 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         pid: u64,
         [fd, addr, count]: [u64; 3],
         memory: &mut dyn UserMemory,
+        store: &mut dyn Store,
+        scratch: &mut [u8],
     ) -> u64 {
         let Some(slot) = self.find(pid, fd) else { return EBADF };
         let Some(open) = self.open[slot].as_mut() else { return EBADF };
@@ -762,6 +986,20 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
         let size = open.snapshot_len;
         let start = open.offset;
         let take = (count as usize).min(MAX_READ).min(size - start);
+        if open.part != 0 {
+            let Some(out) = scratch.get_mut(..take) else { return EFBIG };
+            let Some(parts) = store.parts(None) else { return EIO };
+            match parts.read(open.part, start as u64, out) {
+                Ok(got) if got == take => {}
+                Ok(_) => return EIO,
+                Err(fail) => return errno(fail),
+            }
+            if !memory.write(addr, out) {
+                return EFAULT;
+            }
+            open.offset = start + take;
+            return take as u64;
+        }
         let mut to = addr;
         for (chunk, at, len) in pieces(start, take) {
             let place = usize::from(self.chunks[slot][chunk]);
@@ -1084,24 +1322,24 @@ mod tests {
             [BASE, path.len() as u64, 0]
         };
         let mut page = page_with("");
-        let mut ready = |files: &Small, number, args, page: &mut Page| files.ready(7, "note", number, args, page, &mut late);
+        let mut ready = |files: &mut Small, number, args, page: &mut Page| files.ready(7, "note", number, args, page, &mut late);
         let args = path(&mut page, "/hello.txt");
-        assert!(!ready(&files, SYS_OPEN, args, &mut page));
+        assert!(!ready(&mut files, SYS_OPEN, args, &mut page));
         // Nonsense is refused at once, and so is what a confined one may not read.
-        assert!(ready(&files, SYS_OPEN, [BASE, 0, 0], &mut page) && ready(&files, SYS_OPEN, [0, 5, 0], &mut page));
+        assert!(ready(&mut files, SYS_OPEN, [BASE, 0, 0], &mut page) && ready(&mut files, SYS_OPEN, [0, 5, 0], &mut page));
         files.confine(7).unwrap();
         let args = path(&mut page, "/hello.txt");
-        assert!(ready(&files, SYS_OPEN, args, &mut page));
+        assert!(ready(&mut files, SYS_OPEN, args, &mut page));
         let args = path(&mut page, "data/note/a.txt");
-        assert!(!ready(&files, SYS_OPEN, args, &mut page));
+        assert!(!ready(&mut files, SYS_OPEN, args, &mut page));
         let args = path(&mut page, "b.txt");
         let fd = files.call(7, "note", SYS_CREATE, args, &mut page, &mut Files::default(), &mut [0; 64]);
         assert_eq!(files.call(7, "note", SYS_WRITE, [fd, BASE, 5], &mut page, &mut Files::default(), &mut [0; 64]), 5);
         for number in [SYS_READ, SYS_WRITE, SYS_LIST, SYS_REMOVE, SYS_SEEK] {
-            assert!(ready(&files, number, [fd, BASE, 5], &mut page));
+            assert!(ready(&mut files, number, [fd, BASE, 5], &mut page));
         }
-        assert!(ready(&files, SYS_CLOSE, [fd + 1, 0, 0], &mut page));
-        assert!(!ready(&files, SYS_CLOSE, [fd, 0, 0], &mut page));
+        assert!(ready(&mut files, SYS_CLOSE, [fd + 1, 0, 0], &mut page));
+        assert!(!ready(&mut files, SYS_CLOSE, [fd, 0, 0], &mut page));
         assert_eq!(late.1, ["7 reads hello.txt", "7 reads data/note/a.txt", "7 writes 5"]);
     }
 
@@ -1125,7 +1363,7 @@ mod tests {
         let (placed, new) = (Small::place(&mut slot), Small::new());
         assert!(placed.open.iter().all(Option::is_none) && placed.saved.is_none());
         assert_eq!((placed.pool.bytes, placed.pool.used), (new.pool.bytes, new.pool.used));
-        assert_eq!((placed.chunks, placed.generation, placed.confined), (new.chunks, new.generation, new.confined));
+        assert_eq!((placed.chunks, placed.generation, placed.confined, placed.opening, placed.dropped), (new.chunks, new.generation, new.confined, new.opening, new.dropped));
     }
 
     #[test]
@@ -1615,5 +1853,219 @@ mod tests {
         assert_eq!(call(&mut files, &mut store, 2, SYS_CLOSE, [other, 0, 0], &mut page), ENOSPC);
         assert_eq!(call(&mut files, &mut store, 2, SYS_CLOSE, [other, 0, 0], &mut page), EBADF);
         assert!(files.take_saved().is_none());
+    }
+
+    /// A volume that holds files in parts, checks one step at a time, and
+    /// brings a window only when it is asked for again.
+    struct Large {
+        files: Files,
+        held: BTreeMap<u64, (Vec<u8>, bool)>,
+        next: u64,
+        steps: usize,
+        bad: bool,
+        room: bool,
+        asked: Vec<(u64, usize)>,
+        appended: Vec<usize>,
+    }
+
+    impl Large {
+        fn new() -> Self {
+            Self { files: Files::seeded(), held: BTreeMap::new(), next: 1, steps: 0, bad: false, room: true, asked: Vec::new(), appended: Vec::new() }
+        }
+    }
+
+    impl Store for Large {
+        fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail> { self.files.read_file(path, out) }
+        fn make_folder(&mut self, path: &str) -> Result<(), Fail> { self.files.make_folder(path) }
+        fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Fail> { self.files.write_file(path, data) }
+        fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), Fail> { self.files.list(path, each) }
+        fn remove(&mut self, path: &str) -> Result<(), Fail> { self.files.remove(path) }
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> { self.files.rename(from, to) }
+        fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> { self.files.info(path) }
+        fn room(&mut self, _: u64, _: usize) -> bool { self.room }
+        fn parts(&mut self, _: Option<&str>) -> Option<&mut dyn Parts> { Some(self) }
+    }
+
+    impl Parts for Large {
+        fn hold(&mut self, path: &str) -> Result<(u64, u64), Fail> {
+            let data = self.files.files.get(path).ok_or(Fail::NotFound)?.clone();
+            let (id, size) = (self.draft()?, data.len() as u64);
+            self.held.insert(id, (data, false));
+            Ok((id, size))
+        }
+        fn check(&mut self, _: u64, id: u64) -> Result<Checked, Fail> {
+            self.steps += 1;
+            match self.steps % 12 {
+                0 if self.bad => Err(Fail::Io),
+                0 => {
+                    self.held.get_mut(&id).unwrap().1 = true;
+                    Ok(Checked::Whole)
+                }
+                5 => Ok(Checked::Waits),
+                _ => Ok(Checked::Went),
+            }
+        }
+        fn ready(&mut self, _: u64, _: u64, offset: u64, len: usize) -> bool {
+            let again = self.asked.last() == Some(&(offset, len));
+            self.asked.push((offset, len));
+            again
+        }
+        fn read(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Fail> {
+            let (data, whole) = &self.held[&id];
+            assert!(whole, "read before it was checked");
+            let part = &data[offset as usize..][..out.len()];
+            out.copy_from_slice(part);
+            Ok(part.len())
+        }
+        fn draft(&mut self) -> Result<u64, Fail> {
+            self.next += 1;
+            self.held.insert(self.next, (Vec::new(), false));
+            Ok(self.next)
+        }
+        fn append(&mut self, id: u64, data: &[u8]) -> Result<(), Fail> {
+            if self.files.full {
+                return Err(Fail::Full);
+            }
+            let held = &mut self.held.get_mut(&id).unwrap().0;
+            assert!(held.len() % CHUNK == 0);
+            held.extend_from_slice(data);
+            self.appended.push(data.len());
+            Ok(())
+        }
+        fn finish(&mut self, id: u64, path: &str) -> Result<(), Fail> {
+            let data = self.held.remove(&id).unwrap().0;
+            self.files.write_file(path, &data)
+        }
+        fn let_go(&mut self, id: u64) { self.held.remove(&id); }
+    }
+
+    type Desk = AppFiles<4, 2, 600>;
+
+    /// As the desktop does it: asked until it is ready, then answered. How
+    /// often it was not, and the answer.
+    fn served(files: &mut Desk, store: &mut Large, pid: u64, number: u64, args: [u64; 3], page: &mut Page) -> (usize, u64) {
+        let mut scratch = vec![0u8; WHOLE + CHUNK];
+        for waits in 0..100 {
+            if files.ready(pid, "note", number, args, page, store) {
+                return (waits, files.call(pid, "note", number, args, page, store, &mut scratch));
+            }
+        }
+        panic!("{number} waits for ever");
+    }
+
+    fn on_a_large_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(test).unwrap().join().unwrap();
+    }
+
+    fn film(len: usize) -> Vec<u8> {
+        (0..len as u32).map(|n| (n ^ n >> 9) as u8).collect()
+    }
+
+    #[test]
+    fn a_large_file_is_checked_and_read_in_parts_and_stays_as_it_was() {
+        on_a_large_stack(|| {
+            let (mut files, mut store) = (Box::new(Desk::new()), Large::new());
+            let film = film(9 * WHOLE + 77);
+            store.files.files.insert("film".into(), film.clone());
+            let mut page = page_with("film");
+            let (waits, fd) = served(&mut files, &mut store, 5, SYS_OPEN, [BASE, 4, 0], &mut page);
+            // It waited for the disk, and let the desktop go on between.
+            assert_eq!((waits, store.steps, store.held.len()), (1, 12, 1));
+            assert!(fd <= i64::MAX as u64 && files.pool.free() == 600);
+            store.files.files.remove("film");
+            let mut read = |files: &mut Desk, store: &mut Large, at: usize, len: u64| {
+                assert_eq!(served(files, store, 5, SYS_SEEK, [fd, at as u64, 0], &mut page), (0, at as u64));
+                let (waits, got) = served(files, store, 5, SYS_READ, [fd, BASE + 2048, len], &mut page);
+                assert!(page.0[2048..][..got as usize] == film[at..at + got as usize]);
+                (waits, got)
+            };
+            assert_eq!(read(&mut files, &mut store, 0, 100), (1, 100));
+            assert_eq!(read(&mut files, &mut store, 60_000, 2000), (0, 2000));
+            // Across the end of a window both are needed.
+            assert_eq!(read(&mut files, &mut store, 65_000, 1500), (1, 1500));
+            assert_eq!(store.asked.last(), Some(&(0, 2 * 65_536)));
+            assert_eq!(read(&mut files, &mut store, film.len() - 10, 500), (1, 10));
+            assert_eq!(read(&mut files, &mut store, film.len(), 500).1, 0);
+            assert_eq!(files.call(5, "note", SYS_CLOSE, [fd, 0, 0], &mut page_with(""), &mut store, &mut []), 0);
+            assert!(store.held.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_damaged_large_file_does_not_open_and_nothing_stays_held() {
+        on_a_large_stack(|| {
+            let (mut files, mut store) = (Box::new(Desk::new()), Large::new());
+            store.files.files.insert("film".into(), film(2 * WHOLE));
+            store.bad = true;
+            let mut page = page_with("film");
+            assert_eq!(served(&mut files, &mut store, 5, SYS_OPEN, [BASE, 4, 0], &mut page).1, EIO);
+            assert!(store.held.is_empty());
+            // One that ends while its file is checked holds nothing either.
+            (store.bad, store.steps) = (false, 0);
+            assert!(!files.ready(5, "note", SYS_OPEN, [BASE, 4, 0], &mut page, &mut store));
+            assert_eq!((store.held.len(), files.close_all(5)), (1, 0));
+            files.let_go(&mut store);
+            assert!(store.held.is_empty());
+            // What it began is not what the next one with its number gets, and
+            // a file that went away while it was checked is still that file.
+            store.steps = 0;
+            assert!(!files.ready(5, "note", SYS_OPEN, [BASE, 4, 0], &mut page, &mut store));
+            store.files.files.remove("film");
+            let (_, fd) = served(&mut files, &mut store, 5, SYS_OPEN, [BASE, 4, 0], &mut page);
+            assert_eq!(served(&mut files, &mut store, 5, SYS_READ, [fd, BASE + 2048, 9], &mut page).1, 9);
+            // A path that is nonsense by then opens nothing.
+            store.files.files.insert("film".into(), film(2 * WHOLE));
+            store.steps = 0;
+            assert!(!files.ready(6, "note", SYS_OPEN, [BASE, 4, 0], &mut page, &mut store));
+            assert_eq!(served(&mut files, &mut store, 6, SYS_OPEN, [BASE, 0, 0], &mut page).1, EINVAL);
+            assert_eq!(store.held.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_large_file_is_written_in_parts_and_seen_once_it_is_whole() {
+        on_a_large_stack(|| {
+            let (mut files, mut store) = (Box::new(Desk::new()), Large::new());
+            let film = film(3 * WHOLE + 5000);
+            let mut page = page_with("film");
+            let (_, fd) = served(&mut files, &mut store, 5, SYS_CREATE, [BASE, 4, 0], &mut page);
+            // Parts that are no whole chunks.
+            for part in film.chunks(3001) {
+                page.0[..part.len()].copy_from_slice(part);
+                assert_eq!(served(&mut files, &mut store, 5, SYS_WRITE, [fd, BASE, part.len() as u64], &mut page), (0, part.len() as u64));
+                assert!(files.pool.free() >= 600 - WHOLE / CHUNK && !store.files.files.contains_key("data/note/film"));
+            }
+            assert_eq!(store.appended.len(), 3);
+            assert_eq!(served(&mut files, &mut store, 5, SYS_CLOSE, [fd, 0, 0], &mut page), (0, 0));
+            assert!(store.files.files["data/note/film"] == film);
+            assert_eq!(files.take_saved().unwrap().bytes, film.len());
+            assert_eq!((files.pool.free(), store.held.len()), (600, 0));
+        });
+    }
+
+    #[test]
+    fn a_large_file_on_a_full_disk_is_refused_and_one_not_closed_is_gone() {
+        on_a_large_stack(|| {
+            let (mut files, mut store) = (Box::new(Desk::new()), Large::new());
+            let mut page = page_with("film");
+            let (_, fd) = served(&mut files, &mut store, 5, SYS_CREATE, [BASE, 4, 0], &mut page);
+            let mut write = |files: &mut Desk, store: &mut Large| served(files, store, 5, SYS_WRITE, [fd, BASE, 4096], &mut page).1;
+            for _ in 0..WHOLE / CHUNK {
+                assert_eq!(write(&mut files, &mut store), 4096);
+            }
+            store.files.full = true;
+            assert_eq!((write(&mut files, &mut store), write(&mut files, &mut store)), (ENOSPC, ENOSPC));
+            // Nothing was lost by that.
+            store.files.full = false;
+            assert_eq!(write(&mut files, &mut store), 4096);
+            assert_eq!((store.appended.clone(), store.held.len()), (vec![WHOLE], 1));
+            // Where there is no room to write now, the program waits.
+            store.room = false;
+            assert!(!files.ready(5, "note", SYS_CLOSE, [fd, 0, 0], &mut page_with(""), &mut store));
+            assert_eq!(files.close_all(5), 1);
+            files.let_go(&mut store);
+            assert!(store.held.is_empty() && !store.files.files.contains_key("data/note/film"));
+            assert_eq!(files.pool.free(), 600);
+        });
     }
 }

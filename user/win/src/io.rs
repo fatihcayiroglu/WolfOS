@@ -351,7 +351,11 @@ fn set_size(data: &files::Data, size: u64) -> Result<(), u32> {
     if size > files::MOST as u64 {
         return Err(FILE_TOO_LARGE);
     }
-    data.bytes.borrow_mut().resize(size as usize, 0);
+    let mut bytes = data.bytes.borrow_mut();
+    let more = (size as usize).saturating_sub(bytes.len());
+    bytes.try_reserve(more).map_err(|_| NOT_ENOUGH_MEMORY)?;
+    bytes.resize(size as usize, 0);
+    drop(bytes);
     data.touch();
     Ok(())
 }

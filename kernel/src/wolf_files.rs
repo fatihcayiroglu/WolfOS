@@ -587,7 +587,31 @@ pub struct Files<'a> {
     /// Who uses the machine, and whose files these are (ADR-0531).
     #[cfg(any(test, wolfos_desktop))]
     pub people: People,
+    /// The number of the last file held (ADR-0532): none is used twice.
+    #[cfg(any(test, wolfos_desktop))]
+    holds: u64,
+    #[cfg(any(test, wolfos_desktop))]
+    copy: Option<Copying>,
+    /// A copy went on, and can at once again.
+    #[cfg(any(test, wolfos_desktop))]
+    copy_went: bool,
 }
+
+/// A large file that is copied while the desktop goes on (ADR-0532). Where to
+/// is only asked once all of it is there.
+#[cfg(any(test, wolfos_desktop))]
+struct Copying {
+    who: u64,
+    from: Held,
+    source: u64,
+    draft: u64,
+    /// Whoever wants it asked again since `forget_copy`.
+    asked: bool,
+    done: Option<Result<(), Error>>,
+}
+/// Larger files are copied so.
+#[cfg(any(test, wolfos_desktop))]
+const COPY_AT_ONCE: u64 = 1 << 20;
 
 /// A check of the volume, some blocks at a time (ADR-0483).
 struct Checking {
@@ -714,6 +738,12 @@ impl<'a> Files<'a> {
             origins: [0; ORIGINS_BYTES],
             #[cfg(any(test, wolfos_desktop))]
             people: People::new(),
+            #[cfg(any(test, wolfos_desktop))]
+            holds: 0,
+            #[cfg(any(test, wolfos_desktop))]
+            copy: None,
+            #[cfg(any(test, wolfos_desktop))]
+            copy_went: false,
         }
     }
 
@@ -1075,6 +1105,10 @@ impl<'a> Files<'a> {
         if self.archive_path(path) {
             return true;
         }
+        #[cfg(any(test, wolfos_desktop))]
+        if copies && self.on_disk() && self.volume.as_ref().and_then(|volume| volume.find(path)).is_some_and(|entry| entry.size > COPY_AT_ONCE) {
+            return self.copy_large(who, path);
+        }
         self.volume.as_ref().is_none_or(|volume| volume.ready(&mut self.disk, who, path, copies))
     }
 
@@ -1095,6 +1129,101 @@ impl<'a> Files<'a> {
         self.volume.as_ref().is_none_or(|volume| self.disk.ready(who, volume.room(bytes as u64), &|_| {}))
     }
 
+    /// Go on with the copy of `path` for `who`, or begin it. Whether it is
+    /// done, or can't be: `copy_file` then says how.
+    #[cfg(any(test, wolfos_desktop))]
+    #[inline(never)]
+    fn copy_large(&mut self, who: u64, path: &str) -> bool {
+        match &mut self.copy {
+            Some(copy) if copy.who == who && copy.from.as_str() == path => copy.asked = true,
+            // One after the other.
+            Some(copy) if copy.who != who => return false,
+            _ => {
+                self.stop_copy();
+                let begun = self.hold(path).and_then(|(source, _)| {
+                    self.draft().map(|draft| (source, draft)).inspect_err(|_| self.drop_hold(source))
+                });
+                let (Ok((source, draft)), from) = (begun, Held::of(path)) else { return true };
+                self.copy = Some(Copying { who, from, source, draft, asked: true, done: None });
+            }
+        }
+        let (Some(copy), Some(volume)) = (&mut self.copy, &mut self.volume) else { return true };
+        if copy.done.is_none() {
+            match volume.copy_part(&mut self.disk, &mut self.scratch, who, copy.source, copy.draft) {
+                Ok(Step::Waits) => {}
+                Ok(Step::Went) => self.copy_went = true,
+                Ok(Step::Done) => copy.done = Some(Ok(())),
+                Err(why) => copy.done = Some(Err(why)),
+            }
+        }
+        copy.done.is_some()
+    }
+
+    /// Whether a copy went on since this was last asked, and can again.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn copy_went(&mut self) -> bool {
+        core::mem::take(&mut self.copy_went)
+    }
+
+    /// Give up a copy nobody has asked for since the last time.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn forget_copy(&mut self) {
+        if self.copy.as_mut().is_some_and(|copy| !core::mem::take(&mut copy.asked)) {
+            self.stop_copy();
+        }
+    }
+
+    #[cfg(any(test, wolfos_desktop))]
+    fn stop_copy(&mut self) {
+        if let Some(copy) = self.copy.take() {
+            self.drop_hold(copy.source);
+            self.drop_hold(copy.draft);
+        }
+    }
+
+    /// Files a part at a time (ADR-0532): what is held, by its number.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn hold(&mut self, path: &str) -> Result<(u64, u64), Error> {
+        self.holds += 1;
+        let size = self.volume.as_mut().ok_or(Error::NotFormatted)?.hold(self.holds, path)?;
+        Ok((self.holds, size))
+    }
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn check_hold(&mut self, who: u64, id: u64) -> Result<Step, Error> {
+        self.volume.as_mut().ok_or(Error::NotFormatted)?.check_hold(&mut self.disk, &mut self.scratch, who, id)
+    }
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn hold_ready(&mut self, who: u64, id: u64, offset: u64, len: usize) -> bool {
+        self.volume.as_ref().is_none_or(|volume| volume.hold_ready(&mut self.disk, who, id, offset, len))
+    }
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn read_hold(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        self.volume.as_ref().ok_or(Error::NotFormatted)?.read_hold(&mut self.disk, &mut self.scratch, id, offset, out)
+    }
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn draft(&mut self) -> Result<u64, Error> {
+        self.holds += 1;
+        self.volume.as_mut().ok_or(Error::NotFormatted)?.draft(self.holds)?;
+        Ok(self.holds)
+    }
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn append(&mut self, id: u64, data: &[u8]) -> Result<(), Error> {
+        self.volume.as_mut().ok_or(Error::NotFormatted)?.append(&mut self.disk, &mut self.scratch, id, data)
+    }
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn finish(&mut self, id: u64, path: &str) -> Result<(), Error> {
+        if self.archive_path(path) { return Err(Error::ReadOnly); }
+        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.date_changes(dated(self.clock, path));
+        volume.finish(&mut self.disk, &mut self.scratch, id, path)
+    }
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn drop_hold(&mut self, id: u64) {
+        if let Some(volume) = &mut self.volume {
+            volume.let_go(id);
+        }
+    }
+
     /// Write a whole file for WolfEditor, in one WolfFS transaction.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         if self.archive_path(path) { return Err(Error::ReadOnly); }
@@ -1112,6 +1241,13 @@ impl<'a> Files<'a> {
             if self.exists(to) { return Err(Error::AlreadyExists); }
             let bytes = (self.archive.ok_or(Error::NotFound)?.read)(from)?;
             return self.write_file(to, bytes);
+        }
+        #[cfg(any(test, wolfos_desktop))]
+        if let Some(Copying { draft, done: Some(done), .. }) = self.copy.as_ref().filter(|copy| copy.from.as_str() == from) {
+            let (draft, done) = (*draft, *done);
+            let done = done.and_then(|()| if self.exists(to) { Err(Error::AlreadyExists) } else { self.finish(draft, to) });
+            self.stop_copy();
+            return done;
         }
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.date_changes(dated(self.clock, to));
@@ -4239,6 +4375,39 @@ mod tests {
         assert!(!files.exists("c/b.txt"));
         assert_eq!(files.go_on(), Some(Event::Committed));
         assert!(files.exists("c/b.txt"));
+    }
+
+    #[test]
+    fn a_large_file_is_copied_while_others_go_on() {
+        let mut files = started();
+        assert!(files.format_disk(platter(19_000)).is_ok());
+        let data: Vec<u8> = (0..2_500_000u32).map(|n| (n ^ n >> 9) as u8).collect();
+        files.write_file("film", &data).unwrap();
+        let copied = |files: &mut Files, who| (0..100).find(|_| files.ready(who, "film", true)).expect("it ends");
+        assert_eq!(copied(&mut files, BY_SHELL), 2_500_000usize.div_ceil(wolffs::CHECK_BLOCKS * BLOCK));
+        assert!(files.copy_went() && !files.copy_went());
+        // Another waits its turn; a name that is taken is found at the end.
+        assert!(!files.ready(BY_FILES, "film", true));
+        assert_eq!(files.copy_file("film", "film"), Err(Error::AlreadyExists));
+        copied(&mut files, BY_FILES);
+        files.copy_file("film", "copy").unwrap();
+        let mut back = vec![0; data.len()];
+        assert_eq!(files.read_file("copy", &mut back), Ok(data.len()));
+        assert!(back == data && files.copy.is_none());
+        // One nobody asks for any more is given up, and takes no room.
+        let free = files.volume.as_ref().unwrap().free_blocks();
+        assert!(!files.ready(BY_SHELL, "film", true));
+        files.forget_copy();
+        assert!(!files.ready(BY_SHELL, "film", true));
+        files.forget_copy();
+        assert!(files.copy.is_some());
+        files.forget_copy();
+        assert!(files.copy.is_none() && files.volume.as_ref().unwrap().free_blocks() == free);
+        // One that does not fit, or is damaged, says so.
+        files.copy_file("film", "third").unwrap();
+        copied(&mut files, BY_SHELL);
+        assert_eq!(files.copy_file("film", "fourth"), Err(Error::NoSpace));
+        assert!(!files.exists("fourth") && files.copy.is_none());
     }
 
     fn platter(blocks: usize) -> &'static mut Platter {

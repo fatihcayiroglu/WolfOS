@@ -71,7 +71,13 @@
 //! damaged, so while one entry has a date the volume is sealed with `DATED`,
 //! and dates are only written where the caller sets one (`date_changes`).
 //!
+//! `parts` reads and writes files a part at a time (ADR-0532).
+//!
 //! Not yet: concurrent access. No allocation, no unsafe.
+
+#[cfg(any(test, wolfos_desktop))]
+#[path = "wolffs_parts.rs"]
+mod parts;
 
 
 pub const MAGIC: [u8; 8] = *b"WOLFFS01";
@@ -793,6 +799,8 @@ pub struct VolumeOf<const FILES: usize> {
     date: u32,
     #[cfg(any(test, wolfos_desktop))]
     clean: bool,
+    #[cfg(any(test, wolfos_desktop))]
+    holds: [parts::Hold; parts::HOLDS],
     stale: bool,
     /// Mounted from the older slot (ADR-0303): every change is refused.
     #[cfg(any(test, wolffs_writer))]
@@ -1124,6 +1132,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
             date: 0,
             #[cfg(any(test, wolfos_desktop))]
             clean: sb.clean,
+            #[cfg(any(test, wolfos_desktop))]
+            holds: [parts::Hold::EMPTY; parts::HOLDS],
             stale: false,
             #[cfg(any(test, wolffs_writer))]
             previous,
@@ -1587,13 +1597,25 @@ impl<const FILES: usize> VolumeOf<FILES> {
         Ok(!crc)
     }
 
+    /// The runs of files that are open (ADR-0532).
+    #[cfg(any(test, wolfos_desktop))]
+    fn held_runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.holds.iter().flat_map(parts::Hold::runs)
+    }
+    #[cfg(all(wolffs_writer, not(any(test, wolfos_desktop))))]
+    fn held_runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        core::iter::empty()
+    }
+
     /// Every run in use or kept from use: the committed directory, every
-    /// file's, those of slots a change has set since, and `avoid`.
+    /// file's, those of slots a change has set since, what is held, and
+    /// `avoid`.
     #[cfg(any(test, wolffs_writer))]
     fn taken<'t>(&'t self, avoid: &'t [(u64, u64)], before: &'t Before) -> impl Iterator<Item = (u64, u64)> + 't {
         core::iter::once((self.directory, self.directory_blocks))
             .chain(all_runs(&self.entries))
             .chain(before.runs())
+            .chain(self.held_runs())
             .chain(avoid.iter().copied().filter(|run| run.1 != 0))
     }
 
@@ -2177,8 +2199,8 @@ mod tests {
     const BS: usize = 512;
 
     #[derive(Clone)]
-    struct Mem {
-        bytes: Vec<u8>,
+    pub(super) struct Mem {
+        pub(super) bytes: Vec<u8>,
         size: usize,
         /// Writes that may still complete; the next one is torn and every
         /// later one fails.
@@ -2313,7 +2335,7 @@ mod tests {
         Whole,
     }
 
-    fn fresh(blocks: u64) -> (Mem, Volume, Vec<u8>) {
+    pub(super) fn fresh(blocks: u64) -> (Mem, Volume, Vec<u8>) {
         let mut dev = Mem::new(blocks, BS);
         let mut scratch = vec![0u8; BS];
         format(&mut dev, &mut scratch).unwrap();
@@ -2421,7 +2443,7 @@ mod tests {
         files
     }
 
-    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    pub(super) fn pattern(len: usize, seed: u8) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
     }
 
@@ -2512,7 +2534,7 @@ mod tests {
 
     /// Run `change` with the power cut at every write it makes, torn writes
     /// included; the volume must mount as exactly the old or the new state.
-    fn power_cut_everywhere(
+    pub(super) fn power_cut_everywhere(
         setup: impl Fn(&mut Mem, &mut Volume, &mut [u8]),
         change: impl Fn(&mut Mem, &mut Volume, &mut [u8]) -> Result<(), Error>,
     ) -> usize {
@@ -4684,7 +4706,7 @@ mod tests {
     #[test]
     fn the_directory_in_memory_is_its_bytes_on_disk() {
         assert_eq!(core::mem::size_of::<Table<MAX_FILES>>(), MAX_FILES * ENTRY_BYTES);
-        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * ENTRY_BYTES + 72);
+        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * ENTRY_BYTES + 72 + core::mem::size_of::<[parts::Hold; parts::HOLDS]>());
     }
 
     /// The generation a kernel from ADR-0209 to ADR-0219 would mount: it

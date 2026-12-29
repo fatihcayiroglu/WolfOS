@@ -1,6 +1,6 @@
 import unittest
 
-from qemu_desktop_storage_smoke import CHANGES, FILES, KIB, ON_DISK, first, second
+from qemu_desktop_storage_smoke import CHANGES, FILES, HELD_MS, KIB, LARGE_KIB, ON_DISK, content, damage, damaged, first, large, second
 
 END = "WOLFOS_APP_EXIT name=disktest pid=1 exit=0 cpl3=1 own_cr3=1 pmm_no_leak=1"
 
@@ -48,6 +48,22 @@ class StorageSmokeTest(unittest.TestCase):
         for field in ("trial", "gave_up"):
             with self.assertRaises(ValueError, msg=field):
                 second([row.replace(f"{field}=0", f"{field}=1") for row in log_second()])
+
+    def test_the_large_file_is_saved_once_and_the_desktop_goes_on(self):
+        queue = f"WOLFOS_DISK_QUEUE writes=1 held_ms={HELD_MS} held_total_ms=9"
+        rows = [f"WOLFOS_APP_SAVED pid=1 path=data/disktest/large bytes={LARGE_KIB * 1024}", END, queue]
+        self.assertEqual(large(rows), HELD_MS)
+        for bad in (rows[1:], rows[:2], rows[:2] + [queue.replace(f"held_ms={HELD_MS}", f"held_ms={HELD_MS + 1}")]):
+            with self.assertRaises(ValueError):
+                large(bad)
+
+    def test_damage_is_done_everywhere_and_has_to_be_refused(self):
+        image = bytearray(b"-" * 300 + content(512, 512) + b"-" + content(512, 512))
+        self.assertEqual((damage(image, content(512, 512)), damage(image, content(512, 512))), (2, 0))
+        refused = [END.replace("exit=0", "exit=4"), END.replace("disktest", "reader").replace("exit=0", "exit=1")]
+        damaged(refused)
+        with self.assertRaises(ValueError):
+            damaged([END, refused[1]])
 
 
 if __name__ == "__main__":

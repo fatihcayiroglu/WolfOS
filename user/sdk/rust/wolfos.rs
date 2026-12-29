@@ -535,7 +535,8 @@ impl NewFile {
     pub fn create(name: &str) -> Result<Self, u64> {
         check(call(sys::CREATE, name.as_ptr() as u64, name.len() as u64, 0)).map(NewFile)
     }
-    /// All of `data`, up to 4 MiB a file.
+    /// Add all of `data`. A file may be as large as the disk has room for
+    /// (ADR-0532).
     pub fn write(&mut self, mut data: &[u8]) -> Result<(), u64> {
         while !data.is_empty() {
             let n = check(call(sys::WRITE, self.0, data.as_ptr() as u64, data.len() as u64))?;
