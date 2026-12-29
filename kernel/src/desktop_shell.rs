@@ -9,7 +9,7 @@
 //! file in WolfEditor) comes back as an [`Action`] for the kernel; the
 //! machine's figures come from a [`Facts`] snapshot the kernel reads at that
 //! moment. File commands (`pwd ls cd cat mkdir touch rm mv cp edit echo`,
-//! ADR-0339) work on the desktop's volume through a [`Volume`], with a
+//! ADR-0339, and `trash`, ADR-0489) work on the desktop's volume through a [`Volume`], with a
 //! working folder the shell keeps.
 //!
 //! Pure: no devices, no allocation, bounded output.
@@ -52,14 +52,14 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
     b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
-    b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
+    b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
     b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
-const NAMING: &[&[u8]] = &[b"ls", b"cd", b"cat", b"rm", b"mv", b"cp", b"edit", b"touch", b"mkdir", b"run", b"open", b"files", b"editor", b"install"];
+const NAMING: &[&[u8]] = &[b"ls", b"cd", b"cat", b"rm", b"mv", b"cp", b"edit", b"touch", b"mkdir", b"run", b"open", b"files", b"editor", b"install", b"trash"];
 /// The most names a second Tab shows.
 const CHOICES: usize = 48;
 
@@ -1170,6 +1170,24 @@ pub trait Volume {
     fn remove(&mut self, path: &str) -> Result<(), &'static [u8]>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
     fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
+    /// Move `path` to the trash (ADR-0489).
+    fn trash(&mut self, _path: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_trash")
+    }
+    /// Put `name` from the trash back where it was.
+    fn put_back(&mut self, _name: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_trash")
+    }
+    /// Give `each` the names in the trash, and where they were if that is known.
+    fn trashed(&mut self, _each: &mut dyn FnMut(&str, Option<&str>)) {}
+    /// Begin to delete for good what is in the trash.
+    fn empty_trash(&mut self) -> Result<(), &'static [u8]> {
+        Err(b"no_trash")
+    }
+    /// Whether these need not wait for the disk.
+    fn trash_ready(&mut self) -> bool {
+        true
+    }
     /// Where the files live (ADR-0342).
     fn storage(&mut self) -> Storage {
         Storage::default()
@@ -2615,6 +2633,9 @@ impl Shell {
         }
         let mut words = words(line);
         let first = words.next().unwrap_or(b"");
+        if first == b"trash" {
+            return volume.trash_ready();
+        }
         let file = match first {
             b"cat" | b"edit" | b"cp" | b"open" | b"editor" => words.next(),
             b"run" => words.next().filter(|name| name.ends_with(b".elf")),
@@ -2955,7 +2976,7 @@ impl Shell {
             None => (line, &b""[..]),
         };
         let name = match word {
-            b"pwd" | b"ls" | b"cd" | b"cat" | b"mkdir" | b"touch" | b"rm" | b"mv" | b"cp" | b"edit" | b"echo" => word,
+            b"pwd" | b"ls" | b"cd" | b"cat" | b"mkdir" | b"touch" | b"rm" | b"mv" | b"cp" | b"edit" | b"echo" | b"trash" => word,
             _ => return false,
         };
         reply.ran = Some(match name {
@@ -2969,6 +2990,7 @@ impl Shell {
             b"mv" => "mv",
             b"cp" => "cp",
             b"edit" => "edit",
+            b"trash" => "trash",
             _ => "echo",
         });
         let mut args = words(rest);
@@ -3009,6 +3031,35 @@ impl Shell {
                         reply.put(rest);
                         reply.put(b"\r\n");
                     }
+                }
+            }
+            b"trash" => {
+                let done = match (first, second) {
+                    _ if more => Err(b"takes one name".as_slice()),
+                    (None, _) => {
+                        let mut shown = 0;
+                        volume.trashed(&mut |name, origin| {
+                            shown += 1;
+                            for part in ["  ", name, origin.map_or("", |_| "  from /"), origin.unwrap_or(""), "\r\n"] {
+                                reply.put(part.as_bytes());
+                            }
+                        });
+                        if shown == 0 {
+                            reply.put(b"  (empty)\r\n");
+                        }
+                        Ok(())
+                    }
+                    (Some(b"empty"), None) => volume.empty_trash(),
+                    (Some(b"back"), Some(name)) => core::str::from_utf8(name).map_err(|_| b"not_found".as_slice()).and_then(|name| volume.put_back(name)),
+                    (Some(_), Some(_)) => Err(b"takes one name".as_slice()),
+                    (name, None) => match path(self, name) {
+                        Some(p) if p.len == 0 => Err(b"not the root".as_slice()),
+                        Some(p) => volume.trash(p.as_str()),
+                        None => Err(b"path too long".as_slice()),
+                    },
+                };
+                if let Err(why) = done {
+                    refused(reply, why);
                 }
             }
             b"ls" => {
@@ -3238,7 +3289,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format,\r\n    disk install|update|rollback|trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format,\r\n    disk install|update|rollback|trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4110,6 +4161,22 @@ mod tests {
                 None => Err(b"not_found"),
             }
         }
+        // As a folder "gone"; where things were is not kept.
+        fn trash(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            self.rename(path, &format!("gone/{}", path.rsplit('/').next().unwrap()))
+        }
+        fn put_back(&mut self, name: &str) -> Result<(), &'static [u8]> {
+            self.rename(&format!("gone/{name}"), name)
+        }
+        fn trashed(&mut self, each: &mut dyn FnMut(&str, Option<&str>)) {
+            for name in self.0.iter().filter_map(|(path, _)| path.strip_prefix("gone/")) {
+                each(name, (name != "b").then_some(name));
+            }
+        }
+        fn empty_trash(&mut self) -> Result<(), &'static [u8]> {
+            self.0.retain(|(path, _)| !path.starts_with("gone/"));
+            Ok(())
+        }
     }
 
     fn run_on(shell: &mut Shell, mem: &mut Mem, line: &str) -> (String, Option<&'static str>, Action) {
@@ -4121,6 +4188,24 @@ mod tests {
         let out = text.split_once("\r\n").map_or("", |(_, rest)| rest);
         let out = out.strip_suffix(core::str::from_utf8(PROMPT).unwrap()).unwrap_or(out).to_string();
         (out, reply.ran, reply.action)
+    }
+
+    #[test]
+    fn trash_moves_lists_puts_back_and_empties() {
+        let (mut shell, mut mem) = (Shell::new(), Mem(Vec::new()));
+        for line in ["mkdir gone", "touch a", "touch b", "touch empty", "trash a", "trash /b", "trash ./empty"] {
+            assert_eq!(run_on(&mut shell, &mut mem, line).0, "", "{line}");
+        }
+        assert_eq!(run_on(&mut shell, &mut mem, "trash").0, "  a  from /a\r\n  b\r\n  empty  from /empty\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "trash back a"), (String::new(), Some("trash"), Action::None));
+        assert_eq!(run_on(&mut shell, &mut mem, "trash none").0, "trash: not_found\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "trash /").0, "trash: not the root\r\n");
+        for line in ["trash a b", "trash back a b"] {
+            assert_eq!(run_on(&mut shell, &mut mem, line).0, "trash: takes one name\r\n");
+        }
+        assert_eq!(run_on(&mut shell, &mut mem, "trash empty").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "trash").0, "  (empty)\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "ls").0, "  gone/  folder\r\n  a  0 B\r\n");
     }
 
     #[test]

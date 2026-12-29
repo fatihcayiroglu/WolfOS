@@ -877,6 +877,9 @@ def validate(output: str, events: list[dict], returncode: int, adapters: str = "
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=7 state=open",
         f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={readme} crc=ok",
+        # hello.txt into the trash, with the list that says where it was; the
+        # trash emptied.
+        "WOLFOS_DESKTOP_FILES_CHANGED files=6 generation_advanced=1",
         "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=8",
         "WOLFOS_DESKTOP_WINDOW app=8 state=open",
@@ -1475,11 +1478,18 @@ def main() -> int:
             begin = len(output)
             # At the root: docs/, notes/, system/, hello.txt, settings.conf.
             qmp.keys("backspace", "backspace", "down", "down", "down", "delete", "delete")
-            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=4 ", deadline, start=begin)
-            print("PASS: WolfFiles deleted hello.txt in a WolfFS transaction")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=6 ", deadline, start=begin)
+            print("PASS: WolfFiles moved hello.txt to the trash in WolfFS transactions")
             begin = len(output)
-            # The selection is on settings.conf now: skip system/ to notes/.
-            qmp.keys("up", "up", "ret", "e")
+            qmp.keys("t", "e", "e")
+            # It takes no other key until it is done, which the next one shows:
+            # back at the root, from its first entry docs/ to notes/.
+            time.sleep(2)
+            qmp.keys("down")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=4 ", deadline, start=begin)
+            print("PASS: WolfFiles emptied the trash step by step")
+            begin = len(output)
+            qmp.keys("ret", "e")
             wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=8 state=open\r\n", deadline, start=begin)
             print("PASS: E in WolfFiles opened notes/today.txt in WolfEditor")
             begin = len(output)

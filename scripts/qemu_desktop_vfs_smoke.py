@@ -8,12 +8,16 @@ import sys
 import tempfile
 import time
 
-from qemu_desktop_session_smoke import APP_EXIT, APP_SPAWN, HELLO_TEXT, Qmp, reader_run, wait_for
+from qemu_desktop_session_smoke import (
+    APP_EXIT, APP_SPAWN, BELOW_STATUS, CELL, FRAME_OFFSET, HELLO_TEXT, Qmp, button, reader_run, rel,
+    ready, seeded_size, wait_for,
+)
 from qemu_wolfdisplay_dual_head_smoke import connected_loopback
 
 README = b"WolfOS boot files are read-only. Built-in applications: /system/apps.\n"
 
 PROGRAM_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "user_app.rs"
+FILES_SOURCE = PROGRAM_SOURCE.with_name("wolf_files.rs")
 APPS_PATH = "/system/apps"
 LIST_BYTES = 256  # SYS_LIST ABI and wolf_each_entry's buffer.
 
@@ -117,6 +121,118 @@ def browser_mount(proc, qmp, out, deadline):
     print("PASS: graphical WolfFiles boot archive read, mutation refusal, and CRC-checked copy to WolfFS", flush=True)
 
 
+def carried(proc, qmp, out, deadline, notes, hello):
+    # ADR-0491: hello.txt carried onto notes with the mouse, then that folder
+    # and the file in it opened by double clicks. Maximised, WolfFiles' rows
+    # are where the corner of the screen says; `notes` and `hello` are the two's.
+    x, y = FRAME_OFFSET[0] + 5 * CELL[0], BELOW_STATUS + FRAME_OFFSET[1] + CELL[1] // 2
+    for name in ("backspace", "esc", "home", "meta_l-up"):
+        qmp.keys(name)
+        time.sleep(0.3)
+    # Against the corner the pointer stops, wherever it was.
+    for _ in range(4):
+        qmp.send(*rel(-1000, -1000))
+    qmp.send(*rel(x, y + hello * CELL[1]))
+    start = len(out)
+    qmp.send(button(True))
+    for _ in range(hello - notes):
+        qmp.send(*rel(0, -CELL[1]))
+    qmp.send(button(False))
+    wait_for(proc, out, b"WOLFOS_DESKTOP_FILES_CHANGED files=", deadline, start)
+    wait_for(proc, out, b"generation_advanced=1\r\n", deadline, start)
+
+    size = seeded_size(FILES_SOURCE.read_text(), "hello.txt")
+
+    def twice():
+        for down in (True, False, True, False):
+            qmp.send(button(down))
+
+    twice()
+    time.sleep(1)
+    # There hello.txt comes first, before today.txt, in the third row.
+    qmp.send(*rel(0, (2 - notes) * CELL[1]))
+    twice()
+    wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path=notes/hello.txt bytes={size} crc=ok\r\n".encode(), deadline, start)
+    print("PASS: the mouse carried a file into a folder and opened both", flush=True)
+
+    # ADR-0492: both files of that folder to the trash together, and back.
+    def tap(*names):
+        for name in names:
+            qmp.keys(name)
+            time.sleep(0.2)
+
+    def opened(path):
+        size = seeded_size(FILES_SOURCE.read_text(), path.split("/", 1)[1] if path.endswith("hello.txt") else "notes/today.txt")
+        wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path={path} bytes={size} crc=ok\r\n".encode(), deadline, start)
+
+    start = len(out)
+    tap("backspace", "ctrl-a", "delete", "delete")
+    time.sleep(1)
+    tap("t", "ret")
+    opened(".trash/hello.txt")
+    tap("backspace", "down", "ret")
+    opened(".trash/today.txt")
+    tap("backspace", "z")
+    time.sleep(1)
+    tap("t", "f3", *keys("today.txt"), "ret")
+    opened("notes/today.txt")
+    tap("backspace", "esc")
+    print("PASS: two marked files went to the trash together and came back", flush=True)
+
+
+def desktops(proc, qmp, out, deadline):
+    # ADR-0490: which of WolfTerminal (2), WolfMonitor (3) and WolfFiles (7),
+    # which has the keyboard, each step must take away and bring back. The log
+    # names only what changed.
+    for chord, want in (
+        ("meta_l-ctrl-right", {2: "away", 3: "away", 7: "away"}),
+        ("meta_l-ctrl-left", {2: "open", 3: "open", 7: "open"}),
+        ("meta_l-ctrl-shift-2", {2: "away", 3: "away"}),
+        ("meta_l-ctrl-1", {2: "open", 3: "open", 7: "away"}),
+    ):
+        start = len(out)
+        qmp.keys(chord)
+        for app, state in want.items():
+            wait_for(proc, out, f"WOLFOS_DESKTOP_WINDOW app={app} state={state}\r\n".encode(), deadline, start)
+        time.sleep(0.3)
+        rows = [row for row in out[start:].decode(errors="replace").splitlines() if row.startswith("WOLFOS_DESKTOP_WINDOW ")]
+        if len(rows) != len(want):
+            raise ValueError(f"unexpected windows after {chord}: {rows}")
+    print("PASS: windows went to another desktop and came back, WolfFiles was taken along", flush=True)
+
+
+def snapped(proc, qmp, out, deadline):
+    # ADR-0493: WolfTerminal carried by its title bar to the left edge gets that
+    # half, the keys give the lower quarter, and Down where it was. The log has
+    # the corner of what is in the frame.
+    r = ready(out.decode(errors="replace"))
+    for _ in range(4):
+        qmp.send(*rel(-1000, -1000))
+    qmp.send(*rel(r.tx + 100, r.ty - FRAME_OFFSET[1] // 2))
+    cols = (r.width // 2 - 2 * FRAME_OFFSET[0]) // CELL[0]
+
+    def step(act, corner):
+        start = len(out)
+        act()
+        wait_for(proc, out, f"WOLFOS_DESKTOP_MOVED window=2 x={corner[0]} y={corner[1]}\r\n".encode(), deadline, start)
+        return out[start:].decode(errors="replace")
+
+    def carry():
+        qmp.send(button(True))
+        qmp.send(*rel(-r.width, 200))
+        qmp.send(button(False))
+
+    log = step(carry, (FRAME_OFFSET[0], BELOW_STATUS + FRAME_OFFSET[1]))
+    if not re.search(rf"^WOLFOS_DESKTOP_RESIZE window=2 cols={cols} rows=\d+ maximized=0\r$", log, re.MULTILINE):
+        raise ValueError(f"WolfTerminal did not get half of the screen: {log}")
+    start = len(out)
+    qmp.keys("meta_l-down")
+    wait_for(proc, out, f"WOLFOS_DESKTOP_RESIZE window=2 cols={cols} rows=".encode(), deadline, start)
+    time.sleep(0.3)
+    step(lambda: qmp.keys("meta_l-down"), (r.tx, r.ty))
+    print("PASS: a window carried to the edge filled that half, then a quarter, and went back", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
@@ -145,6 +261,10 @@ def main():
             wait_for(proc, out, b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n", deadline)
             if args.browser_only:
                 browser_mount(proc, qmp, out, deadline)
+                # docs, notes, system, hello.txt, from the third row on.
+                carried(proc, qmp, out, deadline, 3, 5)
+                desktops(proc, qmp, out, deadline)
+                snapped(proc, qmp, out, deadline)
                 return 0
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 1, "reader",
                     0, reader_run(1, len(README))[3])
@@ -179,6 +299,10 @@ def main():
                     0, reader_run(8, len(README))[3])
             print("PASS: offline desktop VFS through Ring 3 and WolfShell; boot ELF launch, WolfFS copy/write/read and read-only mount")
             browser_mount(proc, qmp, out, time.monotonic() + 90)
+            # data, docs, notes, system, bootcopy.txt, hello.txt.
+            carried(proc, qmp, out, time.monotonic() + 30, 4, 7)
+            desktops(proc, qmp, out, time.monotonic() + 30)
+            snapped(proc, qmp, out, time.monotonic() + 30)
             return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         print(f"FAIL: {error}\n{out[-3000:].decode(errors='replace')}", file=sys.stderr)
