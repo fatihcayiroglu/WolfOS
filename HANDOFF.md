@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-29 (gece) — WolfDX ve SDL
+
+- PR #702 (`claude/vigilant-curie-djd7ef`) açık. İki P0 koşusu kırmızı bitti, ikisinin de nedeni bulundu:
+  52565939510: `build-and-boot` işinde Windows hedefi kurulu değildi (düzeltildi, 9f3347d);
+  52576577442: https sınaması rastlantıya bağlıydı (bit, anlamsız sürüm baytına denk geldi; sınama düzeltildi).
+- Yerel `wolfbridge` dalında, PR'a girecekler: 0521 winmm, 0522 WolfDX (Direct3D 11, düzey 10_0, yazılımla çizer;
+  `user/wolfdx` + `user/win/src/dx`; programlar artık 1022 sayfa), 0523 yayımlanmış SDL2.dll.
+- Geçenler: Windows sınaması 1 ve 2 işlemcide (solid.exe, play.exe, SDL2 dahil), ses sınaması (SDL'in sesi de), 32 wolfdx testi.
+- Sonraki boş numaralar: ADR 0524, sistem çağrısı 96.
+- Sırada: PR #702'nin birleşmesi ve main P0; sonra uyku görüntüsü anahtarı (WolfVault: TPM ya da parola), donanım, uygulama,
+  güvenlik paketleri; WolfBridge'de PE32, D3DCompile, DirectSound/WASAPI, WolfDX'in hızı ve WolfGPU yolu.
+
 ## Güncelleme 2026-12-29 (akşam) — tek etkin oturum, WolfBridge
 
 - PR #696, #699, #700, #701 birleşti. main `9ab99a3`, P0'ı yeşil (koşu 52542056527).
@@ -11,7 +23,6 @@
   e1000e-desktop, https ve windows_net (943f929). Uyarı: normal, nvme/ahci/protected/e1000e-desktop 0.
 - `user/win` = sistem kitaplıkları, `user/winpe` = konakta sınanan kısım. Programın çağırdığı ama olmayan işlev programı adını söyleyerek bitirir;
   sahte başarı yok.
-- Sonraki boş numaralar: ADR 0521, sistem çağrısı 96.
 - Sırada: winmm (ses) -> PE32 -> WolfDX/Direct3D; WolfLinux, WolfDarwin; uyku görüntüsü için anahtar yönetimi (TPM ya da parola);
   sonra donanım, uygulama ve güvenlik paketleri (kullanıcının 6. isteği).
 - İndirilen TinyCC kaynağını kapta derlemek izin denetiminde reddedildi; başka yoldan denenmedi.
