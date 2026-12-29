@@ -25,8 +25,8 @@ not be locked: whoever sat down at it had all that was open.
   volume's. Then it asks. The right passphrase brings the session back; Escape
   twice erases the state and starts without it. Until one of the two nothing is
   written to that disk.
-- **The locked screen** (`lock`, Left GUI-L, before sleep, and when the screen
-  goes dark) shows the time and a field, the same whatever is open. Shortcuts,
+- **The locked screen** (`lock`, Left GUI-L, before sleep, when the screen goes
+  dark, and at the start) shows the time and a field, the same whatever is open. Shortcuts,
   windows, notices, screenshots and the pointer are not heard; the keyboard on
   the screen is. `vault lock manual` leaves locking to the person. After three
   wrong tries one waits, longer each time.

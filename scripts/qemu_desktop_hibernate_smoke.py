@@ -498,6 +498,8 @@ def passphrase(installed):
                 desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "esc"}])
                 time.sleep(1)
             desktop.wait("WOLFOS_HIBERNATION_VOID ")
+            # Who has not said it is still not let in.
+            say(desktop, PHRASE, "unlock", "open")
             desktop.enter("vault remove", "WOLFOS_DESKTOP_COMMAND name=vault")
             say(desktop, PHRASE, "remove", "removed")
             desktop.enter("hibernate", "WOLFOS_DESKTOP_COMMAND name=hibernate\r\n")
