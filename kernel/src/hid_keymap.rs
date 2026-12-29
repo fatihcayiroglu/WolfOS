@@ -436,6 +436,29 @@ impl Keymap {
         self.pending = None;
     }
 
+    /// Caps Lock is one for all windows, each of which has its own map.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_caps_lock(&mut self, on: bool) {
+        self.caps_lock = on;
+    }
+
+    /// What a key shows on a keyboard with this layout: what it types with
+    /// Shift, AltGr and Caps Lock as they are, a dead key's sign.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn label(layout: Layout, usage: u16, (shift, altgr, caps_lock): (bool, bool, bool)) -> [Option<char>; 2] {
+        let held = u8::from(shift) << (LEFT_SHIFT - LEFT_CTRL) | u8::from(altgr) << (RIGHT_ALT - LEFT_CTRL);
+        let mut map = Self { held, caps_lock, ..Self::new(layout) };
+        if let Some(accent) = map.dead_key_at(usage, map.mods()) {
+            return [Some(accent.sign()), None];
+        }
+        let typed = |key: Option<(Key, Mods)>| match key {
+            Some((Key::Char(ch), _)) => Some(ch),
+            _ => None,
+        };
+        let first = map.plain_key(usage, true);
+        [typed(first), typed(map.pending())]
+    }
+
     #[cfg(test)]
     pub fn caps_lock(&self) -> bool {
         self.caps_lock
@@ -638,6 +661,26 @@ impl Keymap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_label_is_what_the_key_types() {
+        let show = |layout, usage, held| Keymap::label(layout, usage, held)[0];
+        let (none, shift, altgr, caps) = ((false, false, false), (true, false, false), (false, true, false), (false, false, true));
+        assert_eq!([none, shift, altgr, caps].map(|held| show(Layout::TurkishQ, 0x0c, held)), [Some('ı'), Some('I'), None, Some('I')]);
+        assert_eq!([none, shift, altgr].map(|held| show(Layout::TurkishQ, 0x14, held)), [Some('q'), Some('Q'), Some('@')]);
+        // Dead keys show their sign, and keys that type nothing show none.
+        assert_eq!((show(Layout::TurkishQ, 0x20, shift), show(Layout::German, 0x2e, none)), (Some('^'), Some('´')));
+        assert_eq!((show(Layout::Us, 0x64, none), show(Layout::Us, 0x28, none), show(Layout::Us, 0xe1, none)), (Some('<'), None, None));
+        // Every layout: the same as the key pressed.
+        for sheet in 0..SHEETS.len() as u8 {
+            for usage in FIRST..=LAST {
+                let mut map = Keymap::new(Layout::Sheet(sheet));
+                if let Some((Key::Char(ch), _)) = map.key(usage, true) {
+                    assert_eq!(Keymap::label(Layout::Sheet(sheet), usage, none), [Some(ch), map.pending().and_then(|(key, _)| if let Key::Char(ch) = key { Some(ch) } else { None })]);
+                }
+            }
+        }
+    }
+
     use super::terminal_keys::encode;
     use super::*;
 

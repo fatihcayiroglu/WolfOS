@@ -64,6 +64,29 @@ DefinitionBlock ("laptop.aml", "SSDT", 2, "WOLFOS", "LAPTOP", 1)
             }
         }
 
+        // Its screen says at port 0x5e9 how bright it was made; `pc-testdev`
+        // takes 0xe8 to 0xeb for the bytes at 0xe0 too.
+        OperationRegion (LAMP, SystemIO, 0x5E9, 1)
+        Field (LAMP, ByteAcc, NoLock, Preserve) { SHIN, 8 }
+        Device (GFX0)
+        {
+            Name (_ADR, 0x00010000)
+            Name (MODE, 0)
+            Method (_DOS, 1) { Store (Arg0, MODE) }
+            Device (LCD0)
+            {
+                Name (_ADR, 0x0400)
+                Name (NOWL, 80)
+                Method (_BCL) { Return (Package (10) { 100, 60, 5, 10, 25, 40, 60, 80, 90, 100 }) }
+                Method (_BQC) { Return (NOWL) }
+                Method (_BCM, 1)
+                {
+                    Store (Arg0, SHIN)
+                    Store (Arg0, NOWL)
+                }
+            }
+        }
+
         Device (FAN0)
         {
             Name (_HID, EisaId ("PNP0C0B"))

@@ -3,7 +3,7 @@
 
 Early in kmain the BSP removes the 4 KiB page below its 20 KiB #DF IST
 stack from the active page tables (ADR-0180), then removes the page below
-its 128 KiB kernel stack (ADR-0145). This smoke build overflows the kernel
+its 256 KiB kernel stack (ADR-0145). This smoke build overflows the kernel
 stack first, which delivers #DF on the IST. That handler then pushes from
 just above the IST bottom. The CPU cannot store the #PF frame on the IST
 guard, so it takes #DF again on a fresh IST top; the second handler checks
@@ -18,7 +18,7 @@ import tempfile
 
 IST_GUARD = ("WOLFOS_BSP_IST_GUARD guarded=1 first_refusal=none ist_kib=20 guard_kib=4 "
              "hhdm_alias=unguarded")
-STACK_GUARD = ("WOLFOS_BSP_STACK_GUARD guarded=1 first_refusal=none stack_kib=128 guard_kib=4 "
+STACK_GUARD = ("WOLFOS_BSP_STACK_GUARD guarded=1 first_refusal=none stack_kib=256 guard_kib=4 "
                "hhdm_alias=unguarded")
 OK = re.compile(
     r"WOLFOS_BSP_IST_OVERFLOW_OK vector=8 error=0"

@@ -22,6 +22,8 @@ use crate::nic::{self, Nic, TX_BUFFERS, WAIT_SPINS};
 use crate::pci::{PciAddress, config_read_u32};
 use crate::qemu_pci_write::config_write_u16;
 use crate::{pmm, serial};
+#[cfg(protected_desktop)]
+use crate::device_bell::{self, Watch};
 
 #[cfg(not(protected_desktop))]
 pub(crate) const TAG: &str = "E1000E";
@@ -205,6 +207,9 @@ struct Port<'a> {
     tx: e1000e::Transmit<TX_DESCRIPTORS>,
     tx_buffer: [usize; TX_DESCRIPTORS],
     tx_free: [bool; TX_BUFFERS],
+    /// Its interrupts, and how many there were before the last look.
+    #[cfg(protected_desktop)]
+    watch: (Watch, u64),
 }
 
 fn ring_at(frames: &Frames, role: usize, descriptors: usize) -> RingAt {
@@ -219,6 +224,8 @@ impl<'a> Port<'a> {
             tx: e1000e::Transmit::new(),
             tx_buffer: [0; TX_DESCRIPTORS],
             tx_free: [true; TX_BUFFERS],
+            #[cfg(protected_desktop)]
+            watch: (Watch::new(device_bell::Of::Network), 0),
         }
     }
 
@@ -286,6 +293,25 @@ impl Nic for Port<'_> {
 
     fn link_up(&self) -> Option<bool> {
         Some(e1000e::link(&Regs).up)
+    }
+
+    #[cfg(protected_desktop)]
+    fn look(&mut self) {
+        if device_bell::armed(device_bell::Of::Network) {
+            self.watch.1 = self.watch.0.rings();
+            // Before the rings: what comes after this interrupts again.
+            e1000e::heard(&mut Regs);
+        }
+    }
+
+    #[cfg(protected_desktop)]
+    fn looked(&mut self, found: bool) {
+        self.watch.0.looked(self.watch.1, found);
+    }
+
+    #[cfg(protected_desktop)]
+    fn tells(&self) -> bool {
+        self.watch.0.trusted()
     }
 }
 
@@ -369,8 +395,16 @@ fn start<'a>(
     for _ in 0..RX_DESCRIPTORS - 1 {
         port.post(None)?;
     }
+    #[cfg(protected_desktop)]
+    if device_bell::armed(device_bell::Of::Network) {
+        e1000e::ring(&mut Regs);
+    }
     Ok((port, Mac(mac), random))
 }
+
+/// How many frames meant for the session may come before the answer to a
+/// probe's ping.
+const STRAYS: usize = 8;
 
 /// A good frame at each address the probes will have denied, then `probes`.
 fn probe(
@@ -379,12 +413,21 @@ fn probe(
     mac: Mac,
     probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
+    port.send(|out| nic::write_presence(out, mac, nic::GATEWAY_MAC))?;
     let mut io = Io { port, mac, sequence: FIRST_PROBE };
     for role in [READ_TARGET, REVOKED] {
-        if io.read(frames.dma[role])? != 0 {
-            return Err("read_before_probes_failed");
+        // What was still under way to the session may come before the answer.
+        let mut strays = 0;
+        loop {
+            frames.page(role).fill(0);
+            if io.read(frames.dma[role])? != 0 {
+                return Err("read_before_probes_failed");
+            }
+            match check_read(frames, role) {
+                Err(_) if strays < STRAYS => strays += 1,
+                checked => break checked?,
+            }
         }
-        check_read(frames, role)?;
     }
     probes(&mut io, frames)
 }

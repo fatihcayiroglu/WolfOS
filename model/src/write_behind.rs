@@ -373,6 +373,19 @@ impl<const N: usize, const PAGES: usize> Behind<N, PAGES> {
         self.lost
     }
 
+    /// Neither read nor write from now on, for `why`. What still waits is lost,
+    /// and so is what the disk was asked: call it with no command under way.
+    pub fn give_up(&mut self, why: &'static str) {
+        self.end(why);
+        (self.lost, self.wished, self.again, self.dropped) = (true, 0, false, false);
+        (self.len, self.given, self.waits) = (0, 0, [0; BUCKETS]);
+        (self.writes, self.flushing) = ([IDLE; LANES], Flushing::No);
+        for reads in &mut self.reads {
+            *reads = if matches!(reads, Reads::Single) { Reads::Ended(false) } else { Reads::Nothing };
+        }
+        self.kept.forget();
+    }
+
     /// Flushes that were accepted, and how many of them are on the disk.
     pub const fn progress(&self) -> Progress {
         Progress { given: self.accepted, kept: self.accepted - self.promised as u64, failed: self.ended.is_some() }
@@ -1052,6 +1065,20 @@ mod tests {
         assert_eq!(queue.settle(&mut disk), Ok(()));
         assert_eq!(disk.said, [(4, 2), (FLUSH, 0), (5, 1), (4, 1), (FLUSH, 0)]);
         assert_eq!(disk.blocks[4], [2; BLOCK]);
+    }
+
+    #[test]
+    fn a_disk_that_is_given_up_is_neither_read_nor_written() {
+        let (mut queue, mut disk) = (Behind::<16, 12>::NEW, Disk::new(50));
+        assert_eq!(save(&mut queue, &mut disk, &[4], 1, 3), Ok(()));
+        queue.give_up("changed");
+        assert_eq!((queue.ended(), queue.busy()), (Some("changed"), false));
+        let said = disk.said.len();
+        assert_eq!(save(&mut queue, &mut disk, &[5], 2, 3), Err(()));
+        assert_eq!(queue.read(&mut disk, 4, &mut [0; BLOCK]), Err(()));
+        assert!(!queue.step(&mut disk) && disk.said.len() == said);
+        queue.give_up("later");
+        assert_eq!(queue.ended(), Some("changed"));
     }
 
     #[test]

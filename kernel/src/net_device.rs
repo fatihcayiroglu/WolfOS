@@ -1,6 +1,7 @@
 //! The network service's backend over one NIC (ADR-0431): `net_stack` fed
 //! from the driver's rings, polled by the desktop's loop on the boot CPU.
-//! No interrupt is used; the clock wakes that loop 100 times a second.
+//! The clock wakes that loop 100 times a second; while the device's own
+//! interrupt does (ADR-0508) and the stack waits for nothing but frames, once.
 
 use wolfos_model::net_policy::{Mask, Policy};
 use wolfos_model::net_service::{Address, Backend, Error, Kind, Network, Phase};
@@ -13,6 +14,9 @@ use crate::{hpet_clock, serial};
 
 /// Frames taken in one poll, so that a flood cannot stop the desktop.
 const RECEIVE_BUDGET: usize = 32;
+/// So long after the link came up the stack's own steps are not kept waiting:
+/// it asks for addresses and tries them out.
+const SETTLING_MS: u64 = 10_000;
 /// How long `stop` lets connections say goodbye.
 const STOP_MS: u64 = 1000;
 /// And how long it takes to send resets for those that did not.
@@ -33,6 +37,10 @@ struct Online<'a, N: Nic> {
     off: bool,
     /// Why the device is no longer used.
     fault: Option<&'static str>,
+    /// The last poll ended at its budget, and no more than frames may be
+    /// waited for from this time on.
+    more: bool,
+    settled: u64,
 }
 
 fn error(failure: Failure) -> Error {
@@ -92,9 +100,12 @@ impl<N: Nic> Online<'_, N> {
             self.stack.set_link(now, up && !self.off);
         }
         let (mut frame, mut out) = ([0; net::ETH_MAX_FRAME], [0; net::ETH_MAX_FRAME]);
+        self.nic.look();
         self.nic.reclaim()?;
-        for _ in 0..RECEIVE_BUDGET {
+        let mut came = 0;
+        while came < RECEIVE_BUDGET {
             let Some(length) = self.nic.receive(&mut frame)? else { break };
+            came += 1;
             if !self.stack.link() {
                 continue;
             }
@@ -102,11 +113,14 @@ impl<N: Nic> Online<'_, N> {
                 self.send(&out[..length])?;
             }
         }
+        self.nic.looked(came != 0);
+        self.more = came == RECEIVE_BUDGET;
         while self.nic.in_flight() < TX_BUFFERS {
             let Some(length) = self.stack.output(now, self.spread, &mut out) else { break };
             self.send(&out[..length])?;
         }
         if self.stack.link() != link {
+            self.settled = now + SETTLING_MS;
             serial::write_fmt(format_args!("WOLFOS_NET_LINK up={}\n", u8::from(!link)));
         }
         let lease = self.stack.lease();
@@ -161,6 +175,11 @@ impl<N: Nic> Backend for Online<'_, N> {
             self.fault = Some(why);
             serial::write_fmt(format_args!("WOLFOS_NET_DEVICE_FAILED reason={why}\n"));
         }
+    }
+
+    fn polled(&self) -> bool {
+        let rests = self.nic.tells() && !self.more && self.now >= self.settled && !self.stack.hurries(self.now);
+        self.fault.is_none() && !rests
     }
 
     fn decide(&mut self, policy: &Policy, mask: &dyn Fn(usize) -> Option<Mask>) {
@@ -269,11 +288,24 @@ pub(crate) fn run<N: Nic>(
     random: &mut Generator,
     desktop: impl FnOnce(&mut dyn Backend) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    // SAFETY: boot CPU only, called once; nothing else names these.
-    let (stack, buffers) = unsafe { (&mut *(&raw mut STACK), &mut *(&raw mut BUFFERS)) };
-    stack.start(mac, random.u32().map_err(|_| "entropy_failed")?, buffers);
+    // SAFETY: boot CPU only, one call after the other; nothing else names it.
+    let stack = unsafe { &mut *(&raw mut STACK) };
     let now = hpet_clock::now_ms().ok_or("network_clock_stopped")?;
-    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None };
+    let number = random.u32().map_err(|_| "entropy_failed")?;
+    #[cfg(protected_desktop)]
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    #[cfg(protected_desktop)]
+    let again = STARTED.swap(true, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(protected_desktop))]
+    let again = false;
+    if again {
+        #[cfg(protected_desktop)]
+        stack.reopen(now, mac, number);
+    } else {
+        // SAFETY: as above, and only the first call takes them.
+        stack.start(mac, number, unsafe { &mut *(&raw mut BUFFERS) });
+    }
+    let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None, more: false, settled: now + SETTLING_MS };
     desktop(&mut online)?;
     if let Some(why) = online.fault {
         return Err(why);

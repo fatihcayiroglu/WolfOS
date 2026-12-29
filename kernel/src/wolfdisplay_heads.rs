@@ -39,7 +39,7 @@ pub const BACKING: usize = 5;
 pub const PAGES: usize = heads::PAGES + heads::MODE_PAGES;
 
 // Allocation ledger for the isolated, single-BSP proof. The address
-// table is static (not on the guarded 128 KiB stack), but no large-mode
+// table is static (not on the guarded 256 KiB stack), but no large-mode
 // pixel frames are allocated until a display change actually needs them.
 const LARGE_PAGES: usize = (heads::MAX_MODE_PIXELS as usize * 4).div_ceil(4096);
 pub struct LargeBacking {

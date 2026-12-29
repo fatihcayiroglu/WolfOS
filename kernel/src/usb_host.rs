@@ -1,8 +1,9 @@
 //! The desktop's USB host (ADR-0474): keyboards, mice, tablets, one disk and
 //! one sound device (ADR-0476) on the xHCI controller's ports or behind USB 2 hubs, which may come and go at any time.
 //!
-//! Everything is polled from the desktop's own loop; no interrupt is used. A
-//! port's device is given time to settle, reset if it needs that, addressed,
+//! Everything is done from the desktop's own loop, at each tick of the clock,
+//! or when the controller interrupts and once a second if that is all there
+//! is to wait for (ADR-0508). A port's device is given time to settle, reset if it needs that, addressed,
 //! read and configured. One that fails is reset and tried again twice and
 //! then left alone until it is unplugged; the others go on. A controller that
 //! stops answering is reset with all its devices, a few times at most, and
@@ -15,21 +16,26 @@
 //! A touchpad that tells of fingers is asked to, and `touchpad` in the model
 //! makes out what they mean (ADR-0477).
 //!
-//! A Bluetooth adapter's keyboards and mice are `bluetooth`'s (ADR-0484).
+//! A Bluetooth adapter's keyboards and mice are `bluetooth`'s (ADR-0484), a
+//! camera's pictures `camera`'s (ADR-0486).
 //!
 //! Not here: SuperSpeed hubs, and more than a device's first interface, but
-//! for sound, whose interfaces are one function.
+//! for sound, whose interfaces are one function, and a camera, which may have
+//! a microphone.
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 
 use wolfos_model::audio_service::{self, Direction, StreamStats};
 use wolfos_model::touchpad::{Frames as Touches, Touchpad};
+use wolfos_model::touchscreen::Touchscreen;
 use wolfos_model::usb_audio;
 use wolfos_model::usb_input::{self, Queue, Repeat};
 use wolfos_model::usb_ledger::{self, Entry, Name, State, What, class_name};
+use wolfos_model::usb_video;
 
 use crate::desktop_disk::{BLOCK, Command, Drive, Failure};
 use crate::hid_report::{self, PointerLayout, touchpad};
+use crate::device_bell::{self, Watch};
 use crate::device_watch;
 use crate::pci::PciAddress;
 use crate::usb_audio_stream::{self as sound, Driver as _, Engine, LANES, Place, Roles};
@@ -43,6 +49,7 @@ use crate::xhci_regs::{
 use crate::serial;
 
 pub(crate) mod bluetooth;
+pub(crate) mod camera;
 
 pub(crate) use crate::xhci_regs::{COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, PCI_COMMAND};
 pub(crate) const NAME: &str = "xhci";
@@ -61,9 +68,11 @@ const SPOTS: usize = PORTS + HUBS * HUB_PORTS;
 const DCBAA: usize = 0;
 const COMMANDS: usize = 1;
 const EVENTS: usize = 2;
-const ERST: usize = 3;
-const INPUT: usize = 4;
-const FIRST_DEVICE: usize = 5;
+/// The event ring's second page, which follows the first for the controller.
+const MORE_EVENTS: usize = 3;
+const ERST: usize = 4;
+const INPUT: usize = 5;
+const FIRST_DEVICE: usize = 6;
 const DEVICE_FRAMES: usize = 4;
 /// Of a device: its context, endpoint 0's ring, its interrupt endpoint's
 /// ring, and what it sends: control data, then reports at `REPORT_AT`.
@@ -84,7 +93,9 @@ const FIRST_SOUND: usize = FIRST_DISK + 6;
 const SOUND: Roles = Roles::from(FIRST_SOUND);
 /// The Bluetooth adapter's.
 const FIRST_RADIO: usize = FIRST_SOUND + sound::FRAMES;
-pub(crate) const READ_TARGET: usize = FIRST_RADIO + bluetooth::FRAMES;
+/// The camera's.
+const FIRST_CAMERA: usize = FIRST_RADIO + bluetooth::FRAMES;
+pub(crate) const READ_TARGET: usize = FIRST_CAMERA + camera::FRAMES;
 pub(crate) const REVOKED: usize = READ_TARGET + 1;
 pub(crate) const FRAMES: usize = REVOKED + 1;
 
@@ -100,6 +111,7 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
     const WRITE: (bool, bool) = (false, true);
     let mut access = [READ; FRAMES];
     access[EVENTS] = WRITE;
+    access[MORE_EVENTS] = WRITE;
     let mut index = 0;
     while index < DEVICES {
         access[role(index, OUTPUT)] = (true, true);
@@ -110,7 +122,11 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
     access[FROM_DISK] = WRITE;
     let mut role = FIRST_SOUND;
     while role < READ_TARGET {
-        if role < FIRST_RADIO && SOUND.written(role) || role >= FIRST_RADIO && bluetooth::written(role - FIRST_RADIO) {
+        if match role {
+            ..FIRST_RADIO => SOUND.written(role),
+            ..FIRST_CAMERA => bluetooth::written(role - FIRST_RADIO),
+            _ => camera::written(role - FIRST_CAMERA),
+        } {
             access[role] = WRITE;
         }
         role += 1;
@@ -126,11 +142,10 @@ const REPORT_BYTES: u16 = 64;
 /// is far shorter.
 const TOLD_AT: usize = PAGE_BYTES - 128;
 const COMMAND_ENTRIES: u16 = 32;
-const EVENT_ENTRIES: u16 = 256;
+/// Room for all that sound and a camera have under way.
+const EVENT_ENTRIES: u16 = 512;
 const RING_ENTRIES: u16 = (PAGE_BYTES / 16) as u16;
 const REPORT_ENTRIES: u16 = 16;
-/// The largest configuration and report descriptor read whole.
-const DESCRIPTOR_BYTES: u16 = REPORT_AT as u16;
 
 /// Milliseconds: for a device's contacts to settle (USB 2.0, 7.1.7.3), for a
 /// port to finish its reset, for one transfer or command, and for a disk's
@@ -143,6 +158,8 @@ const DISK: u64 = 5000;
 const FIRST_LOOK: u64 = 1500;
 /// Tries for one device, and for the controller.
 const TRIES: u8 = 3;
+/// A quarter of a millisecond between two interrupts, in steps of 250 ns.
+const APART: u32 = 1000;
 const RESTARTS: u8 = 3;
 /// Clock reads without the controller's clock moving that say it stopped.
 const FROZEN: u32 = 2_000_000;
@@ -194,12 +211,16 @@ enum Kind {
     Pointer { layout: PointerLayout, buttons: u8 },
     /// Fingers, followed (ADR-0477).
     Touchpad { layout: touchpad::Layout, touches: Touches, pad: Touchpad },
+    /// Fingers on a screen (ADR-0485).
+    Touchscreen { layout: touchpad::Layout, touches: Touches, screen: Touchscreen },
     Hub { number: usize },
     Disk { blocks: u64, input: Pipe, output: Pipe, tag: u32 },
     /// What it plays and records is the host's `sound`.
     Sound,
     /// What it reaches is the host's `radio`.
     Bluetooth,
+    /// What it shows is the host's `camera`; its microphone may be `sound`.
+    Camera { sound: bool },
 }
 
 impl Kind {
@@ -209,10 +230,12 @@ impl Kind {
             Self::Pointer { layout, .. } if layout.absolute => "tablet",
             Self::Pointer { .. } => "mouse",
             Self::Touchpad { .. } => "touchpad",
+            Self::Touchscreen { .. } => "touchscreen",
             Self::Hub { .. } => "hub",
             Self::Disk { .. } => "disk",
             Self::Sound => "sound",
             Self::Bluetooth => "Bluetooth",
+            Self::Camera { .. } => "camera",
         }
     }
 }
@@ -363,6 +386,7 @@ pub(crate) struct Host<'a> {
     input: Queue,
     sound: &'a mut Engine,
     radio: &'a mut bluetooth::Radio,
+    camera: &'a mut camera::Camera,
     /// Changes with every sound device that comes or goes.
     sounds: u64,
     started: Option<Started>,
@@ -373,6 +397,9 @@ pub(crate) struct Host<'a> {
     seen: Option<((u16, u16), u8)>,
     /// The port of the disk the desktop's files are on.
     lent: Option<usize>,
+    /// The controller's interrupts, and whether they are asked for now.
+    watch: Watch,
+    listening: bool,
 }
 
 fn opened() -> Result<(Regs, Capabilities), &'static str> {
@@ -416,8 +443,22 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
     registers::quiesce(function, original_command, opened().ok().map(|(regs, _)| regs))
 }
 
+/// The event ring, on two pages next to each other as the controller sees them.
+fn event_ring(caps: &Capabilities, frames: &Frames) -> Result<EventRing, &'static str> {
+    if frames.dma[MORE_EVENTS] != frames.dma[EVENTS] + PAGE_BYTES as u64 {
+        return Err("event_pages_apart");
+    }
+    let error = |error: layout::LayoutError| error.reason();
+    EventRing::new(caps.reachable(frames.dma[EVENTS]).map_err(error)?, EVENT_ENTRIES, 2).map_err(error)
+}
+
 impl<'a> Host<'a> {
-    fn new(frames: &'a Frames, sound: &'a mut Engine, radio: &'a mut bluetooth::Radio) -> Result<Self, &'static str> {
+    fn new(
+        frames: &'a Frames,
+        sound: &'a mut Engine,
+        radio: &'a mut bluetooth::Radio,
+        camera: &'a mut camera::Camera,
+    ) -> Result<Self, &'static str> {
         let (regs, caps) = opened()?;
         let error = |error: layout::LayoutError| error.reason();
         caps.require_no_scratchpad().map_err(error)?;
@@ -438,7 +479,7 @@ impl<'a> Host<'a> {
             map,
             frames,
             commands: CommandRing::new(COMMAND_ENTRIES).map_err(error)?,
-            events: EventRing::new(caps.reachable(frames.dma[EVENTS]).map_err(error)?, EVENT_ENTRIES).map_err(error)?,
+            events: event_ring(&caps, frames)?,
             spots: [Port::Empty; SPOTS],
             devices: [const { None }; DEVICES],
             look: 0,
@@ -448,12 +489,15 @@ impl<'a> Host<'a> {
             input: Queue::new(),
             sound,
             radio,
+            camera,
             sounds: 0,
             started: None,
             counts: Counts::default(),
             stopped: None,
             seen: None,
             lent: None,
+            watch: Watch::new(device_bell::Of::Usb),
+            listening: false,
         })
     }
 
@@ -479,18 +523,27 @@ impl<'a> Host<'a> {
         self.commands = CommandRing::new(COMMAND_ENTRIES).map_err(error)?;
         let commands = caps.reachable(frames.dma[COMMANDS]).map_err(error)?;
         regs.op_write64(layout::OP_CRCR, layout::crcr(commands, self.commands.cycle).map_err(error)?);
-        let events = caps.reachable(frames.dma[EVENTS]).map_err(error)?;
-        self.events = EventRing::new(events, EVENT_ENTRIES).map_err(error)?;
-        frames.write_u32s(ERST, &layout::erst_entry(events, EVENT_ENTRIES).map_err(error)?);
+        self.events = event_ring(&caps, frames)?;
+        frames.write_u32s(ERST, &layout::erst_entry(self.events.base, EVENT_ENTRIES, 2).map_err(error)?);
         fence(Ordering::SeqCst);
-        // Interrupter 0, polled; ERSTBA last, as the specification orders it.
-        regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
+        // Interrupter 0; ERSTBA last, as the specification orders it.
+        let rings = device_bell::armed(device_bell::Of::Usb);
+        self.watch = Watch::new(device_bell::Of::Usb);
+        self.listening = rings;
+        regs.ir_write(layout::IR_IMAN, layout::IMAN_IP | if rings { layout::IMAN_IE } else { 0 });
+        regs.ir_write(layout::IR_IMOD, APART);
         regs.ir_write(layout::IR_ERSTSZ, 1);
         regs.ir_write64(layout::IR_ERDP, self.events.erdp());
         regs.ir_write64(layout::IR_ERSTBA, caps.reachable(frames.dma[ERST]).map_err(error)?);
-        regs.op_write(layout::OP_USBCMD, layout::USBCMD_RS);
+        regs.op_write(layout::OP_USBCMD, layout::USBCMD_RS | if rings { layout::USBCMD_INTE } else { 0 });
         if !wait(|| regs.usbsts() & layout::USBSTS_HCH == 0) {
             return Err("run_timeout");
+        }
+        if rings {
+            // Its end shows that they arrive.
+            let placement = self.commands.place();
+            frames.write_trb(COMMANDS, placement.index, layout::noop_command(placement.cycle));
+            regs.ring_command_doorbell();
         }
         self.counted = regs.mfindex();
         self.frozen = 0;
@@ -511,7 +564,8 @@ impl<'a> Host<'a> {
 
     /// The next event, if there is one, its entry handed back.
     fn event(&mut self) -> Option<Trb> {
-        let trb = self.frames.read_trb(EVENTS, self.events.dequeue);
+        let at = self.events.dequeue;
+        let trb = self.frames.read_trb(EVENTS + usize::from(at / RING_ENTRIES), at % RING_ENTRIES);
         if !self.events.is_new(&trb) {
             return None;
         }
@@ -654,10 +708,13 @@ impl<'a> Host<'a> {
 
     fn ask(&mut self, index: usize, packet: device::SetupPacket) -> Done<&'a [u8]> {
         let heard = role(index, HEARD);
-        if packet.length > DESCRIPTOR_BYTES {
+        // Of a device that sends no reports yet the whole page is free: a
+        // camera's configuration can be long.
+        let free = if self.devices[index].as_ref().is_some_and(|device| device.reports.is_none()) { PAGE_BYTES } else { REPORT_AT };
+        if usize::from(packet.length) > free {
             return Err(Why::Device("descriptor_too_long"));
         }
-        self.frames.page(heard)[..REPORT_AT].fill(0);
+        self.frames.page(heard)[..free].fill(0);
         let to = self.caps.reachable(self.frames.dma[heard])?;
         match self.request(index, packet, to)? {
             device::CC_SUCCESS => Ok(&self.frames.page(heard)[..usize::from(packet.length)]),
@@ -713,12 +770,13 @@ impl<'a> Host<'a> {
             }
             (usb_audio::CLASS, ..) => {
                 let function = self.sound_function(whole, speed)?;
-                self.set_up_sound(index, &config, function)?
+                self.set_up_sound(index, config.value, function)?
             }
             bluetooth::CLASS => {
                 let pair = device::bulk_pair(whole)?;
                 self.set_up_bluetooth(index, &config, pair)?
             }
+            (usb_video::CLASS, ..) => self.set_up_camera(index, config.value, whole, speed)?,
             _ => return Err(Why::Device(NO_DRIVER)),
         };
         serial::write_fmt(format_args!(
@@ -832,8 +890,8 @@ impl<'a> Host<'a> {
         Ok(kind)
     }
 
-    /// A touchpad that can tell of fingers in reports that its endpoint
-    /// holds is made to. One that refuses stays the mouse it is as well.
+    /// A touchpad or touch screen that can tell of fingers in reports that its
+    /// endpoint holds is made to. One that refuses stays the mouse it is as well.
     #[inline(never)]
     fn set_up_touchpad(&mut self, index: usize, config: &ConfigSummary, descriptor: &[u8]) -> Done<Option<Kind>> {
         let layout = touchpad::layout(descriptor).map_err(|error| Why::Device(error.reason()))?;
@@ -847,7 +905,12 @@ impl<'a> Host<'a> {
                 return Ok(None);
             }
         }
-        Ok(Some(Kind::Touchpad { layout, touches: Touches::new(), pad: Touchpad::new() }))
+        let touches = Touches::new();
+        Ok(Some(if layout.screen {
+            Kind::Touchscreen { layout, touches, screen: Touchscreen::new(layout.size()) }
+        } else {
+            Kind::Touchpad { layout, touches, pad: Touchpad::new() }
+        }))
     }
 
     /// Put `bytes` where a request takes them from.
@@ -907,6 +970,14 @@ impl<'a> Host<'a> {
         let Some(event) = device::parse_transfer_event(trb.words()) else { return };
         if let Some(started) = self.started.as_mut().filter(|started| started.scsi.ends(&event)) {
             started.heard = Some(event);
+            return;
+        }
+        if self.camera.endpoint() == Some(event.endpoint)
+            && let Some(index) = self.filming().filter(|&index| self.is_slot(index, event.slot))
+        {
+            if let Err(why) = self.take_camera(event.slot, &event) {
+                self.trouble(index, why);
+            }
             return;
         }
         if let Some(index) = self.sounding().filter(|&index| self.is_slot(index, event.slot)) {
@@ -987,6 +1058,12 @@ impl<'a> Host<'a> {
                     pad.frame(now, contacts, report.pressed, &mut self.input);
                 }
             }
+            Some(Kind::Touchscreen { layout, touches, screen }) => {
+                let Some(report) = layout.read(report) else { return Ok(()) };
+                if let Some(contacts) = touches.report(report.said, report.slots.into_iter().take(report.len)) {
+                    screen.frame(now, contacts, &mut self.input);
+                }
+            }
             Some(Kind::Hub { number }) => {
                 // A bit for each port that changed, the first for the hub.
                 let bits = report.iter().rev().fold(0u64, |bits, &byte| bits << 8 | u64::from(byte));
@@ -1003,8 +1080,12 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
-    /// The sound device is not to be used any more: its streams have ended.
+    /// Neither sound nor pictures of this device are to be used any more:
+    /// its streams have ended.
     fn mute(&mut self, index: usize) {
+        if self.filming() == Some(index) {
+            self.camera.forget();
+        }
         if self.sounding() == Some(index) && self.sound.device.is_some() {
             self.sound.forget();
             self.sounds += 1;
@@ -1034,6 +1115,20 @@ impl<'a> Host<'a> {
         };
     }
 
+    /// The controller is let go of while the desktop goes on: nothing of its
+    /// devices is to be left in what outlives this host.
+    #[inline(never)]
+    fn empty(&mut self) {
+        for spot in 0..PORTS {
+            if let Some(way) = self.devices.iter().flatten().map(|device| device.way).find(|way| way.spot == spot) {
+                if self.forget(spot).is_err() {
+                    serial::write_fmt(format_args!("WOLFOS_USB_TROUBLE port={way} reason=not_let_go\n"));
+                }
+                device_watch::usb(|ledger| ledger.gone(way.port()));
+            }
+        }
+    }
+
     /// Whatever device had the port is gone: what it held is let go.
     fn forget(&mut self, spot: usize) -> Done<()> {
         for index in 0..DEVICES {
@@ -1042,7 +1137,8 @@ impl<'a> Host<'a> {
                 self.started.take_if(|started| started.spot == spot);
             }
             let Some(device) = self.devices[index].take_if(|device| device.way.spot == spot) else { continue };
-            let sound = matches!(device.kind, Some(Kind::Sound));
+            let sound = matches!(device.kind, Some(Kind::Sound | Kind::Camera { sound: true }));
+            let camera = matches!(device.kind, Some(Kind::Camera { .. }));
             let radio = matches!(device.kind, Some(Kind::Bluetooth));
             match device.kind {
                 // What is behind a hub went with it.
@@ -1062,6 +1158,7 @@ impl<'a> Host<'a> {
                     }
                 }
                 Some(Kind::Touchpad { mut pad, .. }) => pad.gone(&mut self.input),
+                Some(Kind::Touchscreen { mut screen, .. }) => screen.gone(&mut self.input),
                 Some(Kind::Bluetooth) => self.radio.end(&mut self.input),
                 Some(Kind::Pointer { buttons: 1.., .. }) => {
                     self.input.push(usb_input::Event::Motion { dx: 0, dy: 0, buttons: 0 });
@@ -1080,6 +1177,9 @@ impl<'a> Host<'a> {
             }
             if radio {
                 self.wipe_radio();
+            }
+            if camera {
+                self.wipe_camera();
             }
         }
         Ok(())
@@ -1271,7 +1371,38 @@ impl<'a> Host<'a> {
         }
     }
 
-    /// Everything that is due. The desktop calls it 100 times a second.
+    /// Whether something streams: it is looked after at each tick, and each
+    /// of its transfers would interrupt.
+    fn streams(&self) -> bool {
+        self.camera.endpoint().is_some() || (0..LANES).any(|lane| self.sound.running(lane))
+    }
+
+    /// Whether `poll` has something to do before the controller tells of it.
+    fn ticks(&self) -> bool {
+        self.stopped.is_none()
+            && (!self.watch.trusted()
+                || !self.listening
+                || self.busy()
+                || self.radioing().is_some()
+                || self.devices.iter().flatten().any(|device| match &device.kind {
+                    Some(Kind::Keyboard { repeat, .. }) => repeat.running(),
+                    Some(Kind::Touchscreen { screen, .. }) => screen.waits(),
+                    _ => false,
+                }))
+    }
+
+    /// Have the controller interrupt, or not. What came before it did is
+    /// taken here.
+    fn listen_to_it(&mut self, on: bool) {
+        self.listening = on;
+        self.regs.ir_write(layout::IR_IMAN, layout::IMAN_IP | if on { layout::IMAN_IE } else { 0 });
+        while on && let Some(trb) = self.event() {
+            self.take(&trb);
+        }
+    }
+
+    /// Everything that is due. The desktop calls it 100 times a second, or
+    /// less often while `ticks` says that it may.
     fn poll(&mut self) {
         if self.stopped.is_some() {
             return;
@@ -1282,8 +1413,13 @@ impl<'a> Host<'a> {
 
     fn step(&mut self) -> Done<()> {
         let now = self.now();
+        let (rings, mut found) = (self.watch.rings(), false);
         while let Some(trb) = self.event() {
             self.take(&trb);
+            found = true;
+        }
+        if self.listening {
+            self.watch.looked(rings, found);
         }
         // Polls are far apart: a clock that stands still here has stopped.
         self.healthy()?;
@@ -1294,10 +1430,14 @@ impl<'a> Host<'a> {
             self.trouble(index, "transfer_timeout");
         }
         for device in self.devices.iter_mut().flatten() {
-            if let Some(Kind::Keyboard { repeat, .. }) = &mut device.kind
-                && let Some(usage) = repeat.due(now)
-            {
-                self.input.push(usb_input::Event::Key { usage, down: true });
+            match &mut device.kind {
+                Some(Kind::Keyboard { repeat, .. }) => {
+                    if let Some(usage) = repeat.due(now) {
+                        self.input.push(usb_input::Event::Key { usage, down: true });
+                    }
+                }
+                Some(Kind::Touchscreen { screen, .. }) => screen.tick(now, &mut self.input),
+                _ => {}
             }
         }
         if let Some(index) = self.radioing() {
@@ -1314,6 +1454,10 @@ impl<'a> Host<'a> {
         {
             self.trouble(index, why);
         }
+        let listen = device_bell::armed(device_bell::Of::Usb) && !self.streams();
+        if listen != self.listening {
+            self.listen_to_it(listen);
+        }
         Ok(())
     }
 
@@ -1329,6 +1473,7 @@ impl<'a> Host<'a> {
         if let Some(index) = self.sounding() {
             self.mute(index);
         }
+        self.camera.forget();
         if self.radioing().is_some() {
             self.radio.end(&mut self.input);
         }
@@ -1348,11 +1493,13 @@ impl<'a> Host<'a> {
         if started.is_ok() {
             self.wipe_sound();
             self.wipe_radio();
+            self.wipe_camera();
         }
         if let Err(why) = started {
             if stop_and_reset(self.regs).is_ok() {
                 self.wipe_sound();
                 self.wipe_radio();
+                self.wipe_camera();
             }
             self.stopped = Some(why);
             serial::write_fmt(format_args!("WOLFOS_USB_STOPPED reason={why}\n"));
@@ -1619,7 +1766,9 @@ impl<'a> Host<'a> {
 
     /// The sound device's place among the devices.
     fn sounding(&self) -> Option<usize> {
-        self.devices.iter().position(|device| matches!(device, Some(Device { kind: Some(Kind::Sound), .. })))
+        self.devices.iter().position(|device| {
+            device.as_ref().is_some_and(|device| matches!(device.kind, Some(Kind::Sound | Kind::Camera { sound: true })))
+        })
     }
 
     fn is_slot(&self, index: usize, slot: u8) -> bool {
@@ -1636,6 +1785,45 @@ impl<'a> Host<'a> {
         for lane in 0..LANES {
             self.sound.wipe(place, lane);
         }
+    }
+
+    /// One request of a class's: what the device answers, or None if it
+    /// refused.
+    fn class_request(&mut self, index: usize, packet: device::SetupPacket, told: &[u8]) -> Done<Option<&'a [u8]>> {
+        let length = usize::from(packet.length);
+        let heard = role(index, HEARD);
+        let to = if packet.device_to_host() {
+            if length > REPORT_AT {
+                return Err(Why::Device("unsupported_control_transfer"));
+            }
+            self.frames.page(heard)[..REPORT_AT].fill(0);
+            self.caps.reachable(self.frames.dma[heard])?
+        } else {
+            let told = told.get(..length).ok_or(Why::Device("unsupported_control_transfer"))?;
+            self.told(told)?
+        };
+        match self.request(index, packet, to)? {
+            device::CC_SUCCESS if packet.device_to_host() => Ok(Some(&self.frames.page(heard)[..length])),
+            device::CC_SUCCESS => Ok(Some(&[])),
+            device::CC_STALL => Ok(None),
+            device::CC_SHORT_PACKET => Err(Why::Device("short_descriptor")),
+            _ => Err(Why::Device("control_transfer_failed")),
+        }
+    }
+
+    /// Drop and add isochronous endpoints, of which `last` is the highest;
+    /// a camera's own and its microphone's do not know of each other.
+    #[inline(never)]
+    fn configure_isoch(&mut self, index: usize, drop: u32, add: &[(device::Isoch, u64)], last: u8) -> Done<()> {
+        let (slot, way) = self.slot(index)?;
+        let camera = self.camera.endpoint().filter(|_| self.filming() == Some(index)).unwrap_or(0);
+        let sound = if self.sounding() == Some(index) { self.sound.last(drop) } else { 0 };
+        let last = last.max(camera).max(sound);
+        let mut context = device::configure_isoch_input(way.root, way.speed, way.route, drop, add, last)?;
+        way.mark(&mut context)?;
+        let input = self.context(&context)?;
+        self.succeed("configure_endpoint_failed", |cycle| Ok(device::configure_endpoint(input, slot, cycle)?))?;
+        Ok(())
     }
 
     /// Give the open streams their packets back.
@@ -1666,14 +1854,14 @@ impl<'a> Host<'a> {
     fn set_up_sound(
         &mut self,
         index: usize,
-        config: &ConfigSummary,
+        value: u8,
         (function, speed): (usb_audio::Function, usb_audio::Speed),
     ) -> Done<Kind> {
         if self.sounding().is_some() {
             serial::write_line("WOLFOS_USB_SOUND_UNUSED reason=another_sound_device_in_use");
             return Err(Why::Device(NO_DRIVER));
         }
-        self.tell(index, device::set_configuration(config.value))?;
+        self.tell(index, device::set_configuration(value))?;
         self.wipe_sound();
         // `control` finds the device by its kind.
         if let Some(device) = &mut self.devices[index] {
@@ -1729,7 +1917,6 @@ impl<'a> sound::Driver<'a, FRAMES> for Host<'a> {
 
     fn control(&mut self, request: usb_audio::Request) -> Done<Option<&'a [u8]>> {
         let index = self.sounding().ok_or(Why::Device("gone"))?;
-        let length = usize::from(request.length);
         let packet = device::SetupPacket {
             request_type: request.request_type,
             request: request.request,
@@ -1737,24 +1924,7 @@ impl<'a> sound::Driver<'a, FRAMES> for Host<'a> {
             index: request.index,
             length: request.length,
         };
-        let heard = role(index, HEARD);
-        let to = if packet.device_to_host() {
-            if length > REPORT_AT {
-                return Err(Why::Device("unsupported_control_transfer"));
-            }
-            self.frames.page(heard)[..REPORT_AT].fill(0);
-            self.caps.reachable(self.frames.dma[heard])?
-        } else {
-            let told = request.data.get(..length).ok_or(Why::Device("unsupported_control_transfer"))?;
-            self.told(told)?
-        };
-        match self.request(index, packet, to)? {
-            device::CC_SUCCESS if packet.device_to_host() => Ok(Some(&self.frames.page(heard)[..length])),
-            device::CC_SUCCESS => Ok(Some(&[])),
-            device::CC_STALL => Ok(None),
-            device::CC_SHORT_PACKET => Err(Why::Device("short_descriptor")),
-            _ => Err(Why::Device("control_transfer_failed")),
-        }
+        self.class_request(index, packet, &request.data)
     }
 
     fn stop_endpoint(&mut self, dci: u8) -> Done<u8> {
@@ -1766,12 +1936,7 @@ impl<'a> sound::Driver<'a, FRAMES> for Host<'a> {
     #[inline(never)]
     fn configure(&mut self, drop: u32, add: &[(device::Isoch, u64)], last: u8) -> Done<()> {
         let index = self.sounding().ok_or(Why::Device("gone"))?;
-        let (slot, way) = self.slot(index)?;
-        let mut context = device::configure_isoch_input(way.root, way.speed, way.route, drop, add, last)?;
-        way.mark(&mut context)?;
-        let input = self.context(&context)?;
-        self.succeed("configure_endpoint_failed", |cycle| Ok(device::configure_endpoint(input, slot, cycle)?))?;
-        Ok(())
+        self.configure_isoch(index, drop, add, last)
     }
 }
 
@@ -1788,6 +1953,11 @@ fn pointer_layout(descriptor: &[u8]) -> Done<PointerLayout> {
 /// The host while the desktop runs inside `serve`, and whether it is in use
 /// now. Boot CPU only, and no interrupt handler comes here.
 static HOST: AtomicPtr<Host<'static>> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Whether a USB controller in use has to be looked after at each tick.
+pub fn ticks() -> bool {
+    with(|host| host.ticks()).unwrap_or(false)
+}
 static IN_USE: AtomicBool = AtomicBool::new(false);
 /// Too large for a stack. `serve` alone borrows it, for as long as it runs.
 static mut ENGINE: Engine = Engine::new();
@@ -1822,6 +1992,11 @@ pub(crate) fn typed() {
 /// Let go of a device, or look at it anew.
 pub(crate) fn let_go(port: usb_ledger::Port, again: bool) -> Result<(), &'static str> {
     with(|host| host.let_go(port, again)).unwrap_or(Err("no USB controller is used"))
+}
+
+/// Whether there is a touch screen, whose touches move the pointer.
+pub(crate) fn touched() -> bool {
+    with(|host| host.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Touchscreen { .. })))).unwrap_or(false)
 }
 
 /// Whether a USB pointer is there.
@@ -1978,7 +2153,7 @@ pub(crate) fn serve(
     probes: impl FnOnce(&mut Io<'_, '_>) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     // SAFETY: boot CPU only, one session a start, and only here.
-    let mut host = Host::new(frames, unsafe { &mut *(&raw mut ENGINE) }, bluetooth::radio())?;
+    let mut host = Host::new(frames, unsafe { &mut *(&raw mut ENGINE) }, bluetooth::radio(), camera::camera())?;
     host.start()?;
     let until = host.now() + FIRST_LOOK;
     while host.stopped.is_none() && host.busy() && host.now() < until {
@@ -1992,6 +2167,9 @@ pub(crate) fn serve(
     HOST.store(core::ptr::null_mut(), Ordering::Relaxed);
     ran?;
     host.log();
+    if crate::desktop_sleep::asleep() {
+        host.empty();
+    }
     if host.stopped.is_none() {
         probes(&mut Io(&mut host))?;
     }

@@ -111,6 +111,12 @@ const fn strong(state: State) -> Colours {
     Colours { button, text }
 }
 
+/// A key's ground and ink on the keyboard on the screen (ADR-0512).
+pub const fn look(state: State, theme: Theme) -> (u32, u32) {
+    let c = colours_of(state, theme);
+    (c.button, c.text)
+}
+
 /// The bars' ground and the line along them.
 pub const fn ground(theme: Theme) -> (u32, u32) {
     match theme {

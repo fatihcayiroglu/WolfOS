@@ -12,6 +12,7 @@ WOLFOS_DESKTOP_READY width=800 height=600 at=240,100 terminal=100,111 monitor=58
 WOLFOS_APP_EXIT name=record pid=2 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=299 ticks=1 frames_freed=9 pmm_no_leak=1
 WOLFOS_APP_EXIT name=fetch pid=3 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=245 ticks=0 frames_freed=8 pmm_no_leak=1
 WOLFOS_APP_EXIT name=play pid=1 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=1319 ticks=1 frames_freed=16 pmm_no_leak=1
+WOLFOS_DESKTOP_STACK deepest_kib=130 of=256
 WOLFOS_DESKTOP_HALT
 WOLFOS_DEVICE_OK name=hda domain=3 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=15 detached=1 bus_master_left=0 records=3
 WOLFOS_DEVICE_OK name=e1000e domain=2 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=14 detached=1 bus_master_left=0 records=3
@@ -21,18 +22,19 @@ WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """
 AMD = """\
 WOLFOS_DEVICES_BEGIN unit=0xfed80000 family=amdvi efr=0x29d3 covered=256 blocked=256 bus_masters_stopped=3 attached=0 te=1 ir=1
-WOLFOS_DEVICE_ATTACHED name=xhci bdf=00:03.0 sid=0x0018 domain=1 iova_base=0x4000000000 mapped=61 read_only=34 write_only=19 read_write=8 isolation=111111 permits=1
+WOLFOS_DEVICE_ATTACHED name=xhci bdf=00:03.0 sid=0x0018 domain=1 iova_base=0x4000000000 mapped=95 read_only=35 write_only=52 read_write=8 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=nvme bdf=00:04.0 sid=0x0020 domain=2 iova_base=0x4040000000 mapped=14 read_only=5 write_only=8 read_write=1 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=e1000e bdf=00:05.0 sid=0x0028 domain=3 iova_base=0x4080000000 mapped=14 read_only=2 write_only=10 read_write=2 isolation=111111 permits=1
 WOLFOS_DEVICE_ATTACHED name=hda bdf=00:06.0 sid=0x0030 domain=4 iova_base=0x40c0000000 mapped=15 read_only=8 write_only=7 read_write=0 isolation=111111 permits=1
 WOLFOS_DESKTOP_READY width=1280 height=800 at=0,0 terminal=340,211 monitor=1067,56 settings=560,235 keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal
 WOLFOS_APP_EXIT name=fetch pid=1 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=158 ticks=0 frames_freed=9 pmm_no_leak=1
+WOLFOS_DESKTOP_STACK deepest_kib=130 of=256
 WOLFOS_DESKTOP_HALT
 WOLFOS_DEVICE_OK name=hda domain=4 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=15 detached=1 bus_master_left=0 records=0
 WOLFOS_DEVICE_OK name=e1000e domain=3 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=14 detached=1 bus_master_left=0 records=0
 WOLFOS_DEVICE_OK name=nvme domain=2 unmapped_denied=1 neighbour_denied=1 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=14 detached=1 bus_master_left=0 records=0
-WOLFOS_DEVICE_OK name=xhci domain=1 unmapped_denied=1 neighbour_denied=0 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=61 detached=1 bus_master_left=0 records=0
-WOLFOS_DEVICES_OK served=4 family=amdvi domain_flushes=208 canary_intact=1 te=0 ir=0
+WOLFOS_DEVICE_OK name=xhci domain=1 unmapped_denied=1 neighbour_denied=0 revoked_denied=1 overflow=0 read_after_fault=1 mappings_revoked=95 detached=1 bus_master_left=0 records=0
+WOLFOS_DEVICES_OK served=4 family=amdvi domain_flushes=276 canary_intact=1 te=0 ir=0
 WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 """
 LEFT_OUT = """\
@@ -42,6 +44,7 @@ WOLFOS_DEVICE_LEFT_OUT name=ahci reason=no_sata_disk
 WOLFOS_DEVICE_ATTACHED name=hda bdf=00:02.0 sid=0x0010 domain=1 iova_base=0x4000000000 mapped=15 read_only=8 write_only=7 read_write=0 isolation=111111 permits=1
 WOLFOS_DEVICE_LEFT_OUT name=hda reason=not_synthetic_capture_codec
 WOLFOS_DESKTOP_READY width=800 height=600 at=240,100 terminal=100,111 monitor=587,56 settings=320,185 keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal
+WOLFOS_DESKTOP_STACK deepest_kib=130 of=256
 WOLFOS_DESKTOP_HALT
 WOLFOS_DEVICES_OK served=0 iotlb_queued=54 iotlb_register=0 iec_queued=1 iqa_latched=1 canary_intact=1 te=0 ir=0
 WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
@@ -49,6 +52,7 @@ WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=1
 UNPROTECTED = """\
 WOLFOS_DEVICES_NOT_USED reason=no_single_remapping_unit
 WOLFOS_DESKTOP_READY width=800 height=600 at=240,100 terminal=100,111 monitor=587,56 settings=320,185 keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal
+WOLFOS_DESKTOP_STACK deepest_kib=130 of=256
 WOLFOS_DESKTOP_HALT
 WOLFOS_DEVICES_NONE
 """
@@ -80,7 +84,8 @@ class OutputTests(unittest.TestCase):
             ("mappings_revoked=14", "mappings_revoked=13"), ("detached=1", "detached=0"),
             ("bus_master_left=0", "bus_master_left=1"), ("records=3", "records=2"), ("served=3", "served=2"), ("iotlb_queued=86", "iotlb_queued=73"),
             ("te=0 ir=0", "te=1 ir=0"), ("frames=1", "frames=0"), ("attached=0 te=1 ir=1", "attached=0 te=1 ir=0"),
-            ("WOLFOS_DESKTOP_HALT\n", ""), ("pmm_no_leak=1", "pmm_no_leak=0"),
+            ("WOLFOS_DESKTOP_HALT\n", ""), ("pmm_no_leak=1", "pmm_no_leak=0"), ("deepest_kib=130", "deepest_kib=161"),
+            ("WOLFOS_DESKTOP_STACK deepest_kib=130 of=256\n", ""),
         ))
 
     def test_an_amd_unit_is_known_by_its_own_lines(self):
@@ -90,7 +95,7 @@ class OutputTests(unittest.TestCase):
         self.assertIsNotNone(smoke.check_output(WHOLE, DEVICES, amd=True))
         self.changed(lambda log: smoke.check_output(log, devices, amd=True), AMD, (
             ("blocked=256", "blocked=255"), ("isolation=111111", "isolation=110111"), ("te=0 ir=0", "te=1 ir=0"),
-            ("domain_flushes=208", "domain_flushes=207"), ("neighbour_denied=1", "neighbour_denied=0"),
+            ("domain_flushes=276", "domain_flushes=275"), ("neighbour_denied=1", "neighbour_denied=0"),
             ("revoked_denied=1", "revoked_denied=0"), ("records=0", "records=3"), ("canary_intact=1", "canary_intact=0"),
         ))
 

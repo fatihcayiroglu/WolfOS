@@ -4,12 +4,16 @@
 //!
 //! A pad that leaves out what is needed to follow fingers, their size on the
 //! glass above all, is none: it stays the mouse that it says it is as well.
+//!
+//! A touch screen (ADR-0485) tells of fingers in the same way. It need not say
+//! how large it is.
 
 use wolfos_model::touchpad::{Contact, FINGERS};
 
 use super::{self as report, Field, Item, MainKind, PAGE_BUTTON, PAGE_GENERIC_DESKTOP, ReportError};
 
 const PAGE_DIGITIZER: u16 = 0x0d;
+const TOUCH_SCREEN: u16 = 0x04;
 const TOUCH_PAD: u16 = 0x05;
 const FINGER: u16 = 0x22;
 const TIP: u16 = 0x42;
@@ -19,8 +23,11 @@ const INPUT_MODE: u16 = 0x52;
 const CONTACT_COUNT: u16 = 0x54;
 const SURFACE_SWITCH: u16 = 0x57;
 const BUTTON_SWITCH: u16 = 0x58;
-/// Input Mode: a touchpad that tells of fingers.
+/// Input Mode: a touch screen, and a touchpad, that tells of fingers.
+const MODE_TOUCH_SCREEN: u8 = 2;
 const MODE_TOUCHPAD: u8 = 3;
+/// What a screen that does not say its size is taken for: 25 cm each way.
+const SCREEN: i32 = 25_000;
 
 /// The longest feature report written, with its ID.
 pub const TOLD: usize = 16;
@@ -60,7 +67,14 @@ struct Axis {
 
 impl Axis {
     fn of(item: &Item<'_>, index: u32) -> Option<Self> {
+        let screen = item.field.application == TOUCH_SCREEN;
+        let long = Self::long(item, if screen { 300_000 } else { 50_000 }).or(screen.then_some(SCREEN))?;
         let (min, max) = (item.field.logical_min, item.field.logical_max);
+        (max > min).then_some(Self { spot: Spot::of(item.field, index), min, max, long })
+    }
+
+    /// Between one centimetre and `most`.
+    fn long(item: &Item<'_>, most: i32) -> Option<i32> {
         let unit: i64 = match item.span.unit {
             0x11 => 1000, // cm
             0x13 => 2540, // inch
@@ -71,9 +85,7 @@ impl Axis {
         let far = (i64::from(item.span.max) - i64::from(item.span.min)) * unit;
         let ten = 10i64.checked_pow(exponent.unsigned_abs())?;
         let long = if exponent < 0 { far / ten } else { far.checked_mul(ten)? };
-        // A pad is between one centimetre and half a metre long.
-        let long = i32::try_from(long).ok().filter(|long| (1000..=50_000).contains(long))?;
-        (max > min).then_some(Self { spot: Spot::of(item.field, index), min, max, long })
+        i32::try_from(long).ok().filter(|long| (1000..=most).contains(long))
     }
     fn read(self, body: &[u8]) -> Option<i32> {
         let at = report::bits(body, self.spot.at, self.spot.size, self.min < 0)?.clamp(self.min, self.max);
@@ -117,6 +129,8 @@ impl Slot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
+    /// A screen, not a pad.
+    pub screen: bool,
     id: u8,
     bits: u32,
     slots: [Option<Slot>; FINGERS],
@@ -143,7 +157,8 @@ pub struct Report {
     pub len: usize,
 }
 
-/// The touchpad that `descriptor` tells of, if one is among what it does.
+/// The touchpad or touch screen that `descriptor` tells of, if one is among
+/// what it does; the first, if it is both.
 pub fn layout(descriptor: &[u8]) -> Result<Option<Layout>, ReportError> {
     let mut id = None;
     let mut parts = [Parts::default(); FINGERS];
@@ -159,9 +174,9 @@ pub fn layout(descriptor: &[u8]) -> Result<Option<Layout>, ReportError> {
             if let Some(length) = lengths.iter_mut().find(|(id, bits)| *bits == 0 || *id == field.report_id) {
                 *length = (field.report_id, end);
             }
-        } else if item.kind != MainKind::Input || (field.application_page, field.application) != (PAGE_DIGITIZER, TOUCH_PAD) {
+        } else if item.kind != MainKind::Input || field.application_page != PAGE_DIGITIZER || !matches!(field.application, TOUCH_PAD | TOUCH_SCREEN) {
             return Ok(());
-        } else if *id.get_or_insert(field.report_id) != field.report_id {
+        } else if *id.get_or_insert((field.application, field.report_id)) != (field.application, field.report_id) {
             // Another report of the pad's, which tells of something else.
             return Ok(());
         } else {
@@ -217,15 +232,20 @@ pub fn layout(descriptor: &[u8]) -> Result<Option<Layout>, ReportError> {
         Ok(())
     })?;
     let slots = parts.map(|parts| Slot::of(&parts));
-    let Some(id) = id.filter(|_| slots[0].is_some()) else { return Ok(None) };
+    let Some((application, id)) = id.filter(|_| slots[0].is_some()) else { return Ok(None) };
     if let Some(mode) = &mut mode {
         mode.on = switches.map(|switch| switch.filter(|(id, _)| *id == mode.id).map(|(_, spot)| spot));
         mode.bits = lengths.iter().find(|(id, _)| *id == mode.id).map_or(0, |(_, bits)| *bits);
     }
-    Ok(Some(Layout { id, bits, slots, count, button, mode }))
+    Ok(Some(Layout { screen: application == TOUCH_SCREEN, id, bits, slots, count, button, mode }))
 }
 
 impl Layout {
+    /// How large it is, in hundredths of a millimetre.
+    pub fn size(&self) -> (i32, i32) {
+        self.slots[0].map_or((SCREEN, SCREEN), |slot| (slot.x.long, slot.y.long))
+    }
+
     /// How long its reports are.
     pub fn bytes(&self) -> usize {
         self.bits.div_ceil(8) as usize + usize::from(self.id != 0)
@@ -240,7 +260,7 @@ impl Layout {
         let length = mode.bits.div_ceil(8) as usize + first;
         let mut told = [0u8; TOLD];
         let body = told.get_mut(first..length).ok_or("touchpad_mode_too_long")?;
-        let spots = [(Some(mode.spot), MODE_TOUCHPAD), (mode.on[0], 1), (mode.on[1], 1)];
+        let spots = [(Some(mode.spot), if self.screen { MODE_TOUCH_SCREEN } else { MODE_TOUCHPAD }), (mode.on[0], 1), (mode.on[1], 1)];
         for (spot, value) in spots.into_iter().filter_map(|(spot, value)| Some((spot?, value))) {
             spot.set(body, value).ok_or("touchpad_mode_too_long")?;
         }
@@ -363,6 +383,22 @@ mod tests {
             assert_eq!(report::decode_pointer(&mouse, &[1, 1, 2, 0xff]).unwrap().y, -1);
         }
         assert_eq!(layout(&pad(5, &TENTHS)[..200]), Err(ReportError::UnclosedCollection));
+    }
+
+    #[test]
+    fn a_touch_screen_need_not_say_its_size() {
+        let as_screen = |mut bytes: Vec<u8>| {
+            // Its application, right after the mouse's.
+            assert_eq!(bytes[48..50], [0x09, 0x05]);
+            bytes[49] = 0x04;
+            layout(&bytes).unwrap().unwrap()
+        };
+        let (sized, plain) = (as_screen(pad(2, &TENTHS)), as_screen(pad(2, &[])));
+        assert!(sized.screen && !layout(&pad(2, &TENTHS)).unwrap().unwrap().screen);
+        assert_eq!((sized.size(), plain.size()), ((10_000, 6_000), (SCREEN, SCREEN)));
+        assert_eq!(sized.mode().unwrap().unwrap().1[1], 2);
+        let report = plain.read(&[4, 3, 0xa0, 0x0f, 0, 0, 3, 0, 0, 0xa0, 0x0f, 0, 0, 2]).unwrap();
+        assert_eq!(report.slots[0], Some(Contact { id: 0, x: SCREEN, y: 0 }));
     }
 
     /// Whatever a device says, nothing is read or written outside.

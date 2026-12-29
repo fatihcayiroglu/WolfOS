@@ -157,6 +157,15 @@ impl Readings {
         Some(Charge { percent, flow, minutes, critical: there().any(|battery| battery.critical) })
     }
 
+    /// What the machine takes from its batteries, in mW, where they say.
+    pub fn drawn(&self) -> Option<u32> {
+        let mut drawn = None;
+        for battery in self.batteries.iter().flatten().filter(|battery| battery.flow == Flow::Discharging) {
+            drawn = Some(drawn.unwrap_or(0) + battery.energy(battery.rate?)?);
+        }
+        u32::try_from(drawn?).ok()
+    }
+
     /// The warmest zone, in tenths of a degree Celsius.
     pub fn warmest(&self) -> Option<i32> {
         self.zones.iter().flatten().map(|zone| zone.now).max()
@@ -496,11 +505,13 @@ mod tests {
         };
         let mut now = Readings { batteries: [Some(one), Some(two)], ..Readings::default() };
         assert_eq!(now.charge(), Some(Charge { percent: 71, flow: Flow::Discharging, minutes: Some(300), critical: false }));
+        assert_eq!(now.drawn(), Some(10000));
         // Without a voltage they can't be added, only averaged.
         now.batteries[1].as_mut().unwrap().millivolts = None;
         assert_eq!(now.charge().map(|charge| (charge.percent, charge.minutes)), Some((75, None)));
+        assert_eq!(now.drawn(), None);
         now.batteries = [None; 2];
-        assert_eq!(now.charge(), None);
+        assert_eq!((now.charge(), now.drawn()), (None, None));
     }
 
     /// Whatever stands in the table, reading it ends.

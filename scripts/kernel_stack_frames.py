@@ -2,7 +2,7 @@
 """Fail when a function in a kernel image needs a stack frame larger than a
 budget.
 
-The boot stack is 128 KiB with a guard page below it (ADR-0145): a frame
+The boot stack is 256 KiB with a guard page below it (ADR-0145): a frame
 that large ends in a double fault before anything is printed. Large frames
 come from big values built or copied on the stack, such as a whole terminal
 grid, which a host test cannot see. This reads the image's disassembly

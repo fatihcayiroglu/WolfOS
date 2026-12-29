@@ -32,6 +32,17 @@ pub trait Nic {
     }
     #[cfg(net_link)]
     fn link_up(&self) -> Option<bool>;
+    /// The driver is about to look for frames, and did, and there were some
+    /// or not: for a device that interrupts (ADR-0508).
+    #[cfg(net_stack)]
+    fn look(&mut self) {}
+    #[cfg(net_stack)]
+    fn looked(&mut self, _found: bool) {}
+    /// Whether it interrupts for whatever comes in.
+    #[cfg(net_stack)]
+    fn tells(&self) -> bool {
+        false
+    }
 }
 
 /// Transmit buffers every `Nic` here has at least.
@@ -60,6 +71,21 @@ pub fn write_ping(out: &mut [u8], mac: Mac, gateway: Mac, sequence: u16) -> Resu
     let length = echo.write(&mut out[icmp..])?;
     let length = net::write_ipv4(&mut out[net::ETH_HEADER..], GUEST_IP, GATEWAY_IP, net::PROTO_ICMP, sequence, length)?;
     net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
+}
+
+/// Tell the gateway, unasked, which address answers for `GUEST_IP`: without a
+/// session just before, it would ask everyone before it answers a ping.
+#[cfg(e1000e)]
+pub fn write_presence(out: &mut [u8], mac: Mac, gateway: Mac) -> Result<usize, net::Error> {
+    let said = net::Arp {
+        op: net::ArpOp::Reply,
+        sender_mac: mac,
+        sender_ip: GUEST_IP,
+        target_mac: gateway,
+        target_ip: GATEWAY_IP,
+    };
+    let length = said.write(&mut out[net::ETH_HEADER..])?;
+    net::write_ethernet(out, gateway, mac, net::ETHERTYPE_ARP, length)
 }
 
 /// The sequence number of an echo reply to this proof's ping, if `frame`

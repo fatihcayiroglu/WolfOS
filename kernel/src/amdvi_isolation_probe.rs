@@ -23,7 +23,8 @@ fn entry(hhdm: u64, at: u64) -> [u64; 4] {
 
 /// Live evidence for `function` from the unit's `control` and device-table
 /// `base` registers. `own` is where the caller's device table lies and its
-/// pages; `blocking_table` the caller's interrupt table if just read empty.
+/// pages; `interrupt_table` the caller's for it, if just read to let nothing
+/// through but what the caller means it to.
 #[allow(clippy::too_many_arguments)]
 pub fn observe(
     control: u64,
@@ -31,7 +32,7 @@ pub fn observe(
     address_width: u8,
     hhdm: u64,
     own: (u64, usize),
-    blocking_table: Option<u64>,
+    interrupt_table: Option<u64>,
     function: PciLocation,
     kernel: Option<KernelDomain>,
 ) -> DmaIsolationEvidence {
@@ -42,7 +43,7 @@ pub fn observe(
         device_table_base: base,
         entry_at: 0,
         entry: [0; 4],
-        blocking_table,
+        interrupt_table,
         domain_sharers: 0,
     };
     let (table, pages) = own;

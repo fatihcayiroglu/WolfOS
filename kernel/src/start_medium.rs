@@ -37,6 +37,27 @@ fn modules() -> &'static [&'static File] {
     MODULES_REQUEST.response().map_or(&[][..], |response| response.modules())
 }
 
+/// This kernel's own file.
+#[cfg(protected_desktop)]
+pub fn kernel() -> Option<&'static [u8]> {
+    EXECUTABLE_FILE_REQUEST.response().map(|response| response.executable_file().data())
+}
+
+/// The identifier of the disk it was read from, if that has one.
+#[cfg(protected_desktop)]
+pub fn disk() -> Option<[u8; 16]> {
+    // The protocol has it behind five words of 8 bytes and six of 4. The
+    // crate's `File` leaves out one of the six, which nobody uses, and does
+    // not promise the order in which its `Uuid` lies in memory.
+    const AT: usize = 5 * 8 + 6 * 4;
+    const _: () = assert!(size_of::<File>() >= AT + 16);
+    let file = core::ptr::from_ref(EXECUTABLE_FILE_REQUEST.response()?.executable_file()).cast::<u8>();
+    // SAFETY: inside the file's description, which stays where it is; any
+    // bytes are an identifier.
+    let id = unsafe { file.add(AT).cast::<[u8; 16]>().read() };
+    (id != [0; 16]).then_some(id)
+}
+
 /// The files, if all of them came, and the slot of an installed disk this
 /// kernel was started from, with whether it is on trial there.
 pub fn find() -> (Option<Files<'static>>, Option<(Slot, bool)>) {

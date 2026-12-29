@@ -51,6 +51,12 @@
 # Random numbers fit for keys (ADR-0462).
 .equ SYS_RANDOM, 82        # (buffer, length 1..256) -> length, or -ENODEV
 
+# The camera (ADR-0486), once the user typed `camera allow PID`.
+.equ SYS_CAMERA_STATUS, 89 # () -> 1 present, 2 allowed, 4 in use
+.equ SYS_CAMERA_OPEN, 90   # (width, height) -> width | height << 16
+.equ SYS_CAMERA_READ, 91   # (buffer, length, last) -> the picture's number
+.equ SYS_CAMERA_CLOSE, 92  # () -> 0
+
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
 // bit 11 = caller has volatile microphone consent.

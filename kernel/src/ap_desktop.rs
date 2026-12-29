@@ -103,6 +103,21 @@ pub const DONE: u8 = 5;
 /// round and record it there; the AP says it did.
 pub const FLUSH: u8 = 6;
 pub const FLUSHED: u8 = 7;
+/// The BSP asks the idle AP to keep its state and stop, for the machine is to
+/// sleep (ADR-0506); it is `DOZING` until it is started and back, and `IDLE`.
+#[cfg(protected_desktop)]
+pub const DOZE: u8 = 8;
+#[cfg(protected_desktop)]
+pub const DOZING: u8 = 9;
+
+/// Whether the mailbox holds work for its AP.
+fn work(state: u8) -> bool {
+    #[cfg(protected_desktop)]
+    if state == DOZE {
+        return true;
+    }
+    matches!(state, ORDERED | FLUSH)
+}
 
 /// Why a slice on an AP ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +192,9 @@ struct Mailbox {
     beat: AtomicU64,
     /// Whether the AP sleeps, and so must be rung (ADR-0461).
     rest: Rest,
+    /// The page the AP keeps its state in while the machine sleeps.
+    #[cfg(protected_desktop)]
+    page: AtomicU64,
 }
 
 // SAFETY: the UnsafeCell fields are handed over by `state` (see the module
@@ -208,6 +226,8 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         fpu: UnsafeCell::new(crate::fpu_state::Area::initial()),
         beat: AtomicU64::new(0),
         rest: Rest::new(),
+        #[cfg(protected_desktop)]
+        page: AtomicU64::new(0),
     }
 }; MAX_APS];
 
@@ -215,6 +235,9 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
 static SLOT_OF: [AtomicUsize; MAX_BOOT_CPUS] = [const { AtomicUsize::new(0) }; MAX_BOOT_CPUS];
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicU64 = AtomicU64::new(0);
+/// The BSP's local APIC, and whether it sleeps.
+static BSP_ID: AtomicU32 = AtomicU32::new(0);
+static BSP_REST: Rest = Rest::new();
 static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
 static PRESENT: AtomicUsize = AtomicUsize::new(0);
 static BSP_BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -240,12 +263,8 @@ fn local_id() -> u32 {
     read(ID) >> 24
 }
 
-/// BSP, before the APs start: map the local APIC and give mailboxes to up
-/// to `MAX_APS` APs. False leaves every AP parked as before.
-pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo]) -> bool {
-    if PREPARED.load(Ordering::Acquire) || cpus.len() < 2 || cpus.len() > MAX_BOOT_CPUS {
-        return false;
-    }
+/// Map the local APIC, once, before the APs start.
+pub fn map_own(hhdm: u64, bsp_id: u32, entries: &[&Entry]) -> bool {
     let Some(base) = lapic_probe::bsp_mmio_base(bsp_id) else { return false };
     if !lapic_mmio::safe_mmio_region(base, entries) {
         return false;
@@ -270,8 +289,21 @@ pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo])
     if mapper.translate_addr(va).map(|a| a.as_u64()) != Some(base) {
         return false;
     }
+    BSP_ID.store(bsp_id, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
     if local_id() != bsp_id {
+        return false;
+    }
+    true
+}
+
+/// BSP, before the APs start: map the local APIC and give mailboxes to up
+/// to `MAX_APS` APs. False leaves every AP parked as before.
+pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo]) -> bool {
+    if PREPARED.load(Ordering::Acquire) || cpus.len() < 2 || cpus.len() > MAX_BOOT_CPUS {
+        return false;
+    }
+    if !map_own(hhdm, bsp_id, entries) {
         return false;
     }
     let mut next = 0;
@@ -364,20 +396,31 @@ pub fn secondary(index: usize) {
     }
     // SAFETY: AP-only field, written before `online` publishes this AP.
     unsafe { *mailbox.per_tick.get() = per_tick };
+    let mut pace = crate::cpu_speed::Pace::start(cpu_of(slot));
     mailbox.online.store(true, Ordering::Release);
     let mut linger = 0;
     loop {
         mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
-            ORDERED => slice(mailbox),
+            ORDERED => {
+                pace.follow();
+                slice(mailbox);
+            }
             FLUSH => flush(mailbox, cpu_of(slot)),
+            #[cfg(protected_desktop)]
+            DOZE => {
+                machine_sleep::doze(mailbox);
+                pace = crate::cpu_speed::Pace::start(cpu_of(slot));
+                mailbox.state.store(IDLE, Ordering::Release);
+            }
             _ if linger > 0 => {
                 linger -= 1;
                 core::hint::spin_loop();
                 continue;
             }
             _ => {
-                mailbox.rest.sleep(|| matches!(mailbox.state.load(Ordering::SeqCst), ORDERED | FLUSH), halt);
+                pace.follow();
+                mailbox.rest.sleep(|| work(mailbox.state.load(Ordering::SeqCst)), halt);
                 continue;
             }
         }
@@ -389,11 +432,8 @@ pub fn secondary(index: usize) {
 /// are off before and after: `sti` lets none in before the `hlt`, so one
 /// that came since the last look for work ends the halt at once.
 fn halt() {
-    // SAFETY: this AP's vectors return from CPL0 (`wake`, and the timer and
-    // the recall IPI for an interrupt that outlived its slice), on this
-    // stack, which has no red zone. The block may change memory, so the
-    // accesses around it stay where they are.
-    unsafe { asm!("sti", "hlt", "cli") };
+    crate::cpu_speed::sleep();
+    x86_64::instructions::interrupts::disable();
 }
 
 fn identity_ok(mailbox: &Mailbox) -> bool {
@@ -448,7 +488,7 @@ fn slice(mailbox: &Mailbox) {
     // owner; it maps the kernel half as the boot root does.
     unsafe { load_cr3(root) };
     mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Release);
-    mailbox.state.store(LOADED, Ordering::Release);
+    tell(mailbox, LOADED);
     loop {
         mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
@@ -504,14 +544,24 @@ fn flush(mailbox: &Mailbox, cpu: usize) {
         }
     }
     mailbox.flushed_ok.store(ok, Ordering::Relaxed);
-    mailbox.state.store(FLUSHED, Ordering::Release);
+    tell(mailbox, FLUSHED);
 }
 
 fn finish(mailbox: &Mailbox, kind: u8) {
     mailbox.kind.store(kind, Ordering::Relaxed);
     mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
     mailbox.slices.fetch_add(1, Ordering::Relaxed);
-    mailbox.state.store(DONE, Ordering::Release);
+    tell(mailbox, DONE);
+}
+
+/// Let the BSP see `state`, and wake it if it sleeps until there is something
+/// to see (ADR-0507).
+fn tell(mailbox: &Mailbox, state: u8) {
+    mailbox.state.store(state, Ordering::SeqCst);
+    if BSP_REST.must_ring() {
+        // Not sent: it looks at its next tick.
+        let _ = send_to(BSP_ID.load(Ordering::Relaxed), WAKE_VECTOR);
+    }
 }
 
 /// SAFETY: `root` must map the kernel half as the boot root does.
@@ -623,6 +673,11 @@ pub fn user_fault(cs: u64, rip: u64, vector: u8, error: u64) {
 /// the AP was waking by itself may land in the program it then runs, which
 /// goes on as from any clock interrupt, without the transient resume flag.
 pub extern "x86-interrupt" fn wake(mut frame: x86_64::structures::idt::InterruptStackFrame) {
+    woken(&mut frame);
+}
+
+/// The end of an interrupt that does no more than that.
+pub fn woken(frame: &mut x86_64::structures::idt::InterruptStackFrame) {
     write(EOI, 0);
     if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
         // SAFETY: only the resume flag changes, which no program relies on.
@@ -715,6 +770,12 @@ pub fn online(cpu: usize, user_cs: u64, user_ss: u64) -> bool {
     mailbox.online.load(Ordering::Acquire)
         && mailbox.user_cs.load(Ordering::Relaxed) == user_cs
         && mailbox.user_ss.load(Ordering::Relaxed) == user_ss
+}
+
+/// Whether AP `cpu` is in its service loop.
+#[cfg(protected_desktop)]
+pub fn serves(cpu: usize) -> bool {
+    mailbox(cpu).is_some_and(|mailbox| mailbox.online.load(Ordering::Acquire))
 }
 
 /// The mailbox of desktop CPU `cpu`.
@@ -817,10 +878,15 @@ pub fn recall(cpu: usize) -> bool {
 
 /// BSP: send the fixed IPI `vector` to an AP. False if it did not leave.
 fn send(m: &Mailbox, vector: u8) -> bool {
+    send_to(m.lapic_id.load(Ordering::Relaxed), vector)
+}
+
+/// Send the fixed IPI `vector` from this processor to another. Interrupts are
+/// off, or nothing in one sends any.
+fn send_to(target: u32, vector: u8) -> bool {
     if !icr_idle() {
         return false;
     }
-    let target = m.lapic_id.load(Ordering::Relaxed);
     let Ok(ipi) = ipi_layout::directed_fixed_ipi(local_id(), target, vector, read(ipi_layout::ICR_LOW_OFFSET))
     else {
         return false;
@@ -831,7 +897,7 @@ fn send(m: &Mailbox, vector: u8) -> bool {
     icr_idle()
 }
 
-/// Whether the BSP's last IPI has left its local APIC, waiting a moment.
+/// Whether this processor's last IPI has left its local APIC, waiting a moment.
 fn icr_idle() -> bool {
     for _ in 0..ICR_SPINS {
         if read(ipi_layout::ICR_LOW_OFFSET) & ipi_layout::DELIVERY_PENDING == 0 {
@@ -893,6 +959,58 @@ pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, Us
     Some((trap, frame))
 }
 
+/// Whether an AP has something for the BSP.
+fn told() -> bool {
+    MAILBOXES.iter().any(|m| matches!(m.state.load(Ordering::SeqCst), LOADED | DONE | FLUSHED))
+}
+
+/// The BSP: run `halt`, which ends at any interrupt, unless an AP has
+/// something for it; one that has something meanwhile sends an interrupt.
+/// Interrupts are off before.
+pub fn rest(halt: impl FnOnce()) {
+    BSP_REST.sleep(told, halt);
+}
+
+/// The BSP's local APIC as a device's message names it, once it takes
+/// interrupts.
+#[cfg(protected_desktop)]
+pub fn boot_cpu() -> Option<u8> {
+    if BASE.load(Ordering::Acquire) == 0 || read(SVR) & 1 << 8 == 0 {
+        return None;
+    }
+    u8::try_from(BSP_ID.load(Ordering::Relaxed)).ok().filter(|id| *id != 0xff)
+}
+
+/// The local APIC's timer of the BSP, which nothing else uses.
+pub mod boot_timer {
+    use super::*;
+
+    /// Have it run down from `count`, and interrupt at 0 if `rings`. None if
+    /// the APIC is not mapped or not in use.
+    pub fn start(count: u32, rings: bool) -> Option<()> {
+        if BASE.load(Ordering::Acquire) == 0 || read(SVR) & 1 << 8 == 0 {
+            return None;
+        }
+        write(SVR, read(SVR) & !0xff | u32::from(SPURIOUS_VECTOR));
+        write(DIVIDE, DIVIDE_16);
+        write(LVT_TIMER, if rings { 0 } else { MASKED } | u32::from(WAKE_VECTOR));
+        write(INITIAL_COUNT, count);
+        Some(())
+    }
+    pub fn left() -> u32 {
+        read(CURRENT_COUNT)
+    }
+    pub fn stop() {
+        write(LVT_TIMER, MASKED | u32::from(WAKE_VECTOR));
+        write(INITIAL_COUNT, 0);
+    }
+}
+
+/// Ticks the BSP slept past, with no program on any processor.
+pub fn skip(ticks: u64) {
+    ALL_TICKS.fetch_add(ticks, Ordering::Relaxed);
+}
+
 /// The BSP's clock tick: count each CPU's busy ticks, the BSP's when
 /// `bsp_busy`.
 pub fn sample(bsp_busy: bool) {
@@ -918,4 +1036,103 @@ pub fn usage() -> (u64, [Option<u64>; CPUS]) {
         }
     }
     (ALL_TICKS.load(Ordering::Relaxed), busy)
+}
+
+/// The processors' part in the machine's sleep (ADR-0506).
+#[cfg(protected_desktop)]
+pub mod machine_sleep {
+    use super::*;
+    use crate::suspend::{self, Stage};
+
+    /// What a reset clears of a local APIC: the task priority, the logical
+    /// destination and its format, and the local vectors. The spurious
+    /// register, which turns the APIC on, comes first: a vector written before
+    /// that is masked.
+    const KEPT: [usize; 11] = [SVR, 0x80, 0xe0, 0xd0, DIVIDE, LVT_TIMER, 0x330, 0x340, 0x350, 0x360, 0x370];
+
+    /// The registers of the processor this runs on.
+    pub struct Lapic([u32; KEPT.len()]);
+
+    impl Lapic {
+        /// None while the APIC is not mapped or not in the mode it is used in.
+        pub fn save() -> Option<Self> {
+            (BASE.load(Ordering::Acquire) != 0).then(|| Self(KEPT.map(read)))
+        }
+        pub fn restore(&self) {
+            KEPT.into_iter().zip(self.0).for_each(|(register, value)| write(register, value));
+        }
+    }
+
+    /// The pages the APs keep their state in: one zeroed frame each, mapped by
+    /// the HHDM.
+    pub fn set_page(slot: usize, page: u64) {
+        MAILBOXES[slot].page.store(page, Ordering::Release);
+    }
+
+    /// The AP's side: keep everything and stop, and come back from there.
+    pub(super) fn doze(mailbox: &Mailbox) {
+        let page = mailbox.page.load(Ordering::Acquire) as *mut u8;
+        let Some(lapic) = Lapic::save().filter(|_| !page.is_null()) else { return };
+        // SAFETY: the page is this AP's alone, interrupts are off in the
+        // service loop, and nothing else runs on this stack.
+        unsafe { suspend::doze(page, dozing) };
+        lapic.restore();
+        write(INITIAL_COUNT, 0);
+    }
+
+    extern "C" fn dozing(_page: *mut u8) -> u64 {
+        // What the caches hold is lost with the processor's power.
+        // SAFETY: writes back and empties this processor's caches.
+        unsafe { asm!("wbinvd", options(nostack, preserves_flags)) };
+        if let Some(slot) = this_slot() {
+            MAILBOXES[slot].state.store(DOZING, Ordering::Release);
+        }
+        crate::halt_forever()
+    }
+
+    fn becomes(cpu: usize, wanted: u8) -> bool {
+        const TRIES: u32 = 20_000;
+        (0..TRIES).any(|_| {
+            suspend::pause(50);
+            state(cpu) == wanted
+        })
+    }
+
+    /// BSP: have an online, idle AP keep its state and stop. False if it does
+    /// not say so within a second.
+    pub fn stop(cpu: usize) -> bool {
+        let Some(m) = mailbox(cpu).filter(|m| m.state.load(Ordering::Acquire) == IDLE) else { return false };
+        publish(m, DOZE);
+        becomes(cpu, DOZING)
+    }
+
+    /// BSP: an INIT for every other processor, whatever it does: also for one
+    /// that is not online yet, was given up, or has no mailbox. From then on
+    /// it runs nothing and touches no memory until it is started.
+    pub fn reset_others() -> bool {
+        const ALL_BUT_SELF: u32 = 0b11 << 18;
+        write(ipi_layout::ICR_LOW_OFFSET, ALL_BUT_SELF | INIT);
+        icr_idle()
+    }
+
+    const INIT: u32 = 0x4500;
+    const START: u32 = 0x4600;
+    fn order(m: &Mailbox, command: u32) -> bool {
+        write(ipi_layout::ICR_HIGH_OFFSET, m.lapic_id.load(Ordering::Relaxed) << 24);
+        write(ipi_layout::ICR_LOW_OFFSET, command);
+        icr_idle()
+    }
+
+    /// BSP: start AP `cpu` where `stop` had it. An INIT, which a processor that
+    /// was just reset is not hurt by, then the start-up IPI with the
+    /// trampoline's page; twice, as the MultiProcessor Specification has it.
+    pub fn start(cpu: usize, stage: &Stage) -> bool {
+        let Some(m) = mailbox(cpu).filter(|m| m.state.load(Ordering::Acquire) == DOZING) else { return false };
+        stage.aim(m.page.load(Ordering::Acquire) as *mut u8);
+        if !order(m, INIT) {
+            return false;
+        }
+        suspend::pause(10_000);
+        (0..2).any(|_| order(m, START | (stage.trampoline >> 12) as u32) && becomes(cpu, IDLE))
+    }
 }

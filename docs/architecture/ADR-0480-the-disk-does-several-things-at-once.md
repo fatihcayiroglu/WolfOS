@@ -28,6 +28,12 @@ answering ended the disk for good.
   `WOLFOS_DISK_RESTARTED`. Reads then go one at a time, so the one that hangs is
   known and refused alone. After an AHCI error every command in flight is
   *cancelled* and given again one by one, until the guilty one is known.
+- **AHCI's registers are read when there is something to read.** Whoever waits
+  looks thousands of times a tick. The disk's word at a command's end lands in
+  memory (the received FIS); until it is there PxCI and PxIS are read once a
+  tick, which also finds a fault that sends none. NVMe's completions are in
+  memory anyway. Reading PxCI at every look cost QEMU so much, in some layouts
+  of the kernel, that each load of CR3 took milliseconds and a sound broke off.
 - `fetch` asks for blocks without waiting. ADR-0481 uses it.
 
 ## Evidence

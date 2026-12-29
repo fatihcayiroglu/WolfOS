@@ -5,7 +5,8 @@ everybody starts, with an xHCI controller behind VT-d.
 1. A keyboard, a mouse and a blank stick: typed at, a key held, clicked and
    the stick formatted and written; keyboard and mouse are unplugged with a
    key and a button held, PS/2 takes over, and both are plugged in again;
-   then a tablet; then the stick is pulled out and the desktop goes on.
+   then a tablet, which types on the keyboard on the screen (ADR-0512);
+   then the stick is pulled out and the desktop goes on.
 2. The same stick again: its files are there. A keyboard and a tablet behind
    hubs, unplugged with them; a sound device, and devices nothing here can
    use. A mouse and a hub are let go and looked at anew by command, the
@@ -26,7 +27,7 @@ import time
 
 from protected_desktop_smoke import ATTACHED, DISK_BYTES, FORBIDDEN, UNIT_DEVICE, Desktop, nvme, require
 from qemu_desktop_devices_smoke import CLOSED, leave
-from qemu_desktop_session_smoke import button, key, ready, rel, launcher_corner, start_point, taskbar_point
+from qemu_desktop_session_smoke import TASKBAR_H, button, key, ready, rel, launcher_corner, start_point, taskbar_point
 
 PLUGGED = re.compile(r"^WOLFOS_USB_PLUGGED port=([\d.]+) slot=(\d+) speed=(\w+) id=([0-9a-f]{4}:[0-9a-f]{4}) kind=(\w+)$")
 SUMMARY = re.compile(
@@ -71,6 +72,18 @@ def place(r, at: tuple[int, int]) -> list[dict]:
         # The middle of the pixel, rounded so that the guest's way back is it.
         return {"type": "abs", "data": {"axis": name, "value": -(-(2 * value + 1) * SMALL_WORLD // (2 * size))}}
     return [axis("x", at[0], r.width), axis("y", at[1], r.height)]
+
+
+# Of the keyboard on the screen: the row of a key, where in it its middle is
+# (quarters of a letter's key, of sixty) and how wide it is.
+SCREEN_KEYS = {"e": (1, 16), "m": (3, 35), "back": (0, 56), "ret": (2, 55.5), "hide": (4, 56)}
+
+
+def screen_key(r, name: str) -> tuple[int, int]:
+    row, middle = SCREEN_KEYS[name]
+    high = 30 if r.height < 700 else 40
+    wide = min(r.width - 8, 960)
+    return (r.width - wide) // 2 + int(middle * wide / 60), r.height - TASKBAR_H - 4 - 5 * high + row * high + high // 2
 
 
 def runs(image: bytes, letter: bytes) -> list[int]:
@@ -146,6 +159,25 @@ def proof(iso: Path) -> None:
             click(place(r, taskbar_point(r, 1)), "WOLFOS_DESKTOP_FOCUS window=3\r\n")
             click(place(r, launcher), "WOLFOS_DESKTOP_LAUNCHER state=open")
             click(place(r, launcher), "WOLFOS_DESKTOP_LAUNCHER state=closed")
+            # The keyboard on the screen, with the pointer alone: a letter too
+            # much, which Back takes away.
+            click(place(r, taskbar_point(r, 0)), "WOLFOS_DESKTOP_FOCUS window=2\r\n")
+            desktop.enter("access board on", "WOLFOS_DESKTOP_COMMAND name=access\r\n")
+            time.sleep(0.5)
+
+            def tap(*names):
+                for name in names:
+                    qmp.send(*place(r, screen_key(r, name)))
+                    qmp.send(button(True))
+                    time.sleep(0.05)
+                    qmp.send(button(False))
+                    time.sleep(0.05)
+            tap("m", "e", "e", "back", "m")
+            start = len(desktop.output)
+            tap("ret")
+            desktop.wait("WOLFOS_DESKTOP_COMMAND name=mem\r\n", start)
+            tap("hide")
+            desktop.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", start)
             # Over WolfMonitor's entry, one step of the wheel further is WolfSettings.
             click(place(r, launcher), "WOLFOS_DESKTOP_LAUNCHER state=open")
             left, top = launcher_corner(r)
@@ -170,7 +202,7 @@ def proof(iso: Path) -> None:
         held, pulled = max(runs(written, b"a"), default=0), max(runs(written, b"b"), default=0)
         if not 10 <= held <= 45 or not 1 <= pulled <= 10 or b"typedagain" not in written:
             raise ValueError(f"a key held gave {held} letters, one pulled out {pulled}")
-        print(f"PASS: USB keyboard ({held} letters from a held key), mouse, tablet and stick, unplugged and plugged in while in use", flush=True)
+        print(f"PASS: USB keyboard ({held} letters from a held key), mouse, tablet, the keyboard on the screen and stick, unplugged and plugged in while in use", flush=True)
 
         def again(desktop):
             # That line's form is for the layout a first start has.

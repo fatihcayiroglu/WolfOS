@@ -1954,10 +1954,27 @@ pub struct VtdUnitOwner {
     ir_may_be_live: bool,
     /// Next free invalidation-queue slot.
     queue_tail: u16,
+    /// Status bits an earlier, verified shutdown left set, see
+    /// [`Self::expect_latched`]; none on a unit fresh from reset.
+    latched: u32,
 }
 
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 impl VtdUnitOwner {
+    /// This unit was in use since its reset and its shutdown was verified
+    /// (ADR-0509): RTPS and IRTPS stay set in it, for no command clears them.
+    /// They are then no reason to refuse it; every other bit still is.
+    ///
+    /// What is lost is that SRTP and SIRTP are seen to complete by a bit that
+    /// rises. The specification has hardware clear the bit when it is given
+    /// the command, and a read behind the write waits for it, so two reads
+    /// that show it set still say the command is done; and both base
+    /// registers are read back, and both caches invalidated, as always.
+    #[cfg(any(test, protected_desktop))]
+    pub const fn expect_latched(&mut self) {
+        self.latched = VTD_GSTS_ROOT_TABLE_SET | crate::vtd_ir::VTD_GSTS_IRTPS;
+    }
+
     /// Register base of the owned unit.
     #[cfg(test)]
     pub const fn register_base(&self) -> u64 {
@@ -2004,6 +2021,7 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
         root_may_be_live: false,
         ir_may_be_live: false,
         queue_tail: 0,
+        latched: 0,
     })
 }
 
@@ -2014,7 +2032,9 @@ mod vtd_ir_runtime;
 #[cfg(all(not(test), any(feature = "qemu-iommu-smoke", vtd_driver_proof)))]
 pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
 #[cfg(feature = "qemu-iommu-smoke")]
-pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte};
+pub use vtd_ir_runtime::recheck_vtd_ir_enabled;
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", protected_desktop)))]
+pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, remove_vtd_irte};
 #[cfg(all(not(test), any(feature = "qemu-iommu-smoke", protected_desktop)))]
 pub use vtd_ir_runtime::attach_vtd_domain_queued;
 #[cfg(all(not(test), any(feature = "qemu-iommu-smoke", vtd_driver_proof)))]
@@ -2710,7 +2730,8 @@ fn vtd_require_root_only(gsts: u32) -> Result<(), IommuError> {
 /// or accessor that is not bound to this unit all refuse before
 /// any register access. Then GSTS must read fully idle (see
 /// `vtd_require_idle`; in particular RTPS clear, so the SRTP
-/// completion is an observed transition, not a stale bit). A
+/// completion is an observed transition, not a stale bit; but see
+/// [`VtdUnitOwner::expect_latched`]). A
 /// generation is minted and the owner marked possibly-live before
 /// the first write, so a failure after it can never leave a usable
 /// token and dropping the owner poisons the unit. Writes RTADDR,
@@ -2744,7 +2765,8 @@ pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
     }
     vtd_owner_binds(owner, regs, unit)?;
     check_unit_identity(regs, unit)?;
-    vtd_require_idle(regs.read32(VTD_REG_GSTS)?)?;
+    let gsts = regs.read32(VTD_REG_GSTS)?;
+    vtd_require_idle(if gsts == u32::MAX { gsts } else { gsts & !owner.latched })?;
     let generation = VTD_OWNERSHIP.mint_generation(owner.slot)?;
     owner.root_may_be_live = true;
     regs.write64(VTD_REG_RTADDR, root_table_address)?;
@@ -2786,7 +2808,8 @@ pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
     if !completed {
         return Err(IommuError::EnableTimeout);
     }
-    vtd_require_root_only(regs.read32(VTD_REG_GSTS)?)?;
+    let gsts = regs.read32(VTD_REG_GSTS)?;
+    vtd_require_root_only(if gsts == u32::MAX { gsts } else { gsts & !(owner.latched & !VTD_GSTS_ROOT_TABLE_SET) })?;
     Ok(VtdRootTableVerified {
         register_base: unit.register_base,
         segment: unit.segment,
@@ -4211,7 +4234,7 @@ impl<'a> AmdViDeviceTable<'a> {
     /// The device-table and interrupt-table caches hold the old state
     /// until INVALIDATE_DEVTAB_ENTRY and INVALIDATE_INTERRUPT_TABLE
     /// complete.
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
     pub fn replace_interrupt_table(
         &mut self,
         device: PciFunction,
@@ -4404,7 +4427,7 @@ impl<'a> AmdViCommandBuffer<'a> {
     /// changed IRTE or DTE word 2 takes effect. Encoding from
     /// `amdvi_cmd_invalidate_interrupt_table` (ADR-0174). Must be
     /// followed by a completion wait before the change is relied on.
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
     pub fn invalidate_interrupt_table(
         &mut self,
         device: PciFunction,
@@ -4733,6 +4756,9 @@ const AMDVI_DOMAIN_DETACH_MARKER: u64 = 0x5752_4f4c_4644_4554;
 /// Value the attach's completion wait stores.
 #[cfg(any(test, protected_desktop))]
 const AMDVI_DOMAIN_ATTACH_MARKER: u64 = 0x5752_4f4c_4641_5454;
+/// Value the wait for a device's new interrupt table stores.
+#[cfg(any(test, protected_desktop))]
+const AMDVI_INTERRUPT_ROUTE_MARKER: u64 = 0x5752_4f4c_4649_4e54;
 
 /// Sealed proof that this OS detached one retired domain's device on the
 /// AMD-Vi unit it owns (ADR-0156): the device-table entry that routed
@@ -4918,6 +4944,53 @@ pub fn forget_amdvi_devices<R: IommuUnitRegisters>(
         amdvi_run_commands(regs, ring, completion, completion_phys, head, first as u64 + 1, max_polls)?;
     }
     Ok(covered)
+}
+
+/// Have the owned, translating AMD-Vi unit look a device's interrupts up in
+/// the table of 512 entries at `new` from now on, no more in the one at `old`
+/// (ADR-0508), and wait until it has dropped what it cached of either.
+///
+/// Refuses, without writing anything, a stale owner or token, a ring that is
+/// not idle and a device whose interrupts are not looked up at `old`. Should
+/// the unit not answer, the old table is put back; the unit may then hold
+/// either until the caller has shut it down.
+#[allow(clippy::too_many_arguments)]
+#[cfg(any(test, protected_desktop))]
+pub fn route_amdvi_interrupts<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    regs: &mut R,
+    ring: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    device_table: &mut AmdViDeviceTable<'_>,
+    device: PciFunction,
+    (old, new): (u64, u64),
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    amdvi_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    amdvi_tables_are_live(owner, bases, regs, ring, device_table)?;
+    amdvi_ring_is_idle(regs, ring, completion_phys)?;
+    let length = crate::amdvi_ir::AMDVI_IRT_MAX_LEN_FIELD;
+    device_table.replace_interrupt_table(device, old, new, length)?;
+    let head = ring.tail();
+    let flushed = (|| {
+        ring.invalidate_device_table_entry(device, head)?;
+        ring.invalidate_interrupt_table(device, head)?;
+        amdvi_run_commands(
+            regs, ring, completion, completion_phys, head, AMDVI_INTERRUPT_ROUTE_MARKER, max_polls,
+        )
+    })();
+    if flushed.is_err() {
+        device_table.replace_interrupt_table(device, new, old, length)?;
+    }
+    flushed
 }
 
 /// Route a blocked device to `target`'s domain id and to its page tables at
@@ -11688,6 +11761,56 @@ mod tests {
         assert_eq!(result, Err(IommuError::EnableTimeout));
         assert!(table.is_blocked(function_of(device)));
         assert_eq!(table.interrupt_table(function_of(device)), Some((0x7000, 9)));
+    }
+
+    #[test]
+    fn amdvi_interrupts_move_between_tables_and_stay_where_they_were_without_an_answer() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let device = PciFunction { segment: 1, bus: 0, device: 3, function: 0 };
+        let mut pages = [IommuTablePage::zeroed()];
+        let physical = [bases.device_table_base & !0xfff];
+        let mut table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+        table.block_interrupts(0x7000, &[]).unwrap();
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        // (from, to, polls, expected)
+        for (old, new, polls, expected) in [
+            (0x8000, 0x9000, 8, IommuError::MappingMismatch),
+            (0x7000, 0x7000, 8, IommuError::MappingMismatch),
+            (0x7000, 0x9001, 8, IommuError::InvalidPage),
+            (0x7000, 0x9000, 0, IommuError::InvalidPollBudget),
+        ] {
+            let refused = route_amdvi_interrupts(
+                &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, device, (old, new),
+                polls,
+            );
+            assert_eq!(refused, Err(expected));
+            assert_eq!((fake.writes, table.interrupt_table(device)), (0, Some((0x7000, 9))));
+        }
+        route_amdvi_interrupts(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, device, (0x7000, 0x9000),
+            8,
+        )
+        .unwrap();
+        assert_eq!(table.interrupt_table(device), Some((0x9000, 9)));
+        assert_eq!(table.interrupt_audit(0x7000).unwrap().own, 1);
+        assert_eq!(
+            fake.executed,
+            vec![
+                [(0x2 << 60) | 0x18, 0],
+                [(0x5 << 60) | 0x18, 0],
+                [(0x1 << 60) | COMPLETION_PHYS | 1, AMDVI_INTERRUPT_ROUTE_MARKER],
+            ]
+        );
+        fake.stores_completion = false;
+        let silent = route_amdvi_interrupts(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, device, (0x9000, 0x7000),
+            8,
+        );
+        assert_eq!((silent, table.interrupt_table(device)), (Err(IommuError::EnableTimeout), Some((0x9000, 9))));
     }
 
     #[test]

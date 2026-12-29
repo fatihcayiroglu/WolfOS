@@ -30,10 +30,12 @@ use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::device_manager::{At, Dma, parse_at};
 use wolfos_model::usb_ledger::{self, Trouble};
 use wolfos_model::device_profile::{Profile, Seen};
+use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
+use wolfos_model::screen_keys;
 use wolfos_model::speech::{Language, RATES};
 use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
 use wolfos_model::line_edit::{Did, Line};
@@ -52,11 +54,11 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
-    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
+    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -112,6 +114,11 @@ pub struct Facts {
     pub sound: bool,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
+    /// Why the machine can't sleep, if it can't (ADR-0506).
+    pub no_sleep: Option<&'static str>,
+    /// How bright the machine's own screen is while it is used, where that
+    /// can be set (ADR-0510).
+    pub panel: Option<panel_light::Now>,
     /// What kind of machine the firmware describes (ADR-0469).
     pub device: Seen,
 }
@@ -196,6 +203,10 @@ pub enum Action {
     Halt,
     Poweroff,
     Reboot,
+    /// Suspend to RAM (ADR-0506).
+    Sleep,
+    /// Switch off with the memory on the disk (ADR-0509).
+    Hibernate,
     /// Open `Shell::edit_path` in WolfEditor.
     Edit,
     /// Open an application, or show it if it is open.
@@ -439,6 +450,30 @@ fn percent(text: &[u8], sizes: &[u16]) -> Option<u16> {
     sizes.iter().copied().find(|size| text.parse() == Ok(*size))
 }
 
+/// `mic allow PID` or `deny`, and the same for the camera: the user's word,
+/// which `grant` keeps.
+#[inline(never)]
+fn consent(reply: &mut Reply, name: &'static str, rest: &[u8], grant: &mut dyn FnMut(u64, bool) -> Result<(), &'static str>) {
+    reply.ran = Some(name);
+    let mut parts = words(trim(rest));
+    let allow = parts.next().and_then(|verb| match verb {
+        b"allow" => Some(true),
+        b"deny" => Some(false),
+        _ => None,
+    });
+    let pid = parts.next().and_then(|part| core::str::from_utf8(part).ok())
+        .and_then(|part| part.parse::<u64>().ok()).filter(|&pid| pid != 0);
+    let (Some(allow), Some(pid), None) = (allow, pid, parts.next()) else {
+        return reply.line(format_args!("{name} allow PID | {name} deny PID (verified built-in only)"));
+    };
+    match grant(pid, allow) {
+        Ok(()) => reply.line(format_args!(
+            "{name} consent {} PID {pid} (until exit or revoke)", if allow { "granted to" } else { "revoked for" },
+        )),
+        Err(why) => reply.line(format_args!("{name}: {why}")),
+    }
+}
+
 /// What the sensors say, a line each and in at most 33 columns; false if
 /// there are none (ADR-0478).
 #[inline(never)]
@@ -488,6 +523,95 @@ pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Argument
         }
     }
     any
+}
+
+/// `power`: how the machine treats power (ADR-0487); `power saver` and the
+/// others choose, and `power lid off` what closing the lid does.
+#[inline(never)]
+fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut Reply) {
+    reply.ran = Some("power");
+    let mut setup = facts.setup;
+    if !wanted.is_empty() {
+        let mut parts = words(wanted);
+        let chosen = match (parts.next(), parts.next(), parts.next()) {
+            (Some(b"lid"), Some(code), None) => power_policy::Lid::find(code).map(|lid| setup.lid = lid),
+            (Some(code), None, _) => power_policy::Profile::find(code).map(|power| setup.power = power),
+            _ => None,
+        };
+        if chosen.is_none() {
+            return reply.put(b"power saver | balanced | performance, power lid nothing | dark | sleep |\r\n  hibernate | off\r\n");
+        }
+        reply.action = Action::Setup(setup);
+    }
+    let battery = power_policy::on_battery(readings);
+    reply.line(format_args!("power: {}, {}", setup.power.name(), if battery { "on battery" } else { "not on battery" }));
+    match setup.power.darkens(battery) {
+        Some((dim, dark)) => reply.line(format_args!("screen: dim after {} min without input, off after {}", dim / 60, dark / 60)),
+        None => reply.line(format_args!("screen: stays on")),
+    }
+    reply.line(format_args!("lid closed: {}", setup.lid.name()));
+}
+
+/// Milliwatts, shown in watts.
+pub struct Watts(pub u32);
+
+impl core::fmt::Display for Watts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{} W", self.0 / 1000, self.0 % 1000 / 100)
+    }
+}
+
+/// `energy`: what the machine uses, and which programs (ADR-0511).
+#[inline(never)]
+fn energy_command(procs: &mut dyn Processes, reply: &mut Reply) {
+    /// Those that used the most; the reply has no room for all.
+    const SHOWN: usize = 8;
+    reply.ran = Some("energy");
+    if let Some(drawn) = procs.sensors().drawn() {
+        reply.line(format_args!("the machine, from its battery: {}", Watts(drawn)));
+    }
+    let measured = procs.watts();
+    match measured {
+        Some(used) => reply.line(format_args!("the processors: {}", Watts(used))),
+        None => reply.line(format_args!("the processors: not measured on this machine")),
+    }
+    let mut most: [Option<ProcInfo>; SHOWN] = [None; SHOWN];
+    procs.each(&mut |info| {
+        let place = most.iter().position(|other| other.is_none_or(|other| other.ticks < info.ticks));
+        if let Some(place) = place {
+            most[place..].rotate_right(1);
+            most[place] = Some(*info);
+        }
+    });
+    for info in most.iter().flatten() {
+        // The clock ticks a hundred times a second.
+        let (seconds, tenths) = (info.ticks / 100, info.ticks % 100 / 10);
+        match procs.joules(info.pid) {
+            Some(used) => reply.line(format_args!("{:>5} {:<12} {seconds}.{tenths} s, about {}.{} J", info.pid, info.name.as_str(), used / 1000, used % 1000 / 100)),
+            None => reply.line(format_args!("{:>5} {:<12} {seconds}.{tenths} s", info.pid, info.name.as_str())),
+        }
+    }
+}
+
+/// `brightness`: how bright a laptop's own screen is (ADR-0510);
+/// `brightness 60` has it so, and `brightness auto` as it was found.
+#[inline(never)]
+fn brightness_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("brightness");
+    let Some(now) = facts.panel else {
+        return reply.put(b"brightness: no screen of this machine lets it be set\r\n");
+    };
+    let chosen = match wanted {
+        b"" => return reply.line(format_args!("brightness: {}%{}", now.level, if facts.setup.bright == 0 { ", as the firmware left it" } else { "" })),
+        b"auto" => Some(0),
+        b"up" => Some(now.brighter),
+        b"down" => Some(now.darker),
+        number => core::str::from_utf8(number).ok().and_then(|text| text.parse().ok()).filter(|percent| (1..=100).contains(percent)),
+    };
+    match chosen {
+        Some(bright) => reply.action = Action::Setup(Setup { bright, ..facts.setup }),
+        None => reply.put(b"brightness 1 to 100 | up | down | auto\r\n"),
+    }
 }
 
 /// `device`: what kind of machine this is, and why (ADR-0469); `device
@@ -575,6 +699,7 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         b"filter" => Filter::find(rest).map(|filter| ease.filter = filter),
         b"alerts" => Alert::find(rest).map(|alert| ease.alert = alert),
         b"pointer" if Ink::find(rest).is_some() => Ink::find(rest).map(|ink| ease.ink = ink),
+        b"board" => screen_keys::Show::find(rest).map(|show| ease.board = show),
         b"voice" => Language::find(rest).map(|language| ease.language = language),
         b"speed" => percent(rest, &RATES).map(|rate| ease.rate = rate),
         b"volume" => core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).ok().and_then(|text| text.parse().ok())
@@ -633,9 +758,11 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     if !facts.sound {
         reply.put(b" (no sound device: it only writes)");
     }
+    reply.put(b"\r\nscreen keyboard ");
+    reply.put(ease.board.name().as_bytes());
     reply.put(b"\r\n");
     if changed.is_none() {
-        reply.put(b"access theme light|dark, access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200|white|black|yellow|green|pink\r\naccess slow off|300|600|900, access bounce off|300|600|900\r\naccess filter off|red|green|blue|grey, access alerts off|flash|sound|both\r\naccess motion on|off, access edges grey|rgb|bgr\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
+        reply.put(b"access theme light|dark, access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200|white|black|yellow|green|pink\r\naccess slow off|300|600|900, access bounce off|300|600|900\r\naccess filter off|red|green|blue|grey, access alerts off|flash|sound|both\r\naccess motion on|off, access edges grey|rgb|bgr\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off, access board on|off|auto\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
     }
 }
 
@@ -895,10 +1022,29 @@ pub trait Processes {
     fn microphone(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
         Err("microphone consent unavailable")
     }
+    /// The same for the camera (ADR-0486).
+    fn camera(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
+        Err("camera consent unavailable")
+    }
+    /// The program that sees through the camera now.
+    fn watching(&mut self) -> Option<u64> {
+        None
+    }
     /// The devices there are; how many, which can be more than are
     /// given.
     fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         0
+    }
+    /// How the processors' speed is set, and what it is (ADR-0488), a line
+    /// each and in at most 33 columns.
+    fn speeds(&mut self, _line: &mut dyn FnMut(core::fmt::Arguments<'_>)) {}
+    /// What the processors use, in mW, and what about went to a program since
+    /// it began, in mJ (ADR-0511). None where nothing measures it.
+    fn watts(&mut self) -> Option<u32> {
+        None
+    }
+    fn joules(&mut self, _pid: u64) -> Option<u64> {
+        None
     }
     /// What the machine says of its power and temperature (ADR-0478).
     fn sensors(&mut self) -> Readings {
@@ -2063,24 +2209,11 @@ impl Shell {
                 return true;
             }
             [b'm', b'i', b'c', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
-                reply.ran = Some("mic");
-                let mut parts = words(trim(rest));
-                let verb = parts.next();
-                let pid = parts.next().and_then(|part| core::str::from_utf8(part).ok())
-                    .and_then(|part| part.parse::<u64>().ok()).filter(|&pid| pid != 0);
-                if let (Some(verb @ (b"allow" | b"deny")), Some(pid), None) = (verb, pid, parts.next()) {
-                    let allow = verb == b"allow";
-                    match procs.microphone(pid, allow) {
-                        Ok(()) => {
-                            reply.put(if allow { b"mic consent granted to PID " } else { b"mic consent revoked for PID " });
-                            reply.number(pid);
-                            reply.put(b" (until exit or revoke)\r\n");
-                        }
-                        Err(why) => { reply.put(b"mic: "); reply.put(why.as_bytes()); reply.put(b"\r\n"); }
-                    }
-                } else {
-                    reply.put(b"mic allow PID | mic deny PID (verified built-in only)\r\n");
-                }
+                consent(reply, "mic", rest, &mut |pid, allow| procs.microphone(pid, allow));
+                return true;
+            }
+            [b'c', b'a', b'm', b'e', b'r', b'a', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
+                consent(reply, "camera", rest, &mut |pid, allow| procs.camera(pid, allow));
                 return true;
             }
             b"sensors" => {
@@ -3284,6 +3417,43 @@ impl Shell {
             {
                 return device_command(trim(rest), facts, reply);
             }
+            if &copy[..n] == b"sleep" {
+                reply.ran = Some("sleep");
+                return match facts.no_sleep {
+                    None => {
+                        reply.action = Action::Sleep;
+                        reply.put(b"sleeping: a key or the power button wakes the machine\r\n");
+                    }
+                    Some(why) => reply.line(format_args!("this machine does not sleep: {}", Spaced(why))),
+                };
+            }
+            if &copy[..n] == b"hibernate" {
+                reply.ran = Some("hibernate");
+                return match facts.no_sleep {
+                    None => {
+                        reply.action = Action::Hibernate;
+                        reply.put(b"saving the session: the next start goes on with it\r\n");
+                    }
+                    Some(why) => reply.line(format_args!("this machine does not hibernate: {}", Spaced(why))),
+                };
+            }
+            if &copy[..n] == b"energy" {
+                return energy_command(procs, reply);
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"brightness")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return brightness_command(trim(rest), facts, reply);
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"power")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                power_command(trim(rest), facts, &procs.sensors(), reply);
+                if rest.is_empty() {
+                    procs.speeds(&mut |text| reply.line(text));
+                }
+                return;
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"access")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
@@ -3351,7 +3521,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format,\r\n    disk install|update|rollback|trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3531,6 +3701,8 @@ mod tests {
             unix: Some(1_798_398_309),
             zone: 180,
             power_plan: true,
+            no_sleep: None,
+            panel: None,
             device: Seen::default(),
         }
     }
@@ -3586,6 +3758,21 @@ mod tests {
         assert!(out.contains("  free: 130048 (508 MiB)\r\n"), "{out}");
         assert!(reply.as_bytes().ends_with(PROMPT));
         assert_eq!(shell.line(), b"");
+    }
+
+    #[test]
+    fn sleep_is_an_action_or_says_why_not() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"sleep\r");
+        assert_eq!((reply.ran, reply.action), (Some("sleep"), Action::Sleep));
+        let reply = typed(&mut shell, b"hibernate\r");
+        assert_eq!((reply.ran, reply.action), (Some("hibernate"), Action::Hibernate));
+        typed(&mut shell, b"sleep now");
+        assert_eq!(shell.input(b"\r", facts).action, Action::None);
+        typed(&mut shell, b"sleep");
+        let refused = shell.input(b"\r", || Facts { no_sleep: Some("untried_hardware"), ..facts() });
+        assert_eq!(refused.action, Action::None);
+        assert!(text(&refused).contains("does not sleep: untried hardware"));
     }
 
     #[test]
@@ -3918,7 +4105,10 @@ mod tests {
         let mut shell = Shell::new();
         shell.input(b"p", facts);
         assert_eq!(shell.input(b"\t", facts).as_bytes(), b"");
-        shell.input(b"o", facts);
+        // `power` is a command, and `poweroff` another.
+        shell.input(b"owe\t", facts);
+        assert_eq!(shell.line(), b"powe");
+        shell.input(b"ro", facts);
         let reply = shell.input(b"\t", || panic!("completion must not read facts"));
         assert_eq!(reply.action, Action::None);
         assert_eq!(reply.ran, None);
@@ -4042,10 +4232,11 @@ mod tests {
             (b"magnify 300", Ease { zoom: 300, ..plain }), (b"magnify 800%", Ease { zoom: 800, ..plain }), (b"magnify off", plain),
             (b"magnify lens", Ease { look: Look::Glass, ..plain }), (b"magnify strip", Ease { look: Look::Strip, ..plain }),
             (b"voice tr", Ease { language: Language::Turkish, ..plain }), (b"speed 200%", Ease { rate: 200, ..plain }), (b"volume 35", Ease { loud: 35, ..plain }),
+            (b"board on", Ease { board: screen_keys::Show::On, ..plain }), (b"board off", Ease { board: screen_keys::Show::Off, ..plain }), (b"board auto", plain),
         ] {
             assert_eq!(ask(line).0, Action::Setup(Setup { ease, ..Setup::PLAIN }), "{line:?}");
         }
-        for wrong in [&b"magnify 250"[..], b"magnify", b"magnify 99999999", b"reader", b"keys maybe", b"voice xx", b"speed 210", b"volume 101", b"volume -1", b"volume"] {
+        for wrong in [&b"magnify 250"[..], b"magnify", b"magnify 99999999", b"reader", b"keys maybe", b"board", b"board yes", b"voice xx", b"speed 210", b"volume 101", b"volume -1", b"volume"] {
             let (action, shown) = ask(wrong);
             assert!(action == Action::None && shown.contains("access magnify off|150"), "{shown}");
         }
@@ -4665,6 +4856,8 @@ mod tests {
         run("mic allow 3", &mut procs);
         run("mic deny 3", &mut procs);
         assert_eq!(procs.mic, [(3, true), (3, false)]);
+        assert!(run("camera allow 3", &mut procs).contains("camera: camera consent unavailable\r\n"));
+        assert!(run("camera allow", &mut procs).contains("camera allow PID | camera deny PID"));
         assert!(run("devices", &mut procs).contains("no devices here\r\n"));
         assert!(run("bluetooth", &mut procs).contains("bluetooth: there is no Bluetooth adapter\r\n"));
         for (words, ask) in [
@@ -4683,6 +4876,20 @@ mod tests {
         procs.readings.zones[0] = Some(wolfos_model::power_sensors::Zone { name: *b"THM_", now: 415, passive: None, critical: None });
         procs.readings.zones[1] = Some(wolfos_model::power_sensors::Zone { name: *b"THM1", now: -5, passive: None, critical: None });
         procs.readings.fans = [Some(Fan { speed: Some(2300), running: Some(true) }), Some(Fan { speed: None, running: Some(false) }), Some(Fan::default()), None];
+        let (tell, action) = {
+            let reply = Shell::new().input_with(b"power\r", facts, &mut NoVolume, &mut procs);
+            (text(&reply).to_string(), reply.action)
+        };
+        assert!(action == Action::None && tell.contains("power: Balanced, "), "{tell}");
+        assert!(tell.contains("screen: dim after ") && tell.contains("lid closed: Screen off\r\n"), "{tell}");
+        let mut chosen = |words: &str| Shell::new().input_with(format!("{words}\r").as_bytes(), facts, &mut NoVolume, &mut procs).action;
+        assert_eq!(chosen("power saver"), Action::Setup(Setup { power: power_policy::Profile::Saver, ..Setup::PLAIN }));
+        assert_eq!(chosen("power lid sleep"), Action::Setup(Setup { lid: power_policy::Lid::Sleep, ..Setup::PLAIN }));
+        assert_eq!(chosen("power lid hibernate"), Action::Setup(Setup { lid: power_policy::Lid::Hibernate, ..Setup::PLAIN }));
+        assert_eq!(chosen("power lid off"), Action::Setup(Setup { lid: power_policy::Lid::PowerOff, ..Setup::PLAIN }));
+        for wrong in ["power fast", "power lid", "power saver now", "power lid off now"] {
+            assert_eq!(chosen(wrong), Action::None, "{wrong}");
+        }
         let said = run("sensors", &mut procs);
         assert!(said.contains(
             "Battery 1   57%, in use\r\n  2:16 h until empty\r\n  health 80%, 310 cycles\r\nBattery 2   level not known\r\n\
@@ -4728,6 +4935,60 @@ mod tests {
         assert!(run("help", &mut procs).contains("sound [PID 0-100|mute|unmute]\r\n"));
         assert!(run("help", &mut procs).contains("Ctrl-L clears\r\n"));
         assert!(run("sounds", &mut procs).contains("sounds"));
+    }
+
+    #[test]
+    fn energy_tells_who_used_the_most_and_never_makes_a_number_up() {
+        struct Meter(Vec<ProcInfo>, bool);
+        impl Processes for Meter {
+            fn sensors(&mut self) -> Readings {
+                let battery = wolfos_model::power_sensors::Battery { flow: Flow::Discharging, rate: Some(10_450), remaining: Some(1), ..Default::default() };
+                Readings { batteries: [self.1.then_some(battery), None], ..Readings::default() }
+            }
+            fn watts(&mut self) -> Option<u32> { self.1.then_some(12_340) }
+            fn joules(&mut self, pid: u64) -> Option<u64> { self.1.then_some(pid * 1500) }
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+            fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> { Err("no") }
+            fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) { self.0.iter().for_each(each) }
+        }
+        let info = |pid, ticks| ProcInfo { pid, name: ProcName::new("spin"), state: ProcState::Ready, ticks, syscalls: 0, frames: 0, priority: Priority::Normal, cpu: 0, affinity: 1, migrations: 0 };
+        let programs: Vec<ProcInfo> = (1..=10).map(|pid| info(pid, pid * 37)).collect();
+        let ask = |measured| {
+            let mut procs = Meter(programs.clone(), measured);
+            text(&Shell::new().input_with(b"energy\r", facts, &mut NoVolume, &mut procs)).to_string()
+        };
+        let said = ask(true);
+        assert!(said.contains("the machine, from its battery: 10.4 W\r\nthe processors: 12.3 W\r\n   10 "), "{said}");
+        assert!(said.contains(" 3.7 s, about 15.0 J\r\n    9 ") && said.lines().count() == 12, "{said}");
+        let said = ask(false);
+        assert!(said.contains("the processors: not measured on this machine\r\n") && !said.contains(" W") && !said.contains(" J"), "{said}");
+    }
+
+    #[test]
+    fn brightness_is_set_only_where_there_is_such_a_screen() {
+        let ask = |line: &str, panel: Option<u8>, bright| {
+            let mut shell = Shell::new();
+            let setup = Setup { bright, ..Setup::PLAIN };
+            let mut reply = shell.input(line.as_bytes(), || Facts { panel: panel.map(|level| panel_light::Now { level, darker: 70, brighter: 90 }), setup, ..facts() });
+            let action = core::mem::replace(&mut reply.action, Action::None);
+            (action, text(&reply).to_string())
+        };
+        let set = |bright| Action::Setup(Setup { bright, ..Setup::PLAIN });
+        assert!(ask("brightness\r", None, 0).1.contains("no screen of this machine lets it be set"));
+        assert_eq!(ask("brightness 50\r", None, 0).0, Action::None);
+        assert!(ask("brightness\r", Some(80), 0).1.contains("brightness: 80%, as the firmware left it\r\n"));
+        assert!(ask("brightness\r", Some(80), 80).1.contains("brightness: 80%\r\n"));
+        for (line, bright) in [("brightness 5\r", 5), ("brightness 100\r", 100), ("brightness up\r", 90), ("brightness down\r", 70)] {
+            assert_eq!(ask(line, Some(80), 0).0, set(bright), "{line}");
+        }
+        assert_eq!(ask("brightness auto\r", Some(80), 20).0, set(0));
+        for wrong in ["0", "101", "-5", "half", "5 5"] {
+            let (action, said) = ask(&format!("brightness {wrong}\r"), Some(80), 0);
+            assert!(action == Action::None && said.contains("1 to 100"), "{wrong}: {said}");
+        }
     }
 
     #[test]

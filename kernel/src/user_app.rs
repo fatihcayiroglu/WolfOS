@@ -59,7 +59,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 31] = [
+pub static PROGRAMS: [(&str, &str); 32] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -91,10 +91,11 @@ pub static PROGRAMS: [(&str, &str); 31] = [
     ("disktest", "writes files, reads them back and checks them (C)"),
     ("calc", "a calculator: calc, or calc SUM to print the answer (Rust)"),
     ("view", "shows a picture: view FILE.bmp (Rust)"),
+    ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 31] = [
+static IMAGES: [&[u8]; 32] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -126,6 +127,7 @@ static IMAGES: [&[u8]; 31] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -1041,22 +1043,78 @@ fn ready(proc: &Proc, now: u64) -> bool {
         }
 }
 
-/// Whether `step` or `run_aps` has anything to do now.
-pub fn runnable() -> bool {
+/// When `step` and `run_aps` have something to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Demand {
+    Now,
+    /// At each tick: another CPU runs a program, or one waits for an answer.
+    Tick,
+    /// At this tick at the earliest; `u64::MAX` for none.
+    At(u64),
+}
+
+/// The tick `run_aps` was last called at.
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn demand() -> Demand {
     let now = ticks();
     without_interrupts(|| {
         let t = table();
+        let mut demand = Demand::At(u64::MAX);
+        for slot in (0..ap_desktop::MAX_APS).filter(|&slot| !t.quarantined[slot]) {
+            match ap_desktop::state(slot + 1) {
+                ap_desktop::LOADED | ap_desktop::DONE | ap_desktop::FLUSHED => return Demand::Now,
+                _ if t.ap_current[slot].is_some() || t.ap_flushing[slot].is_some() => demand = Demand::Tick,
+                _ => {}
+            }
+        }
         // An AP out of use never gives back the slice or the TLB round it
         // holds: waiting for either would keep the BSP awake for good.
         let lost = |index| {
             (0..ap_desktop::MAX_APS).any(|slot| t.quarantined[slot] && t.ap_flushing[slot] == Some(index))
         };
-        // A ready process on an AP counts too: `run_aps` orders its slice.
-        (0..ap_desktop::MAX_APS).any(|slot| t.ap_current[slot].is_some() && !t.quarantined[slot])
-            || t.slots.iter().enumerate().any(|(index, p)| {
-                p.as_ref().is_some_and(|p| ready(p, now) || p.retiring.is_some() && !lost(index))
-            })
+        for (index, p) in t.slots.iter().enumerate() {
+            let Some(p) = p else { continue };
+            if p.retiring.is_some() {
+                if !lost(index) && !t.ap_flushing.contains(&Some(index)) {
+                    return Demand::Now;
+                }
+            } else if ready(p, now) {
+                // A ready process of a busy AP waits for its turn there.
+                if p.info.cpu == 0 || ap_desktop::state(p.info.cpu) == ap_desktop::IDLE {
+                    return Demand::Now;
+                }
+                demand = Demand::Tick;
+            } else {
+                match (p.info.state, demand) {
+                    (State::Ended(_), _) => {}
+                    (State::Sleeping(until), Demand::At(at)) if p.request.is_none() && !p.kill => demand = Demand::At(at.min(until)),
+                    _ => demand = Demand::Tick,
+                }
+            }
+        }
+        match demand {
+            Demand::Tick if now > PASSED.load(Ordering::Relaxed) => Demand::Now,
+            _ => demand,
+        }
     })
+}
+
+/// Sleep until an interrupt, or an AP has something to do, or a while after
+/// tick `until`. Interrupts are off before and on after.
+pub fn rest(until: u64) {
+    ap_desktop::rest(|| {
+        if !crate::idle_clock::nap(until) {
+            crate::cpu_speed::sleep();
+        }
+    });
+    x86_64::instructions::interrupts::enable();
+}
+
+/// The clock went on by so many ticks without telling.
+pub fn skip_ticks(skipped: u64) {
+    TICKS.fetch_add(skipped, Ordering::Relaxed);
+    ap_desktop::skip(skipped);
 }
 
 /// Run one time slice of the next runnable process. False if none is.
@@ -1163,6 +1221,7 @@ pub fn step() -> bool {
 /// the next slice on an idle AP. Called by the desktop between its own
 /// work; never waits for an AP.
 pub fn run_aps() {
+    PASSED.store(ticks(), Ordering::Relaxed);
     without_interrupts(|| {
         watch_aps();
         advance_retirements();
@@ -1175,6 +1234,65 @@ pub fn run_aps() {
         }
         keep_slices();
     })
+}
+
+/// Have no program run on any AP, and nothing asked of one, for the machine is
+/// to sleep (ADR-0506): what they run comes back after its slice, and nothing is
+/// ordered any more. False if that is not so within a second. Interrupts are
+/// off on return.
+#[cfg(protected_desktop)]
+pub fn quiet_aps() -> bool {
+    let until = ticks() + u64::from(TICK_HZ);
+    loop {
+        x86_64::instructions::interrupts::disable();
+        watch_aps();
+        advance_retirements();
+        let mut quiet = true;
+        for cpu in online_aps() {
+            ap_desktop::keep(cpu, false);
+            match ap_desktop::state(cpu) {
+                ap_desktop::LOADED => confirm_on_ap(cpu),
+                ap_desktop::DONE => {
+                    done_on_ap(cpu);
+                }
+                _ => {}
+            }
+            let t = table();
+            quiet &= ap_desktop::state(cpu) == ap_desktop::IDLE && t.ap_current[cpu - 1].is_none() && t.ap_flushing[cpu - 1].is_none();
+        }
+        if quiet || ticks() > until {
+            return quiet;
+        }
+        x86_64::instructions::interrupts::enable();
+        core::hint::spin_loop();
+    }
+}
+
+/// The APs that wait for work, whether or not a program ever ran on them.
+#[cfg(protected_desktop)]
+pub fn online_aps() -> impl Iterator<Item = usize> {
+    let lost = table().quarantined;
+    (1..=ap_desktop::MAX_APS).filter(move |&cpu| ap_desktop::serves(cpu) && !lost[cpu - 1])
+}
+
+/// AP `cpu`, which ran nothing, did not come back from the machine's sleep.
+#[cfg(protected_desktop)]
+pub fn lose_ap(cpu: usize) {
+    quarantine(cpu);
+}
+
+/// The boot CPU's time-stamp counter, less what it counted, or lost, while the
+/// machine slept: it goes on with the clock's ticks.
+pub fn cycles() -> u64 {
+    // SAFETY: every x86-64 CPU has it.
+    unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(SLEPT.load(Ordering::Relaxed))
+}
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The machine slept since `cycles` said `before`.
+#[cfg(protected_desktop)]
+pub fn slept_since(before: u64) {
+    SLEPT.fetch_add(cycles().wrapping_sub(before), Ordering::Relaxed);
 }
 
 /// Watch each AP's heartbeat (ADR-0367). An AP beats each time it looks
@@ -2420,6 +2538,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | wolfos_model::random_service::SYS_RANDOM
+        | wolfos_model::camera_service::SYS_CAMERA_STATUS..=wolfos_model::camera_service::SYS_CAMERA_CLOSE
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
         | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM
         | wolfos_model::process_calls::SYS_SPAWN..=wolfos_model::process_calls::SYS_KILL => {

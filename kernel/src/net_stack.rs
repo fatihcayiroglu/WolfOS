@@ -402,14 +402,29 @@ impl Stack {
     /// Once, before anything else: the interface's address, and a number
     /// that names its DHCP exchanges.
     pub fn start(&mut self, mac: Mac, random: u32, buffers: &'static mut Buffers) {
+        self.begin(mac, random);
+        for ((slot, send), receive) in self.slots.iter_mut().zip(&mut buffers.send).zip(&mut buffers.receive) {
+            slot.tcp.give(send, receive);
+        }
+    }
+
+    fn begin(&mut self, mac: Mac, random: u32) {
         self.mac = mac;
         self.dhcp = Client::new(mac, random);
         self.dhcp6 = dhcp6::Client::new(mac);
         self.host = Host::new(mac, Ipv4Addr::UNSPECIFIED);
         self.six.start(mac);
         self.identification = random as u16;
-        for ((slot, send), receive) in self.slots.iter_mut().zip(&mut buffers.send).zip(&mut buffers.receive) {
-            slot.tcp.give(send, receive);
+    }
+
+    /// The device was closed and opened again, as for the machine to sleep:
+    /// it is as if the cable had been out. Another device has no address yet.
+    #[cfg(any(test, protected_desktop))]
+    pub fn reopen(&mut self, now: u64, mac: Mac, random: u32) {
+        self.set_link(now, false);
+        if mac != self.mac {
+            (self.lease, self.given, self.global, self.discover_at) = (None, None, None, 0);
+            self.begin(mac, random);
         }
     }
 
@@ -848,6 +863,21 @@ impl Stack {
                 (self.slots[at].stage, self.slots[at].patience) = (Stage::Failed(Failure::Offline), None);
             }
         }
+    }
+
+    /// Whether something may be due within less than the second that `output`
+    /// can otherwise be left alone for, but for what a frame brings.
+    pub fn hurries(&self, now: u64) -> bool {
+        self.link
+            && (self.confirm
+                || self.refusing()
+                || self.asking.iter().any(Option::is_some)
+                || self.slots.iter().any(|slot| match slot.stage {
+                    Stage::Free | Stage::Failed(_) | Stage::Listening { .. } => false,
+                    Stage::Looking(_) => true,
+                    Stage::Post { post, .. } => slot.orphan.is_some() || self.posts[post].sending.front().is_some(),
+                    Stage::Tcp => slot.tcp.waits(now),
+                }))
     }
 
     /// Resets wait to be sent.
@@ -1873,6 +1903,21 @@ mod tests {
     fn six(text: &str) -> Ipv6Addr { Ipv6Addr::parse(text).unwrap() }
 
     #[test]
+    fn a_device_that_was_closed_asks_for_its_address_again_and_another_for_a_new_one() {
+        let mut lan = Lan::online();
+        let (mac, lease) = (lan.stack.mac, lan.stack.lease());
+        lan.stack.reopen(lan.now, mac, 7);
+        assert!(!lan.stack.link() && lan.stack.lease() == lease);
+        let before = lan.stack.counts.sent;
+        lan.link(true);
+        lan.run(3000);
+        assert!(lan.stack.counts.sent > before);
+        assert_eq!(lan.stack.lease().map(|lease| lease.address), lease.map(|lease| lease.address));
+        lan.stack.reopen(lan.now, Mac([2, 0, 0, 0, 0, 9]), 8);
+        assert!(lan.stack.lease().is_none() && !lan.stack.link());
+    }
+
+    #[test]
     fn a_name_becomes_a_stream_through_the_router() {
         let mut lan = Lan::online();
         let at = lan.connect("wolfos.test", 7).unwrap();
@@ -1969,6 +2014,32 @@ mod tests {
         let at = lan.connect("wolfos.test", 7).unwrap();
         lan.run(1000);
         assert_eq!(lan.stack.phase(at), Ok(Phase::Open));
+    }
+
+    #[test]
+    fn only_what_cannot_wait_for_a_frame_hurries() {
+        let mut lan = Lan::online();
+        lan.run(10_000);
+        assert!(!lan.stack.hurries(lan.now));
+        let at = lan.connect("wolfos.test", 7).unwrap();
+        assert!(lan.stack.hurries(lan.now), "a name is looked up");
+        lan.run(1000);
+        assert_eq!(lan.stack.phase(at), Ok(Phase::Open));
+        assert!(!lan.stack.hurries(lan.now), "a stream nobody speaks on");
+        assert_eq!(lan.stack.send(at, b"hello"), Ok(5));
+        assert!(lan.stack.hurries(lan.now));
+        lan.run(1000);
+        assert_eq!(lan.stack.received(at), b"hello");
+        assert!(!lan.stack.hurries(lan.now), "said and answered");
+        // Whoever does not answer is asked again.
+        lan.arp = false;
+        lan.connect("10.0.2.77", 7).unwrap();
+        lan.run(500);
+        assert!(lan.stack.hurries(lan.now));
+        lan.stack.set_link(lan.now, false);
+        assert!(!lan.stack.hurries(lan.now), "nothing can be sent");
+        lan.stack.set_link(lan.now, true);
+        assert!(lan.stack.hurries(lan.now));
     }
 
     #[test]

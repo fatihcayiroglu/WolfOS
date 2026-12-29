@@ -1,10 +1,10 @@
 """ADR-0198: the HHDM stack-alias line a smoke boot must print.
 
 The kernel makes the HHDM alias of every static kernel stack read-only:
-the BSP stack (128 KiB, ADR-0145), the BSP #DF IST stack (20 KiB,
+the BSP stack (256 KiB, ADR-0145), the BSP #DF IST stack (20 KiB,
 ADR-0180) and each of the 256 AP slots' kernel stack (32 KiB) and #DF IST
 stack (20 KiB, ADR-0138). That is 514 stacks and
-32 + 5 + 256 * 8 + 256 * 5 = 3365 pages, all of which must be reported
+64 + 5 + 256 * 8 + 256 * 5 = 3397 pages, all of which must be reported
 read-only with no refusal and with CR0.WP set.
 
 How many 1 GiB and 2 MiB HHDM leaves had to be split depends on how the
@@ -18,11 +18,11 @@ import re
 
 PREFIX = "WOLFOS_HHDM_STACK_ALIAS "
 LINE = re.compile(
-    r"WOLFOS_HHDM_STACK_ALIAS cr0_wp=1 stacks=514 read_only_pages=3365 "
+    r"WOLFOS_HHDM_STACK_ALIAS cr0_wp=1 stacks=514 read_only_pages=3397 "
     r"split_1g=(\d+) split_2m=(\d+) first_refusal=none"
 )
 STACKS = 514
-PAGES = 32 + 5 + 256 * 8 + 256 * 5
+PAGES = 64 + 5 + 256 * 8 + 256 * 5
 
 
 def validate_hhdm_stack_alias_evidence(output: str) -> str | None:
