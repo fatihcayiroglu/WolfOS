@@ -80,7 +80,8 @@ def check_output(output):
 
 SETUP = [
     (air.RESET, b""), (air.VERSION, b""), (air.FEATURES, b""), (air.BD_ADDR, b""),
-    (air.EVENT_MASK, struct.pack("<Q", 1 << 4 | 1 << 15 | 1 << 61)), (air.LE_EVENT_MASK, struct.pack("<Q", 3)),
+    (air.EVENT_MASK, struct.pack("<Q", 1 << 4 | 1 << 7 | 1 << 15 | 1 << 61)),
+    (air.LE_EVENT_MASK, struct.pack("<Q", 1 << 0 | 1 << 1 | 1 << 7 | 1 << 8)),
     (air.LE_BUFFERS, b""), (air.BUFFERS, b""), (air.LE_ADDRESS, None), (air.SCAN_PARAMETERS, bytes([1, 0x60, 0, 0x30, 0, 1, 0])),
     (air.SCAN, b"\1\1"), (air.SCAN, b"\0\0"),
 ]

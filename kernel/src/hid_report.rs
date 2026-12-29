@@ -35,7 +35,7 @@ pub const MAX_FEATURE_BITS: u32 = 512 * 8;
 pub const MAX_IDS: usize = 16;
 
 pub const PAGE_GENERIC_DESKTOP: u16 = 0x01;
-#[cfg(any(test, feature = "xhci-smoke"))]
+#[cfg(any(test, feature = "xhci-smoke", protected_desktop))]
 pub const PAGE_KEYBOARD: u16 = 0x07;
 #[cfg(test)]
 pub const PAGE_LED: u16 = 0x08;
@@ -43,7 +43,7 @@ pub const PAGE_BUTTON: u16 = 0x09;
 
 pub const USAGE_POINTER: u16 = 0x01;
 pub const USAGE_MOUSE: u16 = 0x02;
-#[cfg(any(test, feature = "xhci-smoke"))]
+#[cfg(any(test, feature = "xhci-smoke", protected_desktop))]
 pub const USAGE_KEYBOARD: u16 = 0x06;
 pub const USAGE_X: u16 = 0x30;
 pub const USAGE_Y: u16 = 0x31;
@@ -706,6 +706,54 @@ pub fn boot_keyboard_layout(layout: &ReportLayout) -> Option<KeyboardLayout> {
     })
 }
 
+/// Where a keyboard's modifiers and its list of held keys are, in whatever
+/// report it has them (a Bluetooth keyboard has no boot protocol to go by).
+#[cfg(any(test, protected_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeysLayout {
+    modifiers: Field,
+    keys: Field,
+}
+
+/// None for one that is no keyboard, or tells of its keys a bit each.
+#[cfg(any(test, protected_desktop))]
+pub fn keys_layout(layout: &ReportLayout) -> Option<KeysLayout> {
+    let of_keys = |field: &&Field| {
+        !field.is_constant() && field.usage_page == PAGE_KEYBOARD
+            && (field.application_page, field.application) == (PAGE_GENERIC_DESKTOP, USAGE_KEYBOARD)
+    };
+    let modifiers = *layout.fields().filter(of_keys).find(|field| {
+        field.is_variable() && (field.size, field.count) == (1, 8) && field.usage_of(0) == Some(0xe0) && field.usage_of(7) == Some(0xe7)
+    })?;
+    let keys = *layout.fields().filter(of_keys).find(|field| {
+        !field.is_variable() && field.size == 8 && field.logical_min >= 0 && field.report_id == modifiers.report_id
+    })?;
+    Some(KeysLayout { modifiers, keys })
+}
+
+/// The modifiers and the first six keys a report says are held; none if it
+/// is of another kind.
+#[cfg(any(test, protected_desktop))]
+pub fn decode_keys(layout: &KeysLayout, report: &[u8]) -> Option<(u8, [u8; 6])> {
+    let body = match (layout.keys.report_id, report) {
+        (0, _) => report,
+        (id, [first, body @ ..]) if *first == id => body,
+        _ => return None,
+    };
+    let modifiers = extract(body, &Field { count: 1, size: 8, ..layout.modifiers }, 0)? as u8;
+    let (mut held, mut count) = ([0; 6], 0);
+    for index in 0..layout.keys.count {
+        // Values count from the first usage, which is 0 on most.
+        let value = extract(body, &layout.keys, index)? & 0xff;
+        let usage = i32::from(layout.keys.usage_min) + value - layout.keys.logical_min;
+        if value >= layout.keys.logical_min && usage > 0 && usage <= 0xff && count < held.len() {
+            held[count] = usage as u8;
+            count += 1;
+        }
+    }
+    Some((modifiers, held))
+}
+
 /// Where a pointer's buttons, X, Y and wheel are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointerLayout {
@@ -940,6 +988,24 @@ mod tests {
             }
         );
         assert!(decode_pointer(&pointer, &[1, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn a_keyboard_is_read_by_its_map() {
+        let keys = keys_layout(&parse(BOOT_KEYBOARD).unwrap()).unwrap();
+        assert_eq!(decode_keys(&keys, &[2, 0, 4, 5, 0, 0, 0, 0]), Some((2, [4, 5, 0, 0, 0, 0])));
+        assert_eq!(decode_keys(&keys, &[0, 0, 1, 1, 1, 1, 1, 1]), Some((0, [1; 6])));
+        assert_eq!(decode_keys(&keys, &[2, 0, 4]), None);
+        // With a number, and without the byte between.
+        let mut numbered = BOOT_KEYBOARD[..6].to_vec();
+        numbered.extend([0x85, 3]);
+        numbered.extend(&BOOT_KEYBOARD[6..22]);
+        numbered.extend(&BOOT_KEYBOARD[46..]);
+        let keys = keys_layout(&parse(&numbered).unwrap()).unwrap();
+        assert_eq!(decode_keys(&keys, &[3, 1, 4, 0, 6, 0, 0, 0]), Some((1, [4, 6, 0, 0, 0, 0])));
+        assert_eq!(decode_keys(&keys, &[2, 1, 4, 0, 6, 0, 0, 0]), None);
+        assert_eq!(keys_layout(&parse(MOUSE_WITH_ID).unwrap()), None);
+        assert_eq!(keys_layout(&parse(TABLET).unwrap()), None);
     }
 
     #[test]

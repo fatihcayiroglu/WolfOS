@@ -1,6 +1,7 @@
 import json
 from collections import Counter
 from pathlib import Path
+import tempfile
 import unittest
 
 import compiler_warning_audit as audit
@@ -69,6 +70,24 @@ class WarningAuditTests(unittest.TestCase):
         self.assertEqual(result["removed_visible"][0]["count"], 1)
         self.assertEqual(result["removed_forced"][0]["count"], 2)
         self.assertEqual(result["head_hidden"], 0)
+
+    def test_only_a_cfg_that_is_a_dependencys_alone_may_differ(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.rs").write_text('#[cfg(quiet)] fn used() {}\n#[cfg(feature = "x")] fn other() {}\n')
+
+            def same(old, new, **other):
+                context = {"rustc": "1", "rustflags": ["-C", "a", *old]}
+                return audit.same_context(context, {**context, **other, "rustflags": ["-C", "a", *new]}, (root,))
+
+            theirs = ["--cfg", 'aes_backend="soft"']
+            self.assertTrue(same([], []) and same(theirs, theirs))
+            self.assertTrue(same([], theirs) and same(theirs, []))
+            self.assertTrue(same(["--cfg", "quiet"], ["--cfg", "quiet"]))
+            for old, new in (([], ["--cfg", "quiet"]), (["--cfg", 'feature="x"'], []), ([], ["-O"]), ([], ["--cfg"]),
+                             ([], ["--cfg", "a-b"]), ([], [*theirs, "-Awarnings"])):
+                self.assertFalse(same(old, new), (old, new))
+            self.assertFalse(same([], theirs, rustc="2"))
 
 
 if __name__ == "__main__":
