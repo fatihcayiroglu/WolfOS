@@ -81,6 +81,7 @@ const LIST: usize = 0;
 const TABLES: usize = 1;
 const IDENTIFY: usize = 2;
 const DATA_A: usize = 3;
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated))]
 const DATA_B: usize = 4;
 const DATA_C: usize = 5;
 #[cfg(not(ahci_desktop))]
