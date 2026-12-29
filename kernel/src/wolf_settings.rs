@@ -7,6 +7,7 @@
 
 use wolfos_model::audio_service::Controls;
 use wolfos_model::device_profile::{Decision, Profile};
+use wolfos_model::comfort::{Alert, Filter, PAUSES};
 use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::lens::ZOOMS;
 use wolfos_model::net_policy::Access;
@@ -69,6 +70,13 @@ pub enum Row {
     Contrast,
     Sticky,
     Pointer,
+    /// Keys that are held or don't count twice, the pointer's colour, the
+    /// screens' colours, and what tells of a notice (ADR-0500).
+    Slow,
+    Bounce,
+    Ink,
+    Filter,
+    Alert,
     /// The magnifier, the screen reader, the number pad for the pointer
     /// (ADR-0460).
     Magnifier,
@@ -110,10 +118,10 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 35] = [
+const ROWS: [Row; 40] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
     Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Keep, Row::Quiet, Row::Letters,
-    Row::Colours, Row::Contrast, Row::Sticky, Row::Pointer, Row::Magnifier, Row::Look,
+    Row::Colours, Row::Contrast, Row::Filter, Row::Sticky, Row::Slow, Row::Bounce, Row::Pointer, Row::Ink, Row::Alert, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys,
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
     Row::Device,
@@ -121,6 +129,12 @@ const ROWS: [Row; 35] = [
 
 /// The settings that are also in the panel with the notices (ADR-0499).
 pub const QUICK: [Row; 8] = [Row::Volume, Row::Mute, Row::Network, Row::Layout, Row::Colours, Row::Contrast, Row::Reader, Row::Quiet];
+
+/// The pause `step` places after `ms`.
+fn pause(ms: u16, step: isize) -> u16 {
+    let at = PAUSES.iter().position(|&own| own == ms).unwrap_or(0) as isize;
+    PAUSES[(at + step).rem_euclid(PAUSES.len() as isize) as usize]
+}
 
 /// How many rows are above this one.
 #[cfg(test)]
@@ -168,7 +182,7 @@ pub enum Change {
 /// The file the desktop keeps its settings in, at the volume's root.
 pub const FILE: &str = "settings.conf";
 /// The most bytes that file holds when written here.
-pub const FILE_BYTES: usize = 512;
+pub const FILE_BYTES: usize = 768;
 
 /// Settings read back from `FILE`: each one only if its line was there
 /// and its value one the desktop offers.
@@ -373,6 +387,11 @@ impl Settings {
             Row::Colours => Change::Ease(Ease { light: !ease.light, ..ease }),
             Row::Contrast => Change::Ease(Ease { contrast: !ease.contrast, ..ease }),
             Row::Sticky => Change::Ease(Ease { sticky: !ease.sticky, ..ease }),
+            Row::Slow => Change::Ease(Ease { slow: pause(ease.slow, step), ..ease }),
+            Row::Bounce => Change::Ease(Ease { bounce: pause(ease.bounce, step), ..ease }),
+            Row::Ink => Change::Ease(Ease { ink: ease.ink.step(step as i8), ..ease }),
+            Row::Filter => Change::Ease(Ease { filter: ease.filter.step(step as i8), ..ease }),
+            Row::Alert => Change::Ease(Ease { alert: ease.alert.step(step as i8), ..ease }),
             Row::Reader => Change::Ease(Ease { reader: !ease.reader, ..ease }),
             Row::Keys => Change::Ease(Ease { keys: !ease.keys, ..ease }),
             Row::Magnifier => {
@@ -537,6 +556,39 @@ impl Settings {
             Row::Pointer => {
                 out(b"Pointer size     ");
                 share(setup.ease.pointer, out);
+            }
+            Row::Slow | Row::Bounce => {
+                let (name, ms) = if *row == Row::Slow { (&b"Slow keys        "[..], setup.ease.slow) } else { (&b"Bounce keys      "[..], setup.ease.bounce) };
+                out(name);
+                if ms == 0 {
+                    out(b"Off");
+                } else {
+                    out(&digits(ms));
+                    out(b" ms");
+                }
+            }
+            Row::Ink => {
+                out(b"Pointer colour   ");
+                out(setup.ease.ink.name().as_bytes());
+            }
+            Row::Filter => {
+                out(b"Colour filter    ");
+                out(match setup.ease.filter {
+                    Filter::Plain => b"Off",
+                    Filter::Red => b"For red-blind eyes",
+                    Filter::Green => b"For green-blind eyes",
+                    Filter::Blue => b"For blue-blind eyes",
+                    Filter::Grey => b"Greys only",
+                });
+            }
+            Row::Alert => {
+                out(b"Notices also     ");
+                out(match setup.ease.alert {
+                    Alert::Line => b"Nothing",
+                    Alert::Flash => b"Light up the edge",
+                    Alert::Sound => b"Make a sound",
+                    Alert::Both => b"Light up and sound",
+                });
             }
             Row::Magnifier => {
                 out(b"Magnifier        ");
@@ -826,10 +878,10 @@ mod audio_tests {
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, device: Some(Profile::Workstation), ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
+        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, device: Some(Profile::Workstation), ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=workstation\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nalerts=flash\ndevice=workstation\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
@@ -854,18 +906,20 @@ mod audio_tests {
     #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, device: Some(Profile::TwoInOne), ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false } };
+        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, device: Some(Profile::TwoInOne), ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         s.all((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         let shown = String::from_utf8(shown).unwrap();
-        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Windows at start As left", "Do not disturb   On", "Text size        150%", "Colours          Light", "High contrast    On", "Sticky keys      Off", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Device           2-in-1"] {
+        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Windows at start As left", "Do not disturb   On", "Text size        150%", "Colours          Light", "High contrast    On", "Colour filter    For blue-blind eyes", "Sticky keys      Off", "Slow keys        300 ms", "Bounce keys      Off", "Pointer colour   pink", "Notices also     Light up and sound", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Device           2-in-1"] {
             assert!(shown.contains(&format!("   {row}\r\n")), "{row}: {shown}");
         }
         assert!(shown.contains("Refresh rate: the screen's own"));
         for _ in 0..8 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
         for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Apart, Change::Keep, Change::Quiet, Change::Letters(1),
-            Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }),
+            Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { filter: Filter::Red, ..Ease::PLAIN }),
+            Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { slow: 300, ..Ease::PLAIN }), Change::Ease(Ease { bounce: 300, ..Ease::PLAIN }),
+            Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }), Change::Ease(Ease { ink: wolfos_model::comfort::Ink::Black, ..Ease::PLAIN }), Change::Ease(Ease { alert: Alert::Flash, ..Ease::PLAIN }),
             Change::Ease(Ease { zoom: 150, ..Ease::PLAIN }), Change::Ease(Ease { look: Look::Glass, ..Ease::PLAIN }), Change::Ease(Ease { reader: true, ..Ease::PLAIN }),
             Change::Ease(Ease { language: Language::Turkish, ..Ease::PLAIN }), Change::Ease(Ease { rate: 150, ..Ease::PLAIN }), Change::Ease(Ease::PLAIN), Change::Ease(Ease { keys: true, ..Ease::PLAIN }),
         ] {
@@ -880,7 +934,7 @@ mod audio_tests {
         }
         for _ in 0..5 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Ease(Ease { zoom: 800, ..Ease::PLAIN }));
-        s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
+        for _ in 0..3 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         let set = Ease { contrast: true, sticky: true, pointer: 100, ..Ease::PLAIN };
         assert_eq!(s.key(LEFT, true, 1, Controls::new(), set), Change::Ease(Ease { pointer: 200, ..set }));
     }

@@ -772,6 +772,7 @@ pub mod desk {
     use wolfos_model::device_profile::Profile;
     use wolfos_model::theme::Theme;
     use wolfos_model::usb_ledger;
+    use wolfos_model::comfort::{Filter, Ink, Patience};
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
@@ -965,6 +966,10 @@ pub mod desk {
     /// A notice's longest text, and how long it stays (3 s at 100 Hz).
     const NOTICE_BYTES: usize = 80;
     const NOTICE_TICKS: u64 = 300;
+    /// How long the screen's edge is lit for a notice.
+    const FLASH_TICKS: u64 = 75;
+    /// What a tick is, in milliseconds.
+    const TICK_MS: u64 = 10;
     const K: u16 = 0x0e;
     /// Left and Right arrows (HID keyboard usages): WolfMonitor's pages.
     const LEFT: u16 = 0x50;
@@ -1178,6 +1183,10 @@ pub mod desk {
         /// What the person was told, and the panel that shows it with the
         /// quick settings; open, the window that had the keyboard (ADR-0499).
         notices: Notices,
+        /// Which keys count (ADR-0500), and until when the screen's edge is
+        /// lit for a notice.
+        patience: Patience,
+        flash: Option<u64>,
         panel: PanelWindow,
         panel_from: Option<Option<u32>>,
         /// What the status bar's signs show.
@@ -1216,6 +1225,8 @@ pub mod desk {
                 listen: 0,
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
+                patience: Patience::NEW,
+                flash: None,
                 panel: PanelWindow::small(Layout::Us),
                 panel_from: None,
                 signs: taskbar::Signs { notices: 0, quiet: false, network: None, sound: None, battery: None },
@@ -2219,6 +2230,12 @@ pub mod desk {
                 self.notice = None;
                 self.show_status()?;
             }
+            if self.helper.flash.is_some_and(|until| now >= until) {
+                self.helper.flash = None;
+                if self.drag.is_none() {
+                    self.outline(None)?;
+                }
+            }
             if self.helper.watch.due(now) {
                 self.watch_windows();
             }
@@ -2493,13 +2510,37 @@ pub mod desk {
             let minute = self.this_minute();
             self.helper.notices.add(text, minute);
             self.show_panel()?;
-            if self.setup.quiet { self.show_signs() } else { self.hint(text) }
+            if self.setup.quiet {
+                return self.show_signs();
+            }
+            self.alert()?;
+            self.hint(text)
+        }
+
+        /// Tell of a notice in the ways chosen (ADR-0500).
+        #[inline(never)]
+        fn alert(&mut self) -> Result<(), DeskError> {
+            let mut speaker = self.speaker.borrow_mut();
+            let (flash, sound) = self.setup.ease.alert.does(speaker.heard);
+            if sound {
+                speaker.chime();
+            }
+            drop(speaker);
+            if flash && self.drag.is_none() {
+                self.helper.flash = Some(self.now + FLASH_TICKS);
+                self.outline(Some((self.main, Zone::Whole)))?;
+            }
+            Ok(())
         }
 
         /// The same for what must not be missed.
         pub fn warn(&mut self, text: &[u8]) -> Result<(), DeskError> {
             self.notify(text)?;
-            if self.setup.quiet { self.hint(text) } else { Ok(()) }
+            if !self.setup.quiet {
+                return Ok(());
+            }
+            self.alert()?;
+            self.hint(text)
         }
 
         /// Show the first line of `text` in the status bar for a few seconds,
@@ -2775,9 +2816,11 @@ pub mod desk {
             Ok(bounds)
         }
 
-        /// The pointer's size, in percent.
-        pub fn pointer_size(&self) -> u16 {
-            self.setup.ease.pointer
+        /// The pointer's size, in percent, and its colour, and what is done
+        /// to every colour on the screens.
+        pub fn looks(&self) -> (u16, Ink, Filter) {
+            let Ease { pointer, ink, filter, .. } = self.setup.ease;
+            (pointer, ink, filter)
         }
 
         fn theme(&self) -> Theme {
@@ -3485,6 +3528,24 @@ pub mod desk {
             facts: impl Fn() -> Facts,
             screen: &mut dyn Output,
         ) -> Result<Outcome, DeskError> {
+            let Ease { slow, bounce, .. } = self.setup.ease;
+            match self.helper.patience.feed((slow, bounce), self.now * TICK_MS, (usage, down)) {
+                Some(event) => self.counted(event, facts, screen),
+                None => Ok(Outcome { repaint: None, ran: None, action: Action::None }),
+            }
+        }
+
+        /// The key that has been held for as long as slow keys ask, if one was
+        /// by now: what `key` would have said (ADR-0500).
+        #[inline(never)]
+        pub fn held_key(&mut self, facts: impl Fn() -> Facts, screen: &mut dyn Output) -> Result<Option<Outcome>, DeskError> {
+            match self.helper.patience.due(self.setup.ease.slow, self.now * TICK_MS) {
+                Some(event) => self.counted(event, facts, screen).map(Some),
+                None => Ok(None),
+            }
+        }
+
+        fn counted(&mut self, (usage, down): (u16, bool), facts: impl Fn() -> Facts, screen: &mut dyn Output) -> Result<Outcome, DeskError> {
             let before = self.sticky.held();
             let events = self.sticky.feed(self.setup.ease.sticky, (usage, down));
             if self.sticky.held() != before {
@@ -5140,7 +5201,7 @@ pub mod desk {
                 self.close_panel(false)?;
             }
             // The window was taken from the pointer: closed, or left behind.
-            if self.drag.is_none() {
+            if self.drag.is_none() && self.helper.flash.is_none() {
                 self.outline(None)?;
             }
             self.settle_spaces()?;
@@ -10179,7 +10240,7 @@ pub mod desk {
             assert!(seen.iter().all(|&colour| colour == 0xff00_0000 || wolfos_model::ease::contrast(colour, 0xff00_0000) >= 70), "{seen:x?}");
 
             say(&mut desk, b"access pointer 200\r", &mut b.screen);
-            assert_eq!(desk.pointer_size(), 200);
+            assert_eq!(desk.looks().0, 200);
             assert_eq!(desk.trying(), None, "none of these needs an answer");
             assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("contrast=1\nsticky=1\npointer=200\n"));
             say(&mut desk, b"access sticky off\r", &mut b.screen);
@@ -11064,6 +11125,74 @@ pub mod desk {
             desk.helper.spaces = Spaces::new();
             desk.apply_stored().unwrap();
             assert_eq!(space_names(&desk), ["", "see"]);
+        }
+
+        #[test]
+        fn slow_and_bounce_keys_count_as_asked() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            let line = |desk: &Desk<'_>| {
+                let (row, _) = desk.term.terminal().cursor();
+                latin5(&desk.term.terminal().row_text(row)).trim_end().to_string()
+            };
+            let mut at = 1000;
+            let mut event = |desk: &mut Desk<'_>, usage: u16, down: bool, after: u64, screen: &mut dyn Output| {
+                at += after;
+                desk.tell_ticks(at);
+                desk.held_key(facts, screen).unwrap();
+                desk.key(usage, down, facts, screen).unwrap();
+            };
+            desk.change_setup(Setup { ease: Ease { slow: 300, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+            // Too short, and long enough.
+            event(&mut desk, 0x04, true, 0, &mut b.screen);
+            event(&mut desk, 0x04, false, 29, &mut b.screen);
+            event(&mut desk, 0x05, true, 1, &mut b.screen);
+            event(&mut desk, 0x05, false, 30, &mut b.screen);
+            assert!(line(&desk).ends_with("$ b"), "{}", line(&desk));
+            desk.change_setup(Setup { ease: Ease { bounce: 600, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+            for after in [100, 5, 5, 59, 60] {
+                event(&mut desk, 0x04, true, after, &mut b.screen);
+                event(&mut desk, 0x04, false, 1, &mut b.screen);
+            }
+            assert!(line(&desk).ends_with("$ baa"), "{}", line(&desk));
+            assert!(read(&mut desk, "settings.conf").ends_with(b"bouncekeys=600\n"));
+        }
+
+        #[test]
+        fn a_notice_lights_the_edge_or_makes_a_sound() {
+            use wolfos_model::comfort::Alert;
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let lit = |desk: &Desk<'_>| SNAP_IDS.iter().all(|&id| desk.desktop.hidden(id) == Ok(false));
+            let mut now = 1000;
+            for (alert, heard, edge, sound) in [
+                (Alert::Line, true, false, false), (Alert::Flash, true, true, false), (Alert::Sound, true, false, true),
+                (Alert::Sound, false, true, false), (Alert::Both, true, true, true),
+            ] {
+                desk.change_setup(Setup { quiet: false, ease: Ease { alert, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+                desk.speaker.borrow_mut().heard = heard;
+                desk.tell_ticks(now);
+                desk.notify(b"news").unwrap();
+                assert_eq!((lit(&desk), desk.speaker.borrow().speaking()), (edge, sound), "{alert:?} {heard}");
+                // Not taken away by what is typed meanwhile.
+                press(&mut desk, SHIFT, &mut b.screen);
+                assert_eq!(lit(&desk), edge);
+                desk.after_processes(now + FLASH_TICKS, &mut b.screen).unwrap();
+                assert!(!lit(&desk));
+                desk.speaker.borrow_mut().stop();
+                // Not disturbed, but for what must not be missed.
+                desk.change_setup(Setup { quiet: true, ..desk.setup }).unwrap();
+                desk.notify(b"news").unwrap();
+                assert!(!lit(&desk) && !desk.speaker.borrow().speaking());
+                desk.warn(b"the disk failed").unwrap();
+                assert_eq!((lit(&desk), desk.speaker.borrow().speaking()), (edge, sound));
+                desk.speaker.borrow_mut().stop();
+                now += 2 * FLASH_TICKS;
+                desk.after_processes(now, &mut b.screen).unwrap();
+            }
         }
 
         fn panel_text(desk: &Desk<'_>) -> Vec<String> {
