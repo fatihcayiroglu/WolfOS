@@ -7,6 +7,8 @@
 - Yalnızca bu yedekte (sonraki PR'a girecek):
   - 0524 parola (Argon2id, X25519), kilit ekranı, mühürlü uyku görüntüsü; parolası olan masaüstü kilitli başlar
   - 0525 anahtarın bir parçası TPM'de (`vault set tpm`; tpm-crb ve tpm-tis, swtpm ile QEMU'da)
+  - 0529 `view`: döndürme, aynalama, kırpma, ışık, kopya kaydı (PNG/JPEG), klasör ve gösteri
+  - 0528 kurtarma anahtarı (`vault recovery`)
   - 0527 WolfCalc kipleri (bilimsel, programcı, birim, grafik)
   - 0526 çekirdek durunca son günlük bellekte kalır, `logs/last-stop.txt` olur; makine en çok iki kez kendi başlar
 - Sınamalar: ae0473f'te `make test` 0 hata, uyku sınamasının `tpm` ve `passphrase` parçaları; sonra `desktop-stop-smoke`
@@ -14,8 +16,8 @@
   Sonra e1000e/nvme/ahci/wolfaudio-desktop yapılarının derlenmesi düzeltildi; 13 yapı derleniyor. Kurulum, oturum, uyku,
   uyku görüntüsü ve protected sınamaları koşuyor; geçerse yeni PR (ADR-0524..0527) açılır.
 - `desktop` yığın çerçevesi 32040'tan 18472 bayta indi. normal, qemu-tpm-tis, qemu-tpm-crb 0 uyarı.
-- Boş: ADR 0528, sistem çağrısı 96.
-- Sırada: PR; sonra kullanıcı hesapları, ölçülü önyükleme (PCR), WolfPhotos/WolfMedia/WolfStore, donanım;
+- Boş: ADR 0530, sistem çağrısı 96.
+- Sırada: PR; sonra kullanıcı hesapları, ölçülü önyükleme (PCR), WolfMedia/WolfStore, donanım;
   WolfBridge'de PE32, D3DCompile, DirectSound/WASAPI, WolfDX hızı.
 
 ## Güncelleme 2026-12-29 (gece) — WolfDX ve SDL
