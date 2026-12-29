@@ -73,7 +73,9 @@ pub const SLOTS: usize = 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     points: u128,
-    edges: Edges,
+    /// The [`Edges`], as a number: no key is then made of other than zeros in
+    /// memory nobody wrote yet.
+    edges: u8,
     shape: (u8, u8, u8),
     size: (u16, u16),
 }
@@ -120,14 +122,15 @@ impl<'a> Glyphs<'a> {
         let points = pattern.rows.iter().fold(0u128, |bits, &row| bits << cols | u128::from(row & ((1u32 << cols) - 1) as u16));
         let key = Key {
             points,
-            edges: self.edges,
+            edges: self.edges as u8,
             shape: (pattern.cols, pattern.pitch.0, pattern.pitch.1),
             size: (width as u16, height as u16),
         };
+        let edges = self.edges;
         self.kept(key, |samples, mask| {
             smooth(pattern, width, height, &mut samples[..size]);
-            if key.edges != Edges::Grey {
-                return stripes(&samples[..size], width as usize, mask, key.edges);
+            if edges != Edges::Grey {
+                return stripes(&samples[..size], width as usize, mask, edges);
             }
             for (out, samples) in mask.iter_mut().zip(samples) {
                 *out = (samples.count_ones() * 255 / 16) as u8;
@@ -138,7 +141,7 @@ impl<'a> Glyphs<'a> {
     /// The mask of `key`, made if it is not there. Its size is at most
     /// [`SAMPLES`] pixels, and not none.
     fn kept(&mut self, key: Key, make: impl FnOnce(&mut [u16], &mut [u8])) -> Option<&[u8]> {
-        let size = usize::from(key.size.0) * usize::from(key.size.1) * parts(key.edges);
+        let size = usize::from(key.size.0) * usize::from(key.size.1) * if key.edges == Edges::Grey as u8 { 1 } else { 3 };
         let mut at = self.place(&key);
         if self.slots[at].is_none() {
             if self.used + size > self.pool.len() || self.count >= self.slots.len() * 3 / 4 {
@@ -159,7 +162,7 @@ impl<'a> Glyphs<'a> {
     /// Where a key is, or the free place it goes to.
     fn place(&self, key: &Key) -> usize {
         let folded = (key.points as u64) ^ (key.points >> 61) as u64
-            ^ u64::from(key.size.0) << 48 ^ u64::from(key.size.1) << 32 ^ u64::from(key.shape.0) << 56 ^ (key.edges as u64) << 44;
+            ^ u64::from(key.size.0) << 48 ^ u64::from(key.size.1) << 32 ^ u64::from(key.shape.0) << 56 ^ u64::from(key.edges) << 44;
         let mut at = (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize % self.slots.len();
         while self.slots[at].is_some_and(|slot| slot.key != *key) {
             at = (at + 1) % self.slots.len();
@@ -585,7 +588,7 @@ impl<'a, 'g> Painter<'a, 'g> {
         if crate::font::cells(3 * area.2, area.3) > cells.len() {
             edges = Edges::Grey;
         }
-        let key = Key { points: glyph_key(glyph, scale), edges, shape: (0xff, font.0, 0), size: (area.2 as u16, area.3 as u16) };
+        let key = Key { points: glyph_key(glyph, scale), edges: edges as u8, shape: (0xff, font.0, 0), size: (area.2 as u16, area.3 as u16) };
         let made = self.glyphs.kept(key, |_, mask| {
             mask.fill(0);
             let fit = Fit::new(font.1, glyph, scale);
