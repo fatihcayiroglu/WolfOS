@@ -1,5 +1,19 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-29 — masaüstü, görüntüleme ve erişilebilirlik paketi
+
+Kullanıcı isteği: sanal masaüstü, WolfFont, tasarım, çözünürlük/DPI, erişilebilirlik, WolfAudio ve ekran
+okuyucu maddelerinin hepsi bitmeden PR/P0 AÇMA. Sonunda tam sınama, PR, birleştirme, main CI ve dil
+başına satır raporu.
+
+Bitenler (host testleri geçti, `claude/vigilant-curie-djd7ef`): 0497 masaüstü ekleme/silme/adlandırma ve ekran
+başına masaüstü; 0498 pencere yerleşiminin geri gelmesi; 0499 bildirim paneli ve hızlı ayarlar; 0500 yavaş ve
+sıçrayan tuşlar, imleç rengi, renk filtreleri, bildirim uyarıları; 0501 hareket çerçevesi ve kapatma; 0502 başlatıcıda arama.
+0496'ya kadar tam QEMU listesi geçti. 0501'e kadar dört sürüm 0 uyarı, yığın 30680/32768.
+
+Kalan: pencere/simge tasarımı, WolfFont kalanları, yüksek çözünürlük ölçümü, QEMU testlerine yeni özellikler,
+paket kapanışı. Boş ADR: 0503. (Aşağıdaki notlar daha eskidir.)
+
 ## Güncelleme 2026-12-28 (3) — depolama paketi
 
 - PR #694 (`18e38e2`, ADR-0468..0472) P0'da. O bitene kadar yeni depolama commit'leri yalnızca bu yedekte; PR dalına GÖNDERME.
