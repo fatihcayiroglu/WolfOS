@@ -8,7 +8,7 @@
 //! the blocks of a draft are simply free.
 
 use super::{
-    BY_CHECK, Before, CHECK_BLOCKS, Disk, Error, MAX_RUNS, Step, VolumeOf, blocks_for, clear_records, crc32_update, directory_blocks,
+    BY_CHECK, Before, CHECK_BLOCKS, Disk, Error, MAX_RUNS, Step, VolumeOf, blocks_for, clear_records, crc32_update,
     overlaps, put_file, resolve, runs_of, seal,
 };
 use super::Entry;
@@ -114,7 +114,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     pub(super) fn hold_at(&mut self, id: u64, index: usize) -> Result<u64, Error> {
         let entry = self.entries.get(index);
         let mut hold = Hold { id, size: entry.size, file: Some((entry.crc, 0)), tag: entry.tag, ..Hold::EMPTY };
-        for (place, run) in hold.runs.iter_mut().zip(runs_of(&self.entries, index)) {
+        for (place, run) in hold.runs.iter_mut().zip(runs_of(&self.entries, index, self.block_size)) {
             *place = run;
         }
         if hold.blocks() != blocks_for(entry.size, self.block_size) {
@@ -268,7 +268,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             have += run;
         }
         // One entry more, and records for the pieces.
-        let directory = directory_blocks(&self.entries, self.block_size) + 1;
+        let directory = self.directory_margin();
         if self.allocate(directory, &[]).is_none() {
             self.trim(at, need);
             if self.allocate(directory, &[]).is_none() {

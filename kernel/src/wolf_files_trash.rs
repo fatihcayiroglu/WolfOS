@@ -306,7 +306,7 @@ impl Files<'_> {
         if self.dir != 0 && !self.volume.as_ref().is_some_and(|volume| volume.entries().any(|entry| entry.id() == Some(self.dir))) {
             (self.dir, self.selected, self.viewing) = (0, 0, None);
         }
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
     }
 
     fn step_erase(&mut self, path: &Held) -> Result<Step, Error> {

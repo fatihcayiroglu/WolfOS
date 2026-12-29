@@ -26,16 +26,25 @@ class Volume:
               "wolffs_writer", "--extern", "wolfos_model")
         build("scripts/wolffs_image_host.rs", self.host, "--extern", "wolffs")
 
-    def run(self, *words: str) -> None:
+    def run(self, *words: str) -> str:
         done = subprocess.run([str(self.host), str(self.image), *words], capture_output=True, text=True)
         if done.returncode:
             raise ValueError(f"{' '.join(words)} on the volume: {done.stderr.strip()}")
+        return done.stdout
 
     def format(self) -> None:
         self.run("format")
 
     def mkdir(self, path: str) -> None:
         self.run("mkdir", path)
+
+    def many(self, folder: str, count: int) -> None:
+        """So many files in `folder`, `file00000` and on, each holding its name."""
+        self.run("many", folder, str(count))
+
+    def check(self) -> int:
+        """Every file is read; how many entries there are."""
+        return int(self.run("check"))
 
     def put(self, path: str, contents: bytes) -> None:
         file = self.work / "put"
