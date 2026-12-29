@@ -49,8 +49,9 @@ pub fn paint_icons(painter: &mut Painter<'_, '_>, menu: &Menu, (colour, inverse)
     painter.fill(0, 9, wide, 1, accent);
     if menu.typed == 0 {
         Icon::Wolf.paint(painter, 6, 0, accent);
-        if menu.selected != MACHINE {
-            painter.fill(0, (1 + MACHINE as i32) * 10, wide, 1, line);
+        // Below the letters of the row above, unless that one is lit.
+        if menu.selected + 1 != MACHINE {
+            painter.fill(0, (1 + MACHINE as i32) * 10 - 1, wide, 1, line);
         }
     }
     let (entries, count) = menu.shown();

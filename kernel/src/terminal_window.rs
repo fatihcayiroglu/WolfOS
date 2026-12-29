@@ -2579,6 +2579,14 @@ pub mod desk {
             self.now = now;
         }
 
+        /// The tick by which something is to go on though no key is pressed: a
+        /// key held long enough, an outline on its way, a light to go out.
+        pub fn wakes(&self) -> Option<u64> {
+            let held = self.helper.patience.until(self.setup.ease.slow).map(|at| at.div_ceil(TICK_MS));
+            let moves = self.helper.glide.map(|_| self.now + 1);
+            [held, moves, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
+        }
+
         /// The size being tried, for the status bar.
         pub fn trying(&self) -> Option<(usize, (u32, u32))> {
             let screen = self.trying.as_ref()?.trial.screen;
@@ -11402,7 +11410,9 @@ pub mod desk {
             assert_eq!(path(&mut desk, &mut b.screen), [], "nothing moved");
             let before = b.screen.clone();
             let window = desk.window(TERMINAL_ID + FRAME).unwrap();
+            assert_eq!(desk.wakes(), None);
             taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(desk.wakes(), Some(desk.now + 1));
             let down = path(&mut desk, &mut b.screen);
             assert!(down.len() as u64 == wolfos_model::motion::TICKS - 1 && down[0].1 > window.1 && down.last().unwrap().3 < 60, "{down:?}");
             taskbar_button(&mut desk, 0, &mut b.screen);
@@ -11452,9 +11462,16 @@ pub mod desk {
                 desk.key(usage, down, facts, screen).unwrap();
             };
             desk.change_setup(Setup { ease: Ease { slow: 300, ..Ease::PLAIN }, ..desk.setup }).unwrap();
-            // Too short, and long enough.
+            // Too short, and long enough. The desk asks to be woken when the
+            // key counts, though nothing else happens, and only then.
+            while desk.wakes().is_some() {
+                desk.tell_ticks(desk.now + 1);
+                desk.step_motion(desk.now, &mut b.screen).unwrap();
+            }
             event(&mut desk, 0x04, true, 0, &mut b.screen);
+            assert_eq!(desk.wakes(), Some(desk.now + 30));
             event(&mut desk, 0x04, false, 29, &mut b.screen);
+            assert_eq!(desk.wakes(), None);
             event(&mut desk, 0x05, true, 1, &mut b.screen);
             event(&mut desk, 0x05, false, 30, &mut b.screen);
             assert!(line(&desk).ends_with("$ b"), "{}", line(&desk));

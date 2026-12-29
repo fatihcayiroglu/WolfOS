@@ -219,9 +219,15 @@ impl Patience {
         Some((usage, true))
     }
 
+    /// When the key held now will have been held for long enough.
+    pub fn until(&self, slow: u16) -> Option<u64> {
+        self.waiting.map(|(_, since)| since + u64::from(slow))
+    }
+
     /// The key that has been held for long enough by now.
     pub fn due(&mut self, slow: u16, now: u64) -> Option<Event> {
-        let (usage, _) = self.waiting.filter(|&(_, since)| now >= since + u64::from(slow))?;
+        self.until(slow).filter(|&until| now >= until)?;
+        let (usage, _) = self.waiting?;
         let (word, bit) = Self::place(usage);
         self.waiting = None;
         self.down[word] |= bit;

@@ -21,12 +21,18 @@ a press would reach before it was made.
   colour, and another line parts the applications from restart and power off.
 - `taskbar::accent` is the one accent for all three themes.
 
+- A desktop with nothing to run was woken once a second only, so with slow keys
+  a key counted after up to a second and the outline of ADR-0501 hardly moved.
+  `Desk::wakes` now says by which tick there is something to do.
+
 ## Evidence
 
 - Host tests in every theme: the title keeps its letters beside the sign, a
   narrow bar leaves the sign out, only the button meant changes, its contrast
   is at least 45 of 100 (70 in high contrast), and the lit button goes out
   when the pointer leaves.
+- `scripts/qemu_desktop_comfort_smoke.py` checks ADR-0497 to ADR-0504 on the
+  normal ISO, with a second start from the same disk. It found the late keys.
 
 ## Limits
 

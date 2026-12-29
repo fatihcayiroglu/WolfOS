@@ -1540,9 +1540,10 @@ fn usb_points() -> bool {
 /// The next byte from either port, sleeping until an IRQ brings one: the
 /// queues are checked with interrupts off, then `sti; hlt` together. Audio
 /// goes on meanwhile: the clock wakes this loop 100 times a second.
-/// What was painted is shown at the display's next refresh.
-fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>, mut refresh: impl FnMut()) -> Input {
-    let idle_until = user_app::ticks() + u64::from(user_app::TICK_HZ);
+/// What was painted is shown at the display's next refresh. By `wakes` the
+/// desk has something to do of its own.
+fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>, wakes: Option<u64>, mut refresh: impl FnMut()) -> Input {
+    let idle_until = (user_app::ticks() + u64::from(user_app::TICK_HZ)).min(wakes.unwrap_or(u64::MAX));
     loop {
         services.borrow_mut().poll();
         crate::desktop_disk::carry_on();
@@ -2160,7 +2161,7 @@ fn desktop(
     while crate::device_watch::heard().is_some() {}
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     loop {
-        let input = next(&mut keyboard, &mut pointer, &services, || shown.present(&desk));
+        let input = next(&mut keyboard, &mut pointer, &services, desk.wakes(), || shown.present(&desk));
         // Two presses are one double click only if they are close in time.
         desk.tell_ticks(user_app::ticks());
         match input {
