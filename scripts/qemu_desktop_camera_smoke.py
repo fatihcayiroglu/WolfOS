@@ -49,6 +49,22 @@ def shown(screen: bytes, size: tuple[int, int], known: dict[int, bytes]) -> int 
     return None
 
 
+def settled(capture, size: tuple[int, int], known: dict[int, bytes]) -> int | None:
+    """What `shown` finds. QEMU captures without waiting for the guest, so a
+    capture may fall into a picture being painted: such a one has changed in
+    the next. One that stays as it was, or comes again and again, is an error."""
+    before = ""
+    for _ in range(5):
+        try:
+            return shown(capture(), size, known)
+        except ValueError as torn:
+            if str(torn) == before:
+                raise
+            before = str(torn)
+        time.sleep(0.05)
+    raise ValueError(before)
+
+
 def bottom_row(image: bytes, width: int) -> bytes:
     """What a BMP begins with after its header."""
     row = image[-width * 3:]
@@ -82,10 +98,9 @@ def proof(iso: Path) -> None:
             while len(numbers) < count:
                 if time.monotonic() > until:
                     raise TimeoutError(f"only {numbers} were shown")
-                now = screen()
-                if shown(now, (320, 240), broken) is not None:
+                if settled(screen, (320, 240), broken) is not None:
                     raise ValueError("a broken picture was shown")
-                number = shown(now, (320, 240), small)
+                number = settled(screen, (320, 240), small)
                 if number is not None and number not in numbers:
                     numbers.append(number)
             return numbers

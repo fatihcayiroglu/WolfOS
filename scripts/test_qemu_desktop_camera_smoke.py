@@ -1,7 +1,7 @@
 import struct
 import unittest
 
-from qemu_desktop_camera_smoke import bottom_row, shown
+from qemu_desktop_camera_smoke import bottom_row, settled, shown
 from usbredir_camera_device import HEADER, SETTINGS, SIZES, Webcam, configuration, payload, picture, rgb
 
 
@@ -57,6 +57,14 @@ class Camera(unittest.TestCase):
         screen[(2 * width + 3) * 3] ^= 1
         with self.assertRaises(ValueError):
             shown(head + screen, (16, 2), {1: image})
+        # Caught while it is painted, the next capture shows it whole; one that
+        # stays torn is an error, and so is one that is torn every time.
+        torn, fine = head + bytes(screen), bytearray(screen)
+        fine[(2 * width + 3) * 3] ^= 1
+        captures = [torn, head + fine]
+        self.assertEqual(settled(lambda: captures.pop(0), (16, 2), {1: image}), 1)
+        with self.assertRaises(ValueError):
+            settled(lambda: torn, (16, 2), {1: image})
         self.assertEqual(bottom_row(bytes([1, 2, 3, 4, 5, 6]), 1), bytes([6, 5, 4]))
 
 
