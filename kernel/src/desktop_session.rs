@@ -742,7 +742,16 @@ impl Processes for KernelProcs<'_, '_> {
                 line(format_args!("  CPU {cpu:<2}    {mhz} MHz"));
             }
         }
+        if let Some(used) = crate::energy::milliwatts() {
+            line(format_args!("Processors  {}", crate::desktop_shell::Watts(used)));
+        }
         line(format_args!("Idle        {}", if told.deep { "deep sleep" } else { "halted" }));
+    }
+    fn watts(&mut self) -> Option<u32> {
+        crate::energy::milliwatts()
+    }
+    fn joules(&mut self, pid: u64) -> Option<u64> {
+        crate::energy::of(pid)
     }
     fn sensors(&mut self) -> wolfos_model::power_sensors::Readings {
         crate::acpi_sensors::readings()
@@ -1610,6 +1619,7 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
     if *last != seconds() {
         *last = seconds();
         crate::cpu_speed::step(policy.ceiling(), profile);
+        crate::energy::step();
     }
     let step = policy.step(seconds(), profile, lid, &crate::acpi_sensors::readings(), busy);
     if let Some(light) = step.light {
@@ -2114,6 +2124,7 @@ fn doze<'d>(
     shown.arrow = *pointer || desk.pointer_by_keys() || usb_points();
     crate::acpi_sensors::woken();
     crate::cpu_speed::start();
+    crate::energy::start();
     set_clock(boot);
     *look = user_app::ticks() + CLOCK_TICKS;
     let lit = shown.wake(desk);
@@ -2579,6 +2590,7 @@ fn desktop(
     #[cfg(protected_desktop)]
     while crate::device_watch::heard().is_some() {}
     crate::cpu_speed::start();
+    crate::energy::start();
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     light_panel(&mut desk, power_policy::Light::On);
     loop {

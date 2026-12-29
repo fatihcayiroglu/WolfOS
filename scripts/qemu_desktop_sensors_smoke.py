@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """QEMU acceptance for the machine's sensors (ADR-0478) and for what WolfOS
-does by them (ADR-0487, ADR-0498).
+does by them (ADR-0487, ADR-0498, ADR-0499).
 
 QEMU has no battery, so it is given a laptop's table, scripts/acpi/laptop.asl,
 whose programs read what this test puts at the I/O ports of QEMU's
@@ -174,6 +174,10 @@ def shining(iso, folder):
         guest.wait(READY, seconds=240)
         guest.wait(r"WOLFOS_PANEL_LIGHT levels=8 lowest=5 highest=100 now=Some\(80\)")
         put(guest, 57, 0, 41, 23)
+        # The host has the processors' meter; the battery has its own.
+        guest.wait("WOLFOS_ENERGY meter=0")
+        guest.type("energy")
+        guest.wait("WOLFOS_DESKTOP_COMMAND name=energy")
         for command, percent in (("brightness 55", 60), ("brightness up", 80), ("brightness down", 60), ("brightness auto", 80), ("brightness 40", 40)):
             start = guest.mark()
             guest.type(command)

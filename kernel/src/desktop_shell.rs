@@ -56,7 +56,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
-    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -550,6 +550,47 @@ fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut R
     reply.line(format_args!("lid closed: {}", setup.lid.name()));
 }
 
+/// Milliwatts, shown in watts.
+pub struct Watts(pub u32);
+
+impl core::fmt::Display for Watts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{} W", self.0 / 1000, self.0 % 1000 / 100)
+    }
+}
+
+/// `energy`: what the machine uses, and which programs (ADR-0499).
+#[inline(never)]
+fn energy_command(procs: &mut dyn Processes, reply: &mut Reply) {
+    /// Those that used the most; the reply has no room for all.
+    const SHOWN: usize = 8;
+    reply.ran = Some("energy");
+    if let Some(drawn) = procs.sensors().drawn() {
+        reply.line(format_args!("the machine, from its battery: {}", Watts(drawn)));
+    }
+    let measured = procs.watts();
+    match measured {
+        Some(used) => reply.line(format_args!("the processors: {}", Watts(used))),
+        None => reply.line(format_args!("the processors: not measured on this machine")),
+    }
+    let mut most: [Option<ProcInfo>; SHOWN] = [None; SHOWN];
+    procs.each(&mut |info| {
+        let place = most.iter().position(|other| other.is_none_or(|other| other.ticks < info.ticks));
+        if let Some(place) = place {
+            most[place..].rotate_right(1);
+            most[place] = Some(*info);
+        }
+    });
+    for info in most.iter().flatten() {
+        // The clock ticks a hundred times a second.
+        let (seconds, tenths) = (info.ticks / 100, info.ticks % 100 / 10);
+        match procs.joules(info.pid) {
+            Some(used) => reply.line(format_args!("{:>5} {:<12} {seconds}.{tenths} s, about {}.{} J", info.pid, info.name.as_str(), used / 1000, used % 1000 / 100)),
+            None => reply.line(format_args!("{:>5} {:<12} {seconds}.{tenths} s", info.pid, info.name.as_str())),
+        }
+    }
+}
+
 /// `brightness`: how bright a laptop's own screen is (ADR-0498);
 /// `brightness 60` has it so, and `brightness auto` as it was found.
 #[inline(never)]
@@ -958,6 +999,14 @@ pub trait Processes {
     /// How the processors' speed is set, and what it is (ADR-0488), a line
     /// each and in at most 33 columns.
     fn speeds(&mut self, _line: &mut dyn FnMut(core::fmt::Arguments<'_>)) {}
+    /// What the processors use, in mW, and what about went to a program since
+    /// it began, in mJ (ADR-0499). None where nothing measures it.
+    fn watts(&mut self) -> Option<u32> {
+        None
+    }
+    fn joules(&mut self, _pid: u64) -> Option<u64> {
+        None
+    }
     /// What the machine says of its power and temperature (ADR-0478).
     fn sensors(&mut self) -> Readings {
         Readings::default()
@@ -3322,6 +3371,9 @@ impl Shell {
                     Some(why) => reply.line(format_args!("this machine does not hibernate: {}", Spaced(why))),
                 };
             }
+            if &copy[..n] == b"energy" {
+                return energy_command(procs, reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"brightness")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
@@ -3403,7 +3455,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format,\r\n    disk install|update|rollback|trust\r\n  sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -4816,6 +4868,36 @@ mod tests {
         assert!(run("help", &mut procs).contains("sound [PID 0-100|mute|unmute]\r\n"));
         assert!(run("help", &mut procs).contains("Ctrl-L clears\r\n"));
         assert!(run("sounds", &mut procs).contains("sounds"));
+    }
+
+    #[test]
+    fn energy_tells_who_used_the_most_and_never_makes_a_number_up() {
+        struct Meter(Vec<ProcInfo>, bool);
+        impl Processes for Meter {
+            fn sensors(&mut self) -> Readings {
+                let battery = wolfos_model::power_sensors::Battery { flow: Flow::Discharging, rate: Some(10_450), remaining: Some(1), ..Default::default() };
+                Readings { batteries: [self.1.then_some(battery), None], ..Readings::default() }
+            }
+            fn watts(&mut self) -> Option<u32> { self.1.then_some(12_340) }
+            fn joules(&mut self, pid: u64) -> Option<u64> { self.1.then_some(pid * 1500) }
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+            fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> { Err("no") }
+            fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) { self.0.iter().for_each(each) }
+        }
+        let info = |pid, ticks| ProcInfo { pid, name: ProcName::new("spin"), state: ProcState::Ready, ticks, syscalls: 0, frames: 0, priority: Priority::Normal, cpu: 0, affinity: 1, migrations: 0 };
+        let programs: Vec<ProcInfo> = (1..=10).map(|pid| info(pid, pid * 37)).collect();
+        let ask = |measured| {
+            let mut procs = Meter(programs.clone(), measured);
+            text(&Shell::new().input_with(b"energy\r", facts, &mut NoVolume, &mut procs)).to_string()
+        };
+        let said = ask(true);
+        assert!(said.contains("the machine, from its battery: 10.4 W\r\nthe processors: 12.3 W\r\n   10 "), "{said}");
+        assert!(said.contains(" 3.7 s, about 15.0 J\r\n    9 ") && said.lines().count() == 12, "{said}");
+        let said = ask(false);
+        assert!(said.contains("the processors: not measured on this machine\r\n") && !said.contains(" W") && !said.contains(" J"), "{said}");
     }
 
     #[test]

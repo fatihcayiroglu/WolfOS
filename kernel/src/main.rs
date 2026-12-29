@@ -1127,6 +1127,8 @@ mod acpi_sensors;
 #[cfg(wolfos_desktop)]
 mod cpu_speed;
 #[cfg(wolfos_desktop)]
+mod energy;
+#[cfg(wolfos_desktop)]
 mod idle_clock;
 #[cfg(any(wolfos_desktop, feature = "exception-smoke"))]
 mod msr;

@@ -14,7 +14,7 @@ use wolfos_model::power_policy::Profile;
 use crate::ap_desktop::{self, CPUS};
 use crate::{msr, serial};
 
-struct Own;
+pub(crate) struct Own;
 
 impl Registers for Own {
     fn read(&mut self, register: u32) -> Option<u64> {
@@ -39,7 +39,7 @@ static POSTS: [Post; CPUS] = [const { Post { wish: AtomicU32::new(0), ran: Atomi
 /// The hint for MWAIT, 0 for HLT.
 static HINT: AtomicU32 = AtomicU32::new(0);
 
-fn leaves() -> Leaves {
+pub(crate) fn leaves() -> Leaves {
     let first = __cpuid(0);
     let last = __cpuid(0x8000_0000).eax;
     let mut vendor = [0; 12];

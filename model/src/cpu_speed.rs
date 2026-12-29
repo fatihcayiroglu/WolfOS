@@ -33,6 +33,19 @@ impl Leaves {
         let base = self.leaf1[0] >> 8 & 15;
         if base == 15 { base + (self.leaf1[0] >> 20 & 0xff) } else { base }
     }
+    /// Whether the package counts its energy as AMD's do (true) or Intel's.
+    pub(crate) fn energy_registers(&self) -> Option<bool> {
+        const COUNTS: u32 = 1 << 14;
+        // Small ones whose unit is another.
+        const ATOMS: [u32; 6] = [0x37, 0x4a, 0x4c, 0x4d, 0x5a, 0x5d];
+        if self.hypervisor() {
+            None
+        } else if self.intel() && self.family() == 6 && (self.model() >= 0x3a || matches!(self.model(), 0x2a | 0x2d)) && !ATOMS.contains(&self.model()) {
+            Some(false)
+        } else {
+            (self.amd() && self.family() >= 0x17 && self.power & COUNTS != 0).then_some(true)
+        }
+    }
     fn model(&self) -> u32 {
         (self.leaf1[0] >> 4 & 15) | (self.leaf1[0] >> 12 & 0xf0)
     }
