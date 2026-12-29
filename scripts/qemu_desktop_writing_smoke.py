@@ -121,6 +121,18 @@ def run(iso, work):
             guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
         print("PASS: Shift let go before the next key wrote Ab, the desktop turned black, and the pointer twice as large")
 
+        # The light theme and back (ADR-0496).
+        for name, want in (("light", "b9cbe0"), ("dark", "1b2433")):
+            start = guest.mark()
+            command(guest, f"access theme {name}")
+            guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
+            time.sleep(0.5)
+            width, height, pixels = guest.capture("one")
+            at = 3 * (width * (height - 40) + 40)
+            if pixels[at:at + 3].hex() != want:
+                raise ValueError(f"the desktop is {pixels[at:at + 3].hex()} in the {name} theme")
+        print("PASS: the light theme was light, and the dark one as before")
+
         command(guest, "edit text")
         for code, typed, _ in NAMES:
             # The editor has the focus: the layout is chosen in the terminal.

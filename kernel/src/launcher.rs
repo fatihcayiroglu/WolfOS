@@ -35,8 +35,9 @@ pub const COLS: usize = 22;
 const INDENT: usize = 5;
 
 /// Draw the entries' signs over the menu's text, in the window and at the
-/// zoom that was painted with; `chosen` is the entry in inverse video.
-pub fn paint_icons(painter: &mut Painter<'_, '_>, chosen: usize) {
+/// zoom that was painted with; `chosen` is the entry in inverse video, whose
+/// colour comes second.
+pub fn paint_icons(painter: &mut Painter<'_, '_>, chosen: usize, (colour, inverse): (u32, u32)) {
     for (index, (_, entry)) in ENTRIES.iter().enumerate() {
         let icon = match entry {
             Entry::App(0) => Icon::Terminal,
@@ -48,7 +49,7 @@ pub fn paint_icons(painter: &mut Painter<'_, '_>, chosen: usize) {
             Entry::Restart => Icon::Restart,
             Entry::PowerOff => Icon::Power,
         };
-        icon.paint(painter, 3 * 6, (1 + index as i32) * 10 + 1, if index == chosen { 0xff00_0000 } else { 0xffaa_aaaa });
+        icon.paint(painter, 3 * 6, (1 + index as i32) * 10 + 1, if index == chosen { inverse } else { colour });
     }
 }
 

@@ -12,6 +12,7 @@ use crate::window_frame;
 use window_frame::text;
 use wolfos_model::icons::Icon;
 use wolfos_model::paint::Painter;
+use wolfos_model::theme::Theme;
 
 /// Height of the bar.
 pub const HEIGHT: u32 = 20;
@@ -28,9 +29,11 @@ const TEXT_Y: u32 = BUTTON_Y + (BUTTON_H - 9) / 2;
 const LABEL: usize = ((BUTTON_W - TEXT_DX - 4) / 6) as usize;
 
 pub const BAR: u32 = 0xff10_141c;
+const LIGHT_BAR: u32 = 0xffe9_edf2;
 const TOP_EDGE: u32 = 0xff3a_3f4a;
 /// The line under what is open, and around what the keyboard is on.
 const ACCENT: u32 = 0xff7f_b2f0;
+const LIGHT_ACCENT: u32 = 0xff1b_4f8c;
 const ICON_Y: i32 = (BUTTON_Y + (BUTTON_H - Icon::SIDE) / 2) as i32;
 
 /// Where an application stands, as its button shows it.
@@ -56,7 +59,7 @@ pub type Button<'a> = (&'a [u8], State, Icon);
 pub struct Look {
     /// The launcher is open.
     pub open: bool,
-    pub contrast: bool,
+    pub theme: Theme,
     /// The button the keyboard is on, the Wolf button after the last.
     pub chosen: Option<usize>,
 }
@@ -76,6 +79,25 @@ const fn colours(state: State) -> Colours {
     }
 }
 
+/// The same on light ground (ADR-0496).
+const fn light(state: State) -> Colours {
+    let (button, text) = match state {
+        State::Closed => (LIGHT_BAR, 0xff5a_6270),
+        State::Minimized | State::Away => (0xffdd_e2e9, 0xff4a_525e),
+        State::Open => (0xffcb_d3de, 0xff1d_222a),
+        State::Focused => (0xff2f_6db5, 0xffff_ffff),
+    };
+    Colours { button, text }
+}
+
+const fn colours_of(state: State, theme: Theme) -> Colours {
+    match theme {
+        Theme::Dark => colours(state),
+        Theme::Light => light(state),
+        Theme::Strong => strong(state),
+    }
+}
+
 /// The same in high contrast (ADR-0458): what is shown is also told by an
 /// outline, and the focused one by being the only light one.
 const fn strong(state: State) -> Colours {
@@ -88,8 +110,12 @@ const fn strong(state: State) -> Colours {
 }
 
 /// The bars' ground and the line along them.
-pub const fn ground(contrast: bool) -> (u32, u32) {
-    if contrast { (0xff00_0000, 0xffff_ffff) } else { (BAR, TOP_EDGE) }
+pub const fn ground(theme: Theme) -> (u32, u32) {
+    match theme {
+        Theme::Dark => (BAR, TOP_EDGE),
+        Theme::Light => (LIGHT_BAR, 0xffb4_bcc8),
+        Theme::Strong => (0xff00_0000, 0xffff_ffff),
+    }
 }
 
 /// The button colour a state is drawn with, for tests and screen checks.
@@ -143,12 +169,14 @@ pub const fn span(index: usize, count: usize, width: u32) -> (u32, u32) {
 /// button per application, and the Wolf button, lit while the launcher
 /// is open. None, with nothing drawn, if the buttons don't fit. A minimised application's label is shown in
 /// brackets, a closed one's button as an outline.
-pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], Look { open, contrast, chosen }: Look) -> Option<()> {
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], Look { open, theme, chosen }: Look) -> Option<()> {
     if buttons.len() > capacity(width) {
         return None;
     }
-    let (bar, line) = ground(contrast);
-    let colours = if contrast { strong } else { colours };
+    let (bar, line) = ground(theme);
+    let contrast = theme == Theme::Strong;
+    let colours = |state| colours_of(state, theme);
+    let accent = if theme == Theme::Light { LIGHT_ACCENT } else { ACCENT };
     painter.fill(0, 0, width, HEIGHT, bar);
     painter.fill(0, 0, width, 1, line);
     for (index, &(label, state, icon)) in buttons.iter().enumerate() {
@@ -162,7 +190,7 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], 
         // A line under what runs; the focused one's is whole.
         if !contrast && matches!(state, State::Open | State::Focused) {
             let inset = if state == State::Open { 40 } else { 0 };
-            painter.fill(x + inset, (BUTTON_Y + BUTTON_H) as i32 - 1, BUTTON_W - 2 * inset as u32, 1, ACCENT);
+            painter.fill(x + inset, (BUTTON_Y + BUTTON_H) as i32 - 1, BUTTON_W - 2 * inset as u32, 1, accent);
         }
         icon.paint(painter, x + ICON_DX as i32, ICON_Y, c.text);
         let (x, y) = (x + TEXT_DX as i32, TEXT_Y as i32);
@@ -186,7 +214,7 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], 
     if let Some(chosen) = chosen {
         // Around the button, in the bar's own margin.
         let (x, wide) = span(chosen, buttons.len(), width);
-        let ring = if contrast { 0xffff_ff00 } else { ACCENT };
+        let ring = if contrast { 0xffff_ff00 } else { accent };
         painter.outline(x as i32 - 2, BUTTON_Y as i32 - 2, wide + 4, BUTTON_H + 4, ring);
         painter.outline(x as i32 - 1, BUTTON_Y as i32 - 1, wide + 2, BUTTON_H + 2, ring);
     }
@@ -194,8 +222,8 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], 
 }
 
 /// Draw the status bar's ground, `width` x `height`: the taskbar's mirrored.
-pub fn paint_status(painter: &mut Painter<'_, '_>, width: u32, height: u32, contrast: bool) {
-    let (bar, line) = ground(contrast);
+pub fn paint_status(painter: &mut Painter<'_, '_>, width: u32, height: u32, theme: Theme) {
+    let (bar, line) = ground(theme);
     painter.fill(0, 0, width, height, bar);
     painter.fill(0, height as i32 - 1, width, 1, line);
 }
@@ -317,7 +345,7 @@ mod tests {
         use wolfos_model::ease::contrast;
         let look = |state| {
             let mut p = vec![0u32; (W * HEIGHT) as usize];
-            window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &[(b"Term", state, Icon::Terminal)], Look { contrast: true, ..Look::default() })).unwrap();
+            window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &[(b"Term", state, Icon::Terminal)], Look { theme: Theme::Strong, ..Look::default() })).unwrap();
             let (x, y) = (button_x(0), BUTTON_Y);
             (at(&p, x, y), at(&p, x + 1, y + 1))
         };
@@ -331,11 +359,11 @@ mod tests {
 
     #[test]
     fn the_button_the_keyboard_is_on_has_a_ring_of_its_own() {
-        for contrast in [false, true] {
+        for theme in Theme::ALL {
             let draw = |chosen| {
                 let mut p = vec![0u32; (W * HEIGHT) as usize];
                 let buttons: [Button<'_>; 2] = [(b"A", State::Focused, Icon::Files), (b"B", State::Closed, Icon::Editor)];
-                window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &buttons, Look { contrast, chosen, ..Look::default() })).unwrap();
+                window_frame::picture(&mut p, W, HEIGHT, W, |p| paint(p, W, &buttons, Look { theme, chosen, ..Look::default() })).unwrap();
                 p
             };
             let plain = draw(None);
@@ -354,7 +382,10 @@ mod tests {
     fn names_can_be_read() {
         use wolfos_model::ease::contrast;
         for state in [State::Closed, State::Minimized, State::Open, State::Focused] {
-            assert!(contrast(colours(state).text, colours(state).button) >= 45, "{state:?}");
+            for theme in Theme::ALL {
+                let c = colours_of(state, theme);
+                assert!(contrast(c.text, c.button) >= 45, "{state:?} {theme:?}");
+            }
         }
     }
 

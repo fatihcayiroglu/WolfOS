@@ -51,7 +51,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
@@ -556,6 +556,11 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         _ => None,
     };
     let changed = match word {
+        b"theme" => match rest {
+            b"light" => Some(ease.light = true),
+            b"dark" => Some(ease.light = false),
+            _ => None,
+        },
         b"contrast" => switch().map(|on| ease.contrast = on),
         b"sticky" => switch().map(|on| ease.sticky = on),
         b"reader" => switch().map(|on| ease.reader = on),
@@ -574,7 +579,8 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         reply.action = Action::Setup(Setup { ease, ..facts.setup });
     }
     let on = |on: bool| if on { &b"on"[..] } else { b"off" };
-    reply.put(b"high contrast ");
+    reply.put(if ease.light { b"light" } else { b"dark" });
+    reply.put(b" theme, high contrast ");
     reply.put(on(ease.contrast));
     reply.put(b", sticky keys ");
     reply.put(on(ease.sticky));
@@ -600,7 +606,7 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     }
     reply.put(b"\r\n");
     if changed.is_none() {
-        reply.put(b"access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
+        reply.put(b"access theme light|dark, access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
     }
 }
 
