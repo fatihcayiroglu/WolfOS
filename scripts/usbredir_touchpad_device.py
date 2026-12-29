@@ -7,6 +7,9 @@ report, and then a pad of 100 by 60 millimetres that tells of up to five
 fingers, two in a report, so that three take two reports. It carries the
 256-byte certificate report that such pads have, and shares its mode's report
 with the switches that its host has to leave on.
+
+As a `Screen` it is a touch screen of the same size, which tells of fingers
+in the same way and has no button.
 """
 import struct
 import threading
@@ -59,7 +62,7 @@ def reports(fingers, pressed, scan):
         for ident, x, y in (fingers[at:at + SLOTS] + [(None, 0, 0)] * SLOTS)[:SLOTS]:
             there = ident is not None and x is not None
             flags = 0 if ident is None else ident << 2 | 1 | there << 1
-            body += struct.pack("<BHH", flags, *((x * 4, y * 20 // 3) if there else (0, 0)))
+            body += struct.pack("<BHH", flags, *((int(x * 4), int(y * 20 / 3)) if there else (0, 0)))
         count = len(fingers) if at == 0 else 0
         out.append(bytes([PAD]) + body + struct.pack("<HB", scan & 0xffff, count | pressed << 7))
     return out
@@ -70,6 +73,8 @@ class Pad(Device):
     SPEED = SPEED_FULL
     IDENTITY = (VENDOR, PRODUCT, 0x100)
     INTERFACES = ((0, 3, 0, 0),)
+    REPORT = REPORT
+    FINGERS = 3  # the Input Mode in which it tells of them
 
     def __init__(self, listener, refuses=False):
         # Whether it will not be told to be more than a mouse.
@@ -92,7 +97,7 @@ class Pad(Device):
         if (kind, request) == (0x80, 6):
             return {1: DEVICE, 2: CONFIGURATION}.get(value >> 8)
         if (kind, request, value) == (0x81, 6, 0x2200):
-            return REPORT
+            return self.REPORT
         if (kind, request, value) == (0x21, 9, 0x300 | MODE):
             self.modes.append(bytes(data))
             if self.refuses or len(data) != 3 or data[0] != MODE:
@@ -125,7 +130,7 @@ class Pad(Device):
 
     def frame(self, places, pressed=False):
         """Fingers at these places, in tenths of a millimetre."""
-        if self.mode != 3:
+        if self.mode != self.FINGERS:
             raise ValueError(f"the pad is in mode {self.mode}")
         lifted = [(ident, None, None) for ident in sorted(self.down) if ident >= len(places)]
         self.down = set(range(len(places)))
@@ -150,3 +155,16 @@ class Pad(Device):
     def stroke(self, start, by, steps=30):
         self.go(start, by, steps)
         self.lift()
+
+
+class Screen(Pad):
+    NAME = b"WolfOS touch screen"
+    # Digitizer: Touch Screen in the place of Touch Pad.
+    REPORT = REPORT.replace(bytes([0x05, 0x0d, 0x09, 0x05]), bytes([0x05, 0x0d, 0x09, 0x04]))
+    FINGERS = 2
+    WIDE, HIGH = 1000, 600
+
+    def place(self, x, y, width, height):
+        """The middle of a pixel of a picture this large that fills it, as a
+        finger's place; it need not be a whole one."""
+        return (x + 0.5) * self.WIDE / width, (y + 0.5) * self.HIGH / height

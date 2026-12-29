@@ -125,7 +125,7 @@ pub const VTD_INV_DESC_IEC: u64 = 0x4;
 pub const VTD_INV_DESC_WAIT: u64 = 0x5;
 /// IEC descriptor granularity: set = index-selective, clear = global
 /// (`vtd_iec_notify_all(s, !inv_desc->iec.granularity, ...)`).
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub const VTD_INV_DESC_IEC_INDEXED: u64 = 1 << 4;
 /// Wait descriptor Status Write (`VTD_INV_DESC_WAIT_SW`). QEMU 8.2.2
 /// asserts that SW and IF are never both set, so WolfOS sets SW only.
@@ -185,7 +185,7 @@ pub enum VtdIrEncodingError {
     /// Table or queue size not representable.
     InvalidSize,
     /// Vector below 0x20 (exceptions) or 0xff (spurious).
-    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
     InvalidVector,
     /// Index beyond the table, or a GCMD request mixing bit kinds.
     InvalidField,
@@ -245,7 +245,7 @@ pub const fn vtd_irta_entries(size_field: u8) -> u64 {
 
 /// Delivery of a remapped interrupt. Only the modes WolfOS uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub enum VtdIrDelivery {
     /// Fixed delivery to one physical xAPIC ID, edge triggered.
     FixedPhysicalEdge { apic_id: u8 },
@@ -253,27 +253,27 @@ pub enum VtdIrDelivery {
 
 /// Source-ID verification for an IRTE (`VTD_SVT_*`, `VTD_SQ_*`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub enum VtdIrSourceCheck {
     /// SVT=1, SQ=0: the requester ID must match all 16 bits.
     Exact { requester_id: u16 },
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 const IRTE_PRESENT: u64 = 1 << 0;
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 const IRTE_VECTOR_SHIFT: u32 = 16;
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 const IRTE_DEST_SHIFT: u32 = 32;
 /// xAPIC destination sits in bits 15:8 of the 32-bit Destination ID
 /// field when EIME is clear (`VTD_IR_APIC_DEST_MASK` 0xff00).
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 const IRTE_XAPIC_DEST_SHIFT: u32 = IRTE_DEST_SHIFT + 8;
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 const IRTE_SVT_SHIFT: u32 = 18;
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 const IRTE_SQ_SHIFT: u32 = 16;
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 const IRTE_SVT_ALL: u64 = 0x1;
 /// Low-qword reserved fields QEMU faults on: bits 14:12 and 31:24.
 #[cfg(test)]
@@ -285,7 +285,7 @@ const IRTE_HIGH_RESERVED: u64 = !0xf_ffff;
 /// A present, remappable-format IRTE: fault reporting on (FPD
 /// clear), physical destination mode, no redirection hint, edge
 /// trigger, fixed delivery, IRTE mode 0 (remapped, not posted).
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub const fn vtd_irte(
     vector: u8,
     delivery: VtdIrDelivery,
@@ -325,7 +325,7 @@ pub const VTD_IRTE_NOT_PRESENT: [u64; 2] = [0, 0];
 /// interrupt format 1 in bit 4, sub-handle valid in bit 3,
 /// index[15] in bit 2. With SHV set the data word is the sub-handle,
 /// which WolfOS keeps at 0, so the data word is 0.
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub const fn vtd_remapped_msi(index: u16) -> (u32, u32) {
     (msi_address::remappable(index), 0)
 }
@@ -334,7 +334,7 @@ pub const fn vtd_remapped_msi(index: u16) -> (u32, u32) {
 #[path = "msi_address.rs"]
 mod msi_address;
 // Only the remapped-MSI encoder above uses it.
-#[cfg(all(not(test), feature = "qemu-iommu-smoke"))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", protected_desktop)))]
 use crate::msi_address;
 
 /// IQA value for a 128-bit-descriptor queue of `2^(qs + 8)` entries
@@ -375,7 +375,7 @@ pub const fn vtd_iec_global() -> [u64; 2] {
 
 /// Index-selective IEC invalidation of `2^mask_log2` entries
 /// starting at `index` (index in bits 47:32, mask in 31:27).
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub const fn vtd_iec_indexed(index: u16, mask_log2: u8) -> Result<[u64; 2], VtdIrEncodingError> {
     if mask_log2 > 16 || (mask_log2 < 16 && index as u64 % (1u64 << mask_log2) != 0) {
         return Err(VtdIrEncodingError::InvalidField);

@@ -3,6 +3,7 @@
 
 use crate::comfort::{Alert, Edges, Filter, Ink};
 use crate::lens::Look;
+use crate::screen_keys::Show;
 use crate::speech::Language;
 use crate::theme::Theme;
 
@@ -46,11 +47,13 @@ pub struct Ease {
     pub calm: bool,
     /// How letters are smoothed.
     pub edges: Edges,
+    /// The keyboard on the screen (ADR-0512).
+    pub board: Show,
 }
 
 impl Ease {
     pub const PLAIN: Self = Self { light: false, contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
-        language: Language::English, rate: 100, loud: 100, keys: false, slow: 0, bounce: 0, ink: Ink::White, filter: Filter::Plain, alert: Alert::Line, calm: false, edges: Edges::Grey };
+        language: Language::English, rate: 100, loud: 100, keys: false, slow: 0, bounce: 0, ink: Ink::White, filter: Filter::Plain, alert: Alert::Line, calm: false, edges: Edges::Grey, board: Show::Auto };
 
     pub const fn theme(&self) -> Theme {
         match (self.contrast, self.light) {

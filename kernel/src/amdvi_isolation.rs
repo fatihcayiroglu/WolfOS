@@ -42,9 +42,10 @@ pub struct AmdViFunctionView {
     /// Physical address the entry below was read at.
     pub entry_at: u64,
     pub entry: [u64; 4],
-    /// The kernel's table of 512 interrupt entries, if all were read zero
-    /// just now: it lets no interrupt through.
-    pub blocking_table: Option<u64>,
+    /// The kernel's table of 512 interrupt entries for the function, if just
+    /// now all were read zero but for the one message the kernel lets it send
+    /// (ADR-0508), if any: it lets no other interrupt through.
+    pub interrupt_table: Option<u64>,
     /// Other entries that let a device through with the same domain id or
     /// the same page tables, and those that could not be read.
     pub domain_sharers: u32,
@@ -97,7 +98,7 @@ pub const fn attached_domain(view: &AmdViFunctionView) -> Option<u16> {
 
 /// Every interrupt of the function goes through the kernel's own table.
 pub const fn interrupts_remapped(view: &AmdViFunctionView) -> bool {
-    match (amdvi_dte_interrupt_readback(view.entry[2]), view.blocking_table) {
+    match (amdvi_dte_interrupt_readback(view.entry[2]), view.interrupt_table) {
         (Some((table, length)), Some(ours)) => {
             table_valid(view) && table == ours && length == AMDVI_IRT_MAX_LEN_FIELD
         }
@@ -152,7 +153,7 @@ mod tests {
             device_table_base: TABLE | 1,
             entry_at: TABLE + ID * 32,
             entry: ENTRY,
-            blocking_table: Some(INTERRUPTS),
+            interrupt_table: Some(INTERRUPTS),
             domain_sharers: 0,
         }
     }
@@ -215,8 +216,8 @@ mod tests {
 
     #[test]
     fn interrupts_need_the_kernels_own_table_read_empty() {
-        for blocking_table in [None, Some(INTERRUPTS + PAGE)] {
-            let found = evidence(&AmdViFunctionView { blocking_table, ..view() }, kernel());
+        for interrupt_table in [None, Some(INTERRUPTS + PAGE)] {
+            let found = evidence(&AmdViFunctionView { interrupt_table, ..view() }, kernel());
             assert_eq!(found.first_missing(), Some("interrupt_remapping_enabled"));
         }
     }

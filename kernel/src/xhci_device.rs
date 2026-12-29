@@ -99,6 +99,8 @@ pub const HID_SET_PROTOCOL: u8 = 0x0b;
 /// Its control interface has no endpoint, and its streaming interfaces have
 /// one only in alternate settings.
 pub const AUDIO_CLASS: u8 = 1;
+/// As with sound.
+const VIDEO_CLASS: u8 = 0x0e;
 pub const HID_CLASS: u8 = 3;
 pub const HID_SUBCLASS_BOOT: u8 = 1;
 pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
@@ -807,7 +809,8 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
     if interfaces != summary.interfaces {
         return Err(DeviceError::InterfaceCountMismatch);
     }
-    if summary.endpoints == 0 && summary.interface_class != AUDIO_CLASS {
+    // What controls sound or pictures may have none of its own.
+    if summary.endpoints == 0 && !matches!(summary.interface_class, AUDIO_CLASS | VIDEO_CLASS) {
         return Err(DeviceError::NoEndpoint);
     }
     Ok(summary)

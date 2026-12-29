@@ -81,6 +81,7 @@ const LIST: usize = 0;
 const TABLES: usize = 1;
 const IDENTIFY: usize = 2;
 const DATA_A: usize = 3;
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated))]
 const DATA_B: usize = 4;
 const DATA_C: usize = 5;
 #[cfg(not(ahci_desktop))]
@@ -156,6 +157,13 @@ impl Frames {
         // SAFETY: the frame was allocated for this proof and is mapped by
         // the HHDM; callers never hold two references to one role at once.
         unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; PAGE_BYTES]) }
+    }
+
+    /// One byte of it, for what the HBA writes at any time.
+    #[cfg(ahci_desktop)]
+    fn at(&self, role: usize, offset: usize) -> *mut u8 {
+        assert!(offset < PAGE_BYTES);
+        (self.hhdm + self.phys[role] + offset as u64) as *mut u8
     }
 
     pub(crate) fn release(&mut self) -> bool {
@@ -867,6 +875,7 @@ pub(crate) mod translated {
             cancelled: u32,
             /// One command at a time until it is known which one fails.
             alone: bool,
+            word: layout::Word,
         }
 
         /// Reads have the first slots, writes the next, the flush the last.
@@ -909,6 +918,18 @@ pub(crate) mod translated {
                     self.cancelled &= self.cancelled - 1;
                     return Ok(Some((slot, Err(Failure::Cancelled))));
                 }
+                let at = self.port.frames.at(super::super::LIST, layout::LIST_BYTES + layout::RECEIVED_D2H);
+                // SAFETY: a byte of the driver's own list page, which the HBA
+                // writes meanwhile and nothing else has a reference to.
+                let came = unsafe { at.read_volatile() } == layout::FIS_D2H;
+                if came {
+                    // SAFETY: as above. A word that comes right now may go
+                    // with it: what it tells of is found a tick later.
+                    unsafe { at.write_volatile(0) };
+                }
+                if !self.word.due(came, crate::user_app::ticks()) {
+                    return Ok(None);
+                }
                 let mask = self.mask();
                 // The error last: if there is none, what was no longer issued
                 // ended well. If there is one nothing is known of any.
@@ -916,6 +937,7 @@ pub(crate) mod translated {
                 let status = read32(self.port.register(layout::PX_IS));
                 fence(Ordering::SeqCst);
                 let done = mask & !issued;
+                self.word.asked(done != 0);
                 if done != 0 && status & layout::IS_FATAL == 0 {
                     // Completion interrupts are off; clear what the commands set.
                     write32(self.port.register(layout::PX_IS), status);
@@ -1033,7 +1055,7 @@ pub(crate) mod translated {
                 if (port.slots as usize) < SLOTS {
                     return Err("too_few_command_slots");
                 }
-                desktop(&mut Sata { port, identity: *identity, under_way: [const { None }; SLOTS], cancelled: 0, alone: false })?;
+                desktop(&mut Sata { port, identity: *identity, under_way: [const { None }; SLOTS], cancelled: 0, alone: false, word: layout::Word::NEW })?;
                 let mut io = Io { port };
                 if io.read(frames.dma[DATA_C])? != 0 {
                     return Err("reference_read_failed");

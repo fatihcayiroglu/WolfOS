@@ -34,6 +34,7 @@ use wolfos_model::{audio_route::Route, audio_service, net_service};
 
 use crate::acpi_tables::TranslatedEndpoint;
 use crate::desktop_disk;
+use crate::device_bell;
 use crate::dma_protection::{
     DetachTarget, DmaDomain, DmaMappingLease, DmaPermissions, DomainIdAllocator, InvalidationCompletion, RetiredDomainId,
 };
@@ -61,7 +62,7 @@ const IOMMU_SLOT: u64 = 0x0000_4000_0058_0000;
 const IOVA_BASE: u64 = 0x0000_0040_0000_0000;
 const IOVA_STEP: u64 = 1 << 30;
 /// Devices attached at once.
-const SLOTS: usize = 4;
+pub(crate) const SLOTS: usize = 4;
 
 /// Whose remapping unit it is.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -231,6 +232,13 @@ struct Host<'a> {
     neighbour: Cell<Option<(u64, u64)>>,
     /// Something could not be proven quiet.
     stuck: Cell<bool>,
+}
+
+/// A device's one interrupt message (ADR-0508).
+#[derive(Clone, Copy)]
+struct Bell {
+    which: device_bell::Of,
+    way: device_bell::Way,
 }
 
 /// The denied writes of one device, for its line.
@@ -442,6 +450,7 @@ impl Host<'_> {
             Ok(evidence)
         })();
 
+        let mut bell = None;
         let outcome = entered.and_then(|evidence: DmaIsolationEvidence| {
             D::set_dma(frames, core::array::from_fn(|role| mapped.iova(role)));
             let (read_only, write_only, read_write) = kinds(&mapped.access);
@@ -497,6 +506,9 @@ impl Host<'_> {
                 }
                 Ok(())
             };
+            // Before the driver starts, which then has the device send it. The
+            // one without looks after its device at each tick instead.
+            self.let_ring::<D, N>(device, function, slot, (id, &level), &mut bell)?;
             let served = serve(frames, &probes);
             self.neighbour.set(outside);
             self.attached.set(slot);
@@ -510,6 +522,9 @@ impl Host<'_> {
         let left = (|| {
             if !stopped {
                 return Err("device_not_stopped");
+            }
+            if let Some(bell) = bell {
+                self.hush(bell, device, function, slot)?;
             }
             let live = &mut *self.live.borrow_mut();
             // A failed driver may have left a fault; it must not be taken
@@ -562,6 +577,68 @@ impl Host<'_> {
             D::NAME, u8::from(denied.neighbour), u8::from(denied.overflow), denied.records,
         ));
         (Ok(()), true)
+    }
+
+    /// Have the unit let the device's one message through, if the driver uses
+    /// one, and set it up there; `bell` is what to take back at the end. A
+    /// device that cannot have one goes on without. An error says that what
+    /// was proven of its domain does not hold any more.
+    #[inline(never)]
+    fn let_ring<D: Driver<N>, const N: usize>(
+        &self,
+        device: PciFunction,
+        function: PciAddress,
+        place: usize,
+        (id, level): (u16, &[u64; SECOND_LEVEL_PAGES]),
+        bell: &mut Option<Bell>,
+    ) -> Outcome {
+        let Some(which) = device_bell::Of::driver(D::NAME) else { return Ok(()) };
+        let none = |why: &str| serial::write_fmt(format_args!("WOLFOS_DEVICE_BELL_NONE name={} reason={why}\n", D::NAME));
+        let Some(cpu) = crate::ap_desktop::boot_cpu() else { return Ok(none("no_local_apic")) };
+        let way = match device_bell::way(&config_snapshot(function)) {
+            Ok(way) => way,
+            Err(why) => return Ok(none(why)),
+        };
+        if let Some(page) = way.page()
+            && let Err(why) = map_page(self.hhdm, self.entries, device_bell::TABLE_SLOT, page, self.tables)
+        {
+            return Ok(none(why));
+        }
+        let live = &mut *self.live.borrow_mut();
+        let (address, data) = match live.unit.let_ring(device, place, which.vector(), cpu) {
+            Ok(message) => message,
+            Err(why) => {
+                none(why);
+                return if self.unmap_table(&way) { Ok(()) } else { Err("unmap_failed") };
+            }
+        };
+        *bell = Some(Bell { which, way });
+        if !live.unit.observe(device, id, level)?.permits_dma() {
+            return Err("isolation_evidence");
+        }
+        if let Err(why) = way.set(which, function, address, data) {
+            return Ok(none(why));
+        }
+        serial::write_fmt(format_args!(
+            "WOLFOS_DEVICE_BELL name={} by={} vector={:#x} cpu={cpu} permits=1\n", D::NAME, way.name(), which.vector(),
+        ));
+        Ok(())
+    }
+
+    /// Take the message of a device that has stopped from it and the unit.
+    fn hush(&self, Bell { which, way }: Bell, device: PciFunction, function: PciAddress, place: usize) -> Outcome {
+        let cleared = way.clear(which, function);
+        let hushed = self.live.borrow_mut().unit.hush(device, place);
+        let unmapped = self.unmap_table(&way);
+        hushed?;
+        if !cleared {
+            return Err("message_not_taken_back");
+        }
+        if unmapped { Ok(()) } else { Err("unmap_failed") }
+    }
+
+    fn unmap_table(&self, way: &device_bell::Way) -> bool {
+        way.page().is_none_or(|page| unmap_page(self.hhdm, device_bell::TABLE_SLOT, page))
     }
 
     /// One device's end: said, and no more than that. What ran inside it has
@@ -690,6 +767,19 @@ fn unmap_page(hhdm: u64, slot: u64, base: u64) -> bool {
 /// `desktop_session::prepare`.
 pub(crate) fn run(hhdm: u64, entries: &[&Entry]) {
     x86_64::instructions::interrupts::disable();
+    loop {
+        round(hhdm, entries);
+        if !crate::desktop_sleep::asleep() {
+            return;
+        }
+        // Every device was let go of, and is opened anew once it is over.
+        crate::desktop_sleep::sleep();
+    }
+}
+
+/// The desktop until it ends or the machine is to sleep.
+#[inline(never)]
+fn round(hhdm: u64, entries: &[&Entry]) {
     // SAFETY: boot CPU only; ACPI discovery is over and nothing writes it.
     let firmware = unsafe { &*(&raw const FIRMWARE) };
     let unit = firmware.unit.and_then(|unit| if pci::bridge_on_bus0() { Err("pci_bridge_present") } else { Ok(unit) });
@@ -819,7 +909,8 @@ impl Setup<'_> {
         if !unmapped {
             return Err("unmap_failed");
         }
-        if !freed || pmm::statistics().allocated_frames != before + self.tables.get() {
+        let expected = (before + self.tables.get()) as i64 + crate::desktop_sleep::frames_kept();
+        if !freed || pmm::statistics().allocated_frames as i64 != expected {
             return Err("frames_not_returned");
         }
         serial::write_fmt(format_args!(

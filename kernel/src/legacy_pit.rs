@@ -27,7 +27,6 @@ fn outb(port: u16, value: u8) {
     }
 }
 
-#[cfg(not(wolfos_desktop))]
 fn inb(port: u16) -> u8 {
     let value: u8;
     // SAFETY: as for `outb`; these reads have no side effects beyond the
@@ -50,13 +49,35 @@ pub fn set(mode_command: u8, divisor: u16) {
     outb(PIT_CHANNEL0, (divisor >> 8) as u8);
 }
 
-#[cfg(not(wolfos_desktop))]
-fn count() -> u16 {
+/// Where channel 0 stands.
+pub fn count() -> u16 {
     // Counter-latch command for channel 0, then low and high bytes.
     outb(PIT_COMMAND, 0x00);
     let low = inb(PIT_CHANNEL0);
     let high = inb(PIT_CHANNEL0);
     u16::from_le_bytes([low, high])
+}
+
+/// Clocks of channel 0, which runs at `hz` in mode 2, since this was made. It
+/// must be asked at least once in each of its periods.
+#[cfg(wolfos_desktop)]
+pub struct Elapsed {
+    divisor: u16,
+    last: u16,
+    clocks: u64,
+}
+
+#[cfg(wolfos_desktop)]
+impl Elapsed {
+    pub fn new(hz: u32) -> Self {
+        Self { divisor: divisor(hz), last: count(), clocks: 0 }
+    }
+    pub fn clocks(&mut self) -> u64 {
+        let now = count();
+        self.clocks += u64::from(if now <= self.last { self.last - now } else { (self.divisor + self.last).saturating_sub(now) });
+        self.last = now;
+        self.clocks
+    }
 }
 
 /// Wait until channel 0 has reloaded `periods` times. False on timeout.

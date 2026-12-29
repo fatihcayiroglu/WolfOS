@@ -997,7 +997,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     }
 
     /// `mount_previous`, into storage the caller already holds.
-    #[cfg(any(test, feature = "nvme-boot-volume-smoke"))]
+    #[cfg(any(test, feature = "nvme-boot-volume-smoke", protected_desktop))]
     pub fn mount_previous_into(volume: &mut Option<Self>, dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         Self::read_slot(volume, dev, scratch, true)
     }
@@ -1520,6 +1520,22 @@ impl<const FILES: usize> VolumeOf<FILES> {
             .chain(all_runs(&self.entries))
             .chain(before.runs())
             .chain(avoid.iter().copied().filter(|run| run.1 != 0))
+    }
+
+    /// The first run of blocks at or after `from` that neither this state nor
+    /// `other`, another of the same volume, uses.
+    #[cfg(any(test, protected_desktop))]
+    pub fn next_free(&self, other: Option<&Self>, from: u64) -> Option<(u64, u64)> {
+        let nothing = Before::new();
+        let taken = || self.taken(&[], &nothing).chain(other.into_iter().flat_map(|other| {
+            core::iter::once((other.directory, other.directory_blocks)).chain(all_runs(&other.entries))
+        }));
+        let mut first = from.max(SLOTS);
+        while let Some((start, length)) = taken().find(|&run| overlaps(run, (first, 1))) {
+            first = start + length;
+        }
+        let end = taken().map(|run| run.0).filter(|&start| start > first).min().unwrap_or(self.blocks).min(self.blocks);
+        (first < end).then(|| (first, end - first))
     }
 
     /// Whether `[first, first + count)` is free in the committed state.
@@ -2209,6 +2225,28 @@ mod tests {
         format(&mut dev, &mut scratch).unwrap();
         let volume = Volume::mount(&mut dev, &mut scratch).unwrap();
         (dev, volume, scratch)
+    }
+
+    #[test]
+    fn the_next_free_run_is_free_in_both_states_and_none_is_left_out() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        for name in ["a", "b", "c"] {
+            volume.write(&mut dev, &mut scratch, name, &[7; 1000]).unwrap();
+        }
+        let other = Volume::mount(&mut dev, &mut scratch).unwrap();
+        volume.remove(&mut dev, &mut scratch, "b").unwrap();
+        for other in [None, Some(&other)] {
+            let mut listed = [false; 64];
+            let mut from = 0;
+            while let Some((first, count)) = volume.next_free(other, from) {
+                assert!(first >= from && count > 0);
+                (first..first + count).for_each(|block| listed[block as usize] = true);
+                from = first + count;
+            }
+            let free = |block| volume.run_free(block, 1) && other.is_none_or(|other| other.run_free(block, 1));
+            assert!((0..64).all(|block| listed[block as usize] == free(block)));
+            assert!(listed.contains(&true));
+        }
     }
 
     #[test]

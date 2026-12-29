@@ -543,6 +543,18 @@ pub fn initialize() {
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
     #[cfg(wolfos_desktop)]
     idt[crate::ps2_irq::AUX_VECTOR].set_handler_fn(crate::ps2_irq::irq12);
+    // The other processors and its own timer wake it (ADR-0507).
+    #[cfg(wolfos_desktop)]
+    {
+        idt[crate::ap_desktop::WAKE_VECTOR].set_handler_fn(crate::ap_desktop::wake);
+        idt[crate::ap_desktop::SPURIOUS_VECTOR].set_handler_fn(crate::ap_desktop::spurious);
+    }
+    // And its devices (ADR-0508).
+    #[cfg(protected_desktop)]
+    {
+        idt[crate::device_bell::VECTORS[0]].set_handler_fn(crate::device_bell::usb);
+        idt[crate::device_bell::VECTORS[1]].set_handler_fn(crate::device_bell::network);
+    }
     // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
     #[cfg(feature = "ps2-graphics-ioapic-smoke")]
     idt[crate::ps2_ioapic_route::SPURIOUS_VECTOR].set_handler_fn(crate::ps2_ioapic_route::spurious);
@@ -782,7 +794,15 @@ extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
     }
 }
 
-extern "x86-interrupt" fn general_protection_fault(frame: InterruptStackFrame, code: u64) {
+extern "x86-interrupt" fn general_protection_fault(
+    #[cfg_attr(not(any(wolfos_desktop, feature = "exception-smoke")), expect(unused_mut, reason = "changed only where registers may be missing"))]
+    mut frame: InterruptStackFrame,
+    code: u64,
+) {
+    #[cfg(any(wolfos_desktop, feature = "exception-smoke"))]
+    if crate::msr::refused(&mut frame) {
+        return;
+    }
     #[cfg(wolfos_desktop)]
     crate::user_app::retire_on_user_fault(&frame, 13, code);
     serial::write_fmt(format_args!(
@@ -994,8 +1014,14 @@ extern "x86-interrupt" fn ap_invalid_opcode(frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn ap_general_protection_fault(
-    frame: InterruptStackFrame, code: u64
+    #[cfg_attr(not(wolfos_desktop), expect(unused_mut, reason = "changed only where registers may be missing"))]
+    mut frame: InterruptStackFrame,
+    code: u64,
 ) {
+    #[cfg(wolfos_desktop)]
+    if crate::msr::refused(&mut frame) {
+        return;
+    }
     ap_user_fault(&frame, 13, code);
     crate::halt_forever();
 }

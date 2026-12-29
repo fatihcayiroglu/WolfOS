@@ -19,6 +19,9 @@ pub const STATUS: u32 = 0x0008;
 pub const EECD: u32 = 0x0010;
 pub const CTRL_EXT: u32 = 0x0018;
 pub const ICR: u32 = 0x00c0;
+pub const ITR: u32 = 0x00c4;
+pub const ICS: u32 = 0x00c8;
+pub const IMS: u32 = 0x00d0;
 pub const IMC: u32 = 0x00d8;
 pub const RCTL: u32 = 0x0100;
 pub const TCTL: u32 = 0x0400;
@@ -75,6 +78,12 @@ const TXDCTL_WRITE_BACK: u32 = 1 << 24 | 1 << 22 | 1 << 16;
 const TXDCTL_THRESHOLD: u32 = 0x3f << 16;
 /// The copper gaps the datasheet gives: 8, 8 and 6.
 const TIPG_COPPER: u32 = 8 | 8 << 10 | 6 << 20;
+
+/// The causes it interrupts for: the link changed, too few receive buffers,
+/// frames were lost for want of them, a frame came.
+const CAUSES: u32 = 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7;
+/// Quarter of a millisecond between two interrupts, in steps of 256 ns.
+const APART: u32 = 976;
 
 /// The controller's own frame buffer size with `RCTL` as set here.
 pub const BUFFER_BYTES: u32 = 2048;
@@ -292,10 +301,26 @@ pub fn start(regs: &mut impl Registers, address: [u8; 6], receive: RingAt, trans
     Ok(())
 }
 
+/// After `start`, with its message set up at the bus: interrupt for what
+/// comes in, and once now, which shows that it arrives.
+pub fn ring(regs: &mut impl Registers) {
+    regs.write(ITR, APART);
+    regs.write(IMS, CAUSES);
+    regs.write(ICS, CAUSES);
+}
+
+/// What it interrupted for was heard: the next cause, also one from before
+/// the rings are looked at, interrupts again.
+pub fn heard(regs: &mut impl Registers) {
+    let causes = regs.read(ICR);
+    regs.write(ICR, causes);
+}
+
 /// Take the receive ring away from the controller and give it back empty;
 /// the caller makes a new `Receive` for it. The link and the transmit ring
-/// go on. No multicast from here on: whoever starts anew waits for one frame,
-/// and a router's advertisement must not come in its place.
+/// go on. From here on only what is addressed to this controller alone:
+/// whoever starts anew waits for one frame, and neither a router's
+/// advertisement nor its question whose address this is may come in its place.
 pub fn restart_receive(regs: &mut impl Registers, ring: RingAt) -> Result<(), Error> {
     check_ring(ring)?;
     regs.write(RCTL, 0);
@@ -303,7 +328,7 @@ pub fn restart_receive(regs: &mut impl Registers, ring: RingAt) -> Result<(), Er
     let _ = regs.read(STATUS);
     regs.pause(2);
     place(regs, ring, RDBAL)?;
-    regs.write(RCTL, RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
+    regs.write(RCTL, RCTL_ENABLE | RCTL_STRIP_CRC);
     Ok(())
 }
 
@@ -592,7 +617,7 @@ mod tests {
         assert!((0..128).all(|word| nic.log.contains(&(MTA + 4 * word, 0))));
         assert!(!nic.log.iter().any(|w| w.0 == 0xd0), "no interrupt is enabled");
         restart_receive(&mut nic, RX).unwrap();
-        assert_eq!(nic.get(RCTL), RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
+        assert_eq!(nic.get(RCTL), RCTL_ENABLE | RCTL_STRIP_CRC);
     }
 
     #[test]
@@ -704,5 +729,19 @@ mod tests {
         }
         for bad in [0, 13, 1515, 1 << 20] { assert_eq!(tx.send(&mut ring, buffer(0), bad), Err(Error::BadLength)); }
         for bad in [0, u64::MAX - 10] { assert_eq!(tx.send(&mut ring, bad, 60), Err(Error::BadAddress)); }
+    }
+
+    #[test]
+    fn it_interrupts_for_what_comes_in_and_a_reset_ends_that() {
+        let mut nic = Nic::new();
+        ring(&mut nic);
+        assert_eq!(nic.log, [(ITR, 976), (IMS, 0xd4), (ICS, 0xd4)]);
+        nic.values.insert(ICR, 0x8000_0080);
+        heard(&mut nic);
+        assert_eq!(nic.log.last(), Some(&(ICR, 0x8000_0080)));
+        nic.log.clear();
+        reset(&mut nic).unwrap();
+        assert_eq!(nic.log[0], (IMC, u32::MAX));
+        assert!(!nic.log.iter().any(|(register, _)| *register == IMS));
     }
 }

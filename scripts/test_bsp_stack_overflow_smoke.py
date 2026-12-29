@@ -19,7 +19,7 @@ class BspOverflowTests(unittest.TestCase):
             (GOOD.replace(smoke.GUARD + "\n", ""), 33),
             (GOOD.replace(smoke.GUARD + "\n" + OK, OK + "\n" + smoke.GUARD), 33),
             (GOOD.replace("guarded=1 first_refusal=none", "guarded=0 first_refusal=huge_leaf"), 33),
-            (GOOD.replace("stack_kib=128", "stack_kib=64"), 33),
+            (GOOD.replace("stack_kib=256", "stack_kib=64"), 33),
             (GOOD.replace("cr2_guard_offset=0xff8", "cr2_guard_offset=0x1000"), 33),
             (GOOD.replace("cr2_guard_offset=0xff8", "cr2_guard_offset=0xff9"), 33),
             (GOOD.replace("saved_rsp_bottom_offset=0x0", "saved_rsp_bottom_offset=0x18"), 33),

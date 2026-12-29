@@ -272,6 +272,10 @@ mod ps2_mouse;
 // The normal boot's desktop and the pieces only it uses (ADR-0328).
 #[cfg(wolfos_desktop)]
 mod desktop_session;
+#[cfg(protected_desktop)]
+mod desktop_sleep;
+#[cfg(protected_desktop)]
+mod hibernation;
 // What it shows, painted at each screen's own resolution (ADR-0445).
 #[cfg(wolfos_desktop)]
 mod desktop_output;
@@ -415,7 +419,7 @@ mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke", protected_desktop))]
 mod msi_layout;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke", wolfaudio_translated, e1000e, nvme_translated, ahci_translated))]
 mod qemu_pci_write;
@@ -776,6 +780,8 @@ mod usb_storage;
 mod usb_audio_stream;
 // The desktop's own USB host: keyboards, pointers and a disk (ADR-0474).
 #[cfg(protected_desktop)]
+mod device_bell;
+#[cfg(protected_desktop)]
 mod usb_host;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_smoke;
@@ -795,6 +801,8 @@ mod amdvi_unit;
 mod amdvi_qemu_smoke;
 #[cfg(feature = "acpi-s3-smoke")]
 mod acpi_s3_smoke;
+#[cfg(any(feature = "acpi-s3-smoke", protected_desktop))]
+mod suspend;
 #[cfg(any(wolfos_desktop, 
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
@@ -1116,6 +1124,14 @@ mod acpi_pm_timer;
 mod acpi_walk;
 #[cfg(wolfos_desktop)]
 mod acpi_sensors;
+#[cfg(wolfos_desktop)]
+mod cpu_speed;
+#[cfg(wolfos_desktop)]
+mod energy;
+#[cfg(wolfos_desktop)]
+mod idle_clock;
+#[cfg(any(wolfos_desktop, feature = "exception-smoke"))]
+mod msr;
 #[cfg(wolfos_desktop)]
 mod device_watch;
 #[cfg(wolfos_desktop)]
@@ -1440,6 +1456,13 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_RING_PREP_TEST_FAILED");
         halt_forever();
     }
+    #[cfg(feature = "exception-smoke")]
+    if !msr::prove() {
+        serial::write_line("WOLFOS_MSR_REFUSAL_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "exception-smoke")]
+    serial::write_line("WOLFOS_MSR_REFUSAL_OK");
     #[cfg(feature = "exception-smoke")]
     interrupts::trigger_invalid_opcode();
 
@@ -2532,6 +2555,8 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         // around it, or by several, each in its own domain (ADR-0435).
         #[cfg(desktop_device)]
         {
+            #[cfg(protected_desktop)]
+            desktop_sleep::prepare(boot.acpi, boot.power.as_ref(), hhdm.offset, mp.bsp_lapic_id, entries);
             desktop_session::prepare(boot);
             #[cfg(protected_desktop)]
             {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""QEMU acceptance for the machine's sensors (ADR-0478).
+"""QEMU acceptance for the machine's sensors (ADR-0478) and for what WolfOS
+does by them (ADR-0487, ADR-0510, ADR-0511).
 
 QEMU has no battery, so it is given a laptop's table, scripts/acpi/laptop.asl,
 whose programs read what this test puts at the I/O ports of QEMU's
@@ -83,10 +84,131 @@ def laptop(iso, folder):
         guest.close()
 
 
+def brightest(shot):
+    """Of all the pixels' reds, greens and blues of a capture."""
+    return max(shot[2])
+
+
+def saving(iso, folder):
+    """The screen darkens, heat slows the machine, and a hot, empty or shut
+    one is switched off, but not before its user was told."""
+    table = folder / "laptop.aml"
+    table.write_bytes(bytes.fromhex(TABLE.read_text())[36:])
+    guest = Guest(iso, ["VGA,id=one"], folder, more=[
+        "-device", "pc-testdev", "-acpitable", f"sig=SSDT,rev=2,oem_id=WOLFOS,oem_table_id=LAPTOP,data={table}"])
+    light = lambda how: f"WOLFOS_POWER_LIGHT light={how} profile=saver"
+    try:
+        guest.wait(READY, seconds=240)
+        guest.wait(FOUND.pattern)
+        start = guest.mark()
+        put(guest, 57, 0, 41, 23)
+        guest.wait(r"WOLFOS_SENSORS_READ charge=Some\(\(57", start, seconds=30)
+        guest.type("layout us")
+        guest.type("power saver")
+        guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED", start)
+        guest.wait("WOLFOS_POWER_CEILING percent=50 heat=0", start)
+        lit = brightest(guest.capture("one"))
+        guest.wait(light("Dim"), start, seconds=90)
+        time.sleep(1)
+        dim = brightest(guest.capture("one"))
+        guest.wait(light("Dark"), start, seconds=90)
+        time.sleep(1)
+        dark = brightest(guest.capture("one"))
+        if not (lit >= 0xc0 and 0 < dim <= 0x3f and dark == 0):
+            raise ValueError(f"brightest pixels: lit={lit} dim={dim} dark={dark}")
+        start = guest.mark()
+        # This key lights the screen and is not typed: "zpower" is no command.
+        guest.press("z")
+        guest.wait(light("On"), start, seconds=10)
+        time.sleep(1)
+        if brightest(guest.capture("one")) != lit:
+            raise ValueError("the screen isn't as bright as before")
+        guest.type("power")
+        guest.wait("WOLFOS_DESKTOP_COMMAND name=power", start)
+        print("PASS: an unused screen is dimmed, then dark, and a key only lights it", flush=True)
+
+        start = guest.mark()
+        put(guest, 57, SHUT, 41, 23)
+        guest.wait(light("Dark"), start, seconds=20)
+        put(guest, 57, 0, 41, 23)
+        guest.wait(light("On"), start, seconds=20)
+        print("PASS: the screen is dark while the lid is closed", flush=True)
+
+        start = guest.mark()
+        put(guest, 57, 0, 90, 23)
+        for percent, heat in ((40, 10), (30, 20), (20, 30)):
+            guest.wait(f"WOLFOS_POWER_CEILING percent={percent} heat={heat}", start, seconds=30)
+        put(guest, 57, 0, 105, 23)
+        guest.wait(r"WOLFOS_POWER_WARNING reason=too_hot seconds=\d+", start, seconds=30)
+        put(guest, 57, 0, 41, 23)
+        guest.wait("WOLFOS_POWER_CALM", start, seconds=20)
+        guest.wait("WOLFOS_POWER_CEILING percent=50 heat=0", start, seconds=90)
+        print("PASS: heat slows the machine and is warned of, and coolness gives the speed back", flush=True)
+
+        start = guest.mark()
+        put(guest, 2, 0, 41, 23)
+        guest.wait(r"WOLFOS_POWER_WARNING reason=battery_empty seconds=\d+", start, seconds=30)
+        put(guest, 2, WALL, 41, 23)
+        guest.wait("WOLFOS_POWER_CALM", start, seconds=20)
+        put(guest, 2, 0, 41, 23)
+        guest.wait("WOLFOS_POWER_WARNING reason=battery_empty", start=guest.mark(), seconds=30)
+        guest.wait("WOLFOS_POWER_OFF reason=battery_empty", start, seconds=90)
+        off(guest, start)
+        print("PASS: an empty battery is warned of, a charger saves it, and without one the machine goes off", flush=True)
+    except Exception:
+        print(guest.text[-4000:])
+        raise
+    finally:
+        guest.close()
+
+
+def shining(iso, folder):
+    """The screen's own light is what was chosen, and goes down with it."""
+    table, lamp = folder / "laptop.aml", folder / "lamp"
+    table.write_bytes(bytes.fromhex(TABLE.read_text())[36:])
+    guest = Guest(iso, ["VGA,id=one"], folder, more=[
+        "-device", "pc-testdev", "-acpitable", f"sig=SSDT,rev=2,oem_id=WOLFOS,oem_table_id=LAPTOP,data={table}",
+        "-chardev", f"file,id=lamp,path={lamp}", "-device", "isa-debugcon,iobase=0x5e9,chardev=lamp"])
+    level = lambda percent, why: f"WOLFOS_PANEL_LIGHT_SET percent={percent} for={why}\r?\n"
+    try:
+        guest.wait(READY, seconds=240)
+        guest.wait(r"WOLFOS_PANEL_LIGHT levels=8 lowest=5 highest=100 now=Some\(80\)")
+        put(guest, 57, 0, 41, 23)
+        # The host has the processors' meter; the battery has its own.
+        guest.wait("WOLFOS_ENERGY meter=0")
+        guest.type("energy")
+        guest.wait("WOLFOS_DESKTOP_COMMAND name=energy")
+        for command, percent in (("brightness 55", 60), ("brightness up", 80), ("brightness down", 60), ("brightness auto", 80), ("brightness 40", 40)):
+            start = guest.mark()
+            guest.type(command)
+            guest.wait(level(percent, "On"), start, seconds=20)
+        start = guest.mark()
+        guest.type("power saver")
+        guest.wait(level(25, "Dim"), start, seconds=90)
+        guest.wait(level(5, "Dark"), start, seconds=90)
+        guest.press("z")
+        guest.wait(level(40, "On"), start, seconds=10)
+        put(guest, 57, SHUT, 41, 23)
+        guest.wait(level(5, "Dark"), guest.mark(), seconds=20)
+        said = list(lamp.read_bytes())
+        if said != [60, 80, 60, 80, 40, 25, 5, 40, 5]:
+            raise ValueError(f"the screen was made {said} bright")
+        print("PASS: the machine's own screen is as bright as chosen, and dark when nobody looks", flush=True)
+    except Exception:
+        print(guest.text[-4000:])
+        raise
+    finally:
+        guest.close()
+
+
 def pressed(guest):
     start = guest.mark()
     guest.qmp.run("system_powerdown")
     guest.wait("WOLFOS_POWER_BUTTON", start, seconds=20)
+    off(guest, start)
+
+
+def off(guest, start):
     guest.wait("WOLFOS_ACPI_POWEROFF ", start, seconds=40)
     deadline = time.monotonic() + 20
     while guest.proc.poll() is None:
@@ -122,9 +244,9 @@ def main():
     iso = parser.parse_args().iso
     with tempfile.TemporaryDirectory() as folder:
         base = pathlib.Path(folder)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             jobs = []
-            for name, test in (("laptop", laptop), ("bare", bare)):
+            for name, test in (("laptop", laptop), ("bare", bare), ("saving", saving), ("shining", shining)):
                 (base / name).mkdir()
                 jobs.append(pool.submit(test, iso, base / name))
             for job in jobs:

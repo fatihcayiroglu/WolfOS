@@ -94,6 +94,59 @@ pub const HEADER_BYTES: usize = 32;
 pub const LIST_BYTES: usize = 32 * HEADER_BYTES;
 /// The received FIS area: 256 bytes, 256-byte aligned.
 pub const RECEIVED_FIS_BYTES: usize = 256;
+/// In it, what the disk sends when a command ends, before PxCI tells it: its
+/// type is in the first byte (AHCI 1.3.1, 4.2.1).
+#[cfg(any(test, ahci_desktop))]
+pub const RECEIVED_D2H: usize = 0x40;
+#[cfg(any(test, ahci_desktop))]
+pub const FIS_D2H: u8 = 0x34;
+
+/// Whether it is worth asking the HBA how far a command is. Its registers are
+/// slow to read, and whoever waits looks thousands of times a tick: until the
+/// disk has sent the word it sends at a command's end, which the HBA puts in
+/// memory, they are asked once a tick. That also finds a fault without one.
+#[cfg(any(test, ahci_desktop))]
+#[derive(Clone, Copy)]
+pub struct Word {
+    /// It came, and what it told of was not found yet; or was.
+    told: bool,
+    found: bool,
+    tick: u64,
+    looks: u32,
+}
+
+#[cfg(any(test, ahci_desktop))]
+impl Word {
+    pub const NEW: Self = Self { told: false, found: false, tick: 0, looks: 0 };
+    /// So many looks at most, should the clock stand still.
+    pub const LOOKS: u32 = 4096;
+
+    /// Look once: whether the registers are to be read. `came` says that a
+    /// word is there that was not at the last look.
+    pub fn due(&mut self, came: bool, tick: u64) -> bool {
+        let new = tick != self.tick;
+        if came {
+            (self.told, self.found) = (true, false);
+        } else if new {
+            // It told of what an earlier look had found already.
+            self.told = false;
+        }
+        self.looks += 1;
+        let due = self.told || new || self.looks >= Self::LOOKS;
+        if due {
+            (self.tick, self.looks) = (tick, 0);
+        }
+        due
+    }
+
+    /// They were read, and a command had ended or not. PxCI may follow the
+    /// word a moment later, and one word may tell of several.
+    pub fn asked(&mut self, ended: bool) {
+        self.found |= ended;
+        self.told &= ended || !self.found;
+    }
+}
+
 /// A command table: the 64-byte command FIS, the 16-byte ATAPI command, 48
 /// reserved bytes, then the PRD table. 128-byte aligned.
 pub const TABLE_PRDT: usize = 0x80;
@@ -311,6 +364,39 @@ pub fn trimmed(field: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_registers_are_read_when_the_disk_sent_word_and_else_once_a_tick() {
+        let mut word = Word::NEW;
+        // Nothing comes: once in each tick, however often one looks.
+        let asked = (0..5000u32).filter(|n| {
+            let due = word.due(false, 10 + u64::from(n / 1000));
+            if due { word.asked(false); }
+            due
+        }).count();
+        assert_eq!(asked, 5);
+        // A word, and PxCI follows it two looks later; then no more is read.
+        assert!(word.due(true, 14));
+        word.asked(false);
+        assert!(word.due(false, 14));
+        word.asked(false);
+        assert!(word.due(false, 14));
+        word.asked(true);
+        assert!(word.due(false, 14));
+        word.asked(false);
+        assert!(!word.due(false, 14));
+        // One that tells what was found already ends with its tick.
+        assert!(word.due(false, 15));
+        word.asked(true);
+        assert!(word.due(true, 15));
+        word.asked(false);
+        assert!(word.due(false, 15) && word.due(false, 16));
+        word.asked(false);
+        assert!(!word.due(false, 16));
+        // With a clock that stands still a fault is found all the same.
+        let looks = (1..).find(|_| word.due(false, 16)).unwrap();
+        assert!(looks <= Word::LOOKS);
+    }
 
     fn identify_page(sectors: u64) -> [u8; 512] {
         let mut data = [0u8; 512];

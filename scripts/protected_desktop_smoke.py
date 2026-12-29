@@ -53,7 +53,7 @@ TONE = (440, 4000)  # Hz, ms
 # one file takes far longer than the sound that is ever queued.
 SLOW = ",throttling.iops-write=2"
 # name: frames in all, read-only, write-only and both
-DEVICES = {"xhci": (61, 34, 19, 8), "nvme": (14, 5, 8, 1), "ahci": (12, 4, 6, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
+DEVICES = {"xhci": (95, 35, 52, 8), "nvme": (14, 5, 8, 1), "ahci": (12, 4, 6, 2), "e1000e": (14, 2, 10, 2), "hda": (15, 8, 7, 0)}
 ATTACHED = re.compile(
     r"^WOLFOS_DEVICE_ATTACHED name=(\w+) bdf=00:([0-9a-f]{2})\.([0-7]) sid=0x([0-9a-f]{4}) domain=(\d+) iova_base=0x([0-9a-f]+) "
     r"mapped=(\d+) read_only=(\d+) write_only=(\d+) read_write=(\d+) isolation=111111 permits=1$")
@@ -69,6 +69,9 @@ AMD_UNIT = re.compile(
     r"^WOLFOS_DEVICES_BEGIN unit=0x[0-9a-f]+ family=amdvi efr=0x[0-9a-f]+ covered=256 blocked=256 "
     r"bus_masters_stopped=\d+ attached=0 te=1 ir=1$")
 AMD_CLOSED = re.compile(r"^WOLFOS_DEVICES_OK served=(\d+) family=amdvi domain_flushes=(\d+) canary_intact=1 te=0 ir=0$")
+STACK = re.compile(r"^WOLFOS_DESKTOP_STACK deepest_kib=(\d+) of=(\d+)$")
+# What the deepest calls of a desktop with all its devices must leave free.
+SPARE_KIB = 96
 FORBIDDEN = ("WOLFOS_DEVICES_ERROR", "WOLFOS_DEVICE_FAULT", "WOLFOS_DEVICE_NOT_ISOLATED", "WOLFOS_DISK_FAILED",
              "WOLFOS_NET_DEVICE_FAILED", "WOLFOS_AUDIO_DEVICE_FAILED", "WOLFOS_DESKTOP_ERROR",
              "WOLFOS_DESKTOP_UNAVAILABLE", "name=disk_check_damaged") + COMMON_FORBIDDEN
@@ -84,6 +87,9 @@ def check_common(output: str, lines: list[str]) -> str | None:
     for row in lines:
         if row.startswith("WOLFOS_APP_EXIT ") and not row.endswith("pmm_no_leak=1"):
             return f"a program leaked frames: {row}"
+    stack = [match for line in lines if (match := STACK.match(line))]
+    if len(stack) != 1 or int(stack[0][2]) - int(stack[0][1]) < SPARE_KIB:
+        return f"the kernel's stack: {[line[0] for line in stack]}"
     return None
 
 
@@ -173,24 +179,28 @@ def check_unprotected(output: str) -> str | None:
 
 
 class Desktop(NetDesktop):
-    """The booted desktop with any devices, typed at like a person would."""
+    """The booted desktop with any devices, typed at like a person would.
+    Without an ISO it starts from its disk."""
 
-    def __init__(self, iso: Path, root: Path, devices: list[str], environment: dict[str, str] | None = None):
+    # What it says once it can be typed at.
+    READY = ("WOLFOS_DESKTOP_READY ", "focus=terminal\r\n")
+
+    def __init__(self, iso: Path | None, root: Path, devices: list[str], environment: dict[str, str] | None = None):
         control = root / "qmp.sock"
         control.unlink(missing_ok=True)
         self.output = bytearray()
         self.deadline = time.monotonic() + 150
         self.proc = subprocess.Popen(
             ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std", "-nic", "none",
-             "-cpu", "qemu64,+rdrand,+rdseed,enforce", "-cdrom", str(iso.resolve()), "-boot", "d",
+             "-cpu", "qemu64,+rdrand,+rdseed,enforce", *(["-cdrom", str(iso.resolve()), "-boot", "d"] if iso else []),
              "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot", "-action", "panic=shutdown",
              *devices, "-qmp", f"unix:{control},server=on,wait=off"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
             env={**os.environ, **(environment or {})})
         try:
             self.qmp = Qmp(control, self.deadline)
-            self.wait("WOLFOS_DESKTOP_READY ")
-            self.wait("focus=terminal\r\n")
+            for line in self.READY:
+                self.wait(line)
         except Exception:
             print(self.text()[-8000:], file=sys.stderr)
             self.stop()
