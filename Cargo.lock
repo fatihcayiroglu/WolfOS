@@ -913,6 +913,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-store"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-web",
+]
+
+[[package]]
 name = "wolfos-web"
 version = "0.1.0"
 dependencies = [

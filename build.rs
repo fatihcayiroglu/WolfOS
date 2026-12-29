@@ -65,7 +65,8 @@ fn ring_objects(path: &std::path::Path, cargo: &str) -> Vec<PathBuf> {
     }).collect()
 }
 
-/// `get`, the desktop's program that speaks HTTPS (ADR-0462). rustls and
+/// `get` and `store`, the desktop's programs that speak HTTPS (ADR-0462,
+/// ADR-0537). rustls and
 /// ring are ordinary crates, so Cargo builds them, for a target of ours:
 /// `x86_64-unknown-none` has no vector registers, which ring needs and the
 /// kernel keeps for each program (ADR-0369). The library is built once for
@@ -73,9 +74,10 @@ fn ring_objects(path: &std::path::Path, cargo: &str) -> Vec<PathBuf> {
 fn web_app(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/web/src");
     println!("cargo:rerun-if-changed=user/web/Cargo.toml");
-    let library = cargo_app("get");
     let objects = ring_objects(path, &env::var("CARGO").expect("Cargo names itself"));
-    link_library(path, "get", &library, &objects);
+    for name in ["get", "store"] {
+        link_library(path, name, &cargo_app(name), &objects);
+    }
 }
 
 /// `win`, the desktop's program that runs Windows programs (ADR-0515): built

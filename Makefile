@@ -1199,6 +1199,8 @@ protected-desktop-smoke: windows-programs
 	# A Windows program plays and records (ADR-0521).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_windows_sound_smoke.py
 	python3 scripts/windows_sound_smoke.py $(OUT)/wolfos-protected-desktop.iso $(OUT)/windows
+	# WolfStore gets packages by HTTPS (ADR-0537).
+	python3 scripts/store_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
 
 .PHONY: e1000e-desktop-smoke
 e1000e-desktop-smoke: windows-programs

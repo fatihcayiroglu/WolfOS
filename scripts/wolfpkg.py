@@ -5,6 +5,11 @@
     wolfpkg.py publisher --key private.pem NAME [ADDRESS]   # the file for `pkg trust FILE`
     wolfpkg.py pack --key private.pem --name NAME --version 1.2.3 [--allow PERMISSION]... PROGRAM.elf NAME.wpkg
     wolfpkg.py show NAME.wpkg
+    wolfpkg.py catalog --key private.pem --serial N FOLDER   # then put FOLDER at ADDRESS
+
+A catalog (ADR-0537) offers each NAME-VERSION.wpkg of its folder, which has to
+be the publisher's own, with the first line of NAME.txt about it and, if there
+is one, the second line in Turkish. Each new catalog needs a higher serial.
 
 Keep the private key on a machine of your own. Whoever has it can upgrade every
 program its publisher installed on the machines that trust them. The
@@ -26,6 +31,9 @@ from wolfos_sign import PUBLIC_PREFIX, SignError, openssl, public_key
 HEAD = struct.Struct("<4sHH16sIIII32s32s")
 MAX_PROGRAM = 1 << 20
 PERMISSIONS = {"files": 1, "network": 2, "microphone": 4, "camera": 8}
+#: As `user/web/src/catalog.rs` has them.
+CATALOG = b"WolfPkg catalog v1\0"
+MOST_ITEMS, MOST_WORDS = 256, 72
 NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 
 
@@ -104,6 +112,37 @@ def show(package: bytes) -> dict:
             "allow": [permission for permission, bit in PERMISSIONS.items() if wanted & bit]}
 
 
+def words(line: str) -> str:
+    if not line or line != line.strip() or len(line) > MOST_WORDS or not line.isprintable():
+        raise SignError(f"{line!r}: a package is told of in 1 to {MOST_WORDS} letters")
+    return line
+
+
+def catalog(folder: Path, serial: int, private: Path) -> bytes:
+    """The folder's packages, signed. The newest version of each is offered."""
+    if not 0 < serial < 1 << 64:
+        raise SignError("a serial starts at 1")
+    newest: dict[str, tuple[int, str]] = {}
+    own = public_key(private).hex()
+    for file in sorted(folder.glob("*.wpkg")):
+        package = file.read_bytes()
+        told = show(package)
+        if told["key"] != own:
+            raise SignError(f"{file.name} is another publisher's")
+        if file.name != f"{told['name']}-{told['version']}.wpkg":
+            raise SignError(f"{file.name} has to be called {told['name']}-{told['version']}.wpkg")
+        about = (folder / f"{told['name']}.txt").read_text(encoding="utf-8").splitlines()
+        allow = sum(PERMISSIONS[permission] for permission in told["allow"])
+        line = f"{told['name']} {told['version']} {allow:#x} {len(package)} {hashlib.sha256(package).hexdigest()} {words(about[0] if about else '')}\n"
+        if len(about) > 1:
+            line += f"tr {words(about[1])}\n"
+        newest[told["name"]] = max(newest.get(told["name"], (0, "")), (packed_version(told["version"]), line))
+    if len(newest) > MOST_ITEMS:
+        raise SignError(f"a catalog offers up to {MOST_ITEMS} packages")
+    text = f"wolfpkg-catalog 1\nserial {serial}\n{''.join(line for _, line in newest.values())}".encode()
+    return text + f"signature {sign_bytes(CATALOG + text, private).hex()}\n".encode()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -116,7 +155,10 @@ def main(argv: list[str] | None = None) -> int:
     make.add_argument("--allow", action="append", default=[], choices=PERMISSIONS)
     make.add_argument("program", type=Path)
     make.add_argument("package", type=Path)
-    for each in (who, make):
+    offer = commands.add_parser("catalog")
+    offer.add_argument("--serial", type=int, required=True)
+    offer.add_argument("folder", type=Path)
+    for each in (who, make, offer):
         each.add_argument("--key", type=Path, required=True)
     look = commands.add_parser("show")
     look.add_argument("package", type=Path)
@@ -127,6 +169,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "pack":
             args.package.write_bytes(pack(args.program.read_bytes(), args.name, args.version, args.allow, args.key))
             print(f"packed {args.package}")
+        elif args.command == "catalog":
+            (args.folder / "catalog").write_bytes(catalog(args.folder, args.serial, args.key))
+            print(f"made {args.folder / 'catalog'}")
         else:
             for what, value in show(args.package.read_bytes()).items():
                 print(f"{what:8} {', '.join(value) or 'nothing' if isinstance(value, list) else value}")

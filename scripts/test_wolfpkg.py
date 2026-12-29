@@ -55,6 +55,32 @@ class Packages(unittest.TestCase):
             with self.assertRaises(SignError):
                 wolfpkg.publisher(self.key, name, address)
 
+    def test_a_catalog_offers_the_newest_of_each(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            for program, version in (("plot", "1.9.0"), ("plot", "1.10.0"), ("quiet", "1.0.0")):
+                (folder / f"{program}-{version}.wpkg").write_bytes(wolfpkg.pack(PROGRAM, program, version, ["camera"], self.key))
+            (folder / "plot.txt").write_text("Draws graphs\nGrafik çizer\n", encoding="utf-8")
+            (folder / "quiet.txt").write_text("Does nothing\n", encoding="utf-8")
+            whole = wolfpkg.catalog(folder, 3, self.key)
+            text, _, last = whole[:-1].rpartition(b"\n")
+            wolfpkg.verify(wolfpkg.CATALOG + text + b"\n", bytes.fromhex(last.decode().removeprefix("signature ")),
+                           wolfos_sign.public_key(self.key))
+            lines = text.decode().splitlines()
+            self.assertEqual(lines[:2], ["wolfpkg-catalog 1", "serial 3"])
+            self.assertTrue(lines[2].startswith(f"plot 1.10.0 0x8 {168 + len(PROGRAM)} ") and lines[2].endswith(" Draws graphs"))
+            self.assertEqual((lines[3], lines[4].split()[:2], len(lines)), ("tr Grafik çizer", ["quiet", "1.0.0"], 5))
+            for serial in (0, 1 << 64):
+                with self.assertRaises(SignError):
+                    wolfpkg.catalog(folder, serial, self.key)
+            (folder / "quiet.txt").write_text("Does \x1b[31mnothing\n")
+            with self.assertRaises(SignError):
+                wolfpkg.catalog(folder, 4, self.key)
+            (folder / "quiet.txt").write_text("Does nothing\n")
+            (folder / "quiet-1.0.0.wpkg").rename(folder / "quiet.wpkg")
+            with self.assertRaises(SignError):
+                wolfpkg.catalog(folder, 4, self.key)
+
 
 if __name__ == "__main__":
     unittest.main()

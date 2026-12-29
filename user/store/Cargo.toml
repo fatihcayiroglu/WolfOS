@@ -1,0 +1,17 @@
+[package]
+name = "wolfos-store"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfOS desktop program: packages from publishers the person trusts (ADR-0537)"
+
+# build.rs builds it for user/wolfos.json and links it like every program.
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+wolfos = { path = "../sdk/rust" }
+wolfos-web = { path = "../web" }
