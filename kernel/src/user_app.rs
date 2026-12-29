@@ -63,7 +63,7 @@ use crate::{
 const LOADER: &str = "win";
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 32] = [
+pub static PROGRAMS: [(&str, &str); 33] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -96,10 +96,11 @@ pub static PROGRAMS: [(&str, &str); 32] = [
     ("calc", "a calculator: calc, or calc SUM to print the answer (Rust)"),
     ("view", "shows a picture: view FILE.bmp (Rust)"),
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
+    ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 32] = [
+static IMAGES: [&[u8]; 33] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -132,6 +133,7 @@ static IMAGES: [&[u8]; 32] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at

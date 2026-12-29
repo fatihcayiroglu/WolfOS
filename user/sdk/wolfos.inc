@@ -120,7 +120,7 @@
 // pages a call and 8192 a process (ADR-0456).
 .equ SYS_TRAPS, 38         # (entry | 1 for the clock too, record, GS base) -> 0 (ADR-0514): a fault, and
                           # with bit 0 the end of each turn, writes 21 words to the record (R15 to R8,
-                          # RDI, RSI, RBP, RBX, RDX, RCX, RAX, RIP, RFLAGS, RSP, vector, error, address)
+                          # RBP, RDI, RSI, RDX, RCX, RBX, RAX, RIP, RFLAGS, RSP, vector, error, address)
                           # and goes on at entry, RDI = record, on the stack below it; entry 0 ends that
 .equ SYS_TRAP_RETURN, 39   # (record) -> goes on with its first 18 words
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
