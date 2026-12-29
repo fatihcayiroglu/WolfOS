@@ -10,7 +10,7 @@ import time
 
 from qemu_desktop_session_smoke import (
     APP_EXIT, APP_SPAWN, BELOW_STATUS, CELL, FRAME_OFFSET, HELLO_TEXT, Qmp, button, reader_run, rel,
-    seeded_size, wait_for,
+    ready, seeded_size, wait_for,
 )
 from qemu_wolfdisplay_dual_head_smoke import connected_loopback
 
@@ -201,6 +201,38 @@ def desktops(proc, qmp, out, deadline):
     print("PASS: windows went to another desktop and came back, WolfFiles was taken along", flush=True)
 
 
+def snapped(proc, qmp, out, deadline):
+    # ADR-0493: WolfTerminal carried by its title bar to the left edge gets that
+    # half, the keys give the lower quarter, and Down where it was. The log has
+    # the corner of what is in the frame.
+    r = ready(out.decode(errors="replace"))
+    for _ in range(4):
+        qmp.send(*rel(-1000, -1000))
+    qmp.send(*rel(r.tx + 100, r.ty - FRAME_OFFSET[1] // 2))
+    cols = (r.width // 2 - 2 * FRAME_OFFSET[0]) // CELL[0]
+
+    def step(act, corner):
+        start = len(out)
+        act()
+        wait_for(proc, out, f"WOLFOS_DESKTOP_MOVED window=2 x={corner[0]} y={corner[1]}\r\n".encode(), deadline, start)
+        return out[start:].decode(errors="replace")
+
+    def carry():
+        qmp.send(button(True))
+        qmp.send(*rel(-r.width, 200))
+        qmp.send(button(False))
+
+    log = step(carry, (FRAME_OFFSET[0], BELOW_STATUS + FRAME_OFFSET[1]))
+    if not re.search(rf"^WOLFOS_DESKTOP_RESIZE window=2 cols={cols} rows=\d+ maximized=0\r$", log, re.MULTILINE):
+        raise ValueError(f"WolfTerminal did not get half of the screen: {log}")
+    start = len(out)
+    qmp.keys("meta_l-down")
+    wait_for(proc, out, f"WOLFOS_DESKTOP_RESIZE window=2 cols={cols} rows=".encode(), deadline, start)
+    time.sleep(0.3)
+    step(lambda: qmp.keys("meta_l-down"), (r.tx, r.ty))
+    print("PASS: a window carried to the edge filled that half, then a quarter, and went back", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
@@ -232,6 +264,7 @@ def main():
                 # docs, notes, system, hello.txt, from the third row on.
                 carried(proc, qmp, out, deadline, 3, 5)
                 desktops(proc, qmp, out, deadline)
+                snapped(proc, qmp, out, deadline)
                 return 0
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 1, "reader",
                     0, reader_run(1, len(README))[3])
@@ -269,6 +302,7 @@ def main():
             # data, docs, notes, system, bootcopy.txt, hello.txt.
             carried(proc, qmp, out, time.monotonic() + 30, 4, 7)
             desktops(proc, qmp, out, time.monotonic() + 30)
+            snapped(proc, qmp, out, time.monotonic() + 30)
             return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         print(f"FAIL: {error}\n{out[-3000:].decode(errors='replace')}", file=sys.stderr)
