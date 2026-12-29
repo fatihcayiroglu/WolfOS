@@ -181,6 +181,9 @@ pub enum Error {
     /// The user let go of the disk (ADR-0482).
     #[cfg(any(test, wolfos_desktop))]
     Ejected,
+    /// Something of many changes is under way (ADR-0489).
+    #[cfg(any(test, wolfos_desktop))]
+    Busy,
 }
 
 /// Runs one extent record holds (ADR-0210).
