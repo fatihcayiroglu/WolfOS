@@ -100,11 +100,15 @@ class OutputTests(unittest.TestCase):
             self.rejected(unit, output + "WOLFOS_E1000E_ERROR reason=x\n")
 
 
+def presence(op=2, mac=wire.GUEST_MAC, ip=wire.GUEST_IP):
+    return wire.GATEWAY_MAC + wire.GUEST_MAC + b"\x08\x06" + wire.arp(op, mac, ip, wire.GATEWAY_MAC, wire.GATEWAY_IP)
+
+
 class Wire:
     """A good run, as `link.boot` returns it."""
 
     def __init__(self):
-        self.frames = wire.exchange() + link_wire.GOOD[2:]
+        self.frames = wire.exchange() + link_wire.GOOD[2:] + [presence()]
         for sequence in smoke.PROBE_PINGS:
             self.frames += [link_wire.ping(8, sequence), link_wire.ping(0, sequence)]
         self.received, self.queries, self.tcp_received = wire.RECEIVED, wire.QUERIES, [wire.tcp_payload()]
@@ -145,9 +149,19 @@ class WireTests(unittest.TestCase):
         run.frames[-1], run.frames[-3] = run.frames[-3], run.frames[-1]
         self.refused(run)
 
+    def test_the_guest_tells_its_address_once_before_the_probes(self):
+        at = Wire().frames.index(presence())
+        for others in ([], [presence()] * 2, [presence(op=1)], [presence(mac=wire.GATEWAY_MAC)], [presence(ip=wire.GATEWAY_IP)]):
+            run = Wire()
+            run.frames[at:at + 1] = others
+            self.refused(run)
+        run = Wire()
+        run.frames.append(run.frames.pop(at))
+        self.refused(run)
+
     def test_no_ping_leaves_while_the_link_is_down(self):
         run = Wire()
-        run.frames.insert(-12, link_wire.ping(8, link.DOWN[0]))
+        run.frames.insert(-13, link_wire.ping(8, link.DOWN[0]))
         self.refused(run)
 
 

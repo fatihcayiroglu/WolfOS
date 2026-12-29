@@ -84,8 +84,9 @@ def check_output(unit: str, output: str, code):
 
 
 def check_wire(run, counts) -> str | None:
-    """The session as the virtio-net proof checks it, then the link's return
-    and the probes, and nothing else."""
+    """The session as the virtio-net proof checks it, then the link's return,
+    the guest's word of its address to the gateway, sent unasked before the
+    probes (ADR-0509), and the probes, and nothing else."""
     problem = link.check_capture(run.frames)
     if problem:
         return problem
@@ -98,8 +99,9 @@ def check_wire(run, counts) -> str | None:
     problem = net.check_capture(run.frames[:confirm], counts, run.received, run.queries, run.tcp_received)
     if problem:
         return problem
-    after = [(item[0], item[1], item[5]) if item and item[0] == "icmp" else None for item in items[confirm + 2:]]
+    after = [(item[0], item[1], item[5]) if item and item[0] == "icmp" else item for item in items[confirm + 2:]]
     want = [("icmp", kind, sequence) for sequence in [link.AFTER, *PROBE_PINGS] for kind in (8, 0)]
+    want.insert(2, ("arp", 2, net.GUEST_MAC, net.GUEST_IP, net.GATEWAY_IP))
     if after != want:
         return f"after the lease was confirmed the wire held {after}, want {want}"
     expected = [item[5] for item in net.timed_packets(counts["dns_id"], counts["dns_port"]) if item[1] == net.GUEST_IP]
