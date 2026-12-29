@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn everything_said_is_said_in_turkish_too() {
-        let record = Record { cost: Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [1; 32] };
+        let record = Record { cost: Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [1; 32], chip: false };
         let other = Record { public: [2; 32], ..record };
         let same = |asking: &Asking| {
             for word in [title(asking), hint(asking)] {
@@ -150,7 +150,7 @@ mod tests {
                 assert_eq!(own(word, Language::English), word);
             }
         };
-        for (purpose, known) in [(Purpose::Unlock, true), (Purpose::Resume, true), (Purpose::Set, false), (Purpose::Remove, true)] {
+        for (purpose, known) in [(Purpose::Unlock, true), (Purpose::Resume, true), (Purpose::Set(false), false), (Purpose::Remove, true)] {
             let mut asking = Asking::new(purpose, known.then_some(record)).unwrap();
             same(&asking);
             asking.escape();

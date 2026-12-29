@@ -599,6 +599,12 @@ desktop-hibernate-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_hibernate_smoke.py
 	python3 scripts/qemu_desktop_hibernate_smoke.py $(OUT)/wolfos-normal.iso
 
+# What is left when the kernel stops itself or is reset (ADR-0526).
+.PHONY: desktop-stop-smoke
+desktop-stop-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_stop_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: desktop-idle-smoke
 desktop-idle-smoke:
 	$(MAKE) iso FLAVOR=normal

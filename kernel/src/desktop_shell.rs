@@ -55,7 +55,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault remove", b"vault lock ",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault remove", b"vault lock ",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
@@ -115,6 +115,8 @@ pub struct Facts {
     pub sound: bool,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
+    /// Whether there is a TPM the passphrase's key can be kept in (ADR-0525).
+    pub tpm: bool,
     /// Why the machine can't sleep, if it can't (ADR-0506).
     pub no_sleep: Option<&'static str>,
     /// How bright the machine's own screen is while it is used, where that
@@ -542,8 +544,10 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     let there = setup.vault.is_some();
     match wanted {
         b"" => {}
-        b"set" => {
-            reply.action = Action::Ask(if there { Purpose::Replace } else { Purpose::Set });
+        b"set tpm" if !facts.tpm => return reply.put(b"this machine has no TPM WolfOS can use\r\n"),
+        b"set" | b"set tpm" => {
+            let chip = wanted == b"set tpm";
+            reply.action = Action::Ask(if there { Purpose::Replace(chip) } else { Purpose::Set(chip) });
             return;
         }
         b"remove" if there => {
@@ -555,12 +559,17 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             reply.action = Action::Setup(setup);
         }
         b"remove" => {}
-        _ => return reply.put(b"vault set | remove, vault lock auto | manual\r\n"),
+        _ => return reply.put(b"vault set [tpm] | remove, vault lock auto | manual\r\n"),
     }
     let Some(vault) = &setup.vault else {
         return reply.put(b"no passphrase: the desktop does not lock and nothing is kept secret\r\nfrom who has the disk. `vault set` chooses one\r\n");
     };
     reply.line(format_args!("passphrase: set; trying one takes {} MiB, {} times over", vault.cost.blocks / 1024, vault.cost.passes));
+    if vault.chip {
+        reply.put(b"a part of its key is in this machine's TPM: without that, or once it is\r\ncleared, nothing opens, and the TPM stops who tries many passphrases\r\n");
+    } else if facts.tpm {
+        reply.put(b"`vault set tpm` keeps a part of its key in this machine's TPM\r\n");
+    }
     reply.put(if setup.patient {
         b"locks: when told to (Wolf+L, `lock`)\r\n"
     } else {
@@ -3588,7 +3597,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes, Up/Down recall,\r\n    Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3752,6 +3761,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
+            tpm: false,
             cpus: 4,
             width: 1280,
             height: 800,
@@ -3849,7 +3859,7 @@ mod tests {
     #[test]
     fn a_passphrase_is_asked_for_where_nobody_else_reads_it() {
         use wolfos_model::{argon2id::Cost, vault::Record};
-        let set = Setup { vault: Some(Record { cost: Cost { blocks: 19 << 10, passes: 3 }, salt: [1; 16], public: [2; 32] }), ..Setup::PLAIN };
+        let set = Setup { vault: Some(Record { cost: Cost { blocks: 19 << 10, passes: 3 }, salt: [1; 16], public: [2; 32], chip: false }), ..Setup::PLAIN };
         let mut shell = Shell::new();
         let mut run = |line: &str, setup| {
             typed(&mut shell, line.as_bytes());
@@ -3858,14 +3868,15 @@ mod tests {
         };
         assert_eq!(run("lock", Setup::PLAIN).0, Action::None);
         assert_eq!(run("lock", set).0, Action::Lock);
-        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set));
-        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace));
+        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set(false)));
+        assert_eq!(run("vault set tpm", Setup::PLAIN).0, Action::None);
+        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace(false)));
         assert_eq!(run("vault remove", set).0, Action::Ask(Purpose::Remove));
         assert_eq!(run("vault remove", Setup::PLAIN).0, Action::None);
         assert_eq!(run("vault lock manual", set).0, Action::Setup(Setup { patient: true, ..set }));
         assert_eq!(run("vault lock auto", Setup { patient: true, ..set }).0, Action::Setup(set));
         // One typed behind the command is not taken: it would stay on the screen.
-        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set | remove"));
+        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm] | remove"));
         assert!(run("vault", Setup::PLAIN).1.contains("no passphrase"));
         assert!(run("vault", set).1.contains("19 MiB, 3 times over"));
         assert_eq!(run("hibernate", set).0, Action::Hibernate);

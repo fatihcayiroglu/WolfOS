@@ -100,6 +100,8 @@ pub mod display_scale;
 pub mod ease;
 pub mod file_kinds;
 pub mod hibernation;
+pub mod kept_log;
+pub mod tpm_seal;
 pub mod vault;
 pub mod icons;
 pub mod lens;

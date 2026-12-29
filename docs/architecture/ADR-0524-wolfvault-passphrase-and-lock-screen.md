@@ -55,5 +55,5 @@ not be locked: whoever sat down at it had all that was open.
   record or state there, and so learn a passphrase typed later. Only a signed
   start prevents that, and there hibernation is still refused.
 - Suspended to RAM, everything stays in memory in the clear.
-- A sealed key of a TPM is still to come. There is one person, no accounts.
+- There is one person, no accounts.
 - QEMU only. On a physical machine WolfOS refuses to sleep or hibernate.

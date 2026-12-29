@@ -471,7 +471,7 @@ mod tests {
         }
     }
 
-    const RECORD: Record = Record { cost: crate::argon2id::Cost { blocks: 64, passes: 3 }, salt: [7; 16], public: [9; 32] };
+    const RECORD: Record = Record { cost: crate::argon2id::Cost { blocks: 64, passes: 3 }, salt: [7; 16], public: [9; 32], chip: false };
 
     #[test]
     fn choices_are_kept_and_nonsense_is_not() {

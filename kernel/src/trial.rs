@@ -30,6 +30,11 @@ pub fn restart_if_on() {
         // SAFETY: writing it has no effect but the time it takes.
         unsafe { x86_64::instructions::port::Port::<u8>::new(0x80).write(0) };
     }
+    restart();
+}
+
+/// Restart a machine that is lost.
+pub fn restart() {
     let none = x86_64::structures::DescriptorTablePointer { limit: 0, base: x86_64::VirtAddr::zero() };
     // SAFETY: the machine is lost anyway. An exception without a descriptor
     // table shuts the processor down, which resets a PC, whatever its

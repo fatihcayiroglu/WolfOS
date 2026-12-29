@@ -2262,7 +2262,7 @@ pub mod desk {
         }
 
         /// WolfFiles itself, for its disk's sake.
-        #[cfg(protected_desktop)]
+        #[cfg(wolfos_desktop)]
         pub fn volume_files(&mut self) -> &mut crate::wolf_files::Files<'static> {
             self.files
         }
@@ -4449,7 +4449,7 @@ pub mod desk {
         }
 
         /// The passphrase there is.
-        #[cfg(protected_desktop)]
+        #[cfg(wolfos_desktop)]
         pub fn passphrase(&self) -> Option<Record> {
             self.setup.vault
         }
@@ -8557,6 +8557,7 @@ pub mod desk {
 
         fn facts() -> Facts {
             Facts {
+                tpm: false,
                 sound: false,
                 cpus: 2,
                 width: 1024,
@@ -12556,7 +12557,7 @@ pub mod desk {
 
         /// What there is for the passphrase whose public key is all `n`.
         fn record(n: u8) -> Record {
-            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32] }
+            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32], chip: false }
         }
 
         /// Press Enter, and have what was typed give the key `n`.
@@ -12631,7 +12632,7 @@ pub mod desk {
             };
             say(&mut desk, b"vault set", &mut b.screen);
             press(&mut desk, ENTER_KEY, &mut b.screen);
-            assert!(desk.asks_for() == Some(Purpose::Set) && !desk.locked());
+            assert!(desk.asks_for() == Some(Purpose::Set(false)) && !desk.locked());
             press(&mut desk, ESCAPE, &mut b.screen);
             assert!(desk.asks_for().is_none() && stored(&mut desk).is_none());
             say(&mut desk, b"vault set", &mut b.screen);

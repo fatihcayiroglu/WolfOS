@@ -387,7 +387,7 @@ pub fn in_use(addr: u64) -> Option<bool> {
 }
 
 /// Hand out the frame at `addr`. False if it is in use or not the allocator's.
-#[cfg(protected_desktop)]
+#[cfg(wolfos_desktop)]
 pub fn take(addr: u64) -> bool {
     FRAMES.with(|state| state.take(addr))
 }

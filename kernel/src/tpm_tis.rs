@@ -18,46 +18,53 @@
 //! bounded by a poll budget and fails closed.
 
 /// Register offsets inside one locality's 4 KiB page.
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const REG_ACCESS: u16 = 0x00;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const REG_STS: u16 = 0x18;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const REG_DATA_FIFO: u16 = 0x24;
 
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const ACCESS_VALID: u8 = 0x80;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const ACCESS_ACTIVE_LOCALITY: u8 = 0x20;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const ACCESS_REQUEST_USE: u8 = 0x02;
 
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_VALID: u8 = 0x80;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_COMMAND_READY: u8 = 0x40;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_GO: u8 = 0x20;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_DATA_AVAIL: u8 = 0x10;
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_DATA_EXPECT: u8 = 0x08;
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub const ST_NO_SESSIONS: u16 = 0x8001;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub const CC_STARTUP: u32 = 0x0144;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub const CC_GET_RANDOM: u32 = 0x017B;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub const SU_CLEAR: u16 = 0x0000;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub const RC_SUCCESS: u32 = 0x0000;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub const RC_INITIALIZE: u32 = 0x0100;
 
 pub const HEADER_BYTES: usize = 10;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// Largest response this kernel accepts; a GetRandom of up to 32 bytes
 /// fits with room to spare.
 pub const MAX_RESPONSE_BYTES: usize = 64;
 
 /// One locality's registers. Reads and writes are single accesses of the
 /// stated width; the bus never retries or caches.
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub trait TisBus {
     fn read8(&mut self, offset: u16) -> u8;
     fn read32(&mut self, offset: u16) -> u32;
@@ -67,23 +74,23 @@ pub trait TisBus {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TisError {
     /// ACCESS never reported its valid bit.
-    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
     AccessInvalid,
     /// Locality 0 did not become active within the budget.
     LocalityTimeout,
     /// The TPM did not reach command-ready within the budget.
     NotReady,
     /// A status read never set its valid bit within the budget.
-    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
     StatusTimeout,
     /// The burst count stayed zero within the budget.
-    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
     NoBurst,
     /// The TPM stopped expecting data before the command was complete.
-    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
     ExpectDroppedEarly { written: usize },
     /// The TPM still expected data after the last command byte.
-    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
     ExpectAfterLastByte,
     /// No response became available within the budget.
     ResponseTimeout,
@@ -91,7 +98,7 @@ pub enum TisError {
     /// this kernel accepts.
     ResponseSize(u32),
     /// More data was available after the declared response size.
-    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
     TrailingData,
     /// Locality 0 was still active after it was released.
     ReleaseTimeout,
@@ -100,23 +107,24 @@ pub enum TisError {
     CommandSize,
     /// CRB (ADR-0163): `INTF_ID.InterfaceType` is not "CRB active". The
     /// CRB variants are built only where `tpm_crb` is.
-    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-crb-smoke"))]
     CrbInterface(u8),
     /// CRB: a command or response buffer lies outside the owned locality-0
     /// page, cannot hold a header, or overlaps the other buffer.
-    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-crb-smoke"))]
     CrbBuffer,
     /// CRB: `CTRL_STS.tpmSts` reports the TPM in an unrecoverable state.
-    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-crb-smoke"))]
     CrbFatal,
     /// CRB: a previous start was still pending.
-    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-crb-smoke"))]
     CrbBusy,
     /// CRB: goIdle was not acknowledged within the budget.
-    #[cfg(any(test, feature = "qemu-tpm-crb-smoke"))]
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-crb-smoke"))]
     CrbIdleTimeout,
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireError {
     Short,
@@ -128,7 +136,7 @@ pub enum WireError {
 
 /// How a locality was obtained, for the report line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub enum LocalityGrant {
     /// It was already active when the kernel looked (firmware left it).
     AlreadyActive,
@@ -138,7 +146,6 @@ pub enum LocalityGrant {
 
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 impl LocalityGrant {
-    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     pub const fn name(self) -> &'static str {
         match self {
             Self::AlreadyActive => "already_active",
@@ -147,18 +154,18 @@ impl LocalityGrant {
     }
 }
 
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 fn status<B: TisBus>(bus: &mut B) -> u32 {
     bus.read32(REG_STS)
 }
 
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 fn burst_count(sts: u32) -> u32 {
     (sts >> 8) & 0xffff
 }
 
 /// Poll `REG_STS` until `(sts & mask) == want` with STS_VALID set.
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 fn wait_status<B: TisBus>(bus: &mut B, mask: u8, want: u8, budget: u32) -> Option<u32> {
     for _ in 0..budget {
         let sts = status(bus);
@@ -171,14 +178,14 @@ fn wait_status<B: TisBus>(bus: &mut B, mask: u8, want: u8, budget: u32) -> Optio
     None
 }
 
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 fn locality_active(access: u8) -> bool {
     access & (ACCESS_VALID | ACCESS_ACTIVE_LOCALITY) == ACCESS_VALID | ACCESS_ACTIVE_LOCALITY
 }
 
 /// Make locality 0 the active locality (Linux `request_locality` /
 /// `check_locality`).
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub fn request_locality<B: TisBus>(bus: &mut B, budget: u32) -> Result<LocalityGrant, TisError> {
     let access = bus.read8(REG_ACCESS);
     if access & ACCESS_VALID == 0 {
@@ -198,7 +205,7 @@ pub fn request_locality<B: TisBus>(bus: &mut B, budget: u32) -> Result<LocalityG
 }
 
 /// Give locality 0 up (Linux `release_locality`) and check it is gone.
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 pub fn release_locality<B: TisBus>(bus: &mut B, budget: u32) -> Result<(), TisError> {
     bus.write8(REG_ACCESS, ACCESS_ACTIVE_LOCALITY);
     for _ in 0..budget {
@@ -224,24 +231,33 @@ pub fn transmit<B: TisBus>(
     if command.len() < HEADER_BYTES || command.len() > MAX_RESPONSE_BYTES {
         return Err(TisError::CommandSize);
     }
+    let result = send(bus, command, budget).and_then(|()| {
+        wait_status(bus, STS_DATA_AVAIL, STS_DATA_AVAIL, budget).ok_or(TisError::ResponseTimeout)?;
+        receive(bus, response, budget)
+    });
+    // Whatever happened, put the TPM back to ready so the next command
+    // (or the next owner) does not inherit a half-done exchange.
+    make_ready(bus);
+    result
+}
+
+/// End an exchange, done or not.
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
+pub fn make_ready<B: TisBus>(bus: &mut B) {
+    bus.write8(REG_STS, STS_COMMAND_READY);
+}
+
+/// Hand the TPM a whole command and have it begin. Locality 0 must be
+/// active. Who sent it calls [`make_ready`] in the end, whatever came of it.
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
+pub fn send<B: TisBus>(bus: &mut B, command: &[u8], budget: u32) -> Result<(), TisError> {
+    if command.len() < HEADER_BYTES {
+        return Err(TisError::CommandSize);
+    }
     if status(bus) as u8 & STS_COMMAND_READY == 0 {
         bus.write8(REG_STS, STS_COMMAND_READY);
         wait_status(bus, STS_COMMAND_READY, STS_COMMAND_READY, budget).ok_or(TisError::NotReady)?;
     }
-    let result = send_and_receive(bus, command, response, budget);
-    // Whatever happened, put the TPM back to ready so the next command
-    // (or the next owner) does not inherit a half-done exchange.
-    bus.write8(REG_STS, STS_COMMAND_READY);
-    result
-}
-
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
-fn send_and_receive<B: TisBus>(
-    bus: &mut B,
-    command: &[u8],
-    response: &mut [u8; MAX_RESPONSE_BYTES],
-    budget: u32,
-) -> Result<usize, TisError> {
     let last = command.len() - 1;
     for (index, &byte) in command.iter().enumerate() {
         wait_burst(bus, budget)?;
@@ -256,13 +272,24 @@ fn send_and_receive<B: TisBus>(
         }
     }
     bus.write8(REG_STS, STS_GO);
-    wait_status(bus, STS_DATA_AVAIL, STS_DATA_AVAIL, budget).ok_or(TisError::ResponseTimeout)?;
+    Ok(())
+}
+
+/// Whether the answer is there.
+#[cfg(wolfos_desktop)]
+pub fn finished<B: TisBus>(bus: &mut B) -> bool {
+    status(bus) as u8 & (STS_VALID | STS_DATA_AVAIL) == STS_VALID | STS_DATA_AVAIL
+}
+
+/// Take the answer that is there, and say how long it is.
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
+pub fn receive<B: TisBus>(bus: &mut B, response: &mut [u8], budget: u32) -> Result<usize, TisError> {
     for slot in response.iter_mut().take(HEADER_BYTES) {
         *slot = read_fifo_byte(bus, budget)?;
     }
     let declared = u32::from_be_bytes([response[2], response[3], response[4], response[5]]);
     let size = declared as usize;
-    if size < HEADER_BYTES || size > MAX_RESPONSE_BYTES {
+    if size < HEADER_BYTES || size > response.len() {
         return Err(TisError::ResponseSize(declared));
     }
     for slot in response.iter_mut().take(size).skip(HEADER_BYTES) {
@@ -275,7 +302,7 @@ fn send_and_receive<B: TisBus>(
     Ok(size)
 }
 
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 fn wait_burst<B: TisBus>(bus: &mut B, budget: u32) -> Result<(), TisError> {
     for _ in 0..budget {
         if burst_count(status(bus)) != 0 {
@@ -286,12 +313,13 @@ fn wait_burst<B: TisBus>(bus: &mut B, budget: u32) -> Result<(), TisError> {
     Err(TisError::NoBurst)
 }
 
-#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
+#[cfg(any(test, wolfos_desktop, feature = "qemu-tpm-tis-smoke"))]
 fn read_fifo_byte<B: TisBus>(bus: &mut B, budget: u32) -> Result<u8, TisError> {
     wait_status(bus, STS_DATA_AVAIL, STS_DATA_AVAIL, budget).ok_or(TisError::ResponseTimeout)?;
     Ok(bus.read8(REG_DATA_FIFO))
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// Anything that carries one TPM command and returns its response: the
 /// TIS FIFO here, the CRB buffer in `tpm_crb` (ADR-0163), a model in host
 /// tests.
@@ -327,6 +355,7 @@ pub fn with_locality<B: TisBus, R>(
     Ok((grant, result))
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// `TPM2_GetRandom(bytesRequested)` with no sessions, as Linux builds it
 /// when no HMAC session is configured.
 pub fn get_random_command(bytes: u16) -> [u8; 12] {
@@ -338,6 +367,7 @@ pub fn get_random_command(bytes: u16) -> [u8; 12] {
     out
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// `TPM2_Startup(TPM_SU_CLEAR)` (Linux `tpm2_startup`).
 pub fn startup_clear_command() -> [u8; 12] {
     let mut out = [0u8; 12];
@@ -348,6 +378,7 @@ pub fn startup_clear_command() -> [u8; 12] {
     out
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// The response code of a well-formed no-session response header.
 pub fn response_code(response: &[u8]) -> Result<u32, WireError> {
     if response.len() < HEADER_BYTES {
@@ -364,6 +395,7 @@ pub fn response_code(response: &[u8]) -> Result<u32, WireError> {
     Ok(u32::from_be_bytes([response[6], response[7], response[8], response[9]]))
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// The random bytes of a successful GetRandom response: a header, then a
 /// TPM2B (big-endian u16 size and that many bytes), and nothing else.
 pub fn get_random_bytes(response: &[u8], requested: u16) -> Result<&[u8], WireError> {
@@ -381,6 +413,7 @@ pub fn get_random_bytes(response: &[u8], requested: u16) -> Result<&[u8], WireEr
     Ok(&response[HEADER_BYTES + 2..])
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExchangeError {
     Transport(TisError),
@@ -424,6 +457,7 @@ fn get_random_active<B: TisBus>(
     Ok(RandomReport { grant, startup_sent: drawn.startup_sent, bytes: drawn.bytes, nonzero: drawn.nonzero })
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// What one GetRandom over any [`Exchange`] returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RandomDraw {
@@ -434,6 +468,7 @@ pub struct RandomDraw {
     pub nonzero: bool,
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 /// Read `requested` random bytes over an already held transport, sending
 /// `TPM2_Startup(CLEAR)` first only if the TPM answers
 /// `TPM_RC_INITIALIZE`. Shared by the TIS FIFO and the CRB transport
