@@ -62,6 +62,12 @@ use crate::{
 /// Windows programs (ADR-0515). Never writable at the same time.
 const LOADER: &str = "win";
 
+/// Whether this is that program as it came with the kernel; a file is not
+/// for being called the same.
+fn is_loader(name: &str, file: &[u8]) -> bool {
+    name == LOADER && image(LOADER) == Some(file)
+}
+
 /// The programs the shell can start: name and a few words about it.
 pub static PROGRAMS: [(&str, &str); 33] = [
     ("hello", "prints a greeting from Ring 3"),
@@ -306,6 +312,8 @@ struct Proc {
     tables: usize,
     /// Pages it mapped at run time (ADR-0350).
     heap: user_heap::Heap,
+    /// Its heap may have executable pages: `is_loader`.
+    loader: bool,
     /// Registers to resume with; registered as a saved context while the
     /// process is preempted, yielding or sleeping.
     frame: UserSyscallFrame,
@@ -908,6 +916,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         tables: table_count,
         // The window hangs from the image's own page directory.
         heap: user_heap::Heap::new(frames[2], rip),
+        loader: is_loader(name.as_str(), image),
         frame: UserSyscallFrame {
             registers: SavedGprs { rdi: start.argc, rsi: start.argv, ..SavedGprs::default() },
             hardware: InterruptReturn {
@@ -2365,7 +2374,7 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
             }
             user_heap::SYS_MEM_MAP if c == 0 => proc.heap.map(frames, a, b),
             user_heap::SYS_MEM_UNMAP if c == 0 => proc.heap.unmap(frames, a, b).map(|()| 0),
-            user_heap::SYS_MEM_PROTECT => proc.heap.protect(frames, a, b, c, proc.info.name.as_str() == LOADER).map(|()| 0),
+            user_heap::SYS_MEM_PROTECT => proc.heap.protect(frames, a, b, c, proc.loader).map(|()| 0),
             _ => Err(user_heap::Fail::Invalid),
         };
         proc.info.frames = proc.info.leased + proc.heap.held();
