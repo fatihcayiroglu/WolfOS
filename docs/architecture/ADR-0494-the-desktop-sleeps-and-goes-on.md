@@ -58,4 +58,4 @@ the registers one by one.
 that it was tried on: chipset registers beyond the ICH9's, bridges, graphics
 without its firmware's help, MTRRs and microcode that firmware should bring back
 are not handled. The machine can't be woken by the network or by USB. QEMU always
-reports the power button as what woke it. Hibernation is separate and not there.
+reports the power button as what woke it. Hibernation is ADR-0497.

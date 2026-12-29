@@ -1954,10 +1954,27 @@ pub struct VtdUnitOwner {
     ir_may_be_live: bool,
     /// Next free invalidation-queue slot.
     queue_tail: u16,
+    /// Status bits an earlier, verified shutdown left set, see
+    /// [`Self::expect_latched`]; none on a unit fresh from reset.
+    latched: u32,
 }
 
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 impl VtdUnitOwner {
+    /// This unit was in use since its reset and its shutdown was verified
+    /// (ADR-0497): RTPS and IRTPS stay set in it, for no command clears them.
+    /// They are then no reason to refuse it; every other bit still is.
+    ///
+    /// What is lost is that SRTP and SIRTP are seen to complete by a bit that
+    /// rises. The specification has hardware clear the bit when it is given
+    /// the command, and a read behind the write waits for it, so two reads
+    /// that show it set still say the command is done; and both base
+    /// registers are read back, and both caches invalidated, as always.
+    #[cfg(any(test, protected_desktop))]
+    pub const fn expect_latched(&mut self) {
+        self.latched = VTD_GSTS_ROOT_TABLE_SET | crate::vtd_ir::VTD_GSTS_IRTPS;
+    }
+
     /// Register base of the owned unit.
     #[cfg(test)]
     pub const fn register_base(&self) -> u64 {
@@ -2004,6 +2021,7 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
         root_may_be_live: false,
         ir_may_be_live: false,
         queue_tail: 0,
+        latched: 0,
     })
 }
 
@@ -2712,7 +2730,8 @@ fn vtd_require_root_only(gsts: u32) -> Result<(), IommuError> {
 /// or accessor that is not bound to this unit all refuse before
 /// any register access. Then GSTS must read fully idle (see
 /// `vtd_require_idle`; in particular RTPS clear, so the SRTP
-/// completion is an observed transition, not a stale bit). A
+/// completion is an observed transition, not a stale bit; but see
+/// [`VtdUnitOwner::expect_latched`]). A
 /// generation is minted and the owner marked possibly-live before
 /// the first write, so a failure after it can never leave a usable
 /// token and dropping the owner poisons the unit. Writes RTADDR,
@@ -2746,7 +2765,8 @@ pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
     }
     vtd_owner_binds(owner, regs, unit)?;
     check_unit_identity(regs, unit)?;
-    vtd_require_idle(regs.read32(VTD_REG_GSTS)?)?;
+    let gsts = regs.read32(VTD_REG_GSTS)?;
+    vtd_require_idle(if gsts == u32::MAX { gsts } else { gsts & !owner.latched })?;
     let generation = VTD_OWNERSHIP.mint_generation(owner.slot)?;
     owner.root_may_be_live = true;
     regs.write64(VTD_REG_RTADDR, root_table_address)?;
@@ -2788,7 +2808,8 @@ pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
     if !completed {
         return Err(IommuError::EnableTimeout);
     }
-    vtd_require_root_only(regs.read32(VTD_REG_GSTS)?)?;
+    let gsts = regs.read32(VTD_REG_GSTS)?;
+    vtd_require_root_only(if gsts == u32::MAX { gsts } else { gsts & !(owner.latched & !VTD_GSTS_ROOT_TABLE_SET) })?;
     Ok(VtdRootTableVerified {
         register_base: unit.register_base,
         segment: unit.segment,

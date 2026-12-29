@@ -318,8 +318,9 @@ pub fn heard(regs: &mut impl Registers) {
 
 /// Take the receive ring away from the controller and give it back empty;
 /// the caller makes a new `Receive` for it. The link and the transmit ring
-/// go on. No multicast from here on: whoever starts anew waits for one frame,
-/// and a router's advertisement must not come in its place.
+/// go on. From here on only what is addressed to this controller alone:
+/// whoever starts anew waits for one frame, and neither a router's
+/// advertisement nor its question whose address this is may come in its place.
 pub fn restart_receive(regs: &mut impl Registers, ring: RingAt) -> Result<(), Error> {
     check_ring(ring)?;
     regs.write(RCTL, 0);
@@ -327,7 +328,7 @@ pub fn restart_receive(regs: &mut impl Registers, ring: RingAt) -> Result<(), Er
     let _ = regs.read(STATUS);
     regs.pause(2);
     place(regs, ring, RDBAL)?;
-    regs.write(RCTL, RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
+    regs.write(RCTL, RCTL_ENABLE | RCTL_STRIP_CRC);
     Ok(())
 }
 
@@ -616,7 +617,7 @@ mod tests {
         assert!((0..128).all(|word| nic.log.contains(&(MTA + 4 * word, 0))));
         assert!(!nic.log.iter().any(|w| w.0 == 0xd0), "no interrupt is enabled");
         restart_receive(&mut nic, RX).unwrap();
-        assert_eq!(nic.get(RCTL), RCTL_ENABLE | RCTL_BROADCAST | RCTL_STRIP_CRC);
+        assert_eq!(nic.get(RCTL), RCTL_ENABLE | RCTL_STRIP_CRC);
     }
 
     #[test]

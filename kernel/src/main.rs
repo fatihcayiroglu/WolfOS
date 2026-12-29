@@ -274,6 +274,8 @@ mod ps2_mouse;
 mod desktop_session;
 #[cfg(protected_desktop)]
 mod desktop_sleep;
+#[cfg(protected_desktop)]
+mod hibernation;
 // What it shows, painted at each screen's own resolution (ADR-0445).
 #[cfg(wolfos_desktop)]
 mod desktop_output;

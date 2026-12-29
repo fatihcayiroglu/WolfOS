@@ -573,6 +573,13 @@ desktop-sleep-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_sleep_smoke.py
 	python3 scripts/qemu_desktop_sleep_smoke.py $(OUT)/wolfos-normal.iso
 
+# Hibernation from and to a disk WolfOS is installed on (ADR-0497).
+.PHONY: desktop-hibernate-smoke
+desktop-hibernate-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_hibernate_smoke.py
+	python3 scripts/qemu_desktop_hibernate_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: desktop-idle-smoke
 desktop-idle-smoke:
 	$(MAKE) iso FLAVOR=normal

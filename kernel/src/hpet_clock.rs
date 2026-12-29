@@ -302,12 +302,13 @@ mod mmio {
     }
 
     /// Let the counter go on from `counted`, what `counter` said before a
-    /// sleep, if that halted it: the clock never goes back. Boot CPU only.
+    /// sleep, if that halted it or another start had it: the clock never goes
+    /// back. Boot CPU only.
     #[cfg(protected_desktop)]
-    pub fn go_on(counted: u64) {
+    pub fn go_on(counted: u64, another_start: bool) {
         let target = VirtAddr::new(HPET_VIRTUAL_ADDRESS);
         let config = read_config(target);
-        if config & CONF_ENABLE_CNF == 0 {
+        if another_start || config & CONF_ENABLE_CNF == 0 {
             BEFORE.store(counted.wrapping_sub(read_counter(target)), core::sync::atomic::Ordering::Relaxed);
             write_config(target, config | CONF_ENABLE_CNF);
         }

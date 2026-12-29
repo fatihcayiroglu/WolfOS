@@ -1106,23 +1106,33 @@ pub mod machine_sleep {
         becomes(cpu, DOZING)
     }
 
+    /// BSP: an INIT for every other processor, whatever it does: also for one
+    /// that is not online yet, was given up, or has no mailbox. From then on
+    /// it runs nothing and touches no memory until it is started.
+    pub fn reset_others() -> bool {
+        const ALL_BUT_SELF: u32 = 0b11 << 18;
+        write(ipi_layout::ICR_LOW_OFFSET, ALL_BUT_SELF | INIT);
+        icr_idle()
+    }
+
+    const INIT: u32 = 0x4500;
+    const START: u32 = 0x4600;
+    fn order(m: &Mailbox, command: u32) -> bool {
+        write(ipi_layout::ICR_HIGH_OFFSET, m.lapic_id.load(Ordering::Relaxed) << 24);
+        write(ipi_layout::ICR_LOW_OFFSET, command);
+        icr_idle()
+    }
+
     /// BSP: start AP `cpu` where `stop` had it. An INIT, which a processor that
     /// was just reset is not hurt by, then the start-up IPI with the
     /// trampoline's page; twice, as the MultiProcessor Specification has it.
     pub fn start(cpu: usize, stage: &Stage) -> bool {
-        const INIT: u32 = 0x4500;
-        const START: u32 = 0x4600;
         let Some(m) = mailbox(cpu).filter(|m| m.state.load(Ordering::Acquire) == DOZING) else { return false };
         stage.aim(m.page.load(Ordering::Acquire) as *mut u8);
-        let order = |command: u32| {
-            write(ipi_layout::ICR_HIGH_OFFSET, m.lapic_id.load(Ordering::Relaxed) << 24);
-            write(ipi_layout::ICR_LOW_OFFSET, command);
-            icr_idle()
-        };
-        if !order(INIT) {
+        if !order(m, INIT) {
             return false;
         }
         suspend::pause(10_000);
-        (0..2).any(|_| order(START | (stage.trampoline >> 12) as u32) && becomes(cpu, IDLE))
+        (0..2).any(|_| order(m, START | (stage.trampoline >> 12) as u32) && becomes(cpu, IDLE))
     }
 }

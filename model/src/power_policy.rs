@@ -66,22 +66,38 @@ pub enum Lid {
     #[default]
     Dark,
     Sleep,
+    /// Off, with the session kept on the disk (ADR-0497).
+    Hibernate,
     PowerOff,
 }
 
+/// Where the machine keeps its session while it rests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rest {
+    Memory,
+    Disk,
+}
+
 impl Lid {
-    pub const ALL: [Self; 4] = [Self::Nothing, Self::Dark, Self::Sleep, Self::PowerOff];
+    pub const ALL: [Self; 5] = [Self::Nothing, Self::Dark, Self::Sleep, Self::Hibernate, Self::PowerOff];
     pub fn code(self) -> &'static str {
-        ["nothing", "dark", "sleep", "off"][self as usize]
+        ["nothing", "dark", "sleep", "hibernate", "off"][self as usize]
     }
     pub fn name(self) -> &'static str {
-        ["Nothing", "Screen off", "Sleep", "Power off"][self as usize]
+        ["Nothing", "Screen off", "Sleep", "Hibernate", "Power off"][self as usize]
     }
     pub fn find(code: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|lid| lid.code().as_bytes() == code)
     }
     pub fn step(self, step: i8) -> Self {
-        Self::ALL[(self as i8 + step).rem_euclid(4) as usize]
+        Self::ALL[(self as i8 + step).rem_euclid(Self::ALL.len() as i8) as usize]
+    }
+    fn rest(self) -> Option<Rest> {
+        match self {
+            Self::Sleep => Some(Rest::Memory),
+            Self::Hibernate => Some(Rest::Disk),
+            _ => None,
+        }
     }
 }
 
@@ -130,8 +146,8 @@ pub struct Step {
     /// What was warned of is not so any more.
     pub calm: bool,
     pub off: Option<Reason>,
-    /// The machine is to sleep.
-    pub sleep: bool,
+    /// The machine is to sleep, or to hibernate.
+    pub rest: Option<Rest>,
 }
 
 /// At this charge, in percent, a battery that is not charged is empty.
@@ -181,9 +197,11 @@ impl Policy {
         self.light == Light::Dark
     }
 
-    /// The machine slept: its screens are on, and nobody has been away.
+    /// The machine slept: its screens are on, nobody has been away, and what
+    /// it was to be switched off for is looked at anew.
     pub fn woken(&mut self, now: u32) {
         (self.used, self.light) = (now, Light::On);
+        (self.danger, self.warned, self.ended) = (None, false, false);
     }
 
     /// `busy`: something is played or filmed that wants to be watched.
@@ -200,9 +218,9 @@ impl Policy {
         self.lid_open = open;
         // Once for each time it is closed: a machine that is woken under a
         // closed lid, or can't sleep, is not sent to sleep over and over.
-        if lid == Lid::Sleep && self.lid_shut.is_some_and(|since| now.saturating_sub(since) >= SURE) {
+        if let Some(rest) = lid.rest() && self.lid_shut.is_some_and(|since| now.saturating_sub(since) >= SURE) {
             self.lid_shut = None;
-            step.sleep = true;
+            step.rest = Some(rest);
         }
         self.covered = !open && lid != Lid::Nothing;
 
@@ -322,7 +340,7 @@ mod tests {
         let open = Readings { lid_open: Some(true), ..WALL };
         let mut policy = Policy::NEW;
         let mut sleeps = |from: u32, to: u32, readings: &Readings| {
-            (from..to).filter(|&now| policy.step(now, Profile::Balanced, Lid::Sleep, readings, false).sleep).collect::<Vec<_>>()
+            (from..to).filter(|&now| policy.step(now, Profile::Balanced, Lid::Sleep, readings, false).rest.is_some()).collect::<Vec<_>>()
         };
         assert_eq!(sleeps(0, 10, &open), []);
         assert_eq!(sleeps(10, 1000, &shut), [15]);
@@ -334,7 +352,13 @@ mod tests {
         // Woken under the lid, the screen goes dark again.
         policy.woken(1100);
         assert_eq!(policy.light(), Light::On);
-        assert_eq!(policy.step(1100, Profile::Balanced, Lid::Sleep, &shut, false).light, Some(Light::Dark));
+        let mut policy = policy;
+        assert_eq!((1101..1200).find_map(|now| {
+            let step = policy.step(now, Profile::Balanced, Lid::Hibernate, if now < 1105 { &open } else { &shut }, false);
+            step.rest.map(|rest| (now, rest))
+        }), Some((1110, Rest::Disk)));
+        policy.woken(1200);
+        assert_eq!(policy.step(1200, Profile::Balanced, Lid::Sleep, &shut, false).light, Some(Light::Dark));
     }
 
     #[test]
@@ -345,6 +369,10 @@ mod tests {
         assert_eq!(steps, [
             (5, Step { warn: Some((Reason::Empty, 60)), ..Step::default() }), (65, Step { off: Some(Reason::Empty), ..Step::default() }),
         ]);
+        // Whoever comes back from the disk may still have no charger.
+        assert_eq!(run(&mut policy, 200, 300, &empty), []);
+        policy.woken(300);
+        assert_eq!(run(&mut policy, 300, 400, &empty).iter().map(|step| step.0).collect::<Vec<_>>(), [305, 365]);
         let mut policy = Policy::NEW;
         assert_eq!(run(&mut policy, 0, 60, &empty).len(), 1);
         assert_eq!(run(&mut policy, 60, 100, &battery(3, Flow::Charging)), [(60, Step { calm: true, ..Step::default() })]);

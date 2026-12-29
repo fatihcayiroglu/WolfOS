@@ -179,24 +179,28 @@ def check_unprotected(output: str) -> str | None:
 
 
 class Desktop(NetDesktop):
-    """The booted desktop with any devices, typed at like a person would."""
+    """The booted desktop with any devices, typed at like a person would.
+    Without an ISO it starts from its disk."""
 
-    def __init__(self, iso: Path, root: Path, devices: list[str], environment: dict[str, str] | None = None):
+    # What it says once it can be typed at.
+    READY = ("WOLFOS_DESKTOP_READY ", "focus=terminal\r\n")
+
+    def __init__(self, iso: Path | None, root: Path, devices: list[str], environment: dict[str, str] | None = None):
         control = root / "qmp.sock"
         control.unlink(missing_ok=True)
         self.output = bytearray()
         self.deadline = time.monotonic() + 150
         self.proc = subprocess.Popen(
             ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std", "-nic", "none",
-             "-cpu", "qemu64,+rdrand,+rdseed,enforce", "-cdrom", str(iso.resolve()), "-boot", "d",
+             "-cpu", "qemu64,+rdrand,+rdseed,enforce", *(["-cdrom", str(iso.resolve()), "-boot", "d"] if iso else []),
              "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot", "-action", "panic=shutdown",
              *devices, "-qmp", f"unix:{control},server=on,wait=off"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
             env={**os.environ, **(environment or {})})
         try:
             self.qmp = Qmp(control, self.deadline)
-            self.wait("WOLFOS_DESKTOP_READY ")
-            self.wait("focus=terminal\r\n")
+            for line in self.READY:
+                self.wait(line)
         except Exception:
             print(self.text()[-8000:], file=sys.stderr)
             self.stop()

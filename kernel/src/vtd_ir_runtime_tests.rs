@@ -1931,6 +1931,46 @@ fn translation_off_under_ir_keeps_ir_then_the_root_shutdown_tolerates_latched_ir
     );
 }
 
+/// A machine back from the disk (ADR-0497) opens the unit another kernel shut
+/// down since the last reset: both pointers' status bits are still set.
+#[test]
+fn a_unit_whose_shutdown_was_proven_opens_again_only_for_who_expects_it() {
+    let _guard = amdvi_state_guard();
+    let mut fake = Fake::new();
+    let (mut owner, root, ir) = translating_under_ir(&mut fake);
+    disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8).unwrap();
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    super::super::verify_vtd_unit_shutdown(&mut owner, &mut fake, unit(), 8).unwrap();
+    drop(owner);
+    assert_eq!(fake.gsts, VTD_GSTS_RTPS | VTD_GSTS_IRTPS);
+
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let writes = fake.register_writes();
+    let publish = |owner: &mut VtdUnitOwner, fake: &mut Fake| {
+        super::super::publish_and_verify_vtd_root_table(owner, fake, unit(), ROOT, 8)
+    };
+    assert_eq!(publish(&mut owner, &mut fake).err(), Some(IommuError::DeviceMismatch));
+    owner.expect_latched();
+    // Nothing else is expected.
+    for (other, why) in [
+        (VTD_GSTS_CFIS, IommuError::DeviceMismatch), (VTD_GSTS_QIES, IommuError::DeviceMismatch),
+        (VTD_GSTS_IRES, IommuError::DeviceMismatch), (VTD_GSTS_TES, IommuError::UnitAlreadyEnabled),
+    ] {
+        fake.gsts |= other;
+        assert_eq!(publish(&mut owner, &mut fake).err(), Some(why));
+        fake.gsts &= !other;
+    }
+    assert_eq!(fake.register_writes(), writes);
+    let root = publish(&mut owner, &mut fake).unwrap();
+    let ir = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    enable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8).unwrap();
+    // And is shut down and proven as the first time.
+    disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8).unwrap();
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    super::super::verify_vtd_unit_shutdown(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert!(!owner.root_may_be_live());
+}
+
 #[test]
 fn translation_off_under_ir_refuses_bad_tokens_and_unexpected_status() {
     let _guard = amdvi_state_guard();

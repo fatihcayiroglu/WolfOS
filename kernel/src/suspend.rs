@@ -318,7 +318,7 @@ static PM1A_EVT: AtomicU64 = AtomicU64::new(0);
 static SLP_TYPES: AtomicU64 = AtomicU64::new(0);
 
 /// Why `enter` returned: the machine did not sleep.
-const STILL_RUNNING: u64 = 1;
+pub const STILL_RUNNING: u64 = 1;
 
 extern "C" fn enter(_base: *mut u8) -> u64 {
     let types = SLP_TYPES.load(Ordering::Relaxed);
@@ -638,6 +638,17 @@ impl Armed {
         // page.
         let outcome = unsafe { wolfos_s3_save_and_sleep(self.stage.page(), enter) };
         // Here either after a resume (0) or because the machine stayed up.
+        serial::init();
+        outcome == 0
+    }
+
+    /// Keep this processor's state and call `copy`, which is to keep the
+    /// machine's memory. True where that memory was brought back at another
+    /// start (ADR-0497), false in the machine that goes on.
+    #[cfg(protected_desktop)]
+    pub fn keep(&self, copy: extern "C" fn(*mut u8) -> u64) -> bool {
+        // SAFETY: as in `sleep`; what comes back is this page and this stack.
+        let outcome = unsafe { wolfos_s3_save_and_sleep(self.stage.page(), copy) };
         serial::init();
         outcome == 0
     }

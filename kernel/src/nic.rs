@@ -73,6 +73,21 @@ pub fn write_ping(out: &mut [u8], mac: Mac, gateway: Mac, sequence: u16) -> Resu
     net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
 }
 
+/// Tell the gateway, unasked, which address answers for `GUEST_IP`: without a
+/// session just before, it would ask everyone before it answers a ping.
+#[cfg(e1000e)]
+pub fn write_presence(out: &mut [u8], mac: Mac, gateway: Mac) -> Result<usize, net::Error> {
+    let said = net::Arp {
+        op: net::ArpOp::Reply,
+        sender_mac: mac,
+        sender_ip: GUEST_IP,
+        target_mac: gateway,
+        target_ip: GATEWAY_IP,
+    };
+    let length = said.write(&mut out[net::ETH_HEADER..])?;
+    net::write_ethernet(out, gateway, mac, net::ETHERTYPE_ARP, length)
+}
+
 /// The sequence number of an echo reply to this proof's ping, if `frame`
 /// is one with the data sent.
 pub fn echo_reply(frame: &[u8], mac: Mac) -> Option<u16> {

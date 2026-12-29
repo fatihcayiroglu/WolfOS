@@ -2080,6 +2080,12 @@ pub mod desk {
             self.files.disk_mark()
         }
 
+        /// WolfFiles itself, for its disk's sake.
+        #[cfg(protected_desktop)]
+        pub fn volume_files(&mut self) -> &mut crate::wolf_files::Files<'static> {
+            self.files
+        }
+
         pub fn files_on_disk(&self) -> bool {
             self.files.on_disk()
         }

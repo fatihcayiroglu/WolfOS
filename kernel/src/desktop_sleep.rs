@@ -19,7 +19,7 @@ use x86_64::instructions::port::Port;
 
 use crate::ap_desktop::machine_sleep::{self, Lapic};
 use crate::suspend::{self, Plan, Stage};
-use crate::{acpi_power::Fadt, bsp_stack, hpet_clock, pmm, serial, user_app, wolf_files};
+use crate::{hibernation, acpi_power::Fadt, bsp_stack, hpet_clock, pmm, serial, user_app, wolf_files};
 
 global_asm!(
     r#"
@@ -60,6 +60,8 @@ const WAITS: u8 = 0;
 const RUNS: u8 = 1;
 const ASLEEP: u8 = 2;
 const OVER: u8 = 3;
+/// Its memory is on the disk and the machine is to be switched off.
+const GONE: u8 = 4;
 static SESSION: AtomicU8 = AtomicU8::new(OVER);
 
 /// Where the drivers and the session were when the other was called. Boot CPU
@@ -80,7 +82,28 @@ pub struct Woken {
     pub lost: usize,
 }
 
-static mut OUTCOME: Result<Woken, &'static str> = Err("not_asked");
+/// How the session is to sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// In S3.
+    Memory,
+    /// Switched off, with its memory on the disk (ADR-0497).
+    Disk,
+    /// It is a new one, and goes on as the one `hibernation::load` read.
+    Back,
+}
+static mut WAY: Way = Way::Memory;
+
+/// How that went.
+#[derive(Clone, Copy, Debug)]
+pub enum Slept {
+    Woken(Woken),
+    /// The machine did not stop. Its memory is copied and is to be put on the
+    /// disk.
+    Copied,
+    Not(&'static str),
+}
+static mut OUTCOME: Slept = Slept::Not("not_asked");
 
 /// What sleeping needs, or why this machine can't.
 struct Ready {
@@ -112,6 +135,7 @@ fn lay_out(first: extern "C" fn() -> !) {
 pub fn prepare(info: crate::acpi_layout::RsdpInfo, power: Option<&crate::acpi_walk::PowerPlan>, hhdm: u64, bsp: u32, entries: &[&limine::memmap::Entry]) {
     lay_out(begin);
     SESSION.store(WAITS, Ordering::Relaxed);
+    hibernation::prepare(hhdm, entries);
     let ready = (|| {
         let power = power.ok_or("no_power_plan")?;
         let plan = crate::acpi_walk::sleep_plan(info, power, hhdm, entries)?;
@@ -147,6 +171,11 @@ fn ready() -> Result<&'static Ready, &'static str> {
 /// Why this machine does not sleep, if it does not.
 pub fn refusal() -> Option<&'static str> {
     ready().err()
+}
+
+/// The frame processors are brought back from.
+pub fn stage() -> Option<u64> {
+    ready().ok().map(|ready| ready.stage.trampoline)
 }
 
 extern "C" fn begin() -> ! {
@@ -211,17 +240,27 @@ pub fn asleep() -> bool {
 /// waiting session holds. One that is over has given back everything.
 pub fn frames_kept() -> i64 {
     let round = ROUND.swap(0, Ordering::Relaxed);
-    if asleep() { round } else { round - TAKEN.load(Ordering::Relaxed) }
+    if asleep() || SESSION.load(Ordering::Relaxed) == GONE { round } else { round - TAKEN.load(Ordering::Relaxed) }
 }
 
 /// The session's side: let go of everything, sleep, and come back with new
 /// devices. Interrupts are off, before and after, and no program runs on any
 /// other processor.
-pub fn nap() -> (Option<Hands>, Result<Woken, &'static str>) {
+pub fn nap(way: Way) -> (Option<Hands>, Slept) {
+    // SAFETY: boot CPU only; `sleep` reads it afterwards.
+    unsafe { WAY = way };
     SESSION.store(ASLEEP, Ordering::Relaxed);
     leave();
     // SAFETY: boot CPU only; `sleep` is done with it.
     (hands(), unsafe { OUTCOME })
+}
+
+/// The session's side: let go of everything for good. Its memory is on the disk.
+pub fn depart() -> ! {
+    SESSION.store(GONE, Ordering::Relaxed);
+    leave();
+    // Nobody calls it any more.
+    crate::halt_forever()
 }
 
 /// Have the machine sleep, and the session wait to be called again: the
@@ -229,25 +268,21 @@ pub fn nap() -> (Option<Hands>, Result<Woken, &'static str>) {
 #[inline(never)]
 pub fn sleep() {
     x86_64::instructions::interrupts::disable();
-    let outcome = ready().and_then(suspended);
+    // SAFETY: boot CPU only; the session waits.
+    let way = unsafe { WAY };
+    let outcome = ready().and_then(|ready| suspended(ready, way)).unwrap_or_else(Slept::Not);
     match outcome {
-        Ok(Woken { button, lost }) => serial::write_fmt(format_args!("WOLFOS_WOKEN by_button={} processors_lost={lost}\n", u8::from(button))),
-        Err(why) => serial::write_fmt(format_args!("WOLFOS_SLEEP_FAILED reason={why}\n")),
+        Slept::Woken(Woken { button, lost }) => serial::write_fmt(format_args!("WOLFOS_WOKEN by_button={} processors_lost={lost}\n", u8::from(button))),
+        Slept::Copied => {}
+        Slept::Not(why) => serial::write_fmt(format_args!("WOLFOS_SLEEP_FAILED reason={why}\n")),
     }
     // SAFETY: boot CPU only; the session waits.
     unsafe { OUTCOME = outcome };
     SESSION.store(WAITS, Ordering::Relaxed);
 }
 
-fn suspended(ready: &Ready) -> Result<Woken, &'static str> {
-    let Ready { stage, plan, fadt } = ready;
-    let lapic = Lapic::save().ok_or("no_local_apic")?;
-    // From here on the trampoline can bring a processor back.
-    let armed = stage.arm(plan, fadt)?;
-    if let Err(why) = no_bridges(armed.pci.bridges) {
-        armed.disarm();
-        return Err(why);
-    }
+/// Stop every AP that runs: those that did, and how many did not.
+fn stop_others() -> (u32, usize) {
     let (mut stopped, mut lost) = (0u32, 0);
     for cpu in user_app::online_aps() {
         if machine_sleep::stop(cpu) {
@@ -257,14 +292,61 @@ fn suspended(ready: &Ready) -> Result<Woken, &'static str> {
             lost += 1;
         }
     }
+    (stopped, lost)
+}
+
+/// Start those again: how many did not come.
+fn start_others(stopped: u32, stage: &Stage) -> usize {
+    let mut lost = 0;
+    for cpu in user_app::online_aps().filter(|cpu| stopped & 1 << cpu != 0) {
+        if !machine_sleep::start(cpu, stage) {
+            user_app::lose_ap(cpu);
+            lost += 1;
+        }
+    }
+    lost
+}
+
+/// Go on as the session that was read from the disk. Comes back if that can't
+/// be done.
+fn go_back() -> &'static str {
+    let why = hibernation::leap(|| {
+        machine_sleep::reset_others();
+        // One that takes its INIT late would run on in memory that is no
+        // longer what it was. The MultiProcessor Specification gives it
+        // 10 ms; behind a busy hypervisor it may be later.
+        crate::suspend::pause(100_000);
+    });
+    hibernation::forget();
+    why
+}
+
+fn suspended(ready: &Ready, way: Way) -> Result<Slept, &'static str> {
+    if way == Way::Back {
+        return Err(go_back());
+    }
+    let Ready { stage, plan, fadt } = ready;
+    let lapic = Lapic::save().ok_or("no_local_apic")?;
+    // From here on the trampoline can bring a processor back.
+    let armed = stage.arm(plan, fadt)?;
+    if let Err(why) = no_bridges(armed.pci.bridges) {
+        armed.disarm();
+        return Err(why);
+    }
+    if way == Way::Disk && let Err(why) = hibernation::make_room() {
+        armed.disarm();
+        return Err(why);
+    }
+    let (stopped, mut lost) = stop_others();
     serial::write_fmt(format_args!(
-        "WOLFOS_SLEEPING state=s3 pci={} processors_stopped={} vector={:#x} trampoline_bytes={}\n",
-        armed.pci.count, stopped.count_ones(), stage.vector, armed.code,
+        "WOLFOS_SLEEPING state={} pci={} processors_stopped={} vector={:#x} trampoline_bytes={}\n",
+        if way == Way::Disk { "disk" } else { "s3" }, armed.pci.count, stopped.count_ones(), stage.vector, armed.code,
     ));
     let (before, clock) = (user_app::cycles(), hpet_clock::counter());
     // Its state goes into the trampoline's own page.
     stage.aim(stage.page());
-    let slept = armed.sleep();
+    // Every frame is copied here, and is as it was if it is brought back.
+    let slept = if way == Way::Disk { armed.keep(hibernation::copy) } else { armed.sleep() };
     armed.disarm();
     let mut status = 0;
     if slept {
@@ -272,7 +354,7 @@ fn suspended(ready: &Ready) -> Result<Woken, &'static str> {
         let (restored, pm) = suspend::restore_pci(&armed.pci);
         lapic.restore();
         if let Some(clock) = clock {
-            hpet_clock::go_on(clock);
+            hpet_clock::go_on(clock, way == Way::Disk);
         }
         // SAFETY: the FADT names this port as the PM1 event block; reading
         // its status changes nothing.
@@ -281,13 +363,19 @@ fn suspended(ready: &Ready) -> Result<Woken, &'static str> {
             "WOLFOS_AWAKE pci_restored={restored}/{} pm_restored={} pm1_status={status:#06x}\n", armed.pci.count, u8::from(pm),
         ));
     }
-    for cpu in user_app::online_aps().filter(|cpu| stopped & 1 << cpu != 0) {
-        if !machine_sleep::start(cpu, stage) {
-            user_app::lose_ap(cpu);
-            lost += 1;
+    lost += start_others(stopped, stage);
+    match (slept, way) {
+        (true, Way::Disk) => {
+            // The copies are of no more use.
+            if !hibernation::give_back() {
+                serial::write_line("WOLFOS_HIBERNATION_ERROR reason=frames_not_returned");
+            }
+            Ok(Slept::Woken(Woken { button: false, lost }))
         }
+        (true, _) => Ok(Slept::Woken(Woken { button: status & 1 << 8 != 0, lost })),
+        (false, Way::Disk) => Ok(Slept::Copied),
+        (false, _) => Err("machine_did_not_sleep"),
     }
-    if slept { Ok(Woken { button: status & 1 << 8 != 0, lost }) } else { Err("machine_did_not_sleep") }
 }
 
 /// Whether the session is on the stack made for it.

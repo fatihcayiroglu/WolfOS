@@ -953,11 +953,20 @@ fn log_smp() {
     }
 }
 
+static mut GENERATOR: Option<crate::entropy::Generator> = None;
+
+/// Seed the generator anew when the next one asks: what this one would give
+/// was on a disk.
+#[cfg(protected_desktop)]
+fn forget_random() {
+    // SAFETY: boot CPU only, between two calls.
+    unsafe { *(&raw mut GENERATOR) = None };
+}
+
 /// Programs' random numbers (ADR-0462): the generator is seeded from the
 /// processor when one first asks. Without a source the answer is no.
 #[inline(never)]
 pub(crate) fn random(bytes: &mut [u8]) -> bool {
-    static mut GENERATOR: Option<crate::entropy::Generator> = None;
     // SAFETY: boot CPU only; the desktop alone serves calls.
     let generator = unsafe { &mut *(&raw mut GENERATOR) };
     if generator.is_none() {
@@ -1586,9 +1595,9 @@ fn used(desk: &mut Desk<'_>, shown: &mut Shown<'_>) -> bool {
 }
 
 /// See to the screens' light, the processors' speed, and a machine that is too
-/// hot or whose battery is empty. True if it is to be switched off.
+/// hot or whose battery is empty: `OFF` says if it is to be switched off.
 #[inline(never)]
-fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) -> bool {
+fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
     // SAFETY: as in `used`, which is done with it.
     let policy = unsafe { &mut *(&raw mut POLICY) };
     let (profile, lid) = desk.power();
@@ -1623,14 +1632,29 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) -> bool {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=power reason={error}\n"));
     }
     #[cfg(protected_desktop)]
-    if step.sleep {
-        ask_to_sleep();
+    if let Some(rest) = step.rest {
+        ask_to_sleep(if rest == power_policy::Rest::Disk { Way::Disk } else { Way::Memory });
     }
     if let Some(reason) = step.off {
         serial::write_fmt(format_args!("WOLFOS_POWER_OFF reason={}\n", reason.code()));
+        // Nothing is lost with what is not saved, if the disk can hold it.
+        #[cfg(protected_desktop)]
+        if reason == power_policy::Reason::Empty {
+            let refused = crate::desktop_sleep::refusal().or_else(|| crate::hibernation::refusal(desk.volume_files()));
+            if refused.is_none() {
+                OFF.store(IF_AWAKE, Ordering::Relaxed);
+                return ask_to_sleep(Way::Disk);
+            }
+        }
+        OFF.store(NOW, Ordering::Relaxed);
     }
-    step.off.is_some()
 }
+
+/// Whether the machine is to be switched off, or is if it does not hibernate.
+static OFF: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+const NOW: u8 = 1;
+#[cfg(protected_desktop)]
+const IF_AWAKE: u8 = 2;
 
 /// Why the desktop can't be shown; the boot then halts as it always did.
 fn unavailable(reason: &str) -> ! {
@@ -1946,7 +1970,11 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
         }
         Action::Sleep => {
             #[cfg(protected_desktop)]
-            ask_to_sleep();
+            ask_to_sleep(Way::Memory);
+        }
+        Action::Hibernate => {
+            #[cfg(protected_desktop)]
+            ask_to_sleep(Way::Disk);
         }
         Action::Poweroff | Action::Reboot => stop_machine(action, boot.power.as_ref()),
     }
@@ -1997,10 +2025,16 @@ fn stop_machine(action: Action, power: Option<&acpi_walk::PowerPlan>) {
 /// from which tick on.
 #[cfg(protected_desktop)]
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Whether with its memory on the disk.
+#[cfg(protected_desktop)]
+static ON_DISK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(protected_desktop)]
+use crate::desktop_sleep::{Slept, Way};
 
 #[cfg(protected_desktop)]
-fn ask_to_sleep() {
+fn ask_to_sleep(way: Way) {
     const LET_GO: u64 = user_app::TICK_HZ as u64 / 2;
+    ON_DISK.store(way == Way::Disk, Ordering::Relaxed);
     ASKED.store(user_app::ticks() + LET_GO, Ordering::Relaxed);
 }
 
@@ -2020,11 +2054,15 @@ fn doze<'d>(
     ASKED.store(0, Ordering::Relaxed);
     let refused = crate::desktop_sleep::refusal().or((!shown.returns()).then_some("unknown_display"));
     // Their slices end first: nothing may use the devices any more.
+    let way = if ON_DISK.load(Ordering::Relaxed) { Way::Disk } else { Way::Memory };
+    let refused = refused.or_else(|| crate::hibernation::refusal(desk.volume_files()).filter(|_| way == Way::Disk));
     let refused = refused.or_else(|| (!user_app::quiet_aps()).then_some("a_program_does_not_stop"));
     x86_64::instructions::interrupts::enable();
     if let Some(why) = refused {
         serial::write_fmt(format_args!("WOLFOS_SLEEP_REFUSED reason={why}\n"));
-        return tell(desk, format_args!("The machine does not sleep: {}", crate::desktop_shell::Spaced(why)));
+        slept_or_off(false);
+        let what = if way == Way::Disk { "hibernate" } else { "sleep" };
+        return tell(desk, format_args!("The machine does not {what}: {}", crate::desktop_shell::Spaced(why)));
     }
     services.borrow_mut().stop();
     crate::desktop_disk::settle();
@@ -2040,15 +2078,17 @@ fn doze<'d>(
         let mut services = services.borrow_mut();
         (services.device, services.link) = (&mut silent.0, &mut silent.1);
     }
-    let (hands, outcome) = crate::desktop_sleep::nap();
-    if let Some(hands) = hands {
-        let mut services = services.borrow_mut();
-        // SAFETY: as in `desktop`.
-        (services.device, services.link) = unsafe { (&mut *hands.device, &mut *hands.link) };
-        // A network that is switched off stays so.
-        let Services { network, link, .. } = &mut *services;
-        let policy = *network.policy();
-        network.decide(&policy, *link);
+    let (hands, slept) = crate::desktop_sleep::nap(way);
+    take_over(services, hands);
+    let outcome = match slept {
+        Slept::Woken(woken) => Ok(woken),
+        Slept::Not(why) => Err(why),
+        // This machine goes on only if the disk did not take its memory.
+        Slept::Copied => Err(store(boot, desk, services)),
+    };
+    slept_or_off(outcome.is_ok());
+    if way == Way::Disk && outcome.is_ok() {
+        forget_random();
     }
     // The clock, the keyboard and the mouse, as at the start.
     let restored = mode.and_then(ps2_mouse::restore);
@@ -2087,6 +2127,69 @@ fn doze<'d>(
         Ok(_) if !lit => tell(desk, format_args!("A screen did not come back")),
         Ok(_) => {}
     }
+}
+
+#[cfg(protected_desktop)]
+fn slept_or_off(slept: bool) {
+    if OFF.load(Ordering::Relaxed) == IF_AWAKE {
+        OFF.store(if slept { 0 } else { NOW }, Ordering::Relaxed);
+    }
+}
+
+/// The devices of a new round in place of those there were.
+#[cfg(protected_desktop)]
+fn take_over(services: &RefCell<Services<'_>>, hands: Option<crate::desktop_sleep::Hands>) {
+    let Some(hands) = hands else { return };
+    let mut services = services.borrow_mut();
+    // SAFETY: as in `desktop`.
+    (services.device, services.link) = unsafe { (&mut *hands.device, &mut *hands.link) };
+    // A network that is switched off stays so.
+    let Services { network, link, .. } = &mut *services;
+    let policy = *network.policy();
+    network.decide(&policy, *link);
+}
+
+/// Put the machine's memory on the disk and switch off. Comes back only with
+/// why it is not there.
+#[cfg(protected_desktop)]
+#[inline(never)]
+fn store(boot: &Boot, desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> &'static str {
+    let stage = crate::desktop_sleep::stage().unwrap_or(0);
+    match crate::hibernation::write(desk.volume_files(), stage) {
+        Ok(done) => {
+            serial::write_fmt(format_args!("WOLFOS_HIBERNATED frames={} stored={}\n", done.frames, done.stored));
+            services.borrow_mut().stop();
+            crate::desktop_disk::settle();
+            // SAFETY: boot CPU only; `leave` reads it once the devices are closed.
+            unsafe { LEAVING = boot.power.map(|plan| (Action::Poweroff, plan)) };
+            crate::desktop_sleep::depart()
+        }
+        Err(why) => {
+            if !crate::hibernation::give_back() {
+                serial::write_line("WOLFOS_HIBERNATION_ERROR reason=frames_not_returned");
+            }
+            why
+        }
+    }
+}
+
+/// Go on as the session that hibernated, if its memory is on `files`' disk.
+/// Comes back if not, with what the user should know of it.
+#[cfg(protected_desktop)]
+#[inline(never)]
+fn come_back(files: &mut wolf_files::Files<'_>, services: &RefCell<Services<'_>>) -> Option<&'static str> {
+    use crate::hibernation::Found;
+    let why = match crate::hibernation::load(files) {
+        Found::Nothing => return None,
+        Found::Void(why) => why,
+        Found::Ready => {
+            let (hands, slept) = crate::desktop_sleep::nap(Way::Back);
+            take_over(services, hands);
+            if let Slept::Not(why) = slept { why } else { "not_known" }
+        }
+    };
+    serial::write_fmt(format_args!("WOLFOS_HIBERNATION_VOID reason={why}\n"));
+    Some(why)
 }
 
 #[cfg(protected_desktop)]
@@ -2292,6 +2395,8 @@ fn desktop(
             }
         }
     }
+    #[cfg(protected_desktop)]
+    let lost = come_back(wolf_files, &services);
     // The kernel WolfStart gave up on, which someone waits for.
     let mut gave_up = false;
     if let Some(state) = wolf_files.system() {
@@ -2417,6 +2522,10 @@ fn desktop(
         frame.width, frame.height, p.x, p.y, p.width, p.height, 4 * frame.stride,
     ));
 
+    #[cfg(protected_desktop)]
+    if let Some(why) = lost {
+        tell(&mut desk, format_args!("The saved session did not come back: {}", crate::desktop_shell::Spaced(why)));
+    }
     if gave_up && let Err(error) = desk.notify(b"the update did not start: this is the version before it") {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=notice reason={error}\n"));
     }
@@ -2490,7 +2599,9 @@ fn desktop(
                 #[cfg(protected_desktop)]
                 doze(&mut desk, &mut shown, &boot, &services, (&mut packets, &mut keyboard, &mut pointer, &mut look));
                 let busy = services.borrow_mut().watched();
-                if pressed || save_power(busy, &mut desk, &mut shown) {
+                save_power(busy, &mut desk, &mut shown);
+                let due = OFF.compare_exchange(NOW, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+                if pressed || due {
                     let done = desk.power_off().map(Some);
                     if ran(done, "power", &boot, &packets, &services, &mut desk, &mut shown) {
                         return halt(&mut desk, &services);

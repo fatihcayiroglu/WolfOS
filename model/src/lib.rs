@@ -90,6 +90,7 @@ pub mod trash;
 pub mod display_scale;
 pub mod ease;
 pub mod file_kinds;
+pub mod hibernation;
 pub mod icons;
 pub mod lens;
 pub mod narrator;

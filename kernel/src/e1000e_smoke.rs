@@ -402,6 +402,10 @@ fn start<'a>(
     Ok((port, Mac(mac), random))
 }
 
+/// How many frames meant for the session may come before the answer to a
+/// probe's ping.
+const STRAYS: usize = 8;
+
 /// A good frame at each address the probes will have denied, then `probes`.
 fn probe(
     frames: &Frames,
@@ -409,12 +413,21 @@ fn probe(
     mac: Mac,
     probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
+    port.send(|out| nic::write_presence(out, mac, nic::GATEWAY_MAC))?;
     let mut io = Io { port, mac, sequence: FIRST_PROBE };
     for role in [READ_TARGET, REVOKED] {
-        if io.read(frames.dma[role])? != 0 {
-            return Err("read_before_probes_failed");
+        // What was still under way to the session may come before the answer.
+        let mut strays = 0;
+        loop {
+            frames.page(role).fill(0);
+            if io.read(frames.dma[role])? != 0 {
+                return Err("read_before_probes_failed");
+            }
+            match check_read(frames, role) {
+                Err(_) if strays < STRAYS => strays += 1,
+                checked => break checked?,
+            }
         }
-        check_read(frames, role)?;
     }
     probes(&mut io, frames)
 }

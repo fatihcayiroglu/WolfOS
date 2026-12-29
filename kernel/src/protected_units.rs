@@ -7,6 +7,8 @@
 //! is refused. Every step goes through the sealed producers of
 //! `iommu_backend`, and a unit is left only by its proven shutdown.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::amdvi_ir::{
     AMDVI_BLOCKING_IRT_ENTRIES, AMDVI_IRT_MAX_LEN_FIELD, AMDVI_IRTE_BLOCKED, amdvi_blocking_irt_ok, amdvi_irte,
     amdvi_remappable_msi,
@@ -183,6 +185,12 @@ impl Remapper for Vtd<'_, '_, '_> {
 pub(crate) const VTD_PAGES: usize = 1;
 pub(crate) const VTD_FRAMES: usize = 6;
 
+/// This kernel, or the one that brought it back from the disk, opened the
+/// VT-d unit before and proved its shutdown.
+static SHUT: AtomicBool = AtomicBool::new(false);
+/// GSTS.IRTPS: the interrupt table's pointer was set.
+const GSTS_INTERRUPT_TABLE_POINTER: u32 = crate::vtd_ir::VTD_GSTS_IRTPS;
+
 /// The desktop behind a VT-d unit, whose registers `window` reaches. `quiet`
 /// says on return that the unit no longer holds any of `frames`.
 pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[u64; VTD_FRAMES], quiet: &mut bool) -> Outcome {
@@ -202,8 +210,11 @@ pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[
         iec_queued: 0,
         iqa_latched: false,
     };
-    let active = GSTS_TES | GSTS_ROOT_TABLE_POINTER | GSTS_QIES | GSTS_IRES;
-    if unit.r32(VTD_REG_GSTS)? & active != 0 {
+    let status = unit.r32(VTD_REG_GSTS)?;
+    // As the last round left it, if nothing reset it since: its two pointers
+    // stay set. Nothing else opens the unit.
+    let shut = SHUT.load(Ordering::Relaxed) && status == GSTS_ROOT_TABLE_POINTER | GSTS_INTERRUPT_TABLE_POINTER;
+    if status & (GSTS_TES | GSTS_ROOT_TABLE_POINTER | GSTS_QIES | GSTS_IRES) != 0 && !shut {
         return Err("unit_already_active");
     }
     if !unit.clean()? {
@@ -219,6 +230,9 @@ pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[
     // them back.
     *quiet = false;
     let mut owner = claim_vtd_unit(declared).map_err(refused("claim_unit"))?;
+    if shut {
+        owner.expect_latched();
+    }
     let token = publish_and_verify_vtd_root_table(&mut owner, &mut unit, declared, root_phys, MAX_POLLS)
         .map_err(refused("root_publish"))?;
     let mut live = Vtd {
@@ -263,6 +277,7 @@ pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[
     if seal.owner.root_may_be_live() || unit.r32(VTD_REG_GSTS)? & (GSTS_TES | GSTS_QIES | GSTS_IRES) != 0 {
         return Err("unit_still_live");
     }
+    SHUT.store(true, Ordering::Relaxed);
     *quiet = true;
     entered?;
     ended(clean, hhdm, canary)?;

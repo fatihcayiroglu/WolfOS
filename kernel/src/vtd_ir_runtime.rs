@@ -259,7 +259,7 @@ fn submit_and_wait<P: VtdIrPlatform>(
 /// this owner. Then requires ECAP QI and IR, and GSTS showing at
 /// most RTPS (so QIES, IRTPS and IRES transitions are observed, not
 /// stale; IRTPS latches in QEMU, so a second enable in one boot
-/// refuses). Every IRTE is written not-present and read back, the
+/// refuses, unless the owner was told to expect it). Every IRTE is written not-present and read back, the
 /// queue cleared, IQH confirmed at 0, and only then is the owner
 /// marked IR-live and a generation minted, before the first write.
 ///
@@ -301,8 +301,9 @@ pub fn enable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     if start & (VTD_GSTS_QIES | VTD_GSTS_IRES) != 0 {
         return Err(IommuError::UnitAlreadyEnabled);
     }
-    // Translation must be off and nothing but a latched RTPS set.
-    if start & !VTD_GSTS_RTPS != 0 {
+    // Translation must be off and nothing but a latched RTPS set, and IRTPS
+    // where the owner knows of an earlier shutdown.
+    if start & !(VTD_GSTS_RTPS | owner.latched) != 0 {
         return Err(IommuError::DeviceMismatch);
     }
     for index in 0..VTD_IR_TABLE_ENTRIES {
@@ -360,7 +361,7 @@ fn enable_steps<P: VtdIrPlatform>(
         platform,
         VTD_GSTS_QIES,
         true,
-        VTD_GSTS_TES | VTD_GSTS_IRES | VTD_GSTS_IRTPS,
+        (VTD_GSTS_TES | VTD_GSTS_IRES | VTD_GSTS_IRTPS) & !owner.latched,
         max_polls,
     )?;
     // QEMU reports IQA only once QIE has latched it.
