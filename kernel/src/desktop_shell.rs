@@ -525,6 +525,10 @@ pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Argument
     any
 }
 
+/// Why the memory is not put on the disk: nobody said that it may lie there
+/// without a key that is kept elsewhere (ADR-0513).
+pub const NOT_ALLOWED: &str = "the_disk_would_show_what_is_open";
+
 /// `power`: how the machine treats power (ADR-0487); `power saver` and the
 /// others choose, and `power lid off` what closing the lid does.
 #[inline(never)]
@@ -535,11 +539,12 @@ fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut R
         let mut parts = words(wanted);
         let chosen = match (parts.next(), parts.next(), parts.next()) {
             (Some(b"lid"), Some(code), None) => power_policy::Lid::find(code).map(|lid| setup.lid = lid),
+            (Some(b"hibernate"), Some(code), None) => [(&b"unprotected"[..], true), (b"off", false)].iter().find(|(name, _)| *name == code).map(|&(_, exposed)| setup.exposed = exposed),
             (Some(code), None, _) => power_policy::Profile::find(code).map(|power| setup.power = power),
             _ => None,
         };
         if chosen.is_none() {
-            return reply.put(b"power saver | balanced | performance, power lid nothing | dark | sleep |\r\n  hibernate | off\r\n");
+            return reply.put(b"power saver | balanced | performance, power lid nothing | dark | sleep |\r\n  hibernate | off\r\npower hibernate unprotected | off\r\n");
         }
         reply.action = Action::Setup(setup);
     }
@@ -550,6 +555,7 @@ fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut R
         None => reply.line(format_args!("screen: stays on")),
     }
     reply.line(format_args!("lid closed: {}", setup.lid.name()));
+    reply.put(if setup.exposed { b"hibernation: allowed, readable by who has the disk\r\n" } else { b"hibernation: off\r\n" });
 }
 
 /// Milliwatts, shown in watts.
@@ -3430,6 +3436,7 @@ impl Shell {
             if &copy[..n] == b"hibernate" {
                 reply.ran = Some("hibernate");
                 return match facts.no_sleep {
+                    None if !facts.setup.exposed => reply.put(b"not hibernated: whoever has the disk could read what is open.\r\n`power hibernate unprotected` allows it all the same\r\n"),
                     None => {
                         reply.action = Action::Hibernate;
                         reply.put(b"saving the session: the next start goes on with it\r\n");
@@ -3766,7 +3773,11 @@ mod tests {
         let reply = typed(&mut shell, b"sleep\r");
         assert_eq!((reply.ran, reply.action), (Some("sleep"), Action::Sleep));
         let reply = typed(&mut shell, b"hibernate\r");
-        assert_eq!((reply.ran, reply.action), (Some("hibernate"), Action::Hibernate));
+        assert_eq!((reply.ran, reply.action), (Some("hibernate"), Action::None), "not without being allowed to");
+        assert!(text(&reply).contains("whoever has the disk"));
+        typed(&mut shell, b"hibernate");
+        let allowed = shell.input(b"\r", || Facts { setup: Setup { exposed: true, ..Setup::PLAIN }, ..facts() });
+        assert_eq!((allowed.ran, allowed.action), (Some("hibernate"), Action::Hibernate));
         typed(&mut shell, b"sleep now");
         assert_eq!(shell.input(b"\r", facts).action, Action::None);
         typed(&mut shell, b"sleep");
@@ -4885,6 +4896,9 @@ mod tests {
         let mut chosen = |words: &str| Shell::new().input_with(format!("{words}\r").as_bytes(), facts, &mut NoVolume, &mut procs).action;
         assert_eq!(chosen("power saver"), Action::Setup(Setup { power: power_policy::Profile::Saver, ..Setup::PLAIN }));
         assert_eq!(chosen("power lid sleep"), Action::Setup(Setup { lid: power_policy::Lid::Sleep, ..Setup::PLAIN }));
+        assert_eq!(chosen("power hibernate unprotected"), Action::Setup(Setup { exposed: true, ..Setup::PLAIN }));
+        assert_eq!(chosen("power hibernate off"), Action::Setup(Setup::PLAIN));
+        assert_eq!(chosen("power hibernate on"), Action::None);
         assert_eq!(chosen("power lid hibernate"), Action::Setup(Setup { lid: power_policy::Lid::Hibernate, ..Setup::PLAIN }));
         assert_eq!(chosen("power lid off"), Action::Setup(Setup { lid: power_policy::Lid::PowerOff, ..Setup::PLAIN }));
         for wrong in ["power fast", "power lid", "power saver now", "power lid off now"] {

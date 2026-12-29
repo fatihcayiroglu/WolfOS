@@ -190,6 +190,15 @@ def install(iso, root):
         desktop.enter("disk install", "WOLFOS_DESKTOP_COMMAND name=disk_install\r\n")
         desktop.wait("WOLFOS_DESKTOP_STORAGE storage=disk formatted=1\r\n")
         desktop.enter("layout us", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
+        # Not before the person says that the disk may show what is open
+        # (ADR-0513); the other parts are about what comes after.
+        for command in ("power lid hibernate", "hibernate"):
+            desktop.enter(command, f"WOLFOS_DESKTOP_COMMAND name={command.split()[0]}\r\n")
+        desktop.hear(2)
+        if "WOLFOS_SLEEPING" in desktop.text() or desktop.qmp.execute("query-status")["status"] != "running":
+            raise ValueError("a machine hibernated without being allowed to")
+        desktop.enter("power hibernate unprotected", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
+        desktop.enter("power lid dark", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
         leave(desktop, "poweroff", None)
 
     Machine(root, image).run("installation", body, iso=iso)
@@ -380,6 +389,14 @@ def laptop(installed):
             desktop.wait("WOLFOS_POWER_OFF reason=battery_empty\r\n")
             gone(desktop)
 
+        def drain_unallowed(desktop):
+            desktop.enter("layout us", "WOLFOS_DESKTOP_COMMAND name=layout_us\r\n")
+            desktop.enter("power hibernate off", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
+            put(desktop, 2, 0, 41, 23)
+            desktop.wait("WOLFOS_POWER_OFF reason=battery_empty\r\n")
+            desktop.proc.wait(60)
+            desktop.hear(0.1)
+
         def charge(desktop):
             put(desktop, 2, WALL, 41, 23)
             time.sleep(8)
@@ -395,6 +412,9 @@ def laptop(installed):
             require(check_back(output, frames, 1, ("nvme",)))
         if "WOLFOS_POWER_" in output.replace("WOLFOS_POWER_LIGHT", "").replace("WOLFOS_POWER_CEILING", ""):
             raise ValueError("a battery being charged was taken for an empty one")
+        output = machine.run("an empty battery, hibernation not allowed", drain_unallowed)
+        if "WOLFOS_SLEEPING" in output or "WOLFOS_HIBERNATED" in output or headers(image):
+            raise ValueError("an empty battery hibernated without being allowed to")
     print("PASS: a closed lid and an empty battery put the session on the disk, and it came back", flush=True)
 
 
@@ -402,6 +422,7 @@ def refused(iso, installed):
     def body(desktop):
         # No news where the disk says so already.
         desktop.enter("layout us", "WOLFOS_DESKTOP_COMMAND name=layout_us\r\n")
+        desktop.enter("power hibernate unprotected", "WOLFOS_DESKTOP_COMMAND name=power\r\n")
         desktop.hear(1)
         desktop.enter("hibernate", "WOLFOS_DESKTOP_COMMAND name=hibernate\r\n")
         desktop.wait("WOLFOS_SLEEP_REFUSED ")

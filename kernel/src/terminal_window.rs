@@ -2549,7 +2549,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, exposed: before.exposed, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2685,6 +2685,12 @@ pub mod desk {
         #[cfg(wolfos_desktop)]
         pub fn power(&self) -> (wolfos_model::power_policy::Profile, wolfos_model::power_policy::Lid) {
             (self.setup.power, self.setup.lid)
+        }
+
+        /// Why the memory may not be put on the disk, if nobody allowed that:
+        /// whoever has the disk could read it (ADR-0513).
+        pub fn guarded(&self) -> Option<&'static str> {
+            (!self.setup.exposed).then_some(crate::desktop_shell::NOT_ALLOWED)
         }
 
         /// How bright the machine's own screen is to be, 0 as it was found.
@@ -3666,6 +3672,14 @@ pub mod desk {
                 Some(event) => self.counted(event, facts, screen),
                 None => Ok(Outcome { repaint: None, ran: None, action: Action::None }),
             }
+        }
+
+        /// A key of the keyboard on the screen. Slow and bounce keys are for
+        /// fingers on real ones: here a modifier waits for the next key, and
+        /// would be taken for one that was let go too soon.
+        #[inline(never)]
+        pub fn board_key(&mut self, usage: u16, down: bool, facts: impl Fn() -> Facts, screen: &mut dyn Output) -> Result<Outcome, DeskError> {
+            self.counted((usage, down), facts, screen)
         }
 
         /// The key that has been held for as long as slow keys ask, if one was
@@ -10734,7 +10748,7 @@ pub mod desk {
             let key = screen_keys::keys(w, h).find(|key| key.usage == usage).unwrap();
             click(desk, x + key.x + key.width as i32 / 2, y + key.y + key.height as i32 / 2, screen);
             while let Some((usage, down)) = desk.take_typed() {
-                desk.key(usage, down, facts, screen).unwrap();
+                desk.board_key(usage, down, facts, screen).unwrap();
             }
         }
 
@@ -10779,6 +10793,18 @@ pub mod desk {
                 tap(&mut desk, usage, &mut b.screen);
             }
             assert!(line(&desk).ends_with("$ mem"), "{}", line(&desk));
+            // Slow and bounce keys are for real ones.
+            let ease = desk.setup.ease;
+            desk.change_setup(Setup { ease: Ease { slow: 900, bounce: 900, ..ease }, ..desk.setup }).unwrap();
+            for usage in [SHIFT, usage(b'a'), usage(b'a'), 0x2a, 0x2a] {
+                tap(&mut desk, usage, &mut b.screen);
+            }
+            assert!(line(&desk).ends_with("$ mem"), "{}", line(&desk));
+            for usage in [SHIFT, usage(b'l'), usage(b'l')] {
+                tap(&mut desk, usage, &mut b.screen);
+            }
+            assert!(line(&desk).ends_with("$ memLl"), "{}", line(&desk));
+            desk.change_setup(Setup { ease, ..desk.setup }).unwrap();
             // Caps Lock is one for all windows.
             press(&mut desk, CAPS_LOCK, &mut b.screen);
             assert!(desk.caps && desk.files_window.keymap().caps_lock() && desk.term.keymap().caps_lock() && desk.program_keys.caps_lock());

@@ -1,6 +1,6 @@
 # ADR-0509: The desktop hibernates
 
-Status: accepted. Follows ADR-0506 (sleep in S3), ADR-0459 (WolfStart) and
+Status: accepted; off unless allowed since ADR-0513. Follows ADR-0506 (sleep in S3), ADR-0459 (WolfStart) and
 ADR-0480 to 0483 (the disk behind a cache that promises).
 
 ## Problem

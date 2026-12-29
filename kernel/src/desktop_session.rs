@@ -1657,7 +1657,7 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
         // Nothing is lost with what is not saved, if the disk can hold it.
         #[cfg(protected_desktop)]
         if reason == power_policy::Reason::Empty {
-            let refused = crate::desktop_sleep::refusal().or_else(|| crate::hibernation::refusal(desk.volume_files()));
+            let refused = crate::desktop_sleep::refusal().or(desk.guarded()).or_else(|| crate::hibernation::refusal(desk.volume_files()));
             if refused.is_none() {
                 OFF.store(IF_AWAKE, Ordering::Relaxed);
                 return ask_to_sleep(Way::Disk);
@@ -1816,6 +1816,21 @@ fn typed(
     ran(done, "key", boot, packets, services, desk, shown)
 }
 
+/// The same for the keyboard on the screen.
+#[inline(never)]
+fn touched(
+    (usage, down): (u16, bool),
+    desk: &mut Desk<'_>,
+    shown: &mut Shown<'_>,
+    boot: &Boot,
+    packets: &ps2_mouse::Packets,
+    services: &RefCell<Services<'_>>,
+) -> bool {
+    desk.tell_ticks(user_app::ticks());
+    let done = desk.board_key(usage, down, || facts(boot), shown).map(Some);
+    ran(done, "key", boot, packets, services, desk, shown)
+}
+
 /// A real keyboard was used: the one on the screen may go.
 fn real_key(down: bool, desk: &mut Desk<'_>) -> bool {
     if down && let Err(error) = desk.real_key() {
@@ -1845,7 +1860,7 @@ fn pointed(
     }
     // Pressed or let go on the keyboard on the screen (ADR-0512).
     while let Some(key) = desk.take_typed() {
-        if typed(key, desk, shown, boot, packets, services) {
+        if touched(key, desk, shown, boot, packets, services) {
             return true;
         }
     }
@@ -2101,7 +2116,7 @@ fn doze<'d>(
     let refused = crate::desktop_sleep::refusal().or((!shown.returns()).then_some("unknown_display"));
     // Their slices end first: nothing may use the devices any more.
     let way = if ON_DISK.load(Ordering::Relaxed) { Way::Disk } else { Way::Memory };
-    let refused = refused.or_else(|| crate::hibernation::refusal(desk.volume_files()).filter(|_| way == Way::Disk));
+    let refused = refused.or_else(|| if way == Way::Disk { desk.guarded().or_else(|| crate::hibernation::refusal(desk.volume_files())) } else { None });
     let refused = refused.or_else(|| (!user_app::quiet_aps()).then_some("a_program_does_not_stop"));
     x86_64::instructions::interrupts::enable();
     if let Some(why) = refused {
