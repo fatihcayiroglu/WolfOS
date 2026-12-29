@@ -55,7 +55,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault remove", b"vault lock ",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
@@ -554,22 +554,31 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             reply.action = Action::Ask(Purpose::Remove);
             return;
         }
+        b"recovery" if there => {
+            reply.action = Action::Ask(Purpose::Spare);
+            return;
+        }
         b"lock auto" | b"lock manual" => {
             setup.patient = wanted == b"lock manual";
             reply.action = Action::Setup(setup);
         }
-        b"remove" => {}
-        _ => return reply.put(b"vault set [tpm] | remove, vault lock auto | manual\r\n"),
+        b"remove" | b"recovery" => {}
+        _ => return reply.put(b"vault set [tpm] | recovery | remove, vault lock auto | manual\r\n"),
     }
     let Some(vault) = &setup.vault else {
         return reply.put(b"no passphrase: the desktop does not lock and nothing is kept secret\r\nfrom who has the disk. `vault set` chooses one\r\n");
     };
     reply.line(format_args!("passphrase: set; trying one takes {} MiB, {} times over", vault.cost.blocks / 1024, vault.cost.passes));
     if vault.chip {
-        reply.put(b"a part of its key is in this machine's TPM: without that, or once it is\r\ncleared, nothing opens, and the TPM stops who tries many passphrases\r\n");
+        reply.put(b"a part of its key is in this machine's TPM: without that, or once it is\r\ncleared, only a recovery key opens, and the TPM stops who tries many passphrases\r\n");
     } else if facts.tpm {
         reply.put(b"`vault set tpm` keeps a part of its key in this machine's TPM\r\n");
     }
+    reply.put(if vault.spare {
+        b"recovery key: there is one; `vault recovery` makes another in its place\r\n"
+    } else {
+        b"recovery key: none; `vault recovery` makes one, for a sheet of paper\r\n"
+    });
     reply.put(if setup.patient {
         b"locks: when told to (Wolf+L, `lock`)\r\n"
     } else {
@@ -3859,7 +3868,7 @@ mod tests {
     #[test]
     fn a_passphrase_is_asked_for_where_nobody_else_reads_it() {
         use wolfos_model::{argon2id::Cost, vault::Record};
-        let set = Setup { vault: Some(Record { cost: Cost { blocks: 19 << 10, passes: 3 }, salt: [1; 16], public: [2; 32], chip: false }), ..Setup::PLAIN };
+        let set = Setup { vault: Some(Record { cost: Cost { blocks: 19 << 10, passes: 3 }, salt: [1; 16], public: [2; 32], chip: false, spare: false }), ..Setup::PLAIN };
         let mut shell = Shell::new();
         let mut run = |line: &str, setup| {
             typed(&mut shell, line.as_bytes());
@@ -3873,10 +3882,11 @@ mod tests {
         assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace(false)));
         assert_eq!(run("vault remove", set).0, Action::Ask(Purpose::Remove));
         assert_eq!(run("vault remove", Setup::PLAIN).0, Action::None);
+        assert_eq!((run("vault recovery", set).0, run("vault recovery", Setup::PLAIN).0), (Action::Ask(Purpose::Spare), Action::None));
         assert_eq!(run("vault lock manual", set).0, Action::Setup(Setup { patient: true, ..set }));
         assert_eq!(run("vault lock auto", Setup { patient: true, ..set }).0, Action::Setup(set));
         // One typed behind the command is not taken: it would stay on the screen.
-        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm] | remove"));
+        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm] | recovery | remove"));
         assert!(run("vault", Setup::PLAIN).1.contains("no passphrase"));
         assert!(run("vault", set).1.contains("19 MiB, 3 times over"));
         assert_eq!(run("hibernate", set).0, Action::Hibernate);

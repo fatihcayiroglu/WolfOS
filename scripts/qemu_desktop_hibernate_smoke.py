@@ -22,7 +22,8 @@ QEMU process that shares nothing with it but the disk's image:
    it, and a desktop that was locked or slept takes nothing but the passphrase;
 7. with a part of the key in a TPM (ADR-0525; swtpm, by its registers' and by
    its buffer's interface) the same, but with that TPM only, which also stops
-   who tries many passphrases.
+   who tries many passphrases; the recovery key (ADR-0528), read from the
+   screen, opens it all the same.
 
 This proves nothing about physical machines, where WolfOS refuses to sleep.
 """
@@ -462,10 +463,78 @@ def say(desktop, phrase, purpose, result, tpm=False):
     desktop.wait(f"WOLFOS_VAULT purpose={purpose} result={result} tpm={int(tpm)}\r\n", start)
 
 
+def digits(groups):
+    """The digits of groups of six shapes each, for every way in which all
+    groups are multiples of eleven as the recovery key's are (ADR-0528)."""
+    found = []
+
+    def go(at, known, used):
+        if at == len(groups):
+            found.append("".join(known[shape] for group in groups for shape in group))
+            return
+
+        def fill(place, known, used):
+            if place == 6:
+                value = int("".join(known[shape] for shape in groups[at]))
+                if value % 11 == 0 and value <= 0xFFFF * 11:
+                    go(at + 1, known, used)
+                return
+            shape = groups[at][place]
+            if shape in known:
+                return fill(place + 1, known, used)
+            for digit in "0123456789":
+                if digit not in used:
+                    fill(place + 1, known | {shape: digit}, used | {digit})
+
+        fill(0, known, used)
+
+    go(0, {}, frozenset())
+    return found
+
+
+def shapes(picture):
+    """The recovery key's line, 48 characters of 12x20 pixels in groups of
+    six: what each looks like."""
+    _, size, _, pixels = picture.split(b"\n", 3)
+    width, height = map(int, size.split())
+    bright = lambda x, y: pixels[3 * (y * width + x)] > 0x80
+    cell, line = 12, 660
+    left = (width - line) // 2
+    top = next(y for y in range(height // 4, height - 20)
+               if all(any(bright(left + n * cell + x, y + dy) for x in range(cell) for dy in range(16)) == (n % 7 != 6) for n in range(55))
+               and any(bright(x, y) for x in range(left, left + line)))
+    cells = [bytes(bright(left + n * cell + x, top + y) for y in range(16) for x in range(cell)) for n in range(55)]
+    return [cells[at:at + 6] for at in range(0, 55, 7)]
+
+
+def recovery_key(desktop, root, phrase, tpm=False):
+    """Have a recovery key made and read it from the screen, the only place
+    where it is ever."""
+    path, seen = root / "key.ppm", []
+    for _ in range(8):
+        desktop.qmp.execute("input-send-event", events=[{"type": "rel", "data": {"axis": "y", "value": 100}}])
+        time.sleep(.05)
+    for _ in range(4):
+        desktop.enter("vault recovery", "WOLFOS_DESKTOP_COMMAND name=vault")
+        say(desktop, phrase, "recovery", "right", tpm)
+        time.sleep(1)
+        desktop.qmp.execute("screendump", filename=str(path))
+        time.sleep(1)
+        seen += shapes(path.read_bytes())
+        found = digits(seen)
+        desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "ret"}])
+        time.sleep(1)
+        # Often the rule of eleven fits several ways to read one key, and
+        # another key, with the same shapes, says which it is.
+        if len(found) == 1:
+            return " ".join(found[0][-48:][at:at + 6] for at in range(0, 48, 6))
+    raise ValueError("the recovery key could not be read from the screen")
+
+
 def passphrase(installed):
     with tempfile.TemporaryDirectory(prefix="wolfos-hibernate-") as folder:
         root = Path(folder)
-        image, kept = root / "disk.img", root / "kept.img"
+        image, kept, keys = root / "disk.img", root / "kept.img", []
         shutil.copyfile(installed, image)
         machine = Machine(root, image)
 
@@ -482,8 +551,29 @@ def passphrase(installed):
                 raise ValueError("a locked desktop took a command")
             desktop.nap()
             say(desktop, PHRASE, "unlock", "open")
+            void = recovery_key(desktop, root, PHRASE)
+            keys.append(recovery_key(desktop, root, PHRASE))
+            desktop.enter("lock", "WOLFOS_DESKTOP_COMMAND name=lock\r\n")
+            say(desktop, void, "unlock", "wrong")
+            say(desktop, keys[0].replace(" ", "-"), "unlock", "open")
             desktop.start("spin", allow=False)
             leave(desktop)
+
+        def by_key(desktop):
+            desktop.wait("WOLFOS_HIBERNATION_ASKS\r\n")
+            say(desktop, keys[0], "resume", "open")
+            desktop.wait("WOLFOS_DESKTOP_AWAKE ")
+            desktop.kill("spin", 1)
+            # Whoever forgot the passphrase chooses another one with it, and
+            # it is void then.
+            desktop.enter("vault set", "WOLFOS_DESKTOP_COMMAND name=vault")
+            say(desktop, keys[0], "replace", "next")
+            command(desktop.qmp, WRONG)
+            say(desktop, WRONG, "replace", "kept")
+            desktop.enter("lock", "WOLFOS_DESKTOP_COMMAND name=lock\r\n")
+            say(desktop, keys[0], "unlock", "wrong")
+            say(desktop, WRONG, "unlock", "open")
+            desktop.halt()
 
         def back(desktop):
             desktop.wait("WOLFOS_HIBERNATION_ASKS\r\n")
@@ -518,6 +608,10 @@ def passphrase(installed):
             raise ValueError("the state is not sealed with the passphrase")
         if PHRASE.encode() in image.read_bytes():
             raise ValueError("the passphrase is on the disk")
+        groups = keys[0].split()
+        bits = b"".join((int(group) // 11).to_bytes(2, "little") for group in groups)
+        if any(secret in image.read_bytes() for secret in (bits, keys[0].encode(), "".join(groups).encode())):
+            raise ValueError("the recovery key is on the disk")
         shutil.copyfile(image, kept)
         output = machine.run("the passphrase again", back)
         # Until then it is a desktop like any other, that asks.
@@ -526,11 +620,14 @@ def passphrase(installed):
         if headers(image):
             raise ValueError("the state is still on the disk")
         shutil.copyfile(kept, image)
+        output = machine.run("the recovery key", by_key)
+        require(check_back(output[output.index("WOLFOS_VAULT purpose=resume result=open"):], frames, 1, ("nvme",)))
+        shutil.copyfile(kept, image)
         output = machine.run("without it", without)
         require(check_void(output, "left_by_the_person"))
         if headers(image) or "WOLFOS_SLEEPING" in output:
             raise ValueError("a state is on the disk that nobody asked for")
-    print("PASS: a session on the disk came back for the passphrase alone, and a locked desktop opened for it alone",
+    print("PASS: a session on the disk came back for the passphrase or the recovery key alone, and a locked desktop opened for them alone",
           flush=True)
 
 
@@ -571,7 +668,7 @@ class Tpm:
 def with_tpm(installed, device):
     with tempfile.TemporaryDirectory(prefix="wolfos-hibernate-") as folder, Tpm(Path(folder), device) as tpm:
         root = Path(folder)
-        image = root / "disk.img"
+        image, keys = root / "disk.img", []
         shutil.copyfile(installed, image)
         machine = Machine(root, image)
 
@@ -597,6 +694,7 @@ def with_tpm(installed, device):
             say(desktop, PHRASE, "replace", "next", True)
             command(desktop.qmp, WRONG)
             say(desktop, WRONG, "replace", "kept", True)
+            keys.append(recovery_key(desktop, root, WRONG, True))
             desktop.enter("ls", "WOLFOS_DESKTOP_COMMAND name=ls\r\n")
             desktop.halt()
 
@@ -611,6 +709,11 @@ def with_tpm(installed, device):
                 start = len(desktop.output)
                 command(desktop.qmp, WRONG)
                 desktop.wait(f"WOLFOS_VAULT_NOT_TRIED reason={why}", start)
+                # The paper opens it without that TPM's part.
+                for _ in WRONG:
+                    desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "backspace"}])
+                    time.sleep(.1)
+                say(desktop, keys[0], "unlock", "open", True)
             return body
 
         output = machine.run(f"{device}: a passphrase", leaves, extra=tpm.start())

@@ -1,11 +1,13 @@
 //! WolfVault's work in the kernel (ADR-0524): Argon2id over frames taken for
 //! it, a few blocks at a time so that the desktop goes on, X25519, and the
-//! part of a key that is in the machine's TPM (ADR-0525).
+//! part of a key that is in the machine's TPM (ADR-0525), and the recovery key
+//! (ADR-0528).
 
 use curve25519_dalek::MontgomeryPoint;
 use wolfos_model::argon2id::{Argon2id, Block, Memory, WORDS};
+use wolfos_model::recovery_key::{self, Spare};
 use wolfos_model::tpm_seal::{Outcome, SEALED, Sealed};
-use wolfos_model::vault::{self, KEY, LONGEST, Record, SALT, Verdict};
+use wolfos_model::vault::{self, KEY, LONGEST, Purpose, Record, SALT, Verdict};
 
 use crate::desktop_session::random;
 use crate::terminal_window::desk::{Desk, DeskError};
@@ -91,8 +93,8 @@ struct Trying {
 static mut TRYING: Trying = Trying {
     work: Argon2id::idle(), frames: Frames { hhdm: 0, runs: [0; RUNS], count: 0 }, made: None, phrase: None, part: [0; KEY],
 };
-/// The private key for the machine that hibernated, from the passphrase that
-/// was right until it was read.
+/// The private key for the machine that hibernated, or for a recovery key to
+/// give back, from the passphrase that was right until it was read.
 static mut PRIVATE: [u8; KEY] = [0; KEY];
 
 /// Do a little of what the desk wants tried. Boot CPU only, between two events.
@@ -101,6 +103,10 @@ pub fn step(desk: &mut Desk<'_>, hhdm: u64) -> Result<(), DeskError> {
     // SAFETY: boot CPU only; nothing below comes back here.
     let trying = unsafe { &mut *(&raw mut TRYING) };
     let Some(made) = trying.made else {
+        if let Some((made, spare)) = desk.to_try().and_then(|work| typed_spare(&work)) {
+            let private = by_spare(desk, &made, &spare);
+            return conclude(desk, made, private);
+        }
         return match desk.to_try().map(|wanted| begin(trying, hhdm, &wanted)) {
             Some(Err(why)) => desk.not_tried(why),
             Some(Ok(())) | None => Ok(()),
@@ -138,10 +144,22 @@ pub fn step(desk: &mut Desk<'_>, hhdm: u64) -> Result<(), DeskError> {
         }
     };
     trying.made = None;
+    conclude(desk, made, private)
+}
+
+/// The recovery key, if one was typed, and what it is tried against.
+fn typed_spare(work: &vault::Work<'_>) -> Option<(Record, Spare)> {
+    let (cost, salt) = work.known?;
+    Some((Record { cost, salt, public: [0; KEY], chip: work.chip, spare: true }, Spare::read(work.phrase).filter(|_| work.spare.is_some())?))
+}
+
+/// The private key was found, or why not.
+#[inline(never)]
+fn conclude(desk: &mut Desk<'_>, made: Record, private: Result<[u8; KEY], &'static str>) -> Result<(), DeskError> {
     let made = match private {
         Ok(mut private) => {
             let public = MontgomeryPoint::mul_base_clamped(private).to_bytes();
-            if desk.comes_back() {
+            if desk.comes_back() || desk.asks_for() == Some(Purpose::Spare) {
                 // SAFETY: as above.
                 unsafe { *(&raw mut PRIVATE) = private };
             }
@@ -164,10 +182,26 @@ pub fn step(desk: &mut Desk<'_>, hhdm: u64) -> Result<(), DeskError> {
 fn settle(desk: &mut Desk<'_>, made: Record) -> Result<(), DeskError> {
     let (purpose, before) = (desk.asks_for(), desk.passphrase());
     let tried = desk.tried(made)?;
-    if let (Verdict::Keep(_) | Verdict::Remove, Some(before)) = (tried, before.filter(|record| record.chip))
-        && let Err(why) = desk.volume_files().remove(part_name(&before).as_str())
-    {
-        serial::write_fmt(format_args!("WOLFOS_VAULT_ERROR reason=old_part_not_removed why={why:?}\n"));
+    if desk.asks_for() == Some(Purpose::Spare) {
+        // SAFETY: boot CPU only; no other reference is held.
+        let private = unsafe { &mut *(&raw mut PRIVATE) };
+        let spare = if tried == Verdict::Spare { make_spare(desk, &made, private).map(Some) } else { Ok(None) };
+        vault::wipe(private);
+        match spare {
+            Ok(Some(spare)) => desk.show_spare(&spare)?,
+            Ok(None) => {}
+            Err(why) => {
+                serial::write_fmt(format_args!("WOLFOS_VAULT_ERROR reason=no_recovery_key why={why}\n"));
+                desk.not_tried(why)?;
+            }
+        }
+    }
+    if let (Verdict::Keep(_) | Verdict::Remove, Some(before)) = (tried, before) {
+        for (_, name) in [(before.chip, part_name(&before)), (before.spare, spare_name(&before))].iter().filter(|(there, _)| *there) {
+            if let Err(why) = desk.volume_files().remove(name.as_str()) {
+                serial::write_fmt(format_args!("WOLFOS_VAULT_ERROR reason=old_part_not_removed why={why:?}\n"));
+            }
+        }
     }
     let chip = u8::from(made.chip);
     serial::write_fmt(format_args!("WOLFOS_VAULT purpose={} result={} tpm={chip}\n", purpose.map_or("none", |purpose| purpose.name()), tried.name()));
@@ -177,7 +211,13 @@ fn settle(desk: &mut Desk<'_>, made: Record) -> Result<(), DeskError> {
 /// The file with what the TPM sealed for `record`: another passphrase has
 /// another one, so that either is whole whenever the power goes.
 fn part_name(record: &Record) -> Name {
-    let mut name = *b"vault-00000000.tpm";
+    name(record, *b"vault-00000000.tpm")
+}
+/// The file with the private key of `record`, for the recovery key.
+fn spare_name(record: &Record) -> Name {
+    name(record, *b"vault-00000000.key")
+}
+fn name(record: &Record, mut name: [u8; 18]) -> Name {
     for (pair, byte) in name[6..14].as_chunks_mut::<2>().0.iter_mut().zip(record.salt) {
         *pair = [byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[usize::from(digit)]);
     }
@@ -188,6 +228,33 @@ impl Name {
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.0).unwrap_or("")
     }
+}
+
+/// Make a recovery key that gives `private` back, in place of the one there
+/// may be. It is on the disk before anybody sees it.
+#[inline(never)]
+fn make_spare(desk: &mut Desk<'_>, made: &Record, private: &[u8; KEY]) -> Result<Spare, &'static str> {
+    let mut bits = [0; recovery_key::KEY];
+    if !random(&mut bits) {
+        return Err("this machine has no random numbers");
+    }
+    let spare = Spare::new(bits);
+    vault::wipe(&mut bits);
+    let kept = spare.turn(private, &made.salt).ok_or("this machine has no random numbers")?;
+    desk.volume_files().write_file(spare_name(made).as_str(), &kept).map_err(|_| "the recovery key could not be saved")?;
+    Ok(spare)
+}
+
+/// The private key, from a recovery key. A wrong one gives another key,
+/// which is nobody's.
+#[inline(never)]
+fn by_spare(desk: &mut Desk<'_>, made: &Record, spare: &Spare) -> Result<[u8; KEY], &'static str> {
+    let mut kept = [0; KEY];
+    let len = desk.volume_files().read_file(spare_name(made).as_str(), &mut kept);
+    if !matches!(len, Ok(KEY)) {
+        return Err("the file for the recovery key is gone or damaged");
+    }
+    spare.turn(&kept, &made.salt).ok_or(tpm_desk::WRONG)
 }
 
 /// Begin with the TPM: have it seal a new part, or ask for the one there is.
@@ -250,7 +317,7 @@ fn begin(trying: &mut Trying, hhdm: u64, wanted: &vault::Work<'_>) -> Result<(),
         trying.frames.give_back();
         return Err("the passphrase's record is damaged");
     }
-    trying.made = Some(Record { cost, salt, public: [0; KEY], chip: wanted.chip });
+    trying.made = Some(Record { cost, salt, public: [0; KEY], chip: wanted.chip, spare: false });
     Ok(())
 }
 
