@@ -101,6 +101,8 @@ impl Packets {
 
 #[cfg(not(test))]
 pub use controller::enable;
+#[cfg(protected_desktop)]
+pub use controller::{mode, restore};
 
 /// The i8042 sequence that turns the auxiliary port and the mouse on.
 /// Runs once on the boot CPU with interrupts off, before any PS/2 IRQ is
@@ -252,6 +254,33 @@ mod controller {
         })();
         command(KBD_ENABLE)?;
         result
+    }
+
+    /// The controller's mode: which ports interrupt, and that the keyboard's
+    /// codes are translated. Interrupts are off, and the port is idle.
+    #[cfg(protected_desktop)]
+    pub fn mode() -> Result<u8, &'static str> {
+        command(READ_MODE)?;
+        read(false)
+    }
+
+    /// Give the controller, which a sleep reset, the mode it had, and have the
+    /// keyboard send again.
+    #[cfg(protected_desktop)]
+    pub fn restore(mode: u8) -> Result<(), &'static str> {
+        const SCAN: u8 = 0xf4;
+        command(KBD_DISABLE)?;
+        for _ in 0..16 {
+            if inb(STATUS) & STATUS_OUTPUT_FULL == 0 {
+                break;
+            }
+            let _ = inb(DATA);
+        }
+        command(WRITE_MODE)?;
+        data(mode)?;
+        command(KBD_ENABLE)?;
+        data(SCAN)?;
+        if read(false)? == ACK { Ok(()) } else { Err("no_keyboard_answer") }
     }
 }
 

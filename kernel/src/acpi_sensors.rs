@@ -20,6 +20,7 @@ use x86_64::VirtAddr;
 
 use crate::acpi_power::Button;
 use crate::pci::{self, PciAddress};
+use crate::user_app::cycles;
 use crate::{acpi_walk, serial, user_app};
 
 /// Room for the names of a large laptop, about twice what one was seen with.
@@ -67,10 +68,6 @@ fn state() -> (&'static mut State, &'static mut Tables) {
     unsafe { (&mut *(&raw mut STATE), &mut *(&raw mut VM)) }
 }
 
-fn cycles() -> u64 {
-    // SAFETY: every x86-64 CPU has it.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
 
 /// The machine, as far as the firmware's programs get to it.
 struct Reach {
@@ -303,14 +300,7 @@ pub fn start(entries: &'static [&'static Entry], hhdm: u64, info: crate::acpi_la
         *button = None;
     }
     if let Some(button) = button {
-        // SAFETY: the FADT names these ports as the fixed event block: a one
-        // clears an old press, and the other bits stay as they are.
-        unsafe {
-            Port::<u16>::new(button.status).write(Button::BIT);
-            let mut enable = Port::<u16>::new(button.enable);
-            let before = enable.read();
-            enable.write(before | Button::BIT);
-        }
+        listen_to(button);
     }
     if *controller != 0 {
         // Its memory may be used from now on.
@@ -328,6 +318,48 @@ pub fn start(entries: &'static [&'static Entry], hhdm: u64, info: crate::acpi_la
         "WOLFOS_SENSORS adapters={adapters} lids={lids} batteries={batteries} zones={zones} fans={fans} controller={} button={}\n",
         u8::from(*controller != 0), if button.is_some() { "fixed" } else { "none" },
     ));
+}
+
+/// Forget an old press of the power button, and have new ones told.
+fn listen_to(button: &Button) {
+    // SAFETY: the FADT names these ports as the fixed event block: a one
+    // clears an old press, and the other bits stay as they are.
+    unsafe {
+        Port::<u16>::new(button.status).write(Button::BIT);
+        let mut enable = Port::<u16>::new(button.enable);
+        let before = enable.read();
+        enable.write(before | Button::BIT);
+    }
+}
+
+/// S3, as the firmware's programs number it.
+#[cfg(protected_desktop)]
+const SUSPENDED: u64 = 3;
+
+/// Have the firmware prepare for sleep (ACPI 6.5, 7.4.1).
+#[cfg(protected_desktop)]
+#[inline(never)]
+pub fn sleeping() {
+    let (State { reach, .. }, vm) = state();
+    if vm.loaded().names != 0 && vm.child(ROOT, b"_PTS").is_some() {
+        let _ = vm.evaluate(reach, ROOT, b"_PTS", &[SUSPENDED]);
+    }
+}
+
+/// The machine woke, or did not go to sleep: the firmware may see to its
+/// devices, and the power button is listened to again. That it was pressed to
+/// wake the machine is no wish to switch it off.
+#[cfg(protected_desktop)]
+#[inline(never)]
+pub fn woken() {
+    let (State { reach, button, next, .. }, vm) = state();
+    if vm.loaded().names != 0 && vm.child(ROOT, b"_WAK").is_some() {
+        let _ = vm.evaluate(reach, ROOT, b"_WAK", &[SUSPENDED]);
+    }
+    if let Some(button) = button {
+        listen_to(button);
+    }
+    *next = user_app::ticks() + PAUSE;
 }
 
 /// The embedded controller that is there, and its ports.

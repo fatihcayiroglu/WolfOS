@@ -1963,6 +1963,11 @@ pub mod desk {
         }
 
         /// Whether WolfFiles' volume is on a persistent disk.
+        #[cfg(protected_desktop)]
+        pub fn disk_mark(&mut self) -> Option<[u8; 2 * crate::wolf_files::BLOCK]> {
+            self.files.disk_mark()
+        }
+
         pub fn files_on_disk(&self) -> bool {
             self.files.on_disk()
         }
@@ -2346,6 +2351,7 @@ pub mod desk {
         }
 
         /// What the user chose about power and the lid.
+        #[cfg(wolfos_desktop)]
         pub fn power(&self) -> (wolfos_model::power_policy::Profile, wolfos_model::power_policy::Lid) {
             (self.setup.power, self.setup.lid)
         }
@@ -6056,6 +6062,7 @@ pub mod desk {
                 unix: None,
                 zone: 0,
                 power_plan: true,
+                no_sleep: None,
                 device: Default::default(),
             }
         }

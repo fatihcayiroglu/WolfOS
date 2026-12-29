@@ -178,6 +178,21 @@ impl Adapters {
         found
     }
 
+    /// Whether each screen in use has an adapter that can be set again.
+    #[cfg(protected_desktop)]
+    pub fn returns(&self) -> bool {
+        self.cards[0].is_some()
+    }
+
+    /// Have each adapter show again what it did before a reset.
+    #[cfg(protected_desktop)]
+    pub fn wake(&mut self) -> bool {
+        self.cards.iter_mut().flatten().fold(true, |back, card| {
+            let size = card.size();
+            card.set(size) && back
+        })
+    }
+
     /// Have the adapters send their screens a picture, or none: a screen that
     /// gets none goes to sleep. One that can't be told so is only black.
     pub fn light(&mut self, on: bool) {

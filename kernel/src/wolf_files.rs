@@ -548,6 +548,24 @@ impl<'a> Files<'a> {
         matches!(self.disk, Store::Disk(_) | Store::System(..))
     }
 
+    /// The volume's two superblocks as they are on the disk now, by which it
+    /// can be told whether anyone else wrote to it. None in RAM, or if they
+    /// can't be read.
+    #[cfg(any(test, protected_desktop))]
+    #[inline(never)]
+    pub fn disk_mark(&mut self) -> Option<[u8; 2 * BLOCK]> {
+        if !self.on_disk() {
+            return None;
+        }
+        let mut mark = [0; 2 * BLOCK];
+        // From the disk itself.
+        self.disk.settle().ok()?;
+        for (slot, block) in mark.chunks_exact_mut(BLOCK).enumerate() {
+            self.disk.read(slot as u64, block).ok()?;
+        }
+        Some(mark)
+    }
+
     /// Use the WolfFS volume on `disk` from now on, in place of the RAM
     /// disk, if it mounts. Otherwise nothing changes and `disk` comes back.
     pub fn use_disk(&mut self, disk: &'a mut dyn Disk) -> Result<(), (&'a mut dyn Disk, DiskError)> {
@@ -2599,6 +2617,17 @@ mod tests {
 
     /// Installed, the disk holds the volume in its data partition; the
     /// kernels beside it change without touching the person's files.
+    #[test]
+    fn a_volume_s_mark_changes_with_every_save_and_with_nothing_else() {
+        let mut files = started();
+        assert_eq!(files.disk_mark(), None);
+        assert!(files.format_disk(platter(4096)).is_ok());
+        let mark = files.disk_mark();
+        assert!(mark.is_some() && files.disk_mark() == mark);
+        assert!(files.make_folder("a").is_ok());
+        assert!(files.disk_mark().is_some() && files.disk_mark() != mark);
+    }
+
     #[test]
     fn an_installed_disk_keeps_files_across_an_update_and_a_rollback() {
         let mut stages = vec![0u8; 2000];

@@ -272,6 +272,8 @@ mod ps2_mouse;
 // The normal boot's desktop and the pieces only it uses (ADR-0328).
 #[cfg(wolfos_desktop)]
 mod desktop_session;
+#[cfg(protected_desktop)]
+mod desktop_sleep;
 // What it shows, painted at each screen's own resolution (ADR-0445).
 #[cfg(wolfos_desktop)]
 mod desktop_output;
@@ -795,6 +797,8 @@ mod amdvi_unit;
 mod amdvi_qemu_smoke;
 #[cfg(feature = "acpi-s3-smoke")]
 mod acpi_s3_smoke;
+#[cfg(any(feature = "acpi-s3-smoke", protected_desktop))]
+mod suspend;
 #[cfg(any(wolfos_desktop, 
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
@@ -2543,6 +2547,8 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         // around it, or by several, each in its own domain (ADR-0435).
         #[cfg(desktop_device)]
         {
+            #[cfg(protected_desktop)]
+            desktop_sleep::prepare(boot.acpi, boot.power.as_ref(), hhdm.offset, mp.bsp_lapic_id, entries);
             desktop_session::prepare(boot);
             #[cfg(protected_desktop)]
             {

@@ -1179,6 +1179,65 @@ pub fn run_aps() {
     })
 }
 
+/// Have no program run on any AP, and nothing asked of one, for the machine is
+/// to sleep (ADR-0489): what they run comes back after its slice, and nothing is
+/// ordered any more. False if that is not so within a second. Interrupts are
+/// off on return.
+#[cfg(protected_desktop)]
+pub fn quiet_aps() -> bool {
+    let until = ticks() + u64::from(TICK_HZ);
+    loop {
+        x86_64::instructions::interrupts::disable();
+        watch_aps();
+        advance_retirements();
+        let mut quiet = true;
+        for cpu in online_aps() {
+            ap_desktop::keep(cpu, false);
+            match ap_desktop::state(cpu) {
+                ap_desktop::LOADED => confirm_on_ap(cpu),
+                ap_desktop::DONE => {
+                    done_on_ap(cpu);
+                }
+                _ => {}
+            }
+            let t = table();
+            quiet &= ap_desktop::state(cpu) == ap_desktop::IDLE && t.ap_current[cpu - 1].is_none() && t.ap_flushing[cpu - 1].is_none();
+        }
+        if quiet || ticks() > until {
+            return quiet;
+        }
+        x86_64::instructions::interrupts::enable();
+        core::hint::spin_loop();
+    }
+}
+
+/// The APs that wait for work, whether or not a program ever ran on them.
+#[cfg(protected_desktop)]
+pub fn online_aps() -> impl Iterator<Item = usize> {
+    let lost = table().quarantined;
+    (1..=ap_desktop::MAX_APS).filter(move |&cpu| ap_desktop::serves(cpu) && !lost[cpu - 1])
+}
+
+/// AP `cpu`, which ran nothing, did not come back from the machine's sleep.
+#[cfg(protected_desktop)]
+pub fn lose_ap(cpu: usize) {
+    quarantine(cpu);
+}
+
+/// The boot CPU's time-stamp counter, less what it counted, or lost, while the
+/// machine slept: it goes on with the clock's ticks.
+pub fn cycles() -> u64 {
+    // SAFETY: every x86-64 CPU has it.
+    unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(SLEPT.load(Ordering::Relaxed))
+}
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The machine slept since `cycles` said `before`.
+#[cfg(protected_desktop)]
+pub fn slept_since(before: u64) {
+    SLEPT.fetch_add(cycles().wrapping_sub(before), Ordering::Relaxed);
+}
+
 /// Watch each AP's heartbeat (ADR-0367). An AP beats each time it looks
 /// for work, at each slice and at each clock interrupt it takes from a
 /// program, so one that runs a program beats at least every two ticks. If

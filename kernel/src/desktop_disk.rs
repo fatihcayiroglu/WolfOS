@@ -116,6 +116,20 @@ pub(crate) fn settle() {
     }
 }
 
+/// Use the disk no more, for `why`: what is on it may not be what the volume
+/// in memory was read from.
+#[cfg(protected_desktop)]
+pub(crate) fn give_up(why: &'static str) {
+    // SAFETY: boot CPU only, as in `state`.
+    let state = unsafe { &mut *(&raw mut STATE) };
+    state.queue.give_up(why);
+    if !state.said {
+        state.said = true;
+        serial::write_fmt(format_args!("WOLFOS_DISK_FAILED reason={why}\n"));
+        crate::device_watch::note(wolfos_model::usb_ledger::What::Disk, why);
+    }
+}
+
 /// Whether writing has ended since this was last asked.
 pub(crate) fn ended() -> bool {
     // SAFETY: boot CPU only, as in `state`.

@@ -51,7 +51,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
+    b"access", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
@@ -111,6 +111,8 @@ pub struct Facts {
     pub sound: bool,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
+    /// Why the machine can't sleep, if it can't (ADR-0489).
+    pub no_sleep: Option<&'static str>,
     /// What kind of machine the firmware describes (ADR-0469).
     pub device: Seen,
 }
@@ -195,6 +197,8 @@ pub enum Action {
     Halt,
     Poweroff,
     Reboot,
+    /// Suspend to RAM (ADR-0489).
+    Sleep,
     /// Open `Shell::edit_path` in WolfEditor.
     Edit,
     /// Open an application, or show it if it is open.
@@ -527,7 +531,7 @@ fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut R
             _ => None,
         };
         if chosen.is_none() {
-            return reply.put(b"power saver | balanced | performance, power lid nothing | dark | off\r\n");
+            return reply.put(b"power saver | balanced | performance, power lid nothing | dark | sleep | off\r\n");
         }
         reply.action = Action::Setup(setup);
     }
@@ -3120,6 +3124,16 @@ impl Shell {
             {
                 return device_command(trim(rest), facts, reply);
             }
+            if &copy[..n] == b"sleep" {
+                reply.ran = Some("sleep");
+                return match facts.no_sleep {
+                    None => {
+                        reply.action = Action::Sleep;
+                        reply.put(b"sleeping: a key or the power button wakes the machine\r\n");
+                    }
+                    Some(why) => reply.line(format_args!("this machine does not sleep: {}", Spaced(why))),
+                };
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"power")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
@@ -3196,7 +3210,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  sleep halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3376,6 +3390,7 @@ mod tests {
             unix: Some(1_798_398_309),
             zone: 180,
             power_plan: true,
+            no_sleep: None,
             device: Seen::default(),
         }
     }
@@ -3431,6 +3446,19 @@ mod tests {
         assert!(out.contains("  free: 130048 (508 MiB)\r\n"), "{out}");
         assert!(reply.as_bytes().ends_with(PROMPT));
         assert_eq!(shell.line(), b"");
+    }
+
+    #[test]
+    fn sleep_is_an_action_or_says_why_not() {
+        let mut shell = Shell::new();
+        let reply = typed(&mut shell, b"sleep\r");
+        assert_eq!((reply.ran, reply.action), (Some("sleep"), Action::Sleep));
+        typed(&mut shell, b"sleep now");
+        assert_eq!(shell.input(b"\r", facts).action, Action::None);
+        typed(&mut shell, b"sleep");
+        let refused = shell.input(b"\r", || Facts { no_sleep: Some("untried_hardware"), ..facts() });
+        assert_eq!(refused.action, Action::None);
+        assert!(text(&refused).contains("does not sleep: untried hardware"));
     }
 
     #[test]
@@ -4507,6 +4535,7 @@ mod tests {
         assert!(tell.contains("screen: dim after ") && tell.contains("lid closed: Screen off\r\n"), "{tell}");
         let mut chosen = |words: &str| Shell::new().input_with(format!("{words}\r").as_bytes(), facts, &mut NoVolume, &mut procs).action;
         assert_eq!(chosen("power saver"), Action::Setup(Setup { power: power_policy::Profile::Saver, ..Setup::PLAIN }));
+        assert_eq!(chosen("power lid sleep"), Action::Setup(Setup { lid: power_policy::Lid::Sleep, ..Setup::PLAIN }));
         assert_eq!(chosen("power lid off"), Action::Setup(Setup { lid: power_policy::Lid::PowerOff, ..Setup::PLAIN }));
         for wrong in ["power fast", "power lid", "power saver now", "power lid off now"] {
             assert_eq!(chosen(wrong), Action::None, "{wrong}");

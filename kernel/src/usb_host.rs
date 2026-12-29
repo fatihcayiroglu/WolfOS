@@ -1096,6 +1096,20 @@ impl<'a> Host<'a> {
         };
     }
 
+    /// The controller is let go of while the desktop goes on: nothing of its
+    /// devices is to be left in what outlives this host.
+    #[inline(never)]
+    fn empty(&mut self) {
+        for spot in 0..PORTS {
+            if let Some(way) = self.devices.iter().flatten().map(|device| device.way).find(|way| way.spot == spot) {
+                if self.forget(spot).is_err() {
+                    serial::write_fmt(format_args!("WOLFOS_USB_TROUBLE port={way} reason=not_let_go\n"));
+                }
+                device_watch::usb(|ledger| ledger.gone(way.port()));
+            }
+        }
+    }
+
     /// Whatever device had the port is gone: what it held is let go.
     fn forget(&mut self, spot: usize) -> Done<()> {
         for index in 0..DEVICES {
@@ -2080,6 +2094,9 @@ pub(crate) fn serve(
     HOST.store(core::ptr::null_mut(), Ordering::Relaxed);
     ran?;
     host.log();
+    if crate::desktop_sleep::asleep() {
+        host.empty();
+    }
     if host.stopped.is_none() {
         probes(&mut Io(&mut host))?;
     }

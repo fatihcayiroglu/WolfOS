@@ -44,6 +44,7 @@ use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
 };
+use crate::user_app::cycles;
 use crate::user_copy::MAX_COPY;
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
@@ -234,11 +235,6 @@ struct Services<'d> {
     volume: Controls,
 }
 
-/// The processor's time-stamp counter.
-fn cycles() -> u64 {
-    // SAFETY: reading it has no effect.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
 
 /// What came of the words the voice was given last.
 #[derive(Default)]
@@ -1402,6 +1398,10 @@ fn facts(boot: &Boot) -> Facts {
         zone: 0,
         device: boot.device,
         power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
+        #[cfg(protected_desktop)]
+        no_sleep: crate::desktop_sleep::refusal(),
+        #[cfg(not(protected_desktop))]
+        no_sleep: Some("not_in_this_build"),
     }
 }
 
@@ -1577,6 +1577,10 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) -> bool {
     };
     if let Some(said) = said && let Err(error) = desk.notify(said.as_str().as_bytes()) {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=power reason={error}\n"));
+    }
+    #[cfg(protected_desktop)]
+    if step.sleep {
+        ask_to_sleep();
     }
     if let Some(reason) = step.off {
         serial::write_fmt(format_args!("WOLFOS_POWER_OFF reason={}\n", reason.code()));
@@ -1860,6 +1864,10 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
         Action::Halt => {
             return true;
         }
+        Action::Sleep => {
+            #[cfg(protected_desktop)]
+            ask_to_sleep();
+        }
         Action::Poweroff | Action::Reboot => stop_machine(action, boot.power.as_ref()),
     }
     false
@@ -1902,6 +1910,109 @@ fn stop_machine(action: Action, power: Option<&acpi_walk::PowerPlan>) {
             };
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_REBOOT_FAIL reason={reason}\n"));
         }
+    }
+}
+
+/// Whether the machine is to sleep once the keys that said so are let go, and
+/// from which tick on.
+#[cfg(protected_desktop)]
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(protected_desktop)]
+fn ask_to_sleep() {
+    const LET_GO: u64 = user_app::TICK_HZ as u64 / 2;
+    ASKED.store(user_app::ticks() + LET_GO, Ordering::Relaxed);
+}
+
+/// Let the machine sleep if that was asked for, and go on after it: programs,
+/// windows and unsaved text are as they were. Streams and connections have
+/// ended, as with a device that was pulled out.
+#[cfg(protected_desktop)]
+#[inline(never)]
+fn doze<'d>(
+    desk: &mut Desk<'_>, shown: &mut Shown<'_>, boot: &Boot, services: &RefCell<Services<'d>>,
+    (packets, keyboard, pointer, look): (&mut ps2_mouse::Packets, &mut bool, &mut bool, &mut u64),
+) {
+    let asked = ASKED.load(Ordering::Relaxed);
+    if asked == 0 || user_app::ticks() < asked {
+        return;
+    }
+    ASKED.store(0, Ordering::Relaxed);
+    let refused = crate::desktop_sleep::refusal().or((!shown.returns()).then_some("unknown_display"));
+    // Their slices end first: nothing may use the devices any more.
+    let refused = refused.or_else(|| (!user_app::quiet_aps()).then_some("a_program_does_not_stop"));
+    x86_64::instructions::interrupts::enable();
+    if let Some(why) = refused {
+        serial::write_fmt(format_args!("WOLFOS_SLEEP_REFUSED reason={why}\n"));
+        return tell(desk, format_args!("The machine does not sleep: {}", crate::desktop_shell::Spaced(why)));
+    }
+    services.borrow_mut().stop();
+    crate::desktop_disk::settle();
+    let mark = desk.disk_mark();
+    crate::acpi_sensors::sleeping();
+    x86_64::instructions::interrupts::disable();
+    let mode = ps2_mouse::mode();
+    // From here on nothing refers to the devices there were.
+    static mut SILENT: (audio_service::NoDevice, net_service::NoDevice) = (audio_service::NoDevice, net_service::NoDevice);
+    // SAFETY: both are of no size and do nothing.
+    let silent = unsafe { &mut *(&raw mut SILENT) };
+    {
+        let mut services = services.borrow_mut();
+        (services.device, services.link) = (&mut silent.0, &mut silent.1);
+    }
+    let (hands, outcome) = crate::desktop_sleep::nap();
+    if let Some(hands) = hands {
+        let mut services = services.borrow_mut();
+        // SAFETY: as in `desktop`.
+        (services.device, services.link) = unsafe { (&mut *hands.device, &mut *hands.link) };
+        // A network that is switched off stays so.
+        let Services { network, link, .. } = &mut *services;
+        let policy = *network.policy();
+        network.decide(&policy, *link);
+    }
+    // The clock, the keyboard and the mouse, as at the start.
+    let restored = mode.and_then(ps2_mouse::restore);
+    let found = mouse(boot);
+    crate::legacy_pit::set(crate::legacy_pit::MODE2_RATE, crate::legacy_pit::divisor(user_app::TICK_HZ));
+    if found.is_ok() { ps2_irq::start_with_aux() } else { ps2_irq::start_with_clock() }
+    *packets = if found == Ok(true) { ps2_mouse::Packets::with_wheel() } else { ps2_mouse::Packets::new() };
+    (*keyboard, *pointer) = (true, found.is_ok());
+    shown.arrow = *pointer || desk.pointer_by_keys() || usb_points();
+    crate::acpi_sensors::woken();
+    crate::cpu_speed::start();
+    set_clock(boot);
+    *look = user_app::ticks() + CLOCK_TICKS;
+    let lit = shown.wake(desk);
+    // SAFETY: boot CPU only, between two events, as in `used`.
+    unsafe { &mut *(&raw mut POLICY) }.woken(seconds());
+    // A key let go while nobody listened is not held.
+    for usage in 0xe0..=0xe7 {
+        let _ = desk.key(usage, false, || facts(boot), shown);
+    }
+    // What is still there is no news.
+    while crate::device_watch::heard().is_some() {}
+    // Its volume in memory is that of the disk it was: any other, or one that
+    // was written to elsewhere meanwhile, would be destroyed by it.
+    let disk = mark.is_none() || desk.disk_mark() == mark;
+    if !disk {
+        crate::desktop_disk::give_up("changed_or_gone_while_asleep");
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_AWAKE slept={} programs={} screens={} keyboard={} mouse={} disk_same={}\n",
+        u8::from(outcome.is_ok()), { let mut live = 0; user_app::each(|_| live += 1); live }, u8::from(lit), u8::from(restored.is_ok()), u8::from(found.is_ok()), u8::from(disk),
+    ));
+    match outcome {
+        Err(why) => tell(desk, format_args!("The machine did not sleep: {}", crate::desktop_shell::Spaced(why))),
+        Ok(woken) if woken.lost > 0 => tell(desk, format_args!("{} processors did not wake up", woken.lost)),
+        Ok(_) if !lit => tell(desk, format_args!("A screen did not come back")),
+        Ok(_) => {}
+    }
+}
+
+#[cfg(protected_desktop)]
+fn tell(desk: &mut Desk<'_>, text: core::fmt::Arguments<'_>) {
+    if let Err(error) = desk.notify(Text::<80>::of(text).as_str().as_bytes()) {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=sleep reason={error}\n"));
     }
 }
 
@@ -1971,16 +2082,36 @@ pub fn run_prepared(
     link: &mut dyn net_service::Backend,
     disk: Option<&'static mut dyn wolf_files::Disk>,
 ) -> Result<(), &'static str> {
+    #[cfg(not(protected_desktop))]
+    {
+        // SAFETY: boot CPU only; `prepare` has returned.
+        let (boot, adapters) = unsafe { (*(&raw mut PREPARED)).take() }.ok_or("desktop_not_prepared")?;
+        run(boot, adapters, device, link, disk);
+        Ok(())
+    }
+    // It may leave its devices for the machine to sleep, and is called again
+    // with new ones (ADR-0489).
+    #[cfg(protected_desktop)]
+    crate::desktop_sleep::call(device, link, disk)
+}
+
+/// The session, on the stack `desktop_sleep` calls it on.
+#[cfg(protected_desktop)]
+pub fn run_on_own_stack(hands: crate::desktop_sleep::Hands) {
     // SAFETY: boot CPU only; `prepare` has returned.
-    let (boot, adapters) = unsafe { (*(&raw mut PREPARED)).take() }.ok_or("desktop_not_prepared")?;
-    run(boot, adapters, device, link, disk);
-    Ok(())
+    let Some((boot, adapters)) = (unsafe { (*(&raw mut PREPARED)).take() }) else { return };
+    debug_assert!(crate::desktop_sleep::on_own_stack());
+    // SAFETY: boot CPU only, called once; only shared from here on.
+    let adapters = unsafe { (*(&raw mut ADAPTERS)).write(RefCell::new(adapters)) };
+    desktop(boot, adapters, (hands.device, hands.link), hands.disk);
+    free_program_memory();
 }
 
 /// Show the desktop and run it with `device` behind WolfAudio and `link`
 /// behind the network service, until the
 /// `halt` command; interrupts are off again on return. Its files live on
 /// `disk`, or on the legacy IDE disk if there is one. Called once.
+#[cfg(not(protected_desktop))]
 pub fn run(
     boot: Boot,
     adapters: Adapters,
@@ -1990,7 +2121,14 @@ pub fn run(
 ) {
     // SAFETY: boot CPU only, called once; only shared from here on.
     let adapters = unsafe { (*(&raw mut ADAPTERS)).write(RefCell::new(adapters)) };
-    desktop(boot, adapters, device, link, disk);
+    // SAFETY: only the lifetimes change; the desktop ends before this frame.
+    let devices = unsafe {
+        (
+            core::mem::transmute::<*mut (dyn Backend + '_), *mut (dyn Backend + 'static)>(device),
+            core::mem::transmute::<*mut (dyn net_service::Backend + '_), *mut (dyn net_service::Backend + 'static)>(link),
+        )
+    };
+    desktop(boot, adapters, devices, disk);
     free_program_memory();
 }
 
@@ -2001,10 +2139,14 @@ static mut ADAPTERS: MaybeUninit<RefCell<Adapters>> = MaybeUninit::uninit();
 fn desktop(
     boot: Boot,
     adapters: &'static RefCell<Adapters>,
-    device: &mut dyn Backend,
-    link: &mut dyn net_service::Backend,
+    // Not as references: a session that slept goes on with others, and the
+    // first ones are gone by then.
+    (device, link): (*mut dyn Backend, *mut dyn net_service::Backend),
     disk: Option<&'static mut dyn wolf_files::Disk>,
 ) {
+    // SAFETY: whoever calls this lends both until the session is over or
+    // leaves them (`doze`); nothing else uses them meanwhile.
+    let (device, link) = unsafe { (&mut *device, &mut *link) };
     // SAFETY: boot CPU only, called once; nothing else names these.
     let (service, queues, network) = unsafe { (&mut *(&raw mut AUDIO), &mut *(&raw mut AUDIO_QUEUES), &mut *(&raw mut NETWORK)) };
     // SAFETY: as above; no program runs yet.
@@ -2237,6 +2379,8 @@ fn desktop(
                 if pressed {
                     serial::write_line("WOLFOS_POWER_BUTTON");
                 }
+                #[cfg(protected_desktop)]
+                doze(&mut desk, &mut shown, &boot, &services, (&mut packets, &mut keyboard, &mut pointer, &mut look));
                 let busy = services.borrow_mut().watched();
                 if pressed || save_power(busy, &mut desk, &mut shown) {
                     prove(&mut desk);

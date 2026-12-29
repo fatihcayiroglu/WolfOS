@@ -269,10 +269,23 @@ pub(crate) fn run<N: Nic>(
     random: &mut Generator,
     desktop: impl FnOnce(&mut dyn Backend) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    // SAFETY: boot CPU only, called once; nothing else names these.
-    let (stack, buffers) = unsafe { (&mut *(&raw mut STACK), &mut *(&raw mut BUFFERS)) };
-    stack.start(mac, random.u32().map_err(|_| "entropy_failed")?, buffers);
+    // SAFETY: boot CPU only, one call after the other; nothing else names it.
+    let stack = unsafe { &mut *(&raw mut STACK) };
     let now = hpet_clock::now_ms().ok_or("network_clock_stopped")?;
+    let number = random.u32().map_err(|_| "entropy_failed")?;
+    #[cfg(protected_desktop)]
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    #[cfg(protected_desktop)]
+    let again = STARTED.swap(true, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(protected_desktop))]
+    let again = false;
+    if again {
+        #[cfg(protected_desktop)]
+        stack.reopen(now, mac, number);
+    } else {
+        // SAFETY: as above, and only the first call takes them.
+        stack.start(mac, number, unsafe { &mut *(&raw mut BUFFERS) });
+    }
     let mut online = Online { nic, stack, random, now, spread: 0, off: false, fault: None };
     desktop(&mut online)?;
     if let Some(why) = online.fault {

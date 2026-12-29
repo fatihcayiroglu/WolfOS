@@ -76,6 +76,16 @@ pub fn refusal_name(refusal: Option<StackAliasRefusal>) -> &'static str {
 
 const MAX_STACK_PAGES: usize = 64;
 
+/// The protected desktop's session has a stack of its own (ADR-0489).
+#[cfg(protected_desktop)]
+fn session_stack() -> Option<Option<(usize, usize)>> {
+    Some(Some(crate::bsp_stack::session_range()))
+}
+#[cfg(not(protected_desktop))]
+fn session_stack() -> Option<Option<(usize, usize)>> {
+    None
+}
+
 /// BSP only, IF=0, after the PMM is up and before any AP is started, so
 /// no other CPU walks or caches the entries this changes.
 ///
@@ -90,6 +100,7 @@ pub unsafe fn protect(hhdm: u64) -> StackAliasReport {
     let (root, _) = Cr3::read();
     let root = root.start_address().as_u64();
     let mut stacks = core::iter::once(Some(crate::bsp_stack::stack_range()))
+        .chain(session_stack())
         .chain(core::iter::once(crate::interrupts::ist_stack_range(None)))
         .chain((0..crate::smp::MAX_BOOT_CPUS).map(crate::ap_stack::stack_range))
         .chain((0..crate::smp::MAX_BOOT_CPUS).map(|index| crate::interrupts::ist_stack_range(Some(index))));

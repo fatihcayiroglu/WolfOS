@@ -65,22 +65,23 @@ pub enum Lid {
     Nothing,
     #[default]
     Dark,
+    Sleep,
     PowerOff,
 }
 
 impl Lid {
-    pub const ALL: [Self; 3] = [Self::Nothing, Self::Dark, Self::PowerOff];
+    pub const ALL: [Self; 4] = [Self::Nothing, Self::Dark, Self::Sleep, Self::PowerOff];
     pub fn code(self) -> &'static str {
-        ["nothing", "dark", "off"][self as usize]
+        ["nothing", "dark", "sleep", "off"][self as usize]
     }
     pub fn name(self) -> &'static str {
-        ["Nothing", "Screen off", "Power off"][self as usize]
+        ["Nothing", "Screen off", "Sleep", "Power off"][self as usize]
     }
     pub fn find(code: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|lid| lid.code().as_bytes() == code)
     }
     pub fn step(self, step: i8) -> Self {
-        Self::ALL[(self as i8 + step).rem_euclid(3) as usize]
+        Self::ALL[(self as i8 + step).rem_euclid(4) as usize]
     }
 }
 
@@ -129,6 +130,8 @@ pub struct Step {
     /// What was warned of is not so any more.
     pub calm: bool,
     pub off: Option<Reason>,
+    /// The machine is to sleep.
+    pub sleep: bool,
 }
 
 /// At this charge, in percent, a battery that is not charged is empty.
@@ -155,6 +158,8 @@ pub struct Policy {
     danger: Option<(Reason, u32)>,
     warned: bool,
     lid_open: bool,
+    /// Since when it is closed, until the machine was sent to sleep for it.
+    lid_shut: Option<u32>,
     /// The lid went dark; input from under it does not light the screen.
     covered: bool,
     ended: bool,
@@ -162,7 +167,7 @@ pub struct Policy {
 
 impl Policy {
     pub const NEW: Self = Self {
-        used: 0, light: Light::On, ceiling: 100, slowed: 0, slowed_at: 0, danger: None, warned: false, lid_open: true, covered: false, ended: false,
+        used: 0, light: Light::On, ceiling: 100, slowed: 0, slowed_at: 0, danger: None, warned: false, lid_open: true, lid_shut: None, covered: false, ended: false,
     };
 
     pub fn light(&self) -> Light { self.light }
@@ -176,6 +181,11 @@ impl Policy {
         self.light == Light::Dark
     }
 
+    /// The machine slept: its screens are on, and nobody has been away.
+    pub fn woken(&mut self, now: u32) {
+        (self.used, self.light) = (now, Light::On);
+    }
+
     /// `busy`: something is played or filmed that wants to be watched.
     pub fn step(&mut self, now: u32, profile: Profile, lid: Lid, readings: &Readings, busy: bool) -> Step {
         let mut step = Step::default();
@@ -186,7 +196,14 @@ impl Policy {
 
         let open = readings.lid_open.unwrap_or(true);
         if open && !self.lid_open { self.used = now; }
+        if open { self.lid_shut = None; } else if self.lid_open { self.lid_shut = Some(now); }
         self.lid_open = open;
+        // Once for each time it is closed: a machine that is woken under a
+        // closed lid, or can't sleep, is not sent to sleep over and over.
+        if lid == Lid::Sleep && self.lid_shut.is_some_and(|since| now.saturating_sub(since) >= SURE) {
+            self.lid_shut = None;
+            step.sleep = true;
+        }
         self.covered = !open && lid != Lid::Nothing;
 
         let idle = now.saturating_sub(self.used);
@@ -297,6 +314,27 @@ mod tests {
         let mut policy = Policy::NEW;
         let off = (0..100).find(|&now| policy.step(now, Profile::Balanced, Lid::PowerOff, &shut, false).off == Some(Reason::Lid));
         assert_eq!(off, Some(15));
+    }
+
+    #[test]
+    fn a_closed_lid_sends_the_machine_to_sleep_once() {
+        let shut = Readings { lid_open: Some(false), ..WALL };
+        let open = Readings { lid_open: Some(true), ..WALL };
+        let mut policy = Policy::NEW;
+        let mut sleeps = |from: u32, to: u32, readings: &Readings| {
+            (from..to).filter(|&now| policy.step(now, Profile::Balanced, Lid::Sleep, readings, false).sleep).collect::<Vec<_>>()
+        };
+        assert_eq!(sleeps(0, 10, &open), []);
+        assert_eq!(sleeps(10, 1000, &shut), [15]);
+        assert_eq!(sleeps(1000, 1010, &open), []);
+        // Closed for a moment only.
+        assert_eq!(sleeps(1010, 1013, &shut), []);
+        assert_eq!(sleeps(1013, 1020, &open), []);
+        assert_eq!(sleeps(1020, 1100, &shut), [1025]);
+        // Woken under the lid, the screen goes dark again.
+        policy.woken(1100);
+        assert_eq!(policy.light(), Light::On);
+        assert_eq!(policy.step(1100, Profile::Balanced, Lid::Sleep, &shut, false).light, Some(Light::Dark));
     }
 
     #[test]

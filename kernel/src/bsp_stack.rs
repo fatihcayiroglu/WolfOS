@@ -10,6 +10,10 @@
 //! takes #DF on its IST stack instead of corrupting the memory below.
 //! The bootloader's HHDM alias of the same physical frames stays mapped
 //! and is not guarded.
+//!
+//! The protected desktop's session has a second stack like it (ADR-0489):
+//! the drivers' frames, which are below the session on the first one, can
+//! then end while the session waits, and be made anew.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -50,6 +54,20 @@ pub struct BspStackReport {
     pub refusal: Option<GuardRefusal>,
 }
 
+#[cfg(protected_desktop)]
+static SESSION: BspSlot = BspSlot(UnsafeCell::new(Slot {
+    guard: [0; BSP_GUARD_SIZE],
+    stack: [0; BSP_STACK_SIZE],
+}));
+
+/// The session's stack: its first byte and size.
+#[cfg(protected_desktop)]
+pub(crate) fn session_range() -> (usize, usize) {
+    // SAFETY: address arithmetic only, as in `guard_address`.
+    let guard = unsafe { core::ptr::addr_of_mut!((*SESSION.0.get()).guard) } as usize;
+    (guard + BSP_GUARD_SIZE, BSP_STACK_SIZE)
+}
+
 fn guard_address() -> usize {
     // Address arithmetic only; no reference to the slot is created.
     unsafe { core::ptr::addr_of_mut!((*SLOT.0.get()).guard) }.cast::<u8>() as usize
@@ -82,6 +100,11 @@ pub unsafe fn enter(hhdm_offset: Option<u64>, next: extern "C" fn(u64) -> !) -> 
         Some(offset) => unsafe { ap_stack::guard_below_stack(offset, guard_address(), BSP_STACK_SIZE) }.err(),
         None => Some(GuardRefusal::BadSlot),
     };
+    #[cfg(protected_desktop)]
+    let refusal = refusal.or_else(|| {
+        // SAFETY: as above, for the session's stack.
+        unsafe { ap_stack::guard_below_stack(hhdm_offset?, session_range().0 - BSP_GUARD_SIZE, BSP_STACK_SIZE) }.err()
+    });
     let report = BspStackReport { guarded: refusal.is_none(), refusal };
     let top = top();
     debug_assert!(top % 16 == 0);
@@ -104,16 +127,22 @@ pub unsafe fn enter(hhdm_offset: Option<u64>, next: extern "C" fn(u64) -> !) -> 
     }
 }
 
-/// The most this stack has held since it was entered: it was all zeros, so
-/// what is still zero from the canary up was never used.
+/// The most one of these stacks has held since the start: they were all zeros,
+/// so what is still zero from the bottom up was never used.
 #[cfg(wolfos_desktop)]
 pub fn deepest() -> usize {
-    let words = BSP_STACK_SIZE / 8;
-    let unused = (1..words)
-        // SAFETY: mapped memory of this stack, read a word at a time.
-        .take_while(|&at| unsafe { (bottom() as *const u64).add(at).read_volatile() } == 0)
-        .count();
-    BSP_STACK_SIZE - 8 * (unused + 1)
+    let held = |bottom: usize| {
+        let words = BSP_STACK_SIZE / 8;
+        let unused = (1..words)
+            // SAFETY: mapped memory of this stack, read a word at a time.
+            .take_while(|&at| unsafe { (bottom as *const u64).add(at).read_volatile() } == 0)
+            .count();
+        BSP_STACK_SIZE - 8 * (unused + 1)
+    };
+    #[cfg(protected_desktop)]
+    return held(bottom()).max(held(session_range().0));
+    #[cfg(not(protected_desktop))]
+    held(bottom())
 }
 
 // `BspStackReport` crosses the switch in RDI as one word.

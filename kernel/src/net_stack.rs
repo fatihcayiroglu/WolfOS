@@ -402,14 +402,29 @@ impl Stack {
     /// Once, before anything else: the interface's address, and a number
     /// that names its DHCP exchanges.
     pub fn start(&mut self, mac: Mac, random: u32, buffers: &'static mut Buffers) {
+        self.begin(mac, random);
+        for ((slot, send), receive) in self.slots.iter_mut().zip(&mut buffers.send).zip(&mut buffers.receive) {
+            slot.tcp.give(send, receive);
+        }
+    }
+
+    fn begin(&mut self, mac: Mac, random: u32) {
         self.mac = mac;
         self.dhcp = Client::new(mac, random);
         self.dhcp6 = dhcp6::Client::new(mac);
         self.host = Host::new(mac, Ipv4Addr::UNSPECIFIED);
         self.six.start(mac);
         self.identification = random as u16;
-        for ((slot, send), receive) in self.slots.iter_mut().zip(&mut buffers.send).zip(&mut buffers.receive) {
-            slot.tcp.give(send, receive);
+    }
+
+    /// The device was closed and opened again, as for the machine to sleep:
+    /// it is as if the cable had been out. Another device has no address yet.
+    #[cfg(any(test, protected_desktop))]
+    pub fn reopen(&mut self, now: u64, mac: Mac, random: u32) {
+        self.set_link(now, false);
+        if mac != self.mac {
+            (self.lease, self.given, self.global, self.discover_at) = (None, None, None, 0);
+            self.begin(mac, random);
         }
     }
 
@@ -1871,6 +1886,21 @@ mod tests {
         out
     }
     fn six(text: &str) -> Ipv6Addr { Ipv6Addr::parse(text).unwrap() }
+
+    #[test]
+    fn a_device_that_was_closed_asks_for_its_address_again_and_another_for_a_new_one() {
+        let mut lan = Lan::online();
+        let (mac, lease) = (lan.stack.mac, lan.stack.lease());
+        lan.stack.reopen(lan.now, mac, 7);
+        assert!(!lan.stack.link() && lan.stack.lease() == lease);
+        let before = lan.stack.counts.sent;
+        lan.link(true);
+        lan.run(3000);
+        assert!(lan.stack.counts.sent > before);
+        assert_eq!(lan.stack.lease().map(|lease| lease.address), lease.map(|lease| lease.address));
+        lan.stack.reopen(lan.now, Mac([2, 0, 0, 0, 0, 9]), 8);
+        assert!(lan.stack.lease().is_none() && !lan.stack.link());
+    }
 
     #[test]
     fn a_name_becomes_a_stream_through_the_router() {

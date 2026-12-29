@@ -690,6 +690,19 @@ fn unmap_page(hhdm: u64, slot: u64, base: u64) -> bool {
 /// `desktop_session::prepare`.
 pub(crate) fn run(hhdm: u64, entries: &[&Entry]) {
     x86_64::instructions::interrupts::disable();
+    loop {
+        round(hhdm, entries);
+        if !crate::desktop_sleep::asleep() {
+            return;
+        }
+        // Every device was let go of, and is opened anew once it is over.
+        crate::desktop_sleep::sleep();
+    }
+}
+
+/// The desktop until it ends or the machine is to sleep.
+#[inline(never)]
+fn round(hhdm: u64, entries: &[&Entry]) {
     // SAFETY: boot CPU only; ACPI discovery is over and nothing writes it.
     let firmware = unsafe { &*(&raw const FIRMWARE) };
     let unit = firmware.unit.and_then(|unit| if pci::bridge_on_bus0() { Err("pci_bridge_present") } else { Ok(unit) });
@@ -819,7 +832,8 @@ impl Setup<'_> {
         if !unmapped {
             return Err("unmap_failed");
         }
-        if !freed || pmm::statistics().allocated_frames != before + self.tables.get() {
+        let expected = (before + self.tables.get()) as i64 + crate::desktop_sleep::frames_kept();
+        if !freed || pmm::statistics().allocated_frames as i64 != expected {
             return Err("frames_not_returned");
         }
         serial::write_fmt(format_args!(

@@ -25,7 +25,7 @@ use crate::desktop_screens::{Adapters, Frame};
 use crate::serial;
 use crate::wolfgpu_ati::Slid;
 use crate::terminal_window::desk::{self, Desk, ScreenView};
-use crate::user_app;
+use crate::user_app::{self, cycles};
 
 /// A tile's pixels, and its width where the screen is wider: cache-sized
 /// strips, so that a long change is painted a few rows of text at a time.
@@ -67,10 +67,6 @@ static mut PAINTED: (u64, u64) = (0, 0);
 /// The clock's ticks and the cycles when the desktop began to be shown.
 static mut BEGAN: (u64, u64) = (0, 0);
 
-fn cycles() -> u64 {
-    // SAFETY: every x86-64 CPU has it.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
 
 /// The changes shown, and the microseconds that took: by the clock's ticks,
 /// as many cycles as there were to each.
@@ -220,6 +216,27 @@ impl<'a> Shown<'a> {
             }
         }
         self.present(desk);
+    }
+
+    /// Whether the screens can be had to show something again after a sleep.
+    #[cfg(protected_desktop)]
+    pub fn returns(&self) -> bool {
+        self.adapters.borrow().returns()
+    }
+
+    /// The machine slept: the adapters forgot what they showed. False if one
+    /// does not show it again.
+    #[cfg(protected_desktop)]
+    #[inline(never)]
+    pub fn wake(&mut self, desk: &Desk<'_>) -> bool {
+        self.light = Light::On;
+        let back = self.adapters.borrow_mut().wake();
+        for n in 0..SCREENS {
+            self.paint_again(desk, n);
+        }
+        self.move_arrow(desk);
+        self.present(desk);
+        back
     }
 
     /// Paint all of a screen, whose pixels were lost.
