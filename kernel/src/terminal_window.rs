@@ -4489,7 +4489,7 @@ pub mod desk {
         }
 
         /// Whether a passphrase is asked for because the screen is locked.
-        #[cfg(any(test, wolfos_desktop))]
+        #[cfg(any(test, protected_desktop))]
         pub fn locked(&self) -> bool {
             self.helper.asking.as_ref().is_some_and(Asking::locks)
         }

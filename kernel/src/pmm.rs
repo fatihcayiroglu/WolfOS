@@ -197,7 +197,7 @@ impl FrameState {
 
     /// Bit index of a managed frame, or `None` if `addr` is unaligned
     /// or outside every managed region.
-    #[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", wolfos_desktop))]
     fn frame_index(&self, addr: u64) -> Option<usize> {
         if addr % PAGE_SIZE as u64 != 0 { return None; }
         self.regions[..self.count].iter().find_map(|r| {
@@ -214,7 +214,7 @@ impl FrameState {
     }
 
     /// Hand out this very frame, if it is free.
-    #[cfg(any(test, protected_desktop))]
+    #[cfg(any(test, wolfos_desktop))]
     fn take(&mut self, addr: u64) -> bool {
         let Some(index) = self.frame_index(addr).filter(|&index| !self.is_used(index)) else { return false };
         self.mark(index, true);
