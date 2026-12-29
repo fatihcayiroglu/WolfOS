@@ -1932,6 +1932,8 @@ test:
 	$(OUT)/wolfir_tests
 	rustc --edition=2024 --test user/sdk/rust/access.rs -o $(OUT)/sdk_access_tests
 	$(OUT)/sdk_access_tests
+	rustc --edition=2024 --test user/sdk/rust/look.rs -o $(OUT)/sdk_look_tests
+	$(OUT)/sdk_look_tests
 	rustc --edition=2024 --test user/sdk/rust/date.rs -o $(OUT)/sdk_date_tests
 	$(OUT)/sdk_date_tests
 	rustc --edition=2024 --test user/sdk/rust/heap.rs -o $(OUT)/sdk_heap_tests

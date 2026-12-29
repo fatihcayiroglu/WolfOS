@@ -969,6 +969,8 @@ pub mod desk {
     const NOTICE_TICKS: u64 = 300;
     /// How long the screen's edge is lit for a notice.
     const FLASH_TICKS: u64 = 75;
+    /// Between two notices of one program.
+    const PROGRAM_NOTICE_TICKS: u64 = 500;
     /// What a tick is, in milliseconds.
     const TICK_MS: u64 = 10;
     const K: u16 = 0x0e;
@@ -1196,6 +1198,10 @@ pub mod desk {
         flash: Option<u64>,
         panel: PanelWindow,
         panel_from: Option<Option<u32>>,
+        /// The look each program's window was told (ADR-0505), and when it
+        /// may tell the person something again.
+        told: [Option<(u16, u16)>; app_windows::SLOTS],
+        notice_from: [u64; app_windows::SLOTS],
         /// The button the pointer is on (ADR-0504): the window, 0 for none,
         /// and which of its buttons.
         lit: (u32, usize),
@@ -1242,6 +1248,8 @@ pub mod desk {
                 flash: None,
                 panel: PanelWindow::small(Layout::Us),
                 panel_from: None,
+                told: [None; app_windows::SLOTS],
+                notice_from: [0; app_windows::SLOTS],
                 lit: (0, 0),
                 signs: taskbar::Signs { notices: 0, quiet: false, network: None, sound: None, battery: None },
                 screen: None,
@@ -1551,6 +1559,8 @@ pub mod desk {
     /// Why a program's window call failed.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ProgramError {
+        /// It told the person something a moment ago.
+        Later,
         Window(app_windows::Fail),
         List(wolfgfx::Error),
         /// WolfGPU refused the window's surface, an image or the draw.
@@ -5286,6 +5296,7 @@ pub mod desk {
             self.frames()?;
             self.taskbar()?;
             self.light()?;
+            self.tell_looks();
             self.narrate()?;
             self.aim()
         }
@@ -6689,6 +6700,7 @@ pub mod desk {
             // And its place, whole on the screen.
             self.settle_on(app, self.main, true).map_err(|_| ProgramError::Desk)?;
             self.helper.words[slot] = Line::new();
+            self.helper.told[slot] = None;
             // An empty list is always taken.
             let _ = self.helper.trees[slot].set(b"");
             self.running[self::slot(app)] = true;
@@ -6726,6 +6738,41 @@ pub mod desk {
             self.hear(heard.as_bytes());
             // The magnifier follows to the part the keyboard went to.
             self.aim().map_err(|_| ProgramError::Desk)
+        }
+
+        /// Tell the person what the program says, after its window's title
+        /// (ADR-0505); a program that says much is not heard each time.
+        pub fn program_notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            if self.now < self.helper.notice_from[slot] {
+                return Err(ProgramError::Later);
+            }
+            self.helper.notice_from[slot] = self.now + PROGRAM_NOTICE_TICKS;
+            let mut line = Line::<{ wolfos_model::notices::BYTES }>::new();
+            line.put(self.windows.title(slot));
+            line.put(b": ");
+            line.put(text.as_bytes());
+            self.notify(line.as_bytes()).map_err(|_| ProgramError::Desk)
+        }
+
+        /// Tell each program's window how the desktop looks, if it was told
+        /// otherwise last.
+        fn tell_looks(&mut self) {
+            let ease = self.setup.ease;
+            let theme = match ease.theme() {
+                Theme::Dark => 0,
+                Theme::Light => 1,
+                Theme::Strong => 2,
+            };
+            let look = (theme | u16::from(ease.calm) << 2, self.text_size());
+            for slot in 0..app_windows::SLOTS {
+                let plain = (0, 100);
+                if self.windows.owner(slot).is_none() {
+                    self.helper.told[slot] = None;
+                } else if self.helper.told[slot].unwrap_or(plain) != look && self.windows.push(slot, app_windows::Event::look(look.0, look.1)) {
+                    self.helper.told[slot] = Some(look);
+                }
+            }
         }
 
         /// Run a command list on `pid`'s window `handle` (ADR-0348); only
@@ -8615,6 +8662,44 @@ pub mod desk {
                 .map(|event| event.bytes[app_windows::WAITING])
                 .collect();
             assert_eq!(waiting, [2, 1, 0]);
+        }
+
+        #[test]
+        fn a_program_hears_how_the_desktop_looks_and_can_tell_the_person_something() {
+            use app_windows::Event;
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let look = |desk: &mut Desk<'_>, ease: Ease, letters: u16| {
+                desk.change_setup(Setup { ease, letters, ..desk.setup }).unwrap();
+                desk.after().unwrap();
+            };
+            let first = desk.program_create(6, 200, 120, b"One").unwrap();
+            assert_eq!(events(&mut desk, 6, first), [Event::focus(true)], "dark is how it starts");
+            look(&mut desk, Ease { light: true, ..Ease::PLAIN }, 150);
+            assert_eq!(events(&mut desk, 6, first), [Event::look(1, 150)]);
+            desk.after().unwrap();
+            assert_eq!(events(&mut desk, 6, first), [], "told once");
+            // A new window hears of it first thing.
+            let second = desk.program_create(7, 200, 120, b"Two").unwrap();
+            assert!(events(&mut desk, 7, second).contains(&Event::look(1, 150)));
+            look(&mut desk, Ease { contrast: true, calm: true, ..Ease::PLAIN }, 100);
+            assert!(events(&mut desk, 6, first).contains(&Event::look(2 | 4, 100)));
+            look(&mut desk, Ease::PLAIN, 100);
+            assert!(events(&mut desk, 7, second).ends_with(&[Event::look(0, 100)]));
+            // One notice at a time, under the window's title.
+            desk.tell_ticks(2000);
+            assert_eq!(desk.program_notice(7, first, "x"), Err(ProgramError::Window(app_windows::Fail::Handle)));
+            desk.program_notice(6, first, "çay hazır").unwrap();
+            assert_eq!(desk.helper.notices.list()[0].text(), "One: çay hazır");
+            assert_eq!(desk.program_notice(6, first, "again"), Err(ProgramError::Later));
+            desk.program_notice(7, second, "mine").unwrap();
+            // Not by closing the window and opening another either.
+            desk.program_destroy(6, first).unwrap();
+            let again = desk.program_create(6, 200, 120, b"One").unwrap();
+            assert_eq!(desk.program_notice(6, again, "again"), Err(ProgramError::Later));
+            desk.tell_ticks(2500);
+            desk.program_notice(6, again, "again").unwrap();
         }
 
         #[test]

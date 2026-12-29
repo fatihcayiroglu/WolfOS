@@ -15,6 +15,7 @@
 use core::arch::asm;
 
 pub mod access;
+pub mod look;
 mod date;
 pub use date::Date;
 
@@ -74,6 +75,7 @@ pub mod sys {
     pub const IMAGE_CREATE: u64 = 34;
     pub const IMAGE_WRITE: u64 = 35;
     pub const IMAGE_DESTROY: u64 = 36;
+    pub const WIN_NOTICE: u64 = 37;
     pub const MEM_MAP: u64 = 40;
     pub const MEM_UNMAP: u64 = 41;
     pub const MEM_PROTECT: u64 = 42;
@@ -682,11 +684,17 @@ pub const EV_FOCUS: u8 = 6;
 pub const EV_SCALE: u8 = 7;
 /// The wheel turned over the window at `x`, `y` (ADR-0468): see [`Event::wheel`].
 pub const EV_WHEEL: u8 = 8;
+/// The desktop looks as [`Event::look`] says now (ADR-0505); dark until told.
+pub const EV_LOOK: u8 = 9;
 
 impl Event {
     /// Its steps, positive towards the user; 0 for any other event.
     pub const fn wheel(&self) -> i16 {
         if self.kind == EV_WHEEL { self.code as i16 } else { 0 }
+    }
+    /// How the desktop looks, if that is what it tells.
+    pub const fn look(&self) -> Option<look::Look> {
+        if self.kind == EV_LOOK { Some(look::Look::told(self.code, self.x)) } else { None }
     }
 }
 
@@ -712,6 +720,11 @@ impl Window {
         let done = check(call(sys::WIN_ACCESS, self.0, list.as_ptr() as u64, list.len() as u64)).map(|_| ());
         access.listed();
         done
+    }
+    /// Tell the person something under the window's title (ADR-0505), one line
+    /// of up to 96 bytes. EAGAIN (11) within five seconds of the last.
+    pub fn notice(&self, text: &str) -> Result<(), u64> {
+        check(call(sys::WIN_NOTICE, self.0, text.as_ptr() as u64, text.len() as u64)).map(|_| ())
     }
     /// The next event, waiting up to `timeout` ticks; None if none came.
     pub fn event(&self, timeout: u64) -> Result<Option<Event>, u64> {

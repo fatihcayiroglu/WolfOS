@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QEMU acceptance for the desktop's own comforts (ADR-0497 to ADR-0504), on
+"""QEMU acceptance for the desktop's own comforts (ADR-0497 to ADR-0505), on
 the normal ISO with a WolfFS disk.
 
 - The button under the pointer lights up in a title bar and goes out again.
@@ -9,6 +9,8 @@ the normal ISO with a WolfFS disk.
   the picture is the one before.
 - Letters smoothed by stripes have coloured edges, others none.
 - The pointer has the colour chosen.
+- Programs have the desktop's colours and can tell the person something
+  (ADR-0505).
 - With slow keys a short press writes nothing and a long one does; with bounce
   keys the second of two quick presses is left out.
 - A desktop is added and named, and it, its name, the windows' places and all
@@ -22,8 +24,8 @@ import sys
 import tempfile
 import time
 
-from qemu_desktop_access_smoke import MONITOR, SETTINGS, corner, go, run_line
-from qemu_desktop_pictures_smoke import STATUS, crop, ended
+from qemu_desktop_access_smoke import BAR, MONITOR, SETTINGS, corner, go, run_line
+from qemu_desktop_pictures_smoke import EXIT, STATUS, WINDOW, command, crop, ended
 from qemu_desktop_screens_smoke import READY, Guest
 from qemu_desktop_viewport_smoke import SCALE
 from wolffs_image import Volume
@@ -34,6 +36,9 @@ CLOSE = bytes((0xb8, 0x32, 0x32))
 #: `model/src/comfort.rs`: the yellow pointer.
 YELLOW = bytes((0xff, 0xe6, 0x00))
 TERMINAL_WIDTH = 602
+#: `user/sdk/rust/look.rs`: the light theme's keys and written ground.
+LIGHT_KEYS = bytes((0xd3, 0xda, 0xe4))
+LIGHT_GROUND = bytes((0xff, 0xff, 0xff))
 START = "layout=us\nwindows=kept\n"
 #: What is chosen before the machine is started again.
 KEPT = ("motion=0", "slowkeys=300", "bouncekeys=600", "pointercolour=yellow", "colourfilter=red", "letteredges=bgr", "alerts=both")
@@ -162,6 +167,30 @@ def looks(guest):
           f"{edges['grey']} without; a yellow pointer")
 
 
+def programs(guest):
+    """The calculator and plot, open while the theme changes."""
+    run_line(guest, "access theme light", "access")
+    for name, light in (("calc", LIGHT_KEYS), ("apps/plot.elf", LIGHT_GROUND)):
+        title = "Calculator" if name == "calc" else "Plot"
+        begun = guest.mark()
+        command(guest, f"run {name} &")
+        guest.wait(WINDOW.format(f'"?{title}"?'), begun)
+        time.sleep(0.5)
+        if pixels(guest.capture("one"), light) < 2000:
+            raise ValueError(f"{title} is not as light as the desktop")
+        if name != "calc":
+            before = crop(guest.capture("one"), 0, 0, 1000, 30)
+            guest.press("n")
+            if crop(guest.capture("one"), 0, 0, 1000, 30) == before:
+                raise ValueError("the status bar has no notice of plot's")
+        guest.press("alt", "f4")
+        guest.wait(EXIT.format(title.lower() if name != "calc" else "calc"), begun)
+        guest.press("meta_l", "1")
+        time.sleep(0.3)
+    run_line(guest, "access theme dark", "access")
+    print("PASS: a Rust and a C program have the desktop's light colours, and the C one told the person something")
+
+
 def keys(guest):
     """What two presses write: a picture of the line tells."""
     corner(guest)
@@ -249,6 +278,8 @@ def run(iso, work):
         panel(guest, buttons(guest))
         launcher(guest)
         looks(guest)
+        run_line(guest, "install plot", "install")
+        programs(guest)
         keys(guest)
         desktops(guest)
         for line in ("motion off", "alerts both", "edges bgr", "filter red", "bounce 600"):
@@ -268,12 +299,13 @@ def run(iso, work):
     try:
         corner(guest)
         again = below(guest.capture("one"))
-        # The second start has an empty terminal; its frame and all else is
-        # where it was.
-        differ = [y for y in range(left[1]) if left[2][y * left[0] * 3:(y + 1) * left[0] * 3] != again[2][y * again[0] * 3:(y + 1) * again[0] * 3]]
-        frame = lambda shot: crop(shot, shot[0] // 2 - 4, 0, 6, shot[1])
-        if frame(left) != frame(again) or left[2][-60 * left[0] * 3:] != again[2][-60 * again[0] * 3:]:
-            raise ValueError(f"the windows are not where they were left: rows {differ[:3]} to {differ[-3:]}")
+        # What the windows say differs: the terminal starts empty. Their
+        # edges, the desktop beside them and the taskbar don't.
+        width, height = left[:2]
+        for name, area in (("WolfSettings' left edge", (0, 0, 562, height)), ("WolfTerminal's lower end", (width // 2, height * 3 // 4, width // 2, height - height * 3 // 4)),
+                           ("the taskbar", (0, height - BAR, width, BAR))):
+            if differ := apart(crop(again, *area), crop(left, *area)):
+                raise ValueError(f"{name} is not as it was left: {differ} of {area}")
     finally:
         guest.close()
     print("PASS: a fifth desktop named work, the windows' places and every setting were there after the next start")

@@ -468,6 +468,9 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     fn access(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<(), win_calls::Refused> {
         self.0.program_access(pid, handle, list).map_err(refused)
     }
+    fn notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), win_calls::Refused> {
+        self.0.program_notice(pid, handle, text).map_err(refused)
+    }
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
         Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))
     }
@@ -494,6 +497,7 @@ fn refused(error: desk::ProgramError) -> win_calls::Refused {
         // process holds as much as it may.
         desk::ProgramError::Gpu(wolfgpu::Error::Quota | wolfgpu::Error::Full) => win_calls::Refused::Full,
         desk::ProgramError::NoImage => win_calls::Refused::Handle,
+        desk::ProgramError::Later => win_calls::Refused::Later,
         // The image pool has no range that large now.
         desk::ProgramError::Memory(wolfgpu_memory::Error::NoRoom | wolfgpu_memory::Error::TooManyBlocks) => {
             win_calls::Refused::Full
