@@ -417,6 +417,11 @@ jobs:
         run: make apic-calibration-smoke
       - name: BSP genuine two-stack involuntary xAPIC timer preemption proof (1 and 4 vCPUs)
         run: make apic-preempt-smoke
+      # Of the normal ISO, but in this job: the other is the longer one.
+      - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)
+        run: make desktop-hibernate-smoke
+      - name: After the kernel had to stop, the screen says why, the machine starts again and the last log is in a file (QEMU)
+        run: make desktop-stop-smoke
       - name: Preserve ISO on failure
         if: failure()
         uses: actions/upload-artifact@v6
@@ -484,10 +489,6 @@ jobs:
         run: make desktop-sensors-smoke
       - name: The desktop sleeps in S3 and goes on with its programs, devices and 1, 2, 4, 8 and 16 CPUs; a changed disk is left alone (QEMU)
         run: make desktop-sleep-smoke
-      - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)
-        run: make desktop-hibernate-smoke
-      - name: After the kernel had to stop, the screen says why, the machine starts again and the last log is in a file (QEMU)
-        run: make desktop-stop-smoke
       - name: The first CPU sleeps past the clock's ticks without losing any, and while a program runs on another (QEMU)
         run: make desktop-idle-smoke
       - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)

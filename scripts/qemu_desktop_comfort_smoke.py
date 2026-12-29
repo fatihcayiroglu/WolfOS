@@ -330,6 +330,8 @@ def run(iso, work):
         language(guest)
         keys(guest)
         desktops(guest)
+        # What follows is to end above the part that is compared.
+        run_line(guest, "clear", "clear")
         for line in ("motion off", "alerts both", "edges bgr", "filter red", "bounce 600"):
             run_line(guest, f"access {line}", "access")
         run_line(guest, "language tr", "language")
