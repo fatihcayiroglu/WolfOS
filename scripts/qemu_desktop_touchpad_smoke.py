@@ -6,6 +6,9 @@ with an xHCI controller behind VT-d and `usbredir_touchpad_device.py` on it.
    pad, two fingers that scroll and pinch, and three that swipe do what they
    mean; a pad pulled out while it was pressed lets go of what it held.
 2. A pad that refuses to be more than a mouse is one.
+3. A touch screen (ADR-0485): a tap clicks where it is, a finger that is held
+   does not click left, one that moves drags a window by its title, also when
+   the screen is pulled out meanwhile, and two scroll what is under them.
 
 This proves nothing about physical devices, nor about pads that are not on
 USB."""
@@ -20,7 +23,7 @@ import time
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, require
 from qemu_desktop_session_smoke import key, ppm, ready, taskbar_point
 from qemu_desktop_usb_smoke import CONTROLLER, check
-from usbredir_touchpad_device import MODE, Pad
+from usbredir_touchpad_device import MODE, Pad, Screen
 
 MOVED = re.compile(r"WOLFOS_DESKTOP_MOVED window=7 x=(\d+) y=(\d+)\r\n")
 THREE = [(300, 300), (500, 300), (700, 300)]
@@ -149,14 +152,91 @@ def mouse(desktop: Desktop, pad: Pad, _: Path) -> str:
     return desktop.halt()
 
 
+def glass(desktop: Desktop, screen: Screen, root: Path) -> str:
+    desktop.wait("kind=touchscreen\r\n")
+    if screen.modes != [bytes([MODE, 2, 3])]:
+        raise ValueError(f"the screen was told {screen.modes}")
+    r = ready(desktop.text())
+    desktop.enter("layout us", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
+
+    def at(x, y):
+        return screen.place(x, y, r.width, r.height)
+
+    def seen(line, start):
+        desktop.wait(line, start)
+        desktop.wait("\n", desktop.output.find(line.encode(), start))
+
+    def tap(x, y, frames=4):
+        start = len(desktop.output)
+        for _ in range(frames):
+            screen.frame([at(x, y)])
+        screen.lift()
+        return start
+
+    def picture():
+        path = root / "screen.ppm"
+        desktop.qmp.execute("screendump", filename=str(path))
+        return path.read_bytes()
+
+    seen("WOLFOS_DESKTOP_FOCUS window=3\r\n", tap(*taskbar_point(r, 1)))
+    seen("WOLFOS_DESKTOP_FOCUS window=2\r\n", tap(*taskbar_point(r, 0)))
+    # Held, it is no left click; the next tap is one again.
+    held = tap(*taskbar_point(r, 1), 200)
+    time.sleep(0.5)
+    if b"WOLFOS_DESKTOP_FOCUS" in desktop.output[held:]:
+        raise ValueError("a finger that was held clicked left")
+    # WolfFiles, dragged by its title, which is above the corner it tells, and then until the screen is pulled out.
+    seen("WOLFOS_DESKTOP_WINDOW app=7 state=open\r\n", tap(*taskbar_point(r, 3)))
+    start = len(desktop.output)
+    desktop.qmp.keys("meta_l-alt-down")
+    seen("WOLFOS_DESKTOP_MOVED window=7 ", start)
+    x, y = moves(desktop.output[start:].decode(errors="replace"))[-1]
+    for left_by in (screen.lift, screen.unplug):
+        start = len(desktop.output)
+        for step in range(21):
+            screen.frame([at(x + 60 + 5 * step, y - 8 - 2 * step)])
+        left_by()
+        end = f"WOLFOS_DESKTOP_MOVED window=7 x={x + 100} y={y - 40}\r\n"
+        seen(end, start)
+        x, y = x + 100, y - 40
+    seen("WOLFOS_USB_UNPLUGGED ", start)
+    start = len(desktop.output)
+    screen.plug()
+    seen("kind=touchscreen\r\n", start)
+    # Let go of, it stays: a drag beside it moves nothing.
+    start = len(desktop.output)
+    for step in range(10):
+        screen.frame([at(20 + 5 * step, r.height // 2)])
+    screen.lift()
+    seen("WOLFOS_DESKTOP_FOCUS window=2\r\n", tap(*taskbar_point(r, 0)))
+    if moves(desktop.output[start:].decode(errors="replace")):
+        raise ValueError("a screen that was pulled out still drags")
+    print(f"PASS: a touch screen tapped, held and dragged a window to {x},{y}, also as it was pulled out", flush=True)
+
+    # Two fingers over WolfFiles at the top of its list.
+    seen("WOLFOS_DESKTOP_FOCUS window=7\r\n", tap(*taskbar_point(r, 3)))
+    time.sleep(TYPED)
+    before = picture()
+    for step in range(30):
+        screen.frame([at(x + 60, y + 140 - 4 * step), at(x + 160, y + 140 - 4 * step)])
+    screen.lift()
+    time.sleep(1)
+    if differ(before, picture()) < 0.002:
+        raise ValueError("two fingers did not scroll")
+    seen("WOLFOS_DESKTOP_FOCUS window=2\r\n", tap(*taskbar_point(r, 0)))
+    print("PASS: two fingers on it scrolled what is under them", flush=True)
+    return desktop.halt()
+
+
 def proof(iso: Path) -> None:
-    for body, refuses, plugged, unplugged in ((fingers, False, ["touchpad"] * 2, 1), (mouse, True, ["mouse"], 0)):
+    for body, kind, refuses, plugged, unplugged in ((fingers, Pad, False, ["touchpad"] * 2, 1), (mouse, Pad, True, ["mouse"], 0),
+                                                    (glass, Screen, False, ["touchscreen"] * 2, 1)):
         with tempfile.TemporaryDirectory(prefix="wolfos-pad-") as tmp, socket.socket(socket.AF_UNIX) as listener:
             root = Path(tmp)
             channel = root / "usb.sock"
             listener.bind(str(channel))
             listener.listen(1)
-            pad = Pad(listener, refuses)
+            pad = kind(listener, refuses)
             pad.start()
             desktop = Desktop(iso, root, [*UNIT_DEVICE, *CONTROLLER, "-chardev", f"socket,id=channel,path={channel}",
                                           "-device", "usb-redir,chardev=channel,bus=usb.0,port=1,id=pad"])

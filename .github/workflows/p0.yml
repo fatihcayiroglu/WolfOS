@@ -467,7 +467,7 @@ jobs:
         run: make desktop-devices-smoke
       - name: USB keyboards, mice, tablets, hubs and a stick on the desktop behind VT-d, plugged in and pulled out while in use
         run: make desktop-usb-smoke
-      - name: A USB touchpad's taps, drags, scrolling, pinches and three-finger swipes on the desktop; one that refuses stays a mouse
+      - name: A USB touchpad's taps, drags, scrolling, pinches and three-finger swipes on the desktop; one that refuses stays a mouse; a touch screen
         run: make desktop-touchpad-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten
         run: make desktop-bluetooth-smoke
