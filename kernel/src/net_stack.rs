@@ -2017,6 +2017,32 @@ mod tests {
     }
 
     #[test]
+    fn only_what_cannot_wait_for_a_frame_hurries() {
+        let mut lan = Lan::online();
+        lan.run(10_000);
+        assert!(!lan.stack.hurries(lan.now));
+        let at = lan.connect("wolfos.test", 7).unwrap();
+        assert!(lan.stack.hurries(lan.now), "a name is looked up");
+        lan.run(1000);
+        assert_eq!(lan.stack.phase(at), Ok(Phase::Open));
+        assert!(!lan.stack.hurries(lan.now), "a stream nobody speaks on");
+        assert_eq!(lan.stack.send(at, b"hello"), Ok(5));
+        assert!(lan.stack.hurries(lan.now));
+        lan.run(1000);
+        assert_eq!(lan.stack.received(at), b"hello");
+        assert!(!lan.stack.hurries(lan.now), "said and answered");
+        // Whoever does not answer is asked again.
+        lan.arp = false;
+        lan.connect("10.0.2.77", 7).unwrap();
+        lan.run(500);
+        assert!(lan.stack.hurries(lan.now));
+        lan.stack.set_link(lan.now, false);
+        assert!(!lan.stack.hurries(lan.now), "nothing can be sent");
+        lan.stack.set_link(lan.now, true);
+        assert!(lan.stack.hurries(lan.now));
+    }
+
+    #[test]
     fn what_nobody_reads_or_holds_is_still_answered() {
         let mut lan = Lan::online();
         let at = lan.connect("93.184.216.34", 7).unwrap();

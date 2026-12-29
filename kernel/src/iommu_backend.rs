@@ -2015,7 +2015,7 @@ mod vtd_ir_runtime;
 pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
 #[cfg(feature = "qemu-iommu-smoke")]
 pub use vtd_ir_runtime::recheck_vtd_ir_enabled;
-#[cfg(any(feature = "qemu-iommu-smoke", protected_desktop))]
+#[cfg(all(not(test), any(feature = "qemu-iommu-smoke", protected_desktop)))]
 pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, remove_vtd_irte};
 #[cfg(all(not(test), any(feature = "qemu-iommu-smoke", protected_desktop)))]
 pub use vtd_ir_runtime::attach_vtd_domain_queued;
