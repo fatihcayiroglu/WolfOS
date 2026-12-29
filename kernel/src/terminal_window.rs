@@ -2677,11 +2677,13 @@ pub mod desk {
         }
 
         /// The tick by which something is to go on though no key is pressed: a
-        /// key held long enough, an outline on its way, a light to go out.
+        /// key held long enough, an outline on its way, a light to go out,
+        /// a passphrase being tried.
         pub fn wakes(&self) -> Option<u64> {
             let held = self.helper.patience.until(self.setup.ease.slow).map(|at| at.div_ceil(TICK_MS));
             let moves = self.helper.glide.map(|_| self.now + 1);
-            [held, moves, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
+            let tries = self.to_try().map(|_| self.now + 1);
+            [held, moves, tries, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
         }
 
         /// The size being tried, for the status bar.
@@ -12556,6 +12558,7 @@ pub mod desk {
         fn answer(desk: &mut Desk<'_>, typed: &str, n: u8, screen: &mut dyn Output) -> Tried {
             press(desk, ENTER_KEY, screen);
             assert_eq!(desk.to_try().map(|work| work.phrase.to_vec()), Some(typed.as_bytes().to_vec()));
+            assert_eq!(desk.wakes(), Some(desk.now + 1), "trying goes on at once");
             let tried = desk.tried(record(n)).unwrap();
             desk.compose(screen).unwrap();
             tried
