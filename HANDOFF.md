@@ -19,8 +19,11 @@
   uyku görüntüsü ve protected sınamaları koşuyor; geçerse yeni PR (ADR-0524..0527) açılır.
 - `desktop` yığın çerçevesi 32040'tan 18472 bayta indi. normal, qemu-tpm-tis, qemu-tpm-crb 0 uyarı.
 - 88d2368 (0524..0531) üzerinde paketin tam yerel sınaması baştan koşuyor; geçerse PR açılır.
-- Boş: ADR 0532, sistem çağrısı 96.
-- Sırada: PR; sonra ölçülü önyükleme (PCR), programlara dil bilgisi, WolfStore, 4 MiB'den büyük dosyalar, donanım;
+- 0532 programlar için her boyda dosya (20 MiB QEMU'da), 0533 masaüstünün dili (`language en|tr`): ikisi de bitti.
+- PR açık: `claude/vigilant-curie-djd7ef` = 4e38621 (0524..0533, main `4370cc6` üzerinde). Aynı commit'te tam yerel sınama koşuyor.
+  Uyku görüntüsü ve durma sınamaları P0'da `build-and-boot` işine taşındı (diğer iş 90 dakikanın 65'ini kullanıyor).
+- Boş: ADR 0534, sistem çağrısı 96.
+- Sırada: PR'ın birleşmesi ve main P0; sonra ölçülü önyükleme (PCR), WolfStore, donanım;
   WolfBridge'de PE32, D3DCompile, DirectSound/WASAPI, WolfDX hızı.
 
 ## Güncelleme 2026-12-29 (gece) — WolfDX ve SDL
