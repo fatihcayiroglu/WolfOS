@@ -420,7 +420,12 @@ def screens(iso, work):
             if asked:
                 row = change("scale 2 200", SECOND)
             canvas = row[2:4]
+            width, height, left = (int(at) for at in row[2:5])
+            # On the launcher's button's far end, in the second screen's
+            # corner, both times: the button lights up under the pointer.
             corner(guest)
+            go(guest, left + width - 6, 0)
+            go(guest, 0, height - 8)
             fine = upright(whole(guest.capture("two"), row), turn)
             if asked:
                 change("scale 2 auto", SECOND)
@@ -429,7 +434,6 @@ def screens(iso, work):
                 raise ValueError(f"{row} has not the canvas {canvas}")
             width, height, left = (int(at) for at in row[2:5])
             guest.type("clear")
-            # On the launcher's button's far end, in the second screen's corner.
             corner(guest)
             go(guest, left + width - 6, 0)
             go(guest, 0, height - 8)
