@@ -10,7 +10,9 @@
   - 0527 WolfCalc kipleri (bilimsel, programcı, birim, grafik)
   - 0526 çekirdek durunca son günlük bellekte kalır, `logs/last-stop.txt` olur; makine en çok iki kez kendi başlar
 - Sınamalar: ae0473f'te `make test` 0 hata, uyku sınamasının `tpm` ve `passphrase` parçaları; sonra `desktop-stop-smoke`
-  (IOMMU'lu ve IOMMU'suz) ve `qemu_desktop_calc_smoke.py` geçti. Son commit'te `make test` ve erişilebilirlik sınaması koşuyor.
+  (IOMMU'lu ve IOMMU'suz) ve `qemu_desktop_calc_smoke.py` geçti. 0794c07'de `make test` ve erişilebilirlik sınaması geçti.
+  Sonra e1000e/nvme/ahci/wolfaudio-desktop yapılarının derlenmesi düzeltildi; 13 yapı derleniyor. Kurulum, oturum, uyku,
+  uyku görüntüsü ve protected sınamaları koşuyor; geçerse yeni PR (ADR-0524..0527) açılır.
 - `desktop` yığın çerçevesi 32040'tan 18472 bayta indi. normal, qemu-tpm-tis, qemu-tpm-crb 0 uyarı.
 - Boş: ADR 0528, sistem çağrısı 96.
 - Sırada: PR; sonra kullanıcı hesapları, ölçülü önyükleme (PCR), WolfPhotos/WolfMedia/WolfStore, donanım;
