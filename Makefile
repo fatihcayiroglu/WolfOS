@@ -545,6 +545,14 @@ desktop-touchpad-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_touchpad_smoke.py
 	python3 scripts/qemu_desktop_touchpad_smoke.py $(OUT)/wolfos-normal.iso
 
+# A Bluetooth keyboard and mouse paired on the desktop (ADR-0484).
+.PHONY: desktop-bluetooth-smoke
+desktop-bluetooth-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pairing_functions.py
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_bluetooth_smoke.py
+	python3 scripts/qemu_desktop_bluetooth_smoke.py $(OUT)/wolfos-normal.iso
+
 # Battery, charger, lid, temperature, fan and power button (ADR-0478).
 .PHONY: desktop-sensors-smoke
 desktop-sensors-smoke:

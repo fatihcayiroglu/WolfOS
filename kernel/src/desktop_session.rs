@@ -709,13 +709,17 @@ impl Processes for KernelProcs<'_, '_> {
             });
         }
         #[cfg(protected_desktop)]
-        let others = crate::device_watch::usb(|ledger| *ledger).entries().inspect(|entry| each(&DeviceInfo::usb(entry))).count();
+        let others = crate::device_watch::usb(|ledger| *ledger).entries().map(|entry| each(&DeviceInfo::usb(entry))).count();
         #[cfg(not(protected_desktop))]
         let others = 0;
         ledger.total() + others
     }
     fn troubles(&mut self, each: &mut dyn FnMut(&wolfos_model::usb_ledger::Trouble)) {
         crate::device_watch::log().lines().for_each(each);
+    }
+    #[cfg(protected_desktop)]
+    fn bluetooth(&mut self, ask: BluetoothAsk, out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
+        bluetooth(ask, out)
     }
     fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
         let at = match at {
@@ -899,7 +903,7 @@ fn log_smp() {
 /// Programs' random numbers (ADR-0462): the generator is seeded from the
 /// processor when one first asks. Without a source the answer is no.
 #[inline(never)]
-fn random(bytes: &mut [u8]) -> bool {
+pub(crate) fn random(bytes: &mut [u8]) -> bool {
     static mut GENERATOR: Option<crate::entropy::Generator> = None;
     // SAFETY: boot CPU only; the desktop alone serves calls.
     let generator = unsafe { &mut *(&raw mut GENERATOR) };
@@ -1380,6 +1384,73 @@ fn facts(boot: &Boot) -> Facts {
     }
 }
 
+/// Do what the user asks of Bluetooth, and say how it is (ADR-0484).
+#[cfg(protected_desktop)]
+#[inline(never)]
+fn bluetooth(ask: BluetoothAsk, out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
+    use crate::usb_host::bluetooth::{ask_devices, passkey};
+    ask_devices(|devices| {
+        match ask {
+            BluetoothAsk::Find => {
+                devices.look()?;
+                out(format_args!("looking: have the keyboard or mouse pair now"));
+            }
+            BluetoothAsk::Pair(number) => {
+                let name = devices.pair(number - 1)?;
+                out(format_args!("pairing with {}", name.shown()));
+            }
+            BluetoothAsk::Forget(number) => {
+                let name = devices.forget(number - 1)?;
+                out(format_args!("{} is forgotten", name.shown()));
+            }
+            BluetoothAsk::List => {
+                if !devices.is_ready() {
+                    return Err("the adapter is not ready");
+                }
+                for (at, known, used) in devices.known() {
+                    out(format_args!("{:2} {}, {}", at + 1, known.name.shown(), if used { "in use" } else { "not here" }));
+                }
+                if devices.known().next().is_none() {
+                    out(format_args!("no device is paired: bluetooth find"));
+                }
+                if devices.is_looking() {
+                    out(format_args!("looking for devices"));
+                } else if !devices.found().is_empty() {
+                    out(format_args!("found, for bluetooth pair N:"));
+                    let useful = |found: &wolfos_model::bluetooth::Found| found.input && found.connectable;
+                    for (at, found) in devices.found().iter().enumerate().filter(|(_, found)| useful(found)) {
+                        out(format_args!("{:2} {}", at + 1, found.name.shown()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap_or(Err("there is no Bluetooth adapter"))?;
+    if let (BluetoothAsk::List, Some((passkey, name))) = (ask, passkey()) {
+        out(format_args!("type {passkey:06} and Enter on {}", name.shown()));
+    }
+    Ok(())
+}
+
+/// Tell what Bluetooth has to say.
+#[cfg(protected_desktop)]
+#[inline(never)]
+fn hear_bluetooth(told: &mut dyn FnMut(&str)) {
+    use crate::usb_host::bluetooth::{Notice, heard};
+    while let Some(notice) = heard() {
+        let text = match notice {
+            Notice::Passkey(passkey, name) => Text::<80>::of(format_args!("Type {passkey:06} and Enter on {}", name.shown())),
+            Notice::Ready(name) => Text::of(format_args!("{} is ready", name.shown())),
+            Notice::Gone(name) => Text::of(format_args!("{} went away", name.shown())),
+            Notice::Failed(name, why) => Text::of(format_args!("{}: {why}", name.shown())),
+            Notice::Looked(0) => Text::of(format_args!("No Bluetooth keyboard or mouse was found")),
+            Notice::Looked(count) => Text::of(format_args!("Bluetooth found {count}: see the bluetooth command")),
+        };
+        told(text.as_str());
+    }
+}
+
 /// See whether a device came or went, and say so in the status bar.
 #[inline(never)]
 fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut Desk<'_>) {
@@ -1408,6 +1479,8 @@ fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut De
         };
         told(text.as_str());
     }
+    #[cfg(protected_desktop)]
+    hear_bluetooth(&mut told);
     watch.step(now, |event| {
         let (found, what) = match event {
             Event::Added(found) => (found, "was added"),
@@ -1442,6 +1515,8 @@ fn mouse(boot: &Boot) -> Result<bool, &'static str> {
     ps2_mouse::enable()
 }
 
+#[cfg(protected_desktop)]
+use crate::desktop_shell::BluetoothAsk;
 #[cfg(protected_desktop)]
 use wolfos_model::usb_input::Event as UsbEvent;
 

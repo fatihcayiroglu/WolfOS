@@ -374,7 +374,7 @@ impl Radio<'_, '_> {
                     value[..length].copy_from_slice(&host.value()[..length]);
                     return Ok(Visit::Read(result.map(|()| (value, length))));
                 }
-                Some(News::Disconnected(_)) => return Ok(Visit::Broke(self.host()?.fault.unwrap_or("none"))),
+                Some(News::Disconnected(_)) => return Ok(Visit::Broke(self.host()?.fault().unwrap_or("none"))),
                 Some(News::NotConnected(_)) => return Err("bluetooth_not_connected"),
                 _ => return Err("bluetooth_no_answer"),
             }

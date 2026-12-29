@@ -15,6 +15,8 @@
 //! A touchpad that tells of fingers is asked to, and `touchpad` in the model
 //! makes out what they mean (ADR-0477).
 //!
+//! A Bluetooth adapter's keyboards and mice are `bluetooth`'s (ADR-0484).
+//!
 //! Not here: SuperSpeed hubs, and more than a device's first interface, but
 //! for sound, whose interfaces are one function.
 
@@ -39,6 +41,8 @@ use crate::xhci_regs::{
     self as registers, DOORBELL_SLOT, REGISTER_SLOT, RUNTIME_SLOT, Regs, WINDOW, page_of, stop_and_reset, wait,
 };
 use crate::serial;
+
+pub(crate) mod bluetooth;
 
 pub(crate) use crate::xhci_regs::{COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, PCI_COMMAND};
 pub(crate) const NAME: &str = "xhci";
@@ -78,7 +82,9 @@ const TO_DISK: usize = FIRST_DISK + 4;
 const FROM_DISK: usize = FIRST_DISK + 5;
 const FIRST_SOUND: usize = FIRST_DISK + 6;
 const SOUND: Roles = Roles::from(FIRST_SOUND);
-pub(crate) const READ_TARGET: usize = FIRST_SOUND + sound::FRAMES;
+/// The Bluetooth adapter's.
+const FIRST_RADIO: usize = FIRST_SOUND + sound::FRAMES;
+pub(crate) const READ_TARGET: usize = FIRST_RADIO + bluetooth::FRAMES;
 pub(crate) const REVOKED: usize = READ_TARGET + 1;
 pub(crate) const FRAMES: usize = REVOKED + 1;
 
@@ -104,7 +110,7 @@ pub(crate) const ROLE_ACCESS: [(bool, bool); FRAMES] = {
     access[FROM_DISK] = WRITE;
     let mut role = FIRST_SOUND;
     while role < READ_TARGET {
-        if SOUND.written(role) {
+        if role < FIRST_RADIO && SOUND.written(role) || role >= FIRST_RADIO && bluetooth::written(role - FIRST_RADIO) {
             access[role] = WRITE;
         }
         role += 1;
@@ -118,7 +124,7 @@ const REPORT_AT: usize = 2048;
 const REPORT_BYTES: u16 = 64;
 /// What a request tells a device, in the page of the input context, which
 /// is far shorter.
-const TOLD_AT: usize = PAGE_BYTES - 64;
+const TOLD_AT: usize = PAGE_BYTES - 128;
 const COMMAND_ENTRIES: u16 = 32;
 const EVENT_ENTRIES: u16 = 256;
 const RING_ENTRIES: u16 = (PAGE_BYTES / 16) as u16;
@@ -192,6 +198,8 @@ enum Kind {
     Disk { blocks: u64, input: Pipe, output: Pipe, tag: u32 },
     /// What it plays and records is the host's `sound`.
     Sound,
+    /// What it reaches is the host's `radio`.
+    Bluetooth,
 }
 
 impl Kind {
@@ -204,6 +212,7 @@ impl Kind {
             Self::Hub { .. } => "hub",
             Self::Disk { .. } => "disk",
             Self::Sound => "sound",
+            Self::Bluetooth => "Bluetooth",
         }
     }
 }
@@ -353,6 +362,7 @@ pub(crate) struct Host<'a> {
     frozen: u32,
     input: Queue,
     sound: &'a mut Engine,
+    radio: &'a mut bluetooth::Radio,
     /// Changes with every sound device that comes or goes.
     sounds: u64,
     started: Option<Started>,
@@ -407,7 +417,7 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
 }
 
 impl<'a> Host<'a> {
-    fn new(frames: &'a Frames, sound: &'a mut Engine) -> Result<Self, &'static str> {
+    fn new(frames: &'a Frames, sound: &'a mut Engine, radio: &'a mut bluetooth::Radio) -> Result<Self, &'static str> {
         let (regs, caps) = opened()?;
         let error = |error: layout::LayoutError| error.reason();
         caps.require_no_scratchpad().map_err(error)?;
@@ -437,6 +447,7 @@ impl<'a> Host<'a> {
             frozen: 0,
             input: Queue::new(),
             sound,
+            radio,
             sounds: 0,
             started: None,
             counts: Counts::default(),
@@ -704,6 +715,10 @@ impl<'a> Host<'a> {
                 let function = self.sound_function(whole, speed)?;
                 self.set_up_sound(index, &config, function)?
             }
+            bluetooth::CLASS => {
+                let pair = device::bulk_pair(whole)?;
+                self.set_up_bluetooth(index, &config, pair)?
+            }
             _ => return Err(Why::Device(NO_DRIVER)),
         };
         serial::write_fmt(format_args!(
@@ -901,6 +916,12 @@ impl<'a> Host<'a> {
             }
             return;
         }
+        if let Some(index) = self.radioing().filter(|&index| self.is_slot(index, event.slot)) {
+            if let Err(why) = self.take_radio(&event) {
+                self.trouble(index, why);
+            }
+            return;
+        }
         let Some(index) = self.devices.iter().position(|device| {
             device.as_ref().is_some_and(|device| {
                 device.slot == event.slot && device.reports.is_some_and(|(pipe, _)| pipe.dci == event.endpoint)
@@ -1022,6 +1043,7 @@ impl<'a> Host<'a> {
             }
             let Some(device) = self.devices[index].take_if(|device| device.way.spot == spot) else { continue };
             let sound = matches!(device.kind, Some(Kind::Sound));
+            let radio = matches!(device.kind, Some(Kind::Bluetooth));
             match device.kind {
                 // What is behind a hub went with it.
                 Some(Kind::Hub { number }) => {
@@ -1040,6 +1062,7 @@ impl<'a> Host<'a> {
                     }
                 }
                 Some(Kind::Touchpad { mut pad, .. }) => pad.gone(&mut self.input),
+                Some(Kind::Bluetooth) => self.radio.end(&mut self.input),
                 Some(Kind::Pointer { buttons: 1.., .. }) => {
                     self.input.push(usb_input::Event::Motion { dx: 0, dy: 0, buttons: 0 });
                 }
@@ -1054,6 +1077,9 @@ impl<'a> Host<'a> {
             self.frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
             if sound {
                 self.wipe_sound();
+            }
+            if radio {
+                self.wipe_radio();
             }
         }
         Ok(())
@@ -1274,6 +1300,12 @@ impl<'a> Host<'a> {
                 self.input.push(usb_input::Event::Key { usage, down: true });
             }
         }
+        if let Some(index) = self.radioing() {
+            match self.step_radio(index, now) {
+                Err(Why::Device(why)) => self.trouble(index, why),
+                done => done?,
+            }
+        }
         for spot in 0..SPOTS {
             self.follow(spot)?;
         }
@@ -1297,6 +1329,9 @@ impl<'a> Host<'a> {
         if let Some(index) = self.sounding() {
             self.mute(index);
         }
+        if self.radioing().is_some() {
+            self.radio.end(&mut self.input);
+        }
         for device in &mut self.devices {
             if let Some(Device { kind: Some(Kind::Keyboard { diff, .. }), .. }) = device
                 && let Outcome::Changes(changes) = diff.feed(0, [0; crate::usb_boot_hid::BOOT_KEYS])
@@ -1312,10 +1347,12 @@ impl<'a> Host<'a> {
         let started = if again { self.start() } else { Err(why) };
         if started.is_ok() {
             self.wipe_sound();
+            self.wipe_radio();
         }
         if let Err(why) = started {
             if stop_and_reset(self.regs).is_ok() {
                 self.wipe_sound();
+                self.wipe_radio();
             }
             self.stopped = Some(why);
             serial::write_fmt(format_args!("WOLFOS_USB_STOPPED reason={why}\n"));
@@ -1791,6 +1828,7 @@ pub(crate) fn let_go(port: usb_ledger::Port, again: bool) -> Result<(), &'static
 pub(crate) fn points() -> bool {
     with(|host| {
         host.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Pointer { .. } | Kind::Touchpad { .. })))
+            || host.radio.points()
     })
     .unwrap_or(false)
 }
@@ -1933,13 +1971,14 @@ pub(crate) fn check_read(frames: &Frames, role: usize) -> Result<(), &'static st
 
 /// `desktop` with the controller's devices behind `poll`, `input` and `stick`,
 /// then `probes`. What is plugged in now is there when the desktop starts.
+#[inline(never)]
 pub(crate) fn serve(
     frames: &Frames,
     desktop: impl FnOnce() -> Result<(), &'static str>,
     probes: impl FnOnce(&mut Io<'_, '_>) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     // SAFETY: boot CPU only, one session a start, and only here.
-    let mut host = Host::new(frames, unsafe { &mut *(&raw mut ENGINE) })?;
+    let mut host = Host::new(frames, unsafe { &mut *(&raw mut ENGINE) }, bluetooth::radio())?;
     host.start()?;
     let until = host.now() + FIRST_LOOK;
     while host.stopped.is_none() && host.busy() && host.now() < until {

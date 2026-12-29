@@ -34,7 +34,9 @@ use wolfos_model::{audio_route::Route, audio_service, net_service};
 
 use crate::acpi_tables::TranslatedEndpoint;
 use crate::desktop_disk;
-use crate::dma_protection::{DmaDomain, DmaMappingLease, DmaPermissions, DomainIdAllocator, InvalidationCompletion};
+use crate::dma_protection::{
+    DetachTarget, DmaDomain, DmaMappingLease, DmaPermissions, DomainIdAllocator, InvalidationCompletion, RetiredDomainId,
+};
 use crate::driver_security::DmaIsolationEvidence;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::iommu_backend::{DeclaredUnit, DmaAccess, DmaPageTables, IommuMmioWindow, PciFunction, PinnedTableFrames};
@@ -240,6 +242,12 @@ struct Denied {
     records: usize,
 }
 
+/// End the ledger; its large copies are gone again on return.
+#[inline(never)]
+fn retire<const N: usize>(domain: &mut Option<DmaDomain<N>>) -> Result<RetiredDomainId, &'static str> {
+    domain.take().ok_or("ledger_new")?.retire().map_err(|_| "ledger_retire")
+}
+
 /// How many frames the device may only read, only write, or both.
 fn kinds(access: &[(bool, bool)]) -> (usize, usize, usize) {
     let count = |kind: (bool, bool)| access.iter().filter(|&&frame| frame == kind).count();
@@ -332,6 +340,18 @@ impl Host<'_> {
         registers.iter().rev().fold(true, |ok, &(slot, base)| unmap_page(self.hhdm, slot, base) & ok)
     }
 
+    /// Write a new ledger to `at`; what its tables are to be pinned for.
+    #[inline(never)]
+    fn new_domain<const N: usize>(
+        &self,
+        endpoint: &TranslatedEndpoint,
+        at: &mut Option<DmaDomain<N>>,
+    ) -> Result<DetachTarget, &'static str> {
+        let lease = self.live.borrow_mut().ids.allocate().map_err(|_| "domain_id_lease")?;
+        let domain = DmaDomain::<N>::new(endpoint, lease, IOVA_WIDTH).map_err(|_| "ledger_new")?;
+        Ok(at.insert(domain).detach_target())
+    }
+
     /// The device's whole time in its domain. The second value says that
     /// nothing of it is left: no bus mastering, no mapping, no context entry.
     fn domain<D: Driver<N>, const N: usize>(
@@ -353,36 +373,38 @@ impl Host<'_> {
 
         // Nothing is published yet: a refusal here leaves nothing behind but
         // a domain id, which only a detached domain may return.
-        let made = (|| {
-            let lease = self.live.borrow_mut().ids.allocate().map_err(|_| "domain_id_lease")?;
-            let domain = DmaDomain::<N>::new(endpoint, lease, IOVA_WIDTH).map_err(|_| "ledger_new")?;
-            let tables =
-                PinnedTableFrames::<SECOND_LEVEL_PAGES>::acquire(&mut pmm::KernelFrames, domain.detach_target())
-                    .map_err(|_| "second_level_frames")?;
-            Ok((domain, tables))
-        })();
-        let (domain, mut second_level) = match made {
+        // The ledger is large, so it is written where it stays: this frame
+        // is there for as long as the desktop runs.
+        let ledger = RefCell::new((None::<DmaDomain<N>>, [None::<DmaMappingLease>; N]));
+        let made = self.new_domain(endpoint, &mut ledger.borrow_mut().0).and_then(|target| {
+            let tables = PinnedTableFrames::<SECOND_LEVEL_PAGES>::acquire(&mut pmm::KernelFrames, target)
+                .map_err(|_| "second_level_frames")?;
+            Ok((target, tables))
+        });
+        let (target, mut second_level) = match made {
             Ok(made) => made,
             Err(why) => return (Err(why), true),
         };
-        let id = domain.detach_target().domain_id();
+        let id = target.domain_id();
         let level = *second_level.physical();
         let mut pages = second_level.pages_mut();
         let width = self.declared.physical_address_width;
         let format = self.live.borrow().unit.format();
         let tables = match DmaPageTables::pinned(format, device, &mut pages, width) {
-            Ok(tables) if tables.pinned_for() == Some(domain.detach_target()) => tables,
+            Ok(tables) if tables.pinned_for() == Some(target) => tables,
             _ => return (Err("page_tables_new"), true),
         };
         let root = tables.root_address();
         // The probes run inside `serve`, between the steps before and after.
-        let state = RefCell::new((domain, tables, [None::<DmaMappingLease>; N]));
+        let tables = RefCell::new(tables);
         let denied = RefCell::new(Denied::default());
 
         let entered = (|| {
-            let (domain, tables, leases) = &mut *state.borrow_mut();
+            let (domain, leases) = &mut *ledger.borrow_mut();
+            let domain = domain.as_mut().ok_or("ledger_new")?;
+            let tables = &mut *tables.borrow_mut();
             let live = &mut *self.live.borrow_mut();
-            live.unit.attach(device, domain.detach_target(), root)?;
+            live.unit.attach(device, target, root)?;
             for role in 0..N {
                 let (device_read, device_write) = mapped.access[role];
                 let (lease, publish) = domain
@@ -461,7 +483,9 @@ impl Host<'_> {
                 }
                 D::check_read(frames, D::READ_TARGET).map_err(|_| "read_after_fault_mismatch")?;
                 {
-                    let (domain, tables, leases) = &mut *state.borrow_mut();
+                    let (domain, leases) = &mut *ledger.borrow_mut();
+                    let domain = domain.as_mut().ok_or("ledger_new")?;
+                    let tables = &mut *tables.borrow_mut();
                     let live = &mut *self.live.borrow_mut();
                     revoke(domain, tables, leases, &mapped, D::REVOKED, |applied| live.unit.flush(applied))?;
                     agrees(domain, tables, device, &mapped, D::REVOKED, false)?;
@@ -482,7 +506,7 @@ impl Host<'_> {
 
         // Whatever happened, the device stops before its translations go.
         let stopped = D::quiesce(function, command);
-        let (mut domain, mut tables, mut leases) = state.into_inner();
+        let mut tables = tables.into_inner();
         let left = (|| {
             if !stopped {
                 return Err("device_not_stopped");
@@ -498,13 +522,17 @@ impl Host<'_> {
                     D::NAME, fault.address, fault.source_id, fault.reason, u8::from(fault.read),
                 ));
             }
-            for role in 0..N {
-                if leases[role].is_some() {
-                    revoke(&mut domain, &mut tables, &mut leases, &mapped, role, |applied| live.unit.flush(applied))?;
+            let (domain, leases) = &mut *ledger.borrow_mut();
+            {
+                let domain = domain.as_mut().ok_or("ledger_new")?;
+                for role in 0..N {
+                    if leases[role].is_some() {
+                        revoke(domain, &mut tables, leases, &mapped, role, |applied| live.unit.flush(applied))?;
+                    }
+                    agrees(domain, &tables, device, &mapped, role, false)?;
                 }
-                agrees(&domain, &tables, device, &mapped, role, false)?;
             }
-            let retired = domain.retire().map_err(|_| "ledger_retire")?;
+            let retired = retire(domain)?;
             let detached = live.unit.detach(retired.detach_target(), root)?;
             Ok((live.ids.release(retired, detached).map_err(|_| "domain_id_release")?, clean))
         })();
