@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Put the Windows programs WolfBridge is tested with into a folder (ADR-0515).
 
-`check.exe`, its libraries, `net.exe` and `gui.exe` are built here, from
-tests/windows, by Rust and its own linker, and `throw.exe` by Clang: nothing of
+`check.exe`, its libraries, `net.exe`, `sound.exe` and `gui.exe` are built here,
+from tests/windows, by Rust and its own linker, and `throw.exe` by Clang: nothing of
 Windows is needed. Ninja, YASM, Notepad2 and 7-Zip are the files their projects
 published, taken only if every byte is as it was when they were first looked at.
 They only ever run inside WolfOS.
@@ -74,8 +74,9 @@ def build(out: Path) -> None:
     # The same library by another name, for loading it later.
     shutil.copyfile(out / "part.dll", out / "more.dll")
     compile_("check.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console")
-    compile_("net.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console",
-             source=ROOT / "tests/windows/net")
+    for name in ("net", "sound"):
+        compile_(f"{name}.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console",
+                 source=ROOT / "tests/windows" / name)
     # C++, with the runner's Clang; it needs to know what the libraries have.
     clang = shutil.which("clang") or "clang"
     names = {

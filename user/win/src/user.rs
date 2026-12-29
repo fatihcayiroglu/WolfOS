@@ -1130,9 +1130,13 @@ pub extern "win64" fn keyboard_type(what: i32) -> i32 {
 
 // What a program can not do here says so.
 
-/// WolfOS has no sound of its own for this.
+/// One sound for every kind.
 pub extern "win64" fn message_beep(_kind: u32) -> u32 {
-    set_error(NOT_SUPPORTED);
+    if crate::sound::call_attention() {
+        return 1;
+    }
+    // ERROR_NOT_READY: there is no loudspeaker.
+    set_error(21);
     0
 }
 /// The pointer is the person's: no program moves or holds it.

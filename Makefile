@@ -1168,13 +1168,16 @@ desktop-disk-iommu-smoke:
 	python3 scripts/desktop_disk_iommu_smoke.py ahci $(OUT)/wolfos-ahci-desktop.iso
 
 .PHONY: protected-desktop-smoke
-protected-desktop-smoke:
+protected-desktop-smoke: windows-programs
 	$(MAKE) iso FLAVOR=protected-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_protected_desktop_smoke.py
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-protected-desktop --max-kib 32
 	python3 scripts/protected_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
 	# Everything at once, and a cut in the middle of it (ADR-0483).
 	python3 scripts/protected_desktop_load_smoke.py $(OUT)/wolfos-protected-desktop.iso
+	# A Windows program plays and records (ADR-0521).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_windows_sound_smoke.py
+	python3 scripts/windows_sound_smoke.py $(OUT)/wolfos-protected-desktop.iso $(OUT)/windows
 
 .PHONY: e1000e-desktop-smoke
 e1000e-desktop-smoke: windows-programs
