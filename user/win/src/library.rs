@@ -2,7 +2,7 @@
 //! gives them. What is not here is not there: a program that calls it is ended
 //! with its name (`load::place_file`).
 
-use crate::{ask, common, control, crt, cxx, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, stdio, stream, sync, text, time, user, version, window};
+use crate::{ask, common, control, crt, cxx, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, sound, stdio, stream, sync, text, time, user, version, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
@@ -19,7 +19,7 @@ pub struct Own {
     functions: fn() -> &'static [Function],
 }
 
-static ALL: [Own; 19] = [
+static ALL: [Own; 20] = [
     Own {
         name: "kernel32.dll",
         also: &["kernelbase.dll", "api-ms-win-core-", "ext-ms-win-core-"],
@@ -41,6 +41,7 @@ static ALL: [Own; 19] = [
     Own { name: "ole32.dll", also: &["api-ms-win-core-com-"], numbers: &[], functions: || &OLE.0 },
     Own { name: "oleaut32.dll", also: &[], numbers: &[(2, "SysAllocString"), (3, "SysReAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"), (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")], functions: || &AUTOMATION.0 },
     Own { name: "version.dll", also: &["api-ms-win-core-version-"], numbers: &[], functions: || &VERSION.0 },
+    Own { name: "winmm.dll", also: &["winmmbase.dll", "api-ms-win-mm-"], numbers: &[(2, "PlaySoundA")], functions: || &MEDIA.0 },
     Own { name: "uxtheme.dll", also: &[], numbers: &[], functions: || &THEME.0 },
     Own {
         name: "ws2_32.dll",
@@ -118,11 +119,12 @@ impl Own {
 }
 
 // In the order of their bytes, for the search.
-static KERNEL: Table<386> = Table([
+static KERNEL: Table<387> = Table([
     ("AcquireSRWLockExclusive", sync::slim_take as *const ()),
     ("AcquireSRWLockShared", sync::slim_take_shared as *const ()),
     ("AddVectoredExceptionHandler", fault::add_vectored as *const ()),
     ("AreFileApisANSI", kernel::yes as *const ()),
+    ("Beep", sound::beep as *const ()),
     ("CancelIo", io::cancel as *const ()),
     ("CancelIoEx", io::cancel_ex as *const ()),
     ("CancelWaitableTimer", sync::cancel_timer as *const ()),
@@ -1885,6 +1887,78 @@ static THEME: Table<7> = Table([
     ("IsThemeActive", version::not_active as *const ()),
     ("OpenThemeData", version::no_theme as *const ()),
     ("SetWindowTheme", version::no_such_theme as *const ()),
+]);
+static MEDIA: Table<70> = Table([
+    ("PlaySound", sound::play_sound_a as *const ()),
+    ("PlaySoundA", sound::play_sound_a as *const ()),
+    ("PlaySoundW", sound::play_sound_w as *const ()),
+    ("auxGetDevCapsA", sound::no_device as *const ()),
+    ("auxGetDevCapsW", sound::no_device as *const ()),
+    ("auxGetNumDevs", sound::none as *const ()),
+    ("joyGetDevCapsA", sound::no_driver as *const ()),
+    ("joyGetDevCapsW", sound::no_driver as *const ()),
+    ("joyGetNumDevs", sound::none as *const ()),
+    ("joyGetPos", sound::no_driver as *const ()),
+    ("joyGetPosEx", sound::no_driver as *const ()),
+    ("joySetCapture", sound::no_driver as *const ()),
+    ("midiInGetDevCapsA", sound::no_device as *const ()),
+    ("midiInGetDevCapsW", sound::no_device as *const ()),
+    ("midiInGetNumDevs", sound::none as *const ()),
+    ("midiInOpen", sound::no_device as *const ()),
+    ("midiOutGetDevCapsA", sound::no_device as *const ()),
+    ("midiOutGetDevCapsW", sound::no_device as *const ()),
+    ("midiOutGetNumDevs", sound::none as *const ()),
+    ("midiOutOpen", sound::no_device as *const ()),
+    ("midiStreamOpen", sound::no_device as *const ()),
+    ("mixerGetDevCapsA", sound::no_device as *const ()),
+    ("mixerGetDevCapsW", sound::no_device as *const ()),
+    ("mixerGetID", sound::no_device as *const ()),
+    ("mixerGetNumDevs", sound::none as *const ()),
+    ("mixerOpen", sound::no_device as *const ()),
+    ("sndPlaySoundA", sound::play_sound_old_a as *const ()),
+    ("sndPlaySoundW", sound::play_sound_old_w as *const ()),
+    ("timeBeginPeriod", sound::time_period as *const ()),
+    ("timeEndPeriod", sound::time_period as *const ()),
+    ("timeGetDevCaps", sound::time_caps as *const ()),
+    ("timeGetSystemTime", sound::system_time as *const ()),
+    ("timeGetTime", time::tick_count as *const ()),
+    ("timeKillEvent", sound::kill_event as *const ()),
+    ("timeSetEvent", sound::set_event as *const ()),
+    ("waveInAddBuffer", sound::in_add as *const ()),
+    ("waveInClose", sound::in_close as *const ()),
+    ("waveInGetDevCapsA", sound::in_caps_a as *const ()),
+    ("waveInGetDevCapsW", sound::in_caps_w as *const ()),
+    ("waveInGetErrorTextA", sound::error_text_a as *const ()),
+    ("waveInGetErrorTextW", sound::error_text_w as *const ()),
+    ("waveInGetID", sound::in_id as *const ()),
+    ("waveInGetNumDevs", sound::in_count as *const ()),
+    ("waveInGetPosition", sound::in_position as *const ()),
+    ("waveInMessage", sound::wave_message as *const ()),
+    ("waveInOpen", sound::in_open as *const ()),
+    ("waveInPrepareHeader", sound::in_prepare as *const ()),
+    ("waveInReset", sound::in_reset as *const ()),
+    ("waveInStart", sound::in_start as *const ()),
+    ("waveInStop", sound::in_stop as *const ()),
+    ("waveInUnprepareHeader", sound::in_unprepare as *const ()),
+    ("waveOutBreakLoop", sound::out_break_loop as *const ()),
+    ("waveOutClose", sound::out_close as *const ()),
+    ("waveOutGetDevCapsA", sound::out_caps_a as *const ()),
+    ("waveOutGetDevCapsW", sound::out_caps_w as *const ()),
+    ("waveOutGetErrorTextA", sound::error_text_a as *const ()),
+    ("waveOutGetErrorTextW", sound::error_text_w as *const ()),
+    ("waveOutGetID", sound::out_id as *const ()),
+    ("waveOutGetNumDevs", sound::out_count as *const ()),
+    ("waveOutGetPosition", sound::out_position as *const ()),
+    ("waveOutGetVolume", sound::out_volume as *const ()),
+    ("waveOutMessage", sound::wave_message as *const ()),
+    ("waveOutOpen", sound::out_open as *const ()),
+    ("waveOutPause", sound::out_pause as *const ()),
+    ("waveOutPrepareHeader", sound::out_prepare as *const ()),
+    ("waveOutReset", sound::out_reset as *const ()),
+    ("waveOutRestart", sound::out_restart as *const ()),
+    ("waveOutSetVolume", sound::out_set_volume as *const ()),
+    ("waveOutUnprepareHeader", sound::out_unprepare as *const ()),
+    ("waveOutWrite", sound::out_write as *const ()),
 ]);
 static SOCKETS: Table<56> = Table([
     ("FreeAddrInfoW", socket::forget as *const ()),

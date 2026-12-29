@@ -15,5 +15,6 @@ pub mod pe;
 pub mod registry;
 pub mod resource;
 pub mod scan;
+pub mod sound;
 pub mod unwind;
 pub mod version;

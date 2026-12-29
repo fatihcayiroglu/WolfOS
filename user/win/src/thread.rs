@@ -157,11 +157,13 @@ pub struct Thread {
 
 struct Threads {
     all: Vec<Box<Thread>>,
+    /// One of our own: the program does not live on for it.
+    serves: Option<u32>,
     current: usize,
     last: u32,
 }
 
-static THREADS: Global<Threads> = Global::new(Threads { all: Vec::new(), current: 0, last: 0 });
+static THREADS: Global<Threads> = Global::new(Threads { all: Vec::new(), serves: None, current: 0, last: 0 });
 
 pub const FOREVER: u64 = u64::MAX;
 /// The TEB: two pages, with room for the 64 slots of `TlsAlloc`.
@@ -352,6 +354,18 @@ pub fn exit_code(id: u32) -> u32 {
     with(id, |t| t.exit).unwrap_or(0)
 }
 
+/// This one is ours: let it go, and end with the program's last one.
+pub fn serves(id: u32) {
+    THREADS.get().serves = Some(id);
+    with(id, |t| t.suspended = 0);
+}
+
+/// Is this the one that `serves`?
+pub fn is_ours() -> bool {
+    let id = id();
+    THREADS.get().serves == Some(id)
+}
+
 /// End the running thread, and with the last one the program.
 pub fn end(code: u32) -> ! {
     window::thread_ended(id());
@@ -363,7 +377,7 @@ pub fn end(code: u32) -> ! {
         let current = threads.current;
         threads.all[current].exit = code;
         threads.all[current].now = Now::Ended;
-        threads.all.iter().any(|t| t.now != Now::Ended)
+        threads.all.iter().any(|t| t.now != Now::Ended && Some(t.id) != threads.serves)
     };
     if !left {
         crate::process::exit(code);
