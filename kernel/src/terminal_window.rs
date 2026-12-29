@@ -2084,7 +2084,11 @@ pub mod desk {
             helper.panel.open_painted(&mut desktop, PANEL_ID, width as i32 - pw as i32, BELOW_STATUS as i32, (PANEL_COLS, PANEL_ROWS))?;
             desktop.resize_painted(PANEL_ID, pw, ph)?;
             desktop.set_hidden(PANEL_ID, true)?;
-            helper.question.open_painted(&mut desktop, QUESTION_ID, 0, BELOW_STATUS as i32, (question_text::COLS, question_text::ROWS))?;
+            let qw = (question_text::COLS * CELL_W) as u32 + 2 * INPUT_MARGIN as u32;
+            let qh = (question_text::ROWS * CELL_H) as u32 + 2 * INPUT_MARGIN as u32;
+            let (qx, qy) = (width.saturating_sub(qw) as i32 / 2, (BELOW_STATUS + MARGIN) as i32);
+            helper.question.open_painted(&mut desktop, QUESTION_ID, qx, qy, (question_text::COLS, question_text::ROWS))?;
+            desktop.resize_painted(QUESTION_ID, qw, qh)?;
             desktop.set_hidden(QUESTION_ID, true)?;
             desktop.add_painted(VIEW_ID, 0, 0, 1, 1)?;
             desktop.set_hidden(VIEW_ID, true)?;
@@ -13095,6 +13099,8 @@ pub mod desk {
             // A press in the moment it came up is not for it; later it is.
             let (x, y, ..) = desk.window(QUESTION_ID).unwrap();
             let (w, h) = desk.helper.question.cell();
+            let size = (question_text::COLS as u32 * w + 8, question_text::ROWS as u32 * h + 8);
+            assert_eq!(desk.window(QUESTION_ID), Some(((1280 - size.0 as i32) / 2, 40, size.0, size.1)));
             let button = |col: u32| (x + INPUT_MARGIN + (col * w + 2) as i32, y + INPUT_MARGIN + (7 * h + 2) as i32);
             click(&mut desk, button(4).0, button(4).1, &mut b.screen);
             assert!(told().is_empty());
@@ -13159,7 +13165,7 @@ pub mod desk {
             // It fits the smallest screen in any letters.
             for percent in LETTERS {
                 desk.setup.letters = percent;
-                desk.set_letters().unwrap();
+                desk.lay_out().unwrap();
                 let (x, y, w, h) = desk.window(QUESTION_ID).unwrap();
                 assert!(x >= 0 && x as u32 + w <= 640 && y as u32 + h <= 480, "{percent}: {x} {y} {w} {h}");
             }

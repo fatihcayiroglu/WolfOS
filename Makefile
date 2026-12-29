@@ -499,6 +499,8 @@ desktop-session-smoke:
 	python3 scripts/qemu_desktop_storage_smoke.py $(OUT)/wolfos-normal.iso
 	# Twelve thousand files in a folder (ADR-0535).
 	python3 scripts/qemu_desktop_many_files_smoke.py $(OUT)/wolfos-normal.iso
+	# What programs ask, and packages of whom the person trusts (ADR-0536).
+	python3 scripts/qemu_desktop_questions_smoke.py $(OUT)/wolfos-normal.iso
 	# Input methods and layouts, read back from the disk (ADR-0452).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_writing_smoke.py
 	python3 scripts/qemu_desktop_writing_smoke.py $(OUT)/wolfos-normal.iso
@@ -1671,6 +1673,7 @@ test:
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfpkg.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
