@@ -2333,7 +2333,6 @@ fn come_back(files: &mut wolf_files::Files<'_>, services: &RefCell<Services<'_>>
     Before::Lost(why)
 }
 
-#[cfg(protected_desktop)]
 fn tell(desk: &mut Desk<'_>, text: core::fmt::Arguments<'_>) {
     if let Err(error) = desk.notify(Text::<80>::of(text).as_str().as_bytes()) {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=sleep reason={error}\n"));
