@@ -176,6 +176,14 @@ def carried(proc, qmp, out, deadline, notes, hello):
     time.sleep(1)
     tap("t", "f3", *keys("today.txt"), "ret")
     opened("notes/today.txt")
+    # ADR-0494: another tab at the root, and the first as it was left.
+    start = len(out)
+    tap("ctrl-t", "esc", "backspace", "f3", *keys("readme.txt"), "ret")
+    wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path=readme.txt bytes={len(README)} crc=ok\r\n".encode(), deadline, start)
+    tap("ctrl-tab", "ret")
+    opened("notes/today.txt")
+    tap("ctrl-tab", "ctrl-w")
+    print("PASS: two tabs each opened their own folder's file", flush=True)
     tap("backspace", "esc")
     print("PASS: two marked files went to the trash together and came back", flush=True)
 

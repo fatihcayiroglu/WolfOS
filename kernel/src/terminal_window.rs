@@ -2944,7 +2944,7 @@ pub mod desk {
                     let typed = delivery.and_then(|d| self.files_window.deliver(d));
                     let typed = typed.as_ref().map_or(&b""[..], super::Encoded::as_bytes);
                     let mut pasted = [0u8; PASTE_BYTES];
-                    (self.files.shift, self.files.ctrl) = (self.shift && !tabbed, self.ctrl);
+                    (self.files.shift, self.files.ctrl) = (self.shift && (!tabbed || self.ctrl), self.ctrl);
                     let event = self.files.key(code as u16, down, paste(typed, self.editor.clipboard(), &mut pasted));
                     if let Some(copied) = self.files.take_copied() {
                         self.editor.set_clipboard(copied.as_str());
@@ -3059,6 +3059,7 @@ pub mod desk {
             match id {
                 _ if button > 1 || back && !down => {}
                 FILES_ID if button == 0 => {
+                    self.files.col = at.1;
                     let pick = if self.ctrl { Pick::Also } else if self.shift { Pick::To } else { Pick::One };
                     let event = if down { self.files.press_row(at.0, twice, pick) } else { self.files.let_go(at.0) };
                     self.files_event(event)?;
@@ -3095,6 +3096,7 @@ pub mod desk {
             }
             match id {
                 FILES_ID => {
+                    self.files.col = at.1;
                     let event = self.files.drag_row(at.0);
                     self.files_event(event)
                 }
@@ -4688,6 +4690,8 @@ pub mod desk {
                     Some(FILES_ID) => !self.files.asking(),
                     _ => false,
                 };
+                // WolfFiles has tabs of its own to go through with Ctrl.
+                let list = list && !(self.ctrl && self.focused() == Some(FILES_ID));
                 self.helper.tab = match (list && self.helper.bar.is_none() && !self.gui, self.shift) {
                     (true, false) => DOWN,
                     (true, true) => UP,
@@ -9794,6 +9798,11 @@ pub mod desk {
             assert!(files_row(&desk, FILES_ROWS - 1).contains("Let go to move it into /notes."));
             desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
             assert!(desk.files.exists("notes/hello.txt") && !desk.files.exists("hello.txt"));
+            // Ctrl+T, Ctrl+Tab and Ctrl+W go through WolfFiles' tabs.
+            for (usage, first) in [(0x17, " /        [/]"), (0x2b, "[/]        /"), (0x1a, " /")] {
+                chord(&mut desk, &[LEFT_CTRL], usage, &mut b.screen);
+                assert_eq!(files_row(&desk, 0).trim_end().split_whitespace().collect::<Vec<_>>(), first.split_whitespace().collect::<Vec<_>>());
+            }
             // With Ctrl held one by one, and Delete is about them all.
             for row in [2, 3] {
                 desk.key(LEFT_CTRL, true, facts, &mut b.screen).unwrap();
