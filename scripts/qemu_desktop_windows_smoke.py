@@ -4,7 +4,8 @@
 `check.exe` asks for what Windows programs rely on. Then Ninja, as it was
 published for Windows, builds tests/windows/hello with YASM, as that was: four
 programs it starts and listens to. What comes out runs, and a second Ninja
-finds nothing to do. `gui.exe` checks windows, drawing, controls and settings,
+finds nothing to do. Another program that is called win may not do what win
+may. `gui.exe` checks windows, drawing, controls and settings,
 and then says what a person does with its window by keys and mouse. In
 Notepad2, as it was published, a program is written, saved, opened again and
 shown in its colours. On one processor and on two.
@@ -14,6 +15,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
+import struct
 import sys
 import tempfile
 import time
@@ -31,6 +33,7 @@ RUNS = [
     ("win hello", 36, []),
     ("win ninja", 0, []),
     ("win nobody", 1, []),
+    ("apps/win.elf", 22, []),
     ("win gui", 0, []),
     ("win notepad2", 0, []),
     ("win notepad2 wolf.c", 0, []),
@@ -58,6 +61,22 @@ def check(text: str, runs: list[tuple[str, int, list[int]]]) -> str | None:
         if bad in text:
             return f"{bad} in the log"
     return None
+
+
+
+
+def stranger() -> bytes:
+    """A WolfOS program that takes a page, asks for it to be executable, and
+    ends with the error. Called win, it still is not the one that may."""
+    code = bytes.fromhex(
+        "b828000000 bf01000000 be03000000 31d2 cd80"  # MEM_MAP(1, read and write)
+        "4889c7 b82a000000 be01000000 ba05000000 cd80"  # MEM_PROTECT(it, 1, read and execute)
+        "f7d8 89c7 31f6 b809000000 cd80 0f0b"  # EXIT_STATUS(-what it answered)
+    )
+    place = 0x401000
+    head = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\2\1\1", 2, 62, 1, place, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+    head += struct.pack("<IIQQQQQQ", 1, 5, 4096, place, place, len(code), len(code), 4096)
+    return head.ljust(4096, b"\0") + code
 
 
 KEYS = {" ": "spc", ";": "semicolon", "=": "equal", ".": "dot"}
@@ -225,6 +244,8 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
             disk.truncate(32 << 20)
         volume = Volume(image, Path(tmp))
         volume.format()
+        volume.mkdir("apps")
+        volume.put("apps/win.elf", stranger())
         volume.mkdir("data")
         volume.mkdir("data/win")
         for path in [*(programs / name for name in PROGRAMS), *sources]:
