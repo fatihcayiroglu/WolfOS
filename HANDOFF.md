@@ -53,7 +53,7 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
    - ADR-0492 bitti (`00c2f5b`): WolfFiles'ta çoklu seçim, toplu silme/taşıma/kopyalama/geri alma.
    - ADR-0493 bitti: pencereler yarım ve çeyrek ekran (tuşlar, fareyle kenara taşıma).
    - Paket birleşti: PR 699, main `62d1d89`. Main P0 koşusu 52448915637 YEŞİL.
-   - Yeni paket: ADR-0494 bitti (WolfFiles sekmeleri; host ve QEMU vfs testi geçti). Sıradaki: görev görünümü (ADR-0495).
+   - Yeni paket: ADR-0494 bitti (WolfFiles sekmeleri; host ve QEMU vfs testi geçti). ADR-0495 bitti (görev görünümü; host ve QEMU vfs testi geçti). Sıradaki: temalar (ADR-0496), sonra paket kapanışı.
 
-Boş ADR numarası: 0495. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
+Boş ADR numarası: 0496. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
 QEMU kanıtı fiziksel donanım desteği değildir.
