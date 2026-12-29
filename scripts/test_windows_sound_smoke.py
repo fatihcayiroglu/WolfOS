@@ -11,7 +11,7 @@ def heard():
     both = lambda values: [(v, v) for v in trimmed(values)[0]]
     right = [scaled(v, 0x8000 / 0xffff * 100) for v in tone(700, 24000)]
     return [both(twice(tone(440, 4800, 24000) * 3 + tone(550, 2400, 24000))), list(zip(tone(300, 24000), right))[1:],
-            both(tone(500, 9600)), both(beep(1000, 4800)), both(tone(400, 96000))[:20000]]
+            both(tone(500, 9600)), both(beep(1000, 4800)), both(tone(400, 96000))[:20000], both(tone(660, 12000))]
 
 
 class SoundSmoke(unittest.TestCase):
@@ -19,7 +19,7 @@ class SoundSmoke(unittest.TestCase):
         check(heard())
 
     def test_one_wrong_sample(self):
-        for sound in range(5):
+        for sound in range(6):
             wrong = heard()
             left, right = wrong[sound][5000 % len(wrong[sound])]
             wrong[sound][5000 % len(wrong[sound])] = (left + 1, right + 1)
@@ -28,7 +28,7 @@ class SoundSmoke(unittest.TestCase):
 
     def test_a_sound_missing_or_not_cut_off(self):
         with self.assertRaises(ValueError):
-            check(heard()[:4])
+            check(heard()[:5])
         whole = heard()
         whole[4] = [(v, v) for v in trimmed(tone(400, 96000))[0]]
         with self.assertRaises(ValueError):

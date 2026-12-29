@@ -1061,6 +1061,9 @@ pub extern "win64" fn compare_w(_language: u32, flags: u32, a: *const u16, a_cou
 pub extern "win64" fn compare_ex(_language: u64, flags: u32, a: *const u16, a_count: i32, b: *const u16, b_count: i32, _version: u64, _zero: u64, _sort: u64) -> i32 {
     text::compare(flags, a, a_count, b, b_count)
 }
+pub extern "win64" fn compare_a(_language: u32, flags: u32, a: *const u8, a_count: i32, b: *const u8, b_count: i32) -> i32 {
+    text::compare_narrow(flags, a, a_count, b, b_count)
+}
 /// `CompareStringOrdinal`: by the characters' numbers.
 pub extern "win64" fn compare_ordinal(a: *const u16, a_count: i32, b: *const u16, b_count: i32, small: u32) -> i32 {
     let units = |at: *const u16, count: i32| match count {

@@ -360,6 +360,11 @@ pub fn serves(id: u32) {
     with(id, |t| t.suspended = 0);
 }
 
+/// Has the program such a thread?
+pub fn exists(id: u32) -> bool {
+    THREADS.get().all.iter().any(|t| t.id == id)
+}
+
 /// Is this the one that `serves`?
 pub fn is_ours() -> bool {
     let id = id();

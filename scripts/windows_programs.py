@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Put the Windows programs WolfBridge is tested with into a folder (ADR-0515).
 
-`check.exe`, its libraries, `net.exe`, `sound.exe`, `solid.exe` and `gui.exe` are built here,
+`check.exe`, its libraries, `net.exe`, `play.exe`, `sound.exe`, `solid.exe` and `gui.exe` are built here,
 from tests/windows, by Rust and its own linker, and `throw.exe` by Clang: nothing of
-Windows is needed. Ninja, YASM, Notepad2 and 7-Zip are the files their projects
+Windows is needed. Ninja, YASM, Notepad2, 7-Zip and SDL2 are the files their projects
 published, taken only if every byte is as it was when they were first looked at.
 They only ever run inside WolfOS.
 """
@@ -30,6 +30,8 @@ PUBLISHED = [
      "c893ce4ac5f38ae9500d92f3ff4060542da2eae93a7d602b4bb5c4bec7562516", "Notepad2.exe"),
     ("7za.exe", "https://github.com/ip7z/7zip/releases/download/24.09/7z2409-extra.7z",
      "43ae97658d0fc5b4eec4d409d85f7bed74a80945fd5704333a3599e0bd79b5fc", "x64/7za.exe"),
+    ("SDL2.dll", "https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-2.30.11-win32-x64.zip",
+     "865fbaf672d864b86351715603140a0166fb358c30ccb7f8b0b32a65bf1c8659", "SDL2.dll"),
 ]
 
 
@@ -74,7 +76,7 @@ def build(out: Path) -> None:
     # The same library by another name, for loading it later.
     shutil.copyfile(out / "part.dll", out / "more.dll")
     compile_("check.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console")
-    for name in ("net", "solid", "sound"):
+    for name in ("net", "play", "solid", "sound"):
         compile_(f"{name}.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console",
                  source=ROOT / "tests/windows" / name)
     # C++, with the runner's Clang; it needs to know what the libraries have.

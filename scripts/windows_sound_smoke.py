@@ -7,6 +7,7 @@ The desktop runs behind VT-d with QEMU's HDA controller and an NVMe disk.
 two parts, the first three times; two tones at once, one on each side, one of
 them at half its volume; a file; a beep; and one that it cuts off. Then it
 records what QEMU gives the microphone, once the user typed `mic allow PID`.
+`play.exe` plays a tone too, through the published SDL2.dll.
 
 The host's recording is compared sample for sample with what is computed here,
 and so is what the program kept of the microphone. It proves nothing about a
@@ -60,9 +61,9 @@ def same(what: str, heard: list[int], wanted: list[int]) -> None:
 
 
 def check(heard: list[list[tuple[int, int]]]) -> None:
-    if len(heard) != 5:
-        raise ValueError(f"heard {[len(one) for one in heard]} for five sounds")
-    looped, both, file, beeped, cut = heard
+    if len(heard) != 6:
+        raise ValueError(f"heard {[len(one) for one in heard]} for six sounds")
+    looped, both, file, beeped, cut, played = heard
     same("the parts", mono(looped), twice(tone(440, 4800, 24000) * 3 + tone(550, 2400, 24000)))
     for side, wanted in enumerate((tone(300, 24000), [scaled(v, 0x8000 / 0xffff * 100) for v in tone(700, 24000)])):
         one = [frame[side] for frame in both]
@@ -74,6 +75,7 @@ def check(heard: list[list[tuple[int, int]]]) -> None:
     cut = mono(cut)
     if not 48000 * 0.2 < len(cut) < 48000 * 1.9 or cut != whole[:len(cut)]:
         raise ValueError(f"{len(cut)} samples of the one that was cut off")
+    same("what SDL played", mono(played), tone(660, 12000))
 
 
 def check_recorded(raw: bytes) -> None:
@@ -93,13 +95,19 @@ def proof(iso: Path, programs: Path) -> None:
         volume.format()
         volume.mkdir("data")
         volume.mkdir("data/win")
-        volume.put("data/win/sound.exe", (programs / "sound.exe").read_bytes())
+        for name in ("sound.exe", "play.exe", "SDL2.dll"):
+            volume.put(f"data/win/{name}", (programs / name).read_bytes())
         audio, environment, sink = sound(root)
         desktop = Desktop(iso, root, [*UNIT_DEVICE, *nvme(image), *audio], environment)
         try:
             desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
             pid = desktop.start("win sound", allow=False)
             desktop.enter(f"mic allow {pid}", f"WOLFOS_AUDIO_MIC pid={pid} allowed=1\r\n")
+            desktop.ended("win", pid)
+            begun = len(desktop.output)
+            pid = desktop.start("win play", allow=False)
+            desktop.wait("path=data/win/play.txt bytes=5\r\n", begun)
+            desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": key} for key in ("alt", "f4")])
             desktop.ended("win", pid)
             output = desktop.halt()
         except Exception:
@@ -114,7 +122,7 @@ def proof(iso: Path, programs: Path) -> None:
             if bad in output:
                 raise ValueError(f"{bad} in the log")
         check(sounds(sink.read_bytes()[:sink.stat().st_size // 4 * 4]))
-        print("PASS: every sample a Windows program played was heard: a loop, two at once, a file, a beep, one cut off", flush=True)
+        print("PASS: every sample a Windows program played was heard: a loop, two at once, a file, a beep, one cut off, and one through SDL", flush=True)
         check_recorded(volume.get("data/win/heard.raw"))
         print("PASS: and it recorded what the microphone was given", flush=True)
 

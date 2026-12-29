@@ -21,6 +21,7 @@ mod common;
 mod control;
 mod crt;
 mod cxx;
+mod devices;
 mod dialog;
 mod dx;
 mod edit;
