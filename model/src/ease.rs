@@ -1,7 +1,7 @@
 //! What makes the desktop easier to see and to use (ADR-0458): colours far
 //! apart, a larger pointer, and modifier keys that wait for the next key.
 
-use crate::comfort::{Alert, Filter, Ink};
+use crate::comfort::{Alert, Edges, Filter, Ink};
 use crate::lens::Look;
 use crate::speech::Language;
 use crate::theme::Theme;
@@ -44,11 +44,13 @@ pub struct Ease {
     pub alert: Alert,
     /// Nothing moves by itself (ADR-0501).
     pub calm: bool,
+    /// How letters are smoothed.
+    pub edges: Edges,
 }
 
 impl Ease {
     pub const PLAIN: Self = Self { light: false, contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
-        language: Language::English, rate: 100, loud: 100, keys: false, slow: 0, bounce: 0, ink: Ink::White, filter: Filter::Plain, alert: Alert::Line, calm: false };
+        language: Language::English, rate: 100, loud: 100, keys: false, slow: 0, bounce: 0, ink: Ink::White, filter: Filter::Plain, alert: Alert::Line, calm: false, edges: Edges::Grey };
 
     pub const fn theme(&self) -> Theme {
         match (self.contrast, self.light) {

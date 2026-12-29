@@ -39,6 +39,12 @@ impl Language {
         }
     }
 
+    /// This language's of `all`, which has one for each in [`Self::ALL`]'s
+    /// order: a language added is missed nowhere without the compiler saying so.
+    pub const fn pick<T: Copy>(self, all: [T; Self::ALL.len()]) -> T {
+        all[self as usize]
+    }
+
     pub fn find(code: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|one| one.code().as_bytes() == code)
     }
@@ -155,7 +161,7 @@ fn sign(ch: char, language: Language) -> Option<&'static str> {
         '^' => ("caret", "şapka"),
         _ => return None,
     };
-    Some(if language == Language::English { english } else { turkish })
+    Some(language.pick([english, turkish]))
 }
 
 /// The sounds of the phrase being put together.
@@ -277,7 +283,7 @@ fn digits(text: &str, language: Language) -> (usize, u64, bool) {
     let run = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
     let first = run(0);
     let mut end = first;
-    let group = if language == Language::English { b',' } else { b'.' };
+    let group = language.pick([b',', b'.']);
     if (1..=3).contains(&first) && bytes[0] != b'0' {
         let mut to = end;
         while bytes.get(to) == Some(&group) && run(to + 1) == 3 {
@@ -353,7 +359,7 @@ fn sound_out(text: &str, language: Language, out: &mut Sounds) -> usize {
             });
             let mut follow = after.chars();
             if let Some((unit, english, turkish)) = unit {
-                out.words(if language == Language::English { english } else { turkish }, language);
+                out.words(language.pick([*english, *turkish]), language);
                 to += after.len() - spaced.len() + unit.len();
             } else if after.starts_with('%') {
                 if language == Language::English {
@@ -374,7 +380,7 @@ fn sound_out(text: &str, language: Language, out: &mut Sounds) -> usize {
         } else if let Some((_, _, english, turkish)) = SCRIPTS.iter().find(|(from, last, _, _)| (*from..=*last).contains(&u32::from(ch))) {
             // Its name, once for all that is together.
             if script != *english {
-                out.words(if language == Language::English { english } else { turkish }, language);
+                out.words(language.pick([*english, *turkish]), language);
                 script = english;
             }
         } else if ch == '\'' || ch == '’' {
@@ -674,6 +680,15 @@ mod tests {
     fn same(text: &str, as_words: &str, language: Language) {
         assert_eq!(heard(text, language), heard(as_words, language), "{text:?} as {as_words:?}");
         assert!(!heard(text, language).is_empty());
+    }
+
+    #[test]
+    fn a_language_picks_its_own() {
+        for (n, language) in Language::ALL.into_iter().enumerate() {
+            assert_eq!(language as usize, n);
+            assert_eq!(Language::ALL[language.pick([0, 1])], language);
+        }
+        assert_eq!((English.pick(["dot", "nokta"]), Turkish.pick(["dot", "nokta"])), ("dot", "nokta"));
     }
 
     #[test]

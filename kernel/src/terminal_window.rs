@@ -772,7 +772,7 @@ pub mod desk {
     use wolfos_model::device_profile::Profile;
     use wolfos_model::theme::Theme;
     use wolfos_model::usb_ledger;
-    use wolfos_model::comfort::{Filter, Ink, Patience};
+    use wolfos_model::comfort::{Edges, Filter, Ink, Patience};
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
@@ -969,6 +969,8 @@ pub mod desk {
     const NOTICE_TICKS: u64 = 300;
     /// How long the screen's edge is lit for a notice.
     const FLASH_TICKS: u64 = 75;
+    /// Between two notices of one program.
+    const PROGRAM_NOTICE_TICKS: u64 = 500;
     /// What a tick is, in milliseconds.
     const TICK_MS: u64 = 10;
     const K: u16 = 0x0e;
@@ -1196,6 +1198,13 @@ pub mod desk {
         flash: Option<u64>,
         panel: PanelWindow,
         panel_from: Option<Option<u32>>,
+        /// The look each program's window was told (ADR-0505), and when it
+        /// may tell the person something again.
+        told: [Option<(u16, u16)>; app_windows::SLOTS],
+        notice_from: [u64; app_windows::SLOTS],
+        /// The button the pointer is on (ADR-0504): the window, 0 for none,
+        /// and which of its buttons.
+        lit: (u32, usize),
         /// What the status bar's signs show.
         signs: taskbar::Signs,
         /// The desktops the windows are on (ADR-0490).
@@ -1239,6 +1248,9 @@ pub mod desk {
                 flash: None,
                 panel: PanelWindow::small(Layout::Us),
                 panel_from: None,
+                told: [None; app_windows::SLOTS],
+                notice_from: [0; app_windows::SLOTS],
+                lit: (0, 0),
                 signs: taskbar::Signs { notices: 0, quiet: false, network: None, sound: None, battery: None },
                 screen: None,
                 watch: Watch::NEW,
@@ -1547,6 +1559,8 @@ pub mod desk {
     /// Why a program's window call failed.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ProgramError {
+        /// It told the person something a moment ago.
+        Later,
         Window(app_windows::Fail),
         List(wolfgfx::Error),
         /// WolfGPU refused the window's surface, an image or the draw.
@@ -1616,6 +1630,9 @@ pub mod desk {
             _ => b"WolfTerminal",
         }
     }
+
+    /// The buttons of a title bar that light up under the pointer.
+    const BUTTONS: [Part; 3] = [Part::Minimize, Part::Maximize, Part::Close];
 
     const fn icon(app: u32) -> Icon {
         match app {
@@ -2572,6 +2589,14 @@ pub mod desk {
             self.now = now;
         }
 
+        /// The tick by which something is to go on though no key is pressed: a
+        /// key held long enough, an outline on its way, a light to go out.
+        pub fn wakes(&self) -> Option<u64> {
+            let held = self.helper.patience.until(self.setup.ease.slow).map(|at| at.div_ceil(TICK_MS));
+            let moves = self.helper.glide.map(|_| self.now + 1);
+            [held, moves, self.helper.flash].into_iter().flatten().min().map(|at| at.max(self.now + 1))
+        }
+
         /// The size being tried, for the status bar.
         pub fn trying(&self) -> Option<(usize, (u32, u32))> {
             let screen = self.trying.as_ref()?.trial.screen;
@@ -2824,11 +2849,11 @@ pub mod desk {
             Ok(bounds)
         }
 
-        /// The pointer's size, in percent, and its colour, and what is done
-        /// to every colour on the screens.
-        pub fn looks(&self) -> (u16, Ink, Filter) {
-            let Ease { pointer, ink, filter, .. } = self.setup.ease;
-            (pointer, ink, filter)
+        /// The pointer's size, in percent, and its colour; and what is done
+        /// to every colour on the screens, and to letters' edges.
+        pub fn looks(&self) -> ((u16, Ink), (Filter, Edges)) {
+            let Ease { pointer, ink, filter, edges, .. } = self.setup.ease;
+            ((pointer, ink), (filter, edges))
         }
 
         fn theme(&self) -> Theme {
@@ -2894,7 +2919,8 @@ pub mod desk {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
                         self.launcher_window.paint(theme, painter);
                         let palette = super::terminal_render::palette(theme);
-                        launcher::paint_icons(painter, &self.helper.menu, (palette[7], palette[0]));
+                        let lines = (taskbar::accent(theme), taskbar::ground(theme).1);
+                        launcher::paint_icons(painter, &self.helper.menu, (palette[7], palette[0]), lines);
                     }
                 }
                 CAPTION_ID => {
@@ -2919,15 +2945,19 @@ pub mod desk {
                     let (apps, count) = self.bar_apps();
                     let buttons: [taskbar::Button<'_>; APPS.len()] =
                         core::array::from_fn(|i| (label(self.windows, apps[i]), states[slot(apps[i])], icon(apps[i])));
+                    let lit = matches!(self.helper.lit, (TASKBAR_ID, _)).then_some(self.helper.lit.1);
                     // `bar_apps` gives as many as fit.
-                    let _ = taskbar::paint(painter, width, &buttons[..count], taskbar::Look { open, theme, chosen });
+                    let _ = taskbar::paint(painter, width, &buttons[..count], taskbar::Look { open, theme, chosen, lit });
                 }
                 _ if APPS.contains(&id) => self.paint_content(id, width, height, painter),
                 _ => {
                     if let Some(app) = app_of(id) {
                         // No window is smaller than its frame's buttons.
+                        let lit = BUTTONS.into_iter().enumerate().find(|&(n, _)| self.helper.lit == (id, n)).map(|(_, part)| part);
+                        let whole = resizable(app) && self.is_maximized(app);
+                        let dress = window_frame::Dress { icon: Some(icon(app)), lit, whole };
                         let _ = window_frame::paint(
-                            painter, width, height, label(self.windows, app), (self.active == Some(app), theme), resizable(app),
+                            painter, width, height, label(self.windows, app), (self.active == Some(app), theme), (resizable(app), dress),
                         );
                     }
                 }
@@ -5265,6 +5295,8 @@ pub mod desk {
             self.see_moves()?;
             self.frames()?;
             self.taskbar()?;
+            self.light()?;
+            self.tell_looks();
             self.narrate()?;
             self.aim()
         }
@@ -6199,6 +6231,38 @@ pub mod desk {
             Ok(())
         }
 
+        /// Light the button the pointer is on, on a frame or the taskbar;
+        /// none while something is held.
+        fn light(&mut self) -> Result<(), DeskError> {
+            let (px, py) = self.router.pointer();
+            let mut lit = (0, 0);
+            if self.drag.is_none()
+                && let Some(id) = self.desktop.hit(px, py)
+            {
+                let (x, y, w, h) = self.desktop.bounds(id)?;
+                let (x, y) = (px - x, py - y);
+                let button = match id {
+                    TASKBAR_ID if taskbar::on_start(x, y, w) => Some(self.bar_apps().1),
+                    TASKBAR_ID => taskbar::button_at(x, y, self.bar_apps().1),
+                    _ => id.checked_sub(FRAME).filter(|app| APPS.contains(app)).and_then(|app| {
+                        let part = if resizable(app) { window_frame::part_resizable(x, y, w, h) } else { window_frame::part(x, y, w, h) };
+                        BUTTONS.iter().position(|&button| Some(button) == part)
+                    }),
+                };
+                lit = button.map_or((0, 0), |button| (id, button));
+            }
+            let before = core::mem::replace(&mut self.helper.lit, lit);
+            if before != lit {
+                for id in [before.0, lit.0] {
+                    if id != 0 {
+                        let (_, _, width, height) = self.desktop.bounds(id)?;
+                        self.desktop.changed(id, Rect { x: 0, y: 0, width, height: height.min(taskbar::HEIGHT) })?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// The applications the taskbar has buttons for, in order: the
         /// desktop's own, then each program window open, as many as fit.
         fn bar_apps(&self) -> ([u32; APPS.len()], usize) {
@@ -6636,6 +6700,7 @@ pub mod desk {
             // And its place, whole on the screen.
             self.settle_on(app, self.main, true).map_err(|_| ProgramError::Desk)?;
             self.helper.words[slot] = Line::new();
+            self.helper.told[slot] = None;
             // An empty list is always taken.
             let _ = self.helper.trees[slot].set(b"");
             self.running[self::slot(app)] = true;
@@ -6673,6 +6738,41 @@ pub mod desk {
             self.hear(heard.as_bytes());
             // The magnifier follows to the part the keyboard went to.
             self.aim().map_err(|_| ProgramError::Desk)
+        }
+
+        /// Tell the person what the program says, after its window's title
+        /// (ADR-0505); a program that says much is not heard each time.
+        pub fn program_notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            if self.now < self.helper.notice_from[slot] {
+                return Err(ProgramError::Later);
+            }
+            self.helper.notice_from[slot] = self.now + PROGRAM_NOTICE_TICKS;
+            let mut line = Line::<{ wolfos_model::notices::BYTES }>::new();
+            line.put(self.windows.title(slot));
+            line.put(b": ");
+            line.put(text.as_bytes());
+            self.notify(line.as_bytes()).map_err(|_| ProgramError::Desk)
+        }
+
+        /// Tell each program's window how the desktop looks, if it was told
+        /// otherwise last.
+        fn tell_looks(&mut self) {
+            let ease = self.setup.ease;
+            let theme = match ease.theme() {
+                Theme::Dark => 0,
+                Theme::Light => 1,
+                Theme::Strong => 2,
+            };
+            let look = (theme | u16::from(ease.calm) << 2, self.text_size());
+            for slot in 0..app_windows::SLOTS {
+                let plain = (0, 100);
+                if self.windows.owner(slot).is_none() {
+                    self.helper.told[slot] = None;
+                } else if self.helper.told[slot].unwrap_or(plain) != look && self.windows.push(slot, app_windows::Event::look(look.0, look.1)) {
+                    self.helper.told[slot] = Some(look);
+                }
+            }
         }
 
         /// Run a command list on `pid`'s window `handle` (ADR-0348); only
@@ -8375,6 +8475,39 @@ pub mod desk {
             assert_eq!(mon_row(&desk, 6), " Commands run  2");
         }
 
+        /// The pointer goes up from the taskbar, off its buttons.
+        fn aside(desk: &mut Desk<'_>, screen: &mut dyn Output) {
+            desk.pointer(0, -15, 0, &mut 0, screen).unwrap();
+            assert_eq!(desk.helper.lit, (0, 0));
+        }
+
+        #[test]
+        fn the_button_under_the_pointer_lights_up_and_goes_out() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let (x, y, w, _) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            let (cx, cy) = (x + w as i32 - 9, y + 8);
+            let mut held = 0;
+            let mut to = |desk: &mut Desk<'_>, x: i32, y: i32, screen: &mut Vec<u32>| {
+                let (px, py) = desk.pointer_at();
+                let speed = i32::from(desk.speed);
+                desk.pointer((x - px) / speed, (y - py) / speed, 0, &mut held, screen).unwrap();
+                desk.helper.lit
+            };
+            let clear = b.screen[(cy * 800 + x + 60) as usize];
+            assert_eq!(to(&mut desk, cx, cy, &mut b.screen), (TERMINAL_ID + FRAME, 2));
+            let close = ((y + 3) * 800 + x + w as i32 - 14) as usize;
+            assert_ne!(b.screen[close], clear);
+            assert_eq!(to(&mut desk, x + 60, cy, &mut b.screen), (0, 0));
+            assert_eq!(b.screen[close], clear);
+            // On the taskbar, the Wolf button after the last.
+            let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
+            assert_eq!(to(&mut desk, 20, by + 10, &mut b.screen), (TASKBAR_ID, 0));
+            let count = desk.bar_apps().1;
+            assert_eq!(to(&mut desk, taskbar::start_x(bw) as i32 + 10, by + 10, &mut b.screen), (TASKBAR_ID, count));
+        }
+
         #[test]
         fn alt_tab_moves_the_focus_and_raises_without_leaving_alt_held() {
             let mut b = bufs();
@@ -8529,6 +8662,44 @@ pub mod desk {
                 .map(|event| event.bytes[app_windows::WAITING])
                 .collect();
             assert_eq!(waiting, [2, 1, 0]);
+        }
+
+        #[test]
+        fn a_program_hears_how_the_desktop_looks_and_can_tell_the_person_something() {
+            use app_windows::Event;
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let look = |desk: &mut Desk<'_>, ease: Ease, letters: u16| {
+                desk.change_setup(Setup { ease, letters, ..desk.setup }).unwrap();
+                desk.after().unwrap();
+            };
+            let first = desk.program_create(6, 200, 120, b"One").unwrap();
+            assert_eq!(events(&mut desk, 6, first), [Event::focus(true)], "dark is how it starts");
+            look(&mut desk, Ease { light: true, ..Ease::PLAIN }, 150);
+            assert_eq!(events(&mut desk, 6, first), [Event::look(1, 150)]);
+            desk.after().unwrap();
+            assert_eq!(events(&mut desk, 6, first), [], "told once");
+            // A new window hears of it first thing.
+            let second = desk.program_create(7, 200, 120, b"Two").unwrap();
+            assert!(events(&mut desk, 7, second).contains(&Event::look(1, 150)));
+            look(&mut desk, Ease { contrast: true, calm: true, ..Ease::PLAIN }, 100);
+            assert!(events(&mut desk, 6, first).contains(&Event::look(2 | 4, 100)));
+            look(&mut desk, Ease::PLAIN, 100);
+            assert!(events(&mut desk, 7, second).ends_with(&[Event::look(0, 100)]));
+            // One notice at a time, under the window's title.
+            desk.tell_ticks(2000);
+            assert_eq!(desk.program_notice(7, first, "x"), Err(ProgramError::Window(app_windows::Fail::Handle)));
+            desk.program_notice(6, first, "çay hazır").unwrap();
+            assert_eq!(desk.helper.notices.list()[0].text(), "One: çay hazır");
+            assert_eq!(desk.program_notice(6, first, "again"), Err(ProgramError::Later));
+            desk.program_notice(7, second, "mine").unwrap();
+            // Not by closing the window and opening another either.
+            desk.program_destroy(6, first).unwrap();
+            let again = desk.program_create(6, 200, 120, b"One").unwrap();
+            assert_eq!(desk.program_notice(6, again, "again"), Err(ProgramError::Later));
+            desk.tell_ticks(2500);
+            desk.program_notice(6, again, "again").unwrap();
         }
 
         #[test]
@@ -10355,7 +10526,7 @@ pub mod desk {
             assert!(seen.iter().all(|&colour| colour == 0xff00_0000 || wolfos_model::ease::contrast(colour, 0xff00_0000) >= 70), "{seen:x?}");
 
             say(&mut desk, b"access pointer 200\r", &mut b.screen);
-            assert_eq!(desk.looks().0, 200);
+            assert_eq!(desk.looks().0.0, 200);
             assert_eq!(desk.trying(), None, "none of these needs an answer");
             assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("contrast=1\nsticky=1\npointer=200\n"));
             say(&mut desk, b"access sticky off\r", &mut b.screen);
@@ -10520,7 +10691,7 @@ pub mod desk {
             desk.close(TERMINAL_ID).unwrap();
             desk.after().unwrap();
             press(&mut desk, LEFT_GUI, &mut b.screen);
-            assert!(launcher_row(&desk, 0).starts_with(" Wolf  type to find"));
+            assert!(launcher_row(&desk, 0).starts_with("   Wolf type to find"));
             press_all(&mut desk, &letters("view"), &mut b.screen);
             assert!(launcher_row(&desk, 0).starts_with(" > view"), "{}", launcher_row(&desk, 0));
             assert!(launcher_row(&desk, 1).ends_with(">   view") && launcher_row(&desk, 2).contains("viewer2") && launcher_row(&desk, 3).trim().is_empty(), "{:?}", [1, 2, 3].map(|n| launcher_row(&desk, n)));
@@ -11324,13 +11495,16 @@ pub mod desk {
             assert_eq!(path(&mut desk, &mut b.screen), [], "nothing moved");
             let before = b.screen.clone();
             let window = desk.window(TERMINAL_ID + FRAME).unwrap();
+            assert_eq!(desk.wakes(), None);
             taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(desk.wakes(), Some(desk.now + 1));
             let down = path(&mut desk, &mut b.screen);
             assert!(down.len() as u64 == wolfos_model::motion::TICKS - 1 && down[0].1 > window.1 && down.last().unwrap().3 < 60, "{down:?}");
             taskbar_button(&mut desk, 0, &mut b.screen);
             let up = path(&mut desk, &mut b.screen);
             assert!(up[0].1 > up.last().unwrap().1 && up.last().unwrap().2 + 8 > window.2, "{up:?}");
-            // Nothing of it is left.
+            // Nothing of it is left, once the pointer is off the button.
+            aside(&mut desk, &mut b.screen);
             assert!(b.screen == before);
             chord(&mut desk, &[LEFT_GUI], LEFT, &mut b.screen);
             assert!(path(&mut desk, &mut b.screen).last().unwrap().0 < 10);
@@ -11373,9 +11547,16 @@ pub mod desk {
                 desk.key(usage, down, facts, screen).unwrap();
             };
             desk.change_setup(Setup { ease: Ease { slow: 300, ..Ease::PLAIN }, ..desk.setup }).unwrap();
-            // Too short, and long enough.
+            // Too short, and long enough. The desk asks to be woken when the
+            // key counts, though nothing else happens, and only then.
+            while desk.wakes().is_some() {
+                desk.tell_ticks(desk.now + 1);
+                desk.step_motion(desk.now, &mut b.screen).unwrap();
+            }
             event(&mut desk, 0x04, true, 0, &mut b.screen);
+            assert_eq!(desk.wakes(), Some(desk.now + 30));
             event(&mut desk, 0x04, false, 29, &mut b.screen);
+            assert_eq!(desk.wakes(), None);
             event(&mut desk, 0x05, true, 1, &mut b.screen);
             event(&mut desk, 0x05, false, 30, &mut b.screen);
             assert!(line(&desk).ends_with("$ b"), "{}", line(&desk));
@@ -11733,7 +11914,7 @@ pub mod desk {
             desk.notice = None;
             desk.show_status().unwrap();
             assert!(!status(&desk, 0).contains("desktop"));
-            desk.compose(&mut b.screen).unwrap();
+            aside(&mut desk, &mut b.screen);
             assert!(b.screen == first);
             // The keys were nobody else's.
             assert_eq!(row(&desk, 1), "wolf:~$");

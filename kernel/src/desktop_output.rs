@@ -10,7 +10,7 @@
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 
-use wolfos_model::comfort::{Filter, Ink};
+use wolfos_model::comfort::{Edges, Filter, Ink};
 use wolfos_model::display_viewport::Area as PixelArea;
 use wolfos_model::lens::{self, Glass, without};
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
@@ -118,6 +118,8 @@ pub struct Shown<'a> {
     ink: Ink,
     /// What is done to the colours.
     filter: Filter,
+    /// How letters are smoothed on a screen that is not turned.
+    edges: Edges,
     /// Whether the arrow is drawn: only with a working mouse.
     pub arrow: bool,
     tile: &'static mut [u32],
@@ -133,8 +135,9 @@ impl desk::Output for Shown<'_> {
     fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
         let start = cycles();
         // First, while the screens show what they did.
-        let filter = desk.looks().2;
-        let filtered = filter != core::mem::replace(&mut self.filter, filter);
+        let (_, (filter, edges)) = desk.looks();
+        let filtered = (filter, edges) != (self.filter, self.edges);
+        (self.filter, self.edges) = (filter, edges);
         let (any, panned) = self.follow(desk);
         let began = any.then(user_app::ticks);
         if let Some(slide) = changes.slide {
@@ -188,6 +191,7 @@ impl<'a> Shown<'a> {
             size: 100,
             ink: Ink::White,
             filter: Filter::Plain,
+            edges: Edges::Grey,
             arrow: false,
             tile: &mut memory.tile,
             glyphs,
@@ -326,8 +330,12 @@ impl<'a> Shown<'a> {
             tiles(area, |tile| {
                 let pixels = &mut self.tile[..(tile.width * tile.height) as usize];
                 let glyphs = &mut *self.glyphs.borrow_mut();
-                let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) else { return };
-                desk.paint(&mut painter);
+                // Programs' windows are drawn with these too, for any screen.
+                glyphs.edges = self.edges.turned(output.on.turn);
+                if let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) {
+                    desk.paint(&mut painter);
+                }
+                glyphs.edges = Edges::Grey;
                 if let Some(tip) = tip {
                     self.arrows[n].draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
                 }
@@ -349,8 +357,11 @@ impl<'a> Shown<'a> {
         tiles(area, |tile| {
             let pixels = &mut self.tile[..(tile.width * tile.height) as usize];
             let glyphs = &mut *self.glyphs.borrow_mut();
-            let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) else { return };
-            desk.paint(&mut painter);
+            glyphs.edges = self.edges.turned(output.on.turn);
+            if let Some(mut painter) = Painter::new(pixels, map, tile, glyphs) {
+                desk.paint(&mut painter);
+            }
+            glyphs.edges = Edges::Grey;
             if let Some(tip) = tip {
                 self.large_arrows[n].draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
             }
@@ -411,7 +422,7 @@ impl<'a> Shown<'a> {
         let adapters = self.adapters.borrow();
         let views: [_; SCREENS] = core::array::from_fn(|n| desk.seen_view(n));
         let (mut any, mut cleared) = (false, [false; SCREENS]);
-        let (size, ink, _) = desk.looks();
+        let ((size, ink), _) = desk.looks();
         if (size, ink) != (self.size, self.ink) {
             (self.size, self.ink) = (size, ink);
             for (output, arrow) in self.outputs.iter().zip(self.arrows.iter_mut()) {

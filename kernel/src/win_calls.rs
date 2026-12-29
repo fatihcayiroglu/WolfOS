@@ -19,7 +19,7 @@ mod app_files;
 
 #[cfg(not(test))]
 use crate::app_files;
-use app_files::{EBADF, EFAULT, EINVAL, EIO, EMFILE, UserMemory};
+use app_files::{EAGAIN, EBADF, EFAULT, EINVAL, EIO, EMFILE, UserMemory};
 
 /// `WIN_CREATE(width << 16 | height, title, title_len)`: a handle.
 pub const SYS_WIN_CREATE: u64 = 30;
@@ -38,13 +38,16 @@ pub const SYS_IMAGE_CREATE: u64 = 34;
 pub const SYS_IMAGE_WRITE: u64 = 35;
 /// `IMAGE_DESTROY(handle)`.
 pub const SYS_IMAGE_DESTROY: u64 = 36;
+/// `WIN_NOTICE(handle, text, len)`: tell the person something, under the
+/// window's title (ADR-0505). 0; EAGAIN if the last one is too recent.
+pub const SYS_WIN_NOTICE: u64 = 37;
 /// `WIN_ACCESS(handle, list, len)`: what the window is made of, for those
 /// who hear it (ADR-0460), in place of what it said before. 0.
 pub const SYS_WIN_ACCESS: u64 = 81;
 
 /// Whether `number` is one of these calls.
 pub const fn is_window_call(number: u64) -> bool {
-    matches!(number, SYS_WIN_CREATE..=SYS_IMAGE_DESTROY | SYS_WIN_ACCESS)
+    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS)
 }
 
 /// The longest wait one `WIN_EVENT` may ask for, in ticks.
@@ -53,6 +56,8 @@ pub const MAX_WAIT: u64 = 1000;
 pub const TITLE_BYTES: usize = 32;
 /// The longest command list, in bytes; also the most one IMAGE_WRITE moves.
 pub const LIST_BYTES: usize = 4096;
+/// The longest notice, in bytes.
+pub const NOTICE_BYTES: usize = 96;
 /// One event record.
 pub const EVENT_BYTES: usize = 16;
 /// The most one copy from a program's memory moves (`user_copy`).
@@ -69,6 +74,8 @@ pub enum Refused {
     Full,
     /// The desktop could not make the change.
     Desk,
+    /// Not so soon again.
+    Later,
 }
 
 impl Refused {
@@ -78,6 +85,7 @@ impl Refused {
             Self::Invalid => EINVAL,
             Self::Full => EMFILE,
             Self::Desk => EIO,
+            Self::Later => EAGAIN,
         }
     }
 }
@@ -89,6 +97,8 @@ pub trait Windows {
     fn draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<u64, Refused>;
     /// What the window is made of, not yet checked.
     fn access(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<(), Refused>;
+    /// Tell the person `text`, one line that can be shown.
+    fn notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), Refused>;
     /// The next waiting event, if any.
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused>;
     fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
@@ -123,6 +133,7 @@ pub fn call(
         SYS_WIN_CREATE => create(pid, args, memory, windows),
         SYS_WIN_DRAW => draw(pid, args, memory, windows, list),
         SYS_WIN_ACCESS => access(pid, args, memory, windows, list),
+        SYS_WIN_NOTICE => notice(pid, args, memory, windows, list),
         SYS_WIN_EVENT => return event(pid, args, since, now, memory, windows),
         SYS_WIN_DESTROY if args[1] == 0 && args[2] == 0 => windows.destroy(pid, args[0]).map(|()| 0),
         SYS_IMAGE_CREATE if args[0] >> 32 == 0 && args[1] == 0 && args[2] == 0 => {
@@ -173,6 +184,22 @@ fn access(
         Some(list) => windows.access(pid, args[0], list).map(|()| 0),
         None => Ok(EFAULT),
     }
+}
+
+fn notice(
+    pid: u64,
+    args: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Result<u64, Refused> {
+    let Some(text) = copied(args, NOTICE_BYTES, memory, list)? else { return Ok(EFAULT) };
+    let text = core::str::from_utf8(text).map_err(|_| Refused::Invalid)?;
+    // Nothing that ends the line or turns the text around.
+    if text.trim().is_empty() || text.chars().any(wolfos_model::unicode_text::acts) {
+        return Err(Refused::Invalid);
+    }
+    windows.notice(pid, args[0], text).map(|()| 0)
 }
 
 /// The list `args` name, of at most `most` bytes, copied from the program;
@@ -313,6 +340,14 @@ mod tests {
             self.drawn.push(list.to_vec());
             Ok(())
         }
+        fn notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), Refused> {
+            self.mine(pid, handle)?;
+            if self.drawn.last().is_some_and(|last| last == text.as_bytes()) {
+                return Err(Refused::Later);
+            }
+            self.drawn.push(text.as_bytes().to_vec());
+            Ok(())
+        }
         fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused> {
             self.mine(pid, handle)?;
             Ok((!self.queue.is_empty()).then(|| self.queue.remove(0)))
@@ -410,7 +445,7 @@ mod tests {
         assert_eq!(run(&mut desk, &mut page, 6, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(EBADF));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(0));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(EBADF));
-        assert!(is_window_call(SYS_IMAGE_CREATE) && is_window_call(SYS_IMAGE_DESTROY) && !is_window_call(37));
+        assert!(is_window_call(SYS_IMAGE_CREATE) && is_window_call(SYS_IMAGE_DESTROY) && !is_window_call(38));
     }
 
     #[test]
@@ -435,6 +470,7 @@ mod tests {
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, 0x9000, len], (0, 0)), Answer::Now(EFAULT));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_ACCESS, [handle, u64::MAX - 8, 300], (0, 0)), Answer::Now(EFAULT));
         assert_eq!(desk.drawn.len(), 1);
+        assert!(is_window_call(SYS_WIN_NOTICE) && !is_window_call(SYS_WIN_NOTICE + 1));
         assert!(is_window_call(SYS_WIN_ACCESS) && !is_window_call(SYS_WIN_ACCESS + 1));
     }
 
@@ -462,5 +498,24 @@ mod tests {
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_EVENT, [handle, record, MAX_WAIT + 1], (0, 0)), Answer::Now(EINVAL));
         assert_eq!(run(&mut desk, &mut page, 6, SYS_WIN_EVENT, [handle, record, 0], (0, 0)), Answer::Now(EBADF));
         assert_eq!(run(&mut desk, &mut page, 5, 34, [0; 3], (0, 0)), Answer::Now(EINVAL));
+    }
+
+    #[test]
+    fn a_notice_is_one_line_of_text_from_the_windows_owner() {
+        let (mut desk, mut page) = (Desk::default(), Page([0; 4096]));
+        let Answer::Now(handle) = run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [100 << 16 | 100, 0x1000, 1], (0, 0)) else { panic!() };
+        let mut say = |pid: u64, text: &[u8]| {
+            page.0[..text.len()].copy_from_slice(text);
+            run(&mut desk, &mut page, pid, SYS_WIN_NOTICE, [handle, 0x1000, text.len() as u64], (0, 0))
+        };
+        assert_eq!(say(5, "Çay hazır: 3/4".as_bytes()), Answer::Now(0));
+        assert_eq!(say(5, "Çay hazır: 3/4".as_bytes()), Answer::Now(EAGAIN));
+        assert_eq!(say(6, b"mine"), Answer::Now(EBADF));
+        // Empty, a second line, an escape, text that turns around, no text.
+        for bad in [&b""[..], b"  ", b"one\ntwo", b"\x1b[2J", "a\u{202e}b".as_bytes(), b"\xff\xfe", &[b'x'; NOTICE_BYTES + 1]] {
+            assert_eq!(say(5, bad), Answer::Now(EINVAL), "{bad:?}");
+        }
+        assert_eq!(say(5, &[b'x'; NOTICE_BYTES]), Answer::Now(0));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_NOTICE, [handle, u64::MAX - 8, 9], (0, 0)), Answer::Now(EFAULT));
     }
 }

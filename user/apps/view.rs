@@ -35,7 +35,8 @@ mod png;
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use picture_view::{Scaler, View, Zoom};
-use wolfos::{pixel, File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
+use wolfos::look::{Look, Theme};
+use wolfos::{pixel, File, Gfx, Image, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_LOOK, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
 
 /// The bar under the picture.
 const BAR: u32 = 24;
@@ -50,8 +51,7 @@ const TILE: u32 = 256;
 /// read for each size.
 const MOST_PIXELS: u64 = 100_000_000;
 const BACKGROUND: u32 = 0xff11_151d;
-const BAR_COLOUR: u32 = 0xff1d_2430;
-const BUTTON: u32 = 0xff31_3c50;
+/// What is around a picture is dark in every look; the bar is as the desktop.
 const TEXT: u32 = 0xfff0_f0f0;
 /// A letter's width and height.
 const CELL: (i32, i32) = (6, 8);
@@ -332,7 +332,8 @@ fn button(n: usize) -> (i32, i32) {
 }
 
 /// The bar, and what is wrong with the picture if anything is.
-fn draw_bar(window: &Window, list: &mut Gfx, shown: &Result<Shown, &'static str>, size: (u32, u32), which: &str) -> bool {
+fn draw_bar(window: &Window, list: &mut Gfx, shown: &Result<Shown, &'static str>, (size, look): ((u32, u32), Look), which: &str) -> bool {
+    let colours = look.colours();
     list.reset();
     let mut about = String::from(which);
     match shown {
@@ -345,17 +346,19 @@ fn draw_bar(window: &Window, list: &mut Gfx, shown: &Result<Shown, &'static str>
         }
     }
     let top = size.1.saturating_sub(BAR) as i32;
-    list.rect(0, top as i16, size.0 as u16, BAR as u16, BAR_COLOUR);
+    list.rect(0, top as i16, size.0 as u16, BAR as u16, colours.ground);
     let text = top + (BAR as i32 - CELL.1) / 2;
+    // Black buttons on black would not be seen.
+    let (ground, ink) = if look.theme == Theme::Strong { (colours.text, colours.ground) } else { (colours.button, colours.text) };
     for (n, (name, _)) in BUTTONS.iter().enumerate() {
         let (x, width) = button(n);
-        list.rect(x as i16, top as i16 + 3, width as u16, BAR as u16 - 6, BUTTON).text(x as i16 + 7, text as i16, TEXT, 1, name);
+        list.rect(x as i16, top as i16 + 3, width as u16, BAR as u16 - 6, ground).text(x as i16 + 7, text as i16, ink, 1, name);
     }
     let (x, width) = button(BUTTONS.len() - 1);
     let left = x + width + 10;
     let fits = ((size.0 as i32 - left - 4) / CELL.0).max(0) as usize;
     let end = about.char_indices().nth(fits).map_or(about.len(), |(at, _)| at);
-    list.text(left as i16, text as i16, TEXT, 1, &about[..end]);
+    list.text(left as i16, text as i16, colours.text, 1, &about[..end]);
     window.draw(list).is_ok()
 }
 
@@ -393,6 +396,7 @@ fn main(args: wolfos::Args) -> i32 {
         }
     };
     let mut place = Place { size, percent: 100 };
+    let mut look = Look::default();
     if let Ok(picture) = &mut shown {
         // All of it is read before a window opens for it.
         if let Err(why) = Picture::parse(&picture.bytes).and_then(|picture| picture.rows(|_, _| true)) {
@@ -426,7 +430,7 @@ fn main(args: wolfos::Args) -> i32 {
                 }
                 if stale || dirty {
                     let which = format!("{}/{}", at + 1, names.len().max(1));
-                    if !draw_bar(&window, list, &shown, place.size, &which) {
+                    if !draw_bar(&window, list, &shown, (place.size, look), &which) {
                         return 4;
                     }
                 }
@@ -447,6 +451,10 @@ fn main(args: wolfos::Args) -> i32 {
         let mut times = 1;
         match event.kind {
             EV_CLOSE => return 0,
+            EV_LOOK => {
+                look = event.look().unwrap_or(look);
+                (stale, dirty) = (true, true);
+            }
             EV_RESIZE | EV_SCALE => {
                 if event.kind == EV_RESIZE {
                     place.size = (event.x as u32, event.y as u32);

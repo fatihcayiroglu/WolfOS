@@ -21,6 +21,7 @@ mod text_line;
 use crate::text_line;
 pub use text_line::text;
 use terminal_render::{CELL_W, GLYPH_ROWS};
+use wolfos_model::icons::Icon;
 use wolfos_model::paint::{Painter, Pattern};
 use wolfos_model::theme::Theme;
 
@@ -32,6 +33,8 @@ pub const BORDER: u32 = 1;
 pub const MIN_WIDTH: u32 = BORDER + TEXT_X + CELL_W as u32 + 3 * BUTTON_GAP + 2 * BUTTON + BORDER;
 /// Left margin of the title text.
 const TEXT_X: u32 = 6;
+/// What the application's sign takes of the title.
+const ICON_ROOM: u32 = Icon::SIDE + 5;
 const TEXT_Y: u32 = (TITLE_H - GLYPH_ROWS as u32) / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +64,27 @@ const fn colours(focused: bool, theme: Theme) -> Colours {
         (true, Theme::Strong) => STRONG_ACTIVE,
         (false, Theme::Strong) => STRONG_INACTIVE,
     }
+}
+
+/// The ground and the sign of a button the pointer is on (ADR-0504): red
+/// where a press closes the window.
+const fn lit(part: Part, colours: Colours, theme: Theme) -> (u32, u32) {
+    match (part, theme) {
+        (_, Theme::Strong) => (colours.text, colours.title),
+        (Part::Close, _) => (0xffb8_3232, 0xffff_ffff),
+        (_, _) => (0xff1b_4f8c, 0xffff_ffff),
+    }
+}
+
+/// What a title bar shows beside the title (ADR-0504).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dress {
+    /// The application's sign, left of the title where there is room.
+    pub icon: Option<Icon>,
+    /// The button the pointer is on.
+    pub lit: Option<Part>,
+    /// The window fills its screen: the maximise button brings it back.
+    pub whole: bool,
 }
 
 /// What shows between a window's edge and its content where the scale
@@ -188,6 +212,8 @@ pub const fn title_colour(focused: bool) -> u32 {
 /// The signs on the buttons, six points on a side.
 const CLOSE: [u16; 6] = [0b100001, 0b010010, 0b001100, 0b001100, 0b010010, 0b100001];
 const MAXIMIZE: [u16; 6] = [0b111111, 0b111111, 0b100001, 0b100001, 0b100001, 0b111111];
+/// Two windows: back to the size before.
+const RESTORE: [u16; 6] = [0b001111, 0b001001, 0b111101, 0b100111, 0b100100, 0b111100];
 const MINIMIZE: [u16; 6] = [0, 0, 0, 0, 0, 0b111111];
 /// The three diagonals in a grip strip's corner, as many rows as it has.
 const GRIP_MARKS: [u16; GRIP as usize] = [0, 0b000100, 0b001010, 0b010101, 0b101010];
@@ -197,7 +223,7 @@ const GRIP_MARKS: [u16; GRIP as usize] = [0, 0b000100, 0b001010, 0b010101, 0b101
 /// Characters outside printable ASCII show as `?`; a title too long for the
 /// bar is cut. `look` is whether it is focused, and its colours.
 /// None, with nothing drawn, if the buttons have no room.
-pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8], look: (bool, Theme), resizable: bool) -> Option<()> {
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8], look: (bool, Theme), (resizable, dress): (bool, Dress)) -> Option<()> {
     let least = if resizable { (MIN_RESIZABLE_WIDTH, TITLE_H + GRIP) } else { (MIN_WIDTH, TITLE_H + BORDER) };
     if width < least.0 || height < least.1 {
         return None;
@@ -214,19 +240,34 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8
         painter.pattern(w - 7, h - GRIP as i32, 6, GRIP, Pattern { rows: &GRIP_MARKS, cols: 6, pitch: (6, GRIP as u8) }, colours.text);
     }
     let x_of = |button| if resizable { resizable_button_x(button, width) } else { button_x(button, width) };
+    let size = if dress.whole { &RESTORE } else { &MAXIMIZE };
     let buttons: &[(Part, &[u16; 6])] = if resizable {
-        &[(Part::Minimize, &MINIMIZE), (Part::Maximize, &MAXIMIZE), (Part::Close, &CLOSE)]
+        &[(Part::Minimize, &MINIMIZE), (Part::Maximize, size), (Part::Close, &CLOSE)]
     } else {
         &[(Part::Minimize, &MINIMIZE), (Part::Close, &CLOSE)]
     };
     for &(button, rows) in buttons {
         let (x, y) = (x_of(button) as i32, BUTTON_Y as i32);
-        painter.outline(x, y, BUTTON, BUTTON, colours.text);
-        painter.pattern(x + 3, y + 3, 6, 6, Pattern { rows, cols: 6, pitch: (6, 6) }, colours.text);
+        let mut sign = colours.text;
+        if dress.lit == Some(button) {
+            let ground;
+            (ground, sign) = lit(button, colours, look.1);
+            painter.fill(x, y, BUTTON, BUTTON, ground);
+        } else if look.1 == Theme::Strong {
+            painter.outline(x, y, BUTTON, BUTTON, colours.text);
+        }
+        painter.pattern(x + 3, y + 3, 6, 6, Pattern { rows, cols: 6, pitch: (6, 6) }, sign);
+    }
+    let mut from = TEXT_X;
+    if let Some(icon) = dress.icon
+        && x_of(Part::Minimize) >= TEXT_X + ICON_ROOM + 4 * CELL_W as u32 + BUTTON_GAP
+    {
+        icon.paint(painter, TEXT_X as i32, ((TITLE_H - Icon::SIDE) / 2) as i32, colours.text);
+        from += ICON_ROOM;
     }
     // The title stops before the buttons.
-    let room = (x_of(Part::Minimize).saturating_sub(TEXT_X + BUTTON_GAP) / CELL_W as u32) as usize;
-    text(painter, TEXT_X as i32, TEXT_Y as i32, title, room, (colours.text, colours.title));
+    let room = (x_of(Part::Minimize).saturating_sub(from + BUTTON_GAP) / CELL_W as u32) as usize;
+    text(painter, from as i32, TEXT_Y as i32, title, room, (colours.text, colours.title));
     Some(())
 }
 
@@ -271,11 +312,11 @@ mod tests {
     use super::*;
 
     fn draw(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
-        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, Theme::Dark), false))
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, Theme::Dark), (false, Dress::default())))
     }
 
     fn draw_resizable(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
-        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, Theme::Dark), true))
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, Theme::Dark), (true, Dress::default())))
     }
 
     const W: u32 = 120;
@@ -311,7 +352,7 @@ mod tests {
             // The desktop behind is black.
             assert!(contrast(c.edge, 0xff00_0000) >= 70);
             let mut p = vec![0; 200 * 60];
-            picture(&mut p, 200, 60, 200, |p| paint(p, 200, 60, b"Title", (focused, Theme::Strong), true)).unwrap();
+            picture(&mut p, 200, 60, 200, |p| paint(p, 200, 60, b"Title", (focused, Theme::Strong), (true, Dress::default()))).unwrap();
             assert_eq!((p[0], p[200 * 2 + 3]), (c.edge, c.title));
             // The content's first pixels stay its own.
             assert_eq!(p[200 * 30 + 1], inside(Theme::Dark));
@@ -362,6 +403,39 @@ mod tests {
         // Letters outside ASCII have their designs.
         assert_ne!(frame("ş".as_bytes(), true), frame("s".as_bytes(), true));
         assert_eq!(frame("Ş".as_bytes(), true), frame("S\u{327}".as_bytes(), true));
+    }
+
+    #[test]
+    fn a_title_bar_shows_whose_it_is_and_what_a_press_would_do() {
+        use wolfos_model::ease::contrast;
+        let shown = |theme: Theme, width: u32, dress: Dress| {
+            let mut p = vec![0; (width * H) as usize];
+            picture(&mut p, width, H, width, |p| paint(p, width, H, b"Title", (true, theme), (true, dress))).unwrap();
+            p
+        };
+        let all = |p: &[u32], width: u32, x: u32, wide: u32| -> Vec<u32> {
+            (0..TITLE_H).flat_map(|y| p[(y * width + x) as usize..][..wide as usize].to_vec()).collect()
+        };
+        for theme in Theme::ALL {
+            let plain = shown(theme, W, Dress::default());
+            let iconed = shown(theme, W, Dress { icon: Some(Icon::Files), ..Dress::default() });
+            // The title goes on after the sign, with the same letters.
+            assert_ne!(all(&plain, W, TEXT_X, 8), all(&iconed, W, TEXT_X, 8));
+            assert_eq!(all(&plain, W, TEXT_X, 30), all(&iconed, W, TEXT_X + ICON_ROOM, 30));
+            // Without room for it the title comes first.
+            let narrow = Dress { icon: Some(Icon::Files), ..Dress::default() };
+            assert_eq!(shown(theme, 80, narrow), shown(theme, 80, Dress::default()));
+            let whole = shown(theme, W, Dress { whole: true, ..Dress::default() });
+            for part in [Part::Close, Part::Maximize, Part::Minimize] {
+                let x = resizable_button_x(part, W);
+                assert_eq!(all(&whole, W, x, BUTTON) != all(&plain, W, x, BUTTON), part == Part::Maximize);
+                let here = shown(theme, W, Dress { lit: Some(part), ..Dress::default() });
+                let (ground, sign) = lit(part, colours(true, theme), theme);
+                assert!(contrast(ground, sign) >= if theme == Theme::Strong { 70 } else { 45 }, "{part:?} {theme:?}");
+                assert_eq!(at(&here, x, BUTTON_Y), ground);
+                assert_eq!(all(&here, W, 0, x), all(&plain, W, 0, x), "nothing else changes");
+            }
+        }
     }
 
     #[test]
@@ -431,7 +505,8 @@ mod tests {
         let mut p = vec![0u32; (W * H) as usize];
         draw_resizable(&mut p, W, H, W, &[b'W'; 64], true).unwrap();
         let (mx, by) = (maximize as u32, BUTTON_Y);
-        assert_eq!(at(&p, mx, by), ACTIVE.text);
+        assert_eq!(at(&p, mx, by), ACTIVE.title);
+        assert_eq!(at(&p, mx + 3, by + 3), ACTIVE.text);
         assert_eq!(at(&p, mx + 5, by + 4), ACTIVE.text);
         assert_eq!(at(&p, mx + 5, by + 6), ACTIVE.title);
         assert_eq!(at(&p, W - 3, H - 1), ACTIVE.text);
@@ -454,8 +529,13 @@ mod tests {
         let p = frame(&[b'W'; 64], true);
         let close = button_x(Part::Close, W);
         let minimize = button_x(Part::Minimize, W);
-        // Outlined boxes with their marks.
-        assert_eq!(at(&p, close, BUTTON_Y), ACTIVE.text);
+        // Their marks; boxes around them only in high contrast (ADR-0504).
+        assert_eq!(at(&p, close, BUTTON_Y), ACTIVE.title);
+        let mut strong = vec![0; (W * H) as usize];
+        picture(&mut strong, W, H, W, |p| paint(p, W, H, b"", (true, Theme::Strong), (false, Dress::default()))).unwrap();
+        for button in [close, minimize] {
+            assert_eq!(at(&strong, button, BUTTON_Y), STRONG_ACTIVE.text);
+        }
         assert_eq!(at(&p, close + 3, BUTTON_Y + 3), ACTIVE.text);
         assert_eq!(at(&p, close + 8, BUTTON_Y + 3), ACTIVE.text);
         assert_eq!(at(&p, close + 5, BUTTON_Y + 3), ACTIVE.title);

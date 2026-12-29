@@ -46,6 +46,12 @@ def letters_on(canvas):
     return 150 if canvas[0] >= 1600 and canvas[1] >= 900 else 100
 
 
+# The signs at the status bar's right end: where they stop, and the most they
+# take of a machine with a network and sound and no battery.
+SIGNS_END = 10
+SIGNS_WIDTH = SIGNS_END + 4 * 14
+
+
 def right_of_text(width, at):
     """The first pixel right of the status bar's text, 100 cells wide."""
     return at(min(6 + GRID[0], width))
@@ -84,8 +90,15 @@ def validate_capture(shot, physical, percent, terminal):
     top = at(STATUS_HEIGHT)
     line = min(at(STATUS_HEIGHT - 1), top - 1)
     for y in range(line):
-        if span(y, 0, at(6)) != BAR * at(6) or span(y, right_of_text(lw, at), width).strip(BAR):
+        clear = at(lw - SIGNS_END)
+        if span(y, 0, at(6)) != BAR * at(6) or span(y, clear, width) != BAR * (width - clear):
             raise ValueError(f"the status bar does not reach both screen edges in row {y}")
+        # Between the text and the signs at its end (ADR-0499) it is empty.
+        if (gap := span(y, right_of_text(lw, at), at(lw - SIGNS_WIDTH))) != BAR * (len(gap) // 3):
+            raise ValueError(f"the status bar is not empty beside its text in row {y}")
+    signs = [span(y, at(lw - SIGNS_WIDTH), at(lw - SIGNS_END)) for y in range(line)]
+    if all(row == BAR * (len(row) // 3) for row in signs):
+        raise ValueError("the status bar has no signs")
     if span(line, 0, width) != BAR_EDGE * width or span(top, 0, 1) != BG:
         raise ValueError("the status bar does not end on its pixel")
     # Nothing is left of the terminal but the desktop, in every row between

@@ -37,11 +37,23 @@ pub const COLS: usize = 22;
 
 /// Columns before a label: the mark of the chosen one, and its sign.
 const INDENT: usize = 5;
+/// The first of the entries that act on the machine, apart from the rest.
+const MACHINE: usize = 5;
 
 /// Draw the entries' signs over the menu's text, in the window and at the
 /// zoom that was painted with; the chosen one is in inverse video, whose
-/// colour comes second.
-pub fn paint_icons(painter: &mut Painter<'_, '_>, menu: &Menu, (colour, inverse): (u32, u32)) {
+/// colour comes second. Under the heading is a line in the accent's colour, and
+/// another where the entries of the machine itself begin (ADR-0504).
+pub fn paint_icons(painter: &mut Painter<'_, '_>, menu: &Menu, (colour, inverse): (u32, u32), (accent, line): (u32, u32)) {
+    let wide = (COLS * 6) as u32;
+    painter.fill(0, 9, wide, 1, accent);
+    if menu.typed == 0 {
+        Icon::Wolf.paint(painter, 6, 0, accent);
+        // Below the letters of the row above, unless that one is lit.
+        if menu.selected + 1 != MACHINE {
+            painter.fill(0, (1 + MACHINE as i32) * 10 - 1, wide, 1, line);
+        }
+    }
     let (entries, count) = menu.shown();
     for (index, entry) in entries[..count].iter().enumerate() {
         let icon = match entry {
@@ -243,7 +255,7 @@ impl Menu {
         };
         put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m")?;
         if self.typed == 0 {
-            put(b" Wolf\x1b[m  type to find")?;
+            put(b"   Wolf\x1b[m type to find")?;
         } else {
             // Its end, where it is longer than there is room for.
             let mut from = 0;
@@ -323,6 +335,7 @@ mod tests {
         assert!(ENTRIES.iter().all(|(label, _)| label.len() + INDENT <= COLS));
         // Too small a buffer is refused, not cut.
         assert_eq!(menu.text(&mut out[..n - 1]), None);
+        assert!(matches!(ENTRIES[MACHINE].1, Entry::Restart) && matches!(ENTRIES[MACHINE - 1].1, Entry::App(_)));
         // Every entry is reachable and distinct.
         let entries: Vec<Entry> = ENTRIES.iter().map(|e| e.1).collect();
         for (i, a) in entries.iter().enumerate() {

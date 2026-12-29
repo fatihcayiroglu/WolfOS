@@ -174,6 +174,21 @@ static void a_window_is_described(void) {
     assert(added == 8 && a.bytes[4 + 4] == 254);
 }
 
+/* The same looks as user/sdk/rust/look.rs, and nothing from other events. */
+static void a_look_is_told(void) {
+    struct wolf_look look = wolf_look(0);
+    assert(look.theme == THEME_DARK && !look.still && look.text == 100 && look.ink == 0xfff0f0f0);
+    struct wolf_event e = { .kind = EV_LOOK, .code = 1 | 4, .x = 150 };
+    look = wolf_look(&e);
+    assert(look.theme == THEME_LIGHT && look.still && look.text == 150 && look.field == 0xffffffff && look.on_accent == 0xffffffff);
+    e.code = 2;
+    e.x = 0;
+    look = wolf_look(&e);
+    assert(look.theme == THEME_STRONG && !look.still && look.text == 100 && look.accent == 0xffffff00);
+    e.kind = EV_SCALE;
+    assert(wolf_look(&e).theme == THEME_DARK);
+}
+
 static int entries;
 static void count(const char *name, int folder, void *ctx) {
     (void)ctx;
@@ -184,6 +199,7 @@ static void count(const char *name, int folder, void *ctx) {
 
 int main(void) {
     a_window_is_described();
+    a_look_is_told();
     /* Small blocks share an arena; freed ones are reused. */
     char *a = malloc(10), *b = malloc(100);
     assert(a && b && a != b && maps == 1);

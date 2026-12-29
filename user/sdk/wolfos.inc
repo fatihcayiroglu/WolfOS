@@ -26,6 +26,7 @@
 .equ SYS_MAKE_FOLDER, 79   # (name, length) -> 0
 .equ SYS_FILE_INFO, 80     # (path, length, 16-byte record: size, bits) -> 0
 .equ SYS_SYNC, 88          # (ticks to wait, 0 to 1000) -> 0 once every change is on the disk (ADR-0482)
+.equ SYS_WIN_NOTICE, 37    # (window, text, length) -> 0, or -EAGAIN within 5 s (ADR-0505)
 .equ SYS_WIN_ACCESS, 81    # (window, list of its parts, length) -> 0
 
 // Processes and time (ADR-0341).

@@ -62,6 +62,8 @@ pub struct Look {
     pub theme: Theme,
     /// The button the keyboard is on, the Wolf button after the last.
     pub chosen: Option<usize>,
+    /// The button the pointer is on, counted the same way (ADR-0504).
+    pub lit: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +120,15 @@ pub const fn ground(theme: Theme) -> (u32, u32) {
     }
 }
 
+/// What stands out on them: a line under what is open, and the launcher's.
+pub const fn accent(theme: Theme) -> u32 {
+    match theme {
+        Theme::Dark => ACCENT,
+        Theme::Light => LIGHT_ACCENT,
+        Theme::Strong => 0xffff_ff00,
+    }
+}
+
 /// The button colour a state is drawn with, for tests and screen checks.
 #[cfg(test)]
 pub const fn button_colour(state: State) -> u32 {
@@ -169,14 +180,14 @@ pub const fn span(index: usize, count: usize, width: u32) -> (u32, u32) {
 /// button per application, and the Wolf button, lit while the launcher
 /// is open. None, with nothing drawn, if the buttons don't fit. A minimised application's label is shown in
 /// brackets, a closed one's button as an outline.
-pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], Look { open, theme, chosen }: Look) -> Option<()> {
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], Look { open, theme, chosen, lit }: Look) -> Option<()> {
     if buttons.len() > capacity(width) {
         return None;
     }
     let (bar, line) = ground(theme);
     let contrast = theme == Theme::Strong;
     let colours = |state| colours_of(state, theme);
-    let accent = if theme == Theme::Light { LIGHT_ACCENT } else { ACCENT };
+    let accent = accent(theme);
     painter.fill(0, 0, width, HEIGHT, bar);
     painter.fill(0, 0, width, 1, line);
     for (index, &(label, state, icon)) in buttons.iter().enumerate() {
@@ -211,10 +222,14 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, buttons: &[Button<'_>], 
     if contrast {
         painter.outline(x, BUTTON_Y as i32, START_W, BUTTON_H, line);
     }
+    if let Some(lit) = lit {
+        let (x, wide) = span(lit, buttons.len(), width);
+        painter.outline(x as i32, BUTTON_Y as i32, wide, BUTTON_H, accent);
+    }
     if let Some(chosen) = chosen {
         // Around the button, in the bar's own margin.
         let (x, wide) = span(chosen, buttons.len(), width);
-        let ring = if contrast { 0xffff_ff00 } else { accent };
+        let ring = accent;
         painter.outline(x as i32 - 2, BUTTON_Y as i32 - 2, wide + 4, BUTTON_H + 4, ring);
         painter.outline(x as i32 - 1, BUTTON_Y as i32 - 1, wide + 2, BUTTON_H + 2, ring);
     }
@@ -248,9 +263,13 @@ pub const SIGNS_END: i32 = 10;
 
 /// Whether `x` of a bar `width` wide is on the signs or beside them.
 pub fn on_signs(x: i32, width: u32, signs: Signs) -> bool {
-    let count = 1 + i32::from(signs.network.is_some()) + i32::from(signs.sound.is_some()) + 2 * i32::from(signs.battery.is_some());
-    let wide = SIGNS_END + SIGN_STEP * (count + i32::from(signs.notices > 0));
-    (width as i32 - wide..width as i32).contains(&x)
+    (width as i32 - signs_width(signs)..width as i32).contains(&x)
+}
+
+/// How far they reach from the bar's right end.
+const fn signs_width(signs: Signs) -> i32 {
+    let count = 1 + signs.network.is_some() as i32 + signs.sound.is_some() as i32 + 2 * signs.battery.is_some() as i32;
+    SIGNS_END + SIGN_STEP * (count + (signs.notices > 0) as i32)
 }
 
 /// A battery's sign: this wide with its end.
@@ -262,7 +281,10 @@ const SIGN_STEP: i32 = 14;
 pub fn paint_signs(painter: &mut Painter<'_, '_>, (right, y): (i32, i32), signs: Signs, theme: Theme) {
     let bar = ground(theme).0;
     let (plain, dim) = (colours_of(State::Open, theme).text, colours_of(State::Closed, theme).text);
-    let accent = if theme == Theme::Light { LIGHT_ACCENT } else { ACCENT };
+    let accent = accent(theme);
+    // Text that is too long ends here.
+    let wide = signs_width(signs);
+    painter.fill(right + SIGNS_END - wide, y - 1, wide as u32, Icon::SIDE + 2, bar);
     let mut x = right;
     if let Some((percent, charging)) = signs.battery {
         x -= BATTERY_W as i32;
@@ -296,6 +318,30 @@ pub fn paint_signs(painter: &mut Painter<'_, '_>, (right, y): (i32, i32), signs:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_button_the_pointer_is_on_has_an_edge() {
+        let buttons = [(b"One".as_slice(), State::Closed, Icon::Files), (b"Two", State::Focused, Icon::Editor)];
+        for theme in Theme::ALL {
+            let shown = |lit| {
+                let mut p = vec![0u32; (400 * HEIGHT) as usize];
+                window_frame::picture(&mut p, 400, HEIGHT, 400, |p| paint(p, 400, &buttons, Look { theme, lit, ..Look::default() })).unwrap();
+                p
+            };
+            let plain = shown(None);
+            for n in 0..3 {
+                let (x, wide) = span(n, 2, 400);
+                let here = shown(Some(n));
+                for (at, (a, b)) in here.iter().zip(&plain).enumerate() {
+                    let (px, py) = (at as u32 % 400, at as u32 / 400);
+                    let inner = (x + 1..x + wide - 1).contains(&px) && (BUTTON_Y + 1..BUTTON_Y + BUTTON_H - 1).contains(&py);
+                    let on = (x..x + wide).contains(&px) && (BUTTON_Y..BUTTON_Y + BUTTON_H).contains(&py);
+                    assert!(a == b || on && !inner, "{px} {py}");
+                }
+                assert_ne!(here, plain);
+            }
+        }
+    }
 
     #[test]
     fn a_sign_stands_for_what_there_is() {
