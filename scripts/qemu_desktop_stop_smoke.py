@@ -68,7 +68,8 @@ def require(what, why):
         raise ValueError(why)
 
 
-def stops(iso, name, unit):
+def stops(iso, name, unit=None):
+    """`unit`: the devices of a machine whose disk WolfOS uses."""
     with tempfile.TemporaryDirectory(prefix="wolfos-stop-") as tmp:
         root = Path(tmp)
         image = root / "disk.img"
@@ -76,7 +77,7 @@ def stops(iso, name, unit):
             file.truncate(DISK_BYTES)
         volume = Volume(image, root)
         volume.format()
-        machine = Machine(iso, root, [*unit, *nvme(image)])
+        machine = Machine(iso, root, [*unit, *nvme(image)] if unit else [])
         try:
             require("WOLFOS_LAST_LOG kept=1 " in machine.text() and " last=unknown stops=0\r\n" in machine.text(), "the first start has a log")
             require("WOLFOS_LAST_LOG_SAVED" not in machine.text(), "the first start saved a log")
@@ -106,22 +107,24 @@ def stops(iso, name, unit):
             machine.qmp.execute("system_reset")
             machine.saved(end, 1)
             since = len(machine.output)
-            machine.enter("reboot", "WOLFOS_DESKTOP_HALT\r\n")
+            machine.enter("reboot", "WOLFOS_ACPI_RESET ")
             machine.ready(since)
             require(b" last=ordered stops=0\r\n" in machine.output[since:], "an ordered end was not kept")
             time.sleep(3)
             require(b"WOLFOS_LAST_LOG_SAVED" not in machine.output[since:], "an ordered end was told of")
-            machine.halt("WOLFOS_DESKTOP_HALT\r\n")
+            machine.enter("halt", "WOLFOS_DESKTOP_HALT\r\n")
+            time.sleep(1)
         except Exception:
             print(machine.text()[-6000:], file=sys.stderr)
             raise
         finally:
             machine.stop()
-        last, before = (volume.get(f"logs/{file}").decode() for file in ("last-stop.txt", "stop-before.txt"))
-        for text in (last, before):
-            require("WOLFOS_DESKTOP_READY " in text and NMI in text and "WOLFOS_STOPPED in_a_row=" in text, "a file lacks the log's end")
-        require("in_a_row=3 restarting=0" in last and "in_a_row=2 restarting=1" in before, "the files are not of the last two stops")
-    print(f"PASS: {name}: WolfOS said why it stopped, started again twice, waited after the third time, and kept its last logs", flush=True)
+        if unit:
+            last, before = (volume.get(f"logs/{file}").decode() for file in ("last-stop.txt", "stop-before.txt"))
+            for text in (last, before):
+                require("WOLFOS_DESKTOP_READY " in text and NMI in text and "WOLFOS_STOPPED in_a_row=" in text, "a file lacks the log's end")
+            require("in_a_row=3 restarting=0" in last and "in_a_row=2 restarting=1" in before, "the files are not of the last two stops")
+    print(f"PASS: {name}: WolfOS said why it stopped, started again twice, waited after the third time, and told of its last logs", flush=True)
 
 
 if __name__ == "__main__":
@@ -129,4 +132,4 @@ if __name__ == "__main__":
     parser.add_argument("iso", type=Path)
     iso = parser.parse_args().iso.resolve()
     stops(iso, "behind an IOMMU", UNIT_DEVICE)
-    stops(iso, "without one", [])
+    stops(iso, "without one, with its files in memory")
