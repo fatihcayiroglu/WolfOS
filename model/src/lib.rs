@@ -168,6 +168,7 @@ pub mod e1000e;
 pub mod hardware;
 pub mod net_policy;
 pub mod net_service;
+pub mod desk_words;
 // Programs that start programs.
 pub mod process_calls;
 // A program that handles its own faults (ADR-0514).

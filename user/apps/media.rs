@@ -238,9 +238,19 @@ fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
 }
 
+/// The window's own words, for a desktop in Turkish (ADR-0533).
+const TURKISH: &[(&str, &str)] = &[
+    ("Sounds", "Sesler"), ("Play", "Çal"), ("Pause", "Dur"), ("Repeat", "Yinele"), ("play", "çal"), ("pause", "duraklat"), ("previous", "önceki"),
+    ("next", "sonraki"), ("softer", "daha kısık"), ("louder", "daha yüksek"), ("repeat the folder", "klasörü yinele"), ("plays", "çalıyor"),
+    ("stopped", "durdu"), ("place", "yer"), ("There is no sound device", "Ses aygıtı yok"),
+    ("Too many programs play now", "Şu an çok fazla program ses çalıyor"), ("The sound device stopped", "Ses aygıtı durdu"),
+    ("no such file", "böyle bir dosya yok"), ("cannot be read", "okunamıyor"),
+    ("too large for a program's memory", "bir programın belleği için çok büyük"),
+];
+
 /// The left end and width of button `n`.
-fn button(n: usize) -> (i32, i32) {
-    let wide = |label: &str| if label == "Play" { 48 } else { label.len() as i32 * LETTER + 18 };
+fn button(n: usize, look: Look) -> (i32, i32) {
+    let wide = |label: &str| if label == "Play" { 48 } else { look.own(label, TURKISH).chars().count() as i32 * LETTER + 18 };
     (8 + KEYS[..n].iter().map(|key| wide(key.0) + 6).sum::<i32>(), wide(KEYS[n].0))
 }
 
@@ -285,11 +295,11 @@ impl Player {
         list.reset().clear(colours.ground);
         access.reset();
         // What plays.
-        let about = if self.said.is_empty() { &self.about } else { &self.said };
+        let about = if self.said.is_empty() { &self.about } else { self.look.own(&self.said, TURKISH) };
         list.text(8, 8, colours.text, 2, cut(&self.title, wide / 2));
         list.text(8, 30, colours.dim, 1, cut(about, wide));
-        let state = if self.on { "plays" } else { "stopped" };
-        if let Some(part) = access.add(Role::Label, &self.title, if self.said.is_empty() { state } else { &self.said }, (8, 8, wide, 32)) {
+        let state = self.look.own(if self.on { "plays" } else { "stopped" }, TURKISH);
+        if let Some(part) = access.add(Role::Label, &self.title, if self.said.is_empty() { state } else { about }, (8, 8, wide, 32)) {
             access.state(part, LIVE);
         }
         // Where it is.
@@ -297,19 +307,20 @@ impl Player {
         list.text(8, LINE as i16 - 10, colours.text, 1, &time);
         list.rect(8, LINE as i16 + 4, wide as u16, 6, colours.other).rect(8, LINE as i16 + 4, point as u16, 6, colours.accent);
         list.rect(8 + point.min(wide - 4) as i16, LINE as i16 + 1, 4, 12, colours.text);
-        access.add(Role::Slider, "place", &time, (8, LINE, wide, 14));
+        access.add(Role::Slider, self.look.own("place", TURKISH), &time, (8, LINE, wide, 14));
         if self.focus.on == 1 {
             frame(list, (6, LINE - 1, wide + 4, 16), colours.text);
         }
         // Black buttons on black would not be seen.
         let (ground, ink) = if self.look.theme == Theme::Strong { (colours.text, colours.ground) } else { (colours.button, colours.text) };
         for (n, (label, told, does)) in KEYS.iter().enumerate() {
-            let (x, width) = button(n);
+            let (x, width) = button(n, self.look);
             let pressed = *does == Do::Again && self.again;
             let (ground, ink) = if pressed || *does == Do::Play { (colours.accent, colours.on_accent) } else { (ground, ink) };
             let (label, told) = if *does == Do::Play && self.on { ("Pause", "pause") } else { (*label, *told) };
+            let (label, told) = (self.look.own(label, TURKISH), self.look.own(told, TURKISH));
             list.rect(x as i16, BUTTONS as i16, width as u16, 20, ground);
-            list.text((x + (width - label.len() as i32 * LETTER) / 2) as i16, BUTTONS as i16 + 6, ink, 1, label);
+            list.text((x + (width - label.chars().count() as i32 * LETTER) / 2) as i16, BUTTONS as i16 + 6, ink, 1, label);
             if self.focus.on == n + 2 {
                 frame(list, (x - 2, BUTTONS - 2, width + 4, 24), colours.text);
             }
@@ -317,7 +328,7 @@ impl Player {
                 access.state(part, if pressed { SELECTED } else if self.names.is_empty() { DISABLED } else { 0 });
             }
         }
-        let (x, width) = button(KEYS.len() - 1);
+        let (x, width) = button(KEYS.len() - 1, self.look);
         list.text((x + width + 10) as i16, BUTTONS as i16 + 6, colours.dim, 1, &format!("{} %", self.loud * 100 / FULL));
         // The others.
         list.rect(0, LIST as i16 - 4, w as u16, (h - LIST + 4).max(0) as u16, colours.field);
@@ -354,6 +365,7 @@ impl Player {
             EV_CLOSE => return Some(Do::Leave),
             EV_LOOK => {
                 self.look = event.look().unwrap_or(self.look);
+                let _ = self.window.title(self.look.own("Sounds", TURKISH));
                 self.stale = true;
             }
             EV_RESIZE => {

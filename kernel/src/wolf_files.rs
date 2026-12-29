@@ -34,6 +34,8 @@ use wolffs::{Entry, IoError, NAME_BYTES, Progress};
 pub use wolffs::{Step, Verified};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
+use wolfos_model::speech::Language;
+use wolfos_model::desk_words as words;
 use wolfos_model::file_kinds::{KIND, kind, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
@@ -519,6 +521,8 @@ fn dated(clock: fn() -> Option<u64>, path: &str) -> Option<u64> {
 }
 
 pub struct Files<'a> {
+    /// The language it writes (ADR-0533).
+    pub words: Language,
     /// The time, in seconds since 1970.
     pub clock: fn() -> Option<u64>,
     disk: Store<'a>,
@@ -703,6 +707,7 @@ impl<'a> Files<'a> {
             volume: None,
             next: None,
             error: Some(Error::NotFormatted),
+            words: Language::English,
             dir: 0,
             medium: None,
             archive: None,
@@ -2270,7 +2275,7 @@ impl<'a> Files<'a> {
     /// shown. `cols` x `rows` is the window's grid. Returns the bytes
     /// written, or `None` if `out` is too small.
     pub fn text_to(&self, cols: usize, rows: usize, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<()> {
-        let mut w = Writer { sink };
+        let mut w = Writer { sink, own: self.words };
         w.put(b"\x1b[?25l\x1b[H\x1b[2J")?;
         if self.above() > 0 {
             self.tabs_text(&mut w, cols)?;
@@ -2279,10 +2284,10 @@ impl<'a> Files<'a> {
         let mut path = [0u8; PATH_BYTES];
         let mut shown = self.path(&mut path);
         if self.in_trash() {
-            w.put(b"Trash")?;
+            w.say(b"Trash")?;
             shown = shown.strip_prefix(TRASH).unwrap_or(shown);
         }
-        let cols_left = cols.saturating_sub(if self.in_trash() { 5 } else { 0 });
+        let cols_left = cols.saturating_sub(if self.in_trash() { words::width(b"Trash", self.words) } else { 0 });
         // Of a long one its end, which tells folders apart.
         let mut from = 0;
         while unicode_text::text_width(&shown[from..]) + 3 + usize::from(from > 0) > cols_left && from < shown.len() {
@@ -2294,12 +2299,12 @@ impl<'a> Files<'a> {
         w.fit(shown[from..].as_bytes(), cols_left.saturating_sub(3))?;
         w.put(b"\x1b[m")?;
         let Some((generation, files, free)) = self.summary() else {
-            w.put(b"\r\n no volume: ")?;
-            w.put(error_name(self.error.unwrap_or(Error::NotFormatted)))?;
+            w.say(b"\r\n no volume: ")?;
+            w.say(error_name(self.error.unwrap_or(Error::NotFormatted)))?;
             return Some(());
         };
         if self.archive_dir != ArchiveDir::Primary {
-            w.put(b"\r\n Boot archive (read-only)")?;
+            w.say(b"\r\n Boot archive (read-only)")?;
         } else {
             // In MiB where the numbers would be long, and without the count of
             // transactions where the row has no room for it.
@@ -2316,36 +2321,37 @@ impl<'a> Files<'a> {
             };
             let (free, all) = (free * BLOCK as u64 / unit, self.capacity_kib() * 1024 / unit);
             let digits = |n: u64| n.checked_ilog10().unwrap_or(0) as usize + 1;
-            let long = digits(generation) + digits(files as u64) + digits(free) + digits(all) + place.len() + name.len() + b" WolfFS gen ,  files,  of ".len();
-            let counted = b" gen ".len() + digits(generation);
+            let wide = |text: &[u8]| words::width(text, self.words);
+            let counted = wide(b" gen ") + digits(generation);
+            let long = counted + digits(files as u64) + digits(free) + digits(all) + wide(place) + wide(name) + wide(b" files, ") + wide(b" of ") + b" WolfFS, ".len();
             w.put(b"\r\n ")?;
             if long - counted <= cols {
-                w.put(b"WolfFS")?;
+                w.say(b"WolfFS")?;
                 if long <= cols {
-                    w.put(b" gen ")?;
+                    w.say(b" gen ")?;
                     w.number(generation)?;
                 }
                 w.put(b", ")?;
                 w.number(files as u64)?;
-                w.put(b" files, ")?;
+                w.say(b" files, ")?;
                 w.number(free)?;
-                w.put(b" of ")?;
+                w.say(b" of ")?;
                 w.number(all)?;
-                w.put(name)?;
-                w.put(place)?;
+                w.say(name)?;
+                w.say(place)?;
             } else {
                 // A narrow window: how many, and what is left, as it fits.
                 let name = name.strip_suffix(b", ").unwrap_or(name);
-                if (progress.failed || progress.waits()) && place.len() + digits(free) + name.len() + b"  ".len() <= cols {
+                if (progress.failed || progress.waits()) && wide(place) + digits(free) + wide(name) + b"  ".len() <= cols {
                     // That matters more than how many.
-                    w.put(place)?;
+                    w.say(place)?;
                     w.put(b", ")?;
-                } else if digits(files as u64) + digits(free) + name.len() + b"  files, ".len() <= cols {
+                } else if digits(files as u64) + digits(free) + wide(name) + 1 + wide(b" files, ") <= cols {
                     w.number(files as u64)?;
-                    w.put(b" files, ")?;
+                    w.say(b" files, ")?;
                 }
                 w.number(free)?;
-                w.put(name)?;
+                w.say(name)?;
             }
         }
         // The last row is kept for the note.
@@ -2365,7 +2371,7 @@ impl<'a> Files<'a> {
                 w.number(self.top as u64 + 1)?;
                 w.put(b"-")?;
                 w.number((self.top + room).min(all) as u64)?;
-                w.put(b" of ")?;
+                w.say(b" of ")?;
                 w.number(all as u64)?;
                 w.put(b" \x1b[m")?;
             }
@@ -2373,7 +2379,7 @@ impl<'a> Files<'a> {
         }
         let rows_shown = self.listing();
         if rows_shown.len == 0 {
-            w.put(b"\r\n (empty)")?;
+            w.say(b"\r\n (empty)")?;
         }
         // The selection stays in view.
         let first = self.first_row(rows, rows_shown.len);
@@ -2404,12 +2410,16 @@ impl<'a> Files<'a> {
             w.put(if dir { b"/" } else { b"" })?;
             w.spaces(width + 1 - used - usize::from(dir))?;
             if kinds > 0 {
-                w.put(kind.as_bytes())?;
-                w.spaces(kinds - kind.len())?;
+                let used = w.say_in(kind.as_bytes(), kinds - 1)?;
+                w.spaces(kinds - used)?;
             }
             match entry.size() {
                 _ if dir && kinds > 0 => w.spaces(SIZE)?,
-                _ if dir => w.put(b"   folder")?,
+                _ if dir => {
+                    let used = words::width(b"folder", self.words).min(SIZE);
+                    w.spaces(SIZE - used)?;
+                    w.say_in(b"folder", SIZE)?;
+                },
                 size => {
                     let (size, unit) = if size < 10_000_000 { (size, &b" B"[..]) } else { (size.div_ceil(1 << 20), &b" MiB"[..]) };
                     w.number_right(size, SIZE - unit.len())?;
@@ -2431,8 +2441,9 @@ impl<'a> Files<'a> {
             w.number(rows as u64)?;
             w.put(b";1H\x1b[2K\x1b[7m")?;
             let lead = prompt.lead();
-            w.put(lead.as_bytes())?;
-            let room = cols.saturating_sub(lead.len() + 1);
+            w.say(lead.as_bytes())?;
+            let lead = words::width(lead.as_bytes(), self.words);
+            let room = cols.saturating_sub(lead + 1);
             let (text, cursor) = (prompt.as_str(), prompt.line.cursor());
             // The part of a long one that ends with the cursor.
             let mut from = 0;
@@ -2453,7 +2464,7 @@ impl<'a> Files<'a> {
             w.put(b"\x1b[m\x1b[")?;
             w.number(rows as u64)?;
             w.put(b";")?;
-            w.number((lead.len() + unicode_text::text_width(&text[from..cursor]) + 1) as u64)?;
+            w.number((lead + unicode_text::text_width(&text[from..cursor]) + 1) as u64)?;
             return w.put(b"H\x1b[?25h");
         }
         if self.note == Note::Properties {
@@ -2463,16 +2474,16 @@ impl<'a> Files<'a> {
             w.put(b";1H\x1b[2K\x1b[7m ")?;
             w.fit(entry.name().as_bytes(), cols / 3)?;
             if entry.read_only() {
-                if entry.is_dir() { w.put(b": mount folder, read-only")?; }
-                else { w.put(b": ")?; w.number(entry.size())?; w.put(b" B, read-only archive")?; }
+                if entry.is_dir() { w.say(b": mount folder, read-only")?; }
+                else { w.put(b": ")?; w.number(entry.size())?; w.say(b" B, read-only archive")?; }
             } else if let BrowserEntry::Primary(entry) = entry {
-                if entry.is_dir() { w.put(b": folder")?; }
+                if entry.is_dir() { w.say(b": folder")?; }
                 else {
                     w.put(b": ")?;
                     w.number(entry.size)?;
                     w.put(b" B, ")?;
                     w.number(entry.count)?;
-                    w.put(b" blocks, CRC 0x")?;
+                    w.say(b" blocks, CRC 0x")?;
                     w.hex(entry.crc)?;
                 }
             }
@@ -2481,7 +2492,7 @@ impl<'a> Files<'a> {
         if self.in_batch() || self.marks.shown.any() || matches!(self.note, Note::Taken | Note::Told | Note::ConfirmMarked) {
             // Said only once it is known that there is something to say.
             let mut some = false;
-            let went = self.marks_text(&mut Writer { sink: &mut |bytes| {
+            let went = self.marks_text(&mut Writer { own: self.words, sink: &mut |bytes| {
                 if !some {
                     some = true;
                     w.put(b"\x1b[")?;
@@ -2499,11 +2510,11 @@ impl<'a> Files<'a> {
             w.put(b"\x1b[")?;
             w.number(rows as u64)?;
             w.put(b";1H\x1b[2K\x1b[7m")?;
-            w.put(does)?;
-            w.fit(what.name().as_bytes(), cols.saturating_sub(does.len() + 28))?;
+            w.say(does)?;
+            w.fit(what.name().as_bytes(), cols.saturating_sub(words::width(does, self.words) + words::width(b" done. Escape stops.", self.words) + 8))?;
             w.put(b": ")?;
             w.number(done.into())?;
-            w.put(b" done. Escape stops.")?;
+            w.say(b" done. Escape stops.")?;
             return w.put(b"\x1b[m");
         }
         // Done as WolfFS sees it; the disk may be behind (ADR-0482).
@@ -2519,9 +2530,11 @@ impl<'a> Files<'a> {
                 Some(search) => {
                     w.put(b"\x1b[")?;
                     w.number(rows as u64)?;
-                    w.put(b";1H\x1b[2K\x1b[7m Search: ")?;
+                    w.put(b";1H\x1b[2K\x1b[7m")?;
+                    w.say(b" Search: ")?;
                     w.fit(search.as_str().as_bytes(), cols.saturating_sub(30))?;
-                    return w.put(b" (Escape clears)\x1b[m");
+                    w.say(b" (Escape clears)")?;
+                    return w.put(b"\x1b[m");
                 }
                 None if self.at_trash() => (b" R puts back, Delete deletes, E empties.", None, b""),
                 None => return Some(()),
@@ -2562,9 +2575,11 @@ impl<'a> Files<'a> {
         let mut left = cols;
         // Where it is again, not only what.
         let whole = matches!(self.note, Note::PutBack | Note::Above);
-        for part in [lead, held.as_ref().map_or(&b""[..], |h| if whole { h.as_str() } else { h.name() }.as_bytes()), tail] {
-            left -= w.fit(part, left)?;
+        left -= w.say_in(lead, left)?;
+        if let Some(held) = &held {
+            left -= w.fit(if whole { held.as_str() } else { held.name() }.as_bytes(), left)?;
         }
+        w.say_in(tail, left)?;
         w.put(b"\x1b[m")
     }
 }
@@ -2658,11 +2673,27 @@ pub const fn error_name(error: Error) -> &'static [u8] {
 
 struct Writer<'o> {
     sink: &'o mut dyn FnMut(&[u8]) -> Option<()>,
+    /// The language of what isn't a name.
+    own: Language,
 }
 
 impl Writer<'_> {
     fn put(&mut self, bytes: &[u8]) -> Option<()> {
         (self.sink)(bytes)
+    }
+
+    /// One of its own words, in its language.
+    fn say(&mut self, text: &[u8]) -> Option<()> {
+        words::parts(text, self.own).into_iter().try_for_each(|part| self.put(part))
+    }
+
+    /// The same in `width` cells at the most; the cells it takes.
+    fn say_in(&mut self, text: &[u8], width: usize) -> Option<usize> {
+        let mut used = 0;
+        for part in words::parts(text, self.own) {
+            used += self.fit(part, width - used)?;
+        }
+        Some(used)
     }
 
     /// As much of `bytes`, as text, as `width` cells hold; the cells it takes.
@@ -3479,6 +3510,43 @@ mod tests {
         let mut seen = Vec::new();
         files.trashed(&mut |name, origin| seen.push((name.to_string(), origin.map(str::to_string))));
         assert_eq!(seen, [("docs".to_string(), None)]);
+    }
+
+    #[test]
+    fn it_writes_the_language_chosen_and_leaves_names_alone() {
+        let mut files = started();
+        // A name that is one of its own words too.
+        files.make_folder("folder").unwrap();
+        let text = |files: &Files, cols| {
+            let mut out = Vec::new();
+            files.text_to(cols, 16, &mut |b| { out.extend_from_slice(b); Some(()) }).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let errors = [Error::BadName, Error::IsADirectory, Error::BufferTooSmall, Error::ReadOnly, Error::Busy, Error::NotEmpty, Error::IntoItself, Error::AlreadyExists, Error::NoSpace, Error::NotFound, Error::TooDeep, Error::DirectoryFull, Error::Corrupt];
+        let notes = [Note::None, Note::ConfirmTrash, Note::Trashed, Note::PutBack, Note::ConfirmDelete, Note::Deleted, Note::ConfirmEmpty, Note::Emptied, Note::Stopped, Note::InTrash,
+            Note::Carrying, Note::Above, Note::Cut, Note::Moved, Note::Copied, Note::Pasted, Note::Created, Note::Renamed, Note::Properties, Note::Reading];
+        for cols in [28, 50, 80] {
+            for note in notes.into_iter().chain(errors.map(Note::Refused)) {
+                files.note = note;
+                files.words = Language::English;
+                let english = text(&files, cols);
+                files.words = Language::Turkish;
+                let turkish = text(&files, cols);
+                assert!(english.contains("folder/") && turkish.contains("folder/") && turkish.contains("klasör"), "{turkish}");
+                assert!(note == Note::None || english.rsplit("H\x1b[2K").next() != turkish.rsplit("H\x1b[2K").next(), "{note:?}: {turkish}");
+                for line in turkish.split("\r\n").flat_map(|line| line.split("\x1b[16;1H")) {
+                    let mut plain = String::new();
+                    let mut rest = line;
+                    while let Some(at) = rest.find('\x1b') {
+                        plain.push_str(&rest[..at]);
+                        rest = &rest[at + 2..];
+                        rest = &rest[rest.find(|ch: char| ch.is_ascii_alphabetic()).unwrap() + 1..];
+                    }
+                    plain.push_str(rest);
+                    assert!(unicode_text::text_width(&plain) <= cols, "{note:?} {cols}: {plain}");
+                }
+            }
+        }
     }
 
     #[test]

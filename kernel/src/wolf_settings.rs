@@ -14,6 +14,7 @@ use wolfos_model::screen_keys::Show;
 use wolfos_model::net_policy::Access;
 use wolfos_model::speech::{Language, RATES};
 use wolfos_model::key_layouts::KeyLayout;
+use wolfos_model::desk_words as words;
 use wolfos_model::civil_time::{parse_zone, zone_text};
 use wolfos_model::screen_modes::{self, Info, SCREENS};
 use wolfos_model::screen_setup::Setup;
@@ -40,6 +41,8 @@ pub const SPEEDS: [u8; 3] = [1, 2, 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     Layout,
+    /// The language the desktop and its programs write (ADR-0533).
+    Words,
     Speed,
     Volume,
     Mute,
@@ -130,9 +133,9 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 46] = [
+const ROWS: [Row; 47] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
-    Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Keep, Row::Quiet, Row::Letters, Row::Edges,
+    Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Keep, Row::Quiet, Row::Words, Row::Letters, Row::Edges,
     Row::Colours, Row::Contrast, Row::Filter, Row::Sticky, Row::Slow, Row::Bounce, Row::Pointer, Row::Ink, Row::Motion, Row::Alert, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys, Row::Board,
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
@@ -165,6 +168,8 @@ pub enum Change {
     Layout(i8),
     /// The same for the other layout.
     Other(i8),
+    /// Write the next language.
+    Words(i8),
     /// Use this pointer speed.
     Speed(u8),
     Volume(u8),
@@ -381,6 +386,7 @@ impl Settings {
         };
         match self.selected() {
             Row::Layout => Change::Layout(step as i8),
+            Row::Words => Change::Words(step as i8),
             Row::Other => Change::Other(step as i8),
             Row::Speed => {
                 let at = SPEEDS.iter().position(|&s| s == speed).unwrap_or(0) as isize;
@@ -463,6 +469,7 @@ impl Settings {
 
     /// The window's text for the current values, as terminal output.
     pub fn text(&self, (layout, other): (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
+        let out = &mut |text: &[u8]| words::say(text, setup.words, out);
         let after = ROWS.len() - self.first - SHOWN;
         let more = |arrow: &str, count: usize, out: &mut dyn FnMut(&[u8])| {
             if count > 0 {
@@ -479,9 +486,12 @@ impl Settings {
         more("↑", self.first, out);
         self.rows(self.first..self.first + SHOWN, (layout, other), speed, audio, setup, screens, out);
         more("↓", after, out);
-        out(b" Refresh rate: the screen's own\r\n Audio: ");
+        out(b" Refresh rate: the screen's own\r\n");
+        out(b" Audio: ");
         out(if self.sound { b"WolfAudio" } else { b"no admitted device" });
-        out(b"\r\n Mic consent: WolfTerminal mic command\r\n Up/Down choose, Left/Right change");
+        out(b"\r\n Mic consent: WolfTerminal mic command");
+        out(b"\r\n");
+        out(b" Up/Down choose, Left/Right change");
     }
 
     /// All of them, for whoever hears them.
@@ -507,7 +517,12 @@ impl Settings {
 
     fn row(&self, row: &Row, chosen: bool, (layout, other): (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
         out(if chosen { b" \x1b[7m> " } else { b"   " });
+        let out = &mut |text: &[u8]| words::say(text, setup.words, out);
         match row {
+            Row::Words => {
+                out(b"Language         ");
+                out(setup.words.name().as_bytes());
+            }
             Row::Layout => {
                 out(b"Keyboard layout  ");
                 out(layout);
@@ -937,12 +952,43 @@ mod audio_tests {
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
+        let all = Setup { words: Language::English, scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, device: Some(Profile::Workstation), power: wolfos_model::power_policy::Profile::Performance, lid: wolfos_model::power_policy::Lid::Nothing, bright: 100, exposed: true, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: true }), patient: true, ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true, edges: Edges::Bgr, board: Show::Auto.next(-1) } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nletteredges=bgr\nalerts=flash\nscreenkeys=off\nbrightness=100\ndevice=workstation\nvault=030000010003ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nautolock=0\nlanguage=en\npower=performance\nlid=nothing\nhibernation=unprotected\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
+    }
+
+    #[test]
+    fn every_row_is_there_in_the_language_chosen() {
+        let rows = |words| {
+            let mut s = Settings::new();
+            (s.net.state, s.sound) = (NetNow::Connected, true);
+            let mut all = Vec::new();
+            s.all((b"US", b"US"), 1, Controls::new(), Setup { words, ..Setup::PLAIN }, [Info::default(); SCREENS], &mut |b: &[u8]| all.extend_from_slice(b));
+            String::from_utf8(all).unwrap()
+        };
+        let (english, turkish) = (rows(Language::English), rows(Language::Turkish));
+        assert_eq!(turkish.lines().count(), ROWS.len());
+        for ((row, english), turkish) in ROWS.iter().zip(english.lines()).zip(turkish.lines()) {
+            let english = english.replace("\x1b[7m> ", "  ").replace("\x1b[m", "");
+            let turkish = turkish.replace("\x1b[7m> ", "  ").replace("\x1b[m", "");
+            assert!(turkish != english, "{english}");
+            assert!(turkish.trim_end().chars().count() <= 40, "{turkish}");
+            // What it is set to begins in the same column.
+            if *row != Row::Primary {
+                let at = |line: &str| line.chars().skip(18).take(3).collect::<String>();
+                assert!(at(&turkish).starts_with(' ') || at(&turkish).chars().nth(1) == Some(' '), "{turkish:?}");
+            }
+        }
+        // The names the window itself has around them.
+        let mut text = Vec::new();
+        Settings::new().text((b"US", b"US"), 1, Controls::new(), Setup { words: Language::Turkish, ..Setup::PLAIN }, [Info::default(); SCREENS], &mut |b: &[u8]| text.extend_from_slice(b));
+        let text = String::from_utf8(text).unwrap();
+        for part in [" tane daha\r\n", "Yenileme hızı", "Ses: izinli aygıt yok\r\n", "Yukarı/Aşağı seç, Sol/Sağ değiştir"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     #[test]
@@ -965,7 +1011,7 @@ mod audio_tests {
     #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, device: Some(Profile::TwoInOne), power: wolfos_model::power_policy::Profile::Saver, lid: wolfos_model::power_policy::Lid::PowerOff, bright: 0, exposed: false, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: false }), patient: true, ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::On } };
+        let setup = Setup { words: Language::English, scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, device: Some(Profile::TwoInOne), power: wolfos_model::power_policy::Profile::Saver, lid: wolfos_model::power_policy::Lid::PowerOff, bright: 0, exposed: false, vault: Some(wolfos_model::vault::Record { cost: wolfos_model::argon2id::Cost { blocks: 65536, passes: 3 }, salt: [255; 16], public: [255; 32], chip: false, spare: false }), patient: true, ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both, calm: true, edges: Edges::Rgb, board: Show::On } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         s.all((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
@@ -975,7 +1021,7 @@ mod audio_tests {
         }
         assert!(shown.contains("Refresh rate: the screen's own"));
         for _ in 0..8 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
-        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Apart, Change::Keep, Change::Quiet, Change::Letters(1), Change::Ease(Ease { edges: Edges::Rgb, ..Ease::PLAIN }),
+        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Apart, Change::Keep, Change::Quiet, Change::Words(1), Change::Letters(1), Change::Ease(Ease { edges: Edges::Rgb, ..Ease::PLAIN }),
             Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { filter: Filter::Red, ..Ease::PLAIN }),
             Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { slow: 300, ..Ease::PLAIN }), Change::Ease(Ease { bounce: 300, ..Ease::PLAIN }),
             Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }), Change::Ease(Ease { ink: wolfos_model::comfort::Ink::Black, ..Ease::PLAIN }), Change::Ease(Ease { calm: true, ..Ease::PLAIN }), Change::Ease(Ease { alert: Alert::Flash, ..Ease::PLAIN }),

@@ -6,7 +6,9 @@
 
 use wolfos_model::icons::Icon;
 use wolfos_model::paint::Painter;
+use wolfos_model::speech::Language;
 use wolfos_model::unicode_text;
+use wolfos_model::desk_words as words;
 
 /// What an entry does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +113,8 @@ struct Name {
 
 /// Large: keep it static.
 pub struct Menu {
+    /// The language it writes; what is typed finds the English names too.
+    pub words: Language,
     selected: usize,
     query: [u8; QUERY],
     typed: usize,
@@ -120,7 +124,7 @@ pub struct Menu {
 
 impl Menu {
     pub const fn new() -> Self {
-        Self { selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, file: false }; PROGRAMS], count: 0 }
+        Self { words: Language::English, selected: 0, query: [0; QUERY], typed: 0, programs: [Name { text: [0; NAME], len: 0, file: false }; PROGRAMS], count: 0 }
     }
 
     /// As it is when it opens: nothing typed, and no programs yet.
@@ -157,6 +161,14 @@ impl Menu {
         }
     }
 
+    /// The label as it is written.
+    fn written(&self, entry: Entry) -> &str {
+        match entry {
+            Entry::Program(_) => self.label(entry),
+            _ => words::own(self.label(entry), self.words),
+        }
+    }
+
     /// The entries on its rows, and how many: those it opens with, or as
     /// many as fit of what has the words typed in its name.
     pub fn shown(&self) -> ([Entry; ENTRIES.len()], usize) {
@@ -167,7 +179,7 @@ impl Menu {
         }
         let mut count = 0;
         let all = ENTRIES.iter().map(|&(_, entry)| entry).chain((0..self.count).map(Entry::Program));
-        for entry in all.filter(|&entry| unicode_text::contains(self.label(entry), query)).take(rows.len()) {
+        for entry in all.filter(|&entry| unicode_text::contains(self.label(entry), query) || unicode_text::contains(self.written(entry), query)).take(rows.len()) {
             rows[count] = entry;
             count += 1;
         }
@@ -259,7 +271,8 @@ impl Menu {
         };
         put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m")?;
         if self.typed == 0 {
-            put(b"   Wolf\x1b[m type to find")?;
+            put(b"   Wolf\x1b[m ")?;
+            put(words::own("type to find", self.words).as_bytes())?;
         } else {
             // Its end, where it is longer than there is room for.
             let mut from = 0;
@@ -272,11 +285,12 @@ impl Menu {
         }
         let (rows, count) = self.shown();
         if count == 0 {
-            put(b"\r\n     nothing found")?;
+            put(b"\r\n     ")?;
+            put(words::own("nothing found", self.words).as_bytes())?;
         }
         for (index, &entry) in rows[..count].iter().enumerate() {
             put(if index == self.selected { b"\r\n\x1b[7m >   " } else { b"\r\n     " })?;
-            let label = self.label(entry);
+            let label = self.written(entry);
             let (end, cells) = unicode_text::fit(label, COLS - INDENT);
             put(&label.as_bytes()[..end])?;
             for _ in cells + INDENT..COLS {

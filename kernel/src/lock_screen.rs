@@ -2,7 +2,7 @@
 //! time, what is asked, a dot for each letter, and nothing of the desktop.
 //! Pure: no devices, no allocation; the desk says what is so.
 
-use wolfos_model::narrator::own;
+use wolfos_model::desk_words::own;
 use wolfos_model::paint::{Covers, Painter};
 use wolfos_model::speech::Language;
 use wolfos_model::theme::Theme;

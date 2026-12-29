@@ -401,6 +401,8 @@ enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, E
 /* EV_WHEEL (ADR-0468): (i16)code steps, positive towards the user, at x, y. */
 /* EV_LOOK (ADR-0505): the desktop looks as wolf_look says now. Start with
  * wolf_look(0): dark, moving, text at 100 percent. */
+/* More may come: a language a program does not have is written in English. */
+enum wolf_language { LANGUAGE_ENGLISH, LANGUAGE_TURKISH };
 enum wolf_theme { THEME_DARK, THEME_LIGHT, THEME_STRONG };
 struct wolf_look {
     enum wolf_theme theme;
@@ -409,6 +411,7 @@ struct wolf_look {
     /* Colours that can be read on each other: text on ground, field, button
      * and other; dim on ground and field; on_accent on accent. */
     u32 ground, field, button, other, accent, ink, dim, on_accent;
+    enum wolf_language language; /* what the desktop is written in (ADR-0533) */
 };
 struct wolf_look wolf_look(const struct wolf_event *event);
 /* The first pixel of unit `at` in such a window. */

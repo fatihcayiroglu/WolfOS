@@ -48,7 +48,7 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 use picture_edit::{Edit, Way};
 use picture_view::{Scaler, View, Zoom};
 use wolfos::access::{Access, Role, SELECTED};
-use wolfos::look::{Look, Theme};
+use wolfos::look::{Language, Look, Theme};
 use wolfos::{pixel, File, Gfx, Image, NewFile, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_LOOK, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
 
 /// The bar under the picture.
@@ -500,7 +500,30 @@ impl Shown {
 }
 
 /// The bar: its buttons, which of them the keyboard is on, and what it says.
+/// The window's own words, for a desktop in Turkish (ADR-0533).
+const TURKISH: &[(&str, &str)] = &[
+    ("Pictures", "Resimler"), ("Fit", "Sığdır"), ("All", "Tümü"), ("Play", "Oynat"), ("Edit", "Düzenle"), ("Done", "Bitti"), ("Left", "Sola"),
+    ("Right", "Sağa"), ("Flip", "Çevir"), ("Cut", "Kes"), ("Light-", "Işık-"), ("Light+", "Işık+"), ("Contrast-", "Karşıt-"),
+    ("Contrast+", "Karşıt+"), ("Grey", "Gri"), ("Undo", "Geri al"), ("Save", "Kaydet"), ("previous picture", "önceki resim"),
+    ("next picture", "sonraki resim"), ("smaller", "küçült"), ("larger", "büyüt"), ("actual size", "asıl boyut"), ("whole picture", "bütün resim"),
+    ("all pictures", "bütün resimler"), ("one after the other", "birbiri ardına"), ("change it", "değiştir"), ("done changing", "değiştirme bitti"),
+    ("turn left", "sola döndür"), ("turn right", "sağa döndür"), ("mirror", "aynala"), ("cut", "kes"), ("darker", "daha koyu"),
+    ("lighter", "daha açık"), ("less contrast", "daha az karşıtlık"), ("more contrast", "daha çok karşıtlık"), ("without colours", "renksiz"),
+    ("undo", "geri al"), ("save a copy", "kopya kaydet"), ("status", "durum"), ("No pictures here", "Burada resim yok"),
+    ("can't be shown", "gösterilemiyor"), ("too large for a program's memory", "bir programın belleği için çok büyük"),
+    ("no such file", "böyle bir dosya yok"), ("a folder", "bir klasör"), ("cannot be read", "okunamıyor"), ("damaged", "bozuk"),
+    ("of a kind not supported", "desteklenmeyen bir tür"), ("not a BMP, PNG or JPEG picture", "BMP, PNG ya da JPEG resmi değil"),
+    ("of too many pixels", "çok fazla piksel var"), ("cannot be shown: too many pictures are open", "gösterilemiyor: çok fazla resim açık"),
+    ("cannot be drawn", "çizilemiyor"), ("larger than a file may be: cut it", "bir dosya için çok büyük: kırpın"),
+    ("not saved: too many copies", "kaydedilmedi: çok fazla kopya"),
+    ("not saved: the disk is full or takes no files", "kaydedilmedi: disk dolu ya da dosya almıyor"), ("no picture is chosen", "seçili resim yok"),
+    ("Not saved: S saves a copy, the same again leaves it", "Kaydedilmedi: S kopya kaydeder, aynısı bir daha bırakır"),
+    ("Drag over what stays, or arrows move an edge in", "Kalacak yeri sürükleyin ya da oklar kenarı içeri alır"),
+];
+
 struct Bar {
+    /// Whose language it is written in.
+    look: Look,
     changing: bool,
     on: Option<usize>,
     /// Whether what is dragged over next stays and the rest is cut off.
@@ -519,7 +542,7 @@ impl Bar {
     fn button(&self, n: usize, wide: u32) -> (i32, i32, i32) {
         let (mut x, mut row) = (4, 0);
         for (at, (label, ..)) in self.buttons().iter().enumerate() {
-            let width = label.len() as i32 * CELL.0 + 14;
+            let width = self.look.own(label, TURKISH).chars().count() as i32 * CELL.0 + 14;
             if x + width + 4 > wide as i32 && x > 4 {
                 (x, row) = (4, row + 1);
             }
@@ -553,7 +576,7 @@ impl Bar {
         let mut about = String::from(which);
         match shown {
             Err(why) => {
-                list.clear(BACKGROUND).text(8, 8, TEXT, 1, why);
+                list.clear(BACKGROUND).text(8, 8, TEXT, 1, look.own(why, TURKISH));
             }
             Ok(shown) => {
                 let (w, h) = shown.view.source;
@@ -579,8 +602,8 @@ impl Bar {
             }
             let (ground, ink) = if self.pressed(*does) { (colours.accent, colours.on_accent) } else { (ground, ink) };
             list.rect(x as i16, y as i16, width as u16, high as u16, ground);
-            list.text(x as i16 + 7, (y + (high - CELL.1) / 2) as i16, ink, 1, label);
-            if let Some(part) = access.add(Role::Button, whole, "", (x, y, width, high)) {
+            list.text(x as i16 + 7, (y + (high - CELL.1) / 2) as i16, ink, 1, look.own(label, TURKISH));
+            if let Some(part) = access.add(Role::Button, look.own(whole, TURKISH), "", (x, y, width, high)) {
                 access.state(part, if self.pressed(*does) { SELECTED } else { 0 });
             }
             (left, line) = (x + width + 10, row);
@@ -588,11 +611,11 @@ impl Bar {
         if self.changing {
             (left, line) = (4, line + 1);
         }
-        let about = if self.said.is_empty() { &about } else { &self.said };
+        let about = if self.said.is_empty() { &about } else { look.own(&self.said, TURKISH) };
         let fits = ((size.0 as i32 - left - 4) / CELL.0).max(0) as usize;
         let end = about.char_indices().nth(fits).map_or(about.len(), |(at, _)| at);
         list.text(left as i16, (top + line * BAR as i32 + (BAR as i32 - CELL.1) / 2) as i16, colours.text, 1, &about[..end]);
-        if let Some(part) = access.add(Role::Label, "status", about, (left, top + line * BAR as i32, size.0 as i32 - left, BAR as i32)) {
+        if let Some(part) = access.add(Role::Label, look.own("status", TURKISH), about, (left, top + line * BAR as i32, size.0 as i32 - left, BAR as i32)) {
             access.state(part, wolfos::access::LIVE);
         }
         let _ = window.describe(access, self.on.map(|n| n + 1));
@@ -671,7 +694,7 @@ impl All {
             }
         }
         if names.is_empty() {
-            list.text(8, 8, TEXT, 1, "No pictures here");
+            list.text(8, 8, TEXT, 1, look.own("No pictures here", TURKISH));
         }
         let _ = window.describe(access, focus);
         fine && window.draw(list).is_ok()
@@ -775,7 +798,7 @@ fn main(args: wolfos::Args) -> i32 {
             return 2;
         }
     };
-    let mut bar = Bar { changing: false, on: None, cutting: false, playing: false, said: String::new() };
+    let mut bar = Bar { look: Look::default(), changing: false, on: None, cutting: false, playing: false, said: String::new() };
     let mut place = Place { size, percent: 100, bar: bar.height(size.0) };
     let mut look = Look::default();
     if let Ok(picture) = &mut shown {
@@ -875,6 +898,9 @@ fn main(args: wolfos::Args) -> i32 {
             EV_CLOSE => leave = true,
             EV_LOOK => {
                 look = event.look().unwrap_or(look);
+                bar.look = look;
+                place.bar = bar.height(place.size.0);
+                let _ = window.title(look.own("Pictures", TURKISH));
                 (stale, dirty) = (true, true);
             }
             EV_RESIZE | EV_SCALE => {
@@ -1116,7 +1142,10 @@ fn main(args: wolfos::Args) -> i32 {
                     Do::Mirror => edit.way = edit.way.mirrored(),
                     Do::Tone(contrast, more) => {
                         edit.step(contrast, more);
-                        bar.said = format!("light {}, contrast {}", edit.light, edit.contrast);
+                        bar.said = match look.language {
+                            Language::Turkish => format!("ışık {}, karşıtlık {}", edit.light, edit.contrast),
+                            Language::English => format!("light {}, contrast {}", edit.light, edit.contrast),
+                        };
                     }
                     Do::Grey => edit.grey = !edit.grey,
                     Do::Undo => {
@@ -1131,7 +1160,10 @@ fn main(args: wolfos::Args) -> i32 {
                         match shown.save(name) {
                             Ok(name) => {
                                 println!("view: saved {OWN}/{name} {w}x{h}");
-                                bar.said = format!("Saved as {OWN}/{name}");
+                                bar.said = match look.language {
+                                    Language::Turkish => format!("{OWN}/{name} olarak kaydedildi"),
+                                    Language::English => format!("Saved as {OWN}/{name}"),
+                                };
                                 shown.unsaved = false;
                             }
                             Err(why) => {

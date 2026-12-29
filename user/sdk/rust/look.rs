@@ -11,6 +11,15 @@ pub enum Theme {
     Strong,
 }
 
+/// The languages the desktop writes. More may come: a program that has not a
+/// newer one writes English.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Language {
+    #[default]
+    English,
+    Turkish,
+}
+
 /// What the desktop looks like until an `EV_LOOK` says otherwise.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Look {
@@ -19,11 +28,13 @@ pub struct Look {
     pub still: bool,
     /// How large the person wants text, in percent.
     pub text: u16,
+    /// What the desktop is written in (ADR-0533).
+    pub language: Language,
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Self { theme: Theme::Dark, still: false, text: 100 }
+        Self { theme: Theme::Dark, still: false, text: 100, language: Language::English }
     }
 }
 
@@ -54,7 +65,20 @@ impl Look {
             2 => Theme::Strong,
             _ => Theme::Dark,
         };
-        Self { theme, still: code & 4 != 0, text: if text > 0 { text as u16 } else { 100 } }
+        let language = match code >> 3 & 15 {
+            1 => Language::Turkish,
+            _ => Language::English,
+        };
+        Self { theme, language, still: code & 4 != 0, text: if text > 0 { text as u16 } else { 100 } }
+    }
+
+    /// `word` in the person's language, by a table of the program's own with
+    /// the English first, or itself.
+    pub fn own<'w>(self, word: &'w str, turkish: &'static [(&'static str, &'static str)]) -> &'w str {
+        match self.language {
+            Language::English => word,
+            Language::Turkish => turkish.iter().find(|(english, _)| *english == word).map_or(word, |(_, turkish)| turkish),
+        }
     }
 
     pub const fn colours(self) -> Colours {
@@ -106,7 +130,13 @@ mod tests {
     #[test]
     fn an_event_says_the_look() {
         assert_eq!(Look::told(0, 100), Look::default());
-        assert_eq!(Look::told(1 | 4, 150), Look { theme: Theme::Light, still: true, text: 150 });
-        assert_eq!(Look::told(2, 0), Look { theme: Theme::Strong, still: false, text: 100 });
+        assert_eq!(Look::told(1 | 4, 150), Look { theme: Theme::Light, still: true, text: 150, ..Look::default() });
+        assert_eq!(Look::told(2, 0), Look { theme: Theme::Strong, still: false, text: 100, language: Language::English });
+        let turkish = Look::told(8, 100);
+        assert_eq!(turkish, Look { language: Language::Turkish, ..Look::default() });
+        // One this SDK does not know yet.
+        assert_eq!(Look::told(15 << 3, 100), Look::default());
+        const WORDS: &[(&str, &str)] = &[("Save", "Kaydet")];
+        assert_eq!((turkish.own("Save", WORDS), turkish.own("Leave", WORDS), Look::default().own("Save", WORDS)), ("Kaydet", "Leave", "Save"));
     }
 }

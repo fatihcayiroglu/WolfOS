@@ -340,6 +340,46 @@ impl Calculator {
     }
 }
 
+/// The window's own words, for a desktop in Turkish (ADR-0533).
+const TURKISH: &[(&str, &str)] = &[
+    ("Calculator", "Hesap makinesi"), ("Plain", "Düz"), ("Sci", "Bilim"), ("Prog", "Prog"), ("Units", "Birim"), ("Graph", "Grafik"),
+    ("standard", "standart"), ("scientific", "bilimsel"), ("programmer", "programcı"), ("units", "birimler"), ("graph", "grafik"), ("sum", "işlem"),
+    ("answer", "sonuç"), ("formula", "formül"), ("values", "değerler"), ("clear", "temizle"), ("opening bracket", "parantez aç"),
+    ("closing bracket", "parantez kapat"), ("divided by", "bölü"), ("times", "çarpı"), ("plus", "artı"), ("minus", "eksi"), ("point", "virgül"),
+    ("percent", "yüzde"), ("equals", "eşittir"), ("degrees", "derece"), ("backspace", "geri sil"), ("sine", "sinüs"), ("cosine", "kosinüs"),
+    ("tangent", "tanjant"), ("arc sine", "ark sinüs"), ("arc cosine", "ark kosinüs"), ("arc tangent", "ark tanjant"),
+    ("natural logarithm", "doğal logaritma"), ("e to the power", "e üzeri"), ("to the power", "üzeri"), ("logarithm of ten", "onluk logaritma"),
+    ("logarithm of two", "ikilik logaritma"), ("square root", "karekök"), ("cube root", "küpkök"), ("hyperbolic sine", "hiperbolik sinüs"),
+    ("hyperbolic cosine", "hiperbolik kosinüs"), ("hyperbolic tangent", "hiperbolik tanjant"), ("factorial", "faktöriyel"),
+    ("answer before", "önceki sonuç"), ("and", "ve"), ("or", "veya"), ("exclusive or", "özel veya"), ("not", "değil"), ("shift left", "sola kaydır"),
+    ("shift right", "sağa kaydır"), ("shift right with zeros", "sıfırla sağa kaydır"), ("remainder", "kalan"),
+    ("hexadecimal number", "onaltılık sayı"), ("binary number", "ikilik sayı"), ("bits of a word", "sözcüğün biti"), ("hexadecimal", "onaltılık"),
+    ("decimal", "onluk"), ("octal", "sekizlik"), ("binary", "ikilik"), ("larger", "büyüt"), ("smaller", "küçült"), ("left", "sol"), ("right", "sağ"),
+    ("up", "yukarı"), ("down", "aşağı"), ("back to the middle", "ortaya dön"), ("not a sum", "işlem değil"), ("not a formula", "formül değil"),
+    ("not defined", "tanımsız"), ("divided by zero", "sıfıra bölme"), ("too large", "çok büyük"), ("too large for the word", "sözcüğe sığmaz"),
+    ("too many parentheses", "çok fazla parantez"),
+    ("y = a formula with x; more than one with ; between", "y = x'li bir formül; birden çoksa araya ;"), ("Length", "Boy"), ("Mass", "Kütle"),
+    ("Heat", "Isı"), ("Area", "Alan"), ("Volume", "Hacim"), ("Speed", "Hız"), ("Time", "Zaman"), ("Data", "Veri"), ("Pressure", "Basınç"),
+    ("Energy", "Enerji"), ("Power", "Güç"), ("Angle", "Açı"), ("metres", "metre"), ("millimetres", "milimetre"), ("centimetres", "santimetre"),
+    ("kilometres", "kilometre"), ("micrometres", "mikrometre"), ("inches", "inç"), ("feet", "fit"), ("yards", "yarda"), ("miles", "mil"),
+    ("nautical miles", "deniz mili"), ("kilograms", "kilogram"), ("grams", "gram"), ("milligrams", "miligram"), ("tonnes", "ton"), ("ounces", "ons"),
+    ("pounds", "libre"), ("stones", "stone"), ("degrees Celsius", "santigrat derece"), ("degrees Fahrenheit", "fahrenhayt derece"),
+    ("kelvins", "kelvin"), ("square metres", "metrekare"), ("square centimetres", "santimetrekare"), ("square kilometres", "kilometrekare"),
+    ("hectares", "hektar"), ("decares (donum)", "dekar (dönüm)"), ("square feet", "fitkare"), ("acres", "akre"), ("litres", "litre"),
+    ("millilitres", "mililitre"), ("cubic metres", "metreküp"), ("US teaspoons", "ABD çay kaşığı"), ("US cups", "ABD bardağı"),
+    ("US fluid ounces", "ABD sıvı onsu"), ("US gallons", "ABD galonu"), ("imperial gallons", "İngiliz galonu"), ("metres a second", "metre/saniye"),
+    ("kilometres an hour", "kilometre/saat"), ("miles an hour", "mil/saat"), ("knots", "deniz mili/saat"), ("seconds", "saniye"),
+    ("milliseconds", "milisaniye"), ("minutes", "dakika"), ("hours", "saat"), ("days", "gün"), ("weeks", "hafta"),
+    ("years of 365.25 days", "yıl (365,25 gün)"), ("bytes", "bayt"), ("bits", "bit"), ("kilobytes", "kilobayt"), ("megabytes", "megabayt"),
+    ("gigabytes", "gigabayt"), ("terabytes", "terabayt"), ("kibibytes", "kibibayt"), ("mebibytes", "mebibayt"), ("gibibytes", "gibibayt"),
+    ("tebibytes", "tebibayt"), ("pascals", "paskal"), ("hectopascals", "hektopaskal"), ("kilopascals", "kilopaskal"), ("bars", "bar"),
+    ("atmospheres", "atmosfer"), ("pounds a square inch", "libre/inçkare"), ("millimetres of mercury", "milimetre cıva"), ("joules", "jul"),
+    ("kilojoules", "kilojul"), ("calories", "kalori"), ("kilocalories", "kilokalori"), ("watt hours", "vat saat"), ("kilowatt hours", "kilovat saat"),
+    ("electronvolts", "elektronvolt"), ("watts", "vat"), ("kilowatts", "kilovat"), ("megawatts", "megavat"),
+    ("mechanical horsepower", "mekanik beygir gücü"), ("metric horsepower", "metrik beygir gücü"), ("radians", "radyan"), ("gradians", "grad"),
+    ("turns", "tur"), ("minutes of arc", "yay dakikası"), ("seconds of arc", "yay saniyesi"),
+];
+
 /// Key `n`'s place among `count` in rows of `columns`, below `top`.
 fn place(n: usize, (columns, count): (usize, usize), top: i32, (w, h): (i32, i32)) -> Place {
     let rows = count.div_ceil(columns) as i32;
@@ -381,7 +421,7 @@ impl Page<'_> {
     }
 
     fn part(&mut self, role: Role, name: &str, value: &str, place: Place, state: u8, does: Option<Press>) -> usize {
-        let n = self.count;
+        let (n, name) = (self.count, self.look.own(name, TURKISH));
         if self.access.add(role, name, value, place).is_some() && n < self.does.len() {
             self.access.state(n, state);
             self.does[n] = does;
@@ -398,14 +438,15 @@ impl Page<'_> {
     /// `text` from the right end, as much of its end as fits.
     fn right(&mut self, text: &str, y: i32, scale: i32, colour: u32) {
         let fits = ((self.size.0 - 2 * GAP) / (CELL.0 * scale)).max(1) as usize;
-        let text = &text[text.len().saturating_sub(fits)..];
-        self.text(self.size.0 - GAP - text.len() as i32 * CELL.0 * scale, y, colour, scale, text);
+        let text = &text[text.char_indices().rev().take(fits).last().map_or(0, |(at, _)| at)..];
+        self.text(self.size.0 - GAP - text.chars().count() as i32 * CELL.0 * scale, y, colour, scale, text);
     }
 
     /// A key at `place`, with its label in the middle.
     fn key(&mut self, (label, name): (&str, &str), at: Place, (colour, ink): (u32, u32), state: u8, does: Press, scale: i32) {
         let n = self.part(Role::Button, name, "", at, state, Some(does));
         let (x, y, w, h) = at;
+        let label = self.look.own(label, TURKISH);
         let colours = self.look.colours();
         self.room();
         if self.on == n {
@@ -417,7 +458,7 @@ impl Page<'_> {
         }
         self.list.rect(x as i16, y as i16, w as u16, h as u16, colour);
         let ink = if state & DISABLED != 0 { colours.dim } else { ink };
-        self.text(x + (w - label.len() as i32 * CELL.0 * scale) / 2, y + (h - CELL.1 * scale) / 2, ink, scale, label);
+        self.text(x + (w - label.chars().count() as i32 * CELL.0 * scale) / 2, y + (h - CELL.1 * scale) / 2, ink, scale, label);
     }
 
     fn strip(&mut self, mode: Mode) {
@@ -533,7 +574,7 @@ impl Page<'_> {
             self.room();
             self.list.rect(2, y as i16, self.size.0 as u16 - 4, ROW as u16 - 1, ground);
             self.text(8, y + 3, ink, 1, unit.sign);
-            self.text(44, y + 3, ink, 1, unit.name);
+            self.text(44, y + 3, ink, 1, self.look.own(unit.name, TURKISH));
             self.text(self.size.0 - 8 - text.len() as i32 * CELL.0, y + 3, ink, 1, text);
         }
         self.keys(&NUMBERS, 7, top + 10 * ROW, calculator);
@@ -561,13 +602,13 @@ impl Page<'_> {
                 told = told.put("  ");
                 told = match at(text, here) {
                     Ok(y) => told.put("y=").put(real::write(y, &mut [0; real::TEXT])),
-                    Err(error) => told.put(error.text()),
+                    Err(error) => told.put(self.look.own(error.text(), TURKISH)),
                 };
             }
         } else if sum.len == 0 {
-            told = told.put("y = a formula with x; more than one with ; between");
+            told = told.put(self.look.own("y = a formula with x; more than one with ; between", TURKISH));
         } else if let Some(error) = formulas().find_map(|text| at(text, 1.0).err().filter(|error| matches!(error, formula::Error::Syntax(_) | formula::Error::TooDeep))) {
-            told = told.put(error.text());
+            told = told.put(self.look.own(error.text(), TURKISH));
         }
         self.text(GAP, STRIP + 6, colours.dim, 2, "y=");
         let fits = ((w - GAP - 30) / (2 * CELL.0)).max(1) as usize;
@@ -638,7 +679,7 @@ impl Page<'_> {
             self.graph(calculator);
         } else {
             let answer = calculator.answer();
-            self.display(&colours, calculator.sums[calculator.index()].text(), answer.text());
+            self.display(&colours, calculator.sums[calculator.index()].text(), self.look.own(answer.text(), TURKISH));
             match calculator.mode {
                 Mode::Standard => self.standard(),
                 Mode::Scientific => self.keys(&SCIENTIFIC, 6, TOP, calculator),
@@ -689,7 +730,10 @@ fn window(mode: usize, text: &str) -> i32 {
         match window.event(1000) {
             Ok(Some(e)) if e.kind == EV_CLOSE => return 0,
             Ok(Some(e)) if e.kind == EV_SCALE => {}
-            Ok(Some(e)) if e.kind == EV_LOOK => look = e.look().unwrap_or(look),
+            Ok(Some(e)) if e.kind == EV_LOOK => {
+                look = e.look().unwrap_or(look);
+                let _ = window.title(look.own("Calculator", TURKISH));
+            }
             Ok(Some(e)) if e.kind == EV_RESIZE => size = (i32::from(e.x), i32::from(e.y)),
             Ok(Some(e)) if e.kind == EV_WHEEL && calculator.mode == Mode::Graph && calculator.trace.is_some() => {
                 let (_, top, w, h) = graph(size);
