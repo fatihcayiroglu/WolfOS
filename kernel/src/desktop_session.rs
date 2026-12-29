@@ -31,6 +31,7 @@ use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
+use wolfos_model::power_policy;
 use wolfos_model::random_service;
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot::Shot;
@@ -263,6 +264,13 @@ impl<'d> Services<'d> {
         cameras(|service, camera| service.end_all(camera));
         self.network.end_all(self.link);
         self.link.stop();
+    }
+    /// Whether something is played, heard or filmed: nobody wants the screen
+    /// dark meanwhile.
+    fn watched(&mut self) -> bool {
+        let mut any = false;
+        self.service.each_stream(&Mixer { queues: &mut *self.queues, device: &mut *self.device }, |_, _, _| any = true);
+        any || cameras(|service, camera| service.user(camera)).is_some()
     }
     /// Follow both devices; at least 100 times a second.
     fn poll(&mut self) {
@@ -1499,6 +1507,61 @@ fn watch_power(now: u64, desk: &mut Desk<'_>) -> bool {
     })
 }
 
+/// What the machine does about power and heat by itself (ADR-0487).
+static mut POLICY: power_policy::Policy = power_policy::Policy::NEW;
+
+fn seconds() -> u32 {
+    (user_app::ticks() / u64::from(user_app::TICK_HZ)) as u32
+}
+
+/// Somebody typed, or moved or pressed something. True if that only lit a
+/// dark screen.
+#[inline(never)]
+fn used(desk: &mut Desk<'_>, shown: &mut Shown<'_>) -> bool {
+    // SAFETY: boot CPU only, between two events; nothing else names it.
+    let policy = unsafe { &mut *(&raw mut POLICY) };
+    let dark = policy.touch(seconds());
+    if policy.light() != power_policy::Light::On {
+        save_power(false, desk, shown);
+    }
+    dark
+}
+
+/// See to the screens' light, the processors' speed, and a machine that is too
+/// hot or whose battery is empty. True if it is to be switched off.
+#[inline(never)]
+fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) -> bool {
+    // SAFETY: as in `used`, which is done with it.
+    let policy = unsafe { &mut *(&raw mut POLICY) };
+    let (profile, lid) = desk.power();
+    let step = policy.step(seconds(), profile, lid, &crate::acpi_sensors::readings(), busy);
+    if let Some(light) = step.light {
+        shown.set_light(desk, light);
+        serial::write_fmt(format_args!("WOLFOS_POWER_LIGHT light={light:?} profile={}\n", profile.code()));
+    }
+    if let Some(ceiling) = step.ceiling {
+        serial::write_fmt(format_args!("WOLFOS_POWER_CEILING percent={ceiling} heat={}\n", policy.slowed()));
+    }
+    let said = match (step.warn, step.calm) {
+        (Some((reason, left)), _) => {
+            serial::write_fmt(format_args!("WOLFOS_POWER_WARNING reason={} seconds={left}\n", reason.code()));
+            Some(Text::<80>::of(format_args!("{}: off in {left} seconds", reason.text())))
+        }
+        (_, true) => {
+            serial::write_line("WOLFOS_POWER_CALM");
+            Some(Text::of(format_args!("The machine stays on")))
+        }
+        _ => None,
+    };
+    if let Some(said) = said && let Err(error) = desk.notify(said.as_str().as_bytes()) {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=power reason={error}\n"));
+    }
+    if let Some(reason) = step.off {
+        serial::write_fmt(format_args!("WOLFOS_POWER_OFF reason={}\n", reason.code()));
+    }
+    step.off.is_some()
+}
+
 /// Why the desktop can't be shown; the boot then halts as it always did.
 fn unavailable(reason: &str) -> ! {
     serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={reason}\n"));
@@ -2147,8 +2210,12 @@ fn desktop(
                     prove(&mut desk);
                 }
                 watch_devices(&mut watch, now, &mut desk);
-                if watch_power(now, &mut desk) {
+                let pressed = watch_power(now, &mut desk);
+                if pressed {
                     serial::write_line("WOLFOS_POWER_BUTTON");
+                }
+                let busy = services.borrow_mut().watched();
+                if pressed || save_power(busy, &mut desk, &mut shown) {
                     prove(&mut desk);
                     if act(Action::Poweroff, &boot, &packets, &services) {
                         return halt(&mut desk, &services);
@@ -2164,7 +2231,11 @@ fn desktop(
                 continue;
             }
             Input::Key(byte) => {
+                let lit = used(&mut desk, &mut shown);
                 for event in set1.feed(byte).as_slice() {
+                    if lit && event.down {
+                        continue;
+                    }
                     #[cfg(protected_desktop)]
                     if event.down && event.usage < 0xe0 {
                         crate::usb_host::typed();
@@ -2177,6 +2248,9 @@ fn desktop(
             Input::Mouse(byte) => {
                 let Some(motion) = packets.feed(byte) else { continue };
                 buttons.0 = motion.buttons;
+                if used(&mut desk, &mut shown) {
+                    continue;
+                }
                 let done = desk.wheel(motion.wheel).and_then(|()| {
                     desk.pointer(motion.dx, motion.dy, buttons.0 | buttons.1, &mut held, &mut shown)
                 });
@@ -2186,6 +2260,9 @@ fn desktop(
             }
             #[cfg(protected_desktop)]
             Input::Usb(event) => {
+                if used(&mut desk, &mut shown) && !matches!(event, UsbEvent::Key { down: false, .. }) {
+                    continue;
+                }
                 let done = match event {
                     UsbEvent::Key { usage, down } => {
                         if typed((usage, down), &mut desk, &mut shown, &boot, &packets, &services) {

@@ -2261,7 +2261,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, power: before.power, lid: before.lid, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2343,6 +2343,11 @@ pub mod desk {
         /// The user's time zone, in minutes east of UTC.
         pub const fn zone(&self) -> i16 {
             self.zone
+        }
+
+        /// What the user chose about power and the lid.
+        pub fn power(&self) -> (wolfos_model::power_policy::Profile, wolfos_model::power_policy::Lid) {
+            (self.setup.power, self.setup.lid)
         }
 
         /// It is `unix` now, if the machine knows: the status bar follows
@@ -2928,6 +2933,8 @@ pub mod desk {
                             let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
                             self.change_setup(Setup { letters: LETTERS[next], ..self.setup })?;
                         }
+                        Change::Power(step) => self.change_setup(Setup { power: self.setup.power.step(step), ..self.setup })?,
+                        Change::Lid(step) => self.change_setup(Setup { lid: self.setup.lid.step(step), ..self.setup })?,
                         Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
                         Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
                         Change::Screen(screen, step) => {

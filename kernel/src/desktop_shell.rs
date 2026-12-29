@@ -28,6 +28,7 @@ use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::device_manager::{At, Dma, parse_at};
 use wolfos_model::usb_ledger::{self, Trouble};
 use wolfos_model::device_profile::{Profile, Seen};
+use wolfos_model::power_policy;
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
@@ -54,7 +55,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
-    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -510,6 +511,33 @@ pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Argument
         }
     }
     any
+}
+
+/// `power`: how the machine treats power (ADR-0487); `power saver` and the
+/// others choose, and `power lid off` what closing the lid does.
+#[inline(never)]
+fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut Reply) {
+    reply.ran = Some("power");
+    let mut setup = facts.setup;
+    if !wanted.is_empty() {
+        let mut parts = words(wanted);
+        let chosen = match (parts.next(), parts.next(), parts.next()) {
+            (Some(b"lid"), Some(code), None) => power_policy::Lid::find(code).map(|lid| setup.lid = lid),
+            (Some(code), None, _) => power_policy::Profile::find(code).map(|power| setup.power = power),
+            _ => None,
+        };
+        if chosen.is_none() {
+            return reply.put(b"power saver | balanced | performance, power lid nothing | dark | off\r\n");
+        }
+        reply.action = Action::Setup(setup);
+    }
+    let battery = power_policy::on_battery(readings);
+    reply.line(format_args!("power: {}, {}", setup.power.name(), if battery { "on battery" } else { "not on battery" }));
+    match setup.power.darkens(battery) {
+        Some((dim, dark)) => reply.line(format_args!("screen: dim after {} min without input, off after {}", dim / 60, dark / 60)),
+        None => reply.line(format_args!("screen: stays on")),
+    }
+    reply.line(format_args!("lid closed: {}", setup.lid.name()));
 }
 
 /// `device`: what kind of machine this is, and why (ADR-0469); `device
@@ -3089,6 +3117,11 @@ impl Shell {
             {
                 return device_command(trim(rest), facts, reply);
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"power")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return power_command(trim(rest), facts, &procs.sensors(), reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"access")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
@@ -3156,7 +3189,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: pointer's screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check | sync | format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3723,7 +3756,10 @@ mod tests {
         let mut shell = Shell::new();
         shell.input(b"p", facts);
         assert_eq!(shell.input(b"\t", facts).as_bytes(), b"");
-        shell.input(b"o", facts);
+        // `power` is a command, and `poweroff` another.
+        shell.input(b"owe\t", facts);
+        assert_eq!(shell.line(), b"powe");
+        shell.input(b"ro", facts);
         let reply = shell.input(b"\t", || panic!("completion must not read facts"));
         assert_eq!(reply.action, Action::None);
         assert_eq!(reply.ran, None);
@@ -4456,6 +4492,18 @@ mod tests {
         procs.readings.zones[0] = Some(wolfos_model::power_sensors::Zone { name: *b"THM_", now: 415, passive: None, critical: None });
         procs.readings.zones[1] = Some(wolfos_model::power_sensors::Zone { name: *b"THM1", now: -5, passive: None, critical: None });
         procs.readings.fans = [Some(Fan { speed: Some(2300), running: Some(true) }), Some(Fan { speed: None, running: Some(false) }), Some(Fan::default()), None];
+        let (tell, action) = {
+            let reply = Shell::new().input_with(b"power\r", facts, &mut NoVolume, &mut procs);
+            (text(&reply).to_string(), reply.action)
+        };
+        assert!(action == Action::None && tell.contains("power: Balanced, "), "{tell}");
+        assert!(tell.contains("screen: dim after ") && tell.contains("lid closed: Screen off\r\n"), "{tell}");
+        let mut chosen = |words: &str| Shell::new().input_with(format!("{words}\r").as_bytes(), facts, &mut NoVolume, &mut procs).action;
+        assert_eq!(chosen("power saver"), Action::Setup(Setup { power: power_policy::Profile::Saver, ..Setup::PLAIN }));
+        assert_eq!(chosen("power lid off"), Action::Setup(Setup { lid: power_policy::Lid::PowerOff, ..Setup::PLAIN }));
+        for wrong in ["power fast", "power lid", "power saver now", "power lid off now"] {
+            assert_eq!(chosen(wrong), Action::None, "{wrong}");
+        }
         let said = run("sensors", &mut procs);
         assert!(said.contains(
             "Battery 1   57%, in use\r\n  2:16 h until empty\r\n  health 80%, 310 cycles\r\nBattery 2   level not known\r\n\

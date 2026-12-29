@@ -178,6 +178,16 @@ impl Adapters {
         found
     }
 
+    /// Have the adapters send their screens a picture, or none: a screen that
+    /// gets none goes to sleep. One that can't be told so is only black.
+    pub fn light(&mut self, on: bool) {
+        for card in self.cards.iter().flatten() {
+            if let Card::Bochs(card) = card && card.size.is_some() {
+                card.registers.unblank(on);
+            }
+        }
+    }
+
     /// Where a screen's pixels are, if it shows any.
     pub fn frame(&self, screen: usize) -> Option<Frame> {
         match &self.cards[screen] {

@@ -23,6 +23,7 @@ pub mod device_profile;
 pub mod bluetooth_devices;
 pub mod gatt_input;
 pub mod pairing;
+pub mod power_policy;
 pub mod power_sensors;
 pub mod usb_ledger;
 pub mod usb_video;
