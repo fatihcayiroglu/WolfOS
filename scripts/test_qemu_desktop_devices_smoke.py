@@ -51,7 +51,7 @@ class Devices(unittest.TestCase):
         good = log(self.ALL)
         for line in ("WOLFOS_DEVICE_LEFT_OUT name=hda reason=x", "WOLFOS_DEVICE_FAULT name=hda", "WOLFOS_DEVICE_OK name=hda unmapped_denied=1"):
             self.assertIn("forbidden", self.check([*good, line]))
-        self.assertIn("mapping", self.check([line.replace("mappings_revoked=8", "mappings_revoked=7") for line in good]))
+        self.assertIn("mapping", self.check([line.replace("mappings_revoked=14", "mappings_revoked=13") for line in good]))
         self.assertIn("domain", self.check([line.replace("domain=2 iova", "domain=1 iova") for line in good]))
 
     def test_a_machine_whose_devices_are_not_used_has_none_touched(self):
