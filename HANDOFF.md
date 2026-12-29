@@ -42,10 +42,10 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
 ## Sıradaki işler
 
 1. PR 696 (depolama, `claude/vigilant-curie-djd7ef`): ilk head'de P0 ve denetim yeşildi; main (PR 695 ile)
-   dala alındı, CI yeniden koşuyor. Yeşilse ve main `71abcc2` P0'ı yeşilse birleştir, sonra main CI'ı doğrula.
+   dala alındı, CI yeniden koşuyor. Yeşilse ve main `01ad2d3` P0'ı yeşilse birleştir, sonra main CI'ı doğrula.
 2. PR 695 (`claude/sweet-darwin-ihya4k`, başka oturum) birleşti: USB, AMD-Vi, USB ses, touchpad ve
    algılayıcılar ADR-0473..0479. Bunları yeniden yapma, o dala dokunma. Yukarıdaki
    "kurtarılamayanlar" listesi o PR ile karşılanıyor.
 3. Sonra o PR'da olmayanlar: WolfPower'ın kalanı (tickless, C/P durumları, askıya alma), öteki paketler.
 
-Boş ADR numarası: 0484. Boş sistem çağrısı: 89. QEMU kanıtı fiziksel donanım desteği değildir.
+Boş ADR numarası: 0485 (0484 Bluetooth, PR 697, birleşti). Boş sistem çağrısı: 89. QEMU kanıtı fiziksel donanım desteği değildir.
