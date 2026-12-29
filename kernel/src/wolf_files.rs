@@ -52,7 +52,7 @@ pub const SEED: [(&str, Option<&[u8]>); 6] = [
     ),
     (
         "docs/keys.txt",
-        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it; with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
+        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it; with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
     ),
     ("notes/today.txt", Some(b"Try WolfFiles from the taskbar or the launcher.\n")),
     ("hello.txt", Some(b"Hello from WolfFS.\n")),
@@ -451,6 +451,9 @@ pub enum Note {
     Stopped,
     /// What was asked for is not done in the trash.
     InTrash,
+    /// The pointer carries an entry, and is on a folder it can go to, or not.
+    Carrying,
+    Above,
     /// X was pressed: V in another folder moves the entry there.
     Cut,
     Moved,
@@ -490,6 +493,11 @@ pub struct Files<'a> {
     /// The entry Delete was pressed on once, awaiting a second press, and
     /// whether that deletes it for good.
     confirm: Option<(Held, bool)>,
+    /// The first row of the list shown.
+    first: usize,
+    /// What the pointer pressed and may carry to a folder, and whether it
+    /// left the row it was on.
+    carried: Option<(Held, bool)>,
     /// Whether Shift is held, as the caller has it.
     pub shift: bool,
     /// The entry X cut (or C copied, with `copying`), for V.
@@ -620,6 +628,8 @@ impl<'a> Files<'a> {
             top: 0,
             grid: (50, 16),
             confirm: None,
+            first: 0,
+            carried: None,
             shift: false,
             cut: None,
             copying: false,
@@ -876,6 +886,7 @@ impl<'a> Files<'a> {
         self.dir = 0;
         self.archive_dir = ArchiveDir::Primary;
         self.selected = 0;
+        (self.first, self.carried) = (0, None);
         self.viewing = None;
         self.confirm = None;
         self.cut = None;
@@ -1146,7 +1157,7 @@ impl<'a> Files<'a> {
         for (slot, _) in volume.children_at(dir) {
             rows.push(slot);
         }
-        rows.sort(|slot| volume.at(slot).map(BrowserEntry::Primary), false);
+        rows.sort(|slot| volume.at(slot).map(BrowserEntry::Primary), false, dir);
         for entry in rows.as_slice().iter().filter_map(|&slot| volume.at(usize::from(slot))) {
             each(&entry);
         }
@@ -1263,7 +1274,110 @@ impl<'a> Files<'a> {
             }
             let last = self.listing().len.saturating_sub(1);
             self.selected = self.selected.saturating_add_signed(lines as isize).min(last);
+            self.follow();
         }
+    }
+
+    /// The first row of the list to show in a window of `rows`: the one it
+    /// was, unless what is chosen is not to be seen then.
+    fn first_row(&self, rows: usize, len: usize) -> usize {
+        let room = rows.saturating_sub(3).max(1);
+        self.first.clamp((self.selected + 1).saturating_sub(room), self.selected).min(len.saturating_sub(room))
+    }
+
+    fn follow(&mut self) {
+        self.first = self.first_row(self.grid.1, self.listing().len);
+    }
+
+    /// The entry in the window's row `row`.
+    fn at_row(&self, row: i32) -> Option<usize> {
+        let row = usize::try_from(row).ok()?.checked_sub(2).filter(|&row| row < self.grid.1.saturating_sub(3))?;
+        let len = self.listing().len;
+        Some(self.first_row(self.grid.1, len) + row).filter(|&at| at < len)
+    }
+
+    /// The pointer pressed the window's row `row` (ADR-0491): chooses the
+    /// entry there, and `twice` opens it, or on the path goes a folder up.
+    pub fn press_row(&mut self, row: i32, twice: bool) -> Event {
+        self.carried = None;
+        if self.asking() || self.working() || self.volume.is_none() {
+            return Event::None;
+        }
+        if row == 0 && twice {
+            return self.key(BACKSPACE, true, b"");
+        }
+        if self.viewing.is_some() {
+            return Event::None;
+        }
+        let Some(at) = self.at_row(row) else { return Event::None };
+        if twice && at == self.selected {
+            return self.key(ENTER, true, b"");
+        }
+        // A question was about what was chosen until now.
+        (self.confirm, self.waits) = (None, None);
+        self.first = self.first_row(self.grid.1, self.listing().len);
+        self.selected = at;
+        self.note = Note::None;
+        self.carried = self.selected_path().map(|path| (path, false));
+        Event::Changed
+    }
+
+    /// The folder in row `row` that what is carried can go to: of the path
+    /// the one above this.
+    fn target(&self, row: i32, carried: &Held) -> Option<Held> {
+        if self.archive_dir != ArchiveDir::Primary {
+            return None;
+        }
+        if row == 0 && self.dir != 0 {
+            let mut path = [0; PATH_BYTES];
+            return Some(Held::of(self.path(&mut path).rsplit_once('/').map_or("", |split| split.0)));
+        }
+        let entry = self.row(usize::from(*self.listing().as_slice().get(self.at_row(row)?)?))?;
+        let BrowserEntry::Primary(entry) = entry else { return None };
+        let mut path = [0; PATH_BYTES];
+        let path = self.volume.as_ref()?.path(&entry, &mut path)?;
+        (entry.is_dir() && path != carried.as_str()).then(|| Held::of(path))
+    }
+
+    /// The pointer moved to row `row` with what it pressed.
+    pub fn drag_row(&mut self, row: i32) -> Event {
+        let Some((path, left)) = self.carried else { return Event::None };
+        if !left && self.at_row(row) == Some(self.selected) {
+            return Event::None;
+        }
+        self.carried = Some((path, true));
+        self.last = self.target(row, &path);
+        self.note = if self.last.is_some() { Note::Above } else { Note::Carrying };
+        Event::Changed
+    }
+
+    /// The button went up in row `row`: what was carried goes to the folder
+    /// there, in one transaction.
+    pub fn let_go(&mut self, row: i32) -> Event {
+        let Some((path, true)) = self.carried.take() else { return Event::None };
+        self.note = Note::None;
+        let Some(folder) = self.target(row, &path) else { return Event::Changed };
+        if self.in_trash() {
+            return self.not_here();
+        }
+        let Some(to) = join(folder.as_str(), path.name()) else { return self.refused(Error::TooDeep) };
+        // Dropped where it is.
+        if to.as_str() == path.as_str() {
+            return Event::Changed;
+        }
+        if self.exists(to.as_str()) {
+            return self.refused(Error::AlreadyExists);
+        }
+        if let Err(error) = self.rename(path.as_str(), to.as_str()) {
+            return self.refused(error);
+        }
+        if self.cut.is_some_and(|cut| cut.as_str() == path.as_str()) {
+            self.cut = None;
+        }
+        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.follow();
+        self.note = Note::Moved;
+        Event::Committed
     }
 
     /// What was copied from the prompt since this was asked last, for the
@@ -1519,7 +1633,7 @@ impl<'a> Files<'a> {
             });
             if result.is_err() || refused { return Rows::new(); }
         }
-        rows.sort(|row| self.row(row), self.by_size);
+        rows.sort(|row| self.row(row), self.by_size, self.dir);
         rows
     }
 
@@ -1579,6 +1693,14 @@ impl<'a> Files<'a> {
     /// Enter opens a folder or reads a file; Backspace closes the file
     /// shown or goes up one folder; Escape closes the file.
     pub fn key(&mut self, usage: u16, down: bool, typed: &[u8]) -> Event {
+        let event = self.keyed(usage, down, typed);
+        if event != Event::None {
+            self.follow();
+        }
+        event
+    }
+
+    fn keyed(&mut self, usage: u16, down: bool, typed: &[u8]) -> Event {
         if !down || self.volume.is_none() {
             return Event::None;
         }
@@ -1944,8 +2066,8 @@ impl<'a> Files<'a> {
         if rows_shown.len == 0 {
             w.put(b"\r\n (empty)")?;
         }
-        // Keep the selection in view.
-        let first = self.selected.saturating_sub(room.saturating_sub(1));
+        // The selection stays in view.
+        let first = self.first_row(rows, rows_shown.len);
         for (index, &row) in rows_shown.as_slice().iter().enumerate().skip(first).take(room) {
             let Some(entry) = self.row(usize::from(row)) else { continue };
             w.put(b"\r\n")?;
@@ -2074,6 +2196,8 @@ impl<'a> Files<'a> {
                 None => return Some(()),
             },
             Note::Working => return Some(()),
+            Note::Carrying => (b" Moving ", self.carried.map(|carried| carried.0), b": drop it on a folder."),
+            Note::Above => (b" Let go to move it into /", self.last, b"."),
             Note::Properties => return Some(()),
             Note::Copied => (b" Copied ", self.cut, b": open a folder, press V."),
             Note::Pasted => (b" Copied.", None, kept),
@@ -2106,7 +2230,7 @@ impl<'a> Files<'a> {
         w.put(b";1H\x1b[2K\x1b[7m")?;
         let mut left = cols;
         // Where it is again, not only what.
-        let whole = self.note == Note::PutBack;
+        let whole = matches!(self.note, Note::PutBack | Note::Above);
         for part in [lead, held.as_ref().map_or(&b""[..], |h| if whole { h.as_str() } else { h.name() }.as_bytes()), tail] {
             left -= w.fit(part, left)?;
         }
@@ -2165,12 +2289,14 @@ impl Rows {
         &self.row[..self.len]
     }
 
-    /// Folders first, then files by name, or by size, largest first.
-    fn sort(&mut self, entry: impl Fn(usize) -> Option<BrowserEntry>, by_size: bool) {
-        self.row[..self.len].sort_unstable_by(|a, b| {
-            let (Some(a), Some(b)) = (entry(usize::from(*a)), entry(usize::from(*b))) else { return a.cmp(b) };
+    /// Folders first, then files by name, or by size, largest first. What a
+    /// search found below the folder `here` comes after what is in it.
+    fn sort(&mut self, entry: impl Fn(usize) -> Option<BrowserEntry>, by_size: bool, here: u16) {
+        let below = |entry: &BrowserEntry| matches!(entry, BrowserEntry::Primary(entry) if entry.parent() != here);
+        self.row[..self.len].sort_unstable_by(|at, other| {
+            let (Some(a), Some(b)) = (entry(usize::from(*at)), entry(usize::from(*other))) else { return at.cmp(other) };
             let size = if by_size { b.size().cmp(&a.size()) } else { core::cmp::Ordering::Equal };
-            b.is_dir().cmp(&a.is_dir()).then(size).then_with(|| a.name().cmp(b.name()))
+            below(&a).cmp(&below(&b)).then(b.is_dir().cmp(&a.is_dir())).then(size).then_with(|| a.name().cmp(b.name())).then(at.cmp(other))
         });
     }
 }
@@ -3120,6 +3246,97 @@ mod tests {
     }
 
     #[test]
+    fn the_pointer_chooses_opens_and_carries() {
+        let mut files = started();
+        let mut path = [0; PATH_BYTES];
+        // Rows: the path, the volume, then docs, notes and hello.txt.
+        assert_eq!(files.press_row(4, false), Event::Changed);
+        assert_eq!(files.selected_entry().unwrap().name(), "hello.txt");
+        assert_eq!(files.let_go(4), Event::None);
+        for row in [-1, 1, 5, 15, 99] {
+            assert_eq!(files.press_row(row, true), Event::None, "{row}");
+        }
+        assert_eq!(files.press_row(4, true), Event::Opened(19));
+        // A file that is shown is closed by the path's row.
+        assert_eq!(files.press_row(3, false), Event::None);
+        assert_eq!(files.press_row(0, true), Event::Changed);
+        // Carried over a file nothing happens, over a folder it goes there.
+        files.press_row(4, false);
+        assert_eq!(files.drag_row(4), Event::None);
+        assert_eq!(files.drag_row(1), Event::Changed);
+        assert_eq!(note_row(&files), " Moving hello.txt: drop it on a folder.");
+        assert_eq!((files.let_go(1), names(&files).len()), (Event::Changed, 3));
+        files.press_row(4, false);
+        files.drag_row(3);
+        assert_eq!(note_row(&files), " Let go to move it into /notes.");
+        assert_eq!(files.let_go(3), Event::Committed);
+        assert!(files.exists("notes/hello.txt") && !files.exists("hello.txt"));
+        // A folder not into itself, but into another; and up by the path.
+        files.press_row(2, false);
+        files.drag_row(3);
+        assert_eq!(files.let_go(3), Event::Committed);
+        assert_eq!(names(&files), ["notes/"]);
+        files.press_row(2, false);
+        assert_eq!(files.press_row(2, true), Event::Changed);
+        assert_eq!((files.path(&mut path), names(&files)), ("notes", vec!["docs/".into(), "hello.txt".into(), "today.txt".into()]));
+        files.press_row(2, false);
+        files.drag_row(3);
+        assert_eq!(note_row(&files), " Moving docs: drop it on a folder.");
+        files.drag_row(2);
+        assert_eq!((files.note(), files.let_go(2)), (Note::Carrying, Event::Changed));
+        files.press_row(3, false);
+        files.drag_row(0);
+        assert_eq!(note_row(&files), " Let go to move it into /.");
+        assert_eq!(files.let_go(0), Event::Committed);
+        assert!(files.exists("hello.txt"));
+        // Not over what is there, and nothing in the trash.
+        files.write_file("docs", b"x").unwrap();
+        files.press_row(2, false);
+        files.drag_row(0);
+        assert_eq!(files.let_go(0), Event::Failed(Error::AlreadyExists));
+        files.make_folder("a").unwrap();
+        files.trash("a").unwrap();
+        files.trash("hello.txt").unwrap();
+        files.key(KEY_T, true, b"t");
+        files.press_row(3, false);
+        files.drag_row(2);
+        assert_eq!((files.let_go(2), files.note()), (Event::Changed, Note::InTrash));
+        // While a name is typed the list is not touched.
+        files.press_row(0, true);
+        files.key(KEY_N, true, b"n");
+        assert_eq!(files.press_row(2, false), Event::None);
+    }
+
+    #[test]
+    fn a_long_list_stays_where_it_is_under_the_pointer() {
+        let mut files = started();
+        files.make_folder("many").unwrap();
+        for at in 0..40 {
+            files.write_file(&format!("many/{at:02}"), b"").unwrap();
+        }
+        files.go_to("many");
+        let top = |files: &Files<'_>| text(files).split("\r\n").nth(2).unwrap().trim_start_matches("\x1b[7m").trim_start_matches([' ', '>']).chars().take(2).collect::<String>();
+        files.scroll(20);
+        // 13 rows are shown: 08 to 20.
+        assert_eq!((files.selected, top(&files)), (20, "08".into()));
+        files.press_row(4, false);
+        assert_eq!((files.selected, top(&files)), (10, "08".into()));
+        files.key(UP, true, b"");
+        files.key(UP, true, b"");
+        assert_eq!(top(&files), "08");
+        files.key(UP, true, b"");
+        assert_eq!((files.selected, top(&files)), (7, "07".into()));
+        files.key(END, true, b"");
+        assert_eq!(top(&files), "27");
+        files.key(HOME, true, b"");
+        assert_eq!(top(&files), "00");
+        // A larger window shows more, not less than it could.
+        files.key(END, true, b"");
+        files.grid.1 = 60;
+        assert_eq!(files.first_row(60, 40), 0);
+    }
+
+    #[test]
     fn a_search_goes_through_the_folders_below() {
         let mut files = started();
         files.make_folder("docs/old").unwrap();
@@ -3131,6 +3348,10 @@ mod tests {
         // The trash is not looked through from outside it.
         assert_eq!(names(&files), ["today's.txt", "today.txt"]);
         assert!(text(&files).contains("docs/old/today's.txt") && text(&files).contains("notes/today.txt"));
+        // What is in the folder shown comes first.
+        files.write_file("yesterday and today", b"x").unwrap();
+        assert_eq!(names(&files), ["yesterday and today", "today's.txt", "today.txt"]);
+        files.remove("yesterday and today").unwrap();
         // Renamed where it is, not into the folder shown.
         files.key(F2, true, b"");
         files.key(0x04, true, b"2");

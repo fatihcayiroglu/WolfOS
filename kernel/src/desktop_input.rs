@@ -145,7 +145,7 @@ impl Router {
         self.buttons
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, wolfos_desktop))]
     pub fn captured(&self) -> Option<u32> {
         self.capture
     }

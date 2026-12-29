@@ -29,7 +29,7 @@ saw only the folder shown.
   each turn of the desktop, so everything else goes on; the last row counts
   them. Escape stops. A copy that is stopped or fails is removed again.
 - F3 finds names in the folder shown and all folders below it, shown with their
-  paths. The trash is searched only from inside.
+  paths after what is in the folder itself. The trash is searched only from inside.
 
 ## Evidence
 
