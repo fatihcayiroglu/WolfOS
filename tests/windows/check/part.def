@@ -1,0 +1,7 @@
+LIBRARY part
+EXPORTS
+    part_told
+    part_module
+    part_double @7
+    part_calls
+    part_sleep = kernel32.Sleep

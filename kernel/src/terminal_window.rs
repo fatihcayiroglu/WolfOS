@@ -2259,8 +2259,13 @@ pub mod desk {
         }
 
         /// A process ended: WolfTerminal says how, and the prompt returns
-        /// if it was the foreground.
-        pub fn process_ended(&mut self, info: &ProcInfo) -> Result<(), DeskError> {
+        /// if it was the foreground. The program that started it (`heard`)
+        /// says itself what came of one it uses, unless it broke.
+        pub fn process_ended(&mut self, info: &ProcInfo, heard: bool) -> Result<(), DeskError> {
+            if heard && info.exited() {
+                self.ended += 1;
+                return Ok(());
+            }
             let background = self.shell.foreground() != Some(info.pid);
             let reply = self.shell.ended(info);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
@@ -13506,7 +13511,7 @@ pub mod desk {
             press(&mut desk, DELETE, &mut b.screen);
             let ended = list.borrow()[0];
             assert!(matches!(ended.state, ProcState::Ended(_)));
-            desk.process_ended(&ended).unwrap();
+            desk.process_ended(&ended, false).unwrap();
             desk.after_processes(60, &mut b.screen).unwrap();
             assert!(rows(&desk).iter().any(|r| r == "[1] spin was killed"));
             assert_eq!(mon_row(&desk, 12), " Processes     0 live, 1 ended");
@@ -13530,7 +13535,7 @@ pub mod desk {
             // three seconds of ticks pass.
             let status = |desk: &Desk<'_>| String::from_utf8_lossy(&desk.status().row_text(1)).trim_end().to_string();
             let ended = list.borrow()[1];
-            desk.process_ended(&ended).unwrap();
+            desk.process_ended(&ended, false).unwrap();
             assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
             while desk.focused() != Some(TERMINAL_ID) {
                 alt_tab(&mut desk, &mut b.screen);
@@ -13544,8 +13549,12 @@ pub mod desk {
             assert_eq!(list.borrow().len(), 3);
             list.borrow_mut()[2].state = ProcState::Ended(super::super::desktop_shell::RunEnd::Exited(0));
             let ended = list.borrow()[2];
-            desk.process_ended(&ended).unwrap();
+            desk.process_ended(&ended, false).unwrap();
             assert_eq!(status(&desk), "  Notice  [3] spin exited with status 0");
+            // One that another program started and hears of is only counted.
+            let before = rows(&desk);
+            desk.process_ended(&ended, true).unwrap();
+            assert_eq!(rows(&desk), before);
             desk.after_processes(60 + NOTICE_TICKS - 1, &mut b.screen).unwrap();
             assert!(status(&desk).contains("Notice"));
             desk.after_processes(60 + NOTICE_TICKS, &mut b.screen).unwrap();
