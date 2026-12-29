@@ -12856,7 +12856,7 @@ pub mod desk {
 
         /// A desktop as the next one is made: with what this one left.
         fn settings_with(n: u8) -> String {
-            format!("layout=us\nspeed=1\nvault=010000010003{}{}\nautolock=0\n", "01".repeat(16), format!("{n:02x}").repeat(32))
+            format!("layout=tr-q\nspeed=1\nvault=010000010003{}{}\nautolock=0\n", "01".repeat(16), format!("{n:02x}").repeat(32))
         }
 
         #[test]
