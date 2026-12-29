@@ -2080,6 +2080,9 @@ pub fn leave() {
 /// Power off or restart. Comes back only if neither can be done.
 #[inline(never)]
 fn stop_machine(action: Action, power: Option<&acpi_walk::PowerPlan>) {
+    // A desktop without protected devices comes here without `halt`.
+    crate::tpm_desk::rest();
+    crate::last_log::ordered();
     match action {
         Action::Poweroff => {
             let reason = match power {

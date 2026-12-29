@@ -99,7 +99,7 @@ pub static PROGRAMS: [(&str, &str); 33] = [
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
     ("disktest", "writes files, reads them back and checks them (C)"),
-    ("calc", "a calculator: calc, or calc SUM to print the answer (Rust)"),
+    ("calc", "a calculator: calc, calc SUM, calc 5 km in mi, calc graph sin x (Rust)"),
     ("view", "shows a picture: view FILE.bmp (Rust)"),
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
     ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
