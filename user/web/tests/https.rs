@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -273,21 +274,60 @@ fn an_answer_changed_or_cut_on_the_way_is_never_taken_for_whole() {
     assert!(matches!(meddled(through(), false, ""), Err(Error::CutOff)));
     assert!(matches!(meddled(through(), true, "Content-Length: 10000\r\n"), Err(Error::CutOff)));
     assert_eq!(meddled(through(), false, "Content-Length: 5000\r\n").unwrap(), [b'x'; 5000]);
-    // One bit flipped anywhere behind the first bytes of the handshake.
+    // One bit flipped anywhere behind the first bytes of the handshake. How long
+    // a certificate is differs, so what is hit is not always the same.
     let mut refused = 0;
     for at in (0..5600usize).step_by(211) {
-        let flip: Meddle = Box::new(move |bytes, so_far| {
-            if let Some(byte) = at.checked_sub(so_far).and_then(|at| bytes.get_mut(at)) {
-                *byte ^= 0x10;
-            }
-            usize::MAX
-        });
+        let (flip, was_version) = flipped(move |pos, _| pos == at);
         match meddled(flip, true, "") {
             Err(_) => refused += 1,
+            // Nothing depends on that one, as below.
+            Ok(whole) if was_version.load(SeqCst) => {
+                assert_eq!(whole, [b'x'; 5000]);
+                refused += 1;
+            }
             Ok(whole) => panic!("bit at {at} changed unnoticed: {} bytes", whole.len()),
         }
     }
     assert_eq!(refused, 27);
+}
+
+/// Flips a bit of every byte that `which` picks, by its place in all and in its
+/// record. Says whether one was the second of a record's `legacy_record_version`.
+fn flipped(which: impl Fn(usize, usize) -> bool + Send + 'static) -> (Meddle, Arc<AtomicBool>) {
+    let was_version = Arc::new(AtomicBool::new(false));
+    let (said, mut record, mut length) = (was_version.clone(), 0, 0);
+    let flip = move |bytes: &mut [u8], so_far: usize| {
+        for (pos, byte) in (so_far..).zip(bytes) {
+            if pos >= 5 && pos == record + 5 + length {
+                (record, length) = (pos, 0);
+            }
+            let inside = pos - record;
+            if matches!(inside, 3 | 4) {
+                length = length << 8 | usize::from(*byte);
+            }
+            if which(pos, inside) {
+                *byte ^= 0x10;
+                said.fetch_or(inside == 2, SeqCst);
+            }
+        }
+        usize::MAX
+    };
+    (Box::new(flip), was_version)
+}
+
+/// TLS 1.3 has a version in every record that "MUST be ignored for all purposes"
+/// (RFC 8446, 5.1). Changing it changes nothing: neither what is read nor what
+/// is accepted. Its first byte still has to be right for rustls.
+#[test]
+fn the_version_that_means_nothing_changes_nothing() {
+    let (flip, was_version) = flipped(|_, inside| inside == 2);
+    assert_eq!(meddled(flip, true, "").unwrap(), [b'x'; 5000]);
+    assert!(was_version.load(SeqCst));
+    for other in [0, 1, 4, 5] {
+        let (flip, _) = flipped(move |_, inside| inside == other);
+        assert!(meddled(flip, true, "").is_err(), "{other}");
+    }
 }
 
 /// What the client makes of `answer` over an open connection.
