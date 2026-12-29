@@ -89,16 +89,16 @@ def bus_master(guest):
         for device in bus["devices"]:
             if device["class_info"]["class"] == 0x0300:
                 slot = device["slot"]
-                # Configuration mechanism 1, as the guest's own reads.
+                # Configuration mechanism 1, as the guest's own reads. It may be
+                # between two halves of one, asking after its other devices: it
+                # stands still meanwhile, and finds the address it wrote.
                 ask = lambda line: guest.qmp.run("human-monitor-command", **{"command-line": line})
-                # The guest looks for new devices through the same two ports:
-                # it stands still meanwhile, and finds its address as it was.
                 guest.qmp.run("stop")
                 try:
-                    was = int(ask("i /4 0xcf8").split("=")[1], 16)
+                    own = int(ask("i /4 0xcf8").split("=")[1], 16)
                     ask(f"o /4 0xcf8 {0x80000000 | slot << 11 | 4:#x}")
                     command = int(ask("i /2 0xcfc").split("=")[1], 16)
-                    ask(f"o /4 0xcf8 {was:#x}")
+                    ask(f"o /4 0xcf8 {own:#x}")
                 finally:
                     guest.qmp.run("cont")
                 return command

@@ -197,7 +197,7 @@ impl FrameState {
 
     /// Bit index of a managed frame, or `None` if `addr` is unaligned
     /// or outside every managed region.
-    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
+    #[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
     fn frame_index(&self, addr: u64) -> Option<usize> {
         if addr % PAGE_SIZE as u64 != 0 { return None; }
         self.regions[..self.count].iter().find_map(|r| {
@@ -205,6 +205,21 @@ impl FrameState {
             let page = offset / PAGE_SIZE as u64;
             (page < r.pages as u64).then(|| r.first_bit + page as usize)
         })
+    }
+
+    /// Whether a managed frame is in use, the allocator's own included.
+    #[cfg(any(test, protected_desktop))]
+    fn in_use(&self, addr: u64) -> Option<bool> {
+        self.frame_index(addr).map(|index| self.is_used(index))
+    }
+
+    /// Hand out this very frame, if it is free.
+    #[cfg(any(test, protected_desktop))]
+    fn take(&mut self, addr: u64) -> bool {
+        let Some(index) = self.frame_index(addr).filter(|&index| !self.is_used(index)) else { return false };
+        self.mark(index, true);
+        self.used += 1;
+        true
     }
 
     /// ADR-0169: the object at `virtual_address` is the frame at
@@ -363,6 +378,18 @@ pub fn allocate_run(count: usize) -> Option<u64> {
 #[cfg(any(test, wolfos_desktop, feature = "smoke-exit"))]
 pub fn free_frame(addr: u64) -> Result<(), FreeError> {
     FRAMES.with(|state| state.free(addr))
+}
+
+/// Whether the frame at `addr` is in use; None if it is not the allocator's.
+#[cfg(protected_desktop)]
+pub fn in_use(addr: u64) -> Option<bool> {
+    FRAMES.with(|state| state.in_use(addr))
+}
+
+/// Hand out the frame at `addr`. False if it is in use or not the allocator's.
+#[cfg(protected_desktop)]
+pub fn take(addr: u64) -> bool {
+    FRAMES.with(|state| state.take(addr))
 }
 
 /// The allocator as the authority on which frame backs an IOMMU table

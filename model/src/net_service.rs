@@ -172,6 +172,8 @@ pub trait Backend {
     fn close(&mut self, connection: usize);
     /// Forget the connection and send nothing more of it.
     fn reset(&mut self, connection: usize);
+    /// Whether `poll` has to be called at each tick.
+    fn polled(&self) -> bool { false }
     /// End everything, as before the machine stops.
     fn stop(&mut self) {}
 }

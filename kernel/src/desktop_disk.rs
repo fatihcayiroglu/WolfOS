@@ -221,8 +221,9 @@ pub(crate) fn lend(drive: &'static mut dyn Drive) -> &'static mut dyn Disk {
     }
 }
 
-/// Give the disk what waits for it, for a tick at most.
-pub(crate) fn carry_on() {
+/// Give the disk what waits for it, for a tick at most. Whether it was at work
+/// to the end, and there is more.
+pub(crate) fn carry_on() -> bool {
     // SAFETY: boot CPU only, as in `state`.
     unsafe { (*(&raw mut STATE.held)).next() };
     let until = user_app::ticks() + 1;
@@ -240,10 +241,17 @@ pub(crate) fn carry_on() {
             core::hint::spin_loop();
         }
         // Since the disk last did something.
-        if looks == 0 { 0 } else { cycles() - last }
+        if looks == 0 { (0, queue.busy()) } else { (cycles() - last, false) }
     });
+    let (waited, more) = waited.unwrap_or((0, false));
     // SAFETY: as above.
-    unsafe { STATE.idle = rest.max(cycles() + REST * waited.unwrap_or(0)) };
+    unsafe { STATE.idle = rest.max(cycles() + REST * waited) };
+    more
+}
+
+/// Whether the disk is at work, or something waits for it.
+pub(crate) fn busy() -> bool {
+    state(|queue, _| queue.busy()) == Some(true)
 }
 
 /// Whether the disk has kept a change, or failed, or done something somebody
@@ -277,6 +285,20 @@ pub(crate) fn settle() {
             "WOLFOS_DISK_QUEUE writes={} flushes={} promised={} deepest={} reads={} at_once={} held_ms={longest} held_total_ms={total}\n",
             counts.writes, counts.flushes, counts.promised, counts.deepest, counts.reads, counts.at_once
         ));
+    }
+}
+
+/// Use the disk no more, for `why`: what is on it may not be what the volume
+/// in memory was read from.
+#[cfg(protected_desktop)]
+pub(crate) fn give_up(why: &'static str) {
+    // SAFETY: boot CPU only, as in `state`.
+    let state = unsafe { &mut *(&raw mut STATE) };
+    state.queue.give_up(why);
+    if !state.said {
+        state.said = true;
+        serial::write_fmt(format_args!("WOLFOS_DISK_FAILED reason={why}\n"));
+        crate::device_watch::note(wolfos_model::usb_ledger::What::Disk, why);
     }
 }
 

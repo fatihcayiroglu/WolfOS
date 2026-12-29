@@ -178,6 +178,31 @@ impl Adapters {
         found
     }
 
+    /// Whether each screen in use has an adapter that can be set again.
+    #[cfg(protected_desktop)]
+    pub fn returns(&self) -> bool {
+        self.cards[0].is_some()
+    }
+
+    /// Have each adapter show again what it did before a reset.
+    #[cfg(protected_desktop)]
+    pub fn wake(&mut self) -> bool {
+        self.cards.iter_mut().flatten().fold(true, |back, card| {
+            let size = card.size();
+            card.set(size) && back
+        })
+    }
+
+    /// Have the adapters send their screens a picture, or none: a screen that
+    /// gets none goes to sleep. One that can't be told so is only black.
+    pub fn light(&mut self, on: bool) {
+        for card in self.cards.iter().flatten() {
+            if let Card::Bochs(card) = card && card.size.is_some() {
+                card.registers.unblank(on);
+            }
+        }
+    }
+
     /// Where a screen's pixels are, if it shows any.
     pub fn frame(&self, screen: usize) -> Option<Frame> {
         match &self.cards[screen] {
@@ -257,6 +282,11 @@ impl Adapters {
             self.tell(screen);
         }
         kept
+    }
+
+    /// Whether something painted waits for the screen's next refresh.
+    pub fn waits(&self, screen: usize) -> bool {
+        matches!(&self.cards[screen], Some(Card::Ati(card)) if card.waits())
     }
 
     /// Keep what `report` tells of a screen up to date.

@@ -982,6 +982,12 @@ impl<S: Store, R: Store> Connection<S, R> {
         self.time_wait_until = now_ms + self.timing.time_wait_ms;
     }
 
+    /// Whether `output` has, or will have soon even if nothing comes in.
+    #[cfg(any(test, net_stack))]
+    pub fn waits(&self, now_ms: u64) -> bool {
+        self.retransmit_at.is_some() || self.wants_output(now_ms)
+    }
+
     /// Whether `output` has anything to send at `now_ms`.
     pub fn wants_output(&self, now_ms: u64) -> bool {
         self.ack_pending

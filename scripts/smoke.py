@@ -21,7 +21,7 @@ MARKERS = (
     "WOLFOS_GDT_OK",
     "WOLFOS_IDT_OK",
     "WOLFOS_BSP_IST_GUARD guarded=1 first_refusal=none ist_kib=20 guard_kib=4 hhdm_alias=unguarded",
-    "WOLFOS_BSP_STACK_GUARD guarded=1 first_refusal=none stack_kib=128 guard_kib=4 hhdm_alias=unguarded",
+    "WOLFOS_BSP_STACK_GUARD guarded=1 first_refusal=none stack_kib=256 guard_kib=4 hhdm_alias=unguarded",
     "WOLFOS_EXCEPTION_BP vector=3",
     "WOLFOS_BREAKPOINT_RETURN_OK",
     "WOLFOS_MEMMAP_OK",

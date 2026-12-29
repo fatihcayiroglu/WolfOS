@@ -11,6 +11,7 @@ use core::cell::RefCell;
 use core::mem::MaybeUninit;
 
 use wolfos_model::comfort::{Edges, Filter, Ink};
+use wolfos_model::power_policy::Light;
 use wolfos_model::display_viewport::Area as PixelArea;
 use wolfos_model::lens::{self, Glass, without};
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
@@ -25,7 +26,7 @@ use crate::desktop_screens::{Adapters, Frame};
 use crate::serial;
 use crate::wolfgpu_ati::Slid;
 use crate::terminal_window::desk::{self, Desk, ScreenView};
-use crate::user_app;
+use crate::user_app::{self, cycles};
 
 /// A tile's pixels, and its width where the screen is wider: cache-sized
 /// strips, so that a long change is painted a few rows of text at a time.
@@ -67,10 +68,6 @@ static mut PAINTED: (u64, u64) = (0, 0);
 /// The clock's ticks and the cycles when the desktop began to be shown.
 static mut BEGAN: (u64, u64) = (0, 0);
 
-fn cycles() -> u64 {
-    // SAFETY: every x86-64 CPU has it.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
 
 /// The changes shown, and the microseconds that took: by the clock's ticks,
 /// as many cycles as there were to each.
@@ -109,6 +106,8 @@ pub struct Shown<'a> {
     outputs: [Option<Output>; SCREENS],
     /// Whose pixels were lost, and have to be painted again.
     broken: [bool; SCREENS],
+    /// Dimmed and dark screens save power (ADR-0487).
+    light: Light,
     /// The canvas the screens share.
     canvas: (u32, u32),
     /// The arrow's tip, in desktop units.
@@ -186,6 +185,7 @@ impl<'a> Shown<'a> {
             adapters,
             outputs: [None; SCREENS],
             broken: [false; SCREENS],
+            light: Light::On,
             canvas: (0, 0),
             pointer: (0, 0),
             size: 100,
@@ -206,12 +206,57 @@ impl<'a> Shown<'a> {
     }
 
     /// Show what was painted, on each screen that has it wait for a refresh.
-    pub fn present(&mut self, desk: &Desk<'_>) {
+    /// Whether something still waits for a refresh.
+    pub fn present(&mut self, desk: &Desk<'_>) -> bool {
+        let mut waits = false;
         for n in 0..SCREENS {
             if core::mem::take(&mut self.broken[n]) | !self.adapters.borrow_mut().present(n, user_app::ticks()) {
                 self.paint_again(desk, n);
             }
+            waits |= self.adapters.borrow().waits(n);
         }
+        waits
+    }
+
+    /// Light the screens, dim them, or have them dark: then nothing is
+    /// painted, and an adapter that can sends no picture.
+    #[inline(never)]
+    pub fn set_light(&mut self, desk: &Desk<'_>, light: Light) {
+        if light == self.light {
+            return;
+        }
+        self.light = light;
+        self.adapters.borrow_mut().light(light != Light::Dark);
+        for n in 0..SCREENS {
+            if light != Light::Dark {
+                self.paint_again(desk, n);
+            } else if self.outputs[n].is_some() && let Some(frame) = { let frame = self.adapters.borrow().frame(n); frame } {
+                frame.clear();
+                self.adapters.borrow_mut().touch(n, PixelArea { x: 0, y: 0, width: frame.width, height: frame.height }, user_app::ticks());
+            }
+        }
+        self.present(desk);
+    }
+
+    /// Whether the screens can be had to show something again after a sleep.
+    #[cfg(protected_desktop)]
+    pub fn returns(&self) -> bool {
+        self.adapters.borrow().returns()
+    }
+
+    /// The machine slept: the adapters forgot what they showed. False if one
+    /// does not show it again.
+    #[cfg(protected_desktop)]
+    #[inline(never)]
+    pub fn wake(&mut self, desk: &Desk<'_>) -> bool {
+        self.light = Light::On;
+        let back = self.adapters.borrow_mut().wake();
+        for n in 0..SCREENS {
+            self.paint_again(desk, n);
+        }
+        self.move_arrow(desk);
+        self.present(desk);
+        back
     }
 
     /// Paint all of a screen, whose pixels were lost.
@@ -284,7 +329,7 @@ impl<'a> Shown<'a> {
             (hundredths % 100 == 0).then_some((hundredths / 100) as i32)
         };
         let (dx, dy) = (whole(by.0)?, whole(by.1)?);
-        if turn != Turn::None || inset != (0, 0) || output.glass.is_some() {
+        if turn != Turn::None || inset != (0, 0) || output.glass.is_some() || self.light == Light::Dark {
             return None;
         }
         let (width, height) = (output.frame.width as i32, output.frame.height as i32);
@@ -324,6 +369,9 @@ impl<'a> Shown<'a> {
 
     /// Paint pixels of a screen, but for those its glass covers.
     fn paint_plain(&mut self, desk: &Desk<'_>, n: usize, output: &Output, area: PixelArea) {
+        if self.light == Light::Dark {
+            return;
+        }
         let map = output.map();
         let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
         for area in without(area, output.glass.map(|glass| glass.area)) {
@@ -340,6 +388,7 @@ impl<'a> Shown<'a> {
                     self.arrows[n].draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
                 }
                 self.filter.apply(pixels);
+                shade(pixels, self.light);
                 output.frame.copy(pixels, tile, output.on);
             });
             self.touched(n, output, area);
@@ -349,7 +398,7 @@ impl<'a> Shown<'a> {
     /// Paint pixels of a screen's glass, counted from its corner.
     #[inline(never)]
     fn paint_glass(&mut self, desk: &Desk<'_>, n: usize, output: &Output, area: PixelArea) {
-        let Some(glass) = output.glass else { return };
+        let Some(glass) = output.glass.filter(|_| self.light != Light::Dark) else { return };
         let map = glass_map(&glass);
         let tip = self.arrow.then(|| (map.x(self.pointer.0 as i32), map.y(self.pointer.1 as i32)));
         let (rim, colour) = (lens::rim(output.on.view.percent()), desk.rim_colour());
@@ -374,6 +423,7 @@ impl<'a> Shown<'a> {
                 }
             }
             self.filter.apply(pixels);
+            shade(pixels, self.light);
             output.frame.copy(pixels, PixelArea { x: glass.area.x + tile.x, y: glass.area.y + tile.y, ..tile }, output.on);
         });
         self.touched(n, output, PixelArea { x: glass.area.x + area.x, y: glass.area.y + area.y, ..area });
@@ -586,6 +636,15 @@ impl core::fmt::Display for Stands {
             write!(f, " inset={}x{}", self.2.0, self.2.1)?;
         }
         Ok(())
+    }
+}
+
+/// A dimmed screen shows a quarter of the light.
+fn shade(pixels: &mut [u32], light: Light) {
+    if light == Light::Dim {
+        for pixel in pixels {
+            *pixel = *pixel >> 2 & 0x3f3f3f;
+        }
     }
 }
 

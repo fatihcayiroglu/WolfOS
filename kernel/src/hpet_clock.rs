@@ -145,6 +145,10 @@ mod mmio {
 
     static mut PERIOD_FS: u32 = 0;
     static mut PUBLISHED: bool = false;
+    /// What the counter had reached before the machine last slept, which set
+    /// it back to zero and halted it.
+    #[cfg(protected_desktop)]
+    static BEFORE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
     /// Maps the HPET page, validates the device and publishes a clock.
     ///
@@ -291,7 +295,23 @@ mod mmio {
         unsafe {
             if !PUBLISHED { return None; }
         }
-        Some(read_counter(VirtAddr::new(HPET_VIRTUAL_ADDRESS)))
+        let counted = read_counter(VirtAddr::new(HPET_VIRTUAL_ADDRESS));
+        #[cfg(protected_desktop)]
+        let counted = counted.wrapping_add(BEFORE.load(core::sync::atomic::Ordering::Relaxed));
+        Some(counted)
+    }
+
+    /// Let the counter go on from `counted`, what `counter` said before a
+    /// sleep, if that halted it or another start had it: the clock never goes
+    /// back. Boot CPU only.
+    #[cfg(protected_desktop)]
+    pub fn go_on(counted: u64, another_start: bool) {
+        let target = VirtAddr::new(HPET_VIRTUAL_ADDRESS);
+        let config = read_config(target);
+        if another_start || config & CONF_ENABLE_CNF == 0 {
+            BEFORE.store(counted.wrapping_sub(read_counter(target)), core::sync::atomic::Ordering::Relaxed);
+            write_config(target, config | CONF_ENABLE_CNF);
+        }
     }
 
     /// Device-reported counter period in femtoseconds.
@@ -306,6 +326,8 @@ mod mmio {
 
 #[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]
 pub use mmio::{counter, init, period_fs};
+#[cfg(protected_desktop)]
+pub use mmio::go_on;
 
 /// Milliseconds since the counter started, from the validated device clock.
 #[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", net_session, net_stack))]

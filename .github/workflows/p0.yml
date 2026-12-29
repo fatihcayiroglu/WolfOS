@@ -467,14 +467,22 @@ jobs:
         run: make desktop-devices-smoke
       - name: USB keyboards, mice, tablets, hubs and a stick on the desktop behind VT-d, plugged in and pulled out while in use
         run: make desktop-usb-smoke
-      - name: A USB touchpad's taps, drags, scrolling, pinches and three-finger swipes on the desktop; one that refuses stays a mouse
+      - name: A USB touchpad's taps, drags, scrolling, pinches and three-finger swipes on the desktop; one that refuses stays a mouse; a touch screen
         run: make desktop-touchpad-smoke
+      - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
+        run: make desktop-camera-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten
         run: make desktop-bluetooth-smoke
       - name: A USB speaker and a headset with a microphone on the desktop take over what sounds and give it back, sample for sample
         run: make desktop-usb-sound-smoke
       - name: Battery, charger, lid, temperature and fan from a laptop's ACPI table on the desktop, and the power button (QEMU, no real battery)
         run: make desktop-sensors-smoke
+      - name: The desktop sleeps in S3 and goes on with its programs, devices and 1, 2, 4, 8 and 16 CPUs; a changed disk is left alone (QEMU)
+        run: make desktop-sleep-smoke
+      - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)
+        run: make desktop-hibernate-smoke
+      - name: The first CPU sleeps past the clock's ticks without losing any, and while a program runs on another (QEMU)
+        run: make desktop-idle-smoke
       - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
         run: make desktop-smp-smoke
       - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot

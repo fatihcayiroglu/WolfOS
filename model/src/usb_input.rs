@@ -114,6 +114,11 @@ impl Repeat {
         }
     }
 
+    /// Whether a key is held that repeats.
+    pub fn running(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// The key to press again now. One step at a time: a desktop that was
     /// busy for long does not type a burst.
     pub fn due(&mut self, now: u64) -> Option<u16> {
@@ -213,7 +218,10 @@ mod tests {
     fn the_last_key_pressed_repeats_until_it_is_let_go() {
         let mut repeat = Repeat::new();
         assert_eq!(repeat.due(10_000), None);
+        repeat.key(0xe1, true, 900);
+        assert!(!repeat.running());
         repeat.key(4, true, 1000);
+        assert!(repeat.running());
         assert_eq!((repeat.due(1499), repeat.due(1500), repeat.due(1539), repeat.due(1540)), (None, Some(4), None, Some(4)));
         // Shift does not take over; another key does.
         repeat.key(0xe1, true, 1550);
@@ -225,6 +233,7 @@ mod tests {
         assert_eq!(repeat.due(2140), Some(5));
         repeat.key(5, false, 2150);
         assert_eq!(repeat.due(9999), None);
+        assert!(!repeat.running());
     }
 
     #[test]

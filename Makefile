@@ -469,7 +469,7 @@ ps2-graphics-edit-smoke:
 desktop-session-smoke:
 	$(MAKE) iso FLAVOR=normal
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_kernel_stack_frames.py
-	# The desktop runs on the 128 KiB boot stack (ADR-0145, ADR-0333).
+	# The desktop runs on the 256 KiB boot stack (ADR-0145, ADR-0333).
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_kernel_empty_data.py
 	python3 scripts/kernel_empty_data.py $(OUT)/wolfos-kernel-normal
@@ -548,6 +548,13 @@ desktop-touchpad-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_touchpad_smoke.py
 	python3 scripts/qemu_desktop_touchpad_smoke.py $(OUT)/wolfos-normal.iso
 
+# A USB camera's pictures and microphone on the desktop (ADR-0486).
+.PHONY: desktop-camera-smoke
+desktop-camera-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_camera_smoke.py
+	python3 scripts/qemu_desktop_camera_smoke.py $(OUT)/wolfos-normal.iso
+
 # A Bluetooth keyboard and mouse paired on the desktop (ADR-0484).
 .PHONY: desktop-bluetooth-smoke
 desktop-bluetooth-smoke:
@@ -562,6 +569,25 @@ desktop-sensors-smoke:
 	$(MAKE) iso FLAVOR=normal
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_sensors_smoke.py
 	python3 scripts/qemu_desktop_sensors_smoke.py $(OUT)/wolfos-normal.iso
+
+.PHONY: desktop-sleep-smoke
+desktop-sleep-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_sleep_smoke.py
+	python3 scripts/qemu_desktop_sleep_smoke.py $(OUT)/wolfos-normal.iso
+
+# Hibernation from and to a disk WolfOS is installed on (ADR-0509).
+.PHONY: desktop-hibernate-smoke
+desktop-hibernate-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_hibernate_smoke.py
+	python3 scripts/qemu_desktop_hibernate_smoke.py $(OUT)/wolfos-normal.iso
+
+.PHONY: desktop-idle-smoke
+desktop-idle-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_idle_smoke.py
+	python3 scripts/qemu_desktop_idle_smoke.py $(OUT)/wolfos-normal.iso
 
 .PHONY: desktop-usb-smoke
 desktop-usb-smoke:

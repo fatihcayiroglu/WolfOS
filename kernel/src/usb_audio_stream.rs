@@ -222,7 +222,7 @@ impl Engine {
     }
 
     /// The highest endpoint in use without those of `drop`.
-    fn last(&self, drop: u32) -> u8 {
+    pub(crate) fn last(&self, drop: u32) -> u8 {
         self.lanes.iter().flatten().map(|lane| lane.dci).filter(|dci| drop >> dci & 1 == 0).max().unwrap_or(device::EP0_DCI)
     }
 

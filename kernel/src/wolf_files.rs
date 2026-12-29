@@ -140,6 +140,25 @@ impl gpt::BlockDevice for Whole<'_, '_> {
     }
 }
 
+/// What `Files::spare` lends.
+#[cfg(any(test, protected_desktop))]
+pub struct Spare<'f, 'a> {
+    pub disk: &'f mut (dyn Disk + 'a),
+    pub free: Free<'f>,
+}
+#[cfg(any(test, protected_desktop))]
+pub struct Free<'f> {
+    volume: &'f Volume,
+    before: Option<&'f Volume>,
+}
+#[cfg(any(test, protected_desktop))]
+impl Free<'_> {
+    /// The first run of free blocks at or after `from`.
+    pub fn next(&self, from: u64) -> Option<(u64, u64)> {
+        self.volume.next_free(self.before, from)
+    }
+}
+
 /// Given the sector of a WolfStart that lists its keys, a kernel's version
 /// and digest, its size, and the signature that came with it.
 pub type Accepts = fn(&[u8], &Manifest, u64, &[u8; system_disk::SIGNATURE]) -> bool;
@@ -720,6 +739,62 @@ impl<'a> Files<'a> {
     /// Whether the volume is on a persistent disk.
     pub fn on_disk(&self) -> bool {
         matches!(self.disk, Store::Disk(_) | Store::System(..))
+    }
+
+    /// The volume's two superblocks as they are on the disk now, by which it
+    /// can be told whether anyone else wrote to it. None in RAM, or if they
+    /// can't be read.
+    #[cfg(any(test, protected_desktop))]
+    #[inline(never)]
+    pub fn disk_mark(&mut self) -> Option<[u8; 2 * BLOCK]> {
+        if !self.on_disk() {
+            return None;
+        }
+        let mut mark = [0; 2 * BLOCK];
+        // From the disk itself.
+        self.disk.settle().ok()?;
+        for (slot, block) in mark.chunks_exact_mut(BLOCK).enumerate() {
+            self.disk.read(slot as u64, block).ok()?;
+        }
+        Some(mark)
+    }
+
+    /// Whether WolfOS was started from this disk, which has the identifier
+    /// `started`, by a WolfStart that does not ask who signed a kernel.
+    #[cfg(any(test, protected_desktop))]
+    #[inline(never)]
+    pub fn starts_unsigned_from(&mut self, started: Option<[u8; 16]>) -> Result<(), &'static str> {
+        const NOT: &str = "wolfos_did_not_start_from_this_disk";
+        let Store::System(disk, _) = &mut self.disk else { return Err(NOT) };
+        let slot = self.medium.as_ref().and_then(|medium| medium.slot).ok_or(NOT)?;
+        let mut block = [0; BLOCK];
+        // Its table's header; the identifier stands at 56.
+        disk.read(1, &mut block).map_err(|_| "disk_not_read")?;
+        let state = system_disk::state(&mut Whole(*disk)).map_err(|_| "disk_not_read")?;
+        if started.is_none_or(|id| block[56..72] != id) || state.active != slot {
+            return Err(NOT);
+        }
+        match system_disk::asks_who_signed(&mut Whole(*disk), &state) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err("only_signed_kernels_start_here"),
+            Err(_) => Err("disk_not_read"),
+        }
+    }
+
+    /// The volume's disk and the blocks of it that neither its files nor the
+    /// state before the last change use. None of the volume's functions may be
+    /// used before what was written there is of no more use.
+    #[cfg(any(test, protected_desktop))]
+    #[inline(never)]
+    pub fn spare(&mut self) -> Result<Spare<'_, 'a>, &'static str> {
+        let volume = self.volume.as_ref().filter(|_| !matches!(self.disk, Store::Ram(_))).ok_or("no_volume_on_a_disk")?;
+        let before = match Volume::mount_previous_into(&mut self.next, &mut self.disk, &mut self.scratch) {
+            Ok(()) => self.next.as_ref(),
+            // There is none, or nobody can use it.
+            Err(Error::Io) => return Err("disk_not_read"),
+            Err(_) => None,
+        };
+        Ok(Spare { disk: &mut self.disk, free: Free { volume, before } })
     }
 
     /// Use the WolfFS volume on `disk` from now on, in place of the RAM
@@ -4163,6 +4238,57 @@ mod tests {
     /// Installed, the disk holds the volume in its data partition; the
     /// kernels beside it change without touching the person's files.
     #[test]
+    fn a_volume_s_mark_changes_with_every_save_and_with_nothing_else() {
+        let mut files = started();
+        assert_eq!(files.disk_mark(), None);
+        assert!(files.format_disk(platter(4096)).is_ok());
+        let mark = files.disk_mark();
+        assert!(mark.is_some() && files.disk_mark() == mark);
+        assert!(files.make_folder("a").is_ok());
+        assert!(files.disk_mark().is_some() && files.disk_mark() != mark);
+    }
+
+    /// What hibernation writes into (ADR-0509) belongs to neither this state
+    /// of the volume nor to the one before, and all else does.
+    #[test]
+    fn what_the_volume_can_spare_holds_nothing_of_it() {
+        assert!(matches!(started().spare(), Err("no_volume_on_a_disk")));
+        let disk = platter(4096);
+        let raw: *mut Platter = disk;
+        let mut files = started();
+        assert!(files.format_disk(disk).is_ok());
+        files.make_folder("a").unwrap();
+        for n in 0..6u8 {
+            files.write_file(["a/0", "a/1", "a/2", "a/3", "a/4", "a/5"][usize::from(n)], &[n; 3000]).unwrap();
+        }
+        files.remove("a/1").unwrap();
+        files.write_file("a/3", b"short").unwrap();
+        let Ok(Spare { disk, free }) = files.spare() else { panic!("the volume is on a disk") };
+        let (mut from, mut spared, mut runs) = (0, 0, 0);
+        while let Some((first, count)) = free.next(from) {
+            assert!(count != 0 && first >= from && first + count <= 4096);
+            for block in first..first + count {
+                disk.write(block, &[0xa5; BLOCK]).unwrap();
+            }
+            (from, spared, runs) = (first + count, spared + count, runs + 1);
+        }
+        assert!(runs > 1 && spared > 3900 && spared < 4096);
+        let mark = files.disk_mark();
+        // SAFETY: the test owns the leaked platter; `files` is done with it.
+        let mut again = started();
+        again.use_disk(unsafe { &mut *raw }).ok().unwrap();
+        assert!(mark.is_some() && again.disk_mark() == mark);
+        assert!(again.check(&mut |_, _| ()).is_ok());
+        let mut out = [0; 4096];
+        assert_eq!(again.read_file("a/3", &mut out), Ok(5));
+        assert_eq!((again.read_file("a/5", &mut out), out[2999]), (Ok(3000), 5));
+        // The state before the last change can still be mounted: its first
+        // directory block was not written over.
+        let before = Volume::mount_previous_into(&mut again.next, &mut again.disk, &mut again.scratch);
+        assert!(before.is_ok() && again.next.as_ref().is_some_and(|volume| volume.verify(&mut again.disk, &mut again.scratch, |_, _| panic!("a file was written over")).is_ok()));
+    }
+
+    #[test]
     fn an_installed_disk_keeps_files_across_an_update_and_a_rollback() {
         let mut stages = vec![0u8; 2000];
         stages[510..512].copy_from_slice(&[0x55, 0xaa]);
@@ -4211,6 +4337,14 @@ mod tests {
         files.use_disk(again()).ok().unwrap();
         assert_eq!(files.read_file("keep.txt", &mut out), Ok(4));
         assert_eq!(files.update_system(), Err(SystemError::FromDisk));
+        // It may hold a hibernated machine: who says it was started from it is
+        // believed only with its identifier.
+        let mut table = [0; BLOCK];
+        again().read(1, &mut table).unwrap();
+        let id: [u8; 16] = table[56..72].try_into().unwrap();
+        const NOT: Result<(), &str> = Err("wolfos_did_not_start_from_this_disk");
+        assert_eq!(files.starts_unsigned_from(Some(id)), Ok(()));
+        assert_eq!((files.starts_unsigned_from(None), files.starts_unsigned_from(Some([1; 16])), started().starts_unsigned_from(Some(id))), (NOT, NOT, NOT));
         // From a newer medium.
         let mut files = started();
         files.set_medium(medium(b"\x7fELF two", None));
@@ -4251,7 +4385,10 @@ mod tests {
         assert_eq!(with(keyed(b"\x7fELF three", 7, 1)).update_system().unwrap().active, Slot::A);
         assert_eq!(with(medium(b"", Some(Slot::A))).confirm_start(), Ok(true));
         assert!(with(keyed(b"\x7fELF three", 7, 1)).trust_medium().is_ok());
-        // From now on the disk refuses what that key did not sign.
+        // From now on the disk refuses what that key did not sign, and so a
+        // hibernated machine, which nobody signs.
+        assert_eq!(with(medium(b"", Some(Slot::A))).starts_unsigned_from(Some(id)), Err("only_signed_kernels_start_here"));
+        assert_eq!(with(medium(b"", Some(Slot::B))).starts_unsigned_from(Some(id)), NOT);
         assert_eq!(with(medium(b"\x7fELF four", None)).update_system(), Err(SystemError::NotSigned));
         assert_eq!(with(keyed(b"\x7fELF four", 8, 1)).update_system(), Err(SystemError::NotSigned));
         assert_eq!(with(keyed(b"\x7fELF four", 7, 1)).update_system().unwrap().active, Slot::B);

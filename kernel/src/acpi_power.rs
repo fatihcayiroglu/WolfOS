@@ -80,19 +80,19 @@ pub enum PowerError {
     #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     ConflictingS5,
     /// The S3 counterparts, for the suspend-to-RAM stage (ADR-0416).
-    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    #[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
     NoS3,
-    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    #[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
     BadS3,
-    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    #[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
     ConflictingS3,
     /// No FACS, or one whose signature, length or waking vector is unusable.
-    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    #[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
     NoFacs,
-    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    #[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
     BadFacs,
     /// No PM1a event block to read the wake status from.
-    #[cfg(any(test, feature = "acpi-s3-smoke"))]
+    #[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
     NoPm1aEvent,
     #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NoResetRegister,
@@ -436,7 +436,7 @@ pub fn find_s5(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
 }
 
 /// Find the S3 (suspend to RAM) sleep types in a whole DSDT.
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub fn find_s3(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
     find_sleep_state(dsdt, b"_S3_").map_err(|lookup| match lookup {
         SleepLookup::NotDsdt => PowerError::NotDsdt,
@@ -447,7 +447,7 @@ pub fn find_s3(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
 }
 
 /// FADT fields only the suspend stage reads (ACPI 6.5 table 5.9).
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 const FIRMWARE_CTRL: usize = 36;
 #[cfg(any(test, feature = "acpi-s3-smoke", wolfos_desktop))]
 const PM1A_EVT_BLK: usize = 56;
@@ -455,7 +455,7 @@ const PM1A_EVT_BLK: usize = 56;
 const PM1B_EVT_BLK: usize = 60;
 #[cfg(any(test, wolfos_desktop))]
 const PM1_EVT_LEN: usize = 88;
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 const X_FIRMWARE_CTRL: usize = 132;
 #[cfg(any(test, feature = "acpi-s3-smoke", wolfos_desktop))]
 const X_PM1A_EVT_BLK: usize = 148;
@@ -479,13 +479,13 @@ impl Button {
 }
 
 /// PM1 status register: the machine woke from a sleep state.
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub const WAK_STS: u16 = 1 << 15;
 
 /// What the suspend stage needs beyond `Fadt`: where the FACS is, and the
 /// PM1a event block whose status register reports the wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub struct SleepFadt {
     pub facs: u64,
     pub pm1a_evt: u16,
@@ -493,7 +493,7 @@ pub struct SleepFadt {
 
 /// Parse the suspend fields of a whole FADT. The extended FACS address,
 /// when nonzero, wins over the 32-bit one, as the specification says.
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub fn parse_sleep_fadt(table: &[u8]) -> Result<SleepFadt, PowerError> {
     if table.get(0..4) != Some(b"FACP") {
         return Err(PowerError::NotFadt);
@@ -513,18 +513,18 @@ pub fn parse_sleep_fadt(table: &[u8]) -> Result<SleepFadt, PowerError> {
 }
 
 /// FACS layout (ACPI 6.5 table 5.14).
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub const FACS_LENGTH: usize = 64;
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub const FACS_WAKING_VECTOR: usize = 12;
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub const FACS_X_WAKING_VECTOR: usize = 24;
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 const FACS_VERSION: usize = 32;
 
 /// What the FACS says about waking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub struct Facs {
     pub length: u32,
     pub version: u8,
@@ -535,7 +535,7 @@ pub struct Facs {
 }
 
 /// Parse a FACS (it has no checksum).
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub fn parse_facs(bytes: &[u8]) -> Result<Facs, PowerError> {
     if bytes.get(0..4) != Some(b"FACS") {
         return Err(PowerError::NoFacs);
@@ -556,7 +556,7 @@ pub fn parse_facs(bytes: &[u8]) -> Result<Facs, PowerError> {
 /// The real-mode waking vector for code at physical `entry`: firmware
 /// jumps to segment `entry >> 4`, offset `entry & 0xf`, so the code must
 /// lie below 1 MiB. A page-aligned entry keeps the offset at zero.
-#[cfg(any(test, feature = "acpi-s3-smoke"))]
+#[cfg(any(test, feature = "acpi-s3-smoke", protected_desktop))]
 pub fn real_mode_waking_vector(entry: u64) -> Option<u32> {
     (entry != 0 && entry % 4096 == 0 && entry < 0x10_0000).then_some(entry as u32)
 }

@@ -2,7 +2,7 @@ import unittest
 
 from hhdm_alias_fault_smoke import BEGIN, OK, validate
 
-ALIAS = "WOLFOS_HHDM_STACK_ALIAS cr0_wp=1 stacks=514 read_only_pages=3365 split_1g=0 split_2m=8 first_refusal=none"
+ALIAS = "WOLFOS_HHDM_STACK_ALIAS cr0_wp=1 stacks=514 read_only_pages=3397 split_1g=0 split_2m=8 first_refusal=none"
 PF = "WOLFOS_EXCEPTION_PF vector=14 address=Ok(VirtAddr(0xffff800000123000)) flags=PROTECTION_VIOLATION | CAUSED_BY_WRITE rip=VirtAddr(0xffffffff80012345)"
 GOOD = "\n".join(("WOLFOS_PMM_OK", ALIAS, BEGIN, PF, OK, ""))
 

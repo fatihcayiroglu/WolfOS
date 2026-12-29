@@ -717,6 +717,11 @@ pub fn start_keys(dev: &mut impl BlockDevice, state: &State) -> Result<Option<[u
     Ok(None)
 }
 
+/// Whether the disk's WolfStart starts only what somebody signed.
+pub fn asks_who_signed(dev: &mut impl BlockDevice, state: &State) -> Result<bool, Error> {
+    Ok(start_keys(dev, state)?.is_some_and(|sector| sector[KEYS_MAGIC.len()..KEYS_MAGIC.len() + 4] != [0; 4]))
+}
+
 /// The same sector of a WolfStart in memory.
 pub fn keys_in(start: &[u8]) -> Option<&[u8]> {
     start.chunks_exact(SECTOR).find(|sector| sector.starts_with(KEYS_MAGIC))

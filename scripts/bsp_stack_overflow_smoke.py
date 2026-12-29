@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The BSP overflows its WolfOS-owned stack into its guard page.
 
-Early in kmain the BSP removes the 4 KiB page below its 128 KiB BSS
+Early in kmain the BSP removes the 4 KiB page below its 256 KiB BSS
 stack from the active page tables and moves onto that stack (ADR-0145).
 This smoke build then pushes from just above the stack bottom. The CPU
 cannot store the #PF frame on the guard, so it takes #DF on the BSP IST
@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-GUARD = ("WOLFOS_BSP_STACK_GUARD guarded=1 first_refusal=none stack_kib=128 guard_kib=4 "
+GUARD = ("WOLFOS_BSP_STACK_GUARD guarded=1 first_refusal=none stack_kib=256 guard_kib=4 "
          "hhdm_alias=unguarded")
 OK = re.compile(
     r"WOLFOS_BSP_STACK_OVERFLOW_OK vector=8 error=0"
