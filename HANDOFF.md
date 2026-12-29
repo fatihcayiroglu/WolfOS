@@ -1,5 +1,20 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-29 (son) — WolfVault, TPM ve çökme kaydı
+
+- PR #702 başı `b8dbd58` (ADR-0514..0523). P0 koşusu 52582767926: `build-and-boot` ve uyarı denetimi yeşil, `normal-boot` sürüyor.
+  Yeşilse `b8dbd58` ile birleştir, main P0'ını doğrula. O bitene kadar PR dalına GÖNDERME (koşuyu keser).
+- Yalnızca bu yedekte (sonraki PR'a girecek):
+  - 0524 parola (Argon2id, X25519), kilit ekranı, mühürlü uyku görüntüsü; parolası olan masaüstü kilitli başlar
+  - 0525 anahtarın bir parçası TPM'de (`vault set tpm`; tpm-crb ve tpm-tis, swtpm ile QEMU'da)
+  - 0526 çekirdek durunca son günlük bellekte kalır, `logs/last-stop.txt` olur; makine en çok iki kez kendi başlar
+- Sınamalar (ae0473f): `desktop-hibernate-smoke --only tpm` geçti; `desktop-stop-smoke` IOMMU arkasında geçti; `make test` koşuyor
+  (önceki koşu yardım metni 1024 baytı aştığı için kalmıştı, düzeltildi). Uyku sınamasının tamamı a3d1207'de geçmişti.
+- `desktop` yığın çerçevesi 32040'tan 18472 bayta indi. normal, qemu-tpm-tis, qemu-tpm-crb 0 uyarı.
+- Boş: ADR 0527, sistem çağrısı 96.
+- Sırada: PR; sonra kullanıcı hesapları, ölçülü önyükleme (PCR), WolfCalc kipleri, WolfPhotos/WolfMedia/WolfStore, donanım;
+  WolfBridge'de PE32, D3DCompile, DirectSound/WASAPI, WolfDX hızı.
+
 ## Güncelleme 2026-12-29 (gece) — WolfDX ve SDL
 
 - PR #702 (`claude/vigilant-curie-djd7ef`) açık. İki P0 koşusu kırmızı bitti, ikisinin de nedeni bulundu:
