@@ -1672,6 +1672,10 @@ impl Shell {
         self.programs = programs;
     }
 
+    pub fn programs(&self) -> Programs {
+        self.programs
+    }
+
     /// The process the prompt waits for, if any.
     pub fn foreground(&self) -> Option<u64> {
         self.foreground
@@ -1698,8 +1702,6 @@ impl Shell {
     /// Start built-in program `name` in the background to show the file at
     /// `path` on the volume (ADR-0444), and say so.
     pub fn show_file(&self, name: &'static str, path: &str, procs: &mut dyn Processes) -> Reply {
-        let mut reply = Reply::new();
-        reply.put(b"\r\n");
         // One argument: the path from the root, and a NUL.
         let mut args = [0u8; PATH + 2];
         args[0] = b'/';
@@ -1710,6 +1712,31 @@ impl Shell {
             }
             _ => Err("path too long"),
         };
+        Self::began(name, started)
+    }
+
+    /// Start program `name` in the background, chosen in the launcher
+    /// (ADR-0502): one that came with WolfOS, or that file in /apps.
+    pub fn launch(&self, name: &str, file: bool, volume: &mut dyn Volume, procs: &mut dyn Processes) -> Reply {
+        let mut path = [0u8; PATH];
+        let mut len = 0;
+        for part in ["apps/", name, ".elf"] {
+            if let Some(room) = path.get_mut(len..len + part.len()) {
+                room.copy_from_slice(part.as_bytes());
+                len += part.len();
+            }
+        }
+        let started = match core::str::from_utf8(&path[..len]) {
+            _ if !file => procs.spawn(name, &[]),
+            Ok(path) => procs.spawn_file(name, path, volume, &[]),
+            Err(_) => Err("path too long"),
+        };
+        Self::began(name, started)
+    }
+
+    fn began(name: &str, started: Result<u64, &'static str>) -> Reply {
+        let mut reply = Reply::new();
+        reply.put(b"\r\n");
         match started {
             Ok(pid) => {
                 reply.put(b"[");

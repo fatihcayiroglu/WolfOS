@@ -1186,6 +1186,8 @@ pub mod desk {
         notices: Notices,
         /// Which keys count (ADR-0500), and until when the screen's edge is
         /// lit for a notice.
+        /// The launcher's menu.
+        menu: Menu,
         patience: Patience,
         /// The outline on its way (ADR-0501), and where each window shown
         /// stood last, and whether as a part of the screen.
@@ -1230,6 +1232,7 @@ pub mod desk {
                 listen: 0,
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
+                menu: Menu::new(),
                 patience: Patience::NEW,
                 glide: None,
                 stood: [None; APPS.len()],
@@ -1395,7 +1398,6 @@ pub mod desk {
         settings: Settings,
         audio: wolfos_model::audio_service::Controls,
         launcher_window: LauncherWindow,
-        menu: Menu,
         /// While the launcher is open: the window that had the focus.
         launched_from: Option<Option<u32>>,
         /// Left GUI is down and nothing else happened yet: its release
@@ -1997,7 +1999,6 @@ pub mod desk {
                 settings: Settings::new(),
                 audio: wolfos_model::audio_service::Controls::new(),
                 launcher_window,
-                menu: Menu::new(),
                 launched_from: None,
                 gui_tap: false,
                 speed: 1,
@@ -2893,7 +2894,7 @@ pub mod desk {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
                         self.launcher_window.paint(theme, painter);
                         let palette = super::terminal_render::palette(theme);
-                        launcher::paint_icons(painter, self.menu.chosen(), (palette[7], palette[0]));
+                        launcher::paint_icons(painter, &self.helper.menu, (palette[7], palette[0]));
                     }
                 }
                 CAPTION_ID => {
@@ -3702,9 +3703,13 @@ pub mod desk {
                     }
                 }
                 Some(Delivery::Key { id: LAUNCHER_ID, code, down }) => {
-                    let _ = delivery.and_then(|d| self.launcher_window.deliver(d));
-                    match self.menu.key(code as u16, down) {
-                        Choice::None => {}
+                    let typed = delivery.and_then(|d| self.launcher_window.deliver(d));
+                    match self.helper.menu.key(code as u16, down) {
+                        Choice::None => {
+                            if down && !self.gui && typed.is_some_and(|typed| self.helper.menu.write(typed.as_bytes())) {
+                                self.show_launcher()?;
+                            }
+                        }
                         Choice::Moved => self.show_launcher()?,
                         Choice::Chosen(entry) => (ran, action) = self.choose(entry)?,
                         Choice::Dismissed => self.close_launcher(true)?,
@@ -4559,7 +4564,10 @@ pub mod desk {
             self.running[slot(app)] = false;
             match app {
                 TERMINAL_ID => {
+                    // The programs there are stay the same.
+                    let programs = self.shell.programs();
                     self.shell = Shell::new();
+                    self.shell.set_programs(programs);
                     // Launched again, it comes back at its first size.
                     if let Some(restore) = self.restore[0].take() {
                         self.place(TERMINAL_ID, restore.x, restore.y)?;
@@ -4905,7 +4913,7 @@ pub mod desk {
 
         fn open_launcher(&mut self) -> Result<(), DeskError> {
             self.close_panel(true)?;
-            self.menu = Menu::new();
+            self.find_programs();
             self.show_launcher()?;
             let from = self.focused();
             self.desktop.set_hidden(LAUNCHER_ID, false)?;
@@ -4949,14 +4957,52 @@ pub mod desk {
                     self.launch(APPS[index])?;
                     (None, Action::None)
                 }
+                Entry::Program(n) => {
+                    self.launch_program(n)?;
+                    (None, Action::None)
+                }
                 Entry::Restart => (Some("reboot"), self.leave(Action::Reboot, false)?),
                 Entry::PowerOff => (Some("poweroff"), self.leave(Action::Poweroff, false)?),
             })
         }
 
+        /// Have the launcher know the programs there are.
+        #[inline(never)]
+        fn find_programs(&mut self) {
+            let menu = &mut self.helper.menu;
+            menu.open();
+            for (name, _) in self.shell.programs() {
+                menu.add(name, false);
+            }
+            // Without a volume, or without that folder, there are no others.
+            let _ = self.files.folder("apps", &mut |entry| {
+                if let Some(name) = entry.name().strip_suffix(".elf").filter(|_| !entry.is_dir()) {
+                    menu.add(name, true);
+                }
+            });
+        }
+
+        /// Start a program from the launcher. What it writes is in
+        /// WolfTerminal, which is shown for it; its window comes above.
+        #[inline(never)]
+        fn launch_program(&mut self, n: usize) -> Result<(), DeskError> {
+            self.launch(TERMINAL_ID)?;
+            let Some((name, file)) = self.helper.menu.program(n) else { return Ok(()) };
+            let mut none = NoProcesses;
+            let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
+                Some(procs) => procs,
+                None => &mut none,
+            };
+            let reply = self.shell.launch(name, file, &mut ShellVolume(&mut *self.files, &mut self.spare), procs);
+            self.term.write(&mut self.desktop, reply.as_bytes())?;
+            let text = reply.as_bytes();
+            self.hint(text.strip_prefix(b"\r\n").unwrap_or(text))
+        }
+
+        #[inline(never)]
         fn show_launcher(&mut self) -> Result<(), DeskError> {
-            let mut text = [0u8; 256];
-            let n = self.menu.text(&mut text).ok_or(Error::InvalidImage)?;
+            let mut text = [0u8; launcher::TEXT];
+            let n = self.helper.menu.text(&mut text).ok_or(Error::InvalidImage)?;
             self.launcher_window.write(&mut self.desktop, &text[..n])?;
             // Its rows are not at the window's corner.
             let (_, _, width, height) = self.desktop.bounds(LAUNCHER_ID)?;
@@ -6368,7 +6414,7 @@ pub mod desk {
                 }
                 LAUNCHER_ID => {
                     for _ in 0..steps {
-                        let _ = self.menu.key(usage, true);
+                        let _ = self.helper.menu.key(usage, true);
                     }
                     self.show_launcher()?;
                 }
@@ -6393,7 +6439,7 @@ pub mod desk {
             }
             if self.launcher_open() && self.desktop.hit(px, py) == Some(LAUNCHER_ID) {
                 let (_, top, _, _) = self.desktop.bounds(LAUNCHER_ID)?;
-                if self.menu.point(self.launcher_row(py - top)) {
+                if self.helper.menu.point(self.launcher_row(py - top)) {
                     self.show_launcher()?;
                 }
             }
@@ -6432,7 +6478,7 @@ pub mod desk {
             }
             if id == LAUNCHER_ID {
                 let row = self.launcher_row(py - wy);
-                if let Choice::Chosen(entry) = self.menu.click(row) {
+                if let Choice::Chosen(entry) = self.helper.menu.click(row) {
                     self.pending = self.choose(entry)?;
                 }
                 return Ok(true);
@@ -10440,6 +10486,60 @@ pub mod desk {
             assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] view started")));
             press(&mut desk, ENTER, &mut b.screen);
             assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"view: no process slot is free")));
+        }
+
+        #[test]
+        fn the_launcher_finds_and_starts_a_program_by_its_name() {
+            let mut b = bufs();
+            b.wolf_files.make_folder("apps").unwrap();
+            b.wolf_files.write_file("apps/viewer2.elf", b"ELF").unwrap();
+            b.wolf_files.write_file("apps/view.txt", b"no program").unwrap();
+            let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            struct Starter(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+            impl Processes for Starter {
+                fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
+                    assert!(args.is_empty());
+                    self.0.borrow_mut().push(name.into());
+                    Ok(5)
+                }
+                fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn super::super::desktop_shell::Volume, _: &[u8]) -> Result<u64, &'static str> {
+                    let mut held = [0; 8];
+                    assert_eq!(volume.read(path, &mut held).map_err(|_| "read")?, 3);
+                    self.0.borrow_mut().push(format!("{name} {path}"));
+                    Err("no process slot is free")
+                }
+                fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+                fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+                fn set_priority(&mut self, _: u64, _: super::super::desktop_shell::Priority) -> Result<(), &'static str> { Err("no") }
+                fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            }
+            let mut procs = Starter(started.clone());
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_programs(&[("hello", "greets"), ("view", "shows")], &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.close(TERMINAL_ID).unwrap();
+            desk.after().unwrap();
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(launcher_row(&desk, 0).starts_with(" Wolf  type to find"));
+            press_all(&mut desk, &letters("view"), &mut b.screen);
+            assert!(launcher_row(&desk, 0).starts_with(" > view"), "{}", launcher_row(&desk, 0));
+            assert!(launcher_row(&desk, 1).ends_with(">   view") && launcher_row(&desk, 2).contains("viewer2") && launcher_row(&desk, 3).trim().is_empty(), "{:?}", [1, 2, 3].map(|n| launcher_row(&desk, n)));
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!((desk.launcher_open(), desk.focused()), (false, Some(TERMINAL_ID)));
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] view started")));
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press_all(&mut desk, &letters("view"), &mut b.screen);
+            press(&mut desk, 0x51, &mut b.screen);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"viewer2: no process slot is free")));
+            assert_eq!(*started.borrow(), ["view", "viewer2 apps/viewer2.elf"]);
+            // Escape takes back what was typed, then closes.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press_all(&mut desk, &letters("zz"), &mut b.screen);
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.launcher_open() && launcher_row(&desk, 1).contains("WolfTerminal"));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(!desk.launcher_open());
         }
 
         #[test]
