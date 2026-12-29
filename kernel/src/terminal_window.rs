@@ -1232,6 +1232,12 @@ pub mod desk {
         asked: u64,
         letters: Keymap,
         back: Option<bool>,
+        /// Nobody has been let in since the machine started or somebody
+        /// signed out (ADR-0531): another person may be chosen, and who has
+        /// no passphrase chooses one.
+        door: bool,
+        /// Who comes next, once this desktop is to end.
+        next: Option<usize>,
         /// The desktops the windows are on (ADR-0490).
         spaces: Spaces<{ APPS.len() }>,
         /// The screen whose desktop was changed last, while no window has
@@ -1271,6 +1277,8 @@ pub mod desk {
                 asked: 0,
                 letters: Keymap::new(Layout::Us),
                 back: None,
+                door: false,
+                next: None,
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
                 menu: Menu::new(),
@@ -1743,6 +1751,15 @@ pub mod desk {
             { false }
         }
 
+        /// The disk is everybody's: who is not the owner leaves it as it is.
+        fn owner_only(&self) -> Result<(), &'static [u8]> {
+            #[cfg(any(test, wolfos_desktop))]
+            if !self.0.all_seen() {
+                return Err(b"only_the_owner_may");
+            }
+            Ok(())
+        }
+
         fn system(&self, path: &str) -> bool {
             #[cfg(wolfos_desktop)]
             { self.mounted() && crate::app_files::mount::is_system_path(path) }
@@ -1860,6 +1877,7 @@ pub mod desk {
             self.0.checked()
         }
         fn eject(&mut self) -> Result<(), &'static [u8]> {
+            self.owner_only()?;
             self.0.eject().map_err(wolf_files::error_name)
         }
         fn settle(&mut self) -> Result<(), &'static [u8]> {
@@ -1868,6 +1886,26 @@ pub mod desk {
         fn check(&mut self, bad: &mut dyn FnMut(&str, &'static [u8])) -> Result<(u32, u64, u32), &'static [u8]> {
             let read = self.0.check(&mut |path, why| bad(path, wolf_files::error_name(why))).map_err(wolf_files::error_name)?;
             Ok((read.files, read.bytes, read.bad))
+        }
+        #[cfg(any(test, wolfos_desktop))]
+        fn people(&mut self, each: &mut dyn FnMut(&str, bool)) {
+            if self.0.all_seen() {
+                self.0.read_people();
+            }
+            let people = &self.0.people;
+            for person in 0..people.count() {
+                each(people.name(person), person == people.now());
+            }
+        }
+        #[cfg(any(test, wolfos_desktop))]
+        fn change_people(&mut self, change: super::desktop_shell::PeopleChange, name: &str) -> Result<(), &'static [u8]> {
+            use super::desktop_shell::PeopleChange;
+            self.owner_only()?;
+            match change {
+                PeopleChange::Add => self.0.add_person(name),
+                PeopleChange::Remove => self.0.remove_person(name),
+                PeopleChange::Call => self.0.name_owner(name),
+            }.map_err(wolf_files::error_name)
         }
         fn storage(&mut self) -> super::desktop_shell::Storage {
             super::desktop_shell::Storage {
@@ -1882,6 +1920,7 @@ pub mod desk {
             }
         }
         fn install_system(&mut self) -> Result<u64, &'static [u8]> {
+            self.owner_only()?;
             let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;
             match self.0.install(disk) {
                 Ok(()) => Ok(self.0.capacity_kib()),
@@ -1892,18 +1931,22 @@ pub mod desk {
             }
         }
         fn update_system(&mut self) -> Result<Installed, &'static [u8]> {
+            self.owner_only()?;
             self.0.update_system().map(installed).map_err(wolf_files::system_error_name)
         }
         fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
+            self.owner_only()?;
             self.0.rollback_system().map(installed).map_err(wolf_files::system_error_name)
         }
         fn trust_medium(&mut self) -> Result<Installed, &'static [u8]> {
+            self.owner_only()?;
             self.0.trust_medium().map(installed).map_err(wolf_files::system_error_name)
         }
         fn check_system(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), &'static [u8]> {
             self.0.check_kernels(each).map_err(wolf_files::system_error_name)
         }
         fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
+            self.owner_only()?;
             let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;
             match self.0.format_disk(disk) {
                 Ok(()) => Ok(self.0.capacity_kib()),
@@ -2974,7 +3017,7 @@ pub mod desk {
             let (x, y) = (left + (self.width / 2) as i32, top + (self.height / 2) as i32);
             self.router.handle(&mut self.desktop, Event::PointerTo { x, y })?;
             // Switching the machine off and on is no way around it.
-            self.left_alone()?;
+            self.meet()?;
             self.desktop.damage_all();
             self.compose(screen)
         }
@@ -4213,13 +4256,16 @@ pub mod desk {
         /// then nothing yet, and `left` gives it once the disk is done.
         fn leave(&mut self, action: Action, typed: bool) -> Result<Action, DeskError> {
             // While a machine waits on the disk its files stay as it left them.
-            if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) || self.comes_back() {
+            if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot | Action::SignOut) || self.comes_back() {
                 return Ok(action);
             }
             if self.setup.keep {
                 self.keep_spaces();
             }
-            self.files.close();
+            // The files go on with the next person.
+            if action != Action::SignOut {
+                self.files.close();
+            }
             let progress = self.files.progress();
             if !progress.waits() || progress.failed && self.told {
                 return Ok(action);
@@ -4422,6 +4468,14 @@ pub mod desk {
         /// The one there is stands in `record`.
         pub fn ask(&mut self, purpose: Purpose, record: Option<Record>) -> Result<(), DeskError> {
             let Some(asking) = Asking::new(purpose, record) else { return Ok(()) };
+            #[cfg(any(test, wolfos_desktop))]
+            let asking = {
+                let mut asking = asking;
+                if purpose == Purpose::Unlock {
+                    asking.go_on_from(self.files.people.tries(self.files.people.now()));
+                }
+                asking
+            };
             if self.trying.is_some() {
                 self.put_screen_back()?;
             }
@@ -4476,11 +4530,69 @@ pub mod desk {
             if self.setup.patient { Ok(()) } else { self.lock() }
         }
 
+        /// Somebody is to come in: on a machine that is not one person's
+        /// alone always with a passphrase.
+        #[cfg(any(test, wolfos_desktop))]
+        fn meet(&mut self) -> Result<(), DeskError> {
+            if self.comes_back() {
+                return Ok(());
+            }
+            if !self.files.people.several() {
+                self.left_alone()?;
+            } else if self.setup.vault.is_none() {
+                self.ask(Purpose::Set(false), None)?;
+            } else {
+                self.lock()?;
+            }
+            self.helper.door = self.helper.asking.is_some();
+            Ok(())
+        }
+        #[cfg(not(any(test, wolfos_desktop)))]
+        fn meet(&mut self) -> Result<(), DeskError> {
+            self.left_alone()
+        }
+
+        /// Whether who is asked may be somebody else.
+        pub fn at_door(&self) -> bool {
+            self.helper.door && self.helper.asking.is_some() && !self.comes_back()
+        }
+
+        /// Have `person` in place of who is here, once what runs has ended.
+        #[cfg(any(test, wolfos_desktop))]
+        fn have(&mut self, person: usize) {
+            let people = &mut self.files.people;
+            if let Some(asking) = &self.helper.asking {
+                people.tried(people.now(), asking.tries());
+            }
+            self.helper.next = Some(person);
+        }
+
+        /// Who is here now signs out.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn sign_out(&mut self) {
+            self.have(self.files.people.now());
+        }
+
+        /// Who comes in place of this desktop, if it is to end.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn next(&self) -> Option<usize> {
+            self.helper.next
+        }
+
+        /// The blank disk, for the next desktop.
+        #[cfg(wolfos_desktop)]
+        pub fn take_spare_disk(&mut self) -> Option<&'static mut dyn wolf_files::Disk> {
+            self.spare.take()
+        }
+
         /// Show the desktop again.
         pub fn unlock(&mut self) -> Result<(), DeskError> {
             if self.helper.asking.take().is_none() {
                 return Ok(());
             }
+            self.helper.door = false;
+            #[cfg(any(test, wolfos_desktop))]
+            self.files.people.tried(self.files.people.now(), (0, 0));
             self.shown = None;
             self.desktop.damage_all();
             self.show_status()?;
@@ -4515,7 +4627,7 @@ pub mod desk {
             self.put_windows()?;
             // Who started without that session has said no passphrase.
             if left {
-                self.left_alone()?;
+                self.meet()?;
             }
             self.after()
         }
@@ -4587,7 +4699,23 @@ pub mod desk {
                 self.swap_layouts()?;
                 return Ok(self.desktop.damage_all());
             }
+            #[cfg(any(test, wolfos_desktop))]
+            if down && matches!(usage, UP | DOWN | ESCAPE) && self.at_door() && self.files.people.several() {
+                let people = &self.files.people;
+                let next = match usage {
+                    // Who should choose a passphrase does not come in without.
+                    ESCAPE => (self.setup.vault.is_none() && self.helper.asking.as_ref().is_some_and(|asking| asking.stage() == vault::Stage::New && asking.count() == 0)).then_some(0),
+                    _ => Some(people.beside(people.now(), usage == UP)),
+                };
+                if let Some(next) = next {
+                    if next != people.now() && !self.helper.asking.as_ref().is_some_and(Asking::busy) {
+                        self.have(next);
+                    }
+                    return Ok(());
+                }
+            }
             let now = self.now * TICK_MS / 1000;
+            let door = self.setup.vault.is_none() && self.at_door();
             let Some(asking) = &mut self.helper.asking else { return Ok(()) };
             let event = match usage {
                 _ if !down => vault::Event::None,
@@ -4611,6 +4739,8 @@ pub mod desk {
             };
             match event {
                 vault::Event::Left if self.comes_back() => self.helper.back = Some(false),
+                // From the beginning: nobody comes in without one.
+                vault::Event::Left if door => return self.ask(Purpose::Set(false), None),
                 vault::Event::Left => self.unlock()?,
                 vault::Event::Changed => self.desktop.damage_all(),
                 vault::Event::None => {}
@@ -4668,7 +4798,7 @@ pub mod desk {
                     now.text(&mut text);
                     text
                 });
-                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, layout: self.layout.name(), caps: self.caps, language: self.setup.ease.language, theme };
+                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, layout: self.layout.name(), caps: self.caps, language: self.setup.ease.language, theme, person: self.person(), others: self.at_door() };
                 let high = area.h - board.map_or(0, |board| board.3.min(area.h));
                 lock_screen::paint(painter, (area.x, area.y), (area.w, high), &shown);
             }
@@ -4680,6 +4810,16 @@ pub mod desk {
             }
         }
 
+        /// Whose passphrase is asked for, on a machine that is not one person's
+        /// alone.
+        fn person(&self) -> Option<&str> {
+            #[cfg(any(test, wolfos_desktop))]
+            if self.files.people.several() && !self.comes_back() {
+                return Some(self.files.people.name(self.files.people.now()));
+            }
+            None
+        }
+
         /// The screen reader says what is asked and what came of it, never
         /// what is typed.
         #[inline(never)]
@@ -4687,8 +4827,19 @@ pub mod desk {
             let Some(asking) = self.helper.asking.as_ref().filter(|_| self.setup.ease.reader) else { return };
             // The recovery key is for who sits there, and heard or not at all.
             let (title, line) = (lock_screen::title(asking), asking.key().unwrap_or_else(|| lock_screen::hint(asking)));
+            let language = self.setup.ease.language;
+            let mut heading = Line::<192>::new();
+            if let Some(person) = self.person() {
+                heading.put(person.as_bytes());
+                heading.put(b", ");
+            }
+            heading.put(narrator::own(title, language).as_bytes());
+            if self.person().is_some() && self.at_door() {
+                heading.put(b". ");
+                heading.put(narrator::own(lock_screen::OTHERS, language).as_bytes());
+            }
             self.helper.narrator.look(Place {
-                window: ASKING, title: narrator::own(title, self.setup.ease.language), role: "password", kind: Kind::List,
+                window: ASKING, title: core::str::from_utf8(heading.as_bytes()).unwrap_or(""), role: "password", kind: Kind::List,
                 row: line.len() << 8 | usize::from(asking.busy()), col: 0, line: narrator::own(line, self.setup.ease.language), under: "",
             });
             self.voice();
@@ -5582,6 +5733,7 @@ pub mod desk {
                     self.launch_program(n)?;
                     (None, Action::None)
                 }
+                Entry::SignOut => (Some("signout"), self.leave(Action::SignOut, false)?),
                 Entry::Restart => (Some("reboot"), self.leave(Action::Reboot, false)?),
                 Entry::PowerOff => (Some("poweroff"), self.leave(Action::Poweroff, false)?),
             })
@@ -12700,6 +12852,100 @@ pub mod desk {
                 desk.start(facts(), &mut b.screen).unwrap();
                 assert!(desk.locked() != patient);
             }
+        }
+
+        /// A desktop as the next one is made: with what this one left.
+        fn settings_with(n: u8) -> String {
+            format!("layout=us\nspeed=1\nvault=010000010003{}{}\nautolock=0\n", "01".repeat(16), format!("{n:02x}").repeat(32))
+        }
+
+        #[test]
+        fn at_the_door_of_a_machine_of_several_another_person_can_be_chosen() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.files.write_file(wolf_settings::FILE, settings_with(1).as_bytes()).unwrap();
+            desk.files.add_person("ada").unwrap();
+            desk.files.add_person("bora").unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // Told not to lock by itself, it does all the same here.
+            assert!(desk.locked() && desk.at_door() && desk.person() == Some("Owner"));
+            let first = b.screen.clone();
+            // Three wrong ones, and the pause is not got around by a look at
+            // somebody else.
+            for _ in 0..3 {
+                say(&mut desk, b"wrong one", &mut b.screen);
+                answer(&mut desk, "wrong one", 2, &mut b.screen);
+            }
+            say(&mut desk, b"half", &mut b.screen);
+            press(&mut desk, UP, &mut b.screen);
+            assert_eq!(desk.next(), Some(2));
+            assert_ne!(desk.files.people.tries(0), (0, 0));
+            desk.helper.next = None;
+            press(&mut desk, DOWN, &mut b.screen);
+            assert_eq!(desk.next(), Some(1));
+            desk.helper.next = None;
+            desk.unlock().unwrap();
+            assert_eq!(desk.files.people.tries(0), (0, 0));
+            desk.compose(&mut b.screen).unwrap();
+            assert!(b.screen != first);
+            // Once somebody is in, theirs is the only passphrase that opens.
+            desk.lock().unwrap();
+            for key in [UP, DOWN, ESCAPE] {
+                press(&mut desk, key, &mut b.screen);
+            }
+            assert!(desk.locked() && !desk.at_door() && desk.next().is_none());
+            desk.unlock().unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            for (line, words) in [(&b"people"[..], "Owner, the owner (here)"), (b"vault remove", "not yours alone"), (b"people add ada", "exists"), (b"people remove bora", "in the trash"), (b"people name can", "can, the owner")] {
+                say(&mut desk, line, &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+                let shown = (0..desk.grid().1).map(|y| row(&desk, y)).collect::<String>();
+                assert!(shown.contains(words), "{words}: {shown}");
+            }
+            assert_eq!((desk.files.people.count(), desk.asks_for()), (2, None));
+            say(&mut desk, b"signout", &mut b.screen);
+            assert_eq!(press(&mut desk, ENTER_KEY, &mut b.screen).action, Action::SignOut);
+            desk.sign_out();
+            assert_eq!(desk.next(), Some(0));
+        }
+
+        #[test]
+        fn who_comes_for_the_first_time_chooses_a_passphrase_and_has_their_own_files() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.files.write_file(wolf_settings::FILE, settings_with(1).as_bytes()).unwrap();
+            desk.files.add_person("ada").unwrap();
+            assert_eq!(desk.files.come(1), Ok(1));
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(desk.asks_for() == Some(Purpose::Set(false)) && desk.at_door() && desk.setup.vault.is_none());
+            // There is no way in without one.
+            say(&mut desk, b"a long one", &mut b.screen);
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.asks_for() == Some(Purpose::Set(false)) && desk.next().is_none());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_eq!(desk.next(), Some(0));
+            desk.helper.next = None;
+            say(&mut desk, b"a long one", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Keep(record(5)));
+            assert!(desk.asks_for().is_none() && desk.files.exists(wolf_settings::FILE));
+            // What is the machine's is the owner's to decide.
+            desk.focus_app(TERMINAL_ID).unwrap();
+            for line in [&b"disk format"[..], b"people add bora"] {
+                say(&mut desk, line, &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+                let shown = (0..desk.grid().1).map(|y| row(&desk, y)).collect::<String>();
+                assert!(shown.contains("only_the_owner_may"), "{shown}");
+                say(&mut desk, b"clear", &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+            }
+            // Away for a while, ada alone comes back; and the owner's
+            // passphrase is what it was.
+            desk.left_alone().unwrap();
+            assert!(desk.locked() && !desk.at_door());
+            assert_eq!(desk.files.come(0), Ok(0));
+            assert_eq!(read(&mut desk, wolf_settings::FILE), settings_with(1).as_bytes());
         }
 
         #[test]

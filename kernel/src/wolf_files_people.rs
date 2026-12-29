@@ -64,8 +64,12 @@ impl Files<'_> {
         // Should that not be kept, the machine starts with somebody else's name.
         let kept = if person == last { Ok(()) } else { self.keep_people() };
         let mut path = [0; PATH];
-        let entered = self.enter(self.people.path(person, &mut path));
-        entered.and(kept).map(|()| person)
+        if let Err(why) = self.enter(self.people.path(person, &mut path)) {
+            // Everything is seen still: that is the owner's alone.
+            self.people.come(OWNER);
+            return Err(why);
+        }
+        kept.map(|()| person)
     }
 
     /// Give somebody a folder of their own.

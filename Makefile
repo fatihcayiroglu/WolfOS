@@ -503,6 +503,7 @@ desktop-session-smoke:
 	# A picture turned, cut and saved as a copy (ADR-0529).
 	python3 scripts/qemu_desktop_photos_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_media_smoke.py $(OUT)/wolfos-normal.iso
+	python3 scripts/qemu_desktop_people_smoke.py $(OUT)/wolfos-normal.iso
 	# The calculator's kinds (ADR-0527).
 	python3 scripts/qemu_desktop_calc_smoke.py $(OUT)/wolfos-normal.iso
 	# Commands, the magnifier, the screen reader and the keyboard (ADR-0460).

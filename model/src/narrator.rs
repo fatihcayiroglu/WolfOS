@@ -316,13 +316,14 @@ fn secret_at(line: &str, added: &str) -> bool {
 
 /// One of the narrator's words in `language`: itself where there is no other.
 pub fn own(word: &str, language: Language) -> &str {
-    const TURKISH: [(&str, &str); 85] = [
+    const TURKISH: [(&str, &str); 86] = [
         ("list", "liste"), ("label", "etiket"), ("group", "grup"), ("menu", "menü"), ("text", "metin"), ("buttons", "düğmeler"), ("button", "düğme"), ("program", "program"),
         ("nothing chosen", "seçili öğe yok"), ("edit", "düzenleme"), ("item", "öğe"), ("heading", "başlık"), ("check box", "onay kutusu"),
         ("slider", "kaydırıcı"), ("password", "parola"), ("picture", "resim"), ("on", "açık"), ("off", "kapalı"), ("not available", "kullanılamaz"),
         ("Taskbar", "Görev çubuğu"), ("Wolf menu", "Wolf menüsü"), ("Task view", "Görev görünümü"), ("Notices", "Bildirimler"), ("windows", "pencereler"), ("no windows", "pencere yok"), ("Desktop", "Masaüstü"), ("closed", "kapalı"), ("minimised", "küçültülmüş"), ("on another desktop", "başka masaüstünde"),
         // The locked screen.
         ("Seconds until the next try", "Yeni denemeye kalan saniye"), ("Caps Lock is on", "Caps Lock açık"),
+        ("Up and Down choose who you are", "Yukarı ve Aşağı oklarıyla kim olduğunuzu seçin"),
         ("Choose a passphrase", "Bir parola seçin"),
         ("Your recovery key", "Kurtarma anahtarınız"),
         ("The same once more", "Aynısını bir daha yazın"),

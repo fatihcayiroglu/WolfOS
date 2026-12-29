@@ -692,9 +692,9 @@ class TaskbarEvidenceTests(unittest.TestCase):
         r = ready(log())
         self.assertEqual(start_point(r), (800 - 4 - 52 + 10, 590))
         # Heading, then WolfTerminal, WolfMonitor, WolfSettings, WolfFiles,
-        # WolfEditor, Restart and Power off.
-        self.assertEqual(launcher_entries(LAUNCHER_SOURCE.read_text()), 7)
-        self.assertEqual(launcher_corner(r), (800 - 4 - 4 - 132, 600 - 20 - 4 - 80))
+        # WolfEditor, Sign out, Restart and Power off.
+        self.assertEqual(launcher_entries(LAUNCHER_SOURCE.read_text()), 8)
+        self.assertEqual(launcher_corner(r), (800 - 4 - 4 - 132, 600 - 20 - 4 - 90))
         with self.assertRaisesRegex(ValueError, "exactly once"):
             launcher_entries("")
 
