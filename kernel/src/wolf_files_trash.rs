@@ -17,7 +17,7 @@ pub(super) const ORIGINS: &str = ".trash/.where";
 /// more the oldest are forgotten: those are put back into the root.
 pub(super) const ORIGINS_BYTES: usize = 8192;
 /// How often what goes on by steps shows how far it is.
-const SHOWN: u32 = 16;
+pub(super) const SHOWN: u32 = 16;
 
 #[derive(Clone, Copy)]
 enum Task {
@@ -139,7 +139,7 @@ impl Files<'_> {
         let len = trash::add(&mut self.origins, len, name, path);
         self.store_origins(len)?;
         self.rename(path, to.as_str())?;
-        self.undo = Some(to);
+        (self.undo, self.marks.undone) = (Some(to), Slots::NONE);
         if self.cut.is_some_and(|cut| within(cut.as_str(), path)) {
             self.cut = None;
         }
@@ -189,6 +189,9 @@ impl Files<'_> {
 
     /// Remove for good what is in the trash, from now on by `go_on`.
     pub fn empty_trash(&mut self) -> Result<(), Error> {
+        if self.in_batch() {
+            return Err(Error::Busy);
+        }
         match self.exists(TRASH) {
             true => self.begin(Task::Erase(Held::of(TRASH)), Note::Emptied),
             false => Ok(()),
@@ -229,16 +232,17 @@ impl Files<'_> {
 
     /// Whether something of many transactions is under way.
     pub fn working(&self) -> bool {
-        self.work.is_some()
+        self.work.is_some() || self.in_batch()
     }
 
     /// Whether `go_on` has more to do at once, without waiting for the disk.
     pub fn goes_on(&self) -> bool {
-        self.work.is_some_and(|work| !work.waits)
+        self.work.map_or(self.batch_goes_on(), |work| !work.waits)
     }
 
     /// Escape: what was copied so far goes again, what was removed is gone.
     pub(super) fn stop_work(&mut self) {
+        self.stop_batch();
         match self.work.take() {
             Some(Work { task: Task::Copy { to, .. }, .. }) => {
                 self.work = Some(Work { task: Task::Erase(to), done: 0, then: Note::Stopped, waits: false });
@@ -285,6 +289,12 @@ impl Files<'_> {
             }
         }
         self.look();
+        // One of several.
+        if self.in_batch() {
+            self.count_one(if let Note::Refused(why) = self.note { Err(why) } else { Ok(()) });
+            self.note = Note::Working;
+            return Some(Event::Changed);
+        }
         Some(match self.note {
             Note::Refused(why) => Event::Failed(why),
             _ => Event::Committed,
@@ -292,7 +302,7 @@ impl Files<'_> {
     }
 
     /// Show a folder that is there still, and an entry of it selected.
-    fn look(&mut self) {
+    pub(super) fn look(&mut self) {
         if self.dir != 0 && !self.volume.as_ref().is_some_and(|volume| volume.entries().any(|entry| entry.id() == Some(self.dir))) {
             (self.dir, self.selected, self.viewing) = (0, 0, None);
         }

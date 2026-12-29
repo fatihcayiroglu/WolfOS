@@ -155,6 +155,30 @@ def carried(proc, qmp, out, deadline, notes, hello):
     wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path=notes/hello.txt bytes={size} crc=ok\r\n".encode(), deadline, start)
     print("PASS: the mouse carried a file into a folder and opened both", flush=True)
 
+    # ADR-0492: both files of that folder to the trash together, and back.
+    def tap(*names):
+        for name in names:
+            qmp.keys(name)
+            time.sleep(0.2)
+
+    def opened(path):
+        size = seeded_size(FILES_SOURCE.read_text(), path.split("/", 1)[1] if path.endswith("hello.txt") else "notes/today.txt")
+        wait_for(proc, out, f"WOLFOS_DESKTOP_FILE_OPENED path={path} bytes={size} crc=ok\r\n".encode(), deadline, start)
+
+    start = len(out)
+    tap("backspace", "ctrl-a", "delete", "delete")
+    time.sleep(1)
+    tap("t", "ret")
+    opened(".trash/hello.txt")
+    tap("backspace", "down", "ret")
+    opened(".trash/today.txt")
+    tap("backspace", "z")
+    time.sleep(1)
+    tap("t", "f3", *keys("today.txt"), "ret")
+    opened("notes/today.txt")
+    tap("backspace", "esc")
+    print("PASS: two marked files went to the trash together and came back", flush=True)
+
 
 def desktops(proc, qmp, out, deadline):
     # ADR-0490: which of WolfTerminal (2), WolfMonitor (3) and WolfFiles (7),

@@ -15,8 +15,12 @@ pub mod wolffs;
 use crate::wolffs;
 #[path = "wolf_files_trash.rs"]
 mod trash_folder;
+#[path = "wolf_files_marks.rs"]
+mod marks;
 pub use trash_folder::TRASH;
-use trash_folder::{Below, ORIGINS, ORIGINS_BYTES, Work};
+use marks::{Marks, Slots};
+pub use marks::Pick;
+use trash_folder::{Below, ORIGINS, ORIGINS_BYTES, SHOWN, Work};
 pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
 pub use wolffs::Error;
@@ -52,7 +56,7 @@ pub const SEED: [(&str, Option<&[u8]>); 6] = [
     ),
     (
         "docs/keys.txt",
-        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it; with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
+        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nIn WolfFiles Space marks, Ctrl-A all, Escape none.\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it; with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
     ),
     ("notes/today.txt", Some(b"Try WolfFiles from the taskbar or the launcher.\n")),
     ("hello.txt", Some(b"Hello from WolfFS.\n")),
@@ -301,6 +305,8 @@ const FIRST_MODIFIER: u16 = 0xe0;
 const BACKSPACE: u16 = 0x2a;
 const ESCAPE: u16 = 0x29;
 const DELETE: u16 = 0x4c;
+const SPACE: u16 = 0x2c;
+const KEY_A: u16 = 0x04;
 const KEY_X: u16 = 0x1b;
 const KEY_V: u16 = 0x19;
 const KEY_C: u16 = 0x06;
@@ -454,6 +460,11 @@ pub enum Note {
     /// The pointer carries an entry, and is on a folder it can go to, or not.
     Carrying,
     Above,
+    /// Of what is marked (ADR-0492): asked before it is deleted, taken by X or
+    /// C, and what came of what was done to it.
+    ConfirmMarked,
+    Taken,
+    Told,
     /// X was pressed: V in another folder moves the entry there.
     Cut,
     Moved,
@@ -498,8 +509,11 @@ pub struct Files<'a> {
     /// What the pointer pressed and may carry to a folder, and whether it
     /// left the row it was on.
     carried: Option<(Held, bool)>,
+    marks: Marks,
     /// Whether Shift is held, as the caller has it.
     pub shift: bool,
+    /// And whether Ctrl is.
+    pub ctrl: bool,
     /// The entry X cut (or C copied, with `copying`), for V.
     cut: Option<Held>,
     copying: bool,
@@ -630,7 +644,9 @@ impl<'a> Files<'a> {
             confirm: None,
             first: 0,
             carried: None,
+            marks: Marks::NEW,
             shift: false,
+            ctrl: false,
             cut: None,
             copying: false,
             cut_archive: false,
@@ -661,7 +677,7 @@ impl<'a> Files<'a> {
         self.copying = false;
         self.by_size = false;
         self.edit = None;
-        (self.undo, self.work) = (None, None);
+        (self.undo, self.work, self.marks) = (None, None, Marks::NEW);
         if let Err(error) = self.seed() {
             self.volume = None;
             self.error = Some(error);
@@ -856,7 +872,7 @@ impl<'a> Files<'a> {
         self.cut = None;
         self.copying = false;
         self.edit = None;
-        (self.undo, self.work) = (None, None);
+        (self.undo, self.work, self.marks) = (None, None, Marks::NEW);
     }
 
     /// Attach the existing boot archive; legacy disks with a root
@@ -890,6 +906,7 @@ impl<'a> Files<'a> {
         self.viewing = None;
         self.confirm = None;
         self.cut = None;
+        (self.marks.shown, self.marks.taken) = (Slots::NONE, Slots::NONE);
         self.copying = false;
         self.cut_archive = false;
         self.note = Note::None;
@@ -1174,15 +1191,21 @@ impl<'a> Files<'a> {
     /// Delete the file or empty folder `path`, in one transaction.
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {
         if self.archive_path(path) { return Err(Error::ReadOnly); }
+        let slot = self.slot_of(path);
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
-        volume.remove(&mut self.disk, &mut self.scratch, path)
+        volume.remove(&mut self.disk, &mut self.scratch, path)?;
+        self.unmark(slot);
+        Ok(())
     }
 
     /// Move or rename `from` to `to`, in one transaction.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
         if self.archive_path(from) || self.archive_path(to) { return Err(Error::ReadOnly); }
+        let slots = [self.slot_of(from), self.slot_of(to)];
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
-        volume.rename(&mut self.disk, &mut self.scratch, from, to)
+        volume.rename(&mut self.disk, &mut self.scratch, from, to)?;
+        slots.into_iter().for_each(|slot| self.unmark(slot));
+        Ok(())
     }
 
     /// Whether `path` names a file or folder on the volume.
@@ -1298,7 +1321,8 @@ impl<'a> Files<'a> {
 
     /// The pointer pressed the window's row `row` (ADR-0491): chooses the
     /// entry there, and `twice` opens it, or on the path goes a folder up.
-    pub fn press_row(&mut self, row: i32, twice: bool) -> Event {
+    pub fn press_row(&mut self, row: i32, twice: bool, pick: Pick) -> Event {
+        let twice = twice && pick == Pick::One;
         self.carried = None;
         if self.asking() || self.working() || self.volume.is_none() {
             return Event::None;
@@ -1316,9 +1340,10 @@ impl<'a> Files<'a> {
         // A question was about what was chosen until now.
         (self.confirm, self.waits) = (None, None);
         self.first = self.first_row(self.grid.1, self.listing().len);
+        let carries = self.pick(at, pick);
         self.selected = at;
         self.note = Note::None;
-        self.carried = self.selected_path().map(|path| (path, false));
+        self.carried = self.selected_path().filter(|_| carries).map(|path| (path, false));
         Event::Changed
     }
 
@@ -1336,7 +1361,7 @@ impl<'a> Files<'a> {
         let BrowserEntry::Primary(entry) = entry else { return None };
         let mut path = [0; PATH_BYTES];
         let path = self.volume.as_ref()?.path(&entry, &mut path)?;
-        (entry.is_dir() && path != carried.as_str()).then(|| Held::of(path))
+        (entry.is_dir() && path != carried.as_str() && !self.is_marked(path)).then(|| Held::of(path))
     }
 
     /// The pointer moved to row `row` with what it pressed.
@@ -1354,11 +1379,22 @@ impl<'a> Files<'a> {
     /// The button went up in row `row`: what was carried goes to the folder
     /// there, in one transaction.
     pub fn let_go(&mut self, row: i32) -> Event {
-        let Some((path, true)) = self.carried.take() else { return Event::None };
+        let path = match self.carried.take() {
+            Some((path, true)) => path,
+            // Pressed and not moved: that one alone.
+            Some(_) if self.marks.shown.any() => {
+                self.marks.shown = Slots::NONE;
+                return Event::Changed;
+            }
+            _ => return Event::None,
+        };
         self.note = Note::None;
         let Some(folder) = self.target(row, &path) else { return Event::Changed };
         if self.in_trash() {
             return self.not_here();
+        }
+        if self.marks.shown.any() {
+            return self.move_marked(folder);
         }
         let Some(to) = join(folder.as_str(), path.name()) else { return self.refused(Error::TooDeep) };
         // Dropped where it is.
@@ -1695,6 +1731,7 @@ impl<'a> Files<'a> {
     pub fn key(&mut self, usage: u16, down: bool, typed: &[u8]) -> Event {
         let event = self.keyed(usage, down, typed);
         if event != Event::None {
+            self.keep_shown();
             self.follow();
         }
         event
@@ -1751,7 +1788,7 @@ impl<'a> Files<'a> {
     /// What came of the key that waited for the disk, once it need not.
     pub fn go_on(&mut self) -> Option<Event> {
         if self.working() {
-            return self.step_work();
+            return if self.work.is_some() { self.step_work() } else { self.step_batch() };
         }
         let (usage, about) = self.waits?;
         if !self.ready(BY_FILES, about.as_str(), usage == KEY_V) {
@@ -1762,11 +1799,25 @@ impl<'a> Files<'a> {
         Some(if self.reads(usage).is_some_and(|now| now.as_str() == about.as_str()) { self.press(usage) } else { Event::Changed })
     }
 
+    /// Where Home, End and the Page keys go in a list of `count`.
+    fn paged(&self, usage: u16, count: usize) -> usize {
+        let page = self.grid.1.saturating_sub(4).max(1);
+        match usage {
+            HOME => 0,
+            END => count - 1,
+            PAGE_UP => self.selected.saturating_sub(page),
+            _ => (self.selected + page).min(count - 1),
+        }
+    }
+
     fn press(&mut self, usage: u16) -> Event {
         let count = self.listing().len;
         // Any other key than a second Delete, or E, takes back the question.
         if usage != DELETE && usage != KEY_E && usage < FIRST_MODIFIER && self.confirm.take().is_some() {
             self.note = Note::None;
+        }
+        if self.viewing.is_none() && let Some(event) = self.marks_key(usage, count) {
+            return event;
         }
         match usage {
             DELETE if self.viewing.is_none() => self.delete(),
@@ -1861,13 +1912,7 @@ impl<'a> Files<'a> {
                 Event::Changed
             }
             HOME | END | PAGE_UP | PAGE_DOWN if self.viewing.is_none() && count > 0 => {
-                let page = self.grid.1.saturating_sub(4).max(1);
-                self.selected = match usage {
-                    HOME => 0,
-                    END => count - 1,
-                    PAGE_UP => self.selected.saturating_sub(page),
-                    _ => (self.selected + page).min(count - 1),
-                };
+                self.selected = self.paged(usage, count);
                 Event::Changed
             }
             UP | DOWN | HOME | END | PAGE_UP | PAGE_DOWN if self.viewing.is_some() => {
@@ -2072,7 +2117,12 @@ impl<'a> Files<'a> {
             let Some(entry) = self.row(usize::from(row)) else { continue };
             w.put(b"\r\n")?;
             let selected = index == self.selected;
-            w.put(if selected { b"\x1b[7m > " } else { b"   " })?;
+            w.put(match (selected, self.marks.shown.has(row.into())) {
+                (true, false) => b"\x1b[7m > ",
+                (true, true) => b"\x1b[7m >*",
+                (false, true) => b"  *",
+                (false, false) => b"   ",
+            })?;
             // The name, what it is where there is room for that, its size.
             let (dir, kind) = (entry.is_dir(), if entry.is_dir() { "folder" } else { kind(entry.name()) });
             let kinds = if cols >= WITH_KINDS { KIND + 2 } else { 0 };
@@ -2164,6 +2214,23 @@ impl<'a> Files<'a> {
             }
             return w.put(b"\x1b[m");
         }
+        if self.in_batch() || self.marks.shown.any() || matches!(self.note, Note::Taken | Note::Told | Note::ConfirmMarked) {
+            // Said only once it is known that there is something to say.
+            let mut some = false;
+            let went = self.marks_text(&mut Writer { sink: &mut |bytes| {
+                if !some {
+                    some = true;
+                    w.put(b"\x1b[")?;
+                    w.number(rows as u64)?;
+                    w.put(b";1H\x1b[2K\x1b[7m")?;
+                }
+                w.put(bytes)
+            } }, cols);
+            if let Some(went) = went {
+                went?;
+                return w.put(b"\x1b[m");
+            }
+        }
         if let Some((does, what, done)) = self.work_text() {
             w.put(b"\x1b[")?;
             w.number(rows as u64)?;
@@ -2195,7 +2262,7 @@ impl<'a> Files<'a> {
                 None if self.at_trash() => (b" R puts back, Delete deletes, E empties.", None, b""),
                 None => return Some(()),
             },
-            Note::Working => return Some(()),
+            Note::Working | Note::ConfirmMarked | Note::Taken | Note::Told => return Some(()),
             Note::Carrying => (b" Moving ", self.carried.map(|carried| carried.0), b": drop it on a folder."),
             Note::Above => (b" Let go to move it into /", self.last, b"."),
             Note::Properties => return Some(()),
@@ -2790,20 +2857,28 @@ mod tests {
         shown.rsplit("\x1b[16;1H\x1b[2K\x1b[7m").next().unwrap_or("").trim_end_matches("\x1b[m").to_string()
     }
 
+    /// An arrow without the Shift held for Delete: with it, it marks.
+    fn walk(files: &mut Files<'_>, usage: u16) -> Event {
+        let shift = core::mem::replace(&mut files.shift, false);
+        let event = files.key(usage, true, b"");
+        files.shift = shift;
+        event
+    }
+
     #[test]
     fn delete_asks_once_then_commits_through_wolffs() {
         let mut files = started();
         // With Shift: for good, not into the trash.
         files.shift = true;
         let (generation, count, free) = files.summary().unwrap();
-        files.key(UP, true, b"");
+        walk(&mut files, UP);
         // First press asks; another key takes the question back.
         assert_eq!(files.key(DELETE, true, b""), Event::Changed);
         assert_eq!(files.note(), Note::ConfirmDelete);
         assert_eq!(note_row(&files), " Delete for good: hello.txt? Press Delete again.");
-        assert_eq!(files.key(DOWN, true, b""), Event::Changed);
+        assert_eq!(walk(&mut files, DOWN), Event::Changed);
         assert_eq!(files.note(), Note::None);
-        files.key(UP, true, b"");
+        walk(&mut files, UP);
         assert_eq!(files.key(DELETE, true, b""), Event::Changed);
         assert_eq!(files.key(DELETE, true, b""), Event::Committed);
         assert_eq!(names(&files), ["docs/", "notes/"]);
@@ -2813,8 +2888,8 @@ mod tests {
         assert!(more > free);
         assert_eq!(note_row(&files), " Deleted.");
         // A folder with files in it is refused and stays.
-        files.key(UP, true, b"");
-        files.key(UP, true, b"");
+        walk(&mut files, UP);
+        walk(&mut files, UP);
         files.key(DELETE, true, b"");
         assert_eq!(files.key(DELETE, true, b""), Event::Failed(Error::NotEmpty));
         assert_eq!(note_row(&files), " Not done: the folder is not empty.");
@@ -3250,61 +3325,316 @@ mod tests {
         let mut files = started();
         let mut path = [0; PATH_BYTES];
         // Rows: the path, the volume, then docs, notes and hello.txt.
-        assert_eq!(files.press_row(4, false), Event::Changed);
+        assert_eq!(files.press_row(4, false, Pick::One), Event::Changed);
         assert_eq!(files.selected_entry().unwrap().name(), "hello.txt");
         assert_eq!(files.let_go(4), Event::None);
         for row in [-1, 1, 5, 15, 99] {
-            assert_eq!(files.press_row(row, true), Event::None, "{row}");
+            assert_eq!(files.press_row(row, true, Pick::One), Event::None, "{row}");
         }
-        assert_eq!(files.press_row(4, true), Event::Opened(19));
+        assert_eq!(files.press_row(4, true, Pick::One), Event::Opened(19));
         // A file that is shown is closed by the path's row.
-        assert_eq!(files.press_row(3, false), Event::None);
-        assert_eq!(files.press_row(0, true), Event::Changed);
+        assert_eq!(files.press_row(3, false, Pick::One), Event::None);
+        assert_eq!(files.press_row(0, true, Pick::One), Event::Changed);
         // Carried over a file nothing happens, over a folder it goes there.
-        files.press_row(4, false);
+        files.press_row(4, false, Pick::One);
         assert_eq!(files.drag_row(4), Event::None);
         assert_eq!(files.drag_row(1), Event::Changed);
         assert_eq!(note_row(&files), " Moving hello.txt: drop it on a folder.");
         assert_eq!((files.let_go(1), names(&files).len()), (Event::Changed, 3));
-        files.press_row(4, false);
+        files.press_row(4, false, Pick::One);
         files.drag_row(3);
         assert_eq!(note_row(&files), " Let go to move it into /notes.");
         assert_eq!(files.let_go(3), Event::Committed);
         assert!(files.exists("notes/hello.txt") && !files.exists("hello.txt"));
         // A folder not into itself, but into another; and up by the path.
-        files.press_row(2, false);
+        files.press_row(2, false, Pick::One);
         files.drag_row(3);
         assert_eq!(files.let_go(3), Event::Committed);
         assert_eq!(names(&files), ["notes/"]);
-        files.press_row(2, false);
-        assert_eq!(files.press_row(2, true), Event::Changed);
+        files.press_row(2, false, Pick::One);
+        assert_eq!(files.press_row(2, true, Pick::One), Event::Changed);
         assert_eq!((files.path(&mut path), names(&files)), ("notes", vec!["docs/".into(), "hello.txt".into(), "today.txt".into()]));
-        files.press_row(2, false);
+        files.press_row(2, false, Pick::One);
         files.drag_row(3);
         assert_eq!(note_row(&files), " Moving docs: drop it on a folder.");
         files.drag_row(2);
         assert_eq!((files.note(), files.let_go(2)), (Note::Carrying, Event::Changed));
-        files.press_row(3, false);
+        files.press_row(3, false, Pick::One);
         files.drag_row(0);
         assert_eq!(note_row(&files), " Let go to move it into /.");
         assert_eq!(files.let_go(0), Event::Committed);
         assert!(files.exists("hello.txt"));
         // Not over what is there, and nothing in the trash.
         files.write_file("docs", b"x").unwrap();
-        files.press_row(2, false);
+        files.press_row(2, false, Pick::One);
         files.drag_row(0);
         assert_eq!(files.let_go(0), Event::Failed(Error::AlreadyExists));
         files.make_folder("a").unwrap();
         files.trash("a").unwrap();
         files.trash("hello.txt").unwrap();
         files.key(KEY_T, true, b"t");
-        files.press_row(3, false);
+        files.press_row(3, false, Pick::One);
         files.drag_row(2);
         assert_eq!((files.let_go(2), files.note()), (Event::Changed, Note::InTrash));
         // While a name is typed the list is not touched.
-        files.press_row(0, true);
+        files.press_row(0, true, Pick::One);
         files.key(KEY_N, true, b"n");
-        assert_eq!(files.press_row(2, false), Event::None);
+        assert_eq!(files.press_row(2, false, Pick::One), Event::None);
+    }
+
+    /// The names that are marked in the list.
+    fn marked(files: &Files<'_>) -> Vec<String> {
+        files.listing().as_slice().iter().filter(|&&row| files.marks.shown.has(row.into()))
+            .map(|&row| files.row(row.into()).unwrap().name().to_string()).collect()
+    }
+
+    fn with_many() -> Files<'static> {
+        let mut files = started();
+        files.make_folder("many").unwrap();
+        files.make_folder("many/in").unwrap();
+        files.write_file("many/in/deep", &[9; 700]).unwrap();
+        for at in 0..5 {
+            files.write_file(&format!("many/{at}"), &[at; 100]).unwrap();
+        }
+        files.go_to("many");
+        files
+    }
+
+    #[test]
+    fn entries_are_marked_by_keys_and_pointer() {
+        let mut files = with_many();
+        files.key(SPACE, true, b" ");
+        assert_eq!((marked(&files), files.selected), (vec!["in".to_string()], 1));
+        files.key(DOWN, true, b"");
+        files.key(SPACE, true, b" ");
+        assert_eq!(marked(&files), ["in", "1"]);
+        assert_eq!(note_row(&files), " 2 marked, files of 100 B. Escape clears.");
+        assert!(text(&files).contains("  *in/") && text(&files).contains("   0") && text(&files).contains("\x1b[7m > 2"));
+        files.key(UP, true, b"");
+        assert!(text(&files).contains("\x1b[7m >*1"));
+        files.key(SPACE, true, b" ");
+        assert_eq!(marked(&files), ["in"]);
+        files.key(ESCAPE, true, b"");
+        assert!(marked(&files).is_empty() && note_row(&files) != " 0 marked");
+        // With Shift all on the way.
+        files.shift = true;
+        files.key(END, true, b"");
+        assert_eq!(marked(&files), ["2", "3", "4"]);
+        files.key(DOWN, true, b"");
+        assert_eq!(files.selected, 5);
+        files.key(HOME, true, b"");
+        assert_eq!(marked(&files).len(), 6);
+        (files.shift, files.ctrl) = (false, true);
+        files.key(ESCAPE, true, b"");
+        files.key(KEY_A, true, &[1]);
+        assert_eq!(marked(&files).len(), 6);
+        files.ctrl = false;
+        // Another folder: nothing of it is marked.
+        files.key(BACKSPACE, true, b"");
+        files.go_to("many");
+        assert!(marked(&files).is_empty());
+        // The pointer: with Ctrl one by one, with Shift up to there.
+        files.press_row(3, false, Pick::Also);
+        files.press_row(5, true, Pick::Also);
+        assert_eq!(marked(&files), ["0", "2"]);
+        files.press_row(3, false, Pick::Also);
+        files.press_row(5, false, Pick::To);
+        assert_eq!(marked(&files), ["0", "1", "2"]);
+        // One that is marked keeps them until it is let go; another does not.
+        files.press_row(4, false, Pick::One);
+        assert_eq!(marked(&files).len(), 3);
+        assert_eq!((files.let_go(4), marked(&files).len()), (Event::Changed, 0));
+        files.press_row(3, false, Pick::Also);
+        files.press_row(6, false, Pick::One);
+        assert!(marked(&files).is_empty());
+        // What a search does not find is not marked any more.
+        files.ctrl = true;
+        files.key(KEY_A, true, &[1]);
+        files.ctrl = false;
+        files.key(F3, true, b"");
+        files.key(0x1f, true, b"2");
+        files.key(ENTER, true, b"\r");
+        assert_eq!(marked(&files), ["2"]);
+    }
+
+    #[test]
+    fn what_is_marked_goes_to_the_trash_and_back_together() {
+        let mut files = with_many();
+        let before = files.summary().unwrap().2;
+        files.press_row(2, false, Pick::Also);
+        files.press_row(3, false, Pick::Also);
+        files.press_row(7, false, Pick::Also);
+        files.key(DELETE, true, b"");
+        assert_eq!(note_row(&files), " Delete 3 entries? Press Delete again.");
+        // Another key takes that back, and the marks stay.
+        files.key(UP, true, b"");
+        assert_eq!((files.confirm.is_none(), marked(&files).len()), (true, 3));
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        assert!(files.working() && note_row(&files).starts_with(" Deleting 1 of 3."), "{}", note_row(&files));
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!(note_row(&files), " 3 in the trash (T). Z puts them back.");
+        assert_eq!(names(&files), ["1", "2", "3"]);
+        assert!(files.exists(".trash/in/deep"));
+        files.key(KEY_Z, true, b"z");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!((note_row(&files).as_str(), names(&files).len()), (" 3 put back.", 6));
+        // One deleted later is what Z is about then.
+        files.press_row(3, false, Pick::Also);
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        finish(&mut files);
+        files.press_row(3, false, Pick::One);
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        assert_eq!(files.note(), Note::Trashed);
+        files.key(KEY_Z, true, b"z");
+        assert!(files.exists("many/1") && !files.exists("many/0"));
+        // For good: outside the trash no folder that holds something.
+        files.key(SPACE, true, b" ");
+        files.press_row(2, false, Pick::Also);
+        let two = marked(&files);
+        assert_eq!(two.len(), 2);
+        files.shift = true;
+        files.key(DELETE, true, b"");
+        assert_eq!(note_row(&files), " Delete 2 for good? Press Delete again.");
+        // With Shift let go it is another question.
+        files.shift = false;
+        files.key(DELETE, true, b"");
+        assert!(!files.working());
+        files.shift = true;
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        finish(&mut files);
+        files.shift = false;
+        assert_eq!(note_row(&files), " 1 deleted, 1 not: not empty.");
+        assert_eq!(marked(&files), ["in"], "what was not done stays marked");
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        finish(&mut files);
+        // In the trash whole folders too.
+        files.key(KEY_T, true, b"t");
+        assert_eq!(names(&files), ["in/", "0"]);
+        files.ctrl = true;
+        files.key(KEY_A, true, &[1]);
+        files.ctrl = false;
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!((note_row(&files).as_str(), names(&files).len()), (" 2 deleted.", 0));
+        assert!(files.summary().unwrap().2 >= before);
+    }
+
+    #[test]
+    fn what_is_marked_is_moved_copied_and_carried() {
+        let mut files = with_many();
+        files.write_file("notes/3", b"taken").unwrap();
+        files.ctrl = true;
+        files.key(KEY_A, true, &[1]);
+        files.ctrl = false;
+        files.key(KEY_C, true, b"c");
+        assert_eq!(note_row(&files), " Copied 6: open a folder, press V.");
+        files.key(BACKSPACE, true, b"");
+        files.dir = files.entry("notes").unwrap().id().unwrap();
+        files.key(KEY_V, true, b"v");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!(note_row(&files), " 5 copied, 1 not: name taken.");
+        let mut out = [0; 1024];
+        let read = |files: &mut Files<'_>, path: &str, out: &mut [u8]| files.read_file(path, out).unwrap();
+        assert_eq!(read(&mut files, "notes/in/deep", &mut out), 700);
+        assert_eq!((read(&mut files, "notes/3", &mut out), &out[..5]), (5, &b"taken"[..]));
+        // Cut: what could not go is taken still, and goes elsewhere.
+        files.go_to("many");
+        for row in [2, 5, 6] {
+            files.press_row(row, false, Pick::Also);
+        }
+        files.key(KEY_X, true, b"x");
+        assert_eq!(note_row(&files), " Cut 3: open a folder, press V.");
+        files.dir = files.entry("notes").unwrap().id().unwrap();
+        files.remove("notes/2").unwrap();
+        files.key(KEY_V, true, b"v");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!(note_row(&files), " 1 moved, 2 not: name taken.");
+        files.dir = 0;
+        files.key(KEY_V, true, b"v");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert!(files.exists("in/deep") && files.exists("3") && files.exists("notes/2") && !files.exists("many/2"));
+        assert_eq!((files.key(KEY_V, true, b"v"), files.working()), (Event::None, false));
+        // Carried by one of them, not onto one of them.
+        files.go_to("many");
+        assert_eq!(names(&files), ["0", "1", "4"]);
+        files.make_folder("many/a").unwrap();
+        files.make_folder("many/b").unwrap();
+        for row in [2, 4, 5] {
+            files.press_row(row, false, Pick::Also);
+        }
+        files.press_row(4, false, Pick::One);
+        files.drag_row(2);
+        assert_eq!(note_row(&files), " Moving 3: drop them on a folder.");
+        files.drag_row(3);
+        assert_eq!(note_row(&files), " Let go to move it into /many/b.");
+        files.let_go(3);
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!((note_row(&files).as_str(), names(&files)), (" 3 moved.", vec!["b/".to_string(), "4".into()]));
+        assert!(files.exists("many/b/a") && files.exists("many/b/0") && files.exists("many/b/1"));
+    }
+
+    #[test]
+    fn only_what_was_marked_is_ever_touched() {
+        let mut files = with_many();
+        files.ctrl = true;
+        files.key(KEY_A, true, &[1]);
+        files.ctrl = false;
+        // Something else in the slots of marked entries, or in their place.
+        files.remove("many/2").unwrap();
+        files.write_file("many/new", b"mine").unwrap();
+        files.rename("many/3", "many/kept").unwrap();
+        files.write_file("over", b"over").unwrap();
+        files.rename("over", "many/4").unwrap();
+        assert_eq!(marked(&files), ["in", "0", "1"]);
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        files.go_on();
+        // While it goes on too.
+        files.remove("many/1").unwrap();
+        files.write_file("many/1", b"another").unwrap();
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!(names(&files), ["1", "4", "kept", "new"]);
+        // Found in several folders: a folder takes what is in it along.
+        files.go_to("");
+        files.make_folder("t").unwrap();
+        files.make_folder("t/t2").unwrap();
+        files.write_file("t/t2/t3", b"t").unwrap();
+        files.key(F3, true, b"");
+        files.key(0x17, true, b"t");
+        files.key(ENTER, true, b"\r");
+        files.ctrl = true;
+        files.key(KEY_A, true, &[1]);
+        files.ctrl = false;
+        let count = marked(&files);
+        assert!(count.iter().filter(|name| name.starts_with('t')).count() >= 3, "{count:?}");
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert!(files.exists(".trash/t/t2/t3") && !note_row(&files).contains("not"), "{}", note_row(&files));
+        // Escape stops it, and what is not done stays marked.
+        let mut files = with_many();
+        files.ctrl = true;
+        files.key(KEY_A, true, &[1]);
+        files.ctrl = false;
+        files.key(DELETE, true, b"");
+        files.key(DELETE, true, b"");
+        files.go_on();
+        files.go_on();
+        files.key(ESCAPE, true, b"");
+        assert_eq!((files.working(), marked(&files).len(), names(&files).len()), (false, 4, 4));
+        // Nothing of the read-only archive can be marked.
+        mount(&mut files);
+        files.key(SPACE, true, b" ");
+        files.ctrl = true;
+        files.key(KEY_A, true, &[1]);
+        files.ctrl = false;
+        assert_eq!(marked(&files), ["docs", "many", "notes", "hello.txt"]);
     }
 
     #[test]
@@ -3319,7 +3649,7 @@ mod tests {
         files.scroll(20);
         // 13 rows are shown: 08 to 20.
         assert_eq!((files.selected, top(&files)), (20, "08".into()));
-        files.press_row(4, false);
+        files.press_row(4, false, Pick::One);
         assert_eq!((files.selected, top(&files)), (10, "08".into()));
         files.key(UP, true, b"");
         files.key(UP, true, b"");

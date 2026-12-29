@@ -746,7 +746,7 @@ pub mod desk {
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
     use super::wolf_editor::{self, Editor, Reach};
-    use super::wolf_files::{self, Files};
+    use super::wolf_files::{self, Files, Pick};
     use super::wolf_settings::{self, Change, NetNow, Settings};
     use wolfos_model::net_policy::{self, Name, Policy};
     use wolfos_model::power_sensors::Flow;
@@ -2831,7 +2831,9 @@ pub mod desk {
             if u32::from(usage) == MOVE_KEY {
                 self.gui = down;
             }
-            let usage = if usage == TAB { self.tab(down) } else { usage };
+            // The Shift of Shift+Tab is about where it goes.
+            let tabbed = usage == TAB;
+            let usage = if tabbed { self.tab(down) } else { usage };
             // Ctrl hushes the voice, as elsewhere.
             if usage == LEFT_CTRL && down {
                 self.speaker.borrow_mut().stop();
@@ -2925,7 +2927,7 @@ pub mod desk {
                     let typed = delivery.and_then(|d| self.files_window.deliver(d));
                     let typed = typed.as_ref().map_or(&b""[..], super::Encoded::as_bytes);
                     let mut pasted = [0u8; PASTE_BYTES];
-                    self.files.shift = self.shift;
+                    (self.files.shift, self.files.ctrl) = (self.shift && !tabbed, self.ctrl);
                     let event = self.files.key(code as u16, down, paste(typed, self.editor.clipboard(), &mut pasted));
                     if let Some(copied) = self.files.take_copied() {
                         self.editor.set_clipboard(copied.as_str());
@@ -3040,7 +3042,8 @@ pub mod desk {
             match id {
                 _ if button > 1 || back && !down => {}
                 FILES_ID if button == 0 => {
-                    let event = if down { self.files.press_row(at.0, twice) } else { self.files.let_go(at.0) };
+                    let pick = if self.ctrl { Pick::Also } else if self.shift { Pick::To } else { Pick::One };
+                    let event = if down { self.files.press_row(at.0, twice, pick) } else { self.files.let_go(at.0) };
                     self.files_event(event)?;
                 }
                 EDITOR_ID if button == 0 && down => {
@@ -4243,7 +4246,12 @@ pub mod desk {
                 }
             };
             // The mark of a chosen entry is for the eye.
-            let said = if kind == Kind::List && window <= 0xff { line.as_str().trim_start_matches([' ', '>']) } else { line.as_str() };
+            let said = if kind == Kind::List && window <= 0xff {
+                let line = line.as_str();
+                line.strip_prefix(" >*").unwrap_or_else(|| line.trim_start_matches([' ', '>']))
+            } else {
+                line.as_str()
+            };
             self.helper.narrator.look(Place {
                 window,
                 title: name.as_str(), role, kind, row: at.0, col: at.1, line: said, under: under.as_str(),
@@ -4313,7 +4321,13 @@ pub mod desk {
                     read_row(&self.monitor, row, 0, line);
                     ("list", Kind::List, (row + MONITOR_ROWS * usize::from(self.monitor_page), 0))
                 }
-                FILES_ID if !self.files.asking() => ("list", Kind::List, chosen(self.files_window, line)),
+                FILES_ID if !self.files.asking() => {
+                    let at = chosen(self.files_window, line);
+                    if line.as_str().starts_with(" >*") {
+                        line.put(b"marked ");
+                    }
+                    ("list", Kind::List, at)
+                }
                 FILES_ID => ("text", Kind::Text, written(self.files_window, line, under)),
                 TERMINAL_ID => ("text", Kind::Text, written(&*self.term, line, under)),
                 EDITOR_ID => ("text", Kind::Text, written(&*self.editor_window, line, under)),
@@ -7871,6 +7885,15 @@ pub mod desk {
                 assert_ne!(caption(&desk), one);
                 chord(&mut desk, &[SHIFT], 0x2b, &mut b.screen);
                 assert_eq!(caption(&desk), one, "{own}");
+                // What is marked is said; Tab with Shift marks nothing.
+                if own == FILES_ID {
+                    chord(&mut desk, &[SHIFT], 0x52, &mut b.screen);
+                    let said = caption(&desk).to_string();
+                    assert!(said.starts_with("docs/") && said.ends_with("marked"), "{said}");
+                    press(&mut desk, 0x29, &mut b.screen);
+                    assert!(!caption(&desk).contains("marked"), "{}", caption(&desk));
+                    press(&mut desk, DOWN_KEY, &mut b.screen);
+                }
             }
             press(&mut desk, 0x29, &mut b.screen);
             // The taskbar.
@@ -9500,6 +9523,17 @@ pub mod desk {
             assert!(files_row(&desk, FILES_ROWS - 1).contains("Let go to move it into /notes."));
             desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
             assert!(desk.files.exists("notes/hello.txt") && !desk.files.exists("hello.txt"));
+            // With Ctrl held one by one, and Delete is about them all.
+            for row in [2, 3] {
+                desk.key(LEFT_CTRL, true, facts, &mut b.screen).unwrap();
+                let (x, y) = cell_of(&desk, FILES_ID, (row, 5), size);
+                click(&mut desk, x, y, &mut b.screen);
+                desk.key(LEFT_CTRL, false, facts, &mut b.screen).unwrap();
+            }
+            press(&mut desk, 0x4c, &mut b.screen);
+            assert_eq!(files_row(&desk, FILES_ROWS - 1).trim_end(), " Delete 2 entries? Press Delete again.");
+            press(&mut desk, 0x29, &mut b.screen);
+            assert!(files_row(&desk, 2).starts_with("   docs/"), "{}", files_row(&desk, 2));
             // WolfEditor: a word by two presses, a part by a drag, typed over.
             desk.files.go_to("notes");
             desk.show_files().unwrap();
