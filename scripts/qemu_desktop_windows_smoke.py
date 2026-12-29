@@ -8,7 +8,8 @@ programs it starts and listens to. What comes out runs, and a second Ninja
 finds nothing to do. 7-Zip, as it was published, packs two files and unpacks
 them. Another program that is called win may not do what win
 may. `solid.exe` draws with
-Direct3D 11, reads what it drew, and turns a box in its window. `gui.exe` checks windows, drawing, controls and settings,
+Direct3D 11, reads what it drew, and turns a box in its window.
+`play.exe` does what games do with the published SDL2.dll, on Direct3D 11 too. `gui.exe` checks windows, drawing, controls and settings,
 and then says what a person does with its window by keys and mouse. In
 Notepad2, as it was published, a program is written, saved, opened again and
 shown in its colours. On one processor and on two.
@@ -27,12 +28,13 @@ from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "play.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
     ("win throw", 0, []),
     ("win solid", 0, []),
+    ("win play", 0, []),
     ("win yasm --version", 0, []),
     ("win ninja", 0, [0, 0, 0, 0]),
     ("win hello", 36, []),
@@ -234,6 +236,24 @@ def use_solid(person: Person) -> None:
     person.press("alt", "f4")
 
 
+def use_play(person: Person) -> None:
+    """See what play.exe drew with SDL, and move its square by a key and the mouse."""
+    person.desktop.wait("path=data/win/play.txt bytes=5\r\n", 0)
+
+    def drawn(square: int) -> bool:
+        screen = person.look()
+        places = [(25, 25, "ff8000"), (110, 30, "ff0000"), (150, 30, "00ff00"), (60, 110, "1020b0"), (150, 150, "ffffff"), (230, 116, "ff0000"), (5, 5, "204060"),
+                  (square, 170, "ffffff"), (square + 19, 189, "ffffff"), (square - 1, 180, "204060"), (square + 20, 180, "204060")]
+        return all(colour(screen, 69 + x, 96 + y) == wanted for x, y, wanted in places)
+
+    until("SDL's picture", lambda: drawn(10))
+    person.press("right")
+    until("its square further right", lambda: drawn(60))
+    person.click(69 + 200, 96 + 60)
+    until("its square where it was clicked", lambda: drawn(200))
+    person.press("alt", "f4")
+
+
 def write_with_notepad2(person: Person) -> None:
     desktop = person.desktop
     begun = len(desktop.output)
@@ -257,7 +277,7 @@ def read_with_notepad2(person: Person) -> None:
     person.press("alt", "f4")
 
 
-ACTIONS = {"win solid": use_solid, "win gui": use_gui, "win notepad2": write_with_notepad2, "win notepad2 wolf.c": read_with_notepad2}
+ACTIONS = {"win solid": use_solid, "win play": use_play, "win gui": use_gui, "win notepad2": write_with_notepad2, "win notepad2 wolf.c": read_with_notepad2}
 
 
 def run(iso: Path, programs: Path, cpus: int) -> str:

@@ -239,6 +239,20 @@ pub fn map(flags: u32, from: *const u16, count: i32, to: *mut u16, room: i32) ->
 }
 
 /// `CompareStringW`: 1 less, 2 the same, 3 more.
+/// The same of texts in UTF-8.
+pub fn compare_narrow(flags: u32, a: *const u8, a_count: i32, b: *const u8, b_count: i32) -> i32 {
+    if a.is_null() || b.is_null() {
+        thread::set_error(INVALID_PARAMETER);
+        return 0;
+    }
+    let units = |at: *const u8, count: i32| -> Vec<u16> {
+        let text = if count < 0 { narrow(at) } else { String::from_utf8_lossy(crate::raw::bytes(at, count as usize)).into_owned() };
+        text.encode_utf16().chain([0]).collect()
+    };
+    // The count of its own is what tells an end among them.
+    let (a, b) = (units(a, a_count), units(b, b_count));
+    compare(flags, a.as_ptr(), a.len() as i32 - 1, b.as_ptr(), b.len() as i32 - 1)
+}
 pub fn compare(flags: u32, a: *const u16, a_count: i32, b: *const u16, b_count: i32) -> i32 {
     if a.is_null() || b.is_null() {
         thread::set_error(INVALID_PARAMETER);

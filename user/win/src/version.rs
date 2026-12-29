@@ -77,6 +77,10 @@ pub extern "win64" fn size_a(_path: *const u8, handle: *mut u32) -> u32 {
     set_error(NONE);
     0
 }
+pub extern "win64" fn none_a() -> u32 {
+    set_error(NONE);
+    0
+}
 
 // UXTHEME: no themes are active, and programs draw as they do without them.
 
