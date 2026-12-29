@@ -20,18 +20,12 @@ mod calculator;
 
 use calculator::TEXT;
 use wolfos::access::{Access, Did, Focus, Role, LIVE};
-use wolfos::{Gfx, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_RESIZE, EV_SCALE};
+use wolfos::look::{Look, Theme};
+use wolfos::{Gfx, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_LOOK, EV_RESIZE, EV_SCALE};
 
 /// The keys, four to a row. C clears, < takes one key back.
 const KEYS: &[u8; 20] = b"C()/789*456-123+0.%=";
 const LONGEST: usize = 64;
-const BACKGROUND: u32 = 0xff1e_2430;
-const DISPLAY: u32 = 0xff11_151d;
-const KEY: u32 = 0xff33_3d50;
-const SIGN: u32 = 0xff3f_4f6e;
-const EQUALS: u32 = 0xffd9_904a;
-const TEXT_COLOUR: u32 = 0xfff0_f0f0;
-const DIM: u32 = 0xff93_a0b8;
 /// One character of the font, and the display's height.
 const CELL: (i32, i32) = (6, 10);
 const TOP: i32 = 76;
@@ -113,9 +107,10 @@ fn right(list: &mut Gfx, text: &str, y: i32, w: i32, scale: i32, colour: u32) {
     list.text(x as i16, y as i16, colour, scale as u8, text);
 }
 
-fn draw(window: &Window, list: &mut Gfx, access: &mut Access, sum: &Sum, on: usize, size: (i32, i32)) -> bool {
-    list.reset().clear(BACKGROUND).rect(0, 0, size.0 as u16, TOP as u16, DISPLAY);
-    right(list, sum.text(), 12, size.0, 2, TEXT_COLOUR);
+fn draw(window: &Window, list: &mut Gfx, access: &mut Access, sum: &Sum, on: usize, (size, look): ((i32, i32), Look)) -> bool {
+    let colours = look.colours();
+    list.reset().clear(colours.ground).rect(0, 0, size.0 as u16, TOP as u16, colours.field);
+    right(list, sum.text(), 12, size.0, 2, colours.text);
     // The answer so far; an unfinished sum has none yet.
     let mut buffer = [0; TEXT];
     let answer = match calculator::value(sum.text().as_bytes()) {
@@ -123,31 +118,36 @@ fn draw(window: &Window, list: &mut Gfx, access: &mut Access, sum: &Sum, on: usi
         Err(calculator::Error::Syntax(at)) if at >= sum.len => "",
         Err(error) => error.text(),
     };
-    right(list, answer, 46, size.0, 2, DIM);
+    right(list, answer, 46, size.0, 2, colours.dim);
     access.reset();
     access.add(Role::Edit, "sum", sum.text(), (0, 0, size.0, 40));
     access.state(0, LIVE);
     access.add(Role::Label, "answer", answer, (0, 40, size.0, TOP - 40));
     for (n, key) in KEYS.iter().enumerate() {
         let (x, y, w, h) = place(n, size);
-        let colour = match key {
-            b'=' => EQUALS,
-            b'0'..=b'9' | b'.' => KEY,
-            _ => SIGN,
+        let (colour, text) = match key {
+            b'=' => (colours.accent, colours.on_accent),
+            b'0'..=b'9' | b'.' => (colours.button, colours.text),
+            _ => (colours.other, colours.text),
         };
         access.add(Role::Button, name(key), "", (x, y, w, h));
         if on == FIRST + n {
-            list.rect(x as i16 - 3, y as i16 - 3, w as u16 + 6, h as u16 + 6, TEXT_COLOUR);
+            list.rect(x as i16 - 3, y as i16 - 3, w as u16 + 6, h as u16 + 6, colours.text);
+        }
+        // Black keys on black have an edge.
+        if look.theme == Theme::Strong {
+            list.rect(x as i16 - 1, y as i16 - 1, w as u16 + 2, h as u16 + 2, colours.text);
         }
         let label = core::slice::from_ref(key);
         list.rect(x as i16, y as i16, w as u16, h as u16, colour);
-        list.text((x + w / 2 - CELL.0) as i16, (y + h / 2 - CELL.1) as i16, TEXT_COLOUR, 2, core::str::from_utf8(label).unwrap_or("?"));
+        list.text((x + w / 2 - CELL.0) as i16, (y + h / 2 - CELL.1) as i16, text, 2, core::str::from_utf8(label).unwrap_or("?"));
     }
     window.draw(list).is_ok() && window.describe(access, Some(on)).is_ok()
 }
 
 fn window() -> i32 {
     let mut size = (232, 330);
+    let mut look = Look::default();
     let Ok(window) = Window::new(size.0 as u32, size.1 as u32, "Calculator") else { return 3 };
     // SAFETY: the program has one thread; nothing else refers to this.
     let (list, access) = unsafe { (&mut *(&raw mut LIST), &mut *(&raw mut ACCESS)) };
@@ -155,13 +155,14 @@ fn window() -> i32 {
     let mut sum = Sum { text: [0; LONGEST], len: 0, answered: false };
     let mut changed = true;
     loop {
-        if changed && !draw(&window, list, access, &sum, focus.on, size) {
+        if changed && !draw(&window, list, access, &sum, focus.on, (size, look)) {
             return 4;
         }
         changed = true;
         match window.event(1000) {
             Ok(Some(e)) if e.kind == EV_CLOSE => return 0,
             Ok(Some(e)) if e.kind == EV_SCALE => {}
+            Ok(Some(e)) if e.kind == EV_LOOK => look = e.look().unwrap_or(look),
             Ok(Some(e)) if e.kind == EV_RESIZE => size = (i32::from(e.x), i32::from(e.y)),
             Ok(Some(e)) if e.kind == EV_BUTTON && e.down && e.code == 0 => {
                 let (x, y) = (i32::from(e.x), i32::from(e.y));

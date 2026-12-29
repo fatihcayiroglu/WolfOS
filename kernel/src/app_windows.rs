@@ -27,6 +27,11 @@
 //! POINTER has them, and in bytes 2-3 how many steps the wheel was turned,
 //! i16, positive towards the user. It goes to the window under the pointer.
 //!
+//! LOOK (9, ADR-0505) says how the desktop looks: in bytes 2-3 the theme, 0
+//! dark, 1 light, 2 high contrast, and 4 more if nothing should move by
+//! itself; in bytes 4-5 how large text is, in percent. A program that hears
+//! nothing is on a dark desktop with text at 100.
+//!
 //! SCALE (ADR-0457) says how many pixels a hundred units of the window have
 //! now. What was drawn stays, as large as it was; a program that draws
 //! itself again shows with the detail of the new scale. A new window has
@@ -57,6 +62,7 @@ pub const RESIZE: u8 = 5;
 pub const FOCUS: u8 = 6;
 pub const SCALE: u8 = 7;
 pub const WHEEL: u8 = 8;
+pub const LOOK: u8 = 9;
 
 /// One input event as a program reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,6 +136,13 @@ impl Event {
         bytes[0] = SCALE;
         bytes[4..6].copy_from_slice(&percent.to_le_bytes());
         Self { bytes }
+    }
+
+    pub fn look(code: u16, text: u16) -> Self {
+        let mut event = Self::scale(text);
+        event.bytes[0] = LOOK;
+        event.bytes[2..4].copy_from_slice(&code.to_le_bytes());
+        event
     }
 
     pub fn focus(focused: bool) -> Self {

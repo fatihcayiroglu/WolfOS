@@ -7,13 +7,11 @@
 //!
 //! Pure: no devices. The hot spot is the arrow's tip, its top-left pixel.
 
+use wolfos_model::comfort::Ink;
 use wolfos_model::paint::mix;
 
 pub const WIDTH: u32 = 11;
 pub const HEIGHT: u32 = 17;
-
-const OUTLINE: u32 = 0xff00_0000;
-const FILL: u32 = 0xffff_ffff;
 
 /// `#` outline, `o` fill, space shows the screen beneath.
 const SHAPE: [&[u8; WIDTH as usize]; HEIGHT as usize] = [
@@ -36,11 +34,12 @@ const SHAPE: [&[u8; WIDTH as usize]; HEIGHT as usize] = [
     b"      ##   ",
 ];
 
-/// The arrow's pixel at (`col`, `row`) from its tip, if it covers it.
-pub fn pixel(col: u32, row: u32) -> Option<u32> {
+/// Whether the arrow's pixel at (`col`, `row`) from its tip is of its fill or
+/// of its outline, if it covers it.
+fn pixel(col: u32, row: u32) -> Option<bool> {
     match SHAPE.get(row as usize)?.get(col as usize)? {
-        b'#' => Some(OUTLINE),
-        b'o' => Some(FILL),
+        b'#' => Some(false),
+        b'o' => Some(true),
         _ => None,
     }
 }
@@ -91,6 +90,8 @@ const PIXELS: usize = (WIDTH * MOST / 100 * HEIGHT * MOST / 100) as usize;
 pub struct Arrow {
     width: u32,
     height: u32,
+    /// Its fill and its outline.
+    ink: (u32, u32),
     /// How much of each pixel the edge covers, and the fill, in 255ths.
     cover: [[u8; 2]; PIXELS],
 }
@@ -98,12 +99,13 @@ pub struct Arrow {
 impl Arrow {
     /// Nothing yet.
     pub const fn new() -> Self {
-        Self { width: 0, height: 0, cover: [[0; 2]; PIXELS] }
+        Self { width: 0, height: 0, ink: (0, 0), cover: [[0; 2]; PIXELS] }
     }
 
     /// Work it out for the screen's `scale` and the pointer's own `size`, both
     /// in percent. Together they can be more than either's type holds.
-    pub fn shape(&mut self, scale: u16, size: u16) {
+    pub fn shape(&mut self, scale: u16, size: u16, ink: Ink) {
+        self.ink = ink.colours();
         let percent = (u32::from(scale) * u32::from(size) / 100).clamp(1, MOST);
         let length = |units: u32| (units * percent).div_ceil(100);
         (self.width, self.height) = (length(WIDTH), length(HEIGHT));
@@ -111,8 +113,8 @@ impl Arrow {
             for col in 0..self.width {
                 self.cover[(row * self.width + col) as usize] = if percent == 100 {
                     match pixel(col, row) {
-                        Some(OUTLINE) => [255, 0],
-                        Some(_) => [0, 255],
+                        Some(false) => [255, 0],
+                        Some(true) => [0, 255],
                         None => [0, 0],
                     }
                 } else {
@@ -134,7 +136,7 @@ impl Arrow {
                 let at = tip.0 + col as i32 - corner.0;
                 let Some(pixel) = usize::try_from(at).ok().and_then(|at| line.get_mut(at)) else { continue };
                 let [edge, fill] = self.cover[(row * self.width + col) as usize].map(u32::from);
-                *pixel = mix(FILL, mix(OUTLINE, *pixel, edge), fill);
+                *pixel = mix(self.ink.0, mix(self.ink.1, *pixel, edge), fill);
             }
         }
     }
@@ -165,22 +167,25 @@ fn covered(shape: &[(i32, i32)], col: u32, row: u32, percent: u32) -> u8 {
 mod tests {
     use super::*;
 
+    const FILL: u32 = Ink::White.colours().0;
+    const OUTLINE: u32 = Ink::White.colours().1;
+
     #[test]
     fn the_arrow_is_outlined_filled_and_transparent_elsewhere() {
-        assert_eq!(pixel(0, 0), Some(OUTLINE));
+        assert_eq!(pixel(0, 0), Some(false));
         assert_eq!(pixel(1, 0), None);
-        assert_eq!(pixel(1, 2), Some(FILL));
+        assert_eq!(pixel(1, 2), Some(true));
         assert_eq!(pixel(WIDTH, 0), None);
         assert_eq!(pixel(0, HEIGHT), None);
         let mut outline = 0;
         let mut fill = 0;
         for row in 0..HEIGHT {
             // Every row has an outline pixel, so the arrow reads on any colour.
-            assert!((0..WIDTH).any(|c| pixel(c, row) == Some(OUTLINE)), "row {row}");
+            assert!((0..WIDTH).any(|c| pixel(c, row) == Some(false)), "row {row}");
             for col in 0..WIDTH {
                 match pixel(col, row) {
-                    Some(OUTLINE) => outline += 1,
-                    Some(FILL) => fill += 1,
+                    Some(false) => outline += 1,
+                    Some(true) => fill += 1,
                     _ => {}
                 }
             }
@@ -201,10 +206,24 @@ mod tests {
 
     fn drawn(percent: u16, corner: (i32, i32), size: (u32, u32), tip: (i32, i32), under: u32) -> Vec<u32> {
         let mut arrow = Box::new(Arrow::new());
-        arrow.shape(percent, 100);
+        arrow.shape(percent, 100, Ink::White);
         let mut tile = vec![under; (size.0 * size.1) as usize];
         arrow.draw(&mut tile, corner, size.0, tip);
         tile
+    }
+
+    #[test]
+    fn it_has_the_colour_chosen() {
+        let mut arrow = Box::new(Arrow::new());
+        for &(ink, name) in Ink::ALL {
+            for percent in [100, 300] {
+                arrow.shape(percent, 100, ink);
+                let mut tile = vec![0xff40_8020; 40 * 60];
+                arrow.draw(&mut tile, (0, 0), 40, (0, 0));
+                let (fill, edge) = ink.colours();
+                assert!(tile.contains(&fill) && tile.contains(&edge), "{name} at {percent}%");
+            }
+        }
     }
 
     #[test]
@@ -216,7 +235,7 @@ mod tests {
             for (n, &got) in tile.iter().enumerate() {
                 let (x, y) = (corner.0 + n as i32 % 20 - 10, corner.1 + n as i32 / 20 - 9);
                 let of_arrow = (x >= 0 && y >= 0).then(|| pixel(x as u32, y as u32)).flatten();
-                assert_eq!(got, of_arrow.unwrap_or(under), "{x},{y}");
+                assert_eq!(got, of_arrow.map_or(under, |fill| if fill { FILL } else { OUTLINE }), "{x},{y}");
             }
         }
     }
@@ -255,7 +274,7 @@ mod tests {
     fn a_large_pointer_on_a_fine_screen_is_as_large_as_asked() {
         let mut arrow = Box::new(Arrow::new());
         for (scale, size, percent) in [(100, 100, 100), (75, 150, 112), (400, 150, 600), (400, 200, 800), (800, 200, MOST)] {
-            arrow.shape(scale, size);
+            arrow.shape(scale, size, Ink::White);
             assert_eq!((arrow.width, arrow.height), ((WIDTH * percent).div_ceil(100), (HEIGHT * percent).div_ceil(100)), "{scale} {size}");
         }
     }
@@ -268,7 +287,7 @@ mod tests {
                 let view = Viewport::scaled(3840, 2160, percent).unwrap();
                 let (width, height) = view.logical_size();
                 let mut arrow = Box::new(Arrow::new());
-                arrow.shape(percent, size);
+                arrow.shape(percent, size, Ink::White);
                 for at in 0..8 {
                     let own = area(100 + at, 90 + at, width, height, size).unwrap();
                     let (x, y, w, h) = reach(own, width, height);

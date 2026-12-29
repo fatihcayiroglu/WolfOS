@@ -17,6 +17,7 @@ pub mod access_tree;
 pub mod acpi_access;
 pub mod aml_vm;
 pub mod ati_2d;
+pub mod comfort;
 pub mod device_manager;
 pub mod embedded_controller;
 pub mod device_profile;
@@ -77,8 +78,12 @@ pub mod typeset;
 pub mod unicode_tables;
 pub mod words;
 pub mod unicode_text;
+pub mod motion;
+pub mod notices;
+pub mod overview;
 pub mod snap;
 pub mod spaces;
+pub mod theme;
 pub mod trash;
 pub mod display_scale;
 pub mod ease;
@@ -119,6 +124,7 @@ pub mod vfs_path;
 
 // WolfAudio: the PCM service with its consent and volumes, the mixer that
 // shares a device, and the cursors of a device's never-stopping buffer.
+pub mod arrangement;
 pub mod audio_mixer;
 pub mod audio_route;
 pub mod audio_ring;

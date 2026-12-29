@@ -524,6 +524,11 @@ impl<'a, const N: usize> Compositor<'a, N> {
         window.x = x;
         window.y = y;
         let new = Area::of(window);
+        // Where a hidden one stands nobody sees.
+        #[cfg(any(test, wolfos_desktop))]
+        if window.hidden {
+            return Ok(());
+        }
         // Each part is clipped before they are joined, so a window coming
         // from far off screen doesn't stretch the damage across it.
         self.damage(old);
@@ -713,6 +718,9 @@ impl<'a, const N: usize> Compositor<'a, N> {
         let old = Area::of(window);
         (window.width, window.height) = (width, height);
         let new = Area::of(window);
+        if window.hidden {
+            return Ok(());
+        }
         self.damage(old);
         self.damage(new);
         Ok(())
@@ -741,6 +749,17 @@ impl<'a, const N: usize> Compositor<'a, N> {
     pub fn take_changes(&mut self) -> Changes {
         self.damage = Area { x0: 0, y0: 0, x1: 0, y1: 0 };
         core::mem::replace(&mut self.changes, Changes::NONE)
+    }
+
+    /// Whether what changed and was not shown yet is where a window is,
+    /// hidden or not.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn touched(&self, id: u32) -> Result<bool, Error> {
+        let area = Area::of(self.window(self.find(id)?));
+        Ok(self.changes.iter().any(|part| {
+            let both = Area::from(part).intersect(area);
+            both.x0 < both.x1 && both.y0 < both.y1
+        }))
     }
 
     /// A window's top-left corner and size.
@@ -900,6 +919,12 @@ impl<'a, const N: usize> Compositor<'a, N> {
         self.raise(id)?;
         self.focus = Some(id);
         Ok(())
+    }
+
+    /// No window has the keyboard.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn unfocus(&mut self) {
+        self.focus = None;
     }
 
     /// The top window whose pixel at screen point `(x, y)` is not fully

@@ -503,6 +503,9 @@ desktop-session-smoke:
 	# Commands, the magnifier, the screen reader and the keyboard (ADR-0460).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_access_smoke.py
 	python3 scripts/qemu_desktop_access_smoke.py $(OUT)/wolfos-normal.iso
+	# Notices, the launcher, colours, slow keys and desktops kept (ADR-0504).
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_comfort_smoke.py
+	python3 scripts/qemu_desktop_comfort_smoke.py $(OUT)/wolfos-normal.iso
 	# What kind of machine the firmware describes (ADR-0469).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_device_smoke.py
 	python3 scripts/qemu_desktop_device_smoke.py $(OUT)/wolfos-normal.iso
@@ -1929,6 +1932,8 @@ test:
 	$(OUT)/wolfir_tests
 	rustc --edition=2024 --test user/sdk/rust/access.rs -o $(OUT)/sdk_access_tests
 	$(OUT)/sdk_access_tests
+	rustc --edition=2024 --test user/sdk/rust/look.rs -o $(OUT)/sdk_look_tests
+	$(OUT)/sdk_look_tests
 	rustc --edition=2024 --test user/sdk/rust/date.rs -o $(OUT)/sdk_date_tests
 	$(OUT)/sdk_date_tests
 	rustc --edition=2024 --test user/sdk/rust/heap.rs -o $(OUT)/sdk_heap_tests

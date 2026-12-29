@@ -468,6 +468,9 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     fn access(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<(), win_calls::Refused> {
         self.0.program_access(pid, handle, list).map_err(refused)
     }
+    fn notice(&mut self, pid: u64, handle: u64, text: &str) -> Result<(), win_calls::Refused> {
+        self.0.program_notice(pid, handle, text).map_err(refused)
+    }
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
         Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))
     }
@@ -494,6 +497,7 @@ fn refused(error: desk::ProgramError) -> win_calls::Refused {
         // process holds as much as it may.
         desk::ProgramError::Gpu(wolfgpu::Error::Quota | wolfgpu::Error::Full) => win_calls::Refused::Full,
         desk::ProgramError::NoImage => win_calls::Refused::Handle,
+        desk::ProgramError::Later => win_calls::Refused::Later,
         // The image pool has no range that large now.
         desk::ProgramError::Memory(wolfgpu_memory::Error::NoRoom | wolfgpu_memory::Error::TooManyBlocks) => {
             win_calls::Refused::Full
@@ -1540,9 +1544,10 @@ fn usb_points() -> bool {
 /// The next byte from either port, sleeping until an IRQ brings one: the
 /// queues are checked with interrupts off, then `sti; hlt` together. Audio
 /// goes on meanwhile: the clock wakes this loop 100 times a second.
-/// What was painted is shown at the display's next refresh.
-fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>, mut refresh: impl FnMut()) -> Input {
-    let idle_until = user_app::ticks() + u64::from(user_app::TICK_HZ);
+/// What was painted is shown at the display's next refresh. By `wakes` the
+/// desk has something to do of its own.
+fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>, wakes: Option<u64>, mut refresh: impl FnMut()) -> Input {
+    let idle_until = (user_app::ticks() + u64::from(user_app::TICK_HZ)).min(wakes.unwrap_or(u64::MAX));
     loop {
         services.borrow_mut().poll();
         crate::desktop_disk::carry_on();
@@ -2160,7 +2165,7 @@ fn desktop(
     while crate::device_watch::heard().is_some() {}
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     loop {
-        let input = next(&mut keyboard, &mut pointer, &services, || shown.present(&desk));
+        let input = next(&mut keyboard, &mut pointer, &services, desk.wakes(), || shown.present(&desk));
         // Two presses are one double click only if they are close in time.
         desk.tell_ticks(user_app::ticks());
         match input {
@@ -2180,6 +2185,13 @@ fn desktop(
                     prove(&mut desk);
                 }
                 watch_devices(&mut watch, now, &mut desk);
+                if let Err(error) = desk.step_motion(now, &mut shown) {
+                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=motion reason={error}\n"));
+                }
+                let done = desk.held_key(|| facts(&boot), &mut shown);
+                if ran(done, "key", &boot, &packets, &services, &mut desk, &mut shown) {
+                    return halt(&mut desk, &services);
+                }
                 let done = desk.go_on(|| facts(&boot), &mut shown);
                 report_check(&mut desk);
                 if ran(done, "disk", &boot, &packets, &services, &mut desk, &mut shown) {

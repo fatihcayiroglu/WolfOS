@@ -3,7 +3,8 @@
  *
  * It opens a 320x200 window, then every half second draws 16 bars whose
  * heights follow the clock, with a caption, until Q or the close button.
- * Space pauses it. A resize redraws at the new size. It prints how many
+ * Space pauses it, N tells the person the tick as a notice. Its colours are
+ * the desktop's (ADR-0505). A resize redraws at the new size. It prints how many
  * frames it drew and exits 0, or the step that went wrong.
  */
 #include "wolfos.h"
@@ -17,13 +18,13 @@ static u32 bar_height(u64 t, int i, u32 room) {
     return (u32)(4 + level * (room - 8) / 16);
 }
 
-static i64 draw(i64 win, u32 w, u32 h, u64 t, int paused) {
+static i64 draw(i64 win, u32 w, u32 h, u64 t, int paused, struct wolf_look look) {
     gfx_reset(&list);
-    gfx_clear(&list, 0xff141824);
-    gfx_rect(&list, 0, 0, (int)w, 20, 0xff252c3e);
+    gfx_clear(&list, look.field);
+    gfx_rect(&list, 0, 0, (int)w, 20, look.ground);
     char caption[48];
     snprintf(caption, sizeof caption, "plot: tick %lu%s", t, paused ? " (paused)" : "");
-    gfx_text(&list, 6, 6, 0xffe8e8f0, 1, caption);
+    gfx_text(&list, 6, 6, look.ink, 1, caption);
     u32 room = h > 40 ? h - 30 : 10;
     int bars = 16;
     int gap = 4;
@@ -34,7 +35,7 @@ static i64 draw(i64 win, u32 w, u32 h, u64 t, int paused) {
         u32 colour = 0xff000000 | ((u32)(80 + i * 10) << 16) | ((u32)(160 - i * 6) << 8) | 0xd0;
         gfx_rect(&list, gap + i * (bw + gap), (int)(h - 4 - bh), bw, (int)bh, colour);
     }
-    gfx_line(&list, 0, (int)h - 3, (int)w - 1, (int)h - 3, 0xff5a6480);
+    gfx_line(&list, 0, (int)h - 3, (int)w - 1, (int)h - 3, look.dim);
     return gfx_draw(win, &list);
 }
 
@@ -44,7 +45,8 @@ int main(void) {
     if (win < 0) return 1;
     u64 frames = 0, tick = 0;
     int paused = 0;
-    if (draw(win, w, h, tick, paused) <= 0) return 2;
+    struct wolf_look look = wolf_look(0);
+    if (draw(win, w, h, tick, paused, look) <= 0) return 2;
     frames++;
     for (;;) {
         struct wolf_event e;
@@ -58,13 +60,21 @@ int main(void) {
             char c = (char)(e.text[0] | 0x20);
             if (c == 'q') break;
             if (c == ' ') paused = !paused;
+            if (c == 'n') {
+                char text[48];
+                int len = snprintf(text, sizeof text, "tick %lu", tick);
+                i64 told = wolf_win_notice(win, text, (size_t)len);
+                if (told != 0 && told != -EAGAIN) return 6;
+            }
         } else if (e.kind == EV_RESIZE) {
             w = (u32)e.x;
             h = (u32)e.y;
+        } else if (e.kind == EV_LOOK) {
+            look = wolf_look(&e);
         } else if (e.kind != EV_SCALE) {
             continue;
         }
-        if (draw(win, w, h, tick, paused) <= 0) return 4;
+        if (draw(win, w, h, tick, paused, look) <= 0) return 4;
         frames++;
     }
     if (wolf_win_destroy(win) != 0) return 5;

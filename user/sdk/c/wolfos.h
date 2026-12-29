@@ -22,7 +22,7 @@ enum {
     SYS_PUTC = 4, SYS_OPEN = 6, SYS_READ = 7, SYS_CLOSE = 8, SYS_EXIT_STATUS = 9,
     SYS_YIELD = 20, SYS_GETPID = 21, SYS_TICKS = 22, SYS_SLEEP = 23,
     SYS_CREATE = 24, SYS_WRITE = 25, SYS_SEEK = 26, SYS_LIST = 27,
-    SYS_WIN_CREATE = 30, SYS_WIN_DRAW = 31, SYS_WIN_EVENT = 32, SYS_WIN_DESTROY = 33,
+    SYS_WIN_CREATE = 30, SYS_WIN_DRAW = 31, SYS_WIN_EVENT = 32, SYS_WIN_DESTROY = 33, SYS_WIN_NOTICE = 37,
     SYS_IMAGE_CREATE = 34, SYS_IMAGE_WRITE = 35, SYS_IMAGE_DESTROY = 36,
     SYS_MEM_MAP = 40, SYS_MEM_UNMAP = 41, SYS_MEM_PROTECT = 42,
     SYS_SHM_CREATE = 43, SYS_SHM_GRANT = 44, SYS_SHM_ATTACH = 45, SYS_SHM_DETACH = 46,
@@ -189,6 +189,9 @@ static inline i64 wolf_win_create(u32 w, u32 h, const char *title, size_t len) {
 }
 static inline i64 wolf_win_draw(i64 win, const void *list, size_t len) { return wolf_call(SYS_WIN_DRAW, (u64)win, (u64)list, len); }
 static inline i64 wolf_win_event(i64 win, void *record16, u64 timeout) { return wolf_call(SYS_WIN_EVENT, (u64)win, (u64)record16, timeout); }
+/* Tell the person something under the window's title (ADR-0505), one line of
+ * up to 96 bytes; -EAGAIN within five seconds of the last. */
+static inline i64 wolf_win_notice(i64 win, const char *text, size_t len) { return wolf_call(SYS_WIN_NOTICE, (u64)win, (u64)text, len); }
 static inline i64 wolf_win_destroy(i64 win) { return wolf_call(SYS_WIN_DESTROY, (u64)win, 0, 0); }
 
 /* What a window is made of, told to the screen reader and the magnifier, and
@@ -360,10 +363,22 @@ struct wolf_event {
     char text[4];
     u8 dropped, waiting;
 };
-enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6, EV_SCALE = 7, EV_WHEEL = 8 };
+enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6, EV_SCALE = 7, EV_WHEEL = 8, EV_LOOK = 9 };
 /* EV_SCALE (ADR-0457): the window has x pixels to a hundred units now, 100
  * until told. What was drawn stays; drawn again, it has the new detail. */
 /* EV_WHEEL (ADR-0468): (i16)code steps, positive towards the user, at x, y. */
+/* EV_LOOK (ADR-0505): the desktop looks as wolf_look says now. Start with
+ * wolf_look(0): dark, moving, text at 100 percent. */
+enum wolf_theme { THEME_DARK, THEME_LIGHT, THEME_STRONG };
+struct wolf_look {
+    enum wolf_theme theme;
+    int still; /* nothing should move by itself */
+    int text;  /* how large the person wants text, in percent */
+    /* Colours that can be read on each other: text on ground, field, button
+     * and other; dim on ground and field; on_accent on accent. */
+    u32 ground, field, button, other, accent, ink, dim, on_accent;
+};
+struct wolf_look wolf_look(const struct wolf_event *event);
 /* The first pixel of unit `at` in such a window. */
 static inline u32 wolf_pixel(u32 at, u32 percent) { return (u32)(((u64)at * percent + 99) / 100); }
 

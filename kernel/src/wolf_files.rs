@@ -17,10 +17,13 @@ use crate::wolffs;
 mod trash_folder;
 #[path = "wolf_files_marks.rs"]
 mod marks;
+#[path = "wolf_files_tabs.rs"]
+mod tabs;
 pub use trash_folder::TRASH;
 use marks::{Marks, Slots};
 pub use marks::Pick;
-use trash_folder::{Below, ORIGINS, ORIGINS_BYTES, SHOWN, Work};
+use tabs::Tabs;
+use trash_folder::{Below, ORIGINS, ORIGINS_BYTES, SHOWN, Work, within};
 pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
 pub use wolffs::Error;
@@ -56,7 +59,7 @@ pub const SEED: [(&str, Option<&[u8]>); 6] = [
     ),
     (
         "docs/keys.txt",
-        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\n\nIn WolfFiles Space marks, Ctrl-A all, Escape none.\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it, then Up/Down a quarter;\n             with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
+        Some(b"Alt-Tab      switch windows, with Shift the other way\nLeft GUI     open the launcher\nTab, Up/Down move in a list; Home, End and Page too\nEnter        open a folder or file\nBackspace    up one folder, or close a file\nAlt-F4       close a window\nLeft GUI-Tab all windows side by side: arrows and Enter,\n             Delete closes one, 1-4 another desktop\n\nIn WolfFiles Space marks, Ctrl-A all, Escape none.\nCtrl-T opens a tab, Ctrl-W closes it, Ctrl-Tab goes on.\n\nWith Left GUI held:\n1-5          WolfTerminal, WolfMonitor, WolfSettings,\n             WolfFiles, WolfEditor\nT            the taskbar, by the arrows\nUp/Down      a window as large as the screen, and back\nLeft/Right   half of it, then Up/Down a quarter;\n             with Shift the other screen\nAlt-arrows   move a window; with Shift change its size\nCtrl-arrows  the desktop beside; Shift takes a window along\nCtrl-1 to 4  a desktop\n+ and -      the magnifier\nR, P         read all of a window; hold the voice\nPage         the reader's words before and after\nLeft Ctrl alone hushes the voice.\n\"access\" in WolfTerminal sets the rest.\n"),
     ),
     ("notes/today.txt", Some(b"Try WolfFiles from the taskbar or the launcher.\n")),
     ("hello.txt", Some(b"Hello from WolfFS.\n")),
@@ -306,6 +309,8 @@ const BACKSPACE: u16 = 0x2a;
 const ESCAPE: u16 = 0x29;
 const DELETE: u16 = 0x4c;
 const SPACE: u16 = 0x2c;
+const TAB: u16 = 0x2b;
+const KEY_W: u16 = 0x1a;
 const KEY_A: u16 = 0x04;
 const KEY_X: u16 = 0x1b;
 const KEY_V: u16 = 0x19;
@@ -510,6 +515,9 @@ pub struct Files<'a> {
     /// left the row it was on.
     carried: Option<(Held, bool)>,
     marks: Marks,
+    tabs: Tabs,
+    /// The column of the window the pointer is at, as the caller has it.
+    pub col: i32,
     /// Whether Shift is held, as the caller has it.
     pub shift: bool,
     /// And whether Ctrl is.
@@ -645,6 +653,8 @@ impl<'a> Files<'a> {
             first: 0,
             carried: None,
             marks: Marks::NEW,
+            tabs: Tabs::NEW,
+            col: 0,
             shift: false,
             ctrl: false,
             cut: None,
@@ -677,7 +687,7 @@ impl<'a> Files<'a> {
         self.copying = false;
         self.by_size = false;
         self.edit = None;
-        (self.undo, self.work, self.marks) = (None, None, Marks::NEW);
+        (self.undo, self.work, self.marks, self.tabs) = (None, None, Marks::NEW, Tabs::NEW);
         if let Err(error) = self.seed() {
             self.volume = None;
             self.error = Some(error);
@@ -872,7 +882,7 @@ impl<'a> Files<'a> {
         self.cut = None;
         self.copying = false;
         self.edit = None;
-        (self.undo, self.work, self.marks) = (None, None, Marks::NEW);
+        (self.undo, self.work, self.marks, self.tabs) = (None, None, Marks::NEW, Tabs::NEW);
     }
 
     /// Attach the existing boot archive; legacy disks with a root
@@ -1191,10 +1201,11 @@ impl<'a> Files<'a> {
     /// Delete the file or empty folder `path`, in one transaction.
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {
         if self.archive_path(path) { return Err(Error::ReadOnly); }
-        let slot = self.slot_of(path);
+        let (slot, id) = (self.slot_of(path), self.entry(path).and_then(|entry| entry.id()));
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.remove(&mut self.disk, &mut self.scratch, path)?;
         self.unmark(slot);
+        self.tabs.forget(id);
         Ok(())
     }
 
@@ -1202,9 +1213,12 @@ impl<'a> Files<'a> {
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
         if self.archive_path(from) || self.archive_path(to) { return Err(Error::ReadOnly); }
         let slots = [self.slot_of(from), self.slot_of(to)];
+        // An empty folder there is replaced; to its own name nothing goes.
+        let id = self.entry(to).and_then(|entry| entry.id()).filter(|_| slots[0] != slots[1]);
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.rename(&mut self.disk, &mut self.scratch, from, to)?;
         slots.into_iter().for_each(|slot| self.unmark(slot));
+        self.tabs.forget(id);
         Ok(())
     }
 
@@ -1304,7 +1318,7 @@ impl<'a> Files<'a> {
     /// The first row of the list to show in a window of `rows`: the one it
     /// was, unless what is chosen is not to be seen then.
     fn first_row(&self, rows: usize, len: usize) -> usize {
-        let room = rows.saturating_sub(3).max(1);
+        let room = rows.saturating_sub(3 + self.above()).max(1);
         self.first.clamp((self.selected + 1).saturating_sub(room), self.selected).min(len.saturating_sub(room))
     }
 
@@ -1314,7 +1328,7 @@ impl<'a> Files<'a> {
 
     /// The entry in the window's row `row`.
     fn at_row(&self, row: i32) -> Option<usize> {
-        let row = usize::try_from(row).ok()?.checked_sub(2).filter(|&row| row < self.grid.1.saturating_sub(3))?;
+        let row = usize::try_from(row).ok()?.checked_sub(2 + self.above()).filter(|&row| row < self.grid.1.saturating_sub(3 + self.above()))?;
         let len = self.listing().len;
         Some(self.first_row(self.grid.1, len) + row).filter(|&at| at < len)
     }
@@ -1327,7 +1341,10 @@ impl<'a> Files<'a> {
         if self.asking() || self.working() || self.volume.is_none() {
             return Event::None;
         }
-        if row == 0 && twice {
+        if row == 0 && self.above() > 0 {
+            return self.press_tab();
+        }
+        if row == self.above() as i32 && twice {
             return self.key(BACKSPACE, true, b"");
         }
         if self.viewing.is_some() {
@@ -1353,7 +1370,10 @@ impl<'a> Files<'a> {
         if self.archive_dir != ArchiveDir::Primary {
             return None;
         }
-        if row == 0 && self.dir != 0 {
+        if row == 0 && self.above() > 0 {
+            return self.tab_target();
+        }
+        if row == self.above() as i32 && self.dir != 0 {
             let mut path = [0; PATH_BYTES];
             return Some(Held::of(self.path(&mut path).rsplit_once('/').map_or("", |split| split.0)));
         }
@@ -1801,7 +1821,7 @@ impl<'a> Files<'a> {
 
     /// Where Home, End and the Page keys go in a list of `count`.
     fn paged(&self, usage: u16, count: usize) -> usize {
-        let page = self.grid.1.saturating_sub(4).max(1);
+        let page = self.grid.1.saturating_sub(4 + self.above()).max(1);
         match usage {
             HOME => 0,
             END => count - 1,
@@ -1815,6 +1835,9 @@ impl<'a> Files<'a> {
         // Any other key than a second Delete, or E, takes back the question.
         if usage != DELETE && usage != KEY_E && usage < FIRST_MODIFIER && self.confirm.take().is_some() {
             self.note = Note::None;
+        }
+        if self.ctrl && let Some(event) = self.tabs_key(usage) {
+            return event;
         }
         if self.viewing.is_none() && let Some(event) = self.marks_key(usage, count) {
             return event;
@@ -1917,7 +1940,7 @@ impl<'a> Files<'a> {
             }
             UP | DOWN | HOME | END | PAGE_UP | PAGE_DOWN if self.viewing.is_some() => {
                 let (cols, rows) = self.grid;
-                let room = rows.saturating_sub(3).max(1);
+                let room = rows.saturating_sub(3 + self.above()).max(1);
                 let last = self.viewed().map_or(0, |text| rows_of(text, cols.saturating_sub(1)).count()).saturating_sub(room);
                 let top = match usage {
                     UP => self.top.saturating_sub(1),
@@ -2011,7 +2034,11 @@ impl<'a> Files<'a> {
     /// written, or `None` if `out` is too small.
     pub fn text_to(&self, cols: usize, rows: usize, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<()> {
         let mut w = Writer { sink };
-        w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m /")?;
+        w.put(b"\x1b[?25l\x1b[H\x1b[2J")?;
+        if self.above() > 0 {
+            self.tabs_text(&mut w, cols)?;
+        }
+        w.put(b"\x1b[1m /")?;
         let mut path = [0u8; PATH_BYTES];
         let mut shown = self.path(&mut path);
         if self.in_trash() {
@@ -2085,7 +2112,7 @@ impl<'a> Files<'a> {
             }
         }
         // The last row is kept for the note.
-        let room = rows.saturating_sub(3);
+        let room = rows.saturating_sub(3 + self.above());
         if let Some(text) = self.viewed() {
             // The file's lines, a long one going on in the next row.
             let wide = cols.saturating_sub(1);
@@ -3635,6 +3662,83 @@ mod tests {
         files.key(KEY_A, true, &[1]);
         files.ctrl = false;
         assert_eq!(marked(&files), ["docs", "many", "notes", "hello.txt"]);
+    }
+
+    fn ctrl(files: &mut Files<'_>, usage: u16) -> Event {
+        files.ctrl = true;
+        let event = files.key(usage, true, b"");
+        files.ctrl = false;
+        event
+    }
+
+    #[test]
+    fn tabs_keep_what_each_shows() {
+        let mut files = with_many();
+        let mut path = [0; PATH_BYTES];
+        // One alone takes no row, and is not closed.
+        assert_eq!((ctrl(&mut files, KEY_W), ctrl(&mut files, TAB)), (Event::None, Event::None));
+        assert_eq!(rows(&files, 50, 16)[0], " /many");
+        files.key(END, true, b"");
+        files.key(SPACE, true, b" ");
+        assert_eq!(ctrl(&mut files, KEY_T), Event::Changed);
+        assert_eq!((marked(&files).len(), files.selected), (0, 5));
+        files.go_to("notes");
+        files.key(KEY_S, true, b"s");
+        let shown = rows(&files, 50, 16);
+        assert!(shown[0].starts_with(" many") && shown[0].contains("[notes]") && shown[1] == " /notes", "{shown:?}");
+        // Back and forth, each as it was left.
+        assert_eq!(ctrl(&mut files, TAB), Event::Changed);
+        assert_eq!((files.path(&mut path), files.selected, files.by_size), ("many", 5, false));
+        files.shift = true;
+        ctrl(&mut files, TAB);
+        files.shift = false;
+        assert_eq!((files.path(&mut path), files.by_size), ("notes", true));
+        // What was cut in one goes to the other.
+        ctrl(&mut files, TAB);
+        files.key(KEY_X, true, b"x");
+        ctrl(&mut files, TAB);
+        files.key(KEY_V, true, b"v");
+        assert!(files.exists("notes/4") && !files.exists("many/4"));
+        // The pointer: rows are one further down, the tabs above them.
+        files.col = 2;
+        assert_eq!(files.press_row(0, false, Pick::One), Event::Changed);
+        assert_eq!(files.path(&mut path), "many");
+        files.press_row(4, false, Pick::One);
+        assert_eq!(files.selected_entry().unwrap().name(), "0");
+        files.col = 20;
+        files.drag_row(0);
+        assert_eq!(note_row(&files), " Let go to move it into /notes.");
+        assert_eq!(files.let_go(0), Event::Committed);
+        assert!(files.exists("notes/0"));
+        files.press_row(4, false, Pick::One);
+        files.col = 45;
+        files.drag_row(0);
+        assert_eq!((files.let_go(0), files.exists("many/1")), (Event::Changed, true), "no tab is there");
+        // A folder that is gone, and another with its id: that is not shown.
+        let id = files.entry("notes").unwrap().id();
+        for path in ["notes/0", "notes/4", "notes/today.txt", "notes"] {
+            files.remove(path).unwrap();
+        }
+        files.make_folder("other").unwrap();
+        assert_eq!(files.entry("other").unwrap().id(), id);
+        ctrl(&mut files, TAB);
+        assert_eq!(files.path(&mut path), "");
+        // Closed, the one beside is shown; not more than there is room for.
+        ctrl(&mut files, KEY_W);
+        assert_eq!((files.path(&mut path), files.above()), ("many", 0));
+        let opened = (0..20).filter(|_| ctrl(&mut files, KEY_T) == Event::Changed).count();
+        assert_eq!(opened, 7);
+        for cols in [20, 40, 50, 120] {
+            assert!(rows(&files, cols, 16).iter().all(|row| unicode_text::text_width(row) <= cols), "{cols}");
+        }
+        for _ in 0..7 {
+            assert_eq!(ctrl(&mut files, KEY_W), Event::Changed);
+        }
+        assert_eq!(files.above(), 0);
+        // Not while a name is typed.
+        files.key(KEY_N, true, b"n");
+        ctrl(&mut files, KEY_T);
+        assert!(files.asking() && files.above() == 0);
     }
 
     #[test]

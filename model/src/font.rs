@@ -451,6 +451,8 @@ pub struct Filler<'a> {
     left: i32,
     top: i32,
     fit: Fit,
+    /// Columns to a pixel.
+    wide: i32,
     at: (i32, i32),
     start: (i32, i32),
 }
@@ -466,12 +468,17 @@ impl<'a> Filler<'a> {
     pub fn new(cells: &'a mut [i32], (left, top, width, height): (i32, i32, u32, u32), fit: Fit) -> Option<Self> {
         let cells = cells.get_mut(..self::cells(width, height))?;
         cells.fill(0);
-        Some(Self { cells, width: width as usize, height: height as usize, left, top, fit, at: (0, 0), start: (0, 0) })
+        Some(Self { cells, width: width as usize, height: height as usize, left, top, fit, wide: 1, at: (0, 0), start: (0, 0) })
+    }
+
+    /// The same with three columns to each pixel.
+    pub fn thirds(cells: &'a mut [i32], (left, top, width, height): (i32, i32, u32, u32), fit: Fit) -> Option<Self> {
+        Some(Self { wide: 3, ..Self::new(cells, (left, top, 3 * width, height), fit)? })
     }
 
     fn place(&self, point: (i32, i32)) -> (i32, i32) {
         let (x, y) = self.fit.fine(point);
-        (x - self.left * FINE, y - self.top * FINE)
+        ((x - self.left * FINE) * self.wide, y - self.top * FINE)
     }
 
     fn edge(&mut self, a: (i32, i32), b: (i32, i32)) {

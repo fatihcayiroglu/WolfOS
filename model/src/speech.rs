@@ -39,6 +39,12 @@ impl Language {
         }
     }
 
+    /// This language's of `all`, which has one for each in [`Self::ALL`]'s
+    /// order: a language added is missed nowhere without the compiler saying so.
+    pub const fn pick<T: Copy>(self, all: [T; Self::ALL.len()]) -> T {
+        all[self as usize]
+    }
+
     pub fn find(code: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|one| one.code().as_bytes() == code)
     }
@@ -155,7 +161,7 @@ fn sign(ch: char, language: Language) -> Option<&'static str> {
         '^' => ("caret", "şapka"),
         _ => return None,
     };
-    Some(if language == Language::English { english } else { turkish })
+    Some(language.pick([english, turkish]))
 }
 
 /// The sounds of the phrase being put together.
@@ -277,7 +283,7 @@ fn digits(text: &str, language: Language) -> (usize, u64, bool) {
     let run = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
     let first = run(0);
     let mut end = first;
-    let group = if language == Language::English { b',' } else { b'.' };
+    let group = language.pick([b',', b'.']);
     if (1..=3).contains(&first) && bytes[0] != b'0' {
         let mut to = end;
         while bytes.get(to) == Some(&group) && run(to + 1) == 3 {
@@ -353,7 +359,7 @@ fn sound_out(text: &str, language: Language, out: &mut Sounds) -> usize {
             });
             let mut follow = after.chars();
             if let Some((unit, english, turkish)) = unit {
-                out.words(if language == Language::English { english } else { turkish }, language);
+                out.words(language.pick([*english, *turkish]), language);
                 to += after.len() - spaced.len() + unit.len();
             } else if after.starts_with('%') {
                 if language == Language::English {
@@ -374,7 +380,7 @@ fn sound_out(text: &str, language: Language, out: &mut Sounds) -> usize {
         } else if let Some((_, _, english, turkish)) = SCRIPTS.iter().find(|(from, last, _, _)| (*from..=*last).contains(&u32::from(ch))) {
             // Its name, once for all that is together.
             if script != *english {
-                out.words(if language == Language::English { english } else { turkish }, language);
+                out.words(language.pick([*english, *turkish]), language);
                 script = english;
             }
         } else if ch == '\'' || ch == '’' {
@@ -447,6 +453,25 @@ pub struct Speaker {
     begun: usize,
     /// Whether there is a device it is heard on.
     pub heard: bool,
+    /// Frames left of the sound that tells of a notice.
+    chime: u16,
+}
+
+/// How long the sound that tells of a notice is, in frames of 5 ms.
+const CHIME: u16 = 60;
+
+/// Its frame `n`: two notes, a fourth apart, each dying away.
+fn chime(n: u16, out: &mut [i16; OUT_FRAME]) {
+    let half = u32::from(CHIME) / 2 * OUT_FRAME as u32;
+    for (at, sample) in (u32::from(n) * OUT_FRAME as u32..).zip(out) {
+        let (hertz, at) = if at < half { (880, at) } else { (1175, at - half) };
+        // Where in a wave, -32768 to 32767, and a parabola for its shape.
+        let phase = i32::from((u64::from(at * hertz) * 512 / 375) as u16 as i16);
+        let wave = phase * (32_768 - phase.abs()) / 8192;
+        // It begins within 2 ms, without a click.
+        let loud = ((half - at) * 8000 / half).min(at * 80) as i32;
+        *sample = (wave * loud / 32_768) as i16;
+    }
 }
 
 impl Default for Speaker {
@@ -461,13 +486,20 @@ impl Speaker {
         Self {
             text: [0; TEXT], len: 0, at: 0, phrase: Phrase::new(), sounds: Sounds::EMPTY, voice: Voice::new(),
             language: Language::English, rate: 100, loud: 100, paused: false, speaking: false,
-            cut: false, begun: 0, heard: false,
+            cut: false, begun: 0, heard: false, chime: 0,
         }
+    }
+
+    /// Make the sound that tells of a notice, before what is said.
+    pub fn chime(&mut self) {
+        self.chime = CHIME;
     }
 
     /// Say this now, in place of what is being said.
     pub fn say(&mut self, text: &str) {
+        let chime = self.chime;
         self.stop();
+        self.chime = chime;
         let mut len = text.len().min(TEXT);
         while !text.is_char_boundary(len) {
             len -= 1;
@@ -508,7 +540,7 @@ impl Speaker {
     /// Say no more, and keep nothing of it.
     pub fn stop(&mut self) {
         self.finish();
-        self.cut = true;
+        (self.cut, self.chime) = (true, 0);
     }
 
     fn finish(&mut self) {
@@ -521,7 +553,7 @@ impl Speaker {
 
     /// Whether anything is left to say, paused or not.
     pub fn speaking(&self) -> bool {
-        self.speaking
+        self.speaking || self.chime > 0
     }
 
     /// Get the next phrase ready. Whether there is one.
@@ -564,6 +596,11 @@ impl Speaker {
     /// The next 5 ms of sound, until everything is said. A pause gives none
     /// but keeps the place.
     pub fn frame(&mut self, out: &mut [i16; OUT_FRAME]) -> bool {
+        if self.chime > 0 {
+            chime(CHIME - self.chime, out);
+            self.chime -= 1;
+            return true;
+        }
         if !self.speaking || self.paused {
             return false;
         }
@@ -600,6 +637,31 @@ mod tests {
         assert!(all("WolfTerminal, open", usize::MAX / OUT_FRAME) == first && first.len() > 48000 / 2);
     }
 
+    #[test]
+    fn a_notice_has_a_sound_of_its_own() {
+        let mut speaker = Box::new(Speaker::new());
+        speaker.chime();
+        assert!(speaker.speaking());
+        // What is said comes after it.
+        speaker.say("hi");
+        let (mut out, mut pcm) = ([0; OUT_FRAME], Vec::new());
+        for _ in 0..CHIME {
+            assert!(speaker.frame(&mut out));
+            pcm.extend(out);
+        }
+        assert!(speaker.speaking() && pcm[0] == 0 && pcm.iter().any(|&s| s > 5000) && pcm.iter().all(|&s| s.abs() <= 8000));
+        // No jump that is heard as a click, and both notes at their height.
+        assert!(pcm.windows(2).all(|two| (i32::from(two[0]) - i32::from(two[1])).abs() < 1700));
+        let waves = |part: &[i16]| part.windows(2).filter(|two| two[0] < 0 && two[1] >= 0).count();
+        let (first, second) = pcm.split_at(pcm.len() / 2);
+        assert!((130..=132).contains(&waves(first)) && (174..=176).contains(&waves(second)), "{} {}", waves(first), waves(second));
+        while speaker.frame(&mut out) {}
+        assert!(!speaker.speaking());
+        speaker.chime();
+        speaker.stop();
+        assert!(!speaker.speaking() && !speaker.frame(&mut out));
+    }
+
     fn heard(text: &str, language: Language) -> String {
         let mut speaker = Box::new(Speaker::new());
         speaker.language = language;
@@ -618,6 +680,15 @@ mod tests {
     fn same(text: &str, as_words: &str, language: Language) {
         assert_eq!(heard(text, language), heard(as_words, language), "{text:?} as {as_words:?}");
         assert!(!heard(text, language).is_empty());
+    }
+
+    #[test]
+    fn a_language_picks_its_own() {
+        for (n, language) in Language::ALL.into_iter().enumerate() {
+            assert_eq!(language as usize, n);
+            assert_eq!(Language::ALL[language.pick([0, 1])], language);
+        }
+        assert_eq!((English.pick(["dot", "nokta"]), Turkish.pick(["dot", "nokta"])), ("dot", "nokta"));
     }
 
     #[test]
