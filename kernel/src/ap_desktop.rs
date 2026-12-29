@@ -673,6 +673,11 @@ pub fn user_fault(cs: u64, rip: u64, vector: u8, error: u64) {
 /// the AP was waking by itself may land in the program it then runs, which
 /// goes on as from any clock interrupt, without the transient resume flag.
 pub extern "x86-interrupt" fn wake(mut frame: x86_64::structures::idt::InterruptStackFrame) {
+    woken(&mut frame);
+}
+
+/// The end of an interrupt that does no more than that.
+pub fn woken(frame: &mut x86_64::structures::idt::InterruptStackFrame) {
     write(EOI, 0);
     if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
         // SAFETY: only the resume flag changes, which no program relies on.
@@ -964,6 +969,16 @@ fn told() -> bool {
 /// Interrupts are off before.
 pub fn rest(halt: impl FnOnce()) {
     BSP_REST.sleep(told, halt);
+}
+
+/// The BSP's local APIC as a device's message names it, once it takes
+/// interrupts.
+#[cfg(protected_desktop)]
+pub fn boot_cpu() -> Option<u8> {
+    if BASE.load(Ordering::Acquire) == 0 || read(SVR) & 1 << 8 == 0 {
+        return None;
+    }
+    u8::try_from(BSP_ID.load(Ordering::Relaxed)).ok().filter(|id| *id != 0xff)
 }
 
 /// The local APIC's timer of the BSP, which nothing else uses.

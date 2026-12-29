@@ -549,6 +549,12 @@ pub fn initialize() {
         idt[crate::ap_desktop::WAKE_VECTOR].set_handler_fn(crate::ap_desktop::wake);
         idt[crate::ap_desktop::SPURIOUS_VECTOR].set_handler_fn(crate::ap_desktop::spurious);
     }
+    // And its devices (ADR-0491).
+    #[cfg(protected_desktop)]
+    {
+        idt[crate::device_bell::VECTORS[0]].set_handler_fn(crate::device_bell::usb);
+        idt[crate::device_bell::VECTORS[1]].set_handler_fn(crate::device_bell::network);
+    }
     // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
     #[cfg(feature = "ps2-graphics-ioapic-smoke")]
     idt[crate::ps2_ioapic_route::SPURIOUS_VECTOR].set_handler_fn(crate::ps2_ioapic_route::spurious);

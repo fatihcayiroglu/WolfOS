@@ -106,6 +106,11 @@ impl Touchscreen {
         };
     }
 
+    /// Whether `tick` waits for something.
+    pub fn waits(&self) -> bool {
+        matches!(self.state, State::Down { .. })
+    }
+
     /// Time went by: a screen need not tell of a finger that holds still.
     pub fn tick(&mut self, now: u64, out: &mut Queue) {
         if let State::Down { last, since, .. } = self.state
@@ -158,10 +163,11 @@ mod tests {
     #[test]
     fn a_finger_that_is_held_clicks_right_once() {
         let mut glass = Glass::new();
+        assert!(!glass.0.waits());
         glass.at(&[(1, 500, 600)]);
-        assert!(glass.wait(480).is_empty());
+        assert!(glass.wait(480).is_empty() && glass.0.waits());
         assert_eq!(glass.wait(30), [there(500, 600, 0), there(500, 600, RIGHT), there(500, 600, 0)]);
-        assert!(glass.wait(5000).is_empty());
+        assert!(glass.wait(5000).is_empty() && !glass.0.waits());
         assert!(glass.at(&[(1, 9000, 600)]).is_empty());
         assert!(glass.at(&[]).is_empty());
         glass.at(&[(1, 500, 600)]);

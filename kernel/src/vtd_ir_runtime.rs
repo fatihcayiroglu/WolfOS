@@ -37,7 +37,7 @@ use crate::vtd_ir::{VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_TE, VTD_GCM
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_RTPS, VTD_GSTS_TES};
 use crate::vtd_ir::{vtd_iqa_entries, vtd_irta_entries};
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 use crate::vtd_ir::{VtdIrDelivery, VtdIrSourceCheck, vtd_iec_indexed, vtd_irte};
 #[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 use crate::vtd_ir::vtd_cc_global;
@@ -421,7 +421,7 @@ fn token_binds(owner: &VtdUnitOwner, token: &VtdIrEnabled) -> Result<(), IommuEr
 /// with TE unchanged by this check, and IRTA and IQA still read
 /// back the token's values. Refuses a stale or foreign token before
 /// any register access.
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub fn recheck_vtd_ir_enabled<P: VtdIrPlatform>(
     owner: &VtdUnitOwner,
     platform: &mut P,
@@ -913,7 +913,7 @@ pub fn disable_vtd_interrupt_remapping<P: VtdIrPlatform>(
 /// Fields are private; the only constructor is [`install_vtd_irte`],
 /// and [`remove_vtd_irte`] consumes it.
 #[derive(Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub struct VtdIrteInstalled {
     register_base: u64,
     owner_epoch: u64,
@@ -922,18 +922,19 @@ pub struct VtdIrteInstalled {
     entry: [u64; 2],
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 impl VtdIrteInstalled {
-    #[cfg(test)]
+    #[cfg(any(test, protected_desktop))]
     pub const fn index(&self) -> u16 {
         self.index
     }
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn entry(&self) -> [u64; 2] {
         self.entry
     }
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 fn irte_preflight<P: VtdIrPlatform>(
     owner: &VtdUnitOwner,
     platform: &mut P,
@@ -951,7 +952,7 @@ fn irte_preflight<P: VtdIrPlatform>(
     recheck_vtd_ir_enabled(owner, platform, unit, token).map(|_| ())
 }
 
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 fn write_irte_and_invalidate<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -976,7 +977,7 @@ fn write_irte_and_invalidate<P: VtdIrPlatform>(
 /// never overwritten. A failed write or invalidation leaves the
 /// entry in an unknown state; the caller must not use the index and
 /// must shut IR down, which stops the table being used at all.
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub fn install_vtd_irte<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,
@@ -1011,7 +1012,7 @@ pub fn install_vtd_irte<P: VtdIrPlatform>(
 /// Make an installed IRTE not-present again and invalidate its
 /// cache entry. The handle must come from this token and the slot
 /// must still hold exactly the installed entry. Returns the index.
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", protected_desktop))]
 pub fn remove_vtd_irte<P: VtdIrPlatform>(
     owner: &mut VtdUnitOwner,
     platform: &mut P,

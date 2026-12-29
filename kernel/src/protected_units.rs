@@ -7,7 +7,10 @@
 //! is refused. Every step goes through the sealed producers of
 //! `iommu_backend`, and a unit is left only by its proven shutdown.
 
-use crate::amdvi_ir::{AMDVI_BLOCKING_IRT_ENTRIES, amdvi_blocking_irt_ok};
+use crate::amdvi_ir::{
+    AMDVI_BLOCKING_IRT_ENTRIES, AMDVI_IRT_MAX_LEN_FIELD, AMDVI_IRTE_BLOCKED, amdvi_blocking_irt_ok, amdvi_irte,
+    amdvi_remappable_msi,
+};
 use crate::amdvi_isolation_probe as amd_probe;
 use crate::amdvi_unit::{
     CONTROL_COMMAND_BUFFER_ENABLE, DEVICE_TABLE_PAGES, EVENT_LOG_RECORDS, MAX_REGISTER_POLLS, StopFailure,
@@ -22,15 +25,17 @@ use crate::iommu_backend::{
     AMDVI_REG_DEVICE_TABLE_BASE, AMDVI_REG_STATUS, AMDVI_STATUS_COMMAND_BUFFER_RUNNING, AMDVI_STATUS_EVENT_LOG_RUNNING,
     AmdViBasesVerified, AmdViCommandBuffer, AmdViCommandPage, AmdViCompletionWord, AmdViDeviceTable, AmdViEventLog,
     AmdViEventPage, AmdViUnitOwner, DeclaredUnit, DmaAccess, DmaTableFormat, DmaTablesApplied, IommuMmioWindow,
-    IommuTablePage, PciFunction, VTD_REG_GSTS, VTD_REG_RTADDR, VtdContextTable, VtdIrFrames, VtdRootTable,
+    IommuTablePage, PciFunction, VTD_REG_GSTS, VTD_REG_RTADDR, VtdContextTable, VtdIrFrames, VtdIrteInstalled, VtdRootTable,
     attach_amdvi_domain, attach_vtd_domain_queued, claim_amdvi_unit, claim_vtd_unit, detach_amdvi_domain,
     detach_vtd_domain_queued, disable_vtd_interrupt_remapping, disable_vtd_translation_under_ir,
     drain_amdvi_dma_faults, enable_amdvi_unit_os_after_bases_verified, enable_vtd_interrupt_remapping,
-    enable_vtd_translation_under_ir, forget_amdvi_devices, invalidate_amdvi_domain, publish_and_verify_amdvi_bases,
-    publish_and_verify_vtd_root_table, revoke_amdvi_bases_verified, verify_vtd_unit_shutdown,
+    enable_vtd_translation_under_ir, forget_amdvi_devices, install_vtd_irte, invalidate_amdvi_domain, publish_and_verify_amdvi_bases,
+    publish_and_verify_vtd_root_table, remove_vtd_irte, revoke_amdvi_bases_verified, route_amdvi_interrupts,
+    verify_vtd_unit_shutdown,
 };
-use crate::protected_devices::{Outcome, Setup};
+use crate::protected_devices::{Outcome, SLOTS, Setup};
 use crate::serial;
+use crate::vtd_ir::vtd_remapped_msi;
 use crate::vtd_ir_layout::{GSTS_IRES, GSTS_QIES, GSTS_TES, REG_IQA};
 use crate::vtd_isolation_probe as vtd_probe;
 use crate::vtd_unit::{
@@ -53,6 +58,12 @@ pub(crate) trait Remapper {
     fn clean(&mut self) -> Result<bool, &'static str>;
     fn take_fault(&mut self) -> Result<Fault, &'static str>;
     fn detach(&mut self, target: DetachTarget, root: u64) -> Result<DetachEvidence, &'static str>;
+    /// Let an attached device interrupt processor `cpu` with `vector`, by one
+    /// message and no other: its address and data (ADR-0491). `place` is the
+    /// device's own among those attached.
+    fn let_ring(&mut self, device: PciFunction, place: usize, vector: u8, cpu: u8) -> Result<(u32, u32), &'static str>;
+    /// Take that back, once the device sends no more.
+    fn hush(&mut self, device: PciFunction, place: usize) -> Outcome;
 }
 
 fn location(device: PciFunction) -> PciLocation {
@@ -64,6 +75,8 @@ struct Vtd<'u, 't, 'p> {
     seal: Seal<'t, 'p>,
     root: u64,
     context: u64,
+    /// The one entry of each attached device that has one.
+    bells: [Option<VtdIrteInstalled>; SLOTS],
 }
 
 impl Remapper for Vtd<'_, '_, '_> {
@@ -139,6 +152,29 @@ impl Remapper for Vtd<'_, '_, '_> {
         }
         Ok(detached.into())
     }
+
+    fn let_ring(&mut self, device: PciFunction, place: usize, vector: u8, cpu: u8) -> Result<(u32, u32), &'static str> {
+        let seal = &mut self.seal;
+        let Some(ir) = &seal.ir else { return Err("ir_token_missing") };
+        let bell = self.bells.get_mut(place).filter(|bell| bell.is_none()).ok_or("interrupt_table_in_use")?;
+        // The unit takes the entry from this device's requests only.
+        let installed = install_vtd_irte(
+            &mut seal.owner, &mut self.unit, seal.declared, ir, place as u16, vector, cpu, source_id(device), MAX_POLLS,
+        )
+        .map_err(refused("interrupt_entry"))?;
+        let message = vtd_remapped_msi(installed.index());
+        *bell = Some(installed);
+        Ok(message)
+    }
+
+    fn hush(&mut self, _: PciFunction, place: usize) -> Outcome {
+        let seal = &mut self.seal;
+        let Some(ir) = &seal.ir else { return Err("ir_token_missing") };
+        let installed = self.bells.get_mut(place).and_then(Option::take).ok_or("no_interrupt_table")?;
+        remove_vtd_irte(&mut seal.owner, &mut self.unit, seal.declared, ir, installed, MAX_POLLS)
+            .map(|_| ())
+            .map_err(refused("interrupt_entry_removal"))
+    }
 }
 
 /// Pages of the unit's registers, and frames the kernel keeps for it: the
@@ -190,6 +226,7 @@ pub(crate) fn vtd(setup: &Setup<'_>, mut window: IommuMmioWindow<'_>, frames: &[
         seal: Seal { owner, declared, root: token, root_table: &root, context: &mut context, ir: None },
         root: root_phys,
         context: context_phys,
+        bells: [const { None }; SLOTS],
     };
     let entered = (|| {
         let Vtd { unit, seal, .. } = &mut live;
@@ -258,8 +295,11 @@ struct AmdVi<'u, 'p> {
     completion_phys: u64,
     device_table: AmdViDeviceTable<'p>,
     log: AmdViEventLog<'p>,
-    /// The table of 512 empty interrupt entries every device points at.
+    /// The table of 512 empty interrupt entries every device points at but
+    /// those in `bells`, whose own have one entry that is not.
     interrupts: u64,
+    own_interrupts: [u64; OWN_TABLES],
+    bells: [Option<(PciFunction, u32)>; SLOTS],
     fault: Option<Fault>,
     /// The log held something that is not a refused DMA, or lost a record:
     /// what the unit saw is not known any more.
@@ -268,13 +308,44 @@ struct AmdVi<'u, 'p> {
 }
 
 impl AmdVi<'_, '_> {
-    fn blocking_table(&self) -> Option<u64> {
+    fn entries(&self, table: u64) -> &[u32] {
         // SAFETY: the frame is the kernel's and only the unit reads it too;
-        // 512 four-byte entries fill half of it.
-        let table = unsafe {
-            core::slice::from_raw_parts((self.hhdm + self.interrupts) as *const u32, AMDVI_BLOCKING_IRT_ENTRIES)
-        };
-        amdvi_blocking_irt_ok(table).then_some(self.interrupts)
+        // 512 four-byte entries fill half of it. `let_entry` is not called
+        // while the slice is in use.
+        unsafe { core::slice::from_raw_parts((self.hhdm + table) as *const u32, AMDVI_BLOCKING_IRT_ENTRIES) }
+    }
+
+    fn blocking_table(&self) -> Option<u64> {
+        amdvi_blocking_irt_ok(self.entries(self.interrupts)).then_some(self.interrupts)
+    }
+
+    /// The table of the device attached at `place`.
+    fn own_table(&self, place: usize) -> u64 {
+        self.own_interrupts[place / 2] + (place % 2) as u64 * PAGE / 2
+    }
+
+    /// Its first entry, the only one that is ever written.
+    fn let_entry(&mut self, place: usize, entry: u32) {
+        // SAFETY: the frame is the kernel's; the unit reads an entry whole.
+        unsafe { ((self.hhdm + self.own_table(place)) as *mut u32).write_volatile(entry) };
+    }
+
+    /// The table `device`'s interrupts go through, if it lets none through but
+    /// the one that `device` may send.
+    fn table_of(&self, device: PciFunction) -> Option<u64> {
+        let place = self.bells.iter().position(|bell| bell.is_some_and(|(of, _)| of == device));
+        let Some(place) = place else { return self.blocking_table() };
+        let (_, entry) = self.bells[place]?;
+        let table = self.entries(self.own_table(place));
+        (table[0] == entry && table[1..].iter().all(|other| *other == AMDVI_IRTE_BLOCKED)).then(|| self.own_table(place))
+    }
+
+    fn route(&mut self, device: PciFunction, tables: (u64, u64)) -> Outcome {
+        route_amdvi_interrupts(
+            &self.owner, &self.bases, &mut self.window, &mut self.commands, self.completion, self.completion_phys,
+            &mut self.device_table, device, tables, MAX_REGISTER_POLLS,
+        )
+        .map_err(refused("interrupt_route"))
     }
 
     /// Take what the unit logged since the last time.
@@ -352,7 +423,7 @@ impl Remapper for AmdVi<'_, '_> {
             self.declared.physical_address_width,
             self.hhdm,
             (table, DEVICE_TABLE_PAGES),
-            self.blocking_table(),
+            self.table_of(device),
             location(device),
             Some(KernelDomain {
                 domain_id: id, root: tables[0], address_width_code: FOUR_LEVELS, mappings_validated: true,
@@ -381,13 +452,42 @@ impl Remapper for AmdVi<'_, '_> {
         .map(Into::into)
         .map_err(refused("detach"))
     }
+
+    fn let_ring(&mut self, device: PciFunction, place: usize, vector: u8, cpu: u8) -> Result<(u32, u32), &'static str> {
+        if self.bells.get(place).is_none_or(Option::is_some) || !amdvi_blocking_irt_ok(self.entries(self.own_table(place))) {
+            return Err("interrupt_table_in_use");
+        }
+        let entry = amdvi_irte(vector, cpu).map_err(|_| "interrupt_entry")?;
+        let (address, data) = amdvi_remappable_msi(0, AMDVI_IRT_MAX_LEN_FIELD).map_err(|_| "interrupt_message")?;
+        let address = u32::try_from(address).map_err(|_| "interrupt_message")?;
+        // Nothing looks at the table yet.
+        self.let_entry(place, entry);
+        if let Err(why) = self.route(device, (self.interrupts, self.own_table(place))) {
+            self.let_entry(place, AMDVI_IRTE_BLOCKED);
+            return Err(why);
+        }
+        self.bells[place] = Some((device, entry));
+        Ok((address, data))
+    }
+
+    fn hush(&mut self, device: PciFunction, place: usize) -> Outcome {
+        if self.bells.get(place).copied().flatten().is_none_or(|(of, _)| of != device) {
+            return Err("no_interrupt_table");
+        }
+        self.route(device, (self.own_table(place), self.interrupts))?;
+        self.let_entry(place, AMDVI_IRTE_BLOCKED);
+        self.bells[place] = None;
+        Ok(())
+    }
 }
 
 /// As `VTD_PAGES` and `VTD_FRAMES`: the device table, whose two frames lie
 /// side by side, the canary, the command ring, its completion word, the event
 /// log and the interrupt table that lets nothing through.
 pub(crate) const AMDVI_PAGES: usize = crate::amdvi_unit::REGISTER_BYTES / PAGE as usize;
-pub(crate) const AMDVI_FRAMES: usize = 7;
+/// Last the tables of the devices that may interrupt, two in a frame.
+pub(crate) const AMDVI_FRAMES: usize = 7 + OWN_TABLES;
+const OWN_TABLES: usize = SLOTS.div_ceil(2);
 const _: () = assert!(DEVICE_TABLE_PAGES == 2);
 
 /// No entry lets its device through, and each points its interrupts at the
@@ -406,7 +506,7 @@ pub(crate) fn amdvi(
     frames: &[u64; AMDVI_FRAMES],
     quiet: &mut bool,
 ) -> Outcome {
-    let [table, table_next, canary, ring, completion_phys, events, interrupts] = *frames;
+    let [table, table_next, canary, ring, completion_phys, events, interrupts, own_interrupts @ ..] = *frames;
     let (hhdm, declared) = (setup.hhdm, setup.declared);
     let width = declared.physical_address_width;
     let original = UnitRegisters::read(&mut window).ok_or("iommu_register_read")?;
@@ -452,6 +552,7 @@ pub(crate) fn amdvi(
     );
     let mut live = AmdVi {
         window, hhdm, declared, owner, bases, commands, completion, completion_phys, device_table, log, interrupts,
+        own_interrupts, bells: [None; SLOTS],
         fault: None, unknown: false, flushes: 0,
     };
     let entered = (|| {
@@ -479,7 +580,8 @@ pub(crate) fn amdvi(
         served = setup.desktop(canary, &mut live)?;
     }
     let clean = live.clean();
-    let still_blocked = blocks_everything(&live.device_table, interrupts) && live.blocking_table().is_some();
+    let still_blocked = blocks_everything(&live.device_table, interrupts) && live.blocking_table().is_some()
+        && (0..SLOTS).all(|place| amdvi_blocking_irt_ok(live.entries(live.own_table(place))));
     let AmdVi { mut window, mut owner, flushes, .. } = live;
     revoke_amdvi_bases_verified(&mut owner);
     match stop_unit(&mut owner, &mut window, declared, original.snapshot) {

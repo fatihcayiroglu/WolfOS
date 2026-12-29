@@ -1672,7 +1672,7 @@ fn usb_points() -> bool {
 /// Whether the USB host has to be looked after at each tick.
 fn usb_ticks() -> bool {
     #[cfg(protected_desktop)]
-    return crate::usb_host::present();
+    return crate::usb_host::ticks();
     #[cfg(not(protected_desktop))]
     false
 }

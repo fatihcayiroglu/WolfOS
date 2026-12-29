@@ -1,8 +1,9 @@
 //! The desktop's USB host (ADR-0474): keyboards, mice, tablets, one disk and
 //! one sound device (ADR-0476) on the xHCI controller's ports or behind USB 2 hubs, which may come and go at any time.
 //!
-//! Everything is polled from the desktop's own loop; no interrupt is used. A
-//! port's device is given time to settle, reset if it needs that, addressed,
+//! Everything is done from the desktop's own loop, at each tick of the clock,
+//! or when the controller interrupts and once a second if that is all there
+//! is to wait for (ADR-0491). A port's device is given time to settle, reset if it needs that, addressed,
 //! read and configured. One that fails is reset and tried again twice and
 //! then left alone until it is unplugged; the others go on. A controller that
 //! stops answering is reset with all its devices, a few times at most, and
@@ -34,6 +35,7 @@ use wolfos_model::usb_video;
 
 use crate::desktop_disk::{BLOCK, Command, Drive, Failure};
 use crate::hid_report::{self, PointerLayout, touchpad};
+use crate::device_bell::{self, Watch};
 use crate::device_watch;
 use crate::pci::PciAddress;
 use crate::usb_audio_stream::{self as sound, Driver as _, Engine, LANES, Place, Roles};
@@ -156,6 +158,8 @@ const DISK: u64 = 5000;
 const FIRST_LOOK: u64 = 1500;
 /// Tries for one device, and for the controller.
 const TRIES: u8 = 3;
+/// A quarter of a millisecond between two interrupts, in steps of 250 ns.
+const APART: u32 = 1000;
 const RESTARTS: u8 = 3;
 /// Clock reads without the controller's clock moving that say it stopped.
 const FROZEN: u32 = 2_000_000;
@@ -393,6 +397,9 @@ pub(crate) struct Host<'a> {
     seen: Option<((u16, u16), u8)>,
     /// The port of the disk the desktop's files are on.
     lent: Option<usize>,
+    /// The controller's interrupts, and whether they are asked for now.
+    watch: Watch,
+    listening: bool,
 }
 
 fn opened() -> Result<(Regs, Capabilities), &'static str> {
@@ -489,6 +496,8 @@ impl<'a> Host<'a> {
             stopped: None,
             seen: None,
             lent: None,
+            watch: Watch::new(device_bell::Of::Usb),
+            listening: false,
         })
     }
 
@@ -517,14 +526,24 @@ impl<'a> Host<'a> {
         self.events = event_ring(&caps, frames)?;
         frames.write_u32s(ERST, &layout::erst_entry(self.events.base, EVENT_ENTRIES, 2).map_err(error)?);
         fence(Ordering::SeqCst);
-        // Interrupter 0, polled; ERSTBA last, as the specification orders it.
-        regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
+        // Interrupter 0; ERSTBA last, as the specification orders it.
+        let rings = device_bell::armed(device_bell::Of::Usb);
+        self.watch = Watch::new(device_bell::Of::Usb);
+        self.listening = rings;
+        regs.ir_write(layout::IR_IMAN, layout::IMAN_IP | if rings { layout::IMAN_IE } else { 0 });
+        regs.ir_write(layout::IR_IMOD, APART);
         regs.ir_write(layout::IR_ERSTSZ, 1);
         regs.ir_write64(layout::IR_ERDP, self.events.erdp());
         regs.ir_write64(layout::IR_ERSTBA, caps.reachable(frames.dma[ERST]).map_err(error)?);
-        regs.op_write(layout::OP_USBCMD, layout::USBCMD_RS);
+        regs.op_write(layout::OP_USBCMD, layout::USBCMD_RS | if rings { layout::USBCMD_INTE } else { 0 });
         if !wait(|| regs.usbsts() & layout::USBSTS_HCH == 0) {
             return Err("run_timeout");
+        }
+        if rings {
+            // Its end shows that they arrive.
+            let placement = self.commands.place();
+            frames.write_trb(COMMANDS, placement.index, layout::noop_command(placement.cycle));
+            regs.ring_command_doorbell();
         }
         self.counted = regs.mfindex();
         self.frozen = 0;
@@ -1352,7 +1371,38 @@ impl<'a> Host<'a> {
         }
     }
 
-    /// Everything that is due. The desktop calls it 100 times a second.
+    /// Whether something streams: it is looked after at each tick, and each
+    /// of its transfers would interrupt.
+    fn streams(&self) -> bool {
+        self.camera.endpoint().is_some() || (0..LANES).any(|lane| self.sound.running(lane))
+    }
+
+    /// Whether `poll` has something to do before the controller tells of it.
+    fn ticks(&self) -> bool {
+        self.stopped.is_none()
+            && (!self.watch.trusted()
+                || !self.listening
+                || self.busy()
+                || self.radioing().is_some()
+                || self.devices.iter().flatten().any(|device| match &device.kind {
+                    Some(Kind::Keyboard { repeat, .. }) => repeat.running(),
+                    Some(Kind::Touchscreen { screen, .. }) => screen.waits(),
+                    _ => false,
+                }))
+    }
+
+    /// Have the controller interrupt, or not. What came before it did is
+    /// taken here.
+    fn listen_to_it(&mut self, on: bool) {
+        self.listening = on;
+        self.regs.ir_write(layout::IR_IMAN, layout::IMAN_IP | if on { layout::IMAN_IE } else { 0 });
+        while on && let Some(trb) = self.event() {
+            self.take(&trb);
+        }
+    }
+
+    /// Everything that is due. The desktop calls it 100 times a second, or
+    /// less often while `ticks` says that it may.
     fn poll(&mut self) {
         if self.stopped.is_some() {
             return;
@@ -1363,8 +1413,13 @@ impl<'a> Host<'a> {
 
     fn step(&mut self) -> Done<()> {
         let now = self.now();
+        let (rings, mut found) = (self.watch.rings(), false);
         while let Some(trb) = self.event() {
             self.take(&trb);
+            found = true;
+        }
+        if self.listening {
+            self.watch.looked(rings, found);
         }
         // Polls are far apart: a clock that stands still here has stopped.
         self.healthy()?;
@@ -1398,6 +1453,10 @@ impl<'a> Host<'a> {
             && let Err(why) = self.feed()
         {
             self.trouble(index, why);
+        }
+        let listen = device_bell::armed(device_bell::Of::Usb) && !self.streams();
+        if listen != self.listening {
+            self.listen_to_it(listen);
         }
         Ok(())
     }
@@ -1895,9 +1954,9 @@ fn pointer_layout(descriptor: &[u8]) -> Done<PointerLayout> {
 /// now. Boot CPU only, and no interrupt handler comes here.
 static HOST: AtomicPtr<Host<'static>> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Whether a USB controller is in use.
-pub fn present() -> bool {
-    !HOST.load(Ordering::Relaxed).is_null()
+/// Whether a USB controller in use has to be looked after at each tick.
+pub fn ticks() -> bool {
+    with(|host| host.ticks()).unwrap_or(false)
 }
 static IN_USE: AtomicBool = AtomicBool::new(false);
 /// Too large for a stack. `serve` alone borrows it, for as long as it runs.

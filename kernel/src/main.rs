@@ -417,7 +417,7 @@ mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke", protected_desktop))]
 mod msi_layout;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-update-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "nvme-amdvi-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-amdvi-smoke", feature = "ahci-fault-smoke", feature = "nvme-fault-smoke", feature = "acpi-s3-smoke", feature = "wolfaudio-hda-smoke", wolfaudio_translated, e1000e, nvme_translated, ahci_translated))]
 mod qemu_pci_write;
@@ -777,6 +777,8 @@ mod usb_storage;
 #[cfg(any(feature = "usb-audio-smoke", protected_desktop))]
 mod usb_audio_stream;
 // The desktop's own USB host: keyboards, pointers and a disk (ADR-0474).
+#[cfg(protected_desktop)]
+mod device_bell;
 #[cfg(protected_desktop)]
 mod usb_host;
 #[cfg(feature = "xhci-smoke")]

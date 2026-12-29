@@ -32,6 +32,17 @@ pub trait Nic {
     }
     #[cfg(net_link)]
     fn link_up(&self) -> Option<bool>;
+    /// The driver is about to look for frames, and did, and there were some
+    /// or not: for a device that interrupts (ADR-0491).
+    #[cfg(net_stack)]
+    fn look(&mut self) {}
+    #[cfg(net_stack)]
+    fn looked(&mut self, _found: bool) {}
+    /// Whether it interrupts for whatever comes in.
+    #[cfg(net_stack)]
+    fn tells(&self) -> bool {
+        false
+    }
 }
 
 /// Transmit buffers every `Nic` here has at least.

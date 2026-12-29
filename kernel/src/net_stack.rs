@@ -865,6 +865,21 @@ impl Stack {
         }
     }
 
+    /// Whether something may be due within less than the second that `output`
+    /// can otherwise be left alone for, but for what a frame brings.
+    pub fn hurries(&self, now: u64) -> bool {
+        self.link
+            && (self.confirm
+                || self.refusing()
+                || self.asking.iter().any(Option::is_some)
+                || self.slots.iter().any(|slot| match slot.stage {
+                    Stage::Free | Stage::Failed(_) | Stage::Listening { .. } => false,
+                    Stage::Looking(_) => true,
+                    Stage::Post { post, .. } => slot.orphan.is_some() || self.posts[post].sending.front().is_some(),
+                    Stage::Tcp => slot.tcp.waits(now),
+                }))
+    }
+
     /// Resets wait to be sent.
     pub fn refusing(&self) -> bool {
         self.refusals.iter().any(Option::is_some)

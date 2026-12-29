@@ -17,6 +17,7 @@ pub mod access_tree;
 pub mod acpi_access;
 pub mod aml_vm;
 pub mod ati_2d;
+pub mod device_bell;
 pub mod device_manager;
 pub mod embedded_controller;
 pub mod device_profile;

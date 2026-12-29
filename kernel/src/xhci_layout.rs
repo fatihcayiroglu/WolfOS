@@ -47,7 +47,7 @@ pub const PORT_STRIDE: usize = 0x10;
 /// Interrupter register set offsets, relative to RTSOFF.
 pub const RT_INTERRUPTER0: usize = 0x20;
 pub const IR_IMAN: usize = 0x00;
-#[cfg(any(test, feature = "xhci-smoke"))]
+#[cfg(any(test, feature = "xhci-smoke", protected_desktop))]
 pub const IR_IMOD: usize = 0x04;
 pub const IR_ERSTSZ: usize = 0x08;
 pub const IR_ERSTBA: usize = 0x10;
@@ -75,7 +75,7 @@ pub const CRCR_RCS: u64 = 1 << 0;
 pub const CRCR_CRR: u64 = 1 << 3;
 
 pub const IMAN_IP: u32 = 1 << 0;
-#[cfg(any(test, feature = "xhci-smoke"))]
+#[cfg(any(test, feature = "xhci-smoke", protected_desktop))]
 pub const IMAN_IE: u32 = 1 << 1;
 pub const ERDP_EHB: u64 = 1 << 3;
 
@@ -127,7 +127,7 @@ pub const SPEED_SUPER: u32 = 4;
 pub const TRB_LINK: u32 = 6;
 pub const TRB_ENABLE_SLOT: u32 = 9;
 pub const TRB_DISABLE_SLOT: u32 = 10;
-#[cfg(any(test, feature = "xhci-smoke"))]
+#[cfg(any(test, feature = "xhci-smoke", protected_desktop))]
 pub const TRB_NOOP_COMMAND: u32 = 23;
 #[cfg(test)]
 pub const TRB_TRANSFER_EVENT: u32 = 32;
@@ -518,7 +518,7 @@ fn control(kind: u32, cycle: bool) -> u32 {
     (kind << TRB_TYPE_SHIFT) | u32::from(cycle)
 }
 
-#[cfg(any(test, feature = "xhci-smoke"))]
+#[cfg(any(test, feature = "xhci-smoke", protected_desktop))]
 pub fn noop_command(cycle: bool) -> Trb {
     Trb {
         parameter: 0,

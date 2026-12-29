@@ -82,11 +82,11 @@ pub const AMDVI_IRTE_BYTES: u64 = 4;
 /// no-fault bit 1, interrupt type bits 4:2, request EOI bit 5,
 /// destination mode bit 6, bit 7 (Linux reserved, QEMU guest mode),
 /// destination bits 15:8, vector bits 23:16, reserved bits 31:24.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const AMDVI_IRTE_VALID: u32 = 1;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const AMDVI_IRTE_DEST_SHIFT: u32 = 8;
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const AMDVI_IRTE_VECTOR_SHIFT: u32 = 16;
 /// Every IRTE bit WolfOS ever sets: valid, destination, vector. Fixed
 /// delivery (type 0), no suppress-fault, no request EOI, physical
@@ -119,7 +119,7 @@ pub(crate) use msi_address::fixed_physical as compat_msi;
 /// QEMU reads the delivery mode from MSI data bits 10:8, which overlap
 /// the index; only fixed (0) and arbitrated (1) are remapped. WolfOS
 /// keeps those bits zero, so it uses indices below 256 only.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const AMDVI_MSI_FIXED_INDEX_LIMIT: u32 = 256;
 
 /// IRTEs in the shared blocking table (ADR-0179): the length-field-9
@@ -141,7 +141,7 @@ pub fn amdvi_blocking_irt_ok(entries: &[u32]) -> bool {
 /// (`CMD_INV_IRT` 0x05 via `CMD_SET_TYPE` at `data[1]` bit 28,
 /// `AMDVI_CMD_INVAL_INTR_TABLE`). Device id in bits 15:0
 /// (`build_inv_irt`); QEMU refuses bits 59:16 or quadword 1 nonzero.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const AMDVI_CMD_INVALIDATE_INTERRUPT_TABLE: u64 = 0x5 << 60;
 
 /// Control register guest virtual APIC enable (`CONTROL_GA_EN` 17,
@@ -159,15 +159,15 @@ pub enum AmdViIrEncodingError {
     /// Table length field above 9.
     InvalidSize,
     /// Vector below 0x20 (exceptions) or 0xff (spurious).
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
     InvalidVector,
     /// Index outside the table or outside fixed-delivery data.
-    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+    #[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
     InvalidIndex,
 }
 
 /// Entries described by a table length field.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const fn amdvi_irt_entries(len_field: u8) -> u32 {
     1u32 << (len_field as u32 & 0xf)
 }
@@ -214,7 +214,7 @@ pub const fn amdvi_dte_interrupt_readback(quad: u64) -> Option<(u64, u8)> {
 /// xAPIC id `destination` in physical mode (Linux `irte_prepare` +
 /// `irte_activate` with dest mode physical; QEMU
 /// `amdvi_int_remap_legacy` accepts it).
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const fn amdvi_irte(vector: u8, destination: u8) -> Result<u32, AmdViIrEncodingError> {
     if vector < 0x20 || vector == 0xff {
         return Err(AmdViIrEncodingError::InvalidVector);
@@ -232,7 +232,7 @@ pub const AMDVI_IRTE_BLOCKED: u32 = 0;
 /// MSI address and data that select IRTE `index` of a table of
 /// `2^len_field` entries (Linux `fill_msi_msg`). The index must lie in
 /// the table and below 256, so data bits 10:8 read as fixed delivery.
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const fn amdvi_remappable_msi(index: u32, len_field: u8) -> Result<(u64, u32), AmdViIrEncodingError> {
     if len_field > AMDVI_IRT_MAX_LEN_FIELD {
         return Err(AmdViIrEncodingError::InvalidSize);
@@ -244,7 +244,7 @@ pub const fn amdvi_remappable_msi(index: u32, len_field: u8) -> Result<(u64, u32
 }
 
 /// INVALIDATE_INTERRUPT_TABLE for `device_id` (Linux `build_inv_irt`).
-#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke", protected_desktop))]
 pub const fn amdvi_cmd_invalidate_interrupt_table(device_id: u16) -> [u64; 2] {
     [AMDVI_CMD_INVALIDATE_INTERRUPT_TABLE | device_id as u64, 0]
 }
