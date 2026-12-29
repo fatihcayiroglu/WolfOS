@@ -44,6 +44,48 @@ pub enum Kind {
     /// Memory that is a file's, or nobody's.
     Mapping { data: Option<Rc<Data>>, size: u64, writes: bool },
     Job,
+    Watch(Watch),
+}
+
+/// A folder that is looked at once a second, to say when it is another.
+pub struct Watch {
+    folder: String,
+    deep: bool,
+    seen: Cell<u64>,
+    next: Cell<u64>,
+    set: Cell<bool>,
+}
+impl Watch {
+    pub fn new(folder: String, deep: bool) -> Self {
+        let seen = Self::print(&folder, if deep { 8 } else { 0 });
+        Self { folder, deep, seen: seen.into(), next: (wolfos::ticks() + 100).into(), set: false.into() }
+    }
+    /// One number for all that is there (FNV).
+    fn print(folder: &str, deep: u32) -> u64 {
+        let mut sum = 0xcbf2_9ce4_8422_2325u64;
+        for (name, info) in crate::files::entries(folder).unwrap_or_default() {
+            let numbers = [info.size, info.date, info.folder.into()];
+            for byte in name.bytes().chain(numbers.iter().flat_map(|n| n.to_le_bytes())) {
+                sum = (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+            if info.folder && deep > 0 {
+                sum = sum.rotate_left(1) ^ Self::print(&alloc::format!("{}\\{name}", folder.trim_end_matches('\\')), deep - 1);
+            }
+        }
+        sum
+    }
+    fn look(&self) -> bool {
+        let now = wolfos::ticks();
+        if !self.set.get() && now >= self.next.get() {
+            self.next.set(now + 100);
+            let print = Self::print(&self.folder, if self.deep { 8 } else { 0 });
+            self.set.set(self.seen.replace(print) != print);
+        }
+        self.set.get()
+    }
+    pub fn on(&self) {
+        self.set.set(false);
+    }
 }
 
 /// What a port is told.
@@ -267,6 +309,7 @@ impl Object {
                 }
                 ready
             }
+            Kind::Watch(watch) => watch.look(),
             Kind::Thread(id) => thread::ended(*id),
             Kind::Process(child) => child.exit.get().is_some(),
             _ => return None,

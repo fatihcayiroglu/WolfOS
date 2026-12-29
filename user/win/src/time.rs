@@ -128,3 +128,84 @@ pub extern "win64" fn time_zone(to: *mut u8) -> u32 {
     }
     0
 }
+
+pub extern "win64" fn compare(a: *const u64, b: *const u64) -> i32 {
+    crate::raw::get(a).cmp(&crate::raw::get(b)) as i32
+}
+
+/// The time given, or now, as `picture` says.
+fn written(time: *const Parts, picture: Option<alloc::string::String>, or: &str, date: bool) -> Option<alloc::string::String> {
+    let mut now = Parts::default();
+    if time.is_null() {
+        local_time(&mut now);
+    } else {
+        now = crate::raw::get(time);
+        // The weekday is worked out, not believed.
+        let mut known = 0;
+        if date && system_to_file(&now, &mut known) == 0 {
+            return None;
+        }
+        if date {
+            now[2] = parts(known)[2];
+        } else {
+            // A program may leave the date out of a time.
+            (now[1], now[2]) = (1, 0);
+        }
+    }
+    let text = wolfos_winpe::dates::written(picture.as_deref().unwrap_or(or), &now, date);
+    if text.is_none() {
+        set_error(87);
+    }
+    text
+}
+/// Answers how much it is with its zero.
+fn hand_over<T: Copy + Default>(units: &[T], to: *mut T, room: i32) -> i32 {
+    if room == 0 {
+        return units.len() as i32 + 1;
+    }
+    if units.len() >= room as usize {
+        set_error(122);
+        return 0;
+    }
+    crate::raw::give(to, units);
+    units.len() as i32 + 1
+}
+fn date_picture(flags: u32) -> &'static str {
+    // DATE_LONGDATE, DATE_YEARMONTH
+    if flags & 2 != 0 { "dddd, MMMM d, yyyy" } else if flags & 8 != 0 { "MMMM yyyy" } else { "M/d/yyyy" }
+}
+fn time_picture(flags: u32) -> &'static str {
+    // TIME_NOMINUTESORSECONDS, NOSECONDS, NOTIMEMARKER, FORCE24HOURFORMAT
+    match (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0) {
+        (true, _, true, false) => "h",
+        (true, _, false, false) => "h tt",
+        (true, _, true, true) => "H",
+        (true, _, false, true) => "H tt",
+        (_, true, true, false) => "h:mm",
+        (_, true, false, false) => "h:mm tt",
+        (_, true, true, true) => "H:mm",
+        (_, true, false, true) => "H:mm tt",
+        (_, _, true, false) => "h:mm:ss",
+        (_, _, false, false) => "h:mm:ss tt",
+        (_, _, true, true) => "H:mm:ss",
+        (_, _, false, true) => "H:mm:ss tt",
+    }
+}
+macro_rules! written_as {
+    ($($wide:ident $narrow:ident $by_name:ident $picture:ident $date:literal;)*) => {$(
+        pub extern "win64" fn $wide(_language: u32, flags: u32, time: *const Parts, picture: *const u16, to: *mut u16, room: i32) -> i32 {
+            let text = written(time, crate::text::maybe_wide(picture), $picture(flags), $date);
+            text.map_or(0, |t| hand_over(&t.encode_utf16().collect::<alloc::vec::Vec<_>>(), to, room))
+        }
+        pub extern "win64" fn $narrow(_language: u32, flags: u32, time: *const Parts, picture: *const u8, to: *mut u8, room: i32) -> i32 {
+            written(time, crate::text::maybe_narrow(picture), $picture(flags), $date).map_or(0, |t| hand_over(t.as_bytes(), to, room))
+        }
+        pub extern "win64" fn $by_name(_language: u64, flags: u32, time: *const Parts, picture: *const u16, to: *mut u16, room: i32) -> i32 {
+            $wide(0, flags, time, picture, to, room)
+        }
+    )*};
+}
+written_as! {
+    date_w date_a date_ex date_picture true;
+    time_w time_a time_ex time_picture false;
+}

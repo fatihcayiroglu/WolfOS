@@ -261,6 +261,7 @@ pub fn all() -> core::cell::RefMut<'static, Windows> {
     let mut windows = WINDOWS.get();
     if windows.classes.is_empty() {
         control::classes(&mut windows);
+        crate::common::classes(&mut windows);
     }
     windows
 }
@@ -1955,6 +1956,10 @@ pub extern "win64" fn scroll_dc(dc: u64, x: i32, y: i32, part: *const Place, cli
 
 // The caret.
 
+/// Half a blink, in milliseconds.
+pub extern "win64" fn caret_time() -> u32 {
+    530
+}
 pub extern "win64" fn create_caret(window: u64, _bitmap: u64, width: i32, height: i32) -> u32 {
     if asked(window, |_| ()).is_none() {
         return 0;

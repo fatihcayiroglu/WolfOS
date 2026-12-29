@@ -355,6 +355,7 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
         return Err(NAME_TOO_LONG);
     }
     // What it is to find on the disk has to be there.
+    crate::registry::save();
     files::save_all();
     let (region, memory) = region()?;
     // One that ended leaves room for the next.
@@ -526,6 +527,7 @@ pub fn end(code: u32) -> ! {
     io::views_back();
     // What it wrote into pipes of programs it started goes there first.
     object::close_all();
+    crate::registry::save();
     files::save_all();
     pump();
     let family = FAMILY.get();

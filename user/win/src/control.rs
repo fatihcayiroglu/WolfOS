@@ -563,16 +563,16 @@ pub extern "win64" fn label(window: u64, what: u32, w: u64, l: i64) -> i64 {
 /// DRAWITEMSTRUCT
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DrawItem {
-    kind: u32,
-    id: u32,
-    item: u32,
-    action: u32,
-    state: u32,
-    window: u64,
-    dc: u64,
-    place: Place,
-    data: u64,
+pub struct DrawItem {
+    pub kind: u32,
+    pub id: u32,
+    pub item: u32,
+    pub action: u32,
+    pub state: u32,
+    pub window: u64,
+    pub dc: u64,
+    pub place: Place,
+    pub data: u64,
 }
 fn item_state(selected: bool, gray: bool, focus: bool) -> u32 {
     u32::from(selected) | u32::from(gray) << 2 | u32::from(focus) << 4

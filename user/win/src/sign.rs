@@ -359,6 +359,25 @@ fn load_sign(module: u64, name: &Name, size: (i32, i32), icon: bool, shared: boo
         }
     }
 }
+/// The icons a module has, by their names.
+pub fn icons(module: u64) -> Vec<Name> {
+    crate::load::resources(module).map_or(Vec::new(), |(tree, _)| resource::names(tree, &Name::Number(resource::GROUP_ICON)))
+}
+pub fn own_icon(module: u64, name: &Name, side: i32) -> u64 {
+    load_sign(module, name, (side, side), true, false)
+}
+pub fn picture(handle: u64) -> Option<Rc<Picture>> {
+    sign(handle).map(|s| s.picture)
+}
+/// The highest byte of each pixel says how much of it is seen.
+pub fn from_picture(picture: Picture) -> u64 {
+    let hot = (picture.width / 2, picture.height / 2);
+    add(Sign { picture: Rc::new(picture), inverts: Rc::default(), hot, icon: true, shared: None })
+}
+pub fn picture_sized(picture: &Rc<Picture>, width: i32, height: i32) -> Picture {
+    let whole = Sign { picture: picture.clone(), inverts: Rc::default(), hot: (0, 0), icon: true, shared: None };
+    (*sized(whole, width, height).picture).clone()
+}
 pub fn load_icon(module: u64, name: &Name) -> u64 {
     load_sign(module, name, (32, 32), true, true)
 }
@@ -378,16 +397,19 @@ pub extern "win64" fn cursor_w(module: u64, wanted: u64) -> u64 {
 // Bitmaps, and LoadImage for all of them.
 
 pub fn load_bitmap(module: u64, name: &Name) -> u64 {
-    let made = resource(module, &Name::Number(resource::BITMAP), name).and_then(|from| new_bitmap(from, 0, (0, 0)));
+    let made = resource(module, &Name::Number(resource::BITMAP), name).and_then(|from| new_bitmap(from, 0, (0, 0), false));
     made.unwrap_or_else(|| {
         set_error(NOT_FOUND);
         0
     })
 }
 /// From a header with its pixels after it.
-fn new_bitmap(from: &[u8], pixels: usize, size: (i32, i32)) -> Option<u64> {
+fn new_bitmap(from: &[u8], pixels: usize, size: (i32, i32), section: bool) -> Option<u64> {
     let layout = Layout::read(from, None)?;
     let at = if pixels != 0 { pixels } else { layout.pixels };
+    if section && !layout.packed && (size.0 <= 0 || size.1 <= 0 || size == (layout.width, layout.height)) {
+        return gdi::section_of(layout, from.get(at..)?);
+    }
     let picture = layout.picture(from.get(at..)?)?;
     let picture = if size.0 > 0 && size.1 > 0 && size != (picture.width, picture.height) {
         // All of it counts here: there is no mask.
@@ -397,7 +419,7 @@ fn new_bitmap(from: &[u8], pixels: usize, size: (i32, i32)) -> Option<u64> {
         picture.pixels.iter_mut().for_each(|p| *p &= 0xff_ffff);
         picture
     } else { picture };
-    Some(gdi::new_bitmap(picture, false))
+    if section { gdi::section_from(&picture) } else { Some(gdi::new_bitmap(picture, false)) }
 }
 pub extern "win64" fn bitmap_a(module: u64, wanted: u64) -> u64 {
     load_bitmap(module, &name(wanted, false))
@@ -411,6 +433,8 @@ fn image(module: u64, wanted: u64, wide: bool, kind: u32, width: i32, height: i3
         set_error(INVALID_PARAMETER);
         return 0;
     }
+    // LR_CREATEDIBSECTION
+    let section = flags & 0x2000 != 0;
     let usual = |v: i32| if v == 0 && flags & 0x40 != 0 { 32 } else { v };
     let size = if kind == 0 { (width, height) } else { (usual(width), usual(height)) };
     if flags & 0x10 != 0 {
@@ -422,7 +446,7 @@ fn image(module: u64, wanted: u64, wide: bool, kind: u32, width: i32, height: i3
         let made = if kind == 0 {
             // BITMAPFILEHEADER
             let at = file.get(10..14).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])) as usize);
-            file.strip_prefix(b"BM").and(file.get(14..)).and_then(|from| new_bitmap(from, at.saturating_sub(14), size))
+            file.strip_prefix(b"BM").and(file.get(14..)).and_then(|from| new_bitmap(from, at.saturating_sub(14), size, section))
         } else {
             icon_file(&file, size, kind == 1).map(|s| add(sized(s, size.0, size.1)))
         };
@@ -435,7 +459,7 @@ fn image(module: u64, wanted: u64, wide: bool, kind: u32, width: i32, height: i3
     if kind != 0 {
         return load_sign(module, &name, size, kind == 1, flags & 0x8000 != 0);
     }
-    let made = resource(module, &Name::Number(resource::BITMAP), &name).and_then(|from| new_bitmap(from, 0, size));
+    let made = resource(module, &Name::Number(resource::BITMAP), &name).and_then(|from| new_bitmap(from, 0, size, section));
     made.unwrap_or_else(|| {
         set_error(NOT_FOUND);
         0
@@ -465,16 +489,17 @@ pub extern "win64" fn image_w(module: u64, wanted: u64, kind: u32, width: i32, h
 /// LR_COPYDELETEORG 8
 pub extern "win64" fn copy_image(from: u64, kind: u32, width: i32, height: i32, flags: u32) -> u64 {
     let made = if kind == 0 {
+        let new = |picture: Picture, mono| if flags & 0x2000 != 0 { gdi::section_from(&picture).unwrap_or(0) } else { gdi::new_bitmap(picture, mono) };
         gdi::bitmap_copy(from).map(|(picture, mono)| {
             let size = (if width == 0 { picture.width } else { width }, if height == 0 { picture.height } else { height });
             if size == (picture.width, picture.height) {
-                return gdi::new_bitmap(picture, mono);
+                return new(picture, mono);
             }
             let pixels = picture.pixels.iter().map(|p| p | 0xff00_0000).collect();
             let whole = Sign { picture: Rc::new(Picture { pixels, ..picture }), inverts: Rc::default(), hot: (0, 0), icon: true, shared: None };
             let mut picture = (*sized(whole, size.0, size.1).picture).clone();
             picture.pixels.iter_mut().for_each(|p| *p &= 0xff_ffff);
-            gdi::new_bitmap(picture, mono)
+            new(picture, mono)
         })
     } else {
         sign(from).map(|s| add(Sign { shared: None, ..sized(s, width, height) }))
