@@ -1090,9 +1090,19 @@ pub mod machine_sleep {
         crate::halt_forever()
     }
 
+    /// Wait for a second by `pause`, and by the clock where there is one: on an
+    /// emulator `pause` takes far less than it says, while the processor
+    /// waited for may not have had its turn on the host. A clock that stands
+    /// still ends it all the same.
     fn becomes(cpu: usize, wanted: u8) -> bool {
         const TRIES: u32 = 20_000;
-        (0..TRIES).any(|_| {
+        const MOST: u32 = 50 * TRIES;
+        let since = crate::hpet_clock::now_ms();
+        let waited = || match (since, crate::hpet_clock::now_ms()) {
+            (Some(since), Some(now)) => now.saturating_sub(since) >= 1000,
+            _ => true,
+        };
+        (0..MOST).take_while(|&n| n < TRIES || !waited()).any(|_| {
             suspend::pause(50);
             state(cpu) == wanted
         })
