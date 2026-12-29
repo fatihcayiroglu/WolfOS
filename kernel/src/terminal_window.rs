@@ -778,6 +778,7 @@ pub mod desk {
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
     use wolfos_model::narrator::{self, Kind, Narrator, Place, lines};
     use wolfos_model::snap::{self, Next, Way, Zone};
+    use wolfos_model::motion::{Area, Glide, Step};
     use wolfos_model::notices::{self, Notices};
     use wolfos_model::arrangement::{self, Stood, Watch};
     use wolfos_model::spaces::{self, MOST, Spaces};
@@ -1186,6 +1187,10 @@ pub mod desk {
         /// Which keys count (ADR-0500), and until when the screen's edge is
         /// lit for a notice.
         patience: Patience,
+        /// The outline on its way (ADR-0501), and where each window shown
+        /// stood last, and whether as a part of the screen.
+        glide: Option<Glide>,
+        stood: [Option<(Area, bool)>; APPS.len()],
         flash: Option<u64>,
         panel: PanelWindow,
         panel_from: Option<Option<u32>>,
@@ -1226,6 +1231,8 @@ pub mod desk {
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
                 patience: Patience::NEW,
+                glide: None,
+                stood: [None; APPS.len()],
                 flash: None,
                 panel: PanelWindow::small(Layout::Us),
                 panel_from: None,
@@ -5209,6 +5216,7 @@ pub mod desk {
                 if self.focused() == Some(VIEW_ID) { self.view_settle()? } else { self.close_view(false)? }
             }
             self.follow()?;
+            self.see_moves()?;
             self.frames()?;
             self.taskbar()?;
             self.narrate()?;
@@ -5990,15 +5998,76 @@ pub mod desk {
             let Some((on, zone)) = to else {
                 return SNAP_IDS.into_iter().try_for_each(|id| Ok(self.desktop.set_hidden(id, true)?));
             };
-            let (x, y, w, h) = zone.of(self.work(on));
-            let (right, bottom) = (x + (w - STRIP) as i32, y + (h - STRIP) as i32);
+            self.helper.glide = None;
+            self.strips(zone.of(self.work(on)))
+        }
+
+        /// Have the outline there.
+        fn strips(&mut self, (x, y, w, h): Area) -> Result<(), DeskError> {
+            let (right, bottom) = (x + w.saturating_sub(STRIP) as i32, y + h.saturating_sub(STRIP) as i32);
             for (id, (x, y, w, h)) in SNAP_IDS.into_iter().zip([(x, y, w, STRIP), (x, bottom, w, STRIP), (x, y, STRIP, h), (right, y, STRIP, h)]) {
+                // Hidden, only where it was and where it comes is painted.
+                self.desktop.set_hidden(id, true)?;
                 self.desktop.resize_painted(id, w, h)?;
                 self.desktop.move_to(id, x, y)?;
                 self.desktop.set_hidden(id, false)?;
                 self.desktop.raise(id)?;
             }
             Ok(())
+        }
+
+        /// See which window came, went or took another part of the screen since
+        /// the last time. If it is one, an outline is seen to go that way
+        /// (ADR-0501); all of a desktop's windows just are there.
+        #[inline(never)]
+        fn see_moves(&mut self) -> Result<(), DeskError> {
+            let (mut only, mut count) = (None, 0);
+            for app in APPS {
+                let now = match self.desktop.hidden(app)? {
+                    true => None,
+                    false => Some((self.desktop.bounds(app + FRAME)?, self.snapped(app).is_some())),
+                };
+                let before = core::mem::replace(&mut self.helper.stood[slot(app)], now);
+                let going = match (before, now) {
+                    (Some((from, was)), Some((to, is))) if was != is || is && from != to => Some((Some(from), Some(to))),
+                    (None, Some((to, _))) => Some((None, Some(to))),
+                    (Some((from, _)), None) => Some((Some(from), None)),
+                    _ => None,
+                };
+                if let Some((from, to)) = going {
+                    (only, count) = (Some((app, from, to)), count + 1);
+                }
+            }
+            let (Some((app, from, to)), 1) = (only, count) else { return Ok(()) };
+            let busy = self.drag.is_some() || self.helper.snap_to.is_some() || self.helper.view.is_some() || self.trying.is_some();
+            if self.setup.ease.calm || busy {
+                return Ok(());
+            }
+            let (apps, count) = self.bar_apps();
+            let (bx, by, width, height) = self.desktop.bounds(TASKBAR_ID)?;
+            let button = apps[..count].iter().position(|&own| own == app).map(|n| {
+                let (x, w) = taskbar::span(n, count, width);
+                (bx + x as i32, by, w, height)
+            });
+            if let (Some(from), Some(to)) = (from.or(button), to.or(button)) {
+                self.helper.glide = Some(Glide::new(from, to, self.now));
+            }
+            Ok(())
+        }
+
+        /// Show what moves by itself where it is at `now`.
+        #[inline(never)]
+        pub fn step_motion(&mut self, now: u64, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            let Some(glide) = self.helper.glide.as_mut() else { return Ok(None) };
+            match glide.step(now) {
+                Step::Rest => return Ok(None),
+                Step::At(area) => self.strips(area)?,
+                Step::Over => {
+                    self.helper.glide = None;
+                    SNAP_IDS.into_iter().try_for_each(|id| self.desktop.set_hidden(id, true))?;
+                }
+            }
+            self.compose(screen)
         }
 
         /// The button went up over a window that was moved.
@@ -11125,6 +11194,65 @@ pub mod desk {
             desk.helper.spaces = Spaces::new();
             desk.apply_stored().unwrap();
             assert_eq!(space_names(&desk), ["", "see"]);
+        }
+
+        #[test]
+        fn an_outline_goes_with_a_window_that_comes_goes_or_fills_a_part() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let mut now = 5000;
+            // Where the outline is at each tick until it is gone.
+            let mut path = |desk: &mut Desk<'_>, screen: &mut dyn Output| {
+                let mut path = vec![];
+                loop {
+                    now += 1;
+                    desk.step_motion(now, screen).unwrap();
+                    let lit = SNAP_IDS.map(|id| !desk.desktop.hidden(id).unwrap());
+                    assert!(lit == [lit[0]; 4]);
+                    if !lit[0] {
+                        desk.tell_ticks(now);
+                        return path;
+                    }
+                    let ((x, y, w, _), (_, _, _, h)) = (desk.window(SNAP_IDS[0]).unwrap(), desk.window(SNAP_IDS[2]).unwrap());
+                    path.push((x, y, w, h));
+                }
+            };
+            path(&mut desk, &mut b.screen);
+            desk.focus_app(TERMINAL_ID).unwrap();
+            desk.after().unwrap();
+            assert_eq!(path(&mut desk, &mut b.screen), [], "nothing moved");
+            let before = b.screen.clone();
+            let window = desk.window(TERMINAL_ID + FRAME).unwrap();
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            let down = path(&mut desk, &mut b.screen);
+            assert!(down.len() as u64 == wolfos_model::motion::TICKS - 1 && down[0].1 > window.1 && down.last().unwrap().3 < 60, "{down:?}");
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            let up = path(&mut desk, &mut b.screen);
+            assert!(up[0].1 > up.last().unwrap().1 && up.last().unwrap().2 + 8 > window.2, "{up:?}");
+            // Nothing of it is left.
+            assert!(b.screen == before);
+            chord(&mut desk, &[LEFT_GUI], LEFT, &mut b.screen);
+            assert!(path(&mut desk, &mut b.screen).last().unwrap().0 < 10);
+            // A window that is dragged shows itself where it goes, and so do
+            // all of a desktop's.
+            let (x, y, ..) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            let mut held = 0;
+            to(&mut desk, x + 100, y + 5, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(40, 60, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(path(&mut desk, &mut b.screen), []);
+            chord(&mut desk, &[0xe0, LEFT_GUI], RIGHT, &mut b.screen);
+            assert_eq!(path(&mut desk, &mut b.screen), []);
+            chord(&mut desk, &[0xe0, LEFT_GUI], LEFT, &mut b.screen);
+            path(&mut desk, &mut b.screen);
+            // None at all if they are not wanted.
+            desk.change_setup(Setup { ease: Ease { calm: true, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+            assert!(read(&mut desk, "settings.conf").ends_with(b"motion=0\n"));
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(path(&mut desk, &mut b.screen), []);
         }
 
         #[test]

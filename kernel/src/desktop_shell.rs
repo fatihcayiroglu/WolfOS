@@ -52,7 +52,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
@@ -570,6 +570,7 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             let ms = if rest == b"off" { Some(0) } else { core::str::from_utf8(rest).ok().and_then(|text| text.parse().ok()) };
             ms.filter(|ms| PAUSES.contains(ms)).map(|ms| if word == b"slow" { ease.slow = ms } else { ease.bounce = ms })
         }
+        b"motion" => switch().map(|on| ease.calm = !on),
         b"filter" => Filter::find(rest).map(|filter| ease.filter = filter),
         b"alerts" => Alert::find(rest).map(|alert| ease.alert = alert),
         b"pointer" if Ink::find(rest).is_some() => Ink::find(rest).map(|ink| ease.ink = ink),
@@ -609,6 +610,8 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.put(ease.filter.name().as_bytes());
     reply.put(b", alerts ");
     reply.put(ease.alert.name().as_bytes());
+    reply.put(b", motion ");
+    reply.put(on(!ease.calm));
     reply.put(b"\r\nmagnifier ");
     reply.number(ease.zoom.into());
     reply.put(b"% on the ");
@@ -629,7 +632,7 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     }
     reply.put(b"\r\n");
     if changed.is_none() {
-        reply.put(b"access theme light|dark, access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200|white|black|yellow|green|pink\r\naccess slow off|300|600|900, access bounce off|300|600|900\r\naccess filter off|red|green|blue|grey, access alerts off|flash|sound|both\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
+        reply.put(b"access theme light|dark, access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200|white|black|yellow|green|pink\r\naccess slow off|300|600|900, access bounce off|300|600|900\r\naccess filter off|red|green|blue|grey, access alerts off|flash|sound|both\r\naccess motion on|off\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
     }
 }
 

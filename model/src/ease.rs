@@ -42,11 +42,13 @@ pub struct Ease {
     pub filter: Filter,
     /// What tells that a notice came.
     pub alert: Alert,
+    /// Nothing moves by itself (ADR-0501).
+    pub calm: bool,
 }
 
 impl Ease {
     pub const PLAIN: Self = Self { light: false, contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
-        language: Language::English, rate: 100, loud: 100, keys: false, slow: 0, bounce: 0, ink: Ink::White, filter: Filter::Plain, alert: Alert::Line };
+        language: Language::English, rate: 100, loud: 100, keys: false, slow: 0, bounce: 0, ink: Ink::White, filter: Filter::Plain, alert: Alert::Line, calm: false };
 
     pub const fn theme(&self) -> Theme {
         match (self.contrast, self.light) {

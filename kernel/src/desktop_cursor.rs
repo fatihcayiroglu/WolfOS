@@ -99,7 +99,7 @@ pub struct Arrow {
 impl Arrow {
     /// Nothing yet.
     pub const fn new() -> Self {
-        Self { width: 0, height: 0, ink: Ink::White.colours(), cover: [[0; 2]; PIXELS] }
+        Self { width: 0, height: 0, ink: (0, 0), cover: [[0; 2]; PIXELS] }
     }
 
     /// Work it out for the screen's `scale` and the pointer's own `size`, both

@@ -78,6 +78,7 @@ pub mod typeset;
 pub mod unicode_tables;
 pub mod words;
 pub mod unicode_text;
+pub mod motion;
 pub mod notices;
 pub mod overview;
 pub mod snap;
