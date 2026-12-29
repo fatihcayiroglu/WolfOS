@@ -14,8 +14,8 @@ sıçrayan tuşlar, imleç rengi, renk filtreleri, bildirim uyarıları; 0501 ha
 0503 harf kenarlarında alt piksel; 0504 pencere/başlatıcı tasarımı; 0505 programlara tema bilgisi (EV_LOOK) ve
 bildirim çağrısı (37); yeni `qemu_desktop_comfort_smoke.py`. 0505 imajında session, comfort, pictures geçti.
 
-Kalan: yalnızca paket kapanışı (make test, tam QEMU listesi, access, dört sürüm, PR, P0, birleştirme, main CI, dil
-başına satır raporu). Boş ADR: 0506. PR #698 0485-0490 ve 89-92 çağrılarını kullanıyor; önce o girerse main'i al.
+PR #700 birleşti: main `49625b5`. PR'da P0 ve uyarı denetimi yeşildi; main P0 bu not yazılırken çalışıyordu.
+Sıradaki: paket 6/7'den kalanlar. Boş ADR: 0506. PR #698 0485-0490 ve 89-92 çağrılarını kullanıyor; önce o girerse main'i al.
 (Aşağıdaki notlar daha eskidir.)
 
 ## Güncelleme 2026-12-28 (3) — depolama paketi
