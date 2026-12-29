@@ -1,0 +1,131 @@
+//! What the screens show while a passphrase is asked for (ADR-0524): the
+//! time, what is asked, a dot for each letter, and nothing of the desktop.
+//! Pure: no devices, no allocation; the desk says what is so.
+
+use wolfos_model::paint::{Covers, Painter};
+use wolfos_model::theme::Theme;
+use wolfos_model::vault::{Asking, Purpose, Said, Stage};
+
+use super::taskbar;
+use super::terminal_render::{CELL_H, CELL_W, palette};
+
+/// What there is to show besides what is asked.
+pub struct Shown<'a> {
+    pub asking: &'a Asking,
+    /// Seconds until the next try.
+    pub pause: u64,
+    /// "2026-12-29 14:05", if the time is known.
+    pub time: Option<[u8; 16]>,
+    pub layout: &'a str,
+    pub caps: bool,
+    pub theme: Theme,
+}
+
+pub const fn title(asking: &Asking) -> &'static str {
+    match (asking.stage(), asking.purpose()) {
+        (Stage::New, _) => "Choose a passphrase",
+        (Stage::Again, _) => "The same once more",
+        (Stage::Current, Purpose::Unlock) => "Locked",
+        (Stage::Current, Purpose::Resume) => "This machine hibernated",
+        (Stage::Current, _) => "The passphrase there is now",
+    }
+}
+
+/// What came of the last try, or what to do.
+pub const fn hint(asking: &Asking) -> &'static str {
+    if asking.busy() {
+        return "One moment";
+    }
+    match (asking.said(), asking.stage(), asking.purpose()) {
+        (Said::Wrong, ..) => "That is not the passphrase",
+        (Said::TooShort, ..) => "It takes 8 characters or more",
+        (Said::Differs, ..) => "They were not the same. Once more from the beginning",
+        (Said::Leaving, ..) => "Esc again starts without it: what was open is lost",
+        (Said::Failed(why), ..) => why,
+        (Said::Nothing, Stage::New, _) => "8 characters or more. If it is forgotten nobody can open what it locks",
+        (Said::Nothing, Stage::Again, _) => "Enter keeps it, Esc leaves everything as it was",
+        (Said::Nothing, Stage::Current, Purpose::Unlock) => "Type the passphrase, then Enter",
+        (Said::Nothing, Stage::Current, Purpose::Resume) => "Its passphrase, then Enter, goes on with it. Esc starts without it",
+        (Said::Nothing, Stage::Current, _) => "Enter goes on, Esc leaves everything as it was",
+    }
+}
+
+const fn width(count: usize, zoom: u16) -> i32 {
+    (count * CELL_W * zoom as usize / 100) as i32
+}
+const fn height(zoom: u16) -> i32 {
+    (CELL_H * zoom as usize / 100) as i32
+}
+
+/// Write `text` in the middle of `room` units from `left`, in as many lines
+/// as it takes, and say where the next line would be.
+fn write(painter: &mut Painter<'_, '_>, (left, room): (i32, u32), mut y: i32, text: &str, zoom: u16, colours: (u32, u32)) -> i32 {
+    let cells = (room as usize * 100 / (CELL_W * usize::from(zoom))).max(1);
+    let mut rest = text;
+    while !rest.is_empty() {
+        let count = rest.chars().count();
+        let end = if count <= cells {
+            rest.len()
+        } else {
+            let cut = rest.char_indices().nth(cells).map_or(rest.len(), |(at, _)| at);
+            rest[..cut].rfind(' ').filter(|&at| at != 0).unwrap_or(cut)
+        };
+        let line = &rest[..end];
+        let count = line.chars().count();
+        painter.start_at(left + (room as i32 - width(count, zoom)) / 2, y);
+        painter.zoom(zoom);
+        for (n, ch) in line.chars().enumerate() {
+            super::desk::paint_char(painter, (n * CELL_W) as i32, ch, colours);
+        }
+        y += height(zoom) + height(zoom) / 4;
+        rest = rest[end..].trim_start();
+    }
+    painter.zoom(100);
+    y
+}
+
+/// Draw it in the part of the canvas at (`left`, `top`).
+pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high): (u32, u32), shown: &Shown<'_>) {
+    if painter.covers(left, top, wide, high) == Covers::Nothing {
+        return;
+    }
+    let (ground, line) = taskbar::ground(shown.theme);
+    let (plain, white) = (palette(shown.theme)[7], palette(shown.theme)[15]);
+    painter.enter(left, top, wide, high);
+    let all = (left, wide);
+    let large = high >= 320;
+    let clock = if large { 600 } else { 200 };
+    // The time, the date, the title, the box and what is said below it.
+    let needed = height(clock) + 24 + 150;
+    let mut y = top + ((high as i32 - needed) / 2).max(4);
+    if let Some(time) = shown.time.as_ref().and_then(|time| core::str::from_utf8(time).ok()) {
+        y = write(painter, all, y, &time[11..], clock, (white, ground));
+        y = write(painter, all, y, &time[..10], 100, (plain, ground)) + if large { 24 } else { 6 };
+    }
+    y = write(painter, all, y, title(shown.asking), 200, (white, ground)) + 4;
+    // The box, with a dot for each letter as long as they fit.
+    const STEP: u32 = 10;
+    let (box_w, box_h) = (wide.saturating_sub(16).min(320), 26);
+    let x = left + (wide - box_w) as i32 / 2;
+    painter.start_at(x, y);
+    painter.fill(0, 0, box_w, box_h, palette(shown.theme)[0]);
+    painter.outline(0, 0, box_w, box_h, if shown.asking.busy() || shown.pause != 0 { line } else { taskbar::accent(shown.theme) });
+    let dots = (shown.asking.count() as u32).min((box_w - 16) / STEP);
+    for n in 0..dots {
+        painter.fill(8 + (n * STEP) as i32, 10, 6, 6, white);
+    }
+    y += box_h as i32 + 8;
+    let text = (left + 8, wide.saturating_sub(16));
+    y = write(painter, text, y, hint(shown.asking), 100, (plain, ground));
+    if shown.pause != 0 {
+        let mut digits = *b"Again in 000 seconds";
+        for (at, place) in [(9, 100), (10, 10), (11, 1)] {
+            digits[at] = b'0' + (shown.pause.min(999) / place % 10) as u8;
+        }
+        y = write(painter, text, y, core::str::from_utf8(&digits).unwrap_or(""), 100, (plain, ground));
+    }
+    y = write(painter, text, y + 4, shown.layout, 100, (line, ground));
+    if shown.caps {
+        write(painter, text, y, "Caps Lock is on", 100, (white, ground));
+    }
+}

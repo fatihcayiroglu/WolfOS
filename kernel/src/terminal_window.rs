@@ -34,6 +34,10 @@ mod wolf_settings;
 #[cfg(test)]
 #[path = "launcher.rs"]
 mod launcher;
+
+#[cfg(any(test, wolfos_desktop))]
+#[path = "lock_screen.rs"]
+mod lock_screen;
 #[cfg(test)]
 #[path = "wolf_files.rs"]
 mod wolf_files;
@@ -784,6 +788,8 @@ pub mod desk {
     use wolfos_model::spaces::{self, MOST, Spaces};
     use wolfos_model::speech::Speaker;
     use wolfos_model::screen_keys;
+    use wolfos_model::vault::{self, Asking, Purpose, Record, Verdict as Tried, Work};
+    use super::lock_screen;
     use wolfos_model::screen_setup::{self, LETTERS, Setup, Turn};
     use wolfos_model::{wolfgpu, wolfgpu_memory};
 
@@ -813,6 +819,8 @@ pub mod desk {
     pub const SNAP_IDS: [u32; 4] = [42, 43, 44, 45];
     /// All open windows side by side (ADR-0495).
     pub const VIEW_ID: u32 = 46;
+    /// No window: what the screen reader calls the passphrase's place.
+    const ASKING: u32 = 45;
     pub const PANEL_ID: u32 = 47;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
@@ -962,6 +970,7 @@ pub mod desk {
     const PASTE_BYTES: usize = 120;
     const DELETE: u16 = 0x4c;
     const INSERT: u16 = 0x49;
+    const L: u16 = 0x0f;
     const N: u16 = 0x11;
     const F2: u16 = 0x3b;
     const BACKSPACE: u16 = 0x2a;
@@ -1215,6 +1224,14 @@ pub mod desk {
         lit: (u32, usize),
         /// What the status bar's signs show.
         signs: taskbar::Signs,
+        /// The passphrase being asked for (ADR-0524): nothing else is shown
+        /// or takes a key then. The seconds left as they were shown, and
+        /// whether the machine that hibernated is to come back, once that is
+        /// decided.
+        asking: Option<Asking>,
+        asked: u64,
+        letters: Keymap,
+        back: Option<bool>,
         /// The desktops the windows are on (ADR-0490).
         spaces: Spaces<{ APPS.len() }>,
         /// The screen whose desktop was changed last, while no window has
@@ -1250,6 +1267,10 @@ pub mod desk {
                 words: [const { Line::new() }; app_windows::SLOTS],
                 trees: [const { access_tree::Kept::new() }; app_windows::SLOTS],
                 listen: 0,
+                asking: None,
+                asked: 0,
+                letters: Keymap::new(Layout::Us),
+                back: None,
                 spaces: Spaces::new(),
                 notices: Notices::new(wolf_settings::QUICK.len()),
                 menu: Menu::new(),
@@ -1284,7 +1305,7 @@ pub mod desk {
 
     /// Draw one character on a `ground` of one colour: by its design here, or by a
     /// font.
-    fn paint_char(painter: &mut Painter<'_, '_>, x: i32, ch: char, (ink, ground): (u32, u32)) {
+    pub fn paint_char(painter: &mut Painter<'_, '_>, x: i32, ch: char, (ink, ground): (u32, u32)) {
         use super::terminal_render::{has_glyph, paint_glyph, unicode_glyph};
         if !has_glyph(ch) && let Some(setter) = painter.take_typesetter() {
             setter.begin();
@@ -2560,7 +2581,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, exposed: before.exposed, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, power: before.power, lid: before.lid, bright: before.bright, exposed: before.exposed, vault: before.vault, patient: before.patient, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2702,7 +2723,7 @@ pub mod desk {
         /// whoever has the disk could read it (ADR-0513).
         #[cfg(protected_desktop)]
         pub fn guarded(&self) -> Option<&'static str> {
-            (!self.setup.exposed).then_some(crate::desktop_shell::NOT_ALLOWED)
+            (self.setup.vault.is_none() && !self.setup.exposed).then_some(crate::desktop_shell::NOT_ALLOWED)
         }
 
         /// How bright the machine's own screen is to be, 0 as it was found.
@@ -2736,6 +2757,9 @@ pub mod desk {
                 (self.charge, self.watching) = (charge, watching);
                 self.show_status()?;
                 self.show_signs()?;
+                if self.helper.asking.is_some() {
+                    self.desktop.damage_all();
+                }
             }
             Ok(())
         }
@@ -2936,7 +2960,9 @@ pub mod desk {
             self.show_settings()?;
             // Settings kept from before, if WolfFS holds them.
             self.apply_stored()?;
-            self.put_windows()?;
+            if !self.comes_back() {
+                self.put_windows()?;
+            }
             self.frames()?;
             self.taskbar()?;
             let (left, top) = self.corner();
@@ -2970,6 +2996,9 @@ pub mod desk {
 
         /// Draw what the painter's tile shows of the desktop.
         pub fn paint(&self, painter: &mut Painter<'_, '_>) {
+            if let Some(asking) = &self.helper.asking {
+                return self.paint_asking(asking, painter);
+            }
             // Everything below the topmost window that fills the tile is
             // hidden.
             let covers = |&(_, x, y, w, h): &(u32, i32, i32, u32, u32)| painter.covers(x, y, w, h);
@@ -3416,7 +3445,7 @@ pub mod desk {
         /// so that a machine that loses its power has them too.
         #[inline(never)]
         fn watch_windows(&mut self) {
-            if !self.setup.keep || self.drag.is_some() || self.leaving.is_some() {
+            if !self.setup.keep || self.drag.is_some() || self.leaving.is_some() || self.comes_back() {
                 return;
             }
             let mut text = Line::<SPACES_BYTES>::new();
@@ -3773,6 +3802,14 @@ pub mod desk {
             }
             if usage == LEFT_CTRL || usage == RIGHT_CTRL {
                 self.ctrl = down;
+            }
+            if self.helper.asking.is_some() {
+                if u32::from(usage) == MOVE_KEY {
+                    self.gui = down;
+                }
+                self.gui_tap = false;
+                self.asking_key(usage, down)?;
+                return quiet(self, screen);
             }
             // A tap of Left GUI alone opens or closes the launcher; with a
             // key or a press in between it was a modifier.
@@ -4168,7 +4205,8 @@ pub mod desk {
         /// `action`, unless it ends the session while the disk still writes:
         /// then nothing yet, and `left` gives it once the disk is done.
         fn leave(&mut self, action: Action, typed: bool) -> Result<Action, DeskError> {
-            if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+            // While a machine waits on the disk its files stay as it left them.
+            if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) || self.comes_back() {
                 return Ok(action);
             }
             if self.setup.keep {
@@ -4239,6 +4277,9 @@ pub mod desk {
 
         /// Say on the disk that the session ended as it should.
         pub fn close_files(&mut self) {
+            if self.comes_back() {
+                return;
+            }
             self.files.close();
         }
 
@@ -4363,9 +4404,246 @@ pub mod desk {
                             Action::Edit => self.edit_file(true)?,
                             Action::Show(program) => self.show_file(program, true)?,
                             Action::Open(app) => self.open_app(app)?,
+                            Action::Lock => self.lock()?,
+                            Action::Ask(purpose) => self.ask(purpose, self.setup.vault)?,
                             _ => {}
                         }
                         Ok((ran, action))
+        }
+
+        /// Ask for a passphrase, in place of everything the desktop shows.
+        /// The one there is stands in `record`.
+        pub fn ask(&mut self, purpose: Purpose, record: Option<Record>) -> Result<(), DeskError> {
+            let Some(asking) = Asking::new(purpose, record) else { return Ok(()) };
+            if self.trying.is_some() {
+                self.put_screen_back()?;
+            }
+            self.close_view(false)?;
+            self.close_launcher(true)?;
+            self.close_panel(true)?;
+            self.end_input()?;
+            self.outline(None)?;
+            (self.drag, self.helper.bar) = (None, None);
+            self.router.let_go();
+            self.speaker.borrow_mut().stop();
+            self.helper.letters = Keymap::new(self.layout.into());
+            self.helper.letters.set_caps_lock(self.caps);
+            (self.helper.asking, self.helper.asked) = (Some(asking), 0);
+            self.desktop.damage_all();
+            self.after()
+        }
+
+        /// Lock the desktop, if there is a passphrase and it is not locked.
+        pub fn lock(&mut self) -> Result<(), DeskError> {
+            match &self.helper.asking {
+                Some(asking) if asking.locks() => Ok(()),
+                _ if self.setup.vault.is_none() => Ok(()),
+                _ => self.ask(Purpose::Unlock, self.setup.vault),
+            }
+        }
+
+        fn lock_or_say(&mut self) -> Result<(), DeskError> {
+            if self.setup.vault.is_none() {
+                return self.hint(b"No passphrase to lock with: `vault set` in WolfTerminal chooses one");
+            }
+            self.lock()
+        }
+
+        /// The person left the machine: it goes to sleep, or its screen went
+        /// dark.
+        #[cfg(wolfos_desktop)]
+        pub fn left_alone(&mut self) -> Result<(), DeskError> {
+            if self.setup.patient { Ok(()) } else { self.lock() }
+        }
+
+        /// Show the desktop again.
+        pub fn unlock(&mut self) -> Result<(), DeskError> {
+            if self.helper.asking.take().is_none() {
+                return Ok(());
+            }
+            self.shown = None;
+            self.desktop.damage_all();
+            self.show_status()?;
+            self.show_signs()?;
+            self.after()
+        }
+
+        /// Whether a passphrase is asked for because the screen is locked.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn locked(&self) -> bool {
+            self.helper.asking.as_ref().is_some_and(Asking::locks)
+        }
+
+        /// Whether a machine that hibernated is on the disk and nobody has
+        /// said yet what is to become of it: until then nothing may be
+        /// written there.
+        pub fn comes_back(&self) -> bool {
+            self.helper.back.is_some() || self.helper.asking.as_ref().is_some_and(|asking| asking.purpose() == Purpose::Resume)
+        }
+
+        /// What was decided about it: true if it is to come back.
+        #[cfg(any(test, protected_desktop))]
+        pub fn decided(&self) -> Option<bool> {
+            self.helper.back
+        }
+
+        /// It is gone, or could not come back: this desktop is the one.
+        #[cfg(any(test, protected_desktop))]
+        pub fn go_on_alone(&mut self) -> Result<(), DeskError> {
+            self.helper.back = None;
+            self.unlock()?;
+            self.put_windows()?;
+            self.after()
+        }
+
+        /// The passphrase to be tried, if one is.
+        pub fn to_try(&self) -> Option<Work<'_>> {
+            self.helper.asking.as_ref().and_then(Asking::work)
+        }
+
+        /// It could not be tried.
+        pub fn not_tried(&mut self, why: &'static str) -> Result<(), DeskError> {
+            if let Some(asking) = &mut self.helper.asking {
+                asking.failed(why);
+                self.desktop.damage_all();
+            }
+            self.after()
+        }
+
+        /// What came of trying it.
+        #[inline(never)]
+        pub fn tried(&mut self, made: Record) -> Result<Tried, DeskError> {
+            let now = self.now * TICK_MS / 1000;
+            let Some(asking) = &mut self.helper.asking else { return Ok(Tried::Wrong) };
+            let (purpose, tried) = (asking.purpose(), asking.answer(made, now));
+            self.desktop.damage_all();
+            match tried {
+                Tried::Wrong | Tried::Next => {}
+                // What is on the screen stays until that machine is back.
+                Tried::Open if purpose == Purpose::Resume => self.helper.back = Some(true),
+                Tried::Open => self.unlock()?,
+                Tried::Keep(_) | Tried::Remove => {
+                    self.setup.vault = if let Tried::Keep(record) = tried { Some(record) } else { None };
+                    self.unlock()?;
+                    self.store_settings()?;
+                    self.hint(if self.setup.vault.is_some() { b"The passphrase is set: Wolf+L locks" } else { b"There is no passphrase any more" })?;
+                }
+            }
+            self.after()?;
+            Ok(tried)
+        }
+
+        fn asking_key(&mut self, usage: u16, down: bool) -> Result<(), DeskError> {
+            let first = self.helper.letters.key(usage, down);
+            let second = self.helper.letters.pending();
+            if usage == SPACE && self.gui && down {
+                self.swap_layouts()?;
+                self.helper.letters = Keymap::new(self.layout.into());
+                self.helper.letters.set_caps_lock(self.caps);
+                return Ok(self.desktop.damage_all());
+            }
+            let now = self.now * TICK_MS / 1000;
+            let Some(asking) = &mut self.helper.asking else { return Ok(()) };
+            let event = match usage {
+                _ if !down => vault::Event::None,
+                ENTER | launcher::KEYPAD_ENTER => asking.enter(now),
+                ESCAPE => asking.escape(),
+                BACKSPACE => asking.back(),
+                _ => {
+                    let mut event = vault::Event::None;
+                    for (key, mods) in first.into_iter().chain(second) {
+                        let typed = encode(key, mods, false);
+                        if let Ok(text) = core::str::from_utf8(typed.as_bytes())
+                            && asking.write(text) != vault::Event::None
+                        {
+                            event = vault::Event::Changed;
+                        }
+                    }
+                    event
+                }
+            };
+            match event {
+                vault::Event::Left if self.comes_back() => self.helper.back = Some(false),
+                vault::Event::Left => self.unlock()?,
+                vault::Event::Changed => self.desktop.damage_all(),
+                vault::Event::None => {}
+            }
+            Ok(())
+        }
+
+        fn on_board(&self, (x, y): (i32, i32)) -> bool {
+            self.helper.boarded && self.desktop.bounds(BOARD_ID).is_ok_and(|(left, top, width, height)| {
+                x >= left && y >= top && x < left + width as i32 && y < top + height as i32
+            })
+        }
+
+        /// Only the keyboard on the screen takes a press.
+        fn asking_press(&mut self, buttons: u8, held: &mut u8, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            let changed = *held ^ buttons;
+            *held = buttons;
+            if changed & 1 != 0 {
+                let at = self.router.pointer();
+                if buttons & 1 == 0 {
+                    if self.helper.board.release() { self.show_board(true)? }
+                } else if self.on_board(at) {
+                    let (left, top, width, height) = self.desktop.bounds(BOARD_ID)?;
+                    if let Some(key) = screen_keys::at((at.0 - left, at.1 - top), width, height) {
+                        self.helper.board.press(key);
+                    }
+                    self.board_changed()?;
+                    self.show_board(true)?;
+                }
+            }
+            self.after()?;
+            self.compose(screen)
+        }
+
+        /// Have the pause count down on the screen.
+        fn count_down(&mut self) -> bool {
+            let now = self.now * TICK_MS / 1000;
+            let left = self.helper.asking.as_ref().map_or(0, |asking| asking.pause(now));
+            let changed = left != self.helper.asked;
+            if changed {
+                self.helper.asked = left;
+                self.desktop.damage_all();
+            }
+            changed
+        }
+
+        #[inline(never)]
+        fn paint_asking(&self, asking: &Asking, painter: &mut Painter<'_, '_>) {
+            let theme = self.theme();
+            painter.clear(taskbar::ground(theme).0);
+            let board = if self.helper.boarded { self.desktop.bounds(BOARD_ID).ok() } else { None };
+            if let Some(area) = self.outputs.area(self.main) {
+                let time = self.minute.and_then(|minute| Civil::at(minute * 60)).map(|now| {
+                    let mut text = [0; 16];
+                    now.text(&mut text);
+                    text
+                });
+                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, layout: self.layout.name(), caps: self.caps, theme };
+                let high = area.h - board.map_or(0, |board| board.3.min(area.h));
+                lock_screen::paint(painter, (area.x, area.y), (area.w, high), &shown);
+            }
+            if let Some((x, y, width, height)) = board
+                && painter.covers(x, y, width, height) != Covers::Nothing
+            {
+                painter.enter(x, y, width, height);
+                self.paint_board((x, y), (width, height), painter);
+            }
+        }
+
+        /// The screen reader says what is asked and what came of it, never
+        /// what is typed.
+        #[inline(never)]
+        fn voice_asking(&mut self) {
+            let Some(asking) = self.helper.asking.as_ref().filter(|_| self.setup.ease.reader) else { return };
+            let (title, line) = (lock_screen::title(asking), lock_screen::hint(asking));
+            self.helper.narrator.look(Place {
+                window: ASKING, title: narrator::own(title, self.setup.ease.language), role: "password", kind: Kind::List,
+                row: line.len() << 8 | usize::from(asking.busy()), col: 0, line: narrator::own(line, self.setup.ease.language), under: "",
+            });
+            self.voice();
         }
 
         /// Whether WolfFiles, an editor or a program takes text now: the
@@ -4573,6 +4851,10 @@ pub mod desk {
             self.files_window.keymap().set_caps_lock(on);
             self.editor_window.keymap().set_caps_lock(on);
             self.program_keys.set_caps_lock(on);
+            self.helper.letters.set_caps_lock(on);
+            if self.helper.asking.is_some() {
+                self.desktop.damage_all();
+            }
         }
 
         /// Alt-Tab: focus and raise the shown application after the
@@ -4645,7 +4927,8 @@ pub mod desk {
                 Some(id) => id == TERMINAL_ID || id == EDITOR_ID || program(id).is_some(),
                 None => false,
             };
-            if writes && self.drag.is_none() && self.desktop.hit(x, y) == self.focused() {
+            let writes = writes && self.drag.is_none() && self.desktop.hit(x, y) == self.focused();
+            if writes || self.helper.asking.is_some() && !self.on_board((x, y)) {
                 self.helper.board.touched(self.now);
                 self.board_changed()?;
             }
@@ -5533,6 +5816,11 @@ pub mod desk {
         /// After any input: frames follow their windows and show the
         /// focus, and the taskbar shows every application's state.
         fn after(&mut self) -> Result<(), DeskError> {
+            if self.helper.asking.is_some() {
+                self.show_board(false)?;
+                self.voice_asking();
+                return self.aim();
+            }
             // Text belongs to the window it was written in.
             if self.input.target.is_some() && self.input.target != self.writes_to() {
                 self.end_input()?;
@@ -6052,6 +6340,7 @@ pub mod desk {
                     speaker.paused = !speaker.paused && speaker.speaking();
                 }
                 TAB => self.toggle_view()?,
+                L => self.lock_or_say()?,
                 N => self.toggle_panel()?,
                 T => {
                     self.close_view(true)?;
@@ -6397,6 +6686,9 @@ pub mod desk {
         /// Show what moves by itself where it is at `now`.
         #[inline(never)]
         pub fn step_motion(&mut self, now: u64, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            if self.count_down() {
+                return self.compose(screen);
+            }
             let Some(glide) = self.helper.glide.as_mut() else { return Ok(None) };
             match glide.step(now) {
                 Step::Rest => return Ok(None),
@@ -6629,6 +6921,11 @@ pub mod desk {
         ) -> Result<Option<Rect>, DeskError> {
             if let Some(event) = event {
                 self.helper.typed = false;
+                if self.helper.asking.is_some() {
+                    // It moves over windows nobody sees.
+                    self.router.handle(&mut self.desktop, event)?;
+                    return self.asking_press(buttons, held, screen);
+                }
                 let moved = self.router.handle(&mut self.desktop, event)?;
                 if let Some(Delivery::Pointer { id, x, y, buttons }) = moved {
                     match program(id) {
@@ -6644,6 +6941,9 @@ pub mod desk {
                     Some(drag) => self.drag_move(drag)?,
                     None => self.hover()?,
                 }
+            }
+            if self.helper.asking.is_some() {
+                return self.asking_press(buttons, held, screen);
             }
             let changed = *held ^ buttons;
             let mut pressed = false;
@@ -6701,7 +7001,7 @@ pub mod desk {
         /// windows go on as with the arrow keys, and a program is told. What
         /// changed is shown with the pointer movement that comes with it.
         pub fn wheel(&mut self, dy: i32) -> Result<(), DeskError> {
-            if self.trying.is_some() || self.drag.is_some() {
+            if self.trying.is_some() || self.drag.is_some() || self.helper.asking.is_some() {
                 return Ok(());
             }
             let Some(Delivery::Wheel { id, x, y, dy }) = self.router.handle(&mut self.desktop, Event::Wheel { dy })? else {
