@@ -143,7 +143,10 @@ def proof(iso: Path) -> None:
             desktop.wait(f"WOLFOS_APP_SAVED pid={listening} path=data/record/last.wav bytes={WAV}\r\n")
             # 7: some of it was lost, as a busy host may not keep up with both;
             # `make desktop-usb-sound-smoke` proves every sample.
-            desktop.wait(f"WOLFOS_APP_EXIT name=record pid={listening} exit=")
+            ended = f"WOLFOS_APP_EXIT name=record pid={listening} exit="
+            desktop.wait(ended)
+            # The number comes after what was waited for: have the whole line.
+            desktop.wait("\r\n", bytes(desktop.output).index(ended.encode()))
             if not re.search(rf"name=record pid={listening} exit=[07] ", desktop.text()):
                 raise ValueError("the microphone was not heard")
             focus(PROGRAM)
