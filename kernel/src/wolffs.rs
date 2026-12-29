@@ -182,6 +182,9 @@ pub enum Error {
     #[cfg(any(test, wolfos_desktop))]
     Ejected,
     /// Something of many changes is under way (ADR-0489).
+    // WolfFiles alone reports it, and some host tests build this file without
+    // WolfFiles (tests/file_io_host.rs); the kernel's builds are still told.
+    #[cfg_attr(test, allow(dead_code))]
     #[cfg(any(test, wolfos_desktop))]
     Busy,
 }
