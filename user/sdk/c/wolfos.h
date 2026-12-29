@@ -33,7 +33,7 @@ enum {
     SYS_NET_STATUS = 68, SYS_NET_CONNECT = 69, SYS_NET_SEND = 70, SYS_NET_RECEIVE = 71, SYS_NET_CLOSE = 72,
     SYS_TIME = 73,
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
-    SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
+    SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
     SYS_RANDOM = 82,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
@@ -160,6 +160,11 @@ struct wolf_info {
 enum { INFO_FOLDER = 1, INFO_OWN = 2 };
 /* About the file or folder at `path`, anywhere on the volume. */
 i64 wolf_file_info(const char *path, struct wolf_info *out);
+struct wolf_dated_info {
+    struct wolf_info info;
+    u64 date;                  /* last written, seconds since 1970; 0: not known */
+};
+i64 wolf_dated_file_info(const char *path, struct wolf_dated_info *out);
 /* 0 once every file saved before is on the disk and stays there if the power
  * goes; closing one only makes sure that a reader finds the old or the new one.
  * -EAGAIN if that takes over `ticks` (0 to 1000, 100 a second), -EIO if the

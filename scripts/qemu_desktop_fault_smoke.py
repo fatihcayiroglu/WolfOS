@@ -61,7 +61,7 @@ def run(iso: Path, cpus: int) -> str:
     if problem := check(text, words):
         print(text[-6000:], file=sys.stderr)
         raise ValueError(f"{cpus} processors: {problem}")
-    return f"PASS: {cpus} processors: {len(words)} programs raised every exception there is, each ended only itself"
+    return f"PASS: {cpus} processors: {len(words)} programs, each raising another exception, ended only themselves"
 
 
 def main() -> int:

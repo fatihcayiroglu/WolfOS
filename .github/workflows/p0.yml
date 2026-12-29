@@ -469,6 +469,8 @@ jobs:
         run: make desktop-usb-smoke
       - name: A USB touchpad's taps, drags, scrolling, pinches and three-finger swipes on the desktop; one that refuses stays a mouse; a touch screen
         run: make desktop-touchpad-smoke
+      - name: Programs that raise every exception they can end only themselves, on one processor and on another's
+        run: make desktop-fault-smoke
       - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
         run: make desktop-camera-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten
