@@ -5,7 +5,7 @@
 - PR #696, #699, #700, #701 birleşti. main `9ab99a3`, P0'ı yeşil (koşu 52542056527).
 - Diğer oturumun yerel WolfBridge kaynağı hiçbir yerde bulunamadı (dal yok, makine bağlı değil). Yeniden yazıldı.
 - Yerel dal `wolfbridge` = PR dalı `claude/vigilant-curie-djd7ef`:
-  - 0514 yürütülebilir sayfalar, 0515 PE64 yükleyici ve Win32/NT, 0516 programların aileleri, 0517 pencere/yazı tipi çağrıları
+  - 0514 yürütülebilir sayfalar, 0515 PE64 yükleyici ve Win32/NT, 0516 dosya tarihleri, 0517 pencere/yazı tipi çağrıları
   - 0518 pencereli programlar (gui.exe ve yayımlanmış Notepad2), 0519 Winsock (net.exe), 0520 C++ istisnaları (throw.exe, 7-Zip 24.09)
 - Sınamalar: `make test` 0 hata (943f929); masaüstü listesinin 31 sınaması (d3a3b51); Windows sınaması 1 ve 2 işlemcide (60c78fb);
   e1000e-desktop, https ve windows_net (943f929). Uyarı: normal, nvme/ahci/protected/e1000e-desktop 0.
