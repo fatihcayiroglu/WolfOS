@@ -772,11 +772,15 @@ pub mod desk {
     use wolfos_model::device_profile::Profile;
     use wolfos_model::theme::Theme;
     use wolfos_model::usb_ledger;
+    use wolfos_model::comfort::{Filter, Ink, Patience};
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
     use wolfos_model::narrator::{self, Kind, Narrator, Place, lines};
     use wolfos_model::snap::{self, Next, Way, Zone};
+    use wolfos_model::motion::{Area, Glide, Step};
+    use wolfos_model::notices::{self, Notices};
+    use wolfos_model::arrangement::{self, Stood, Watch};
     use wolfos_model::spaces::{self, MOST, Spaces};
     use wolfos_model::speech::Speaker;
     use wolfos_model::screen_setup::{self, LETTERS, Setup, Turn};
@@ -806,6 +810,7 @@ pub mod desk {
     pub const SNAP_IDS: [u32; 4] = [42, 43, 44, 45];
     /// All open windows side by side (ADR-0495).
     pub const VIEW_ID: u32 = 46;
+    pub const PANEL_ID: u32 = 47;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// Windows that Ring 3 programs own (ADR-0349), one per
@@ -820,7 +825,7 @@ pub mod desk {
     /// Every window the desk keeps: each application's and its frame, the
     /// status bar, the taskbar, the launcher, the input method, the screen
     /// reader, an outline and the task view.
-    const WINDOWS: usize = 2 * APPS.len() + 6 + SNAP_IDS.len();
+    const WINDOWS: usize = 2 * APPS.len() + 7 + SNAP_IDS.len();
     /// A program window's largest content, and its frame's.
     pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
@@ -876,6 +881,15 @@ pub mod desk {
     pub const SETTINGS_ROWS: usize = 28;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }, FEW>;
+    /// The panel (ADR-0499): the quick settings, the notices below them, and
+    /// all of the one chosen.
+    const PANEL_COLS: usize = 46;
+    const PANEL_NOTICES: usize = 8;
+    const PANEL_WHOLE: usize = 3;
+    /// Its first notice's row, below the titles and the clearing row.
+    const PANEL_FIRST: usize = 3 + wolf_settings::QUICK.len();
+    const PANEL_ROWS: usize = PANEL_FIRST + PANEL_NOTICES + PANEL_WHOLE;
+    type PanelWindow = TerminalWindow<PANEL_COLS, PANEL_ROWS, FEW>;
     /// What is being written, and a page of what it could be.
     pub const INPUT_COLS: usize = 44;
     pub const INPUT_ROWS: usize = 1 + input_method::PAGE;
@@ -945,6 +959,7 @@ pub mod desk {
     const PASTE_BYTES: usize = 120;
     const DELETE: u16 = 0x4c;
     const INSERT: u16 = 0x49;
+    const N: u16 = 0x11;
     const F2: u16 = 0x3b;
     const BACKSPACE: u16 = 0x2a;
     const E: u16 = 0x08;
@@ -952,6 +967,10 @@ pub mod desk {
     /// A notice's longest text, and how long it stays (3 s at 100 Hz).
     const NOTICE_BYTES: usize = 80;
     const NOTICE_TICKS: u64 = 300;
+    /// How long the screen's edge is lit for a notice.
+    const FLASH_TICKS: u64 = 75;
+    /// What a tick is, in milliseconds.
+    const TICK_MS: u64 = 10;
     const K: u16 = 0x0e;
     /// Left and Right arrows (HID keyboard usages): WolfMonitor's pages.
     const LEFT: u16 = 0x50;
@@ -1162,11 +1181,30 @@ pub mod desk {
         snaps: [Option<Snap>; APPS.len()],
         snap_to: Option<(u8, Zone)>,
         view: Option<View>,
+        /// What the person was told, and the panel that shows it with the
+        /// quick settings; open, the window that had the keyboard (ADR-0499).
+        notices: Notices,
+        /// Which keys count (ADR-0500), and until when the screen's edge is
+        /// lit for a notice.
+        /// The launcher's menu.
+        menu: Menu,
+        patience: Patience,
+        /// The outline on its way (ADR-0501), and where each window shown
+        /// stood last, and whether as a part of the screen.
+        glide: Option<Glide>,
+        stood: [Option<(Area, bool)>; APPS.len()],
+        flash: Option<u64>,
+        panel: PanelWindow,
+        panel_from: Option<Option<u32>>,
+        /// What the status bar's signs show.
+        signs: taskbar::Signs,
         /// The desktops the windows are on (ADR-0490).
         spaces: Spaces<{ APPS.len() }>,
         /// The screen whose desktop was changed last, while no window has
         /// the keyboard.
         screen: Option<u8>,
+        /// How the windows stood when that was written (ADR-0498).
+        watch: Watch,
         /// Programs' images (ADR-0382): WolfGPU textures, each in the range
         /// of `image_pixels` that `image_memory` gave it (ADR-0389).
         images: [Option<Image>; IMAGES],
@@ -1193,7 +1231,17 @@ pub mod desk {
                 trees: [const { access_tree::Kept::new() }; app_windows::SLOTS],
                 listen: 0,
                 spaces: Spaces::new(),
+                notices: Notices::new(wolf_settings::QUICK.len()),
+                menu: Menu::new(),
+                patience: Patience::NEW,
+                glide: None,
+                stood: [None; APPS.len()],
+                flash: None,
+                panel: PanelWindow::small(Layout::Us),
+                panel_from: None,
+                signs: taskbar::Signs { notices: 0, quiet: false, network: None, sound: None, battery: None },
                 screen: None,
+                watch: Watch::NEW,
                 snaps: [None; APPS.len()],
                 snap_to: None,
                 view: None,
@@ -1249,8 +1297,10 @@ pub mod desk {
         Space(u8),
     }
 
-    /// The file with the desktops, at the volume's root.
+    /// The file with the desktops and how the windows stood, at the volume's
+    /// root, and the most bytes it has when written here.
     const SPACES_FILE: &str = "desktops.conf";
+    const SPACES_BYTES: usize = spaces::STORED + 16 + arrangement::WINDOWS.len() * arrangement::LINE + wolf_editor::PATH_BYTES;
 
     /// How far the pointer moves before it takes a window out of its part.
     const AWAY: i32 = 8;
@@ -1348,7 +1398,6 @@ pub mod desk {
         settings: Settings,
         audio: wolfos_model::audio_service::Controls,
         launcher_window: LauncherWindow,
-        menu: Menu,
         /// While the launcher is open: the window that had the focus.
         launched_from: Option<Option<u32>>,
         /// Left GUI is down and nothing else happened yet: its release
@@ -1856,6 +1905,10 @@ pub mod desk {
                 desktop.add_painted(id, 0, 0, STRIP, STRIP)?;
                 desktop.set_hidden(id, true)?;
             }
+            let (pw, ph) = (PanelWindow::WIDTH + 2 * INPUT_MARGIN as u32, PanelWindow::HEIGHT + 2 * INPUT_MARGIN as u32);
+            helper.panel.open_painted(&mut desktop, PANEL_ID, width as i32 - pw as i32, BELOW_STATUS as i32, (PANEL_COLS, PANEL_ROWS))?;
+            desktop.resize_painted(PANEL_ID, pw, ph)?;
+            desktop.set_hidden(PANEL_ID, true)?;
             desktop.add_painted(VIEW_ID, 0, 0, 1, 1)?;
             desktop.set_hidden(VIEW_ID, true)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
@@ -1946,7 +1999,6 @@ pub mod desk {
                 settings: Settings::new(),
                 audio: wolfos_model::audio_service::Controls::new(),
                 launcher_window,
-                menu: Menu::new(),
                 launched_from: None,
                 gui_tap: false,
                 speed: 1,
@@ -2186,6 +2238,15 @@ pub mod desk {
                 self.notice = None;
                 self.show_status()?;
             }
+            if self.helper.flash.is_some_and(|until| now >= until) {
+                self.helper.flash = None;
+                if self.drag.is_none() {
+                    self.outline(None)?;
+                }
+            }
+            if self.helper.watch.due(now) {
+                self.watch_windows();
+            }
             self.show_monitor()?;
             if self.network_now() != self.settings.net {
                 self.show_settings()?;
@@ -2412,11 +2473,11 @@ pub mod desk {
             let before = core::mem::replace(&mut self.setup, setup);
             if (0..SCREENS).any(|n| self.sizes()[n].is_some_and(|size| self.shown_as(n, size, display_viewport::AUTO).is_none())) {
                 self.setup = before;
-                self.notify(b"A screen is too narrow to stand like that")?;
+                self.hint(b"A screen is too narrow to stand like that")?;
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, quiet: before.quiet, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2450,9 +2511,49 @@ pub mod desk {
             self.show_settings()
         }
 
-        /// Show the first line of `text` in the status bar for a few
-        /// seconds.
+        /// Something happened that the person did not just do: its first line
+        /// is kept (ADR-0499), and shown for a few seconds unless they don't
+        /// want to be disturbed.
         pub fn notify(&mut self, text: &[u8]) -> Result<(), DeskError> {
+            let minute = self.this_minute();
+            self.helper.notices.add(text, minute);
+            self.show_panel()?;
+            if self.setup.quiet {
+                return self.show_signs();
+            }
+            self.alert()?;
+            self.hint(text)
+        }
+
+        /// Tell of a notice in the ways chosen (ADR-0500).
+        #[inline(never)]
+        fn alert(&mut self) -> Result<(), DeskError> {
+            let mut speaker = self.speaker.borrow_mut();
+            let (flash, sound) = self.setup.ease.alert.does(speaker.heard);
+            if sound {
+                speaker.chime();
+            }
+            drop(speaker);
+            if flash && self.drag.is_none() {
+                self.helper.flash = Some(self.now + FLASH_TICKS);
+                self.outline(Some((self.main, Zone::Whole)))?;
+            }
+            Ok(())
+        }
+
+        /// The same for what must not be missed.
+        pub fn warn(&mut self, text: &[u8]) -> Result<(), DeskError> {
+            self.notify(text)?;
+            if !self.setup.quiet {
+                return Ok(());
+            }
+            self.alert()?;
+            self.hint(text)
+        }
+
+        /// Show the first line of `text` in the status bar for a few seconds,
+        /// as an answer to what was done.
+        fn hint(&mut self, text: &[u8]) -> Result<(), DeskError> {
             let mut line = Line::new();
             line.put(text.split(|&b| b == b'\r').next().unwrap_or(b""));
             self.hear(line.as_bytes());
@@ -2508,6 +2609,7 @@ pub mod desk {
             if self.minute != self.this_minute() || self.charge != charge {
                 self.charge = charge;
                 self.show_status()?;
+                self.show_signs()?;
             }
             Ok(())
         }
@@ -2580,6 +2682,8 @@ pub mod desk {
             let (_, _, menu_w, menu_h) = self.desktop.bounds(LAUNCHER_ID)?;
             let menu = bars.x + (taskbar::start_x(width) + taskbar::START_W) as i32 - menu_w as i32;
             self.desktop.move_to(LAUNCHER_ID, menu, bar - menu_h as i32)?;
+            let (_, _, panel_w, _) = self.desktop.bounds(PANEL_ID)?;
+            self.desktop.move_to(PANEL_ID, bars.x + width as i32 - panel_w as i32, bars.y + BELOW_STATUS as i32)?;
             let cols = ((width - 2 * INPUT_MARGIN as u32) / super::cell(CAPTION_ZOOM).0) as usize;
             self.helper.caption.resize(&mut self.desktop, cols.min(CAPTION_COLS), CAPTION_ROWS)?;
             self.desktop.resize_painted(CAPTION_ID, width, CAPTION_H)?;
@@ -2699,6 +2803,7 @@ pub mod desk {
             self.show_settings()?;
             // Settings kept from before, if WolfFS holds them.
             self.apply_stored()?;
+            self.put_windows()?;
             self.frames()?;
             self.taskbar()?;
             let (left, top) = self.corner();
@@ -2719,9 +2824,11 @@ pub mod desk {
             Ok(bounds)
         }
 
-        /// The pointer's size, in percent.
-        pub fn pointer_size(&self) -> u16 {
-            self.setup.ease.pointer
+        /// The pointer's size, in percent, and its colour, and what is done
+        /// to every colour on the screens.
+        pub fn looks(&self) -> (u16, Ink, Filter) {
+            let Ease { pointer, ink, filter, .. } = self.setup.ease;
+            (pointer, ink, filter)
         }
 
         fn theme(&self) -> Theme {
@@ -2768,6 +2875,16 @@ pub mod desk {
                     let ((left, top), margin) = (self.corner(), STATUS_MARGIN as i32);
                     painter.enter(left + margin, top + margin, Status::WIDTH, Status::HEIGHT);
                     self.status.paint_on((taskbar::ground(theme).0, theme), painter);
+                    painter.enter(left, top, width, height);
+                    taskbar::paint_signs(painter, (width as i32 - taskbar::SIGNS_END, margin + 1), self.helper.signs, theme);
+                }
+                PANEL_ID => {
+                    painter.fill(0, 0, width, height, super::terminal_render::palette(theme)[0]);
+                    window_frame::edge(painter, width, height, (true, theme));
+                    if let Ok((x, y, ..)) = self.desktop.bounds(id) {
+                        painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
+                        self.helper.panel.paint(theme, painter);
+                    }
                 }
                 VIEW_ID => self.paint_view(width, painter),
                 LAUNCHER_ID => {
@@ -2777,7 +2894,7 @@ pub mod desk {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
                         self.launcher_window.paint(theme, painter);
                         let palette = super::terminal_render::palette(theme);
-                        launcher::paint_icons(painter, self.menu.chosen(), (palette[7], palette[0]));
+                        launcher::paint_icons(painter, &self.helper.menu, (palette[7], palette[0]));
                     }
                 }
                 CAPTION_ID => {
@@ -3116,20 +3233,122 @@ pub mod desk {
             self.space_name(n, &mut line);
             line.put(done);
             self.keep_spaces();
-            self.notify(line.as_bytes())
+            self.hint(line.as_bytes())
         }
 
         #[inline(never)]
         fn keep_spaces(&mut self) {
-            let mut text = Line::<{ spaces::STORED }>::new();
+            let mut text = Line::<SPACES_BYTES>::new();
             self.helper.spaces.store(&mut |part| text.put(part));
+            if self.setup.keep {
+                self.windows_stand(&mut text);
+            }
             // Without a volume they last as long as the session, as all does.
             let _ = self.files.write_file(SPACES_FILE, text.as_bytes());
         }
 
+        /// How the desktop's own windows stand, a line each, and the
+        /// desktops the screens show.
+        fn windows_stand(&self, text: &mut Line<SPACES_BYTES>) {
+            for app in self.desktop.order().filter(|app| APPS[..arrangement::WINDOWS.len()].contains(app)) {
+                let at = slot(app);
+                let (true, Ok(screen), Ok((x, y, ..))) = (self.running[at], self.home(app), self.desktop.bounds(app + FRAME)) else { continue };
+                let (left, top, ..) = self.work(screen);
+                let (zone, (x, y, w, h)) = match self.snapped(app) {
+                    Some((zone, before)) => (Some(zone), before),
+                    None => { let (w, h) = self.size_of(app); (None, (x, y, w, h)) }
+                };
+                let spaces = &self.helper.spaces;
+                let stood = Stood { window: at, screen, space: spaces.of(at), minimised: spaces.minimised(at), zone, at: (x - left, y - top), size: (w, h) };
+                stood.store(if app == EDITOR_ID { self.editor.path() } else { "" }, &mut |part| text.put(part));
+            }
+            text.put(b"shown=");
+            for screen in 0..SCREENS as u8 {
+                text.put(&[b'0' + self.helper.spaces.now(screen)]);
+            }
+            text.put(b"\n");
+        }
+
+        /// Write how the windows stand once they have stood so for a while,
+        /// so that a machine that loses its power has them too.
+        #[inline(never)]
+        fn watch_windows(&mut self) {
+            if !self.setup.keep || self.drag.is_some() || self.leaving.is_some() {
+                return;
+            }
+            let mut text = Line::<SPACES_BYTES>::new();
+            self.windows_stand(&mut text);
+            if self.helper.watch.look(arrangement::mark(text.as_bytes()), self.now) {
+                self.keep_spaces();
+            }
+        }
+
+        /// Open the desktop's own windows as they were left, if the person
+        /// wants that and the file says how. Those it does not name stay
+        /// closed.
+        #[inline(never)]
+        fn put_windows(&mut self) -> Result<(), DeskError> {
+            let mut file = [0u8; 2 * SPACES_BYTES];
+            let read = if self.setup.keep { self.files.read_file(SPACES_FILE, &mut file).unwrap_or(0) } else { 0 };
+            let lines = || file[..read].split(|&b| b == b'\n');
+            if !lines().any(|line| Stood::load(line).is_some()) {
+                return Ok(());
+            }
+            self.settle_spaces()?;
+            for app in &APPS[..arrangement::WINDOWS.len()] {
+                if self.running[slot(*app)] && !lines().filter_map(Stood::load).any(|(stood, _)| APPS[stood.window] == *app) {
+                    self.close(*app)?;
+                }
+            }
+            for (stood, file) in lines().filter_map(Stood::load) {
+                self.put_window(stood, file)?;
+            }
+            let shown = lines().find_map(|line| line.strip_prefix(b"shown="));
+            for (screen, to) in (0..SCREENS as u8).zip(shown.unwrap_or(b"")) {
+                if self.outputs.area(screen).is_some() {
+                    self.helper.spaces.go(screen, to.wrapping_sub(b'0'), None);
+                }
+            }
+            for app in APPS {
+                self.seen_or_not(app)?;
+            }
+            match self.topmost_on(self.main).or_else(|| self.topmost()) {
+                Some(app) => self.focus_app(app),
+                None => Ok(self.desktop.unfocus()),
+            }
+        }
+
+        /// Open one window as it stood, as far as the screens allow it now.
+        fn put_window(&mut self, stood: Stood, file: &str) -> Result<(), DeskError> {
+            let app = APPS[stood.window];
+            let on = Some(stood.screen).filter(|&n| self.outputs.area(n).is_some()).unwrap_or(self.main);
+            let (left, top, ..) = self.work(on);
+            self.unsnap(app);
+            self.place(app, left + stood.at.0, top + stood.at.1)?;
+            if resizable(app) {
+                self.set_size(app, on, (stood.size.0.max(1), stood.size.1.max(1)))?;
+            }
+            self.settle_on(app, on, true)?;
+            if app == EDITOR_ID && !file.is_empty() && self.files.exists(file) {
+                let files = &mut *self.files;
+                self.editor.load(file, |buf| files.read_file(file, buf).ok());
+            }
+            self.launch(app)?;
+            if let Some(zone) = stood.zone {
+                let (x, y, ..) = self.desktop.bounds(app + FRAME)?;
+                self.snap(app, on, zone, (x, y))?;
+            }
+            self.raise(app)?;
+            let at = slot(app);
+            self.helper.spaces.stands(at, on);
+            self.helper.spaces.send(at, stood.space);
+            self.helper.spaces.minimise(at, stood.minimised);
+            Ok(())
+        }
+
         #[inline(never)]
         fn apply_spaces(&mut self) {
-            let mut text = [0u8; 2 * spaces::STORED];
+            let mut text = [0u8; 2 * SPACES_BYTES];
             if let Ok(n) = self.files.read_file(SPACES_FILE, &mut text) {
                 self.helper.spaces.load(&text[..n]);
             }
@@ -3139,7 +3358,7 @@ pub mod desk {
         fn add_space(&mut self) -> Result<(), DeskError> {
             match self.helper.spaces.add() {
                 Some(n) => self.spaces_changed(n, b" is new"),
-                None => self.notify(b"there can't be more desktops"),
+                None => self.hint(b"there can't be more desktops"),
             }
         }
 
@@ -3148,14 +3367,14 @@ pub mod desk {
             let mut line = Line::<64>::new();
             self.space_name(n, &mut line);
             if !self.helper.spaces.remove(n) {
-                return self.notify(b"one desktop stays");
+                return self.hint(b"one desktop stays");
             }
             for app in APPS {
                 self.seen_or_not(app)?;
             }
             self.keep_spaces();
             line.put(b" is gone, its windows are beside it");
-            self.notify(line.as_bytes())?;
+            self.hint(line.as_bytes())?;
             self.view_settle()
         }
 
@@ -3203,7 +3422,7 @@ pub mod desk {
                 }
                 _ => {
                     if name.key("", typed) == wolfos_model::line_edit::Did::Full {
-                        self.notify(b"a desktop's name has no room for more")?;
+                        self.hint(b"a desktop's name has no room for more")?;
                     }
                     self.set_naming(Some(name));
                 }
@@ -3317,6 +3536,24 @@ pub mod desk {
             facts: impl Fn() -> Facts,
             screen: &mut dyn Output,
         ) -> Result<Outcome, DeskError> {
+            let Ease { slow, bounce, .. } = self.setup.ease;
+            match self.helper.patience.feed((slow, bounce), self.now * TICK_MS, (usage, down)) {
+                Some(event) => self.counted(event, facts, screen),
+                None => Ok(Outcome { repaint: None, ran: None, action: Action::None }),
+            }
+        }
+
+        /// The key that has been held for as long as slow keys ask, if one was
+        /// by now: what `key` would have said (ADR-0500).
+        #[inline(never)]
+        pub fn held_key(&mut self, facts: impl Fn() -> Facts, screen: &mut dyn Output) -> Result<Option<Outcome>, DeskError> {
+            match self.helper.patience.due(self.setup.ease.slow, self.now * TICK_MS) {
+                Some(event) => self.counted(event, facts, screen).map(Some),
+                None => Ok(None),
+            }
+        }
+
+        fn counted(&mut self, (usage, down): (u16, bool), facts: impl Fn() -> Facts, screen: &mut dyn Output) -> Result<Outcome, DeskError> {
             let before = self.sticky.held();
             let events = self.sticky.feed(self.setup.ease.sticky, (usage, down));
             if self.sticky.held() != before {
@@ -3466,12 +3703,21 @@ pub mod desk {
                     }
                 }
                 Some(Delivery::Key { id: LAUNCHER_ID, code, down }) => {
-                    let _ = delivery.and_then(|d| self.launcher_window.deliver(d));
-                    match self.menu.key(code as u16, down) {
-                        Choice::None => {}
+                    let typed = delivery.and_then(|d| self.launcher_window.deliver(d));
+                    match self.helper.menu.key(code as u16, down) {
+                        Choice::None => {
+                            if down && !self.gui && typed.is_some_and(|typed| self.helper.menu.write(typed.as_bytes())) {
+                                self.show_launcher()?;
+                            }
+                        }
                         Choice::Moved => self.show_launcher()?,
                         Choice::Chosen(entry) => (ran, action) = self.choose(entry)?,
                         Choice::Dismissed => self.close_launcher(true)?,
+                    }
+                }
+                Some(Delivery::Key { id: PANEL_ID, code, down }) => {
+                    if down {
+                        self.panel_key(code as u16)?;
                     }
                 }
                 Some(Delivery::Key { id: VIEW_ID, code, down }) => {
@@ -3575,6 +3821,12 @@ pub mod desk {
                 Change::Place(step) => self.change_setup(Setup { place: self.setup.place.step(step), ..self.setup })?,
                 Change::Primary => self.change_setup(Setup { primary: 1 - self.setup.primary, ..self.setup })?,
                 Change::Apart => self.change_setup(Setup { apart: !self.setup.apart, ..self.setup })?,
+                Change::Quiet => self.change_setup(Setup { quiet: !self.setup.quiet, ..self.setup })?,
+                Change::Keep => {
+                    self.change_setup(Setup { keep: !self.setup.keep, ..self.setup })?;
+                    // Off, the file forgets them.
+                    self.keep_spaces();
+                }
                 Change::Network => self.decide_network(&mut |policy| {
                     (policy.off, policy.damaged) = (!policy.off, false);
                     true
@@ -3629,6 +3881,7 @@ pub mod desk {
                 }
                 MONITOR_ID if down => self.monitor_click(at.0, back)?,
                 TASKBAR_ID if back => self.toggle_view()?,
+                PANEL_ID if back => self.panel_press(y, true)?,
                 VIEW_ID if back => {
                     let (_, _, width, _) = self.desktop.bounds(VIEW_ID)?;
                     if let Some(to) = overview::space_at((x, y), self.boxes(), width).filter(|&to| to < self.helper.spaces.count()) {
@@ -3756,13 +4009,16 @@ pub mod desk {
             if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
                 return Ok(action);
             }
+            if self.setup.keep {
+                self.keep_spaces();
+            }
             self.files.close();
             let progress = self.files.progress();
             if !progress.waits() || progress.failed && self.told {
                 return Ok(action);
             }
             self.leaving = Some((action, typed, progress.given));
-            self.notify(b"writing your files to the disk first")?;
+            self.hint(b"writing your files to the disk first")?;
             Ok(Action::None)
         }
 
@@ -3781,7 +4037,7 @@ pub mod desk {
                 return Ok(Some(action));
             }
             self.told = true;
-            self.notify(b"the disk failed: the last changes are lost if you leave. Ask again to leave")?;
+            self.warn(b"the disk failed: the last changes are lost if you leave. Ask again to leave")?;
             if typed {
                 self.term.write(&mut self.desktop, super::desktop_shell::PROMPT)?;
             }
@@ -4245,7 +4501,7 @@ pub mod desk {
                 line.put(b", screen ");
                 line.number(u64::from(screen) + 1);
             }
-            self.notify(line.as_bytes())
+            self.hint(line.as_bytes())
         }
 
         /// Left GUI and Ctrl with an arrow or a number: go to a desktop, with
@@ -4308,7 +4564,10 @@ pub mod desk {
             self.running[slot(app)] = false;
             match app {
                 TERMINAL_ID => {
+                    // The programs there are stay the same.
+                    let programs = self.shell.programs();
                     self.shell = Shell::new();
+                    self.shell.set_programs(programs);
                     // Launched again, it comes back at its first size.
                     if let Some(restore) = self.restore[0].take() {
                         self.place(TERMINAL_ID, restore.x, restore.y)?;
@@ -4501,8 +4760,160 @@ pub mod desk {
 
         /// Open the launcher on its first entry, above everything, with
         /// the keyboard, remembering where the keyboard was.
+        /// Open the panel, or close it (ADR-0499).
+        #[inline(never)]
+        fn toggle_panel(&mut self) -> Result<(), DeskError> {
+            if self.helper.panel_from.is_some() {
+                return self.close_panel(true);
+            }
+            self.close_view(true)?;
+            self.close_launcher(true)?;
+            self.helper.bar = None;
+            self.helper.panel_from = Some(self.focused());
+            self.helper.notices.open();
+            self.show_panel()?;
+            self.desktop.set_hidden(PANEL_ID, false)?;
+            Ok(self.desktop.focus(PANEL_ID)?)
+        }
+
+        fn close_panel(&mut self, refocus: bool) -> Result<(), DeskError> {
+            let Some(from) = self.helper.panel_from.take() else { return Ok(()) };
+            self.helper.notices.seen();
+            self.desktop.set_hidden(PANEL_ID, true)?;
+            if refocus {
+                let back = from.filter(|&id| self.desktop.hidden(id) == Ok(false));
+                if let Some(id) = back.or_else(|| self.topmost()) {
+                    self.desktop.focus(id)?;
+                }
+            }
+            self.show_signs()
+        }
+
+        #[inline(never)]
+        fn panel_key(&mut self, usage: u16) -> Result<(), DeskError> {
+            match self.helper.notices.key(usage) {
+                notices::Did::Nothing => Ok(()),
+                notices::Did::Close => self.close_panel(true),
+                notices::Did::Setting(n) => {
+                    let change = self.settings.quick_key(n, usage, self.speed, self.audio, self.setup.ease);
+                    self.settings_change(change)?;
+                    self.show_panel()
+                }
+                notices::Did::Moved | notices::Did::Changed => self.show_panel(),
+            }
+        }
+
+        /// A press at `y` units below the panel's top: a quick setting
+        /// changes, with the secondary button the other way, which also
+        /// takes a notice off the list.
+        #[inline(never)]
+        fn panel_press(&mut self, y: i32, back: bool) -> Result<(), DeskError> {
+            let row = (y - INPUT_MARGIN).max(0) as usize / self.helper.panel.cell().1 as usize;
+            let count = wolf_settings::QUICK.len();
+            let wanted = match row {
+                _ if (1..=count).contains(&row) => row - 1,
+                _ if row + 1 == PANEL_FIRST => count,
+                _ if (PANEL_FIRST..PANEL_FIRST + PANEL_NOTICES).contains(&row) => {
+                    count + 1 + self.helper.notices.first(PANEL_NOTICES) + row - PANEL_FIRST
+                }
+                _ => return Ok(()),
+            };
+            if !self.helper.notices.choose(wanted) {
+                return Ok(());
+            }
+            match (wanted, back) {
+                (_, false) if wanted <= count => self.panel_key(if wanted == count { ENTER } else { RIGHT }),
+                (_, true) if wanted < count => self.panel_key(LEFT),
+                (_, true) if wanted > count => self.panel_key(DELETE),
+                _ => self.show_panel(),
+            }
+        }
+
+        /// Write the panel anew, if it is open, and the signs.
+        #[inline(never)]
+        fn show_panel(&mut self) -> Result<(), DeskError> {
+            self.show_signs()?;
+            if self.helper.panel_from.is_none() {
+                return Ok(());
+            }
+            let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
+            let Helper { notices, panel, .. } = &mut *self.helper;
+            let mut out = |bytes: &[u8]| panel.term.feed(bytes);
+            out(b"\x1b[?25l\x1b[H\x1b[2J \x1b[1mQuick settings\x1b[m\r\n");
+            for n in 0..wolf_settings::QUICK.len() {
+                self.settings.quick(n, notices.setting() == Some(n), names, self.speed, self.audio, self.setup, screens, &mut out);
+            }
+            out(b" \x1b[1mNotices\x1b[m");
+            if notices.list().is_empty() {
+                out(b"\r\n   There are none");
+            } else {
+                let mut line = Line::<24>::new();
+                line.put(b"  ");
+                line.number(notices.list().len() as u64);
+                if notices.unseen() > 0 {
+                    line.put(b", new: ");
+                    line.number(notices.unseen() as u64);
+                }
+                out(line.as_bytes());
+                out(if notices.clearing() { b"\r\n \x1b[7m> Clear all \x1b[m" } else { b"\r\n   Clear all" });
+            }
+            let first = notices.first(PANEL_NOTICES);
+            for (n, notice) in notices.list().iter().enumerate().skip(first).take(PANEL_NOTICES) {
+                let chosen = notices.notice() == Some(n);
+                out(if chosen { b"\r\n \x1b[7m> " } else { b"\r\n   " });
+                let mut line = Line::<12>::new();
+                if let Some(at) = notice.minute.and_then(|minute| Civil::at(minute * 60)) {
+                    let mut text = [0u8; 16];
+                    at.text(&mut text);
+                    line.put(&text[11..]);
+                    line.put(b" ");
+                }
+                if notice.times > 1 {
+                    line.number(notice.times.min(999).into());
+                    line.put(b"x ");
+                }
+                out(line.as_bytes());
+                out(cells(notice.text(), PANEL_COLS - 5 - line.as_bytes().len()).as_bytes());
+                if chosen {
+                    out(b" \x1b[m");
+                }
+            }
+            if let Some(notice) = notices.notice().map(|n| &notices.list()[n]) {
+                let mut line = Line::<12>::new();
+                line.put(b"\x1b[");
+                line.number((PANEL_FIRST + PANEL_NOTICES + 1) as u64);
+                line.put(b";1H");
+                out(line.as_bytes());
+                // One row less a letter: a wide one may not end a row.
+                out(cells(notice.text(), PANEL_WHOLE * (PANEL_COLS - 1)).as_bytes());
+            }
+            panel.redraw(&mut self.desktop)?;
+            // Its rows are not at the window's corner.
+            let (_, _, width, height) = self.desktop.bounds(PANEL_ID)?;
+            Ok(self.desktop.changed(PANEL_ID, Rect { x: 0, y: 0, width, height })?)
+        }
+
+        /// The status bar's signs, drawn again if one changed.
+        fn show_signs(&mut self) -> Result<(), DeskError> {
+            let net = self.settings.net;
+            let signs = taskbar::Signs {
+                notices: self.helper.notices.unseen(),
+                quiet: self.setup.quiet,
+                network: (net.state != NetNow::NoDevice).then_some(net.state == NetNow::Connected && !net.off),
+                sound: self.speaker.borrow().heard.then_some(!self.audio.muted() && self.audio.volume() > 0),
+                battery: self.charge.map(|(percent, flow)| (percent, flow == Flow::Charging)),
+            };
+            if signs != self.helper.signs {
+                self.helper.signs = signs;
+                let (_, _, width, height) = self.desktop.bounds(STATUS_ID)?;
+                self.desktop.changed(STATUS_ID, Rect { x: 0, y: 0, width, height })?;
+            }
+            Ok(())
+        }
+
         fn open_launcher(&mut self) -> Result<(), DeskError> {
-            self.menu = Menu::new();
+            self.close_panel(true)?;
+            self.find_programs();
             self.show_launcher()?;
             let from = self.focused();
             self.desktop.set_hidden(LAUNCHER_ID, false)?;
@@ -4515,6 +4926,7 @@ pub mod desk {
         /// Close the launcher. With `refocus`, the keyboard goes back
         /// where it was, or to the topmost shown application.
         fn close_launcher(&mut self, refocus: bool) -> Result<(), DeskError> {
+            self.close_panel(refocus)?;
             let Some(from) = self.launched_from.take() else {
                 return Ok(());
             };
@@ -4545,14 +4957,52 @@ pub mod desk {
                     self.launch(APPS[index])?;
                     (None, Action::None)
                 }
+                Entry::Program(n) => {
+                    self.launch_program(n)?;
+                    (None, Action::None)
+                }
                 Entry::Restart => (Some("reboot"), self.leave(Action::Reboot, false)?),
                 Entry::PowerOff => (Some("poweroff"), self.leave(Action::Poweroff, false)?),
             })
         }
 
+        /// Have the launcher know the programs there are.
+        #[inline(never)]
+        fn find_programs(&mut self) {
+            let menu = &mut self.helper.menu;
+            menu.open();
+            for (name, _) in self.shell.programs() {
+                menu.add(name, false);
+            }
+            // Without a volume, or without that folder, there are no others.
+            let _ = self.files.folder("apps", &mut |entry| {
+                if let Some(name) = entry.name().strip_suffix(".elf").filter(|_| !entry.is_dir()) {
+                    menu.add(name, true);
+                }
+            });
+        }
+
+        /// Start a program from the launcher. What it writes is in
+        /// WolfTerminal, which is shown for it; its window comes above.
+        #[inline(never)]
+        fn launch_program(&mut self, n: usize) -> Result<(), DeskError> {
+            self.launch(TERMINAL_ID)?;
+            let Some((name, file)) = self.helper.menu.program(n) else { return Ok(()) };
+            let mut none = NoProcesses;
+            let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
+                Some(procs) => procs,
+                None => &mut none,
+            };
+            let reply = self.shell.launch(name, file, &mut ShellVolume(&mut *self.files, &mut self.spare), procs);
+            self.term.write(&mut self.desktop, reply.as_bytes())?;
+            let text = reply.as_bytes();
+            self.hint(text.strip_prefix(b"\r\n").unwrap_or(text))
+        }
+
+        #[inline(never)]
         fn show_launcher(&mut self) -> Result<(), DeskError> {
-            let mut text = [0u8; 256];
-            let n = self.menu.text(&mut text).ok_or(Error::InvalidImage)?;
+            let mut text = [0u8; launcher::TEXT];
+            let n = self.helper.menu.text(&mut text).ok_or(Error::InvalidImage)?;
             self.launcher_window.write(&mut self.desktop, &text[..n])?;
             // Its rows are not at the window's corner.
             let (_, _, width, height) = self.desktop.bounds(LAUNCHER_ID)?;
@@ -4678,7 +5128,14 @@ pub mod desk {
             self.launcher_window.set_zoom(&mut self.desktop, percent)?;
             let (w, h) = self.launcher_window.pixel_size();
             self.desktop.resize_painted(LAUNCHER_ID, w + margin, h + margin)?;
-            Ok(())
+            let fits = |percent: u16| {
+                let (w, h) = super::cell(percent);
+                PANEL_ROWS as u32 * h + margin <= room && PANEL_COLS as u32 * w + margin <= self.width
+            };
+            let percent = LETTERS.into_iter().filter(|&percent| percent != 0 && percent <= self.text_size()).rfind(|&percent| fits(percent)).unwrap_or(100);
+            self.helper.panel.set_zoom(&mut self.desktop, percent)?;
+            let (w, h) = self.helper.panel.pixel_size();
+            Ok(self.desktop.resize_painted(PANEL_ID, w + margin, h + margin)?)
         }
 
         /// WolfTerminal's grid now.
@@ -4793,8 +5250,11 @@ pub mod desk {
             if self.launcher_open() && self.focused() != Some(LAUNCHER_ID) {
                 self.close_launcher(false)?;
             }
+            if self.helper.panel_from.is_some() && self.focused() != Some(PANEL_ID) {
+                self.close_panel(false)?;
+            }
             // The window was taken from the pointer: closed, or left behind.
-            if self.drag.is_none() {
+            if self.drag.is_none() && self.helper.flash.is_none() {
                 self.outline(None)?;
             }
             self.settle_spaces()?;
@@ -4802,6 +5262,7 @@ pub mod desk {
                 if self.focused() == Some(VIEW_ID) { self.view_settle()? } else { self.close_view(false)? }
             }
             self.follow()?;
+            self.see_moves()?;
             self.frames()?;
             self.taskbar()?;
             self.narrate()?;
@@ -4839,6 +5300,7 @@ pub mod desk {
                 name.put(match id {
                     LAUNCHER_ID => b"Wolf",
                     VIEW_ID => self.own("Task view"),
+                    PANEL_ID => self.own("Notices"),
                     _ if app_of(id).is_some() => label(self.windows, id),
                     _ => self.own("Desktop"),
                 });
@@ -4957,6 +5419,14 @@ pub mod desk {
             }
             match id {
                 LAUNCHER_ID => ("menu", Kind::List, chosen(&self.launcher_window, line)),
+                PANEL_ID => match self.helper.notices.notice().map(|n| (n, &self.helper.notices.list()[n])) {
+                    // All of it, not what its row has room for.
+                    Some((n, notice)) => {
+                        line.put(notice.text().as_bytes());
+                        ("list", Kind::List, (PANEL_FIRST + n, 0))
+                    }
+                    None => ("list", Kind::List, chosen(&self.helper.panel, line)),
+                },
                 VIEW_ID => ("windows", Kind::List, (self.view_words(line), 0)),
                 SETTINGS_ID => ("list", Kind::List, chosen(self.settings_window, line)),
                 MONITOR_ID => {
@@ -5124,7 +5594,7 @@ pub mod desk {
         #[inline(never)]
         fn read_all(&mut self) -> Result<(), DeskError> {
             if !self.setup.ease.reader {
-                return self.notify(b"The screen reader is off: access reader on");
+                return self.hint(b"The screen reader is off: access reader on");
             }
             let Some(id) = self.focused() else { return Ok(()) };
             self.helper.narrator.restart();
@@ -5193,6 +5663,7 @@ pub mod desk {
                     rect(x + left, y + top, width, height)
                 }
                 LAUNCHER_ID => row(chosen_row(&self.launcher_window)?, self.launcher_window.cell(), INPUT_MARGIN),
+                PANEL_ID => row(chosen_row(&self.helper.panel)?, self.helper.panel.cell(), INPUT_MARGIN),
                 _ => {
                     let part = self.helper.trees[program(id)?].tree().and_then(|tree| tree.part(tree.focus()?))?;
                     let (left, top, w, h) = part.place;
@@ -5288,6 +5759,7 @@ pub mod desk {
                     speaker.paused = !speaker.paused && speaker.speaking();
                 }
                 TAB => self.toggle_view()?,
+                N => self.toggle_panel()?,
                 T => {
                     self.close_view(true)?;
                     self.close_launcher(true)?;
@@ -5325,7 +5797,7 @@ pub mod desk {
         fn tab(&mut self, down: bool) -> u16 {
             if down {
                 let list = match self.focused() {
-                    Some(SETTINGS_ID | MONITOR_ID | LAUNCHER_ID) => true,
+                    Some(SETTINGS_ID | MONITOR_ID | LAUNCHER_ID | PANEL_ID) => true,
                     Some(FILES_ID) => !self.files.asking(),
                     _ => false,
                 };
@@ -5572,15 +6044,76 @@ pub mod desk {
             let Some((on, zone)) = to else {
                 return SNAP_IDS.into_iter().try_for_each(|id| Ok(self.desktop.set_hidden(id, true)?));
             };
-            let (x, y, w, h) = zone.of(self.work(on));
-            let (right, bottom) = (x + (w - STRIP) as i32, y + (h - STRIP) as i32);
+            self.helper.glide = None;
+            self.strips(zone.of(self.work(on)))
+        }
+
+        /// Have the outline there.
+        fn strips(&mut self, (x, y, w, h): Area) -> Result<(), DeskError> {
+            let (right, bottom) = (x + w.saturating_sub(STRIP) as i32, y + h.saturating_sub(STRIP) as i32);
             for (id, (x, y, w, h)) in SNAP_IDS.into_iter().zip([(x, y, w, STRIP), (x, bottom, w, STRIP), (x, y, STRIP, h), (right, y, STRIP, h)]) {
+                // Hidden, only where it was and where it comes is painted.
+                self.desktop.set_hidden(id, true)?;
                 self.desktop.resize_painted(id, w, h)?;
                 self.desktop.move_to(id, x, y)?;
                 self.desktop.set_hidden(id, false)?;
                 self.desktop.raise(id)?;
             }
             Ok(())
+        }
+
+        /// See which window came, went or took another part of the screen since
+        /// the last time. If it is one, an outline is seen to go that way
+        /// (ADR-0501); all of a desktop's windows just are there.
+        #[inline(never)]
+        fn see_moves(&mut self) -> Result<(), DeskError> {
+            let (mut only, mut count) = (None, 0);
+            for app in APPS {
+                let now = match self.desktop.hidden(app)? {
+                    true => None,
+                    false => Some((self.desktop.bounds(app + FRAME)?, self.snapped(app).is_some())),
+                };
+                let before = core::mem::replace(&mut self.helper.stood[slot(app)], now);
+                let going = match (before, now) {
+                    (Some((from, was)), Some((to, is))) if was != is || is && from != to => Some((Some(from), Some(to))),
+                    (None, Some((to, _))) => Some((None, Some(to))),
+                    (Some((from, _)), None) => Some((Some(from), None)),
+                    _ => None,
+                };
+                if let Some((from, to)) = going {
+                    (only, count) = (Some((app, from, to)), count + 1);
+                }
+            }
+            let (Some((app, from, to)), 1) = (only, count) else { return Ok(()) };
+            let busy = self.drag.is_some() || self.helper.snap_to.is_some() || self.helper.view.is_some() || self.trying.is_some();
+            if self.setup.ease.calm || busy {
+                return Ok(());
+            }
+            let (apps, count) = self.bar_apps();
+            let (bx, by, width, height) = self.desktop.bounds(TASKBAR_ID)?;
+            let button = apps[..count].iter().position(|&own| own == app).map(|n| {
+                let (x, w) = taskbar::span(n, count, width);
+                (bx + x as i32, by, w, height)
+            });
+            if let (Some(from), Some(to)) = (from.or(button), to.or(button)) {
+                self.helper.glide = Some(Glide::new(from, to, self.now));
+            }
+            Ok(())
+        }
+
+        /// Show what moves by itself where it is at `now`.
+        #[inline(never)]
+        pub fn step_motion(&mut self, now: u64, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            let Some(glide) = self.helper.glide.as_mut() else { return Ok(None) };
+            match glide.step(now) {
+                Step::Rest => return Ok(None),
+                Step::At(area) => self.strips(area)?,
+                Step::Over => {
+                    self.helper.glide = None;
+                    SNAP_IDS.into_iter().try_for_each(|id| self.desktop.set_hidden(id, true))?;
+                }
+            }
+            self.compose(screen)
         }
 
         /// The button went up over a window that was moved.
@@ -5874,9 +6407,14 @@ pub mod desk {
                         self.monitor_key(usage)?;
                     }
                 }
+                PANEL_ID => {
+                    for _ in 0..steps {
+                        self.panel_key(usage)?;
+                    }
+                }
                 LAUNCHER_ID => {
                     for _ in 0..steps {
-                        let _ = self.menu.key(usage, true);
+                        let _ = self.helper.menu.key(usage, true);
                     }
                     self.show_launcher()?;
                 }
@@ -5901,7 +6439,7 @@ pub mod desk {
             }
             if self.launcher_open() && self.desktop.hit(px, py) == Some(LAUNCHER_ID) {
                 let (_, top, _, _) = self.desktop.bounds(LAUNCHER_ID)?;
-                if self.menu.point(self.launcher_row(py - top)) {
+                if self.helper.menu.point(self.launcher_row(py - top)) {
                     self.show_launcher()?;
                 }
             }
@@ -5930,9 +6468,17 @@ pub mod desk {
                 }
                 return Ok(true);
             }
+            if id == PANEL_ID {
+                self.panel_press(py - wy, false)?;
+                return Ok(true);
+            }
+            if id == STATUS_ID && taskbar::on_signs(px - wx, ww, self.helper.signs) {
+                self.toggle_panel()?;
+                return Ok(true);
+            }
             if id == LAUNCHER_ID {
                 let row = self.launcher_row(py - wy);
-                if let Choice::Chosen(entry) = self.menu.click(row) {
+                if let Choice::Chosen(entry) = self.helper.menu.click(row) {
                     self.pending = self.choose(entry)?;
                 }
                 return Ok(true);
@@ -7050,8 +7596,29 @@ pub mod desk {
             window.term.feed(b"\r\n");
             window.term.feed(wolf_settings::stored_note(self.stored, self.stored_network, self.progress.waits()));
             self.settings_window.redraw(&mut self.desktop)?;
-            Ok(())
+            self.show_panel()
         }
+    }
+
+    /// As much of `text` as `room` cells hold, with a sign that there is more.
+    fn cells(text: &str, room: usize) -> Line<{ 4 * notices::BYTES }> {
+        let mut line = Line::new();
+        let width = |text: &str| text.chars().map(wolfos_model::unicode_text::width).sum::<usize>();
+        if width(text) <= room {
+            line.put(text.as_bytes());
+            return line;
+        }
+        let mut left = room.saturating_sub(1);
+        for ch in text.chars() {
+            let wide = wolfos_model::unicode_text::width(ch);
+            if wide > left {
+                break;
+            }
+            left -= wide;
+            line.put(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        line.put("…".as_bytes());
+        line
     }
 
     /// Bytes typed for a line of text: for Ctrl+V the clipboard's first line
@@ -7380,6 +7947,7 @@ pub mod desk {
                 b'0' => 0x27,
                 b' ' => 0x2c,
                 b'\r' => 0x28,
+                b'.' => 0x37,
                 _ => panic!("no usage for {c}"),
             }
         }
@@ -7667,6 +8235,7 @@ pub mod desk {
                     SNAP_IDS[2],
                     SNAP_IDS[3],
                     // And until the task view is opened.
+                    PANEL_ID,
                     VIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
@@ -7906,6 +8475,7 @@ pub mod desk {
                     SNAP_IDS[2],
                     SNAP_IDS[3],
                     // And until the task view is opened.
+                    PANEL_ID,
                     VIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
@@ -9785,7 +10355,7 @@ pub mod desk {
             assert!(seen.iter().all(|&colour| colour == 0xff00_0000 || wolfos_model::ease::contrast(colour, 0xff00_0000) >= 70), "{seen:x?}");
 
             say(&mut desk, b"access pointer 200\r", &mut b.screen);
-            assert_eq!(desk.pointer_size(), 200);
+            assert_eq!(desk.looks().0, 200);
             assert_eq!(desk.trying(), None, "none of these needs an answer");
             assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().ends_with("contrast=1\nsticky=1\npointer=200\n"));
             say(&mut desk, b"access sticky off\r", &mut b.screen);
@@ -9916,6 +10486,60 @@ pub mod desk {
             assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] view started")));
             press(&mut desk, ENTER, &mut b.screen);
             assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"view: no process slot is free")));
+        }
+
+        #[test]
+        fn the_launcher_finds_and_starts_a_program_by_its_name() {
+            let mut b = bufs();
+            b.wolf_files.make_folder("apps").unwrap();
+            b.wolf_files.write_file("apps/viewer2.elf", b"ELF").unwrap();
+            b.wolf_files.write_file("apps/view.txt", b"no program").unwrap();
+            let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            struct Starter(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+            impl Processes for Starter {
+                fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
+                    assert!(args.is_empty());
+                    self.0.borrow_mut().push(name.into());
+                    Ok(5)
+                }
+                fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn super::super::desktop_shell::Volume, _: &[u8]) -> Result<u64, &'static str> {
+                    let mut held = [0; 8];
+                    assert_eq!(volume.read(path, &mut held).map_err(|_| "read")?, 3);
+                    self.0.borrow_mut().push(format!("{name} {path}"));
+                    Err("no process slot is free")
+                }
+                fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+                fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+                fn set_priority(&mut self, _: u64, _: super::super::desktop_shell::Priority) -> Result<(), &'static str> { Err("no") }
+                fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            }
+            let mut procs = Starter(started.clone());
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_programs(&[("hello", "greets"), ("view", "shows")], &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.close(TERMINAL_ID).unwrap();
+            desk.after().unwrap();
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(launcher_row(&desk, 0).starts_with(" Wolf  type to find"));
+            press_all(&mut desk, &letters("view"), &mut b.screen);
+            assert!(launcher_row(&desk, 0).starts_with(" > view"), "{}", launcher_row(&desk, 0));
+            assert!(launcher_row(&desk, 1).ends_with(">   view") && launcher_row(&desk, 2).contains("viewer2") && launcher_row(&desk, 3).trim().is_empty(), "{:?}", [1, 2, 3].map(|n| launcher_row(&desk, n)));
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!((desk.launcher_open(), desk.focused()), (false, Some(TERMINAL_ID)));
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"[5] view started")));
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press_all(&mut desk, &letters("view"), &mut b.screen);
+            press(&mut desk, 0x51, &mut b.screen);
+            press(&mut desk, ENTER, &mut b.screen);
+            assert!(desk.notice.as_ref().is_some_and(|(line, _)| line.bytes.starts_with(b"viewer2: no process slot is free")));
+            assert_eq!(*started.borrow(), ["view", "viewer2 apps/viewer2.elf"]);
+            // Escape takes back what was typed, then closes.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press_all(&mut desk, &letters("zz"), &mut b.screen);
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.launcher_open() && launcher_row(&desk, 1).contains("WolfTerminal"));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(!desk.launcher_open());
         }
 
         #[test]
@@ -10670,6 +11294,329 @@ pub mod desk {
             desk.helper.spaces = Spaces::new();
             desk.apply_stored().unwrap();
             assert_eq!(space_names(&desk), ["", "see"]);
+        }
+
+        #[test]
+        fn an_outline_goes_with_a_window_that_comes_goes_or_fills_a_part() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let mut now = 5000;
+            // Where the outline is at each tick until it is gone.
+            let mut path = |desk: &mut Desk<'_>, screen: &mut dyn Output| {
+                let mut path = vec![];
+                loop {
+                    now += 1;
+                    desk.step_motion(now, screen).unwrap();
+                    let lit = SNAP_IDS.map(|id| !desk.desktop.hidden(id).unwrap());
+                    assert!(lit == [lit[0]; 4]);
+                    if !lit[0] {
+                        desk.tell_ticks(now);
+                        return path;
+                    }
+                    let ((x, y, w, _), (_, _, _, h)) = (desk.window(SNAP_IDS[0]).unwrap(), desk.window(SNAP_IDS[2]).unwrap());
+                    path.push((x, y, w, h));
+                }
+            };
+            path(&mut desk, &mut b.screen);
+            desk.focus_app(TERMINAL_ID).unwrap();
+            desk.after().unwrap();
+            assert_eq!(path(&mut desk, &mut b.screen), [], "nothing moved");
+            let before = b.screen.clone();
+            let window = desk.window(TERMINAL_ID + FRAME).unwrap();
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            let down = path(&mut desk, &mut b.screen);
+            assert!(down.len() as u64 == wolfos_model::motion::TICKS - 1 && down[0].1 > window.1 && down.last().unwrap().3 < 60, "{down:?}");
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            let up = path(&mut desk, &mut b.screen);
+            assert!(up[0].1 > up.last().unwrap().1 && up.last().unwrap().2 + 8 > window.2, "{up:?}");
+            // Nothing of it is left.
+            assert!(b.screen == before);
+            chord(&mut desk, &[LEFT_GUI], LEFT, &mut b.screen);
+            assert!(path(&mut desk, &mut b.screen).last().unwrap().0 < 10);
+            // A window that is dragged shows itself where it goes, and so do
+            // all of a desktop's.
+            let (x, y, ..) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            let mut held = 0;
+            to(&mut desk, x + 100, y + 5, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(40, 60, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(path(&mut desk, &mut b.screen), []);
+            chord(&mut desk, &[0xe0, LEFT_GUI], RIGHT, &mut b.screen);
+            assert_eq!(path(&mut desk, &mut b.screen), []);
+            chord(&mut desk, &[0xe0, LEFT_GUI], LEFT, &mut b.screen);
+            path(&mut desk, &mut b.screen);
+            // None at all if they are not wanted.
+            desk.change_setup(Setup { ease: Ease { calm: true, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+            assert!(read(&mut desk, "settings.conf").ends_with(b"motion=0\n"));
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(path(&mut desk, &mut b.screen), []);
+        }
+
+        #[test]
+        fn slow_and_bounce_keys_count_as_asked() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            let line = |desk: &Desk<'_>| {
+                let (row, _) = desk.term.terminal().cursor();
+                latin5(&desk.term.terminal().row_text(row)).trim_end().to_string()
+            };
+            let mut at = 1000;
+            let mut event = |desk: &mut Desk<'_>, usage: u16, down: bool, after: u64, screen: &mut dyn Output| {
+                at += after;
+                desk.tell_ticks(at);
+                desk.held_key(facts, screen).unwrap();
+                desk.key(usage, down, facts, screen).unwrap();
+            };
+            desk.change_setup(Setup { ease: Ease { slow: 300, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+            // Too short, and long enough.
+            event(&mut desk, 0x04, true, 0, &mut b.screen);
+            event(&mut desk, 0x04, false, 29, &mut b.screen);
+            event(&mut desk, 0x05, true, 1, &mut b.screen);
+            event(&mut desk, 0x05, false, 30, &mut b.screen);
+            assert!(line(&desk).ends_with("$ b"), "{}", line(&desk));
+            desk.change_setup(Setup { ease: Ease { bounce: 600, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+            for after in [100, 5, 5, 59, 60] {
+                event(&mut desk, 0x04, true, after, &mut b.screen);
+                event(&mut desk, 0x04, false, 1, &mut b.screen);
+            }
+            assert!(line(&desk).ends_with("$ baa"), "{}", line(&desk));
+            assert!(read(&mut desk, "settings.conf").ends_with(b"bouncekeys=600\n"));
+        }
+
+        #[test]
+        fn a_notice_lights_the_edge_or_makes_a_sound() {
+            use wolfos_model::comfort::Alert;
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let lit = |desk: &Desk<'_>| SNAP_IDS.iter().all(|&id| desk.desktop.hidden(id) == Ok(false));
+            let mut now = 1000;
+            for (alert, heard, edge, sound) in [
+                (Alert::Line, true, false, false), (Alert::Flash, true, true, false), (Alert::Sound, true, false, true),
+                (Alert::Sound, false, true, false), (Alert::Both, true, true, true),
+            ] {
+                desk.change_setup(Setup { quiet: false, ease: Ease { alert, ..Ease::PLAIN }, ..desk.setup }).unwrap();
+                desk.speaker.borrow_mut().heard = heard;
+                desk.tell_ticks(now);
+                desk.notify(b"news").unwrap();
+                assert_eq!((lit(&desk), desk.speaker.borrow().speaking()), (edge, sound), "{alert:?} {heard}");
+                // Not taken away by what is typed meanwhile.
+                press(&mut desk, SHIFT, &mut b.screen);
+                assert_eq!(lit(&desk), edge);
+                desk.after_processes(now + FLASH_TICKS, &mut b.screen).unwrap();
+                assert!(!lit(&desk));
+                desk.speaker.borrow_mut().stop();
+                // Not disturbed, but for what must not be missed.
+                desk.change_setup(Setup { quiet: true, ..desk.setup }).unwrap();
+                desk.notify(b"news").unwrap();
+                assert!(!lit(&desk) && !desk.speaker.borrow().speaking());
+                desk.warn(b"the disk failed").unwrap();
+                assert_eq!((lit(&desk), desk.speaker.borrow().speaking()), (edge, sound));
+                desk.speaker.borrow_mut().stop();
+                now += 2 * FLASH_TICKS;
+                desk.after_processes(now, &mut b.screen).unwrap();
+            }
+        }
+
+        fn panel_text(desk: &Desk<'_>) -> Vec<String> {
+            (0..PANEL_ROWS).map(|n| latin5(&desk.helper.panel.terminal().row_text(n)).trim_end().to_string()).collect()
+        }
+
+        #[test]
+        fn notices_are_kept_in_a_panel_with_the_quick_settings() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            let bar = |desk: &Desk<'_>| latin5(&desk.status.terminal().row_text(1));
+            assert_eq!(desk.helper.signs, taskbar::Signs::default());
+            for n in 0..11 {
+                desk.notify(format!("news {n}: something that is longer than one row of the panel has room for\r\nsecond").as_bytes()).unwrap();
+            }
+            desk.notify(b"the end").unwrap();
+            desk.notify(b"the end").unwrap();
+            assert!(bar(&desk).contains("the end") && desk.helper.signs.notices == 12);
+            desk.compose(&mut b.screen).unwrap();
+            let before = b.screen.clone();
+            // By the keyboard, and closed with nothing done all is as it was
+            // but for the sign.
+            chord(&mut desk, &[LEFT_GUI], N, &mut b.screen);
+            assert_eq!((desk.focused(), desk.launcher_open()), (Some(PANEL_ID), false));
+            let text = panel_text(&desk);
+            assert_eq!(text[0], " Quick settings");
+            assert!(text[1].starts_with(" > Output volume") && text[9] == " Notices  12, new: 12" && text[10] == "   Clear all", "{text:?}");
+            assert!(text[PANEL_FIRST].contains("2x the end") && text[PANEL_FIRST + 1].contains("news 10: something") && text[PANEL_FIRST + 1].ends_with('?'), "{text:?}");
+            let (x, y, w, _) = desk.window(PANEL_ID).unwrap();
+            assert_eq!((x + w as i32, y), (1280, BELOW_STATUS as i32));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_eq!((desk.focused(), desk.helper.signs.notices), (Some(TERMINAL_ID), 0));
+            assert!(b.screen != before);
+            // The keys that change a setting do here too.
+            chord(&mut desk, &[LEFT_GUI], N, &mut b.screen);
+            assert!(!panel_text(&desk)[9].contains("new"));
+            press(&mut desk, LEFT, &mut b.screen);
+            assert_eq!(desk.audio.volume(), 95);
+            assert!(panel_text(&desk)[1].contains("95%"));
+            press(&mut desk, TAB, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.audio.muted() && read(&mut desk, "settings.conf").windows(7).any(|part| part == b"muted=1"));
+            // Down to the last notice, which is told whole.
+            press(&mut desk, 0x4d, &mut b.screen);
+            let text = panel_text(&desk);
+            assert!(text[PANEL_FIRST + PANEL_NOTICES - 1].contains("> ") && text[PANEL_FIRST + PANEL_NOTICES..].concat().contains("news 0: something that is longer than one row"), "{text:?}");
+            press(&mut desk, DELETE, &mut b.screen);
+            assert_eq!(desk.helper.notices.list().len(), 11);
+            // By the mouse: the sign closes and opens it, a press changes.
+            let press_row = |desk: &mut Desk<'_>, row: usize, button: u8, screen: &mut dyn Output| {
+                let (x, y, ..) = desk.window(PANEL_ID).unwrap();
+                let mut held = 0;
+                to(desk, x + 40, y + INPUT_MARGIN + row as i32 * CELL_H as i32 + 4, &mut held, screen);
+                desk.pointer(0, 0, button, &mut held, screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+            };
+            click(&mut desk, 1280 - 14, 10, &mut b.screen);
+            assert!(desk.helper.panel_from.is_none());
+            click(&mut desk, 1280 - 14, 10, &mut b.screen);
+            assert_eq!(desk.focused(), Some(PANEL_ID));
+            press_row(&mut desk, 5, 1, &mut b.screen);
+            assert!(desk.setup.ease.light);
+            press_row(&mut desk, 5, 2, &mut b.screen);
+            assert!(!desk.setup.ease.light);
+            press_row(&mut desk, PANEL_FIRST, 2, &mut b.screen);
+            assert_eq!((desk.helper.notices.list().len(), desk.helper.notices.list()[0].text().starts_with("news 10")), (10, true));
+            press_row(&mut desk, PANEL_FIRST - 1, 1, &mut b.screen);
+            assert!(desk.helper.notices.list().is_empty() && panel_text(&desk)[10] == "   There are none");
+            // Not disturbed: kept, told by the sign alone, but for what must
+            // not be missed.
+            press_row(&mut desk, 8, 1, &mut b.screen);
+            assert!(desk.setup.quiet && read(&mut desk, "settings.conf").ends_with(b"quiet=1\n"));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            desk.notice = None;
+            desk.show_status().unwrap();
+            desk.notify(b"a mail").unwrap();
+            assert!(!bar(&desk).contains("a mail") && desk.helper.signs.notices == 1 && desk.helper.signs.quiet);
+            desk.warn(b"the disk failed").unwrap();
+            assert!(bar(&desk).contains("the disk failed") && desk.helper.signs.notices == 2);
+            // Another window that takes the keyboard closes it, and so does
+            // the menu.
+            chord(&mut desk, &[LEFT_GUI], N, &mut b.screen);
+            alt_tab(&mut desk, &mut b.screen);
+            assert!(desk.helper.panel_from.is_none() && desk.focused().and_then(app_of).is_some());
+            chord(&mut desk, &[LEFT_GUI], N, &mut b.screen);
+            wolf_button(&mut desk, &mut b.screen);
+            assert!(desk.helper.panel_from.is_none() && desk.launcher_open());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.focused().and_then(app_of).is_some());
+        }
+
+        #[test]
+        fn the_panel_fits_every_screen_and_text_size() {
+            for (w, h) in [(640, 480), (800, 600), (1280, 720), (1920, 1080)] {
+                let mut b = bufs();
+                let mut desk = open!(w, h, b).unwrap();
+                desk.set_display(w.into(), h.into());
+                desk.start(facts(), &mut b.screen).unwrap();
+                for letters in LETTERS {
+                    desk.change_setup(Setup { letters, ..desk.setup }).unwrap();
+                    chord(&mut desk, &[LEFT_GUI], N, &mut b.screen);
+                    let (w, h) = (desk.width, desk.height);
+                    let (x, y, pw, ph) = desk.window(PANEL_ID).unwrap();
+                    assert!(x >= 0 && x as u32 + pw == w && y as u32 + ph <= h - taskbar::HEIGHT, "{w}x{h} at {letters}: {x},{y} {pw}x{ph}");
+                    press(&mut desk, ESCAPE, &mut b.screen);
+                }
+            }
+        }
+
+        #[test]
+        fn windows_are_open_again_as_they_were_left() {
+            let mut b = bufs();
+            let mut screens = two((1280, 720), Some((1280, 720)), [0b11, 0b11]);
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            choose_layout(&mut desk, "us");
+            desk.change_setup(Setup { keep: true, ..desk.setup }).unwrap();
+            assert!(desk.trying.is_none() && read(&mut desk, "settings.conf").ends_with(b"windows=kept\n"));
+            // The editor with a file at the right, WolfFiles minimised on the
+            // second desktop, the terminal large on the other screen, and no
+            // monitor.
+            desk.files.write_file("notes.txt", b"hello").unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            type_line(&mut desk, b"edit notes.txt\r", &mut b.screen);
+            assert_eq!((desk.focused(), desk.editor_path()), (Some(EDITOR_ID), "notes.txt"));
+            chord(&mut desk, &[LEFT_GUI], RIGHT, &mut b.screen);
+            desk.close(MONITOR_ID).unwrap();
+            desk.launch(FILES_ID).unwrap();
+            desk.resize_app(FILES_ID, 0, 70, 20).unwrap();
+            desk.place(FILES_ID, 200, 90).unwrap();
+            space_keys(&mut desk, DIGIT_1 + 1, true, &mut b.screen);
+            desk.hide(FILES_ID).unwrap();
+            space_keys(&mut desk, DIGIT_1, false, &mut b.screen);
+            desk.focus_app(TERMINAL_ID).unwrap();
+            chord(&mut desk, &[LEFT_GUI, SHIFT], RIGHT, &mut b.screen);
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            desk.focus_app(EDITOR_ID).unwrap();
+            desk.after().unwrap();
+            let stand = |desk: &Desk<'_>| APPS[..5].iter().map(|&app| {
+                let open = desk.running[slot(app)];
+                (desk.state(app), open.then(|| (desk.window(app + FRAME), desk.size_of(app), desk.snapped(app).map(|(zone, before)| (zone, before)))))
+            }).collect::<Vec<_>>();
+            let was = stand(&desk);
+            assert_eq!([0, 1, 2, 3, 4].map(|n| was[n].0), [State::Open, State::Closed, State::Closed, State::Away, State::Focused]);
+            // Written by itself once they have stood still, and once only.
+            let kept = |desk: &mut Desk<'_>| String::from_utf8(read(desk, SPACES_FILE)).unwrap();
+            for now in (desk.now + 25..desk.now + 600).step_by(25) {
+                desk.after_processes(now, &mut b.screen).unwrap();
+            }
+            let file = kept(&mut desk);
+            assert!(file.contains("window=editor 0 0 ") && file.contains(" open right notes.txt\n") && file.contains("window=files 0 1 200 ") && file.ends_with("shown=00\n"), "{file}");
+            desk.files.write_file(SPACES_FILE, b"").unwrap();
+            for now in (desk.now + 25..desk.now + 600).step_by(25) {
+                desk.after_processes(now, &mut b.screen).unwrap();
+            }
+            assert_eq!(kept(&mut desk), "", "nothing changed, nothing written");
+            desk.power_off().unwrap();
+            assert_eq!(kept(&mut desk), file);
+            // As a machine that starts: the two windows it opens, on the
+            // first desktop.
+            let start = |desk: &mut Desk<'_>| {
+                for app in [EDITOR_ID, FILES_ID, TERMINAL_ID] {
+                    desk.close(app).unwrap();
+                }
+                desk.helper.spaces = Spaces::new();
+                desk.launch(TERMINAL_ID).unwrap();
+                desk.launch(MONITOR_ID).unwrap();
+                desk.after().unwrap();
+                desk.put_windows().unwrap();
+                desk.after().unwrap();
+            };
+            start(&mut desk);
+            assert_eq!(stand(&desk), was);
+            assert_eq!((desk.editor_path(), desk.helper.spaces.of(slot(FILES_ID))), ("notes.txt", 1));
+            // With one screen, and its file gone, all are still in reach.
+            desk.set_screen(1, None).unwrap();
+            desk.files.remove("notes.txt").unwrap();
+            start(&mut desk);
+            assert_eq!(stand(&desk).iter().map(|(state, _)| *state).collect::<Vec<_>>(), was.iter().map(|(state, _)| *state).collect::<Vec<_>>());
+            assert_eq!((desk.editor_path(), desk.home(TERMINAL_ID).unwrap()), ("", 0));
+            // Damaged lines open nothing; without any all is as ever.
+            desk.files.write_file(SPACES_FILE, b"window=files 0 9 0\nwindow=terminal 9 200 16384 -16384 1 16384 open free\nshown=zz\n").unwrap();
+            start(&mut desk);
+            assert_eq!((desk.state(TERMINAL_ID), desk.state(FILES_ID), desk.state(MONITOR_ID)), (State::Focused, State::Closed, State::Closed));
+            let (left, top, w, h) = desk.work(0);
+            let (x, y, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            assert!(x >= left && y >= top && x + fw as i32 <= left + w as i32 && y + fh as i32 <= top + h as i32);
+            desk.files.write_file(SPACES_FILE, b"desktop=a\n").unwrap();
+            start(&mut desk);
+            assert_eq!((desk.state(MONITOR_ID), desk.state(TERMINAL_ID)), (State::Focused, State::Open));
+            // Switched off, the file has the desktops alone.
+            desk.settings_change(Change::Keep).unwrap();
+            assert_eq!(kept(&mut desk), "desktop=\n".repeat(4));
         }
 
         #[test]

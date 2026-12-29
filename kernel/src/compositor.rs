@@ -524,6 +524,11 @@ impl<'a, const N: usize> Compositor<'a, N> {
         window.x = x;
         window.y = y;
         let new = Area::of(window);
+        // Where a hidden one stands nobody sees.
+        #[cfg(any(test, wolfos_desktop))]
+        if window.hidden {
+            return Ok(());
+        }
         // Each part is clipped before they are joined, so a window coming
         // from far off screen doesn't stretch the damage across it.
         self.damage(old);
@@ -713,6 +718,9 @@ impl<'a, const N: usize> Compositor<'a, N> {
         let old = Area::of(window);
         (window.width, window.height) = (width, height);
         let new = Area::of(window);
+        if window.hidden {
+            return Ok(());
+        }
         self.damage(old);
         self.damage(new);
         Ok(())

@@ -10,6 +10,7 @@
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 
+use wolfos_model::comfort::{Filter, Ink};
 use wolfos_model::display_viewport::Area as PixelArea;
 use wolfos_model::lens::{self, Glass, without};
 use wolfos_model::paint::{self, Glyphs, Map, Painter};
@@ -114,6 +115,9 @@ pub struct Shown<'a> {
     pointer: (u32, u32),
     /// The arrow's size, in percent.
     size: u16,
+    ink: Ink,
+    /// What is done to the colours.
+    filter: Filter,
     /// Whether the arrow is drawn: only with a working mouse.
     pub arrow: bool,
     tile: &'static mut [u32],
@@ -129,14 +133,20 @@ impl desk::Output for Shown<'_> {
     fn show(&mut self, desk: &Desk<'_>, changes: &Changes) {
         let start = cycles();
         // First, while the screens show what they did.
+        let filter = desk.looks().2;
+        let filtered = filter != core::mem::replace(&mut self.filter, filter);
         let (any, panned) = self.follow(desk);
         let began = any.then(user_app::ticks);
         if let Some(slide) = changes.slide {
             self.slide(desk, slide, if any { [true; SCREENS] } else { panned });
         }
         self.move_arrow(desk);
-        for change in changes.iter() {
+        for change in changes.iter().filter(|_| !filtered) {
             self.repaint(desk, (change.x, change.y, change.width, change.height));
+        }
+        if filtered {
+            // Every pixel is another.
+            self.repaint(desk, (0, 0, self.canvas.0, self.canvas.1));
         }
         self.present(desk);
         // SAFETY: boot CPU only, as all of this file.
@@ -176,6 +186,8 @@ impl<'a> Shown<'a> {
             canvas: (0, 0),
             pointer: (0, 0),
             size: 100,
+            ink: Ink::White,
+            filter: Filter::Plain,
             arrow: false,
             tile: &mut memory.tile,
             glyphs,
@@ -319,6 +331,7 @@ impl<'a> Shown<'a> {
                 if let Some(tip) = tip {
                     self.arrows[n].draw(pixels, (tile.x as i32, tile.y as i32), tile.width, tip);
                 }
+                self.filter.apply(pixels);
                 output.frame.copy(pixels, tile, output.on);
             });
             self.touched(n, output, area);
@@ -349,6 +362,7 @@ impl<'a> Shown<'a> {
                     }
                 }
             }
+            self.filter.apply(pixels);
             output.frame.copy(pixels, PixelArea { x: glass.area.x + tile.x, y: glass.area.y + tile.y, ..tile }, output.on);
         });
         self.touched(n, output, PixelArea { x: glass.area.x + area.x, y: glass.area.y + area.y, ..area });
@@ -385,7 +399,7 @@ impl<'a> Shown<'a> {
 
     fn shape_large(&mut self, n: usize) {
         if let Some(glass) = self.outputs[n].and_then(|output| output.glass) {
-            self.large_arrows[n].shape(glass.view.percent(), self.size);
+            self.large_arrows[n].shape(glass.view.percent(), self.size, self.ink);
         }
     }
 
@@ -397,11 +411,12 @@ impl<'a> Shown<'a> {
         let adapters = self.adapters.borrow();
         let views: [_; SCREENS] = core::array::from_fn(|n| desk.seen_view(n));
         let (mut any, mut cleared) = (false, [false; SCREENS]);
-        let size = desk.pointer_size();
-        if size != core::mem::replace(&mut self.size, size) {
+        let (size, ink, _) = desk.looks();
+        if (size, ink) != (self.size, self.ink) {
+            (self.size, self.ink) = (size, ink);
             for (output, arrow) in self.outputs.iter().zip(self.arrows.iter_mut()) {
                 if let Some(output) = output {
-                    arrow.shape(output.on.view.percent(), size);
+                    arrow.shape(output.on.view.percent(), size, ink);
                 }
             }
             (0..SCREENS).for_each(|n| self.shape_large(n));
@@ -431,7 +446,7 @@ impl<'a> Shown<'a> {
                 if now.on.view.percent() == before.on.view.percent() {
                     pans[n] = Some((before.on.left - now.on.left, before.on.top - now.on.top));
                 } else {
-                    self.arrows[n].shape(now.on.view.percent(), size);
+                    self.arrows[n].shape(now.on.view.percent(), size, ink);
                 }
                 *before = *now;
                 continue;
@@ -446,7 +461,7 @@ impl<'a> Shown<'a> {
                 frame.clear();
                 cleared[n] = true;
             }
-            self.arrows[n].shape(view.percent(), size);
+            self.arrows[n].shape(view.percent(), size, ink);
             let (width, height) = view.logical_size();
             serial::write_fmt(format_args!(
                 "WOLFOS_DESKTOP_SCREEN screen={} size={}x{} logical={width}x{height} left={left} percent={}{}\n",

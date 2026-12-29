@@ -7,6 +7,7 @@
 
 use wolfos_model::audio_service::Controls;
 use wolfos_model::device_profile::{Decision, Profile};
+use wolfos_model::comfort::{Alert, Filter, PAUSES};
 use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::lens::ZOOMS;
 use wolfos_model::net_policy::Access;
@@ -57,6 +58,10 @@ pub enum Row {
     Primary,
     /// Whether each screen shows a desktop of its own (ADR-0497).
     Apart,
+    /// Whether windows are open again as they were left (ADR-0498).
+    Keep,
+    /// Whether notices are kept without being shown (ADR-0499).
+    Quiet,
     /// How large text windows write.
     Letters,
     /// Dark or light (ADR-0496).
@@ -65,6 +70,15 @@ pub enum Row {
     Contrast,
     Sticky,
     Pointer,
+    /// Keys that are held or don't count twice, the pointer's colour, the
+    /// screens' colours, and what tells of a notice (ADR-0500).
+    Slow,
+    Bounce,
+    Ink,
+    Filter,
+    Alert,
+    /// Whether windows are seen to go where they go (ADR-0501).
+    Motion,
     /// The magnifier, the screen reader, the number pad for the pointer
     /// (ADR-0460).
     Magnifier,
@@ -106,14 +120,23 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 33] = [
+const ROWS: [Row; 41] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
-    Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Letters,
-    Row::Colours, Row::Contrast, Row::Sticky, Row::Pointer, Row::Magnifier, Row::Look,
+    Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Keep, Row::Quiet, Row::Letters,
+    Row::Colours, Row::Contrast, Row::Filter, Row::Sticky, Row::Slow, Row::Bounce, Row::Pointer, Row::Ink, Row::Motion, Row::Alert, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys,
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
     Row::Device,
 ];
+
+/// The settings that are also in the panel with the notices (ADR-0499).
+pub const QUICK: [Row; 8] = [Row::Volume, Row::Mute, Row::Network, Row::Layout, Row::Colours, Row::Contrast, Row::Reader, Row::Quiet];
+
+/// The pause `step` places after `ms`.
+fn pause(ms: u16, step: isize) -> u16 {
+    let at = PAUSES.iter().position(|&own| own == ms).unwrap_or(0) as isize;
+    PAUSES[(at + step).rem_euclid(PAUSES.len() as isize) as usize]
+}
 
 /// How many rows are above this one.
 #[cfg(test)]
@@ -144,6 +167,8 @@ pub enum Change {
     Primary,
     /// Each screen its own desktops, or all the same.
     Apart,
+    Keep,
+    Quiet,
     /// Switch the network on or off.
     Network,
     /// Another access for one of `NET_APPS`.
@@ -159,7 +184,7 @@ pub enum Change {
 /// The file the desktop keeps its settings in, at the volume's root.
 pub const FILE: &str = "settings.conf";
 /// The most bytes that file holds when written here.
-pub const FILE_BYTES: usize = 512;
+pub const FILE_BYTES: usize = 768;
 
 /// Settings read back from `FILE`: each one only if its line was there
 /// and its value one the desktop offers.
@@ -354,6 +379,8 @@ impl Settings {
             Row::Place => Change::Place(step as i8),
             Row::Primary => Change::Primary,
             Row::Apart => Change::Apart,
+            Row::Keep => Change::Keep,
+            Row::Quiet => Change::Quiet,
             Row::Network => Change::Network,
             Row::App(app) => Change::App(app, step as i8),
             Row::Rules => Change::None,
@@ -362,6 +389,12 @@ impl Settings {
             Row::Colours => Change::Ease(Ease { light: !ease.light, ..ease }),
             Row::Contrast => Change::Ease(Ease { contrast: !ease.contrast, ..ease }),
             Row::Sticky => Change::Ease(Ease { sticky: !ease.sticky, ..ease }),
+            Row::Slow => Change::Ease(Ease { slow: pause(ease.slow, step), ..ease }),
+            Row::Bounce => Change::Ease(Ease { bounce: pause(ease.bounce, step), ..ease }),
+            Row::Ink => Change::Ease(Ease { ink: ease.ink.step(step as i8), ..ease }),
+            Row::Filter => Change::Ease(Ease { filter: ease.filter.step(step as i8), ..ease }),
+            Row::Motion => Change::Ease(Ease { calm: !ease.calm, ..ease }),
+            Row::Alert => Change::Ease(Ease { alert: ease.alert.step(step as i8), ..ease }),
             Row::Reader => Change::Ease(Ease { reader: !ease.reader, ..ease }),
             Row::Keys => Change::Ease(Ease { keys: !ease.keys, ..ease }),
             Row::Magnifier => {
@@ -435,160 +468,219 @@ impl Settings {
         self.rows(0..ROWS.len(), names, speed, audio, setup, screens, out);
     }
 
-    fn rows(&self, which: core::ops::Range<usize>, (layout, other): (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
+    fn rows(&self, which: core::ops::Range<usize>, names: (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
         for (index, row) in ROWS.iter().enumerate().take(which.end).skip(which.start) {
-            out(if index == self.row { b" \x1b[7m> " } else { b"   " });
-            match row {
-                Row::Layout => {
-                    out(b"Keyboard layout  ");
-                    out(layout);
+            self.row(row, index == self.row, names, speed, audio, setup, screens, out);
+        }
+    }
+
+    /// The panel's line for quick setting `n`, and what a key does to it.
+    pub fn quick(&self, n: usize, chosen: bool, names: (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
+        self.row(&QUICK[n], chosen, names, speed, audio, setup, screens, out);
+    }
+
+    pub fn quick_key(&self, n: usize, usage: u16, speed: u8, audio: Controls, ease: Ease) -> Change {
+        let row = ROWS.iter().position(|&row| row == QUICK[n]).unwrap_or(0);
+        Self { row, ..*self }.key(usage, true, speed, audio, ease)
+    }
+
+    fn row(&self, row: &Row, chosen: bool, (layout, other): (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
+        out(if chosen { b" \x1b[7m> " } else { b"   " });
+        match row {
+            Row::Layout => {
+                out(b"Keyboard layout  ");
+                out(layout);
+            }
+            Row::Other => {
+                out(b"GUI+Space layout ");
+                out(other);
+            }
+            Row::Speed => {
+                out(b"Pointer speed    ");
+                out(&[b'0' + speed, b'x']);
+            }
+            Row::Volume => {
+                out(b"Output volume    ");
+                let value = digits(audio.volume().into());
+                let start = if audio.volume() < 10 { 2 } else if audio.volume() < 100 { 1 } else { 0 };
+                out(&value[start..]);
+                out(b"%");
+            }
+            Row::Mute => {
+                out(b"Output mute      ");
+                out(if audio.muted() { b"On" } else { b"Off" });
+            }
+            Row::Scale | Row::SecondScale => {
+                let second = usize::from(*row == Row::SecondScale);
+                out([&b"Interface scale  "[..], b"Second scale     "][second]);
+                share(setup.scales[second], out);
+            }
+            Row::Turn(screen) => {
+                out([&b"Screen turned    "[..], b"Second turned    "][*screen]);
+                out(setup.turns[*screen].name().as_bytes());
+                out(b" degrees");
+            }
+            Row::Place => {
+                out(b"Second's place   ");
+                out(setup.place.name().as_bytes());
+            }
+            Row::Primary => {
+                out(b"Bars and menu on screen ");
+                out(&[b'1' + setup.primary]);
+            }
+            Row::Apart => {
+                out(b"Desktops         ");
+                out(if setup.apart { b"Each screen's" } else { b"All screens" });
+            }
+            Row::Keep => {
+                out(b"Windows at start ");
+                out(if setup.keep { b"As left" } else { b"As ever" });
+            }
+            Row::Quiet => {
+                out(b"Do not disturb   ");
+                out(if setup.quiet { b"On" } else { b"Off" });
+            }
+            Row::Letters => {
+                out(b"Text size        ");
+                share(setup.letters, out);
+            }
+            Row::Colours => {
+                out(b"Colours          ");
+                out(if setup.ease.light { b"Light" } else { b"Dark" });
+            }
+            Row::Contrast => {
+                out(b"High contrast    ");
+                out(if setup.ease.contrast { b"On" } else { b"Off" });
+            }
+            Row::Sticky => {
+                out(b"Sticky keys      ");
+                out(if setup.ease.sticky { b"On" } else { b"Off" });
+            }
+            Row::Pointer => {
+                out(b"Pointer size     ");
+                share(setup.ease.pointer, out);
+            }
+            Row::Slow | Row::Bounce => {
+                let (name, ms) = if *row == Row::Slow { (&b"Slow keys        "[..], setup.ease.slow) } else { (&b"Bounce keys      "[..], setup.ease.bounce) };
+                out(name);
+                if ms == 0 {
+                    out(b"Off");
+                } else {
+                    out(&digits(ms));
+                    out(b" ms");
                 }
-                Row::Other => {
-                    out(b"GUI+Space layout ");
-                    out(other);
-                }
-                Row::Speed => {
-                    out(b"Pointer speed    ");
-                    out(&[b'0' + speed, b'x']);
-                }
-                Row::Volume => {
-                    out(b"Output volume    ");
-                    let value = digits(audio.volume().into());
-                    let start = if audio.volume() < 10 { 2 } else if audio.volume() < 100 { 1 } else { 0 };
-                    out(&value[start..]);
-                    out(b"%");
-                }
-                Row::Mute => {
-                    out(b"Output mute      ");
-                    out(if audio.muted() { b"On" } else { b"Off" });
-                }
-                Row::Scale | Row::SecondScale => {
-                    let second = usize::from(*row == Row::SecondScale);
-                    out([&b"Interface scale  "[..], b"Second scale     "][second]);
-                    share(setup.scales[second], out);
-                }
-                Row::Turn(screen) => {
-                    out([&b"Screen turned    "[..], b"Second turned    "][*screen]);
-                    out(setup.turns[*screen].name().as_bytes());
-                    out(b" degrees");
-                }
-                Row::Place => {
-                    out(b"Second's place   ");
-                    out(setup.place.name().as_bytes());
-                }
-                Row::Primary => {
-                    out(b"Bars and menu on screen ");
-                    out(&[b'1' + setup.primary]);
-                }
-                Row::Apart => {
-                    out(b"Desktops         ");
-                    out(if setup.apart { b"Each screen's" } else { b"All screens" });
-                }
-                Row::Letters => {
-                    out(b"Text size        ");
-                    share(setup.letters, out);
-                }
-                Row::Colours => {
-                    out(b"Colours          ");
-                    out(if setup.ease.light { b"Light" } else { b"Dark" });
-                }
-                Row::Contrast => {
-                    out(b"High contrast    ");
-                    out(if setup.ease.contrast { b"On" } else { b"Off" });
-                }
-                Row::Sticky => {
-                    out(b"Sticky keys      ");
-                    out(if setup.ease.sticky { b"On" } else { b"Off" });
-                }
-                Row::Pointer => {
-                    out(b"Pointer size     ");
-                    share(setup.ease.pointer, out);
-                }
-                Row::Magnifier => {
-                    out(b"Magnifier        ");
-                    if setup.ease.zoom == ZOOMS[0] { out(b"Off") } else { share(setup.ease.zoom, out) }
-                }
-                Row::Look => {
-                    out(b"Magnifier shape  ");
-                    out(setup.ease.look.name().as_bytes());
-                }
-                Row::Voice => {
-                    out(b"Reader voice     ");
-                    out(setup.ease.language.name().as_bytes());
-                }
-                Row::Rate => {
-                    out(b"Voice speed      ");
-                    share(setup.ease.rate, out);
-                }
-                Row::Loud => {
-                    out(b"Voice volume     ");
-                    let loud = u16::from(setup.ease.loud);
-                    out(&digits(loud)[usize::from(loud < 100) + usize::from(loud < 10)..]);
-                    out(b"%");
-                }
-                Row::Reader => {
-                    out(b"Screen reader    ");
-                    out(if setup.ease.reader { b"On" } else { b"Off" });
-                }
-                Row::Keys => {
-                    out(b"Mouse keys       ");
-                    out(if setup.ease.keys { b"On" } else { b"Off" });
-                }
-                Row::Network => {
-                    out(b"Network          ");
-                    out(match (self.net.off, self.net.state) {
-                        (true, _) => b"Off",
-                        (_, NetNow::NoDevice) => b"On (no device)",
-                        (_, NetNow::NoLink) => b"On (no cable)",
-                        (_, NetNow::NoAddress) => b"On (no address)",
-                        (_, NetNow::Connected) => b"On (connected)",
-                    });
-                }
-                Row::App(app) => {
-                    out(b"  ");
-                    out(NET_APPS[*app].as_bytes());
-                    out(&b"               "[NET_APPS[*app].len()..]);
-                    out(match self.net.apps[*app] {
-                        Access::Ask => b"Asks",
-                        Access::Allow => b"Allowed",
-                        Access::Serve => b"Serves network",
-                        Access::ServeAll => b"Serves everybody",
-                        Access::Block => b"Blocked",
-                    });
-                }
-                Row::Rules => {
-                    out(b"Firewall rules   ");
-                    let rules = self.net.rules as u16;
-                    out(&digits(rules)[usize::from(rules < 10) + 1..]);
-                }
-                Row::Device => {
-                    out(b"Device           ");
-                    match setup.device {
-                        Some(profile) => out(profile.name().as_bytes()),
-                        None => {
-                            out(b"Auto (");
-                            out(self.device.profile.name().as_bytes());
-                            out(b")");
-                        }
-                    }
-                }
-                Row::Screen | Row::Second => {
-                    let second = *row == Row::Second;
-                    out(if second { b"Second screen    " } else { b"Screen size      " });
-                    let info = screens[usize::from(second)];
-                    let mut text = [0u8; 11];
-                    out(match info.size {
-                        Some(size) => screen_modes::text(size, &mut text),
-                        None if info.offered != 0 => b"Off",
-                        None => b"None",
-                    });
-                    if info.size.is_some() && info.offered == 0 {
-                        out(b" (fixed)");
+            }
+            Row::Ink => {
+                out(b"Pointer colour   ");
+                out(setup.ease.ink.name().as_bytes());
+            }
+            Row::Filter => {
+                out(b"Colour filter    ");
+                out(match setup.ease.filter {
+                    Filter::Plain => b"Off",
+                    Filter::Red => b"For red-blind eyes",
+                    Filter::Green => b"For green-blind eyes",
+                    Filter::Blue => b"For blue-blind eyes",
+                    Filter::Grey => b"Greys only",
+                });
+            }
+            Row::Motion => {
+                out(b"Motion           ");
+                out(if setup.ease.calm { b"Off" } else { b"On" });
+            }
+            Row::Alert => {
+                out(b"Notices also     ");
+                out(match setup.ease.alert {
+                    Alert::Line => b"Nothing",
+                    Alert::Flash => b"Light up the edge",
+                    Alert::Sound => b"Make a sound",
+                    Alert::Both => b"Light up and sound",
+                });
+            }
+            Row::Magnifier => {
+                out(b"Magnifier        ");
+                if setup.ease.zoom == ZOOMS[0] { out(b"Off") } else { share(setup.ease.zoom, out) }
+            }
+            Row::Look => {
+                out(b"Magnifier shape  ");
+                out(setup.ease.look.name().as_bytes());
+            }
+            Row::Voice => {
+                out(b"Reader voice     ");
+                out(setup.ease.language.name().as_bytes());
+            }
+            Row::Rate => {
+                out(b"Voice speed      ");
+                share(setup.ease.rate, out);
+            }
+            Row::Loud => {
+                out(b"Voice volume     ");
+                let loud = u16::from(setup.ease.loud);
+                out(&digits(loud)[usize::from(loud < 100) + usize::from(loud < 10)..]);
+                out(b"%");
+            }
+            Row::Reader => {
+                out(b"Screen reader    ");
+                out(if setup.ease.reader { b"On" } else { b"Off" });
+            }
+            Row::Keys => {
+                out(b"Mouse keys       ");
+                out(if setup.ease.keys { b"On" } else { b"Off" });
+            }
+            Row::Network => {
+                out(b"Network          ");
+                out(match (self.net.off, self.net.state) {
+                    (true, _) => b"Off",
+                    (_, NetNow::NoDevice) => b"On (no device)",
+                    (_, NetNow::NoLink) => b"On (no cable)",
+                    (_, NetNow::NoAddress) => b"On (no address)",
+                    (_, NetNow::Connected) => b"On (connected)",
+                });
+            }
+            Row::App(app) => {
+                out(b"  ");
+                out(NET_APPS[*app].as_bytes());
+                out(&b"               "[NET_APPS[*app].len()..]);
+                out(match self.net.apps[*app] {
+                    Access::Ask => b"Asks",
+                    Access::Allow => b"Allowed",
+                    Access::Serve => b"Serves network",
+                    Access::ServeAll => b"Serves everybody",
+                    Access::Block => b"Blocked",
+                });
+            }
+            Row::Rules => {
+                out(b"Firewall rules   ");
+                let rules = self.net.rules as u16;
+                out(&digits(rules)[usize::from(rules < 10) + 1..]);
+            }
+            Row::Device => {
+                out(b"Device           ");
+                match setup.device {
+                    Some(profile) => out(profile.name().as_bytes()),
+                    None => {
+                        out(b"Auto (");
+                        out(self.device.profile.name().as_bytes());
+                        out(b")");
                     }
                 }
             }
-            out(if index == self.row { b" \x1b[m\r\n" } else { b"\r\n" });
+            Row::Screen | Row::Second => {
+                let second = *row == Row::Second;
+                out(if second { b"Second screen    " } else { b"Screen size      " });
+                let info = screens[usize::from(second)];
+                let mut text = [0u8; 11];
+                out(match info.size {
+                    Some(size) => screen_modes::text(size, &mut text),
+                    None if info.offered != 0 => b"Off",
+                    None => b"None",
+                });
+                if info.size.is_some() && info.offered == 0 {
+                    out(b" (fixed)");
+                }
+            }
         }
+        out(if chosen { b" \x1b[m\r\n" } else { b"\r\n" });
     }
 }
 
@@ -793,29 +885,48 @@ mod audio_tests {
 
     #[test]
     fn a_time_zone_is_kept_and_the_longest_file_fits() {
-        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, letters: 200, device: Some(Profile::Workstation), ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
+        let all = Setup { scales: [400, 300], turns: [Turn::ThreeQuarters, Turn::Half], place: Place::Mirror, primary: 1, apart: true, keep: true, quiet: true, letters: 200, device: Some(Profile::Workstation), ease: Ease { light: true, contrast: true, sticky: true, pointer: 150, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, slow: 900, bounce: 900, ink: wolfos_model::comfort::Ink::Yellow, filter: Filter::Green, alert: Alert::Flash, calm: true } };
         let mut out = [0u8; FILE_BYTES];
         let n = store((KeyLayout::TurkishQ, KeyLayout::find(b"us-intl").unwrap()), 3, Controls::new(), all, -570, [Some(Some((7680, 4320))); 2], &mut out);
-        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=workstation\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
+        assert_eq!(&out[..n], b"layout=tr-q\nspeed=3\nvolume=100\nmuted=0\nscale=400\nscale2=300\nturn=270\nturn2=180\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\napart=1\nwindows=kept\nquiet=1\nmotion=0\npointer=150\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nslowkeys=900\nbouncekeys=900\nvoice=tr\nmagnifier=strip\npointercolour=yellow\ncolourfilter=green\nalerts=flash\ndevice=workstation\nzone=-09:30\nother=us-intl\nscreen=7680x4320\nscreen2=7680x4320\n");
         assert_eq!((load(&out[..n]).zone, load(&out[..n]).setup), (Some(-570), Some(all)));
         assert_eq!(load(b"zone=+3\nzone=+15:00\n").zone, None);
     }
 
     #[test]
+    fn quick_settings_are_the_same_ones() {
+        let s = Settings::new();
+        for (n, row) in QUICK.into_iter().enumerate() {
+            let chosen = Settings { row: above(row), ..s };
+            for key in [LEFT, RIGHT, ENTER] {
+                let change = s.quick_key(n, key, 1, Controls::new(), Ease::PLAIN);
+                assert!(change != Change::None && change == Settings { ..chosen }.key(key, true, 1, Controls::new(), Ease::PLAIN), "{row:?}");
+            }
+            let (mut one, mut all) = (vec![], vec![]);
+            s.quick(n, false, (b"US", b"US"), 1, Controls::new(), Setup::PLAIN, [Info::default(); SCREENS], &mut |b: &[u8]| one.extend_from_slice(b));
+            s.all((b"US", b"US"), 1, Controls::new(), Setup::PLAIN, [Info::default(); SCREENS], &mut |b: &[u8]| all.extend_from_slice(b));
+            let all = String::from_utf8(all).unwrap().replace(" \x1b[7m> ", "   ").replace(" \x1b[m", "");
+            assert!(all.contains(std::str::from_utf8(&one).unwrap()), "{row:?}");
+        }
+    }
+
+    #[test]
     fn how_the_screens_stand_is_shown_and_changed() {
         let mut s = Settings::new();
-        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, letters: 150, device: Some(Profile::TwoInOne), ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false } };
+        let setup = Setup { scales: [100, 75], turns: [Turn::None, Turn::Quarter], place: Place::Left, primary: 1, apart: true, keep: true, quiet: true, letters: 150, device: Some(Profile::TwoInOne), ease: Ease { light: true, contrast: true, sticky: false, pointer: 200, zoom: 300, look: Look::Glass, reader: true, language: Language::Turkish, rate: 75, loud: 5, keys: false, slow: 300, bounce: 0, ink: wolfos_model::comfort::Ink::Pink, filter: Filter::Blue, alert: Alert::Both, calm: true } };
         let mut shown = Vec::new();
         s.text((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         s.all((b"US", b"US"), 1, Controls::new(), setup, [Info::default(); SCREENS], &mut |b: &[u8]| shown.extend_from_slice(b));
         let shown = String::from_utf8(shown).unwrap();
-        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Text size        150%", "Colours          Light", "High contrast    On", "Sticky keys      Off", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Device           2-in-1"] {
+        for row in ["Second scale     75%", "Screen turned    0 degrees", "Second turned    90 degrees", "Second's place   left", "Bars and menu on screen 2", "Desktops         Each screen's", "Windows at start As left", "Do not disturb   On", "Text size        150%", "Colours          Light", "High contrast    On", "Colour filter    For blue-blind eyes", "Sticky keys      Off", "Slow keys        300 ms", "Bounce keys      Off", "Pointer colour   pink", "Motion           Off", "Notices also     Light up and sound", "Pointer size     200%", "Magnifier        300%", "Magnifier shape  lens", "Screen reader    On", "Reader voice     Türkçe", "Voice speed      75%", "Voice volume     5%", "Mouse keys       Off", "Device           2-in-1"] {
             assert!(shown.contains(&format!("   {row}\r\n")), "{row}: {shown}");
         }
         assert!(shown.contains("Refresh rate: the screen's own"));
         for _ in 0..8 { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
-        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Apart, Change::Letters(1),
-            Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }),
+        for want in [Change::Scale(1, 1), Change::Turn(0, 1), Change::Turn(1, 1), Change::Place(1), Change::Primary, Change::Apart, Change::Keep, Change::Quiet, Change::Letters(1),
+            Change::Ease(Ease { light: true, ..Ease::PLAIN }), Change::Ease(Ease { contrast: true, ..Ease::PLAIN }), Change::Ease(Ease { filter: Filter::Red, ..Ease::PLAIN }),
+            Change::Ease(Ease { sticky: true, ..Ease::PLAIN }), Change::Ease(Ease { slow: 300, ..Ease::PLAIN }), Change::Ease(Ease { bounce: 300, ..Ease::PLAIN }),
+            Change::Ease(Ease { pointer: 150, ..Ease::PLAIN }), Change::Ease(Ease { ink: wolfos_model::comfort::Ink::Black, ..Ease::PLAIN }), Change::Ease(Ease { calm: true, ..Ease::PLAIN }), Change::Ease(Ease { alert: Alert::Flash, ..Ease::PLAIN }),
             Change::Ease(Ease { zoom: 150, ..Ease::PLAIN }), Change::Ease(Ease { look: Look::Glass, ..Ease::PLAIN }), Change::Ease(Ease { reader: true, ..Ease::PLAIN }),
             Change::Ease(Ease { language: Language::Turkish, ..Ease::PLAIN }), Change::Ease(Ease { rate: 150, ..Ease::PLAIN }), Change::Ease(Ease::PLAIN), Change::Ease(Ease { keys: true, ..Ease::PLAIN }),
         ] {
@@ -830,7 +941,7 @@ mod audio_tests {
         }
         for _ in 0..5 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Ease(Ease { zoom: 800, ..Ease::PLAIN }));
-        s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
+        for _ in 0..4 { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         let set = Ease { contrast: true, sticky: true, pointer: 100, ..Ease::PLAIN };
         assert_eq!(s.key(LEFT, true, 1, Controls::new(), set), Change::Ease(Ease { pointer: 200, ..set }));
     }

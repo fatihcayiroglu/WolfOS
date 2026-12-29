@@ -2180,6 +2180,13 @@ fn desktop(
                     prove(&mut desk);
                 }
                 watch_devices(&mut watch, now, &mut desk);
+                if let Err(error) = desk.step_motion(now, &mut shown) {
+                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=motion reason={error}\n"));
+                }
+                let done = desk.held_key(|| facts(&boot), &mut shown);
+                if ran(done, "key", &boot, &packets, &services, &mut desk, &mut shown) {
+                    return halt(&mut desk, &services);
+                }
                 let done = desk.go_on(|| facts(&boot), &mut shown);
                 report_check(&mut desk);
                 if ran(done, "disk", &boot, &packets, &services, &mut desk, &mut shown) {
