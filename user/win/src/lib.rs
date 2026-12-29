@@ -16,9 +16,14 @@ extern crate alloc;
 use alloc::string::String;
 use wolfos::Args;
 
+mod control;
 mod crt;
+mod dialog;
+mod edit;
 mod fault;
 mod files;
+mod font;
+mod gdi;
 mod global;
 mod io;
 mod kernel;
@@ -26,15 +31,21 @@ mod library;
 mod load;
 mod math;
 mod memory;
+mod menu;
+mod message;
 mod nt;
 mod object;
 mod process;
 mod raw;
+mod scroll;
+mod sign;
 mod stdio;
 mod sync;
 mod text;
 mod thread;
 mod time;
+mod user;
+mod window;
 
 /// The program to run, from where its first thread takes it.
 static PROGRAM: global::Global<Option<String>> = global::Global::new(None);

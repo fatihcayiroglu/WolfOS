@@ -57,6 +57,9 @@
 .equ SYS_CAMERA_OPEN, 90   # (width, height) -> width | height << 16
 .equ SYS_CAMERA_READ, 91   # (buffer, length, last) -> the picture's number
 .equ SYS_CAMERA_CLOSE, 92  # () -> 0
+.equ SYS_WIN_TITLE, 93     # (window, title, length 1..32) -> 0 (ADR-0517)
+.equ SYS_WIN_SIZE, 94      # (window, width << 16 | height) -> 0; EV_RESIZE follows
+.equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;

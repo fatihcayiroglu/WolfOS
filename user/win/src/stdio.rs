@@ -973,6 +973,8 @@ prints! {
     vswprintf_s swprintf_s_in (to: *mut u8, room: usize) |format, words| print_to(to, room, format, OLD_WIDE, words, Full::Wrong);
     vsnwprintf_s snwprintf_s_in (to: *mut u8, room: usize, count: usize) |format, words| limited(to, room, count, format, OLD_WIDE, words);
     vscwprintf scwprintf_in () |format, words| String::from_utf8_lossy(&said(format, OLD_WIDE, words)).encode_utf16().count() as i32;
+    vwsprintf_a wsprintf_a_in (to: *mut u8) |format, words| print_to(to, 1024, format, OLD, words, Full::Ended);
+    vwsprintf_w wsprintf_w_in (to: *mut u8) |format, words| print_to(to, 1024, format, OLD_WIDE, words, Full::Ended);
     vsscanf sscanf_in (from: *const u8) |format, words| scan_text(from, ANY, format, false, words, false);
     vsscanf_s sscanf_s_in (from: *const u8) |format, words| scan_text(from, ANY, format, false, words, true);
     vswscanf swscanf_in (from: *const u8) |format, words| scan_text(from, ANY, format, true, words, false);
@@ -1027,6 +1029,8 @@ direct! {
     swprintf_s swprintf_s_in;
     snwprintf_s snwprintf_s_in;
     scwprintf scwprintf_in;
+    wsprintf_a wsprintf_a_in;
+    wsprintf_w wsprintf_w_in;
     sscanf sscanf_in;
     sscanf_s sscanf_s_in;
     swscanf swscanf_in;

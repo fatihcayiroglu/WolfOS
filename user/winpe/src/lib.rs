@@ -4,7 +4,10 @@
 
 extern crate alloc;
 
+pub mod dib;
+pub mod draw;
 pub mod format;
 pub mod pe;
+pub mod resource;
 pub mod scan;
 pub mod unwind;

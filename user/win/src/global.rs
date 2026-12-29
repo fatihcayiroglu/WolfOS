@@ -18,6 +18,7 @@ impl<T> Global<T> {
     }
     #[track_caller]
     pub fn get(&self) -> RefMut<'_, T> {
-        self.0.borrow_mut()
+        let place = core::panic::Location::caller();
+        self.0.try_borrow_mut().unwrap_or_else(|_| panic!("in use at {}:{}", place.file(), place.line()))
     }
 }
