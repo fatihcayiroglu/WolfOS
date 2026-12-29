@@ -6,6 +6,9 @@ OUT := out
 # Raised when a kernel mends something an attacker could use: an installed
 # disk that confirmed it starts no kernel with a lower one (ADR-0459).
 SECURITY_VERSION ?= 1
+# Host tests hold whole volumes (16384 entries, ADR-0535) on their stacks; the
+# kernel keeps its own in static memory.
+export RUST_MIN_STACK := 67108864
 TARGET := x86_64-unknown-none
 # Limine v10.8.5 (v10.x-binary). The commit pins the content; the second
 # address is the project's GitHub mirror.
@@ -494,6 +497,8 @@ desktop-session-smoke:
 	# A 4 MiB file and more than 128 entries on a disk (ADR-0440).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_storage_smoke.py
 	python3 scripts/qemu_desktop_storage_smoke.py $(OUT)/wolfos-normal.iso
+	# Twelve thousand files in a folder (ADR-0535).
+	python3 scripts/qemu_desktop_many_files_smoke.py $(OUT)/wolfos-normal.iso
 	# Input methods and layouts, read back from the disk (ADR-0452).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_writing_smoke.py
 	python3 scripts/qemu_desktop_writing_smoke.py $(OUT)/wolfos-normal.iso

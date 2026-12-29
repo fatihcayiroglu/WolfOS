@@ -26,7 +26,7 @@ mod whose;
 #[path = "wolf_files_seal.rs"]
 mod sealing;
 #[cfg(any(test, wolfos_desktop))]
-use wolffs::{Seal, Turning};
+use wolffs::{Seal, seal::Turning};
 pub use trash_folder::TRASH;
 use marks::{Marks, Slots};
 pub use marks::Pick;
@@ -43,6 +43,7 @@ use sealing::is_key;
 const fn is_key(_path: &str) -> bool {
     false
 }
+use core::cell::{Ref, RefCell};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
@@ -60,7 +61,7 @@ pub const BLOCK: usize = 512;
 pub const RAM_BLOCKS: usize = 8192;
 pub const RAM_BYTES: usize = BLOCK * RAM_BLOCKS;
 /// The most files, folders and extent records the volume holds (ADR-0440).
-pub const MAX_ENTRIES: usize = 1024;
+pub const MAX_ENTRIES: usize = wolffs::MOST_FILES;
 type Volume = wolffs::VolumeOf<MAX_ENTRIES>;
 /// The most rows of the boot archive one listing shows.
 const ARCHIVE_ROWS: usize = 128;
@@ -401,7 +402,7 @@ pub const BY_SHELL: u64 = u64::MAX - 1;
 const BY_SEALING: u64 = u64::MAX - 3;
 
 /// A path held between WolfFS calls.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Held {
     bytes: [u8; PATH_BYTES],
     len: usize,
@@ -587,6 +588,10 @@ pub struct Files<'a> {
     search: Option<Prompt>,
     /// Files by size, largest first, instead of by name.
     by_size: bool,
+    /// The rows that are shown, and what they are the rows of (ADR-0535).
+    rows: RefCell<(Option<Shown>, Rows)>,
+    /// Those of a folder somebody else asks for.
+    other_rows: RefCell<Rows>,
     /// The file WolfEditor should open.
     edit: Option<Held>,
     /// The key that waits for the disk, and the file it is about.
@@ -757,6 +762,8 @@ impl<'a> Files<'a> {
             copied: None,
             search: None,
             by_size: false,
+            rows: RefCell::new((None, Rows::new())),
+            other_rows: RefCell::new(Rows::new()),
             edit: None,
             waits: None,
             mark: None,
@@ -786,6 +793,7 @@ impl<'a> Files<'a> {
     pub fn start_in_place(&mut self, bytes: &'a mut [u8]) {
         self.disk = Store::Ram(RamDisk::new(bytes));
         self.volume = None;
+        self.forget_rows();
         self.archive = None;
         self.error = None;
         self.home();
@@ -1039,6 +1047,7 @@ impl<'a> Files<'a> {
         self.stop_sealing();
         self.disk = store;
         self.check = None;
+        self.forget_rows();
         core::mem::swap(&mut self.volume, &mut self.next);
         self.next = None;
         #[cfg(any(test, wolfos_desktop))]
@@ -1112,7 +1121,7 @@ impl<'a> Files<'a> {
         }
         self.confirm = None;
         self.viewing = None;
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
     }
 
     /// The file to show, after `Event::Show`.
@@ -1464,7 +1473,8 @@ impl<'a> Files<'a> {
         } else {
             volume.find(path).ok_or(Error::NotFound)?.id().ok_or(Error::NotADirectory)?
         };
-        let mut rows = Rows::new();
+        let mut rows = self.other_rows.try_borrow_mut().map_err(|_| Error::Busy)?;
+        rows.len = 0;
         for (slot, _) in volume.children_at(dir) {
             rows.push(slot);
         }
@@ -1594,7 +1604,7 @@ impl<'a> Files<'a> {
             if self.confirm.take().is_some() {
                 self.note = Note::None;
             }
-            let last = self.listing().len.saturating_sub(1);
+            let last = self.rows_len().saturating_sub(1);
             self.selected = self.selected.saturating_add_signed(lines as isize).min(last);
             self.follow();
         }
@@ -1608,13 +1618,13 @@ impl<'a> Files<'a> {
     }
 
     fn follow(&mut self) {
-        self.first = self.first_row(self.grid.1, self.listing().len);
+        self.first = self.first_row(self.grid.1, self.rows_len());
     }
 
     /// The entry in the window's row `row`.
     fn at_row(&self, row: i32) -> Option<usize> {
         let row = usize::try_from(row).ok()?.checked_sub(2 + self.above()).filter(|&row| row < self.grid.1.saturating_sub(3 + self.above()))?;
-        let len = self.listing().len;
+        let len = self.rows_len();
         Some(self.first_row(self.grid.1, len) + row).filter(|&at| at < len)
     }
 
@@ -1641,7 +1651,7 @@ impl<'a> Files<'a> {
         }
         // A question was about what was chosen until now.
         (self.confirm, self.waits) = (None, None);
-        self.first = self.first_row(self.grid.1, self.listing().len);
+        self.first = self.first_row(self.grid.1, self.rows_len());
         let carries = self.pick(at, pick);
         self.selected = at;
         self.note = Note::None;
@@ -1662,7 +1672,7 @@ impl<'a> Files<'a> {
             let mut path = [0; PATH_BYTES];
             return Some(Held::of(self.path(&mut path).rsplit_once('/').map_or("", |split| split.0)));
         }
-        let entry = self.row(usize::from(*self.listing().as_slice().get(self.at_row(row)?)?))?;
+        let entry = self.row(usize::from(self.row_at(self.at_row(row)?)?))?;
         let BrowserEntry::Primary(entry) = entry else { return None };
         let mut path = [0; PATH_BYTES];
         let path = self.volume.as_ref()?.path(&entry, &mut path)?;
@@ -1715,7 +1725,7 @@ impl<'a> Files<'a> {
         if self.cut.is_some_and(|cut| cut.as_str() == path.as_str()) {
             self.cut = None;
         }
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
         self.follow();
         self.note = Note::Moved;
         Event::Committed
@@ -1824,7 +1834,7 @@ impl<'a> Files<'a> {
                 };
                 match done {
                     Ok(true) => {
-                        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+                        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
                         if self.cut.is_some_and(|cut| cut.as_str() == target.as_str()) {
                             self.cut = None;
                         }
@@ -1849,7 +1859,7 @@ impl<'a> Files<'a> {
         if let Err(error) = self.put_back(name) {
             return self.refused(error);
         }
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
         if let Some(to) = self.last && self.here(to.name()).is_some_and(|here| here.as_str() == to.as_str()) {
             self.select(|entry| entry.name() == to.name());
         }
@@ -1936,10 +1946,41 @@ impl<'a> Files<'a> {
     }
 
     /// The rows of the shown directory, in order. Virtual mounts do not
-    /// consume a primary directory slot or impersonate entries on disk.
-    fn listing(&self) -> Rows {
-        let mut rows = Rows::new();
-        let Some(volume) = &self.volume else { return rows };
+    /// consume a primary directory slot or impersonate entries on disk. They
+    /// are found anew only if they may be others.
+    fn listing(&self) -> Ref<'_, Rows> {
+        let now = Some(Shown {
+            generation: self.volume.as_ref().map(|volume| volume.generation()),
+            dir: self.dir,
+            by_size: self.by_size,
+            archive: self.archive_mounted().then_some(self.archive_dir),
+            search: self.search.as_ref().map(|search| Held::of(search.as_str())),
+        });
+        if self.rows.borrow().0 != now {
+            let mut rows = self.rows.borrow_mut();
+            rows.1.len = 0;
+            self.find_rows(&mut rows.1);
+            rows.0 = now;
+        }
+        Ref::map(self.rows.borrow(), |rows| &rows.1)
+    }
+
+    fn rows_len(&self) -> usize {
+        self.listing().len
+    }
+
+    /// What the list has at `at`, as `row` takes it.
+    fn row_at(&self, at: usize) -> Option<u16> {
+        self.listing().as_slice().get(at).copied()
+    }
+
+    /// The rows may be others though the volume says it did not change.
+    fn forget_rows(&mut self) {
+        self.rows.get_mut().0 = None;
+    }
+
+    fn find_rows(&self, rows: &mut Rows) {
+        let Some(volume) = &self.volume else { return };
         let wanted = self.search.as_ref().map(Prompt::as_str);
         let matches = |name: &str| wanted.is_none_or(|w| unicode_text::contains(name, w));
         if self.archive_dir == ArchiveDir::Primary {
@@ -1962,7 +2003,7 @@ impl<'a> Files<'a> {
                 rows.push(MAX_ENTRIES);
             }
         } else if self.archive_mounted() {
-            let Some(archive) = self.archive else { return rows };
+            let Some(archive) = self.archive else { return };
             let (mut at, mut refused) = (0, false);
             let result = (archive.list)(self.archive_dir.path(), &mut |name, _, _| {
                 if at >= ARCHIVE_ROWS || !wolffs::valid_name(name) {
@@ -1972,10 +2013,12 @@ impl<'a> Files<'a> {
                 }
                 at += 1;
             });
-            if result.is_err() || refused { return Rows::new(); }
+            if result.is_err() || refused {
+                rows.len = 0;
+                return;
+            }
         }
         rows.sort(|row| self.row(row), self.by_size, self.dir);
-        rows
     }
 
     /// What a row of `listing` stands for: a slot of the volume, or past
@@ -1999,14 +2042,13 @@ impl<'a> Files<'a> {
 
     /// Select the first row `is` holds for, or the first of all.
     fn select(&mut self, is: impl Fn(&BrowserEntry) -> bool) {
-        let rows = self.listing();
-        self.selected = rows.as_slice().iter()
-            .position(|&row| self.row(usize::from(row)).is_some_and(|e| is(&e)))
-            .unwrap_or(0);
+        let at = self.listing().as_slice().iter()
+            .position(|&row| self.row(usize::from(row)).is_some_and(|e| is(&e)));
+        self.selected = at.unwrap_or(0);
     }
 
     fn selected_entry(&self) -> Option<BrowserEntry> {
-        self.row(usize::from(*self.listing().as_slice().get(self.selected)?))
+        self.row(usize::from(self.row_at(self.selected)?))
     }
 
     /// The shown directory or file; a boot directory has no WolfFS ID.
@@ -2116,7 +2158,7 @@ impl<'a> Files<'a> {
     }
 
     fn press(&mut self, usage: u16) -> Event {
-        let count = self.listing().len;
+        let count = self.rows_len();
         // Any other key than a second Delete, or E, takes back the question.
         if usage != DELETE && usage != KEY_E && usage < FIRST_MODIFIER && self.confirm.take().is_some() {
             self.note = Note::None;
@@ -2657,8 +2699,17 @@ fn join(folder: &str, name: &str) -> Option<Held> {
     Some(Held::of(core::str::from_utf8(&out[..n]).ok()?))
 }
 
-/// The rows of a listing: numbers, not entries, so a full volume's fit on
-/// the stack (ADR-0440).
+/// What decides which rows a folder has.
+#[derive(PartialEq)]
+struct Shown {
+    generation: Option<u64>,
+    dir: u16,
+    by_size: bool,
+    archive: Option<ArchiveDir>,
+    search: Option<Held>,
+}
+
+/// The rows of a listing: numbers, not entries.
 struct Rows {
     row: [u16; MAX_ENTRIES + ARCHIVE_ROWS],
     len: usize,

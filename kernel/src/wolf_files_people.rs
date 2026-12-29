@@ -16,6 +16,7 @@ impl Files<'_> {
         self.stop_sealing();
         self.volume.as_mut().ok_or(Error::NotFormatted)?.enter(path)?;
         self.sealed = None;
+        self.forget_rows();
         self.home();
         self.view.fill(0);
         self.origins.fill(0);

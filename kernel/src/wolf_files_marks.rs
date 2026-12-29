@@ -145,14 +145,15 @@ impl Files<'_> {
     /// Mark the rows from `a` to `b` of the list. Those of the read-only
     /// archive are not.
     fn mark_rows(&mut self, a: usize, b: usize) {
-        let rows = self.listing();
-        for &row in rows.as_slice().iter().take(a.max(b) + 1).skip(a.min(b)) {
-            self.marks.shown.set(row.into(), true);
+        let mut shown = self.marks.shown;
+        for &row in self.listing().as_slice().iter().take(a.max(b) + 1).skip(a.min(b)) {
+            shown.set(row.into(), true);
         }
+        self.marks.shown = shown;
     }
 
     fn flip(&mut self, at: usize) {
-        if let Some(&row) = self.listing().as_slice().get(at) {
+        if let Some(row) = self.row_at(at) {
             let on = !self.marks.shown.has(row.into());
             self.marks.shown.set(row.into(), on);
         }
@@ -164,7 +165,7 @@ impl Files<'_> {
             Pick::Also => self.flip(at),
             Pick::To => self.mark_rows(self.selected, at),
             Pick::One => {
-                if !self.listing().as_slice().get(at).is_some_and(|&row| self.marks.shown.has(row.into())) {
+                if !self.row_at(at).is_some_and(|row| self.marks.shown.has(row.into())) {
                     self.marks.shown = Slots::NONE;
                 }
             }

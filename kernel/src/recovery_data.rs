@@ -97,7 +97,7 @@ const fn volume_error(error: wolffs::Error) -> FilesError {
 }
 
 /// As large a directory as the desktop writes (ADR-0440).
-pub type DataVolume = VolumeOf<1024>;
+pub type DataVolume = VolumeOf<{ wolffs::MOST_FILES }>;
 
 /// The files on the data partition, or `NoPartition` if the disk has none.
 pub struct DataFiles<'a, D: BlockDevice> {
