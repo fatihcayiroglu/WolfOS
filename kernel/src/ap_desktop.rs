@@ -129,7 +129,7 @@ pub enum Trap {
     /// The BSP called the slice back with an IPI (ADR-0362).
     Recalled,
     /// A fault at CPL3.
-    Fault { vector: u8, error: u64, rip: u64 },
+    Fault(crate::user_trap::Fault),
     /// The order was taken back before the program ran, or the AP could
     /// not time a slice: nothing ran.
     Refused,
@@ -159,13 +159,15 @@ struct Mailbox {
     slices: AtomicU64,
     lapic_id: AtomicU32,
     root: AtomicU64,
+    /// The program's GS base (ADR-0514).
+    gs: AtomicU64,
     /// The CR3 the AP read after loading the ordered root, then after
     /// loading the boot root again.
     cr3: AtomicU64,
     kind: AtomicU8,
     fault_vector: AtomicU8,
     fault_error: AtomicU64,
-    fault_rip: AtomicU64,
+    fault_address: AtomicU64,
     /// The program's registers: the BSP's while idle or done, the AP's in
     /// between.
     frame: UnsafeCell<MaybeUninit<UserSyscallFrame>>,
@@ -210,11 +212,12 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         slices: AtomicU64::new(0),
         lapic_id: AtomicU32::new(u32::MAX),
         root: AtomicU64::new(0),
+        gs: AtomicU64::new(0),
         cr3: AtomicU64::new(0),
         kind: AtomicU8::new(0),
         fault_vector: AtomicU8::new(0),
         fault_error: AtomicU64::new(0),
-        fault_rip: AtomicU64::new(0),
+        fault_address: AtomicU64::new(0),
         frame: UnsafeCell::new(MaybeUninit::zeroed()),
         resume: UnsafeCell::new(0),
         per_tick: UnsafeCell::new(0),
@@ -505,6 +508,8 @@ fn slice(mailbox: &Mailbox) {
     let frame = unsafe { (*mailbox.frame.get()).assume_init() };
     // SAFETY: as the frame: the BSP wrote it before ORDERED.
     crate::fpu_state::restore(unsafe { &*mailbox.fpu.get() });
+    let gs = mailbox.gs.load(Ordering::Relaxed);
+    crate::user_app::set_gs(0, gs);
     mailbox.busy.store(true, Ordering::Relaxed);
     write(INITIAL_COUNT, 0);
     write(LVT_TIMER, u32::from(TIMER_VECTOR));
@@ -512,6 +517,7 @@ fn slice(mailbox: &Mailbox) {
     // SAFETY: the frame passed the BSP's checks; every way back loads the
     // boot root and resumes here through wolfos_app_resume.
     unsafe { crate::user_app::enter(&frame, mailbox.resume.get()) };
+    crate::user_app::set_gs(gs, 0);
     // The kernel is soft-float: the registers are still the program's.
     // SAFETY: the AP owns the area until it says done.
     crate::fpu_state::save(unsafe { &mut *mailbox.fpu.get() });
@@ -656,16 +662,18 @@ const ENTRY_TIMER: u64 = 1;
 const ENTRY_RECALL: u64 = 2;
 
 /// An exception on an AP: a fault at CPL3 in a desktop program ends its
-/// slice; anything else returns and the caller halts as before.
-pub fn user_fault(cs: u64, rip: u64, vector: u8, error: u64) {
+/// slice; anything else returns and the caller halts.
+pub fn user_fault(frame: &UserSyscallFrame, fault: crate::user_trap::Fault) {
     let Some(slot) = this_slot() else { return };
     let mailbox = &MAILBOXES[slot];
-    if cs & 3 != 3 || !mailbox.busy.load(Ordering::Relaxed) {
+    if frame.hardware.cs & 3 != 3 || !mailbox.busy.load(Ordering::Relaxed) {
         return;
     }
-    mailbox.fault_vector.store(vector, Ordering::Relaxed);
-    mailbox.fault_error.store(error, Ordering::Relaxed);
-    mailbox.fault_rip.store(rip, Ordering::Relaxed);
+    mailbox.fault_vector.store(fault.vector, Ordering::Relaxed);
+    mailbox.fault_error.store(fault.error, Ordering::Relaxed);
+    mailbox.fault_address.store(fault.address, Ordering::Relaxed);
+    // SAFETY: the AP owns the frame until it says done.
+    unsafe { (*mailbox.frame.get()).write(*frame) };
     back(mailbox, KIND_FAULT)
 }
 
@@ -790,7 +798,7 @@ pub fn state(cpu: usize) -> u8 {
 
 /// Order a slice of the process with `root` and registers `frame` on `cpu`.
 /// The mailbox must be idle.
-pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area) -> bool {
+pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area, gs: u64) -> bool {
     let Some(m) = mailbox(cpu) else { return false };
     if m.state.load(Ordering::Acquire) != IDLE {
         return false;
@@ -801,6 +809,7 @@ pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_s
         *m.fpu.get() = *fpu;
     }
     m.root.store(root, Ordering::Relaxed);
+    m.gs.store(gs, Ordering::Relaxed);
     m.kind.store(0, Ordering::Relaxed);
     publish(m, ORDERED);
     true
@@ -948,11 +957,11 @@ pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, Us
         KIND_SYSCALL => Trap::Syscall,
         KIND_TIMER => Trap::Timer,
         KIND_RECALLED => Trap::Recalled,
-        KIND_FAULT => Trap::Fault {
+        KIND_FAULT => Trap::Fault(crate::user_trap::Fault {
             vector: m.fault_vector.load(Ordering::Relaxed),
             error: m.fault_error.load(Ordering::Relaxed),
-            rip: m.fault_rip.load(Ordering::Relaxed),
-        },
+            address: m.fault_address.load(Ordering::Relaxed),
+        }),
         _ => Trap::Refused,
     };
     m.state.store(IDLE, Ordering::Release);

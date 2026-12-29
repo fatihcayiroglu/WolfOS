@@ -154,3 +154,5 @@ pub mod net_policy;
 pub mod net_service;
 // Programs that start programs.
 pub mod process_calls;
+// A program that handles its own faults (ADR-0514).
+pub mod program_trap;
