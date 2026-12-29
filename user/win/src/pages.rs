@@ -144,7 +144,11 @@ fn read_tab(from: *const u8, tab: &mut Tab, wide: bool) {
 extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
     match what {
         wm::NCCREATE => {
-            window::with(window, |v| v.state = Some(Box::new(Tabs { chosen: -1, padding: (6, 3), ..Tabs::default() })));
+            window::with(window, |v| {
+                // The pages lie above it, beside it as windows.
+                v.style |= ws::CLIPSIBLINGS;
+                v.state = Some(Box::new(Tabs { chosen: -1, padding: (6, 3), ..Tabs::default() }));
+            });
         }
         wm::ERASEBKGND => return 1,
         wm::PAINT | wm::PRINTCLIENT => return painted(window, w, |dc, all| draw_tabs(window, dc, all)),

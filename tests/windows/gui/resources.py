@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 import sys
 
-CURSOR, BITMAP, ICON, MENU, DIALOG, STRING, ACCELERATOR, GROUP_ICON = 1, 2, 3, 4, 5, 6, 9, 14
+CURSOR, BITMAP, ICON, MENU, DIALOG, STRING, ACCELERATOR, GROUP_ICON, VERSION = 1, 2, 3, 4, 5, 6, 9, 14, 16
 ENGLISH = 0x409
 
 
@@ -85,13 +85,28 @@ def icon() -> bytes:
     return head + pixels + mask
 
 
+def version() -> bytes:
+    """3.5.7.9 in numbers, and its name in English."""
+    def block(key: str, value: bytes, is_text: int, *inner: bytes) -> bytes:
+        head = aligned(bytes(6) + text(key))
+        body = aligned(head + value) if inner else head + value
+        for one in inner:
+            body = aligned(body) + one
+        count = len(value) // 2 if is_text else len(value)
+        return struct.pack("<HHH", len(body), count, is_text) + body[6:]
+
+    numbers = struct.pack("<13I", 0xFEEF04BD, 0x10000, 3 << 16 | 5, 7 << 16 | 9, 3 << 16 | 5, 7 << 16 | 9, 0x3F, 0, 0x40004, 1, 0, 0, 0)
+    names = block("StringFileInfo", b"", 1, block("040904b0", b"", 1, block("ProductName", text("WolfBridge"), 1)))
+    return block("VS_VERSION_INFO", numbers, 0, names, block("VarFileInfo", b"", 1, block("Translation", struct.pack("<HH", 0x409, 1200), 0)))
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} OUT", file=sys.stderr)
         return 2
     one = icon()
-    # Ctrl+S and F5.
-    keys = struct.pack("<HHHH", 1 | 8, ord("S"), 100, 0) + struct.pack("<HHHH", 1 | 0x80, 0x74, 105, 0)
+    # Ctrl+S, Ctrl+O and F5.
+    keys = struct.pack("<HHHH", 1 | 8, ord("S"), 100, 0) + struct.pack("<HHHH", 1 | 8, ord("O"), 106, 0) + struct.pack("<HHHH", 1 | 0x80, 0x74, 105, 0)
     parts = [
         entry(BITMAP, 10, bitmap()),
         entry(ICON, 1, one),
@@ -100,6 +115,7 @@ def main() -> int:
         entry(DIALOG, 13, dialog()),
         entry(STRING, 2, strings()),
         entry(ACCELERATOR, 14, keys),
+        entry(VERSION, 1, version()),
     ]
     empty = struct.pack("<IIHHHHIHHII", 0, 32, 0xFFFF, 0, 0xFFFF, 0, 0, 0, 0, 0, 0)
     Path(sys.argv[1]).write_bytes(empty + b"".join(parts))

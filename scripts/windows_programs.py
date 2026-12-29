@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Put the Windows programs WolfBridge is tested with into a folder (ADR-0515).
 
-`check.exe` and its libraries are built here, from tests/windows/check, by
-Rust and its own linker: nothing of Windows is needed. Ninja and YASM are the
-files their projects published, taken only if every byte is as it was when
+`check.exe`, its libraries and `gui.exe` are built here, from tests/windows,
+by Rust and its own linker: nothing of Windows is needed. Ninja, YASM
+and Notepad2 are the files their projects published, taken only if every byte is as it was when
 they were first looked at. They only ever run inside WolfOS.
 """
 from __future__ import annotations
@@ -24,6 +24,8 @@ PUBLISHED = [
      "f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a", "ninja.exe"),
     ("yasm.exe", "https://github.com/yasm/yasm/releases/download/v1.3.0/yasm-1.3.0-win64.exe",
      "d160b1d97266f3f28a71b4420a0ad2cd088a7977c2dd3b25af155652d8d8d91f", None),
+    ("notepad2.exe", "https://github.com/XhmikosR/notepad2-mod/releases/download/4.2.25.998/Notepad2-mod.4.2.25.998_x64.zip",
+     "c893ce4ac5f38ae9500d92f3ff4060542da2eae93a7d602b4bb5c4bec7562516", "Notepad2.exe"),
 ]
 
 
@@ -52,7 +54,7 @@ def build(out: Path) -> None:
     linker = Path(sysroot.strip()) / "lib/rustlib" / host / "bin/rust-lld"
     source = ROOT / "tests/windows/check"
 
-    def compile_(name: str, *words: str) -> None:
+    def compile_(name: str, *words: str, source: Path = source) -> None:
         subprocess.run([
             "rustc", "--edition=2024", "-D", "warnings", "-O", "-C", "panic=abort", "-C", "strip=symbols", "--target", TARGET,
             "-C", f"linker={linker}", "-C", "linker-flavor=lld-link", "-C", "link-arg=/nodefaultlib",
@@ -63,6 +65,11 @@ def build(out: Path) -> None:
     # The same library by another name, for loading it later.
     shutil.copyfile(out / "part.dll", out / "more.dll")
     compile_("check.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console")
+    windows = ROOT / "tests/windows/gui"
+    resources = out / "gui.res"
+    subprocess.run([sys.executable, str(windows / "resources.py"), str(resources)], check=True)
+    compile_("gui.exe", "--crate-type=bin", "-C", "link-arg=/entry:WinMainCRTStartup", "-C", "link-arg=/subsystem:windows",
+             "-C", f"link-arg={resources}", source=windows)
 
 
 def main() -> int:

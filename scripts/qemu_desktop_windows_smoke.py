@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Windows programs run on the desktop (WolfBridge, ADR-0515).
+"""Windows programs run on the desktop (WolfBridge, ADR-0515 and ADR-0518).
 
 `check.exe` asks for what Windows programs rely on. Then Ninja, as it was
 published for Windows, builds tests/windows/hello with YASM, as that was: four
 programs it starts and listens to. What comes out runs, and a second Ninja
-finds nothing to do. On one processor and on two.
+finds nothing to do. `gui.exe` checks windows, drawing, controls and settings,
+and then says what a person does with its window by keys and mouse. In
+Notepad2, as it was published, a program is written, saved, opened again and
+shown in its colours. On one processor and on two.
 """
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "ninja.exe", "yasm.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
@@ -28,7 +31,13 @@ RUNS = [
     ("win hello", 36, []),
     ("win ninja", 0, []),
     ("win nobody", 1, []),
+    ("win gui", 0, []),
+    ("win notepad2", 0, []),
+    ("win notepad2 wolf.c", 0, []),
 ]
+# What gui.exe says by itself, and then of what is done in its window.
+GROUPS = ["drawing", "windows", "menus", "controls", "dialogs", "system", "common", "failed=0", "ready"]
+WRITTEN = "int wolf = 7;"
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=win pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=1$", re.M)
 
 
@@ -51,6 +60,163 @@ def check(text: str, runs: list[tuple[str, int, list[int]]]) -> str | None:
     return None
 
 
+KEYS = {" ": "spc", ";": "semicolon", "=": "equal", ".": "dot"}
+
+
+class Person:
+    """Who types and moves the mouse, and looks at the screen."""
+
+    def __init__(self, desktop: Desktop, folder: Path):
+        self.desktop, self.folder, self.at = desktop, folder, None
+
+    def press(self, *held: str) -> None:
+        keys = [{"type": "qcode", "data": key} for key in held]
+        self.desktop.qmp.execute("send-key", keys=keys, **{"hold-time": 40})
+        time.sleep(0.12)
+
+    def write(self, words: str) -> None:
+        for one in words:
+            self.press(*(["shift"] if one.isupper() else []), KEYS.get(one, one.lower()))
+
+    def send(self, *events: tuple[str, dict]) -> None:
+        self.desktop.qmp.execute("input-send-event", events=[{"type": kind, "data": data} for kind, data in events])
+        time.sleep(0.04)
+
+    def move(self, x: int, y: int) -> None:
+        if self.at is None:
+            # The corner is where it surely gets.
+            for _ in range(16):
+                self.send(("rel", {"axis": "x", "value": -100}), ("rel", {"axis": "y", "value": -100}))
+            self.at = (0, 0)
+        while self.at != (x, y):
+            step = [max(-100, min(100, to - at)) for to, at in zip((x, y), self.at)]
+            self.send(("rel", {"axis": "x", "value": step[0]}), ("rel", {"axis": "y", "value": step[1]}))
+            self.at = (self.at[0] + step[0], self.at[1] + step[1])
+
+    def click(self, x: int, y: int, button: str = "left") -> None:
+        self.move(x, y)
+        for down in (True, False):
+            self.send(("btn", {"down": down, "button": button}))
+            time.sleep(0.1)
+
+    def look(self) -> tuple[int, bytes]:
+        """The screen: how wide it is, and its pixels, three bytes each."""
+        shot = self.folder / "screen.ppm"
+        self.desktop.qmp.execute("screendump", filename=str(shot))
+        kind, size, most, pixels = shot.read_bytes().split(b"\n", 3)
+        if (kind, most) != (b"P6", b"255"):
+            raise ValueError("not a picture of the screen")
+        return int(size.split()[0]), pixels
+
+
+def colour(screen: tuple[int, bytes], x: int, y: int) -> str:
+    at = (y * screen[0] + x) * 3
+    return screen[1][at : at + 3].hex()
+
+
+def count(screen: tuple[int, bytes], place: tuple[int, int, int, int], wanted: str) -> int:
+    """How many pixels of `place` (left, top, right, bottom) are `wanted`."""
+    left, top, right, bottom = place
+    return sum(colour(screen, x, y) == wanted for y in range(top, bottom) for x in range(left, right))
+
+
+def until(what: str, look, seconds: float = 20) -> None:
+    """What is seen comes a little after what was done."""
+    end = time.monotonic() + seconds
+    while not look():
+        if time.monotonic() > end:
+            raise ValueError(f"not seen: {what}")
+        time.sleep(0.3)
+
+
+def use_gui(person: Person) -> str:
+    """Use the window of gui.exe: what it has to have said."""
+    desktop, said = person.desktop, ""
+
+    def says(line: str, begun: int) -> None:
+        nonlocal said
+        said += f"GUI {line}\n"
+        desktop.wait(f"path=data/win/gui.txt bytes={len(said)}\r\n", begun)
+
+    for group in GROUPS:
+        says(group, 0)
+    # Its picture, the paper round it, and letters.
+    until("its picture", lambda: colour(person.look(), 129, 216) == "f0a030")
+    screen = person.look()
+    if colour(screen, 81, 168) != "ffffff" or not 100 < count(screen, (198, 167, 360, 197), "000000") < 2000:
+        raise ValueError("gui.exe's window does not look as it should")
+    begun = len(desktop.output)
+    person.write("wolf")
+    person.press("ctrl", "s")
+    says("command=100 by=1 text=wolf", begun)
+    begun = len(desktop.output)
+    person.press("alt", "f")
+    person.press("s")
+    says("command=100 by=0 text=wolf", begun)
+    begun = len(desktop.output)
+    person.click(280, 235)
+    says("clicked", begun)
+    begun = len(desktop.output)
+    person.click(280, 235, "right")
+    time.sleep(0.5)
+    person.press("s")
+    says("menu=100", begun)
+    # Its dialog, by the mouse and then by keys.
+    begun = len(desktop.output)
+    person.click(323, 138)
+    desktop.wait("title=Asking", begun)
+    time.sleep(0.5)
+    person.write("Ada")
+    person.press("alt", "l")
+    person.press("alt", "g")
+    person.press("tab")
+    person.press("down")
+    person.press("ret")
+    says("asked: name=Ada loud=1 green=1 list=0", begun)
+    says("dialog=41", begun)
+    begun = len(desktop.output)
+    person.press("f5")
+    desktop.wait("title=About", begun)
+    time.sleep(0.5)
+    person.press("n")
+    says("box=7", begun)
+    begun = len(desktop.output)
+    person.press("ctrl", "o")
+    desktop.wait("title=Choose one", begun)
+    time.sleep(0.5)
+    person.write("gui.exe")
+    person.press("ret")
+    says("file=1 C:\\gui.exe name at 3", begun)
+    person.press("alt", "f4")
+    return said
+
+
+def write_with_notepad2(person: Person) -> None:
+    desktop = person.desktop
+    begun = len(desktop.output)
+    time.sleep(1)
+    person.write(WRITTEN)
+    person.press("ctrl", "s")
+    desktop.wait("title=Save As", begun)
+    time.sleep(0.5)
+    person.write("wolf.c")
+    person.press("ret")
+    desktop.wait(f"path=data/win/wolf.c bytes={len(WRITTEN)}\r\n", begun)
+    time.sleep(1)
+    person.press("alt", "f4")
+
+
+def read_with_notepad2(person: Person) -> None:
+    # A word of the language and a number, in the colours of its scheme.
+    text = (68, 115, 360, 165)
+    until("the word in its colour", lambda: count(person.look(), text, "0a246a") > 10)
+    until("the number in its colour", lambda: count(person.look(), text, "ff0000") > 5)
+    person.press("alt", "f4")
+
+
+ACTIONS = {"win gui": use_gui, "win notepad2": write_with_notepad2, "win notepad2 wolf.c": read_with_notepad2}
+
+
 def run(iso: Path, programs: Path, cpus: int) -> str:
     sources = sorted((ROOT / "tests/windows/hello").iterdir())
     with tempfile.TemporaryDirectory(prefix="wolfos-windows-") as tmp:
@@ -67,11 +233,17 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), "-smp", str(cpus)])
         try:
             desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
-            pid = 1
+            pid, person, said = 1, Person(desktop, Path(tmp)), ""
             for words, _, started in RUNS:
                 desktop.deadline = time.monotonic() + 60
                 begun = len(desktop.output)
-                desktop.enter(f"run {words}", f"WOLFOS_APP_EXIT name=win pid={pid} ")
+                if use := ACTIONS.get(words):
+                    desktop.deadline += 60
+                    desktop.enter(f"run {words}", f"WOLFOS_APP_WINDOW pid={pid} ")
+                    said = use(person) or said
+                    desktop.wait(f"WOLFOS_APP_EXIT name=win pid={pid} ", begun)
+                else:
+                    desktop.enter(f"run {words}", f"WOLFOS_APP_EXIT name=win pid={pid} ")
                 desktop.wait("pmm_no_leak", begun)
                 pid += 1 + len(started)
             desktop.deadline = time.monotonic() + 30
@@ -82,13 +254,18 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
             raise
         finally:
             desktop.stop()
-        built = volume.get("data/win/hello.exe")
+        built, wrote = volume.get("data/win/hello.exe"), volume.get("data/win/wolf.c")
+        heard = volume.get("data/win/gui.txt").decode()
     if problem := check(text, RUNS):
         print(text[-6000:], file=sys.stderr)
         raise ValueError(f"{cpus} processors: {problem}")
     if len(built) != 0x800 or built[:2] != b"MZ" or b"Built inside WolfOS by Ninja and YASM\r\n" not in built:
         raise ValueError(f"{cpus} processors: hello.exe is not what its sources say")
-    return f"PASS: {cpus} processors: Windows programs run, and Ninja built one with YASM that runs too"
+    if heard != said:
+        raise ValueError(f"{cpus} processors: gui.exe said {heard!r}, not {said!r}")
+    if wrote != WRITTEN.encode():
+        raise ValueError(f"{cpus} processors: Notepad2 wrote {wrote!r}")
+    return f"PASS: {cpus} processors: Windows programs run, Ninja built one with YASM, and windows are used by keys and mouse"
 
 
 def main() -> int:

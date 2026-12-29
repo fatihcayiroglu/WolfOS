@@ -2,7 +2,7 @@
 //! gives them. What is not here is not there: a program that calls it is ended
 //! with its name (`load::place_file`).
 
-use crate::{ask, common, control, crt, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, stdio, sync, text, time, user, version, window};
+use crate::{ask, common, control, crt, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, stdio, stream, sync, text, time, user, version, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
@@ -1748,7 +1748,7 @@ static ASK: Table<10> = Table([
     ("PageSetupDlgW", ask::page as *const ()),
     ("PrintDlgW", ask::print as *const ()),
 ]);
-static OLE: Table<19> = Table([
+static OLE: Table<21> = Table([
     ("CLSIDFromProgID", ole::class_of_name as *const ()),
     ("CLSIDFromString", ole::guid_from_text as *const ()),
     ("CoCreateGuid", ole::new_guid as *const ()),
@@ -1759,7 +1759,9 @@ static OLE: Table<19> = Table([
     ("CoTaskMemFree", ole::give_back as *const ()),
     ("CoTaskMemRealloc", ole::resize as *const ()),
     ("CoUninitialize", ole::end as *const ()),
+    ("CreateStreamOnHGlobal", stream::create as *const ()),
     ("DoDragDrop", ole::drag as *const ()),
+    ("GetHGlobalFromStream", stream::handle_of as *const ()),
     ("IIDFromString", ole::guid_from_text as *const ()),
     ("OleInitialize", ole::begin as *const ()),
     ("OleUninitialize", ole::end as *const ()),
