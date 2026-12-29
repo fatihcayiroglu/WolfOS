@@ -140,6 +140,8 @@ pub struct Setup {
     /// The kind of machine the user says it is, or what the firmware says
     /// (ADR-0469).
     pub device: Option<Profile>,
+    /// Each screen shows a desktop of its own (ADR-0497).
+    pub apart: bool,
 }
 
 /// The sizes text windows offer: `AUTO`, and those whose cells are whole units.
@@ -164,7 +166,7 @@ impl Default for Setup {
 }
 
 impl Setup {
-    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, ease: Ease::PLAIN, device: None };
+    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, ease: Ease::PLAIN, device: None, apart: false };
 
     /// The primary among the screens that are on, and where each one that
     /// shows desktop of its own is, given how large a canvas each shows.
@@ -229,7 +231,7 @@ impl Setup {
             out(&number(self.letters));
             out(b"\n");
         }
-        for (on, line) in [(self.ease.light, &b"theme=light\n"[..]), (self.ease.contrast, b"contrast=1\n"), (self.ease.sticky, b"sticky=1\n"), (self.ease.reader, b"reader=1\n"), (self.ease.keys, b"mousekeys=1\n")] {
+        for (on, line) in [(self.ease.light, &b"theme=light\n"[..]), (self.ease.contrast, b"contrast=1\n"), (self.ease.sticky, b"sticky=1\n"), (self.ease.reader, b"reader=1\n"), (self.ease.keys, b"mousekeys=1\n"), (self.apart, b"apart=1\n")] {
             if on {
                 out(line);
             }
@@ -293,6 +295,7 @@ impl Setup {
             b"contrast" => switch(value).map(|on| self.ease.contrast = on),
             b"sticky" => switch(value).map(|on| self.ease.sticky = on),
             b"reader" => switch(value).map(|on| self.ease.reader = on),
+            b"apart" => switch(value).map(|on| self.apart = on),
             b"mousekeys" => switch(value).map(|on| self.ease.keys = on),
             b"magnify" => number().filter(|v| ZOOMS.contains(v)).map(|v| self.ease.zoom = v),
             b"pointer" => number().filter(|v| POINTERS.contains(v)).map(|v| self.ease.pointer = v),

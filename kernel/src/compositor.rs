@@ -913,6 +913,12 @@ impl<'a, const N: usize> Compositor<'a, N> {
         Ok(())
     }
 
+    /// No window has the keyboard.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn unfocus(&mut self) {
+        self.focus = None;
+    }
+
     /// The top window whose pixel at screen point `(x, y)` is not fully
     /// transparent. Fully transparent pixels let the pointer through to
     /// what is under them.
