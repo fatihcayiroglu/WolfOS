@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use wolfos_model::idle_nap::Rate;
 
 use crate::ap_desktop::boot_timer;
-use crate::{hpet_clock, legacy_pit, user_app};
+use crate::{legacy_pit, user_app};
 
 const MASTER_COMMAND: u16 = 0x20;
 const MASTER_DATA: u16 = 0x21;
@@ -88,7 +88,7 @@ pub fn nap(until: u64) -> bool {
     if rate.is_none() {
         *rate = Some(measure());
         // SAFETY: boot CPU only.
-        unsafe { FIRST = (user_app::ticks(), hpet_clock::now_ms().unwrap_or(0)) };
+        unsafe { FIRST = (user_app::ticks(), hpet_ms().unwrap_or(0)) };
     }
     let Some(Ok(rate)) = rate else { return false };
     let first = legacy_pit::count();
@@ -139,6 +139,14 @@ pub fn report() {
     crate::serial::write_fmt(format_args!(
         "WOLFOS_IDLE_CLOCK naps={} slept_past={} ticks={} ms={}\n",
         NAPS.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed),
-        if ms == 0 { 0 } else { user_app::ticks() - tick }, since(hpet_clock::now_ms()),
+        if ms == 0 { 0 } else { user_app::ticks() - tick }, since(hpet_ms()),
     ));
+}
+
+/// Milliseconds by the HPET, which only the desktops with a network look for.
+fn hpet_ms() -> Option<u64> {
+    #[cfg(net_stack)]
+    return crate::hpet_clock::now_ms();
+    #[cfg(not(net_stack))]
+    None
 }
