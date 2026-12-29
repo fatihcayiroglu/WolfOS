@@ -297,7 +297,7 @@ fn place_file(path: &str, name: String) -> Result<u64, Problem> {
             Wanted::Name(name) => Ok(String::from(name)),
             Wanted::Number(number) => Err(number),
         };
-        imports.push((String::from(import.library), what, import.slot));
+        imports.push((String::from(import.library), what, import.slot, import.late));
         Ok(())
     })
     .map_err(|why| undo(wrong(why)))?;
@@ -351,12 +351,16 @@ fn place_file(path: &str, name: String) -> Result<u64, Problem> {
 }
 
 /// Fill in where each import is.
-fn bind(imports: &[(String, Result<String, u16>, usize)], memory: &mut [u8], folder: Option<&str>) -> Result<(), Problem> {
+fn bind(imports: &[(String, Result<String, u16>, usize, bool)], memory: &mut [u8], folder: Option<&str>) -> Result<(), Problem> {
     let mut last: Option<(&str, u64)> = None;
-    for (library, what, slot) in imports {
+    for (library, what, slot, late) in imports {
         let from = match last {
             Some((name, handle)) if name == library => handle,
-            _ => load(library, folder)?,
+            _ => match load(library, folder) {
+                Ok(handle) => handle,
+                Err(_) if *late => continue,
+                Err(why) => return Err(why),
+            },
         };
         last = Some((library, from));
         let wanted = match what {
@@ -365,6 +369,7 @@ fn bind(imports: &[(String, Result<String, u16>, usize)], memory: &mut [u8], fol
         };
         let at = match find(from, wanted) {
             Some(at) => at,
+            None if *late => continue,
             // Whoever calls it is told that it is not there, and stops.
             None => missing(match what {
                 Ok(name) => alloc::format!("{library}: {name}"),

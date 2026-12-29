@@ -302,3 +302,45 @@ pub extern "win64" fn status(to: *mut u64) -> u32 {
     }
     1
 }
+
+// Another process' memory is its own; a program may only ask for its own.
+
+/// How many bytes from `at` are there, up to `count`.
+fn there(at: u64, count: u64, to_write: bool) -> u64 {
+    let mut done = 0;
+    while done < count {
+        let mut about = [0u64; 6];
+        if virtual_query(at.wrapping_add(done), &raw mut about, 48) == 0 || about[4] as u32 != COMMIT {
+            break;
+        }
+        // Not PAGE_NOACCESS and PAGE_GUARD; to write READWRITE and its like
+        let protect = (about[4] >> 32) as u32;
+        if protect & 0x101 != 0 || to_write && protect & 0xcc == 0 {
+            break;
+        }
+        done = (about[0] + about[3]).saturating_sub(at);
+    }
+    done.min(count)
+}
+fn copied(process: u64, from: u64, to: u64, count: u64, asked: u64, to_write: bool, done: *mut u64) -> u32 {
+    crate::raw::maybe(done, 0);
+    if process != u64::MAX {
+        set_error(crate::files::error::ACCESS_DENIED);
+        return 0;
+    }
+    // ERROR_PARTIAL_COPY
+    if there(asked, count, to_write) < count {
+        set_error(299);
+        return 0;
+    }
+    // SAFETY: the program's: one end is there, the other it gave as its own.
+    unsafe { core::ptr::copy(from as *const u8, to as *mut u8, count as usize) };
+    crate::raw::maybe(done, count);
+    1
+}
+pub extern "win64" fn read_process(process: u64, from: u64, to: u64, count: u64, done: *mut u64) -> u32 {
+    copied(process, from, to, count, from, false, done)
+}
+pub extern "win64" fn write_process(process: u64, to: u64, from: u64, count: u64, done: *mut u64) -> u32 {
+    copied(process, from, to, count, to, true, done)
+}

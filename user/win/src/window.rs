@@ -2822,3 +2822,25 @@ pub fn describe() {
         }
     }
 }
+/// Until the program's function answers 0.
+pub extern "win64" fn each_prop_w(window: u64, call: u64, with_: i64) -> i32 {
+    let Some(props) = asked(window, |w| w.props.clone()).filter(|_| call != 0) else { return -1 };
+    // SAFETY: the program said that this is a function of this kind.
+    let call: extern "win64" fn(u64, u64, u64, i64) -> i32 = unsafe { core::mem::transmute(call) };
+    let mut last = -1;
+    for (name, value) in props {
+        let text: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let at = name.strip_prefix('#').and_then(|n| n.parse::<u16>().ok()).map_or(text.as_ptr() as u64, u64::from);
+        last = call(window, at, value, with_);
+        if last == 0 {
+            break;
+        }
+    }
+    last
+}
+/// Windows whose pixels say how much of what is behind shows: WolfOS' windows
+/// are whole.
+pub extern "win64" fn update_layered() -> u32 {
+    crate::thread::set_error(crate::files::error::NOT_SUPPORTED);
+    0
+}

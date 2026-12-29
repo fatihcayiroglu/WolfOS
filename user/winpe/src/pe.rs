@@ -254,13 +254,15 @@ pub struct Import<'a> {
     pub what: Wanted<'a>,
     /// Where in the image its address goes.
     pub slot: usize,
+    /// To be bound when it is first called. Until then its slot leads to the
+    /// program's own code for that, which also says what is not there.
+    pub late: bool,
 }
 
-/// Every import of an image laid out in `memory`, those to be bound late too:
-/// there is nothing to gain by being late here.
+/// Every import of an image laid out in `memory`, those to be bound late too.
 pub fn each_import<'a>(image: &Image, memory: &'a [u8], mut each: impl FnMut(Import<'a>) -> Result<(), Error>) -> Result<(), Error> {
     let wrong = Error::Damaged("its imports");
-    let mut table = |library: usize, names: usize, slots: usize| -> Result<(), Error> {
+    let mut table = |library: usize, names: usize, slots: usize, late: bool| -> Result<(), Error> {
         let library = text(memory, library).ok_or(wrong)?;
         let names = if names == 0 { slots } else { names };
         for n in 0.. {
@@ -277,7 +279,7 @@ pub fn each_import<'a>(image: &Image, memory: &'a [u8], mut each: impl FnMut(Imp
             if slot + 8 > memory.len() {
                 return Err(wrong);
             }
-            each(Import { library, what, slot })?;
+            each(Import { library, what, slot, late })?;
         }
         Ok(())
     };
@@ -288,7 +290,7 @@ pub fn each_import<'a>(image: &Image, memory: &'a [u8], mut each: impl FnMut(Imp
             if library == 0 || slots == 0 {
                 break;
             }
-            table(library, names, slots)?;
+            table(library, names, slots, false)?;
         }
     }
     if let Some((at, length)) = image.directory(DELAYED) {
@@ -301,7 +303,7 @@ pub fn each_import<'a>(image: &Image, memory: &'a [u8], mut each: impl FnMut(Imp
             if what & 1 == 0 {
                 return Err(wrong);
             }
-            table(library, names, slots)?;
+            table(library, names, slots, true)?;
         }
     }
     Ok(())
@@ -569,8 +571,8 @@ pub(crate) mod tests {
         let mut found = Vec::new();
         each_import(&image, &memory, |import| Ok(found.push(import))).unwrap();
         assert_eq!(found, [
-            Import { library: "a.dll", what: Wanted::Name("Open"), slot: 0x3080 },
-            Import { library: "a.dll", what: Wanted::Number(17), slot: 0x3088 },
+            Import { library: "a.dll", what: Wanted::Name("Open"), slot: 0x3080, late: false },
+            Import { library: "a.dll", what: Wanted::Number(17), slot: 0x3088, late: false },
         ]);
         let get = |wanted| export(&image, &memory, wanted);
         assert_eq!(get(Wanted::Name("Alpha")), Some(Export::At(0x1010)));

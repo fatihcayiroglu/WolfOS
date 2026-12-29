@@ -71,6 +71,8 @@ struct Button {
     state: u32,
     font: u64,
     picture: u64,
+    /// BUTTON_IMAGELIST: a picture for each state or one, its edges, where.
+    images: Option<(u64, Place, u32)>,
 }
 fn kind(window: u64) -> u32 {
     window::style(window) & 0xf
@@ -221,7 +223,21 @@ fn draw_button(window: u64, dc: u64) {
     }
     gdi::set_back_mode(dc, 1);
     gdi::set_text_colour(dc, gdi::SYSTEM[if gray { 17 } else { 18 }]);
-    if picture != 0 && style & 0xc0 != 0 {
+    let images = state::<Button, _>(window, |b| b.images).flatten();
+    if let Some((list, edges, align)) = images {
+        let (mut wide, mut high) = (0, 0);
+        crate::common::list_size(list, &mut wide, &mut high);
+        // PBS_*: usual, hot, pressed, not usable, default
+        let state = if gray { 3 } else if down { 2 } else if kind == 1 { 4 } else { 0 };
+        let n = if crate::common::list_count(list) > 1 { state } else { 0 };
+        let inner = Place::new(all.left + edges.left + 3, all.top + edges.top + 3, all.right - edges.right - 3, all.bottom - edges.bottom - 3);
+        let (x, y) = ((inner.left + inner.right - wide) / 2, (inner.top + inner.bottom - high) / 2);
+        let at = match align { 0 => (inner.left, y), 1 => (inner.right - wide, y), 2 => (x, inner.top), 3 => (x, inner.bottom - high), _ => (x, y) };
+        crate::common::draw_from(list, n, dc, at, crate::common::Look::Plain);
+    }
+    if images.is_some() && text.is_empty() {
+        // The picture says it all.
+    } else if picture != 0 && style & 0xc0 != 0 {
         draw_picture(dc, all, picture, style & 0x40 != 0);
     } else {
         let format = if style & 0x2000 != 0 { 0x10 } else { 0x20 } | match style & 0x300 { 0x100 => 0, 0x200 => 2, _ => 1 };
@@ -400,6 +416,21 @@ pub extern "win64" fn button(window: u64, what: u32, w: u64, l: i64) -> i64 {
             press(window, false);
             clicked(window);
             return 0;
+        }
+        // BCM_SETIMAGELIST, BCM_GETIMAGELIST
+        0x1602 => {
+            let list = crate::raw::get(l as *const u64);
+            let (edges, align) = (crate::raw::get((l as *const Place).wrapping_byte_add(8)), crate::raw::get((l as *const u32).wrapping_add(6)));
+            state::<Button, _>(window, |b| b.images = (list != 0 && list != u64::MAX).then_some((list, edges, align)));
+            window::invalidate(window, None, true);
+            return 1;
+        }
+        0x1603 => {
+            let Some((list, edges, align)) = state::<Button, _>(window, |b| b.images).flatten() else { return 0 };
+            crate::raw::put(l as *mut u64, list);
+            crate::raw::put((l as *mut Place).wrapping_byte_add(8), edges);
+            crate::raw::put((l as *mut u32).wrapping_add(6), align);
+            return 1;
         }
         0xf6 => return state::<Button, _>(window, |b| b.picture).unwrap_or(0) as i64,
         0xf7 => {

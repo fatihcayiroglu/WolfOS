@@ -2,7 +2,7 @@
 //! gives them. What is not here is not there: a program that calls it is ended
 //! with its name (`load::place_file`).
 
-use crate::{ask, common, control, crt, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, profile, registry, scroll, shell, shlwapi, sign, stdio, sync, text, time, user, window};
+use crate::{ask, common, control, crt, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, stdio, sync, text, time, user, version, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
@@ -19,7 +19,7 @@ pub struct Own {
     functions: fn() -> &'static [Function],
 }
 
-static ALL: [Own; 16] = [
+static ALL: [Own; 18] = [
     Own {
         name: "kernel32.dll",
         also: &["kernelbase.dll", "api-ms-win-core-", "ext-ms-win-core-"],
@@ -35,11 +35,13 @@ static ALL: [Own; 16] = [
     Own { name: "user32.dll", also: &["ext-ms-win-ntuser-"], numbers: &[], functions: || &USER.0 },
     Own { name: "msimg32.dll", also: &[], numbers: &[], functions: || &IMAGE.0 },
     Own { name: "shlwapi.dll", also: &["api-ms-win-core-shlwapi-"], numbers: &[], functions: || &SHLWAPI.0 },
-    Own { name: "comctl32.dll", also: &[], numbers: &[(8, "CreateMappedBitmap"), (17, "InitCommonControls")], functions: || &COMMON.0 },
+    Own { name: "comctl32.dll", also: &[], numbers: &[(8, "CreateMappedBitmap"), (17, "InitCommonControls"), (410, "SetWindowSubclass"), (411, "GetWindowSubclass"), (412, "RemoveWindowSubclass"), (413, "DefSubclassProc")], functions: || &COMMON.0 },
     Own { name: "shell32.dll", also: &[], numbers: &[], functions: || &SHELL.0 },
     Own { name: "comdlg32.dll", also: &[], numbers: &[], functions: || &ASK.0 },
     Own { name: "ole32.dll", also: &["api-ms-win-core-com-"], numbers: &[], functions: || &OLE.0 },
     Own { name: "oleaut32.dll", also: &[], numbers: &[(2, "SysAllocString"), (3, "SysReAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"), (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear"), (149, "SysStringByteLen")], functions: || &AUTOMATION.0 },
+    Own { name: "version.dll", also: &["api-ms-win-core-version-"], numbers: &[], functions: || &VERSION.0 },
+    Own { name: "uxtheme.dll", also: &[], numbers: &[], functions: || &THEME.0 },
     Own { name: "imm32.dll", also: &[], numbers: &[], functions: || &INPUT.0 },
 ];
 
@@ -79,7 +81,7 @@ impl Own {
 }
 
 // In the order of their bytes, for the search.
-static KERNEL: Table<365> = Table([
+static KERNEL: Table<368> = Table([
     ("AcquireSRWLockExclusive", sync::slim_take as *const ()),
     ("AcquireSRWLockShared", sync::slim_take_shared as *const ()),
     ("AddVectoredExceptionHandler", fault::add_vectored as *const ()),
@@ -115,6 +117,7 @@ static KERNEL: Table<365> = Table([
     ("CreatePipe", io::create_pipe as *const ()),
     ("CreateProcessA", kernel::create_process_a as *const ()),
     ("CreateProcessW", kernel::create_process_w as *const ()),
+    ("CreateRemoteThread", kernel::remote_thread as *const ()),
     ("CreateSemaphoreA", kernel::semaphore_a as *const ()),
     ("CreateSemaphoreExW", kernel::semaphore_ex_w as *const ()),
     ("CreateSemaphoreW", kernel::semaphore_w as *const ()),
@@ -342,6 +345,7 @@ static KERNEL: Table<365> = Table([
     ("RaiseException", fault::win_raise as *const ()),
     ("ReadConsoleW", kernel::not_supported as *const ()),
     ("ReadFile", io::read as *const ()),
+    ("ReadProcessMemory", memory::read_process as *const ()),
     ("ReleaseMutex", sync::release_mutex as *const ()),
     ("ReleaseSRWLockExclusive", sync::slim_give as *const ()),
     ("ReleaseSRWLockShared", sync::slim_give_shared as *const ()),
@@ -432,6 +436,7 @@ static KERNEL: Table<365> = Table([
     ("WritePrivateProfileSectionW", profile::set_section_w as *const ()),
     ("WritePrivateProfileStringA", profile::set_a as *const ()),
     ("WritePrivateProfileStringW", profile::set_w as *const ()),
+    ("WriteProcessMemory", memory::write_process as *const ()),
     ("__C_specific_handler", fault::c_handler as *const ()),
     ("lstrcatA", kernel::append_a as *const ()),
     ("lstrcatW", kernel::append_w as *const ()),
@@ -483,10 +488,12 @@ static NATIVE: Table<35> = Table([
     ("RtlWakeAddressSingle", sync::wake_one as *const ()),
     ("__C_specific_handler", fault::c_handler as *const ()),
 ]);
-static ADVAPI: Table<34> = Table([
+static ADVAPI: Table<36> = Table([
+    ("AdjustTokenPrivileges", registry::adjust as *const ()),
     ("GetTokenInformation", registry::token_information as *const ()),
     ("GetUserNameW", kernel::user_name_w as *const ()),
     ("IsTextUnicode", registry::is_unicode as *const ()),
+    ("LookupPrivilegeValueW", registry::privilege_w as *const ()),
     ("OpenProcessToken", registry::open_token as *const ()),
     ("RegCloseKey", registry::close as *const ()),
     ("RegCreateKeyA", registry::create_old_a as *const ()),
@@ -525,7 +532,7 @@ static BCRYPT: Table<1> = Table([
 static PRNG: Table<1> = Table([
     ("ProcessPrng", kernel::random_prng as *const ()),
 ]);
-static GDI: Table<167> = Table([
+static GDI: Table<168> = Table([
     ("AbortDoc", gdi::no_printer as *const ()),
     ("Arc", gdi::arc as *const ()),
     ("ArcTo", gdi::arc_to as *const ()),
@@ -612,6 +619,7 @@ static GDI: Table<167> = Table([
     ("GetRgnBox", gdi::region_box as *const ()),
     ("GetStockObject", gdi::stock_object as *const ()),
     ("GetStretchBltMode", gdi::get_stretch_mode as *const ()),
+    ("GetSystemPaletteEntries", gdi::system_palette as *const ()),
     ("GetTextAlign", gdi::get_text_align as *const ()),
     ("GetTextCharacterExtra", gdi::get_extra as *const ()),
     ("GetTextCharset", gdi::text_charset as *const ()),
@@ -694,7 +702,7 @@ static GDI: Table<167> = Table([
     ("TextOutW", gdi::text_out_w as *const ()),
     ("TranslateCharsetInfo", gdi::charset_info as *const ()),
 ]);
-static USER: Table<393> = Table([
+static USER: Table<396> = Table([
     ("AddClipboardFormatListener", user::add_listener as *const ()),
     ("AdjustWindowRect", window::adjust_rect as *const ()),
     ("AdjustWindowRectEx", window::adjust_rect_ex as *const ()),
@@ -737,6 +745,7 @@ static USER: Table<393> = Table([
     ("CreateAcceleratorTableA", menu::create_keys as *const ()),
     ("CreateAcceleratorTableW", menu::create_keys as *const ()),
     ("CreateCaret", window::create_caret as *const ()),
+    ("CreateCursor", sign::new_cursor as *const ()),
     ("CreateDialogIndirectParamA", dialog::create_indirect_a as *const ()),
     ("CreateDialogIndirectParamW", dialog::create_indirect_w as *const ()),
     ("CreateDialogParamA", dialog::create_a as *const ()),
@@ -790,6 +799,7 @@ static USER: Table<393> = Table([
     ("EnumDisplayMonitors", user::enum_monitors as *const ()),
     ("EnumDisplaySettingsA", user::display_mode_a as *const ()),
     ("EnumDisplaySettingsW", user::display_mode_w as *const ()),
+    ("EnumPropsExW", window::each_prop_w as *const ()),
     ("EnumThreadWindows", window::enum_thread_windows as *const ()),
     ("EnumWindows", window::enum_windows as *const ()),
     ("EqualRect", user::equal as *const ()),
@@ -1076,6 +1086,7 @@ static USER: Table<393> = Table([
     ("UnionRect", user::union as *const ()),
     ("UnregisterClassA", window::unregister_class_a as *const ()),
     ("UnregisterClassW", window::unregister_class_w as *const ()),
+    ("UpdateLayeredWindow", window::update_layered as *const ()),
     ("UpdateWindow", window::update_window as *const ()),
     ("ValidateRect", window::validate_rect as *const ()),
     ("ValidateRgn", window::validate_region as *const ()),
@@ -1665,11 +1676,14 @@ static SHLWAPI: Table<64> = Table([
     ("UrlEscapeW", shlwapi::escape_w as *const ()),
     ("UrlUnescapeW", shlwapi::unescape_w as *const ()),
 ]);
-static COMMON: Table<25> = Table([
+static COMMON: Table<30> = Table([
     ("CreateMappedBitmap", common::mapped_bitmap as *const ()),
     ("CreateStatusWindowA", common::status_create_a as *const ()),
     ("CreateStatusWindowW", common::status_create_w as *const ()),
     ("CreateToolbarEx", common::tools_create as *const ()),
+    ("CreateUpDownControl", pages::arrows_create as *const ()),
+    ("DefSubclassProc", pages::go_on as *const ()),
+    ("GetWindowSubclass", pages::get_before as *const ()),
     ("ImageList_Add", common::list_add as *const ()),
     ("ImageList_AddMasked", common::list_add_masked as *const ()),
     ("ImageList_Create", common::list_create as *const ()),
@@ -1691,6 +1705,8 @@ static COMMON: Table<25> = Table([
     ("ImageList_SetOverlayImage", common::list_overlay as *const ()),
     ("InitCommonControls", common::begin as *const ()),
     ("InitCommonControlsEx", common::begin_ex as *const ()),
+    ("RemoveWindowSubclass", pages::remove_before as *const ()),
+    ("SetWindowSubclass", pages::put_before as *const ()),
 ]);
 static SHELL: Table<26> = Table([
     ("CommandLineToArgvW", shell::words_w as *const ()),
@@ -1777,4 +1793,21 @@ static INPUT: Table<13> = Table([
     ("ImmSetCompositionFontW", ole::not_done as *const ()),
     ("ImmSetCompositionStringW", ole::not_done as *const ()),
     ("ImmSetCompositionWindow", ole::not_done as *const ()),
+]);
+static VERSION: Table<6> = Table([
+    ("GetFileVersionInfoExW", version::read_ex_w as *const ()),
+    ("GetFileVersionInfoSizeA", version::size_a as *const ()),
+    ("GetFileVersionInfoSizeExW", version::size_ex_w as *const ()),
+    ("GetFileVersionInfoSizeW", version::size_w as *const ()),
+    ("GetFileVersionInfoW", version::read_w as *const ()),
+    ("VerQueryValueW", version::query_w as *const ()),
+]);
+static THEME: Table<7> = Table([
+    ("CloseThemeData", version::no_such_theme as *const ()),
+    ("DrawThemeBackground", version::no_such_theme as *const ()),
+    ("GetWindowTheme", version::not_active as *const ()),
+    ("IsAppThemed", version::not_active as *const ()),
+    ("IsThemeActive", version::not_active as *const ()),
+    ("OpenThemeData", version::no_theme as *const ()),
+    ("SetWindowTheme", version::no_such_theme as *const ()),
 ]);

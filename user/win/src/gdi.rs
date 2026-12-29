@@ -1795,6 +1795,10 @@ pub fn section_from(picture: &Picture) -> Option<u64> {
     write_rows(picture, &layout, &mut all, 0);
     section_of(layout, &all)
 }
+/// What a font is like, or the usual one for what is none.
+pub fn font_of(font: u64) -> Font {
+    GDI.get().font(font)
+}
 pub extern "win64" fn create_dib_bitmap(_hdc: u64, head: *const u8, flags: u32, bits: *const u8, info: *const u8, usage: u32) -> u64 {
     // CBM_INIT
     if flags & 4 != 0 && !bits.is_null() && !info.is_null() {
@@ -2368,4 +2372,7 @@ pub extern "win64" fn flush() -> u32 {
 }
 pub extern "win64" fn no_batch(_count: u32) -> u32 {
     1
+}
+pub extern "win64" fn system_palette(_hdc: u64, first: u32, count: u32, to: *mut u32) -> u32 {
+    palette_entries(STOCK_PALETTE, first, count, to)
 }

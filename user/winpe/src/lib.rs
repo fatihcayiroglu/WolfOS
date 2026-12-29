@@ -15,3 +15,4 @@ pub mod registry;
 pub mod resource;
 pub mod scan;
 pub mod unwind;
+pub mod version;
