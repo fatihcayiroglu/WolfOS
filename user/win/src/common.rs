@@ -1422,6 +1422,18 @@ extern "win64" fn bands(window: u64, what: u32, w: u64, l: i64) -> i64 {
             return 0;
         }
         wm::GETFONT => return with_bands(window, |b| b.font as i64).unwrap_or(0),
+        // Without CCS_NORESIZE it knows itself how high it is, and without
+        // CCS_NOPARENTALIGN how wide.
+        wm::WINDOWPOSCHANGING if window::style(window) & 4 == 0 => {
+            let at = l as *mut i32;
+            if window::style(window) & 8 == 0 {
+                put(at.wrapping_add(6), window::client_size(window::get_ancestor(window, 1)).0);
+            }
+            if let Some(tall) = with_bands(window, |b| b.height).filter(|&h| h > 0) {
+                put(at.wrapping_add(7), tall + 2);
+            }
+            return 0;
+        }
         wm::SIZE => {
             // Without CCS_NORESIZE it takes the parent's width.
             let (parent, own) = (window::client_size(window::get_ancestor(window, 1)).0, window::place_of(window));

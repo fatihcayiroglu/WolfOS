@@ -1405,6 +1405,7 @@ const COMBO_FIELD: u64 = 1001;
 
 #[derive(Default)]
 struct Combo {
+    bars: u32,
     list: u64,
     field: u64,
     font: u64,
@@ -1621,7 +1622,11 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
     let (list, field) = on_combo(window, |c| (c.list, c.field)).unwrap_or((0, 0));
     match what {
         wm::NCCREATE => {
-            window::with(window, |w| w.state = Some(Box::new(Combo::default())));
+            // The bar is the list's, not its own.
+            window::with(window, |w| {
+                w.state = Some(Box::new(Combo { bars: style & ws::VSCROLL, ..Combo::default() }));
+                w.style &= !(ws::VSCROLL | ws::HSCROLL);
+            });
         }
         wm::CREATE => {
             let place = window::place_of(window);
@@ -1629,7 +1634,7 @@ pub extern "win64" fn combo(window: u64, what: u32, w: u64, l: i64) -> i64 {
             on_combo(window, |c| c.drop = place.height());
             let sort = if style & 0x100 != 0 { LB_SORT } else { 0 };
             let owned = match style & 0x30 { 0x10 => LB_FIXED, 0x20 => LB_VARIABLE, _ => 0 } | if style & 0x200 != 0 { LB_STRINGS } else { 0 };
-            let bars = style & ws::VSCROLL;
+            let bars = on_combo(window, |c| c.bars).unwrap_or(0);
             let simple = kind == 1;
             let list = window::make(New {
                 ex: 0,

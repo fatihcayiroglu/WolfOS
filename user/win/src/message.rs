@@ -1296,6 +1296,10 @@ pub fn modal(mut each: impl FnMut(&Message) -> bool) {
                     translate_message(&m);
                 }
                 if !each(&m) {
+                    // The letter of the key that ended it is for nobody else.
+                    if m.what == wm::KEYDOWN || m.what == wm::SYSKEYDOWN {
+                        queue(thread::id(), |q| while q.posted.pop_front_if(|m| matches!(m.what, wm::CHAR | wm::SYSCHAR)).is_some() {});
+                    }
                     return;
                 }
             }
