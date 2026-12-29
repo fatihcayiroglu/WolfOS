@@ -100,8 +100,7 @@ fn tables(bank: &mut Bank, two: bool) -> TableBuffers<'_> {
         pml4,
         pdpt,
         pd,
-        pt0,
-        pt1: if two { Some(pt1) } else { None },
+        pts: [Some(pt0), two.then_some(pt1), None],
     }
 }
 fn staged<'s, 'i>(tx: Tx<'s, 'i, Reserved>) -> Tx<'s, 'i, PayloadReady> {

@@ -41,6 +41,7 @@ fn pipeline<'a>(tables: &'a Tables, vertex: &'a Shader, pixel: Option<&'a Shader
         vertex: Program { shader: vertex, bound: bound(tables) },
         geometry: None,
         pixel: pixel.map(|shader| Program { shader, bound: bound(tables) }),
+        capture: None,
         attributes: vec![],
         streams: vec![],
         indices: None,
@@ -335,6 +336,16 @@ fn points_become_squares() {
         }
     }
     assert_eq!((counts.geometry_runs, counts.geometry_primitives, counts.samples), (2, 4, 8));
+    // The same to memory: three of the four triangles fit.
+    let mut kept = vec![0; 3 * 3 * 12 + 8];
+    let kept = cells(&mut kept);
+    let at = Cell::new(0);
+    p.capture = Some(Capture { entries: vec![(0, Some(0), 0, 2, 0), (0, None, 0, 1, 0)], strides: [12, 0, 0, 0], targets: [Some((kept, &at)), None, None, None], drawn: None });
+    counts = Counts::default();
+    draw(&p, call(2), &mut counts);
+    assert_eq!((at.get(), counts.captured[0], counts.samples), (108, [3, 4], 0));
+    let corner = |n: usize| [0, 1, 2].map(|c| f32::from_le_bytes(core::array::from_fn(|b| kept[n * 12 + c * 4 + b].get())));
+    assert_eq!([corner(0), corner(1), corner(2), corner(6)], [[-0.75, 0.75, 0.0], [-0.25, 0.75, 0.0], [-0.75, 0.25, 0.0], [0.25, -0.25, 0.0]]);
 }
 
 #[test]
@@ -460,4 +471,32 @@ fn a_shadow_is_a_comparison() {
     draw(&p, call(3), &mut Counts::default());
     let row = |y: usize| -> [u8; 4] { core::array::from_fn(|x| screen[(y * 4 + x) * 4].get()) };
     assert_eq!([row(0), row(3)], [[0, 0, 255, 255], [255, 255, 0, 0]]);
+}
+
+#[test]
+fn what_lies_behind_the_eye_is_cut_off() {
+    let tables = Tables::default();
+    let (vertex, pixel) = (shader!("vs_plain"), shader!("ps_colour"));
+    // w = z, depth from 0.5 on; the ground, from behind the eye to far away.
+    let mut matrix = [0.0f32; 20];
+    (matrix[0], matrix[5], matrix[10], matrix[14], matrix[11]) = (1.0, 1.0, 1.0, -0.5, 1.0);
+    matrix[16..].fill(1.0);
+    let mut scene = floats(&matrix);
+    #[rustfmt::skip]
+    let mut corners = floats(&[
+        -1000.0, -1.0, -50.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0,
+            0.0, -1.0, 1e6,   1.0, 1.0, 1.0, 1.0, 0.0, 0.0,
+         1000.0, -1.0, -50.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0,
+    ]);
+    let mut screen = vec![0; 16 * 16 * 4];
+    let screen = cells(&mut screen);
+    let mut p = pipeline(&tables, &vertex, Some(&pixel), target(screen, 28, 16, 16));
+    p.vertex.bound.constants = vec![cells(&mut scene)];
+    p.attributes = PLAIN.to_vec();
+    p.streams = vec![Stream { memory: cells(&mut corners), stride: 36, offset: 0 }];
+    draw(&p, call(3), &mut Counts::default());
+    // The horizon is in the middle.
+    for (n, texel) in screen.chunks(4).enumerate() {
+        assert_eq!(texel[0].get(), if n / 16 >= 8 { 255 } else { 0 }, "{} {}", n % 16, n / 16);
+    }
 }

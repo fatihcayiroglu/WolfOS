@@ -2,6 +2,7 @@
 //! shaders. The numbers of states are Direct3D's own.
 
 use alloc::{vec, vec::Vec};
+use core::cell::Cell;
 
 use crate::format::{self, Seen, Tables};
 use crate::math;
@@ -122,11 +123,24 @@ impl Target<'_> {
     }
 }
 
+/// Vertices that go to memory instead of, or beside, being drawn.
+pub struct Capture<'a> {
+    /// Which stream, register, first component, how many, and which memory;
+    /// no register leaves room.
+    pub entries: Vec<(u32, Option<u32>, u8, u8, usize)>,
+    pub strides: [u32; 4],
+    /// Memory, and how far it is full.
+    pub targets: [Option<(Memory<'a>, &'a Cell<usize>)>; 4],
+    /// The stream that is also drawn.
+    pub drawn: Option<u32>,
+}
+
 pub struct Pipeline<'a> {
     pub tables: &'a Tables,
     pub vertex: Program<'a>,
     pub geometry: Option<Program<'a>>,
     pub pixel: Option<Program<'a>>,
+    pub capture: Option<Capture<'a>>,
     pub attributes: Vec<Attribute>,
     pub streams: Vec<Stream<'a>>,
     /// Memory, and bytes of an index.
@@ -163,11 +177,14 @@ pub struct Counts {
     pub primitives: u64,
     pub vertex_runs: u64,
     pub geometry_runs: u64,
+    pub compute_runs: u64,
     pub geometry_primitives: u64,
     pub clipper_in: u64,
     pub clipper_out: u64,
     pub pixel_runs: u64,
     pub samples: u64,
+    /// For each stream, how many went to memory and how many wanted to.
+    pub captured: [[u64; 2]; 4],
 }
 
 const LANES: usize = 64;
@@ -271,6 +288,8 @@ fn distances(outputs: &[Element], system: u32) -> Vec<(usize, usize)> {
 /// Where the rasterizer finds what it needs in the vertices it gets.
 struct Known {
     position: usize,
+    /// The stream of vertices that is drawn.
+    drawn: Option<u32>,
     clip: Vec<(usize, usize)>,
     cull: Vec<(usize, usize)>,
     layer: Option<(usize, usize)>,
@@ -281,13 +300,17 @@ struct Known {
 
 pub fn draw(pipeline: &Pipeline, call: Draw, counts: &mut Counts) {
     let last = pipeline.geometry.as_ref().map_or(pipeline.vertex.shader, |g| g.shader);
-    let Some((position, _)) = find(&last.outputs, 1) else { return };
+    let position = find(&last.outputs, 1);
+    if position.is_none() && pipeline.capture.is_none() {
+        return;
+    }
     let used = pipeline.pixel.as_ref().map_or(Vec::new(), |p| {
         let named = |r: usize| p.shader.inputs.iter().any(|e| e.register as usize == r);
         (0..REGISTERS).filter(|&r| named(r)).map(|r| (r, p.shader.smooth[r])).collect()
     });
     let known = Known {
-        position,
+        position: position.map_or(0, |p| p.0),
+        drawn: if position.is_none() { None } else { pipeline.capture.as_ref().map_or(Some(0), |c| c.drawn) },
         clip: distances(&last.outputs, 2),
         cull: distances(&last.outputs, 3),
         layer: find(&last.outputs, 4),
@@ -384,7 +407,7 @@ fn batch(pipeline: &Pipeline, call: Draw, instance: u32, some: &[Primitive], num
             };
             let mut vertices = [&shaded[0]; 3];
             vertices.iter_mut().zip(all).for_each(|(v, id)| *v = of(*id));
-            pixels.primitive(&vertices[..all.len()], *number);
+            pixels.given(0, &vertices[..all.len()], *number);
             *number += 1;
         }
         return;
@@ -422,7 +445,11 @@ fn batch(pipeline: &Pipeline, call: Draw, instance: u32, some: &[Primitive], num
             };
             for one in given {
                 match one {
-                    // Only the first stream is drawn.
+                    // The others have points only.
+                    Emitted::Vertex(stream @ 1.., registers) => {
+                        let vertex: Vertex = core::array::from_fn(|r| registers[r].map(f32::from_bits));
+                        pixels.given(stream, &[&vertex], *number + lane as u32);
+                    }
                     Emitted::Vertex(0, registers) => {
                         strip.push(core::array::from_fn(|r| registers[r].map(f32::from_bits)));
                         if strip.len() < size {
@@ -431,10 +458,10 @@ fn batch(pipeline: &Pipeline, call: Draw, instance: u32, some: &[Primitive], num
                         pixels.counts.geometry_primitives += 1;
                         let number = *number + lane as u32;
                         match strip.as_slice() {
-                            [a, b, c] if turned => pixels.primitive(&[a, c, b], number),
-                            [a, b, c] => pixels.primitive(&[a, b, c], number),
-                            [a, b] => pixels.primitive(&[a, b], number),
-                            all => pixels.primitive(&[&all[0]], number),
+                            [a, b, c] if turned => pixels.given(0, &[a, c, b], number),
+                            [a, b, c] => pixels.given(0, &[a, b, c], number),
+                            [a, b] => pixels.given(0, &[a, b], number),
+                            all => pixels.given(0, &[&all[0]], number),
                         }
                         turned = !turned;
                         strip.remove(0);
@@ -527,6 +554,46 @@ impl<'a, 'b> Pixels<'a, 'b> {
             far: [0.0; LANES],
             grain,
             range: [0.0, 1.0],
+        }
+    }
+
+    /// A primitive of a stream: to memory, and to the screen.
+    fn given(&mut self, stream: u32, vertices: &[&Vertex], number: u32) {
+        if let Some(capture) = &self.pipeline.capture {
+            let own = || capture.entries.iter().filter(|e| e.0 == stream);
+            let used = |slot: usize| own().any(|e| e.4 == slot);
+            let fits = |slot: usize| {
+                let room = capture.targets[slot].map_or(0, |(memory, at)| memory.len().saturating_sub(at.get()));
+                !used(slot) || room >= vertices.len() * capture.strides[slot] as usize
+            };
+            let counted = &mut self.counts.captured[stream as usize & 3];
+            counted[1] += 1;
+            // All of it or nothing.
+            if (0..4).all(fits) {
+                counted[0] += 1;
+                for vertex in vertices {
+                    let mut inside = [0; 4];
+                    for &(_, register, first, count, slot) in own() {
+                        let Some((memory, at)) = capture.targets[slot] else { continue };
+                        for c in usize::from(first)..usize::from(first + count).min(4) {
+                            if let Some(register) = register
+                                && let Some(cells) = memory.get(at.get() + inside[slot]..at.get() + inside[slot] + 4)
+                            {
+                                cells.iter().zip(vertex[register as usize & 31][c].to_le_bytes()).for_each(|(t, b)| t.set(b));
+                            }
+                            inside[slot] += 4;
+                        }
+                    }
+                    for slot in (0..4).filter(|&s| used(s)) {
+                        if let Some((_, at)) = capture.targets[slot] {
+                            at.set(at.get() + capture.strides[slot] as usize);
+                        }
+                    }
+                }
+            }
+        }
+        if self.known.drawn == Some(stream) {
+            self.primitive(vertices, number);
         }
     }
 

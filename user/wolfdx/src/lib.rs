@@ -10,6 +10,7 @@ pub mod blocks;
 pub mod draw;
 pub mod format;
 pub mod math;
+pub mod resource;
 pub mod run;
 pub mod shader;
 pub mod texture;

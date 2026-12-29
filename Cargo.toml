@@ -397,3 +397,7 @@ panic = "abort"
 lto = true
 codegen-units = 1
 opt-level = "s"
+
+# Its pictures are drawn by the processor, in the program that asks for them.
+[profile.release.package.wolfos-wolfdx]
+opt-level = 3

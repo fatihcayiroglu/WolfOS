@@ -673,10 +673,13 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
         let tx = {
             let mut tables = TableBuffers {
                 pml4: &mut *root, pdpt: &mut *pdpt, pd: &mut *pd,
-                pt0: &mut *ptrs[3].cast::<[u64; SLOTS]>(),
-                pt1: if tx.recipe().launch().frames.table_frames == 5 {
-                    Some(&mut *ptrs[4].cast::<[u64; SLOTS]>())
-                } else { None },
+                pts: [
+                    Some(&mut *ptrs[3].cast::<[u64; SLOTS]>()),
+                    if tx.recipe().launch().frames.table_frames == 5 {
+                        Some(&mut *ptrs[4].cast::<[u64; SLOTS]>())
+                    } else { None },
+                    None,
+                ],
             };
             tx.build_tables(&mut tables)
                 .unwrap_or_else(|_| fail("elf_derived_table_population_or_audit"))

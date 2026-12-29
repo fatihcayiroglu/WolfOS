@@ -51,7 +51,7 @@ use crate::{
     interrupts, kernel_half_shadow, legacy_pit, pmm,
     pmm_frame_batch::{FrameList, FrameSource},
     saved_context_retirement::ContextTicket,
-    user_elf_launch_layout::{plan_bounded_with_budget, StaticLaunchLayout, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES},
+    user_elf_launch_layout::{plan_bounded_with_budget, StaticLaunchLayout, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, BOUNDED_TABLE_FRAMES},
     user_elf_page_tables::{LeafPages, OwnedLeafPage, TableBuffers},
     user_args, user_copy, user_trap::Fault,
     user_ring_entry::{self, Ring3Entry},
@@ -146,10 +146,10 @@ static IMAGES: [&[u8]; 33] = [
 /// launch, its heap's window (ADR-0438) as it asks for it.
 pub const MAX: usize = 8;
 /// The most frames one launch leases (ADR-0355): the root, PDPT, PD and
-/// one or two page tables, up to `MAX_BOUNDED_LOAD_PAGES` LOAD pages and
+/// one to three page tables, up to `MAX_BOUNDED_LOAD_PAGES` LOAD pages and
 /// the fresh stack page. A program's exact count comes from its ELF; the
 /// built-in assembly programs (user/hello.ld) take seven.
-pub const FRAMES: usize = TWO_PT_TABLE_FRAMES + MAX_LEAVES;
+pub const FRAMES: usize = BOUNDED_TABLE_FRAMES + MAX_LEAVES;
 /// Table frames lead the lease: root, PDPT, PD, then the page tables.
 const MIN_TABLES: usize = 4;
 const ENTRIES: usize = 512;
@@ -956,7 +956,7 @@ type Launch<'a, Stage> = ElfLaunch<'static, 'a, PmmSource, FRAMES, Stage>;
 fn counted(image: &[u8]) -> Result<(usize, usize), Error> {
     let frames = plan_bounded_with_budget(image).map_err(|_| Error::Image)?.frames;
     let (tables, loads, total) = (frames.table_frames, frames.load_frames, frames.total_frames);
-    if !(MIN_TABLES..=TWO_PT_TABLE_FRAMES).contains(&tables)
+    if !(MIN_TABLES..=BOUNDED_TABLE_FRAMES).contains(&tables)
         || !(1..=MAX_BOUNDED_LOAD_PAGES).contains(&loads)
         || total != tables + loads + 1
         || total > FRAMES
@@ -978,7 +978,7 @@ fn prepare(image: &[u8], hhdm: u64, slot: usize, table_count: usize, total: usiz
     for &frame in tx.leased_frames() {
         page::<[u8; PAGE_SIZE]>(hhdm, frame).fill(0);
     }
-    let mut frames = [0u64; TWO_PT_TABLE_FRAMES];
+    let mut frames = [0u64; BOUNDED_TABLE_FRAMES];
     frames[..table_count].copy_from_slice(&tx.leased_frames()[..table_count]);
 
     let tx = match stage(tx, hhdm, table_count) {
@@ -989,8 +989,7 @@ fn prepare(image: &[u8], hhdm: u64, slot: usize, table_count: usize, total: usiz
         pml4: page(hhdm, frames[0]),
         pdpt: page(hhdm, frames[1]),
         pd: page(hhdm, frames[2]),
-        pt0: page(hhdm, frames[3]),
-        pt1: (table_count == TWO_PT_TABLE_FRAMES).then(|| page(hhdm, frames[4])),
+        pts: core::array::from_fn(|n| (3 + n < table_count).then(|| page(hhdm, frames[3 + n]))),
     };
     tx.build_tables(&mut tables).map_err(|(tx, _)| rolled_back(tx.abort(), total, Error::Tables))
 }

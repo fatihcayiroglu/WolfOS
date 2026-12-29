@@ -470,6 +470,13 @@ pub fn window_dc(window: u64, to: Option<Where>) -> u64 {
     place_dc(hdc, to);
     hdc
 }
+/// A part of a picture over a place in pixels, whatever the program's units are.
+pub fn paint_picture(hdc: u64, to: Place, from: &Picture, part: Place) -> bool {
+    paint_as(hdc, Some(COPY_SOURCE), |p, dc| {
+        p.picture(to.moved(dc.origin.0, dc.origin.1), from, part, &Brush::None, &|colour, _| Some(colour));
+        to
+    })
+}
 /// The same device context after its window moved, or for painting.
 pub fn place_dc(hdc: u64, to: Option<Where>) {
     if let Some(dc) = GDI.get().dc(hdc) {

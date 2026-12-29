@@ -140,6 +140,8 @@ pub enum Reads {
 #[derive(Clone, Debug)]
 pub struct Shader {
     pub stage: Stage,
+    /// The model it was made for: 40, 41 or 50.
+    pub model: u32,
     pub inputs: Vec<Element>,
     pub outputs: Vec<Element>,
     pub patch: Vec<Element>,
@@ -253,6 +255,7 @@ pub fn read(from: &[u8]) -> Result<Shader, Error> {
     let tokens = tokens.get(2..length as usize).ok_or(Error::Container)?;
     let shader = Shader {
         stage,
+        model: (version >> 4 & 15) * 10 + (version & 15),
         inputs,
         outputs,
         patch,

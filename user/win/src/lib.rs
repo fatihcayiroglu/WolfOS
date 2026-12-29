@@ -22,6 +22,7 @@ mod control;
 mod crt;
 mod cxx;
 mod dialog;
+mod dx;
 mod edit;
 mod fault;
 mod files;
