@@ -1618,6 +1618,21 @@ pub mod desk {
             }
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
         }
+        fn trash(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            self.0.trash(path).map_err(wolf_files::error_name)
+        }
+        fn put_back(&mut self, name: &str) -> Result<(), &'static [u8]> {
+            self.0.put_back(name).map_err(wolf_files::error_name)
+        }
+        fn trashed(&mut self, each: &mut dyn FnMut(&str, Option<&str>)) {
+            self.0.trashed(each);
+        }
+        fn empty_trash(&mut self) -> Result<(), &'static [u8]> {
+            self.0.empty_trash().map_err(wolf_files::error_name)
+        }
+        fn trash_ready(&mut self) -> bool {
+            self.0.trash_ready(wolf_files::BY_SHELL)
+        }
         fn ready(&mut self, path: &str, copies: bool) -> bool {
             self.system(path) || self.0.ready(wolf_files::BY_SHELL, path, copies) && self.0.package_ready(wolf_files::BY_SHELL, path)
         }
@@ -2883,6 +2898,7 @@ pub mod desk {
                     let typed = delivery.and_then(|d| self.files_window.deliver(d));
                     let typed = typed.as_ref().map_or(&b""[..], super::Encoded::as_bytes);
                     let mut pasted = [0u8; PASTE_BYTES];
+                    self.files.shift = self.shift;
                     let event = self.files.key(code as u16, down, paste(typed, self.editor.clipboard(), &mut pasted));
                     if let Some(copied) = self.files.take_copied() {
                         self.editor.set_clipboard(copied.as_str());
@@ -3054,9 +3070,10 @@ pub mod desk {
             Ok(Some(Action::None))
         }
 
-        /// Whether `go_on` has more to do at once: a check of the disk.
-        pub const fn checking(&self) -> bool {
-            self.checking
+        /// Whether `go_on` has more to do at once: a check of the disk, or
+        /// the trash or a folder that takes many changes.
+        pub fn checking(&self) -> bool {
+            self.checking || self.files.goes_on()
         }
 
         /// How the files are on a disk that was not closed, once they have
@@ -9208,18 +9225,41 @@ pub mod desk {
             assert_eq!(desk.files_path(&mut path), "docs/readme.txt");
             assert!(files_row(&desk, 2).starts_with(" WolfOS: an independent operating system"));
             assert_eq!(row(&desk, 1), "wolf:~$");
-            // Back at the root, Delete twice deletes hello.txt from WolfFS.
+            // Back at the root, Delete twice with Shift deletes hello.txt from
+            // WolfFS.
             let before = desk.files_summary().unwrap();
             press(&mut desk, 0x2a, &mut b.screen);
             press(&mut desk, 0x2a, &mut b.screen);
             press(&mut desk, 0x52, &mut b.screen);
+            desk.key(SHIFT, true, facts, &mut b.screen).unwrap();
             press(&mut desk, 0x4c, &mut b.screen);
-            assert!(files_row(&desk, FILES_ROWS - 1).contains("Delete hello.txt? Press Delete again."));
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("Delete for good: hello.txt? Press Delete again."));
             assert_eq!(desk.files_summary(), Some(before));
             press(&mut desk, 0x4c, &mut b.screen);
+            desk.key(SHIFT, false, facts, &mut b.screen).unwrap();
             let after = desk.files_summary().unwrap();
             assert!(after.0 > before.0 && after.1 == before.1 - 1, "{before:?} {after:?}");
             assert!(files_row(&desk, FILES_ROWS - 1).contains("Deleted."));
+            // Without it notes goes to the trash, as the shell says too, which
+            // empties it: by steps, shown as the desktop goes on.
+            press(&mut desk, 0x4c, &mut b.screen);
+            press(&mut desk, 0x4c, &mut b.screen);
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("In the trash (T)."));
+            alt_tab(&mut desk, &mut b.screen);
+            type_line(&mut desk, b"trash\r", &mut b.screen);
+            assert!((0..ROWS).any(|at| row(&desk, at) == "  notes  from /notes"));
+            assert!(!desk.checking());
+            type_line(&mut desk, b"trash empty\r", &mut b.screen);
+            let mut steps = 0;
+            while desk.checking() {
+                desk.go_on(facts, &mut b.screen).unwrap();
+                steps += 1;
+                assert!(steps < 20);
+            }
+            // today.txt was in it; folders are not counted.
+            assert_eq!(desk.files_summary().unwrap().1, after.1 - 1);
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("The trash is empty."));
+            taskbar_button(&mut desk, 3, &mut b.screen);
             // Closed and launched again, it starts at the root.
             frame_button(&mut desk, FILES_ID, CLOSE, &mut b.screen);
             assert_eq!(desk.state(FILES_ID), State::Closed);

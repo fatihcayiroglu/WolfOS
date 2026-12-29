@@ -13,6 +13,10 @@ pub mod wolffs;
 
 #[cfg(not(test))]
 use crate::wolffs;
+#[path = "wolf_files_trash.rs"]
+mod trash_folder;
+pub use trash_folder::TRASH;
+use trash_folder::{Below, ORIGINS, ORIGINS_BYTES, Work};
 pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
 pub use wolffs::Error;
@@ -304,7 +308,10 @@ const KEY_E: u16 = 0x08;
 const KEY_F: u16 = 0x09;
 const KEY_I: u16 = 0x0c;
 const KEY_N: u16 = 0x11;
+const KEY_R: u16 = 0x15;
 const KEY_S: u16 = 0x16;
+const KEY_T: u16 = 0x17;
+const KEY_Z: u16 = 0x1d;
 const F2: u16 = 0x3b;
 const F3: u16 = 0x3c;
 
@@ -427,9 +434,23 @@ impl BrowserEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Note {
     None,
-    /// Delete was pressed once on this entry; again deletes it.
+    /// Delete was pressed once on this entry; again moves it to the trash.
+    ConfirmTrash,
+    Trashed,
+    /// It was put back where it had been.
+    PutBack,
+    /// Delete was pressed once in the trash, or with Shift: again deletes the
+    /// entry for good.
     ConfirmDelete,
     Deleted,
+    /// E was pressed once in the trash: again empties it.
+    ConfirmEmpty,
+    Emptied,
+    /// Something of many transactions goes on, or was stopped.
+    Working,
+    Stopped,
+    /// What was asked for is not done in the trash.
+    InTrash,
     /// X was pressed: V in another folder moves the entry there.
     Cut,
     Moved,
@@ -466,8 +487,11 @@ pub struct Files<'a> {
     /// The first row of it shown, and the window's grid.
     top: usize,
     pub grid: (usize, usize),
-    /// The entry Delete was pressed on once, awaiting a second press.
-    confirm: Option<Held>,
+    /// The entry Delete was pressed on once, awaiting a second press, and
+    /// whether that deletes it for good.
+    confirm: Option<(Held, bool)>,
+    /// Whether Shift is held, as the caller has it.
+    pub shift: bool,
     /// The entry X cut (or C copied, with `copying`), for V.
     cut: Option<Held>,
     copying: bool,
@@ -488,6 +512,13 @@ pub struct Files<'a> {
     mark: Option<u64>,
     /// The check under way, or done and not told yet.
     check: Option<Checking>,
+    /// What went to the trash last, for Z.
+    undo: Option<Held>,
+    /// Where something was put back.
+    last: Option<Held>,
+    work: Option<Work>,
+    /// `ORIGINS` as it was read last.
+    origins: [u8; ORIGINS_BYTES],
 }
 
 /// A check of the volume, some blocks at a time (ADR-0483).
@@ -589,6 +620,7 @@ impl<'a> Files<'a> {
             top: 0,
             grid: (50, 16),
             confirm: None,
+            shift: false,
             cut: None,
             copying: false,
             cut_archive: false,
@@ -601,6 +633,10 @@ impl<'a> Files<'a> {
             waits: None,
             mark: None,
             check: None,
+            undo: None,
+            last: None,
+            work: None,
+            origins: [0; ORIGINS_BYTES],
         }
     }
 
@@ -615,6 +651,7 @@ impl<'a> Files<'a> {
         self.copying = false;
         self.by_size = false;
         self.edit = None;
+        (self.undo, self.work) = (None, None);
         if let Err(error) = self.seed() {
             self.volume = None;
             self.error = Some(error);
@@ -809,6 +846,7 @@ impl<'a> Files<'a> {
         self.cut = None;
         self.copying = false;
         self.edit = None;
+        (self.undo, self.work) = (None, None);
     }
 
     /// Attach the existing boot archive; legacy disks with a root
@@ -864,6 +902,9 @@ impl<'a> Files<'a> {
             self.cut = None;
             self.copying = false;
             self.cut_archive = false;
+        }
+        if self.undo.is_some_and(|undo| volume.find(undo.as_str()).is_none()) {
+            self.undo = None;
         }
         self.confirm = None;
         self.viewing = None;
@@ -1165,7 +1206,12 @@ impl<'a> Files<'a> {
         if !wolffs::valid_name(name) {
             return self.refused(Error::BadName);
         }
-        let Some(path) = self.here(name) else { return self.refused(Error::TooDeep) };
+        // What was found may be in a folder of its own.
+        let path = match prompt.ask {
+            Ask::Rename => self.selected_path().and_then(|from| join(from.as_str().rsplit_once('/').map_or("", |split| split.0), name)),
+            _ => self.here(name),
+        };
+        let Some(path) = path else { return self.refused(Error::TooDeep) };
         if self.archive_path(path.as_str()) { return self.refused(Error::ReadOnly); }
         let done = match prompt.ask {
             Ask::NewFolder => self.make_folder(path.as_str()),
@@ -1276,6 +1322,9 @@ impl<'a> Files<'a> {
         if ask != Ask::Search && self.archive_dir != ArchiveDir::Primary {
             return self.refused(Error::ReadOnly);
         }
+        if ask != Ask::Search && self.in_trash() {
+            return self.not_here();
+        }
         let mut prompt = Prompt { ask, line: Line::EMPTY };
         if ask == Ask::Rename {
             let Some(entry) = self.selected_entry() else { return Event::None };
@@ -1305,37 +1354,66 @@ impl<'a> Files<'a> {
         }
     }
 
-    /// Delete pressed: the first press on an entry asks, the second
-    /// deletes it in one WolfFS transaction (a folder only when empty).
+    /// Delete pressed: the first press on an entry asks, the second moves it
+    /// to the trash. In the trash, or with Shift, that deletes it for good: a
+    /// folder with something in it only in the trash (ADR-0489).
     fn delete(&mut self) -> Event {
         let Some(target) = self.selected_path() else { return Event::None };
         if self.archive_path(target.as_str()) { return self.refused(Error::ReadOnly); }
+        let good = self.shift || self.in_trash();
         match self.confirm.take() {
-            Some(asked) if asked.as_str() == target.as_str() => {
-                match self.remove(target.as_str()) {
-                    Ok(()) => {
+            Some((asked, how)) if asked.as_str() == target.as_str() && how == good => {
+                let (done, note) = match good {
+                    true => (self.erase(target), Note::Deleted),
+                    false => (self.trash(target.as_str()).map(|()| true), Note::Trashed),
+                };
+                match done {
+                    Ok(true) => {
                         self.selected = self.selected.min(self.listing().len.saturating_sub(1));
                         if self.cut.is_some_and(|cut| cut.as_str() == target.as_str()) {
                             self.cut = None;
                         }
-                        self.note = Note::Deleted;
+                        self.note = note;
                         Event::Committed
                     }
+                    // It takes a while, and says when it is done.
+                    Ok(false) => Event::Changed,
                     Err(error) => self.refused(error),
                 }
             }
             _ => {
-                self.confirm = Some(target);
-                self.note = Note::ConfirmDelete;
+                self.confirm = Some((target, good));
+                self.note = if good { Note::ConfirmDelete } else { Note::ConfirmTrash };
                 Event::Changed
             }
         }
+    }
+
+    /// Put `name` of the trash back, and show where if this is the folder.
+    fn restore(&mut self, name: &str) -> Event {
+        if let Err(error) = self.put_back(name) {
+            return self.refused(error);
+        }
+        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        if let Some(to) = self.last && self.here(to.name()).is_some_and(|here| here.as_str() == to.as_str()) {
+            self.select(|entry| entry.name() == to.name());
+        }
+        self.note = Note::PutBack;
+        Event::Committed
+    }
+
+    fn not_here(&mut self) -> Event {
+        self.note = Note::InTrash;
+        Event::Changed
     }
 
     /// V pressed: move the entry X cut into the folder shown, keeping its
     /// name, in one WolfFS transaction.
     fn paste(&mut self) -> Event {
         let Some(cut) = self.cut else { return Event::None };
+        if self.in_trash() {
+            return self.not_here();
+        }
         let mut here = [0u8; PATH_BYTES];
         let folder = Held::of(self.path(&mut here));
         let mut to = [0u8; PATH_BYTES];
@@ -1362,7 +1440,10 @@ impl<'a> Files<'a> {
                 return self.refused(Error::AlreadyExists);
             }
             if self.entry(cut.as_str()).is_some_and(|e| e.is_dir()) {
-                return self.refused(Error::IsADirectory);
+                return match self.copy_folder(cut.as_str(), to) {
+                    Ok(()) => Event::Changed,
+                    Err(error) => self.refused(error),
+                };
             }
             return match self.copy_file(cut.as_str(), to) {
                 Ok(()) => {
@@ -1407,8 +1488,18 @@ impl<'a> Files<'a> {
         let wanted = self.search.as_ref().map(Prompt::as_str);
         let matches = |name: &str| wanted.is_none_or(|w| unicode_text::contains(name, w));
         if self.archive_dir == ArchiveDir::Primary {
-            for (slot, entry) in volume.children_at(self.dir) {
-                if matches(entry.name()) {
+            // The trash is shown by T, and what it keeps for itself never.
+            let trash = self.trash_id();
+            let own = |entry: &Entry| match entry.parent() {
+                0 => trash.is_some() && entry.id() == trash,
+                parent => Some(parent) == trash && entry.name() == ".where",
+            };
+            // A search goes through the folders in this one too.
+            let below = wanted.map(|_| Below::of(volume, self.dir, trash.filter(|_| self.dir == 0)));
+            for slot in 0..MAX_ENTRIES {
+                let Some(entry) = volume.at(slot) else { continue };
+                let shown = below.as_ref().map_or(entry.parent() == self.dir, |below| below.holds(entry.parent()));
+                if shown && !own(&entry) && matches(entry.name()) {
                     rows.push(slot);
                 }
             }
@@ -1494,6 +1585,13 @@ impl<'a> Files<'a> {
         if let Some(prompt) = self.prompt {
             return self.prompt_input(prompt, usage, typed);
         }
+        if self.working() {
+            if usage != ESCAPE {
+                return Event::None;
+            }
+            self.stop_work();
+            return Event::Changed;
+        }
         // Another key is instead of the one that waits.
         let gave_up = usage < FIRST_MODIFIER && self.waits.take().is_some();
         if gave_up {
@@ -1518,6 +1616,11 @@ impl<'a> Files<'a> {
                 self.selected_entry().filter(|entry| !entry.is_dir() && shown_by(entry.name()).is_none())?;
                 self.selected_path()
             }
+            // Where things came from.
+            DELETE if self.confirm.is_some_and(|asked| !asked.1) && !self.shift => Some(Held::of(ORIGINS)),
+            KEY_R if self.at_trash() => Some(Held::of(ORIGINS)),
+            KEY_Z if self.undo.is_some() => Some(Held::of(ORIGINS)),
+            KEY_E if self.in_trash() => None,
             KEY_E => self.selected_entry().filter(|entry| !entry.is_dir()).and_then(|_| self.selected_path()),
             _ => None,
         }
@@ -1525,6 +1628,9 @@ impl<'a> Files<'a> {
 
     /// What came of the key that waited for the disk, once it need not.
     pub fn go_on(&mut self) -> Option<Event> {
+        if self.working() {
+            return self.step_work();
+        }
         let (usage, about) = self.waits?;
         if !self.ready(BY_FILES, about.as_str(), usage == KEY_V) {
             return None;
@@ -1536,8 +1642,8 @@ impl<'a> Files<'a> {
 
     fn press(&mut self, usage: u16) -> Event {
         let count = self.listing().len;
-        // Any other key than a second Delete takes back the question.
-        if usage != DELETE && self.confirm.take().is_some() {
+        // Any other key than a second Delete, or E, takes back the question.
+        if usage != DELETE && usage != KEY_E && usage < FIRST_MODIFIER && self.confirm.take().is_some() {
             self.note = Note::None;
         }
         match usage {
@@ -1555,7 +1661,7 @@ impl<'a> Files<'a> {
             },
             KEY_V if self.viewing.is_none() => self.paste(),
             KEY_C if self.viewing.is_none() => match self.selected_entry() {
-                Some(entry) if !entry.is_dir() => {
+                Some(entry) if !entry.is_dir() || !entry.read_only() => {
                     self.cut = self.selected_path();
                     self.cut_archive = entry.read_only();
                     self.copying = true;
@@ -1569,6 +1675,43 @@ impl<'a> Files<'a> {
             KEY_F if self.viewing.is_none() => self.ask(Ask::NewFile),
             F2 if self.viewing.is_none() => self.ask(Ask::Rename),
             F3 if self.viewing.is_none() => self.ask(Ask::Search),
+            KEY_T if self.viewing.is_none() => match self.trash_id() {
+                Some(id) => {
+                    let back = self.in_trash();
+                    let undo = self.undo;
+                    self.home();
+                    self.undo = undo;
+                    self.dir = if back { 0 } else { id };
+                    Event::Changed
+                }
+                None => {
+                    self.note = Note::Emptied;
+                    Event::Changed
+                }
+            },
+            KEY_R if self.viewing.is_none() && self.at_trash() => match self.selected_path() {
+                Some(path) => self.restore(path.name()),
+                None => Event::None,
+            },
+            KEY_Z if self.viewing.is_none() => match self.undo {
+                Some(path) => self.restore(path.name()),
+                None => Event::None,
+            },
+            KEY_E if self.viewing.is_none() && self.at_trash() => match self.confirm.take() {
+                Some((asked, _)) if asked.as_str() == TRASH => match self.empty_trash() {
+                    Ok(()) => Event::Changed,
+                    Err(error) => self.refused(error),
+                },
+                _ => {
+                    self.confirm = Some((Held::of(TRASH), true));
+                    self.note = Note::ConfirmEmpty;
+                    Event::Changed
+                }
+            },
+            KEY_E if self.in_trash() => {
+                self.confirm = None;
+                self.not_here()
+            }
             KEY_S if self.viewing.is_none() => {
                 self.by_size = !self.by_size;
                 self.selected = 0;
@@ -1630,6 +1773,7 @@ impl<'a> Files<'a> {
                     } else {
                         self.dir = entry.primary_id().unwrap_or(0);
                     }
+                    self.search = None;
                     self.selected = 0;
                     Event::Changed
                 }
@@ -1702,16 +1846,21 @@ impl<'a> Files<'a> {
         let mut w = Writer { sink };
         w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[1m /")?;
         let mut path = [0u8; PATH_BYTES];
-        let shown = self.path(&mut path);
+        let mut shown = self.path(&mut path);
+        if self.in_trash() {
+            w.put(b"Trash")?;
+            shown = shown.strip_prefix(TRASH).unwrap_or(shown);
+        }
+        let cols_left = cols.saturating_sub(if self.in_trash() { 5 } else { 0 });
         // Of a long one its end, which tells folders apart.
         let mut from = 0;
-        while unicode_text::text_width(&shown[from..]) + 3 + usize::from(from > 0) > cols && from < shown.len() {
+        while unicode_text::text_width(&shown[from..]) + 3 + usize::from(from > 0) > cols_left && from < shown.len() {
             from = unicode_text::next_cluster(shown, from);
         }
         if from > 0 {
             w.put("…".as_bytes())?;
         }
-        w.fit(shown[from..].as_bytes(), cols.saturating_sub(3))?;
+        w.fit(shown[from..].as_bytes(), cols_left.saturating_sub(3))?;
         w.put(b"\x1b[m")?;
         let Some((generation, files, free)) = self.summary() else {
             w.put(b"\r\n no volume: ")?;
@@ -1806,7 +1955,16 @@ impl<'a> Files<'a> {
             let (dir, kind) = (entry.is_dir(), if entry.is_dir() { "folder" } else { kind(entry.name()) });
             let kinds = if cols >= WITH_KINDS { KIND + 2 } else { 0 };
             let width = cols.saturating_sub(3 + SIZE + kinds + 1);
-            let used = w.shorten(entry.name(), width - usize::from(dir))?;
+            // What a search found is told from the folder it began in.
+            let mut path = [0u8; PATH_BYTES];
+            let found = match (&self.search, &entry, &self.volume) {
+                (Some(_), BrowserEntry::Primary(entry), Some(volume)) => volume.path(entry, &mut path),
+                _ => None,
+            };
+            let mut start = [0u8; PATH_BYTES];
+            let start = self.path(&mut start);
+            let found = found.and_then(|path| if start.is_empty() { Some(path) } else { path.strip_prefix(start)?.strip_prefix('/') });
+            let used = w.shorten(found.unwrap_or(entry.name()), width - usize::from(dir))?;
             w.put(if dir { b"/" } else { b"" })?;
             w.spaces(width + 1 - used - usize::from(dir))?;
             if kinds > 0 {
@@ -1884,6 +2042,17 @@ impl<'a> Files<'a> {
             }
             return w.put(b"\x1b[m");
         }
+        if let Some((does, what, done)) = self.work_text() {
+            w.put(b"\x1b[")?;
+            w.number(rows as u64)?;
+            w.put(b";1H\x1b[2K\x1b[7m")?;
+            w.put(does)?;
+            w.fit(what.name().as_bytes(), cols.saturating_sub(does.len() + 28))?;
+            w.put(b": ")?;
+            w.number(done.into())?;
+            w.put(b" done. Escape stops.")?;
+            return w.put(b"\x1b[m");
+        }
         // Done as WolfFS sees it; the disk may be behind (ADR-0482).
         let progress = self.progress();
         let kept: &[u8] = match (progress.failed, progress.waits()) {
@@ -1901,8 +2070,10 @@ impl<'a> Files<'a> {
                     w.fit(search.as_str().as_bytes(), cols.saturating_sub(30))?;
                     return w.put(b" (Escape clears)\x1b[m");
                 }
+                None if self.at_trash() => (b" R puts back, Delete deletes, E empties.", None, b""),
                 None => return Some(()),
             },
+            Note::Working => return Some(()),
             Note::Properties => return Some(()),
             Note::Copied => (b" Copied ", self.cut, b": open a folder, press V."),
             Note::Pasted => (b" Copied.", None, kept),
@@ -1910,10 +2081,18 @@ impl<'a> Files<'a> {
             Note::Created => (b" Created.", None, kept),
             Note::Renamed => (b" Renamed.", None, kept),
             Note::Refused(Error::BadName) => (b" Not done: names are 1 to 32 characters, no '/'.", None, b""),
-            Note::Refused(Error::IsADirectory) => (b" Not done: folders can't be copied yet.", None, b""),
+            Note::Refused(Error::IsADirectory) => (b" Not done: a folder of the archive can't be copied.", None, b""),
             Note::Refused(Error::BufferTooSmall) => (b" Not done: file exceeds the operation buffer.", None, b""),
             Note::Refused(Error::ReadOnly) => (b" Not done: the mount is read-only.", None, b""),
-            Note::ConfirmDelete => (b" Delete ", self.confirm, b"? Press Delete again."),
+            Note::ConfirmTrash => (b" Delete ", self.confirm.map(|asked| asked.0), b"? Press Delete again."),
+            Note::Trashed => (b" In the trash (T). Z puts it back.", None, kept),
+            Note::PutBack => (b" Back in /", self.last, kept),
+            Note::ConfirmDelete => (b" Delete for good: ", self.confirm.map(|asked| asked.0), b"? Press Delete again."),
+            Note::ConfirmEmpty => (b" Delete all of it for good? Press E again.", None, b""),
+            Note::Emptied => (b" The trash is empty.", None, kept),
+            Note::Stopped => (b" Stopped.", None, kept),
+            Note::InTrash => (b" Not in the trash: put it back first (R).", None, b""),
+            Note::Refused(Error::Busy) => (b" Not done: something else is under way.", None, b""),
             Note::Deleted => (b" Deleted.", None, kept),
             Note::Cut => (b" Cut ", self.cut, b": open a folder, press V."),
             Note::Moved => (b" Moved.", None, kept),
@@ -1926,7 +2105,9 @@ impl<'a> Files<'a> {
         w.number(rows as u64)?;
         w.put(b";1H\x1b[2K\x1b[7m")?;
         let mut left = cols;
-        for part in [lead, held.as_ref().map_or(&b""[..], |h| h.name().as_bytes()), tail] {
+        // Where it is again, not only what.
+        let whole = self.note == Note::PutBack;
+        for part in [lead, held.as_ref().map_or(&b""[..], |h| if whole { h.as_str() } else { h.name() }.as_bytes()), tail] {
             left -= w.fit(part, left)?;
         }
         w.put(b"\x1b[m")
@@ -2001,6 +2182,7 @@ pub const fn error_name(error: Error) -> &'static [u8] {
         Error::Geometry => b"geometry",
         Error::NotFormatted => b"not_formatted",
         Error::Ejected => b"ejected",
+        Error::Busy => b"busy",
         Error::Corrupt => b"corrupt",
         Error::NotFound => b"not_found",
         Error::BufferTooSmall => b"too_large",
@@ -2485,12 +2667,14 @@ mod tests {
     #[test]
     fn delete_asks_once_then_commits_through_wolffs() {
         let mut files = started();
+        // With Shift: for good, not into the trash.
+        files.shift = true;
         let (generation, count, free) = files.summary().unwrap();
         files.key(UP, true, b"");
         // First press asks; another key takes the question back.
         assert_eq!(files.key(DELETE, true, b""), Event::Changed);
         assert_eq!(files.note(), Note::ConfirmDelete);
-        assert_eq!(note_row(&files), " Delete hello.txt? Press Delete again.");
+        assert_eq!(note_row(&files), " Delete for good: hello.txt? Press Delete again.");
         assert_eq!(files.key(DOWN, true, b""), Event::Changed);
         assert_eq!(files.note(), Note::None);
         files.key(UP, true, b"");
@@ -2664,7 +2848,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_keeps_the_source_and_refuses_clashes_and_folders() {
+    fn copy_keeps_the_source_and_refuses_clashes() {
         let mut files = started();
         files.key(UP, true, b"");
         assert_eq!(files.key(KEY_C, true, b"c"), Event::Changed);
@@ -2680,11 +2864,289 @@ mod tests {
         let mut out = [0u8; 64];
         let n = files.read_file("notes/hello.txt", &mut out).unwrap();
         assert_eq!(&out[..n], b"Hello from WolfFS.\n");
-        // Folders can't be copied.
-        files.key(UP, true, b"");
-        files.key(UP, true, b"");
-        files.key(UP, true, b"");
-        assert_eq!(files.key(KEY_C, true, b"c"), Event::Failed(Error::IsADirectory));
+    }
+
+    /// Go on with what is under way until it is done.
+    fn finish(files: &mut Files<'_>) -> Event {
+        for _ in 0..10_000 {
+            match files.go_on() {
+                None | Some(Event::Changed) if files.working() => {}
+                event => return event.expect("the end is told"),
+            }
+        }
+        panic!("it never ends");
+    }
+
+    /// Every path of the volume, and what the files hold.
+    fn tree(files: &mut Files<'_>) -> Vec<(String, Vec<u8>)> {
+        let volume = files.volume.as_ref().unwrap();
+        let mut all: Vec<_> = volume.entries().map(|entry| {
+            let mut path = [0; PATH_BYTES];
+            (volume.path(&entry, &mut path).unwrap().to_string(), entry.is_dir())
+        }).collect();
+        all.sort();
+        all.into_iter().map(|(path, dir)| {
+            let mut out = vec![0; 1 << 17];
+            let len = if dir { 0 } else { files.read_file(&path, &mut out).unwrap() };
+            out.truncate(len);
+            (path, out)
+        }).collect()
+    }
+
+    fn to_trash(files: &mut Files<'_>, name: &str) {
+        files.select(|entry| entry.name() == name);
+        assert_eq!(files.key(DELETE, true, b""), Event::Changed);
+        assert_eq!(files.key(DELETE, true, b""), Event::Committed, "{name}");
+    }
+
+    #[test]
+    fn what_is_deleted_goes_to_the_trash_and_comes_back() {
+        let mut files = started();
+        let before = tree(&mut files);
+        // Nothing was deleted yet.
+        files.key(KEY_T, true, b"t");
+        assert_eq!((names(&files).len(), note_row(&files)), (3, " The trash is empty.".into()));
+        files.select(|entry| entry.name() == "hello.txt");
+        files.key(DELETE, true, b"");
+        assert_eq!(note_row(&files), " Delete hello.txt? Press Delete again.");
+        files.key(DELETE, true, b"");
+        assert_eq!(note_row(&files), " In the trash (T). Z puts it back.");
+        assert_eq!(names(&files), ["docs/", "notes/"]);
+        assert!(files.exists(".trash/hello.txt") && !files.exists("hello.txt"));
+        // At once, by Z, and only once.
+        assert_eq!(files.key(KEY_Z, true, b"z"), Event::Committed);
+        assert_eq!(note_row(&files), " Back in /hello.txt");
+        assert_eq!(files.selected_entry().unwrap().name(), "hello.txt");
+        assert_eq!(files.key(KEY_Z, true, b"z"), Event::None);
+        // A folder goes with what is in it, and another of the name beside it.
+        to_trash(&mut files, "docs");
+        files.make_folder("docs").unwrap();
+        files.write_file("docs/new.txt", b"new").unwrap();
+        to_trash(&mut files, "docs");
+        to_trash(&mut files, "notes");
+        assert_eq!(files.key(KEY_T, true, b"t"), Event::Changed);
+        assert_eq!(names(&files), ["docs/", "docs 2/", "notes/"]);
+        assert!(text(&files).contains(" /Trash"), "{}", text(&files));
+        assert_eq!(note_row(&files), " R puts back, Delete deletes, E empties.");
+        // Nothing is made, named, edited or put in there.
+        for key in [KEY_N, KEY_F, F2] {
+            assert_eq!(files.key(key, true, b""), Event::Changed);
+            assert_eq!((files.note(), files.asking()), (Note::InTrash, false));
+        }
+        files.select(|entry| entry.name() == "notes");
+        files.key(ENTER, true, b"");
+        files.key(KEY_E, true, b"e");
+        assert_eq!((files.note(), names(&files)), (Note::InTrash, vec!["today.txt".into()]));
+        files.key(KEY_X, true, b"x");
+        files.key(KEY_V, true, b"v");
+        assert_eq!(files.note(), Note::InTrash);
+        // Back to where they were, whatever T showed since.
+        files.key(BACKSPACE, true, b"");
+        files.select(|entry| entry.name() == "docs");
+        assert_eq!(files.key(KEY_R, true, b"r"), Event::Committed);
+        files.select(|entry| entry.name() == "docs 2");
+        assert_eq!(files.key(KEY_R, true, b"r"), Event::Failed(Error::AlreadyExists));
+        files.select(|entry| entry.name() == "notes");
+        files.key(KEY_R, true, b"r");
+        assert_eq!(names(&files), ["docs 2/"]);
+        // What is there goes for good, though something is in it.
+        files.key(DELETE, true, b"");
+        assert_eq!(note_row(&files), " Delete for good: docs 2? Press Delete again.");
+        assert_eq!(files.key(DELETE, true, b""), Event::Changed);
+        assert_eq!(files.key(DELETE, true, b""), Event::None);
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!((names(&files).len(), files.note()), (0, Note::Deleted));
+        assert_eq!(files.key(KEY_T, true, b"t"), Event::Changed);
+        let mut after = tree(&mut files);
+        after.retain(|(path, _)| !path.starts_with(".trash"));
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_made_again_and_moved_things_are_known() {
+        let mut files = started();
+        files.make_folder("docs/a").unwrap();
+        files.make_folder("docs/a/b").unwrap();
+        files.write_file("docs/a/b/c.txt", b"c").unwrap();
+        files.trash("docs/a/b/c.txt").unwrap();
+        files.trash("docs").unwrap();
+        files.put_back("c.txt").unwrap();
+        assert!(files.exists("docs/a/b/c.txt"));
+        // Its place is taken by now: it stays in the trash.
+        assert_eq!(files.put_back("docs"), Err(Error::AlreadyExists));
+        // Without the list, or one that says nonsense, back into the root.
+        files.trash("notes/today.txt").unwrap();
+        files.write_file(ORIGINS, b"today.txt/.trash/x\nhello").unwrap();
+        files.put_back("today.txt").unwrap();
+        assert!(files.exists("today.txt"));
+        files.trash("hello.txt").unwrap();
+        files.remove(ORIGINS).unwrap();
+        files.put_back("hello.txt").unwrap();
+        assert!(files.exists("hello.txt"));
+        // What is no thing in the trash, and the trash itself.
+        for name in ["", "none", ".where", "docs/a", ".."] {
+            assert!(files.put_back(name).is_err(), "{name}");
+        }
+        for path in [TRASH, ".trash/docs", ORIGINS] {
+            assert_eq!(files.trash(path), Err(Error::IntoItself));
+        }
+        assert_eq!(files.trash("none"), Err(Error::NotFound));
+        let mut seen = Vec::new();
+        files.trashed(&mut |name, origin| seen.push((name.to_string(), origin.map(str::to_string))));
+        assert_eq!(seen, [("docs".to_string(), None)]);
+    }
+
+    #[test]
+    fn the_trash_is_emptied_by_steps_and_can_be_stopped() {
+        let mut files = started();
+        for at in 0..40 {
+            files.write_file(&format!("docs/{at}"), &[at; 700]).unwrap();
+        }
+        let (_, count, free) = files.summary().unwrap();
+        to_trash(&mut files, "docs");
+        to_trash(&mut files, "hello.txt");
+        files.key(KEY_T, true, b"t");
+        // Asked first, and another key takes it back.
+        files.key(KEY_E, true, b"e");
+        assert_eq!(files.note(), Note::ConfirmEmpty);
+        files.key(DOWN, true, b"");
+        files.key(KEY_E, true, b"e");
+        files.key(DELETE, true, b"");
+        assert_eq!(files.note(), Note::ConfirmDelete);
+        files.key(KEY_E, true, b"e");
+        assert_eq!(files.key(KEY_E, true, b"e"), Event::Changed);
+        assert!(files.working());
+        assert_eq!(files.go_on(), None);
+        assert_eq!(note_row(&files), " Emptying the trash: 1 done. Escape stops.");
+        // Nothing else begins meanwhile, by the shell neither.
+        assert_eq!(files.empty_trash(), Err(Error::Busy));
+        assert_eq!(files.key(DOWN, true, b""), Event::None);
+        for _ in 0..10 {
+            files.go_on();
+        }
+        assert_eq!(files.key(ESCAPE, true, b""), Event::Changed);
+        assert_eq!(files.note(), Note::Stopped);
+        // The rest is there still, and known.
+        let left = files.summary().unwrap().1;
+        assert!(left < count && left > 20, "{left}");
+        let mut known = 0;
+        files.trashed(&mut |_, origin| known += usize::from(origin.is_some()));
+        assert_eq!(known, names(&files).len());
+        files.key(KEY_E, true, b"e");
+        files.key(KEY_E, true, b"e");
+        assert_eq!(finish(&mut files), Event::Committed);
+        // Its folder went too: the root is shown.
+        assert_eq!((names(&files), files.note()), (vec!["notes/".to_string()], Note::Emptied));
+        assert!(files.summary().unwrap().2 > free && !files.exists(TRASH));
+    }
+
+    #[test]
+    fn two_of_a_name_are_told_apart() {
+        let disk = platter(4096);
+        let mut files = started();
+        assert!(files.format_disk(disk).is_ok());
+        files.write_file("a.txt", b"abc").unwrap();
+        files.trash("a.txt").unwrap();
+        files.write_file("a.txt", b"later").unwrap();
+        files.trash("a.txt").unwrap();
+        let mut out = [0; 8];
+        assert_eq!(files.read_file(".trash/a.txt", &mut out), Ok(3));
+        assert_eq!(files.read_file(".trash/a 2.txt", &mut out), Ok(5));
+        files.put_back("a 2.txt").unwrap();
+        assert_eq!(files.read_file("a.txt", &mut out), Ok(5));
+    }
+
+    #[test]
+    fn a_folder_is_copied_whole_or_not_at_all() {
+        let mut files = started();
+        files.make_folder("docs/in").unwrap();
+        files.make_folder("docs/in/deep").unwrap();
+        for at in 0..20 {
+            files.write_file(&format!("docs/in/deep/{at}"), &[at; 600]).unwrap();
+        }
+        files.select(|entry| entry.name() == "docs");
+        assert_eq!(files.key(KEY_C, true, b"c"), Event::Changed);
+        assert_eq!(files.key(KEY_V, true, b"v"), Event::Failed(Error::AlreadyExists));
+        files.key(ENTER, true, b"");
+        assert_eq!(files.key(KEY_V, true, b"v"), Event::Failed(Error::IntoItself));
+        files.go_to("notes");
+        files.cut = Some(Held::of("docs"));
+        files.copying = true;
+        let before = tree(&mut files);
+        // Stopped half way, what was made goes again.
+        assert_eq!(files.key(KEY_V, true, b"v"), Event::Changed);
+        for _ in 0..9 {
+            files.go_on();
+        }
+        assert!(note_row(&files).starts_with(" Copying docs: 9 done."), "{}", note_row(&files));
+        files.key(ESCAPE, true, b"");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!((files.note(), tree(&mut files) == before), (Note::Stopped, true));
+        // Whole, every file the same.
+        files.key(KEY_V, true, b"v");
+        assert_eq!(finish(&mut files), Event::Committed);
+        assert_eq!(files.note(), Note::Pasted);
+        let part = |all: &[(String, Vec<u8>)], start: &str| -> Vec<_> {
+            all.iter().filter_map(|(path, bytes)| Some((path.strip_prefix(start)?.to_string(), bytes.clone()))).collect()
+        };
+        let after = tree(&mut files);
+        assert_eq!(part(&after, "notes/docs"), part(&before, "docs"));
+        assert_eq!(part(&after, "docs"), part(&before, "docs"));
+        // Without room for all of it there is none of it.
+        files.remove("hello.txt").unwrap();
+        let mut at = 0;
+        while files.write_file(&format!("big{at}"), &[7; 90_000]).is_ok() {
+            at += 1;
+        }
+        files.make_folder("more").unwrap();
+        files.go_to("more");
+        files.cut = Some(Held::of("notes/docs"));
+        files.copying = true;
+        let before = tree(&mut files);
+        let mut fills = 0;
+        while files.write_file(&format!("fill{fills}"), &[7; 4000]).is_ok() {
+            fills += 1;
+        }
+        for _ in 0..3 {
+            fills -= 1;
+            files.remove(&format!("fill{fills}")).unwrap();
+        }
+        files.key(KEY_V, true, b"v");
+        assert!(matches!(finish(&mut files), Event::Failed(_)));
+        for at in 0..fills {
+            files.remove(&format!("fill{at}")).unwrap();
+        }
+        assert!(tree(&mut files) == before);
+    }
+
+    #[test]
+    fn a_search_goes_through_the_folders_below() {
+        let mut files = started();
+        files.make_folder("docs/old").unwrap();
+        files.write_file("docs/old/today's.txt", b"x").unwrap();
+        files.write_file("notes/gone today.txt", b"x").unwrap();
+        files.trash("notes/gone today.txt").unwrap();
+        files.key(F3, true, b"");
+        answer(&mut files, "TODAY");
+        // The trash is not looked through from outside it.
+        assert_eq!(names(&files), ["today's.txt", "today.txt"]);
+        assert!(text(&files).contains("docs/old/today's.txt") && text(&files).contains("notes/today.txt"));
+        // Renamed where it is, not into the folder shown.
+        files.key(F2, true, b"");
+        files.key(0x04, true, b"2");
+        assert_eq!(files.key(ENTER, true, b""), Event::Committed);
+        assert!(files.exists("docs/old/today's.txt2"));
+        // A folder that was found opens whole.
+        files.key(ESCAPE, true, b"");
+        files.key(F3, true, b"");
+        answer(&mut files, "old");
+        files.key(ENTER, true, b"");
+        let mut path = [0; PATH_BYTES];
+        assert_eq!((files.path(&mut path), names(&files)), ("docs/old", vec!["today's.txt2".to_string()]));
+        files.key(KEY_T, true, b"");
+        files.key(F3, true, b"");
+        answer(&mut files, "today");
+        assert_eq!(names(&files), ["gone today.txt"]);
     }
 
     #[test]
