@@ -23,9 +23,9 @@
 - PR #703 açık: `claude/vigilant-curie-djd7ef` = 35a8ea4 (0524..0533, main `4370cc6` üzerinde). 4e38621'in P0'ında `normal-boot`
   düştü: ses sınamasında yarış vardı (kısma tuşları ilk sesten önce okunuyordu), sınama 35a8ea4'te düzeltildi. Uyarı denetimi yeşildi.
   Tam yerel sınama 4e38621'de koşuyor. Uyku görüntüsü ve durma sınamaları P0'da `build-and-boot` işine taşındı.
-- Yalnızca yerelde ve bu yedekte (#703 birleşmeden PR dalına itme): 0534 şifreli dosyalar (`vault files on|off`), 81e6e16.
+- Yalnızca yerelde ve bu yedekte (#703 birleşmeden PR dalına itme): 0534 şifreli dosyalar (`vault files on|off`), 81e6e16; 0535 WolfFS'te 16384 kayıt (sayfalı dizin, `wolffs_pages.rs`), eed1f67. 0535 için ana makine WolfFS/WolfFiles testleri, 12 bin dosyalı QEMU sınaması, depolama ve şifreleme sınamaları geçti; tam `make test` ve oturum kapısı daha çalışmadı.
   Sınamalar: wolffs 93, wolf_files 150, terminal_window 132, `qemu_desktop_seal_smoke.py`, `qemu_desktop_people_smoke.py`.
-- Boş: ADR 0535, sistem çağrısı 96.
+- Boş: ADR 0536, sistem çağrısı 96.
 - Sırada: PR'ın birleşmesi ve main P0; ölçülü önyükleme (PCR), WolfStore, donanım, 1024'ten çok dosya;
   WolfBridge'de PE32, D3DCompile, DirectSound/WASAPI, WolfDX hızı.
 
