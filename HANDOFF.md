@@ -1,5 +1,21 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-29 (akşam) — tek etkin oturum, WolfBridge
+
+- PR #696, #699, #700, #701 birleşti. main `9ab99a3`, P0'ı yeşil (koşu 52542056527).
+- Diğer oturumun yerel WolfBridge kaynağı hiçbir yerde bulunamadı (dal yok, makine bağlı değil). Yeniden yazıldı.
+- Yerel dal `wolfbridge` = PR dalı `claude/vigilant-curie-djd7ef`:
+  - 0514 yürütülebilir sayfalar, 0515 PE64 yükleyici ve Win32/NT, 0516 programların aileleri, 0517 pencere/yazı tipi çağrıları
+  - 0518 pencereli programlar (gui.exe ve yayımlanmış Notepad2), 0519 Winsock (net.exe), 0520 C++ istisnaları (throw.exe, 7-Zip 24.09)
+- Sınamalar: `make test` 0 hata (943f929); masaüstü listesinin 31 sınaması (d3a3b51); Windows sınaması 1 ve 2 işlemcide (60c78fb);
+  e1000e-desktop, https ve windows_net (943f929). Uyarı: normal, nvme/ahci/protected/e1000e-desktop 0.
+- `user/win` = sistem kitaplıkları, `user/winpe` = konakta sınanan kısım. Programın çağırdığı ama olmayan işlev programı adını söyleyerek bitirir;
+  sahte başarı yok.
+- Sonraki boş numaralar: ADR 0521, sistem çağrısı 96.
+- Sırada: winmm (ses) -> PE32 -> WolfDX/Direct3D; WolfLinux, WolfDarwin; uyku görüntüsü için anahtar yönetimi (TPM ya da parola);
+  sonra donanım, uygulama ve güvenlik paketleri (kullanıcının 6. isteği).
+- İndirilen TinyCC kaynağını kapta derlemek izin denetiminde reddedildi; başka yoldan denenmedi.
+
 ## Güncelleme 2026-12-29 — masaüstü, görüntüleme ve erişilebilirlik paketi
 
 Kullanıcı isteği: sanal masaüstü, WolfFont, tasarım, çözünürlük/DPI, erişilebilirlik, WolfAudio ve ekran
