@@ -47,6 +47,7 @@ pub const PORT_STRIDE: usize = 0x10;
 /// Interrupter register set offsets, relative to RTSOFF.
 pub const RT_INTERRUPTER0: usize = 0x20;
 pub const IR_IMAN: usize = 0x00;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const IR_IMOD: usize = 0x04;
 pub const IR_ERSTSZ: usize = 0x08;
 pub const IR_ERSTBA: usize = 0x10;
@@ -61,6 +62,7 @@ pub const USBCMD_HSEE: u32 = 1 << 3;
 
 pub const USBSTS_HCH: u32 = 1 << 0;
 pub const USBSTS_HSE: u32 = 1 << 2;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const USBSTS_EINT: u32 = 1 << 3;
 #[cfg(test)]
 pub const USBSTS_PCD: u32 = 1 << 4;
@@ -73,6 +75,7 @@ pub const CRCR_RCS: u64 = 1 << 0;
 pub const CRCR_CRR: u64 = 1 << 3;
 
 pub const IMAN_IP: u32 = 1 << 0;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const IMAN_IE: u32 = 1 << 1;
 pub const ERDP_EHB: u64 = 1 << 3;
 
@@ -124,6 +127,7 @@ pub const SPEED_SUPER: u32 = 4;
 pub const TRB_LINK: u32 = 6;
 pub const TRB_ENABLE_SLOT: u32 = 9;
 pub const TRB_DISABLE_SLOT: u32 = 10;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const TRB_NOOP_COMMAND: u32 = 23;
 #[cfg(test)]
 pub const TRB_TRANSFER_EVENT: u32 = 32;
@@ -143,6 +147,7 @@ pub const CC_SUCCESS: u8 = 1;
 pub const CC_TRB_ERROR: u8 = 5;
 #[cfg(test)]
 pub const CC_NO_SLOTS: u8 = 9;
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub const CC_SLOT_NOT_ENABLED: u8 = 11;
 
 /// Extended capability IDs (table 7-1).
@@ -417,6 +422,7 @@ impl PortMap {
     }
 
     /// The (first, last) ports of the protocol with this major revision.
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn range(&self, major: u8) -> Option<(u8, u8)> {
         self.protocols
             .iter()
@@ -512,6 +518,7 @@ fn control(kind: u32, cycle: bool) -> u32 {
     (kind << TRB_TYPE_SHIFT) | u32::from(cycle)
 }
 
+#[cfg(any(test, feature = "xhci-smoke"))]
 pub fn noop_command(cycle: bool) -> Trb {
     Trb {
         parameter: 0,

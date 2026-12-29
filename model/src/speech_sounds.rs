@@ -246,6 +246,13 @@ impl Phrase {
         (self.count, self.at) = (0, 0);
     }
 
+    /// How much of `whole` is said, by the pieces; in the breath after them
+    /// all of it.
+    pub fn said_of(&self, whole: usize) -> usize {
+        let pieces = self.count.saturating_sub(1).max(1);
+        whole * self.at.min(pieces) / pieces
+    }
+
     fn put(&mut self, piece: Piece) {
         if let Some(slot) = self.pieces.get_mut(self.count) {
             *slot = piece;

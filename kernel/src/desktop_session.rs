@@ -15,7 +15,7 @@
 use crate::desktop_output::Shown;
 use crate::hid_keymap::Layout;
 use crate::desktop_screens::{Adapters, Frame, Shared};
-use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, DeviceInfo, Facts, SmpReport, NetConnection, NetConsent, NetInfo, DevicePlace, NetState, SoundChange, SoundInfo, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -63,6 +63,8 @@ pub struct Boot {
     pub power: Option<acpi_walk::PowerPlan>,
     /// What kind of machine it is (ADR-0469).
     pub device: wolfos_model::device_profile::Seen,
+    /// Where the firmware's tables are.
+    pub acpi: crate::acpi_layout::RsdpInfo,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
     /// The fonts file the start-up medium brings (ADR-0449).
@@ -689,22 +691,40 @@ impl Processes for KernelProcs<'_, '_> {
             ));
         }
     }
+    fn sensors(&mut self) -> wolfos_model::power_sensors::Readings {
+        crate::acpi_sensors::readings()
+    }
     fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         let ledger = crate::device_watch::ledger();
         for entry in ledger.entries() {
             each(&DeviceInfo {
-                at: entry.at(),
-                ids: (entry.found.vendor_id, entry.found.device_id),
+                at: DevicePlace::Pci(entry.at()),
+                ids: Some((entry.found.vendor_id, entry.found.device_id)),
                 kind: entry.found.kind(),
+                name: Default::default(),
                 support: entry.state().label(),
                 word: entry.state().word(),
-                dma: entry.dma(),
+                dma: Some(entry.dma()),
                 system: entry.system(),
             });
         }
-        ledger.total()
+        #[cfg(protected_desktop)]
+        let others = crate::device_watch::usb(|ledger| *ledger).entries().inspect(|entry| each(&DeviceInfo::usb(entry))).count();
+        #[cfg(not(protected_desktop))]
+        let others = 0;
+        ledger.total() + others
     }
-    fn stop_device(&mut self, at: wolfos_model::device_manager::At, reset: bool) -> Result<(), &'static str> {
+    fn troubles(&mut self, each: &mut dyn FnMut(&wolfos_model::usb_ledger::Trouble)) {
+        crate::device_watch::log().lines().for_each(each);
+    }
+    fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
+        let at = match at {
+            DevicePlace::Pci(at) => at,
+            #[cfg(protected_desktop)]
+            DevicePlace::Usb(port) => return crate::usb_host::let_go(port, reset),
+            #[cfg(not(protected_desktop))]
+            DevicePlace::Usb(_) => return Err("no USB controller is used"),
+        };
         if reset {
             return crate::device_watch::reset(at);
         }
@@ -1371,6 +1391,23 @@ fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut De
     if crate::desktop_disk::ended() {
         told("The disk refuses writes: the last changes are not on it");
     }
+    #[cfg(protected_desktop)]
+    while let Some((entry, came)) = crate::device_watch::heard() {
+        use wolfos_model::usb_ledger::State;
+        let what = match (came, entry.state) {
+            (true, State::InUse) => "is ready",
+            (true, State::NoDriver) => "has no driver",
+            (true, _) => "does not work",
+            // It was said that it can be.
+            (false, State::LetGo) => continue,
+            (false, _) => "was unplugged",
+        };
+        let text = match entry.name.as_str() {
+            "" => Text::<80>::of(format_args!("USB {} {what}", entry.kind)),
+            name => Text::of(format_args!("{name} {what}")),
+        };
+        told(text.as_str());
+    }
     watch.step(now, |event| {
         let (found, what) = match event {
             Event::Added(found) => (found, "was added"),
@@ -1381,6 +1418,15 @@ fn watch_devices(watch: &mut crate::device_watch::Watch, now: u64, desk: &mut De
     });
 }
 
+/// Ask for the machine's power and temperature, if it is time (ADR-0478).
+/// True once its power button was pressed.
+#[inline(never)]
+fn watch_power(now: u64, desk: &mut Desk<'_>) -> bool {
+    crate::acpi_sensors::step(now, &mut |text| if let Err(error) = desk.notify(Text::<80>::of(text).as_str().as_bytes()) {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=power reason={error}\n"));
+    })
+}
+
 /// Why the desktop can't be shown; the boot then halts as it always did.
 fn unavailable(reason: &str) -> ! {
     serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={reason}\n"));
@@ -1388,7 +1434,7 @@ fn unavailable(reason: &str) -> ! {
 }
 
 /// Whether to look for the mouse: the firmware's word on the 8042 when its
-/// FADT carries the flag, else a bounded probe.
+/// FADT carries the flag, else a bounded probe. Whether it has a wheel.
 fn mouse(boot: &Boot) -> Result<bool, &'static str> {
     if boot.power.as_ref().and_then(|plan| plan.fadt.i8042()) == Some(false) {
         return Err("no_8042");
@@ -1396,11 +1442,24 @@ fn mouse(boot: &Boot) -> Result<bool, &'static str> {
     ps2_mouse::enable()
 }
 
+#[cfg(protected_desktop)]
+use wolfos_model::usb_input::Event as UsbEvent;
+
 enum Input {
     Key(u8),
     Mouse(u8),
+    #[cfg(protected_desktop)]
+    Usb(UsbEvent),
     /// No input waiting, and a Ring 3 process can run a slice.
     Idle,
+}
+
+/// Whether a USB pointer is there.
+fn usb_points() -> bool {
+    #[cfg(protected_desktop)]
+    return crate::usb_host::points();
+    #[cfg(not(protected_desktop))]
+    false
 }
 
 /// The next byte from either port, sleeping until an IRQ brings one: the
@@ -1413,6 +1472,13 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
         services.borrow_mut().poll();
         crate::desktop_disk::carry_on();
         refresh();
+        #[cfg(protected_desktop)]
+        {
+            crate::usb_host::poll();
+            if let Some(event) = crate::usb_host::input() {
+                return Input::Usb(event);
+            }
+        }
         x86_64::instructions::interrupts::disable();
         if *keyboard {
             match ps2_irq::take() {
@@ -1450,6 +1516,41 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
         // stays shown.
         x86_64::instructions::interrupts::enable_and_hlt();
     }
+}
+
+/// One key pressed or let go, on whichever keyboard. Whether the desktop is
+/// to end.
+#[inline(never)]
+fn typed(
+    (usage, down): (u16, bool),
+    desk: &mut Desk<'_>,
+    shown: &mut Shown<'_>,
+    boot: &Boot,
+    packets: &ps2_mouse::Packets,
+    services: &RefCell<Services<'_>>,
+) -> bool {
+    desk.tell_ticks(user_app::ticks());
+    let done = desk.key(usage, down, || facts(boot), shown).map(Some);
+    ran(done, "key", boot, packets, services, desk, shown)
+}
+
+/// What came of a pointer's movement or buttons. Whether the desktop is to
+/// end.
+#[inline(never)]
+fn pointed(
+    done: Result<Option<crate::gfx_raster::Rect>, desk::DeskError>,
+    desk: &mut Desk<'_>,
+    shown: &mut Shown<'_>,
+    boot: &Boot,
+    packets: &ps2_mouse::Packets,
+    services: &RefCell<Services<'_>>,
+) -> bool {
+    let done = done.map(|repaint| {
+        // Restart or Power off chosen in the launcher.
+        let (chosen, action) = desk.take_action();
+        chosen.is_some().then_some(Outcome { repaint, ran: chosen, action })
+    });
+    ran(done, "pointer", boot, packets, services, desk, shown)
 }
 
 /// The input path's counts, said before the desktop stops or tries to.
@@ -1602,20 +1703,49 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
         }
     }
     match action {
+        // Devices stop, and lose their way to memory, before the machine does.
+        #[cfg(protected_desktop)]
+        Action::Poweroff | Action::Reboot if boot.power.is_some() && crate::protected_devices::attached() => {
+            // SAFETY: boot CPU only; `leave` reads it after the desktop.
+            unsafe { LEAVING = boot.power.map(|plan| (action, plan)) };
+            return true;
+        }
         // The desk handles these itself.
         Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
         Action::Halt => {
             return true;
         }
+        Action::Poweroff | Action::Reboot => stop_machine(action, boot.power.as_ref()),
+    }
+    false
+}
+
+/// What the user wants of the machine once its devices are let go.
+#[cfg(protected_desktop)]
+static mut LEAVING: Option<(Action, acpi_walk::PowerPlan)> = None;
+
+/// Power off or restart, if the desktop ended for that.
+#[cfg(protected_desktop)]
+pub fn leave() {
+    // SAFETY: boot CPU only; the desktop that writes it has ended.
+    if let Some((action, plan)) = unsafe { (*(&raw mut LEAVING)).take() } {
+        stop_machine(action, Some(&plan));
+    }
+}
+
+/// Power off or restart. Comes back only if neither can be done.
+#[inline(never)]
+fn stop_machine(action: Action, power: Option<&acpi_walk::PowerPlan>) {
+    match action {
         Action::Poweroff => {
-            let reason = match boot.power.as_ref() {
+            let reason = match power {
                 Some(plan) => acpi_walk::enter_s5(plan),
                 None => "no_fadt",
             };
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_POWEROFF_FAIL reason={reason}\n"));
         }
-        Action::Reboot => {
-            let reason = match boot.power.as_ref() {
+        _ => {
+            let reason = match power {
                 Some(plan) => acpi_walk::reset_through(&plan.fadt, |space, address, value| {
                     serial::write_fmt(format_args!(
                         "WOLFOS_ACPI_RESET revision={} space={} address={:#x} value={:#x}\n",
@@ -1628,7 +1758,6 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_REBOOT_FAIL reason={reason}\n"));
         }
     }
-    false
 }
 
 /// How long `halt` waits for the last programs to end: well past the stall
@@ -1923,6 +2052,8 @@ fn desktop(
     let mut set1 = Set1::new();
     let mut packets = if found == Ok(true) { ps2_mouse::Packets::with_wheel() } else { ps2_mouse::Packets::new() };
     let mut held = 0u8;
+    // What the PS/2 mouse holds, and what USB pointers do.
+    let mut buttons = (0u8, 0u8);
     let mut keyboard = true;
     let mut pointer = shown.arrow;
     let mut focus = desk.focused();
@@ -1948,6 +2079,10 @@ fn desktop(
     // And when it next looks at the clock chip, which counts better.
     let mut look = CLOCK_TICKS;
     let mut watch = crate::device_watch::Watch::new();
+    // What was there from the start is no news.
+    #[cfg(protected_desktop)]
+    while crate::device_watch::heard().is_some() {}
+    crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     loop {
         match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {
             Input::Idle => {
@@ -1971,6 +2106,13 @@ fn desktop(
                 if ran(done, "disk", &boot, &packets, &services, &mut desk, &mut shown) {
                     return halt(&mut desk, &services);
                 }
+                if watch_power(now, &mut desk) {
+                    serial::write_line("WOLFOS_POWER_BUTTON");
+                    let done = desk.power_off().map(Some);
+                    if ran(done, "power", &boot, &packets, &services, &mut desk, &mut shown) {
+                        return halt(&mut desk, &services);
+                    }
+                }
                 if pump(&mut desk, &services) || now >= refreshed + 25 {
                     refreshed = now;
                     match desk.tell_time(user_app::wall()).and_then(|()| desk.after_processes(now, &mut shown)) {
@@ -1981,34 +2123,54 @@ fn desktop(
                 continue;
             }
             Input::Key(byte) => {
-                desk.tell_ticks(user_app::ticks());
                 for event in set1.feed(byte).as_slice() {
-                    let done = desk.key(event.usage, event.down, || facts(&boot), &mut shown).map(Some);
-                    if ran(done, "key", &boot, &packets, &services, &mut desk, &mut shown) {
+                    #[cfg(protected_desktop)]
+                    if event.down && event.usage < 0xe0 {
+                        crate::usb_host::typed();
+                    }
+                    if typed((event.usage, event.down), &mut desk, &mut shown, &boot, &packets, &services) {
                         return halt(&mut desk, &services);
                     }
                 }
             }
             Input::Mouse(byte) => {
                 let Some(motion) = packets.feed(byte) else { continue };
-                if let Err(error) = desk.wheel(motion.wheel) {
-                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=wheel reason={error}\n"));
+                buttons.0 = motion.buttons;
+                let done = desk.wheel(motion.wheel).and_then(|()| {
+                    desk.pointer(motion.dx, motion.dy, buttons.0 | buttons.1, &mut held, &mut shown)
+                });
+                if pointed(done, &mut desk, &mut shown, &boot, &packets, &services) {
+                    return halt(&mut desk, &services);
                 }
-                match desk.pointer(motion.dx, motion.dy, motion.buttons, &mut held, &mut shown) {
-                    Ok(repaint) => {
-                        // Restart or Power off chosen in the launcher.
-                        let (chosen, action) = desk.take_action();
-                        let done = Ok(chosen.is_some().then_some(Outcome { repaint, ran: chosen, action }));
-                        if ran(done, "pointer", &boot, &packets, &services, &mut desk, &mut shown) {
+            }
+            #[cfg(protected_desktop)]
+            Input::Usb(event) => {
+                let done = match event {
+                    UsbEvent::Key { usage, down } => {
+                        if typed((usage, down), &mut desk, &mut shown, &boot, &packets, &services) {
                             return halt(&mut desk, &services);
                         }
+                        None
                     }
-                    Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n")),
+                    UsbEvent::Motion { dx, dy, buttons: now } => {
+                        buttons.1 = now;
+                        Some(desk.pointer(dx, dy, buttons.0 | now, &mut held, &mut shown))
+                    }
+                    UsbEvent::Wheel { steps } => Some(
+                        desk.wheel(steps).and_then(|()| desk.pointer(0, 0, buttons.0 | buttons.1, &mut held, &mut shown)),
+                    ),
+                    UsbEvent::Place { x, y, buttons: now } => {
+                        buttons.1 = now;
+                        Some(desk.pointer_at_glass((x, y), buttons.0 | now, &mut held, &mut shown))
+                    }
+                };
+                if done.is_some_and(|done| pointed(done, &mut desk, &mut shown, &boot, &packets, &services)) {
+                    return halt(&mut desk, &services);
                 }
             }
         }
         // Keys may stand for the mouse, or have changed what is magnified.
-        shown.arrow = pointer || desk.pointer_by_keys();
+        shown.arrow = pointer || desk.pointer_by_keys() || usb_points();
         shown.move_arrow(&desk);
         // A command may have ended a process (kill, Ctrl-C): report it.
         pump(&mut desk, &services);

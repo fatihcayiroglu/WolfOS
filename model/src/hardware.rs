@@ -25,8 +25,8 @@ pub enum Support {
     Used(&'static str),
     /// Works without a driver of its own.
     NotNeeded,
-    /// WolfOS has a driver that passed its QEMU proofs, but a normal boot
-    /// starts no driver that needs DMA.
+    /// There is a driver that passed its QEMU proofs. It needs DMA, so a boot
+    /// starts it only behind an IOMMU, on a machine it was tried on.
     Held(&'static str),
     /// No driver.
     None,

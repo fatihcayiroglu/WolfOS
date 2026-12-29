@@ -140,7 +140,7 @@ impl Router {
         (self.x, self.y)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, wolfos_desktop))]
     pub fn buttons(&self) -> u8 {
         self.buttons
     }

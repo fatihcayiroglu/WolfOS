@@ -101,6 +101,7 @@ impl BootDiff {
     }
 
     /// Nothing is held.
+    #[cfg(any(test, feature = "xhci-smoke"))]
     pub fn idle(&self) -> bool {
         self.modifiers == 0 && self.len == 0
     }

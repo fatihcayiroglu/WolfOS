@@ -27,7 +27,9 @@ use wolfos_model::screenshot::Shot;
 use wolfos_model::display_features::Features;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::device_manager::{At, Dma, parse_at};
+use wolfos_model::usb_ledger::{self, Trouble};
 use wolfos_model::device_profile::{Profile, Seen};
+use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
@@ -53,7 +55,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny",
-    b"screenshot", b"sound", b"devices", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -113,26 +115,77 @@ pub struct Facts {
     pub device: Seen,
 }
 
-/// One PCI function, as `devices` shows it.
+/// A reason as people write it; the serial log has `port_reset_timeout`.
+/// With a precision no more letters than that.
+pub struct Spaced(pub &'static str);
+
+impl core::fmt::Display for Spaced {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut letters = self.0.chars().take(f.precision().unwrap_or(usize::MAX));
+        letters.try_for_each(|letter| core::fmt::Write::write_char(f, if letter == '_' { ' ' } else { letter }))
+    }
+}
+
+/// Where a device is: on the PCI buses, or in a USB port (ADR-0479).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DevicePlace {
+    Pci(At),
+    Usb(usb_ledger::Port),
+}
+
+impl DevicePlace {
+    fn parse(text: &[u8]) -> Option<Self> {
+        parse_at(text).map(Self::Pci).or_else(|| usb_ledger::Port::parse(text).map(Self::Usb))
+    }
+}
+
+impl core::fmt::Display for DevicePlace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pci((bus, device, function)) => write!(f, "{bus:02x}:{device:02x}.{function:x}"),
+            Self::Usb(port) => port.fmt(f),
+        }
+    }
+}
+
+/// One device, as `devices` shows it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceInfo {
-    /// Bus, device, function.
-    pub at: (u8, u8, u8),
-    /// Vendor, device.
-    pub ids: (u16, u16),
+    pub at: DevicePlace,
+    /// Vendor, device, as far as it told.
+    pub ids: Option<(u16, u16)>,
     pub kind: &'static str,
+    /// What a USB device calls itself.
+    pub name: usb_ledger::Name,
     /// What WolfOS does with it.
     pub support: &'static str,
     /// The same in one word.
     pub word: &'static str,
-    /// Whether it can reach memory by itself.
-    pub dma: Dma,
+    /// Whether it can reach memory by itself; a USB device can't.
+    pub dma: Option<Dma>,
     /// Part of the machine rather than a device of its user.
     pub system: bool,
 }
 
+impl DeviceInfo {
+    /// One on a USB port, which only a protected desktop has.
+    #[cfg(any(test, protected_desktop))]
+    pub fn usb(entry: &usb_ledger::Entry) -> Self {
+        Self {
+            at: DevicePlace::Usb(entry.port),
+            ids: entry.ids,
+            kind: entry.kind,
+            name: entry.name,
+            support: entry.state.label(),
+            word: entry.state.word(),
+            dma: None,
+            system: false,
+        }
+    }
+}
+
 /// As many as one reply holds.
-const DEVICES_PER_PAGE: usize = 12;
+const DEVICES_PER_PAGE: usize = 10;
 
 /// What the kernel must do after the shell's output is shown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -382,6 +435,57 @@ fn screens_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
 fn percent(text: &[u8], sizes: &[u16]) -> Option<u16> {
     let text = core::str::from_utf8(text.strip_suffix(b"%").unwrap_or(text)).ok()?;
     sizes.iter().copied().find(|size| text.parse() == Ok(*size))
+}
+
+/// What the sensors say, a line each and in at most 33 columns; false if
+/// there are none (ADR-0478).
+#[inline(never)]
+pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> bool {
+    let mut any = false;
+    let mut line = |text: core::fmt::Arguments<'_>| {
+        put(text);
+        any = true;
+    };
+    for (n, battery) in readings.batteries.iter().enumerate() {
+        let Some(battery) = battery else { continue };
+        let flow = match battery.flow {
+            Flow::Idle => "not in use",
+            Flow::Charging => "charging",
+            Flow::Discharging => "in use",
+        };
+        match battery.percent() {
+            Some(percent) => line(format_args!("Battery {}   {percent}%, {flow}", n + 1)),
+            None => line(format_args!("Battery {}   level not known", n + 1)),
+        }
+        if let Some(minutes) = battery.minutes() {
+            line(format_args!("  {}:{:02} h until {}", minutes / 60, minutes % 60, if battery.flow == Flow::Charging { "full" } else { "empty" }));
+        }
+        match (battery.health(), battery.cycles) {
+            (Some(health), Some(cycles)) => line(format_args!("  health {health}%, {cycles} cycles")),
+            (Some(health), None) => line(format_args!("  health {health}%")),
+            (None, Some(cycles)) => line(format_args!("  {cycles} cycles")),
+            (None, None) => {}
+        }
+    }
+    if let Some(adapter) = readings.adapter {
+        line(format_args!("Charger     {}", if adapter { "connected" } else { "not connected" }));
+    }
+    if let Some(open) = readings.lid_open {
+        line(format_args!("Lid         {}", if open { "open" } else { "closed" }));
+    }
+    for zone in readings.zones.iter().flatten() {
+        let name = core::str::from_utf8(&zone.name).unwrap_or("zone").trim_end_matches('_');
+        let (sign, tenths) = (if zone.now < 0 { "-" } else { "" }, zone.now.unsigned_abs());
+        line(format_args!("Heat {name:<6} {sign}{}.{} C", tenths / 10, tenths % 10));
+    }
+    for (n, fan) in readings.fans.iter().enumerate() {
+        match fan {
+            Some(Fan { speed: Some(speed), .. }) => line(format_args!("Fan {}       {speed} turns a minute", n + 1)),
+            Some(Fan { running: Some(running), .. }) => line(format_args!("Fan {}       {}", n + 1, if *running { "on" } else { "off" })),
+            _ => {}
+        }
+    }
+    any
 }
 
 /// `device`: what kind of machine this is, and why (ADR-0469); `device
@@ -726,15 +830,21 @@ pub trait Processes {
     fn microphone(&mut self, _pid: u64, _allow: bool) -> Result<(), &'static str> {
         Err("microphone consent unavailable")
     }
-    /// The PCI functions there are; how many, which can be more than are
+    /// The devices there are; how many, which can be more than are
     /// given.
     fn devices(&mut self, _each: &mut dyn FnMut(&DeviceInfo)) -> usize {
         0
     }
+    /// What the machine says of its power and temperature (ADR-0478).
+    fn sensors(&mut self) -> Readings {
+        Readings::default()
+    }
     /// Switch a device off that nothing uses, or reset it first (ADR-0470).
-    fn stop_device(&mut self, _at: At, _reset: bool) -> Result<(), &'static str> {
+    fn stop_device(&mut self, _at: DevicePlace, _reset: bool) -> Result<(), &'static str> {
         Err("unavailable")
     }
+    /// What went wrong with devices, the oldest first.
+    fn troubles(&mut self, _each: &mut dyn FnMut(&Trouble)) {}
     /// Every program's connection, and the network; None without a device.
     fn network(&mut self, _each: &mut dyn FnMut(&NetConnection)) -> Option<NetInfo> {
         None
@@ -1221,6 +1331,11 @@ impl Reply {
 
     /// One line of text; what does not fit is cut as with `put`.
     fn line(&mut self, text: core::fmt::Arguments<'_>) {
+        self.put_fmt(text);
+        self.put(b"\r\n");
+    }
+
+    fn put_fmt(&mut self, text: core::fmt::Arguments<'_>) {
         struct Put<'a>(&'a mut Reply);
         impl core::fmt::Write for Put<'_> {
             fn write_str(&mut self, text: &str) -> core::fmt::Result {
@@ -1229,7 +1344,6 @@ impl Reply {
             }
         }
         let _ = core::fmt::Write::write_fmt(&mut Put(self), text);
-        self.put(b"\r\n");
     }
 
     fn hex(&mut self, value: u64) {
@@ -1299,32 +1413,28 @@ impl Reply {
         }
     }
 
-    /// `00:02.0 8086:10d3 Ethernet                  82574L, held`
+    /// `00:02.0 8086:10d3 Ethernet                  82574L, held`, or
+    /// `usb1.2 0627:0001 keyboard, QEMU USB Keyboard, in use`.
     fn device(&mut self, device: &DeviceInfo) {
-        let nibbles = |value: u16, digits: u32, out: &mut Self| {
-            for i in (0..digits).rev() {
-                out.put(&[b"0123456789abcdef"[usize::from(value >> (4 * i) & 0xf)]]);
-            }
-        };
-        nibbles(device.at.0.into(), 2, self);
-        self.put(b":");
-        nibbles(device.at.1.into(), 2, self);
-        self.put(b".");
-        nibbles(device.at.2.into(), 1, self);
-        self.put(b" ");
-        nibbles(device.ids.0, 4, self);
-        self.put(b":");
-        nibbles(device.ids.1, 4, self);
-        self.put(b" ");
-        self.put(device.kind.as_bytes());
-        for _ in device.kind.len()..26 {
-            self.put(b" ");
+        self.put_fmt(format_args!("{} ", device.at));
+        if let Some((vendor, id)) = device.ids {
+            self.put_fmt(format_args!("{vendor:04x}:{id:04x} "));
         }
-        self.put(device.support.as_bytes());
+        if device.dma.is_some() {
+            self.put_fmt(format_args!("{:26}", device.kind));
+        } else {
+            self.put_fmt(format_args!("{}, ", device.kind));
+            if !device.name.as_str().is_empty() {
+                self.put_fmt(format_args!("{}, ", device.name.as_str()));
+            }
+        }
+        self.put_fmt(format_args!("{}", Spaced(device.support)));
         // Bridges carry the transfers of others.
-        if device.dma != Dma::Off && !device.system {
+        if let Some(dma @ (Dma::On | Dma::Isolated)) = device.dma
+            && !device.system
+        {
             self.put(b", DMA ");
-            self.put(device.dma.label().as_bytes());
+            self.put(dma.label().as_bytes());
         }
         self.put(b"\r\n");
     }
@@ -1858,13 +1968,25 @@ impl Shell {
                 }
                 return true;
             }
+            b"sensors" => {
+                reply.ran = Some("sensors");
+                let any = sensor_lines(&procs.sensors(), &mut |text| reply.line(text));
+                if !any {
+                    reply.put(b"this machine tells of no battery, temperature or fan\r\n");
+                }
+                return true;
+            }
             [b'd', b'e', b'v', b'i', b'c', b'e', b's', rest @ ..] if rest.is_empty() || rest[0] == b' ' => {
                 reply.ran = Some("devices");
                 let mut parts = words(trim(rest));
-                if let (Some(verb @ (b"stop" | b"reset")), Some(at), None) = (parts.next(), parts.next().and_then(parse_at), parts.next()) {
+                if let (Some(verb @ (b"stop" | b"reset")), Some(at), None) = (parts.next(), parts.next().and_then(DevicePlace::parse), parts.next()) {
                     let reset = verb == b"reset";
                     match procs.stop_device(at, reset) {
-                        Ok(()) => reply.put(if reset { &b"reset and switched off\r\n"[..] } else { b"switched off: it can be taken out\r\n" }),
+                        Ok(()) => reply.put(match (at, reset) {
+                            (DevicePlace::Usb(_), true) => &b"it is looked at anew\r\n"[..],
+                            (_, true) => b"reset and switched off\r\n",
+                            _ => b"switched off: it can be taken out\r\n",
+                        }),
                         Err(why) => {
                             reply.put(b"devices: ");
                             reply.put(why.as_bytes());
@@ -1873,12 +1995,29 @@ impl Shell {
                     }
                     return true;
                 }
+                if trim(rest) == b"errors" {
+                    let mut any = false;
+                    procs.troubles(&mut |trouble| {
+                        any = true;
+                        let Trouble { second, what, why, times } = trouble;
+                        reply.put_fmt(format_args!("{:4}:{:02}  {what}: ", second / 60, second % 60));
+                        reply.put_fmt(format_args!("{}", Spaced(why)));
+                        if *times > 1 {
+                            reply.put_fmt(format_args!(", {times} times"));
+                        }
+                        reply.put(b"\r\n");
+                    });
+                    if !any {
+                        reply.put(b"no device had trouble\r\n");
+                    }
+                    return true;
+                }
                 let page = match trim(rest) {
                     b"" => Some(1),
                     text => core::str::from_utf8(text).ok().and_then(|t| t.parse::<usize>().ok()).filter(|&p| p != 0),
                 };
                 let Some(page) = page else {
-                    reply.put(b"devices [PAGE] | devices stop|reset BB:DD.F\r\n");
+                    reply.put(b"devices [PAGE] | devices errors\r\ndevices stop|reset BB:DD.F|usbN[.N]\r\n");
                     return true;
                 };
                 let first = (page - 1).saturating_mul(DEVICES_PER_PAGE);
@@ -3053,7 +3192,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices mem status clear\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (with Alt the window, with Shift the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format,\r\n    disk install | update | rollback | trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices sensors mem status\r\n  layouts, layout tr | us | de | ..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: the window, Shift: the screen with the pointer)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list | info | install FILE | remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format,\r\n    disk install|update|rollback|trust\r\n  halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE],\r\n    open APP|FOLDER|FILE\r\n  keys (docs/keys.txt): arrows, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3724,10 +3863,10 @@ mod tests {
         assert!(action == Action::Setup(tablet) && shown.contains("device: Tablet, chosen\r\nfound: Laptop, the SMBIOS chassis type\r\n"), "{shown}");
         assert_eq!(ask(b"device auto\r", tablet).0, Action::Setup(Setup::PLAIN));
         let (action, shown) = ask(b"device toaster\r", tablet);
-        assert!(action == Action::None && shown.contains("device auto | desktop | laptop | tablet | 2in1 | minipc | workstation | server | virtual\r\n"), "{shown}");
+        assert!(action == Action::None && shown.contains("device auto | desktop | laptop | tablet | 2in1 | minipc | workstation | server | virtual | aio\r\n"), "{shown}");
         let mut none = Reply::new();
         device_command(b"", facts(), &mut none);
-        assert_eq!(text(&none), "device: Desktop, found: the firmware does not say\r\nbattery: not known, lid: not known\r\n");
+        assert_eq!(text(&none), "device: Unknown PC, found: the firmware does not say\r\nbattery: not known, lid: not known\r\n");
     }
 
     #[test]
@@ -4263,7 +4402,7 @@ mod tests {
     #[test]
     fn sound_lists_streams_and_changes_one_program_only() {
         #[derive(Default)]
-        struct Loud { devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)>, stopped: Vec<(At, bool)> }
+        struct Loud { readings: Readings, devices: usize, unlisted: usize, streams: Vec<SoundInfo>, device: bool, set: Vec<(u64, SoundChange)>, mic: Vec<(u64, bool)>, stopped: Vec<(DevicePlace, bool)>, troubles: Vec<Trouble>, usb: Vec<wolfos_model::usb_ledger::Entry> }
         impl Processes for Loud {
             fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
             fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
@@ -4275,14 +4414,22 @@ mod tests {
                 self.mic.push((pid, allow));
                 Ok(())
             }
+            fn sensors(&mut self) -> Readings {
+                self.readings
+            }
             fn devices(&mut self, each: &mut dyn FnMut(&DeviceInfo)) -> usize {
                 for n in 0..self.devices {
-                    each(&DeviceInfo { at: (0, n as u8, 0), ids: (0x8086, 0x10d3), kind: "Ethernet", support: "82574L, held", word: "idle", dma: if n == 0 { Dma::On } else { Dma::Off }, system: false });
+                    let dma = Some(if n == 0 { Dma::On } else { Dma::Off });
+                    each(&DeviceInfo { at: DevicePlace::Pci((0, n as u8, 0)), ids: Some((0x8086, 0x10d3)), kind: "Ethernet", name: usb_ledger::Name::default(), support: "82574L, held", word: "idle", dma, system: false });
                 }
-                self.devices + self.unlisted
+                self.usb.iter().for_each(|entry| each(&DeviceInfo::usb(entry)));
+                self.devices + self.usb.len() + self.unlisted
             }
-            fn stop_device(&mut self, at: At, reset: bool) -> Result<(), &'static str> {
-                if at.0 == 0 {
+            fn troubles(&mut self, each: &mut dyn FnMut(&Trouble)) {
+                self.troubles.iter().for_each(each);
+            }
+            fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
+                if matches!(at, DevicePlace::Pci((0, ..))) {
                     return Err("other devices depend on it");
                 }
                 self.stopped.push((at, reset));
@@ -4326,23 +4473,56 @@ mod tests {
         run("mic deny 3", &mut procs);
         assert_eq!(procs.mic, [(3, true), (3, false)]);
         assert!(run("devices", &mut procs).contains("no devices here\r\n"));
+        assert!(run("sensors", &mut procs).contains("this machine tells of no battery, temperature or fan\r\n"));
+        let battery = wolfos_model::power_sensors::Battery {
+            design: Some(50000), full: Some(40000), cycles: Some(310), flow: Flow::Discharging, rate: Some(10000), remaining: Some(22800),
+            ..Default::default()
+        };
+        procs.readings.batteries = [Some(battery), Some(Default::default())];
+        (procs.readings.adapter, procs.readings.lid_open) = (Some(false), Some(true));
+        procs.readings.zones[0] = Some(wolfos_model::power_sensors::Zone { name: *b"THM_", now: 415, passive: None, critical: None });
+        procs.readings.zones[1] = Some(wolfos_model::power_sensors::Zone { name: *b"THM1", now: -5, passive: None, critical: None });
+        procs.readings.fans = [Some(Fan { speed: Some(2300), running: Some(true) }), Some(Fan { speed: None, running: Some(false) }), Some(Fan::default()), None];
+        let said = run("sensors", &mut procs);
+        assert!(said.contains(
+            "Battery 1   57%, in use\r\n  2:16 h until empty\r\n  health 80%, 310 cycles\r\nBattery 2   level not known\r\n\
+             Charger     not connected\r\nLid         open\r\nHeat THM    41.5 C\r\nHeat THM1   -0.5 C\r\n\
+             Fan 1       2300 turns a minute\r\nFan 2       off\r\n"
+        ), "{said}");
         procs.devices = 14;
         let first = run("devices", &mut procs);
-        assert!(first.contains("\r\n00:0b.0 8086:10d3 Ethernet                  82574L, held\r\nmore: devices 2\r\n"), "{first}");
-        assert!(!first.contains("00:0c.0"));
+        assert!(first.contains("\r\n00:09.0 8086:10d3 Ethernet                  82574L, held\r\nmore: devices 2\r\n"), "{first}");
+        assert!(!first.contains("00:0a.0"));
         assert!(first.contains("\r\n00:00.0 8086:10d3 Ethernet                  82574L, held, DMA ON\r\n"), "{first}");
         let second = run("devices 2", &mut procs);
-        assert!(second.contains("00:0c.0") && second.contains("00:0d.0") && !second.contains("more"), "{second}");
+        assert!(second.contains("00:0a.0") && second.contains("00:0d.0") && !second.contains("more"), "{second}");
         assert!(run("devices 3", &mut procs).contains("no devices here\r\n"));
         procs.unlisted = 5;
         assert!(run("devices 2", &mut procs).contains("5 more were found and are not listed\r\n"));
-        for bad in ["devices stop", "devices stop 01:00", "devices stop 01:00.0 now", "devices 0", "devices x", "devices 1 2", "devices 99999999999999999999999"] {
-            assert!(run(bad, &mut procs).contains("devices [PAGE] | devices stop|reset BB:DD.F\r\n"), "{bad}");
+        for bad in ["devices stop", "devices stop 01:00", "devices stop 01:00.0 now", "devices 0", "devices x", "devices 1 2", "devices 99999999999999999999999", "devices stop usb", "devices stop usb1.16", "devices error"] {
+            assert!(run(bad, &mut procs).contains("devices [PAGE] | devices errors\r\ndevices stop|reset BB:DD.F|usbN[.N]\r\n"), "{bad}");
         }
-        for (line, said) in [("devices stop 01:00.0", "switched off: it can be taken out\r\n"), ("devices reset 01:00.0", "reset and switched off\r\n"), ("devices stop 00:1f.0", "devices: other devices depend on it\r\n")] {
+        for (line, said) in [("devices stop 01:00.0", "switched off: it can be taken out\r\n"), ("devices reset 01:00.0", "reset and switched off\r\n"), ("devices stop 00:1f.0", "devices: other devices depend on it\r\n"),
+            ("devices stop usb3.2", "switched off: it can be taken out\r\n"), ("devices reset usb3.2", "it is looked at anew\r\n")] {
             assert!(run(line, &mut procs).contains(said), "{line}");
         }
-        assert_eq!(procs.stopped, [((1, 0, 0), false), ((1, 0, 0), true)]);
+        let port = DevicePlace::parse(b"usb3.2").unwrap();
+        assert_eq!(procs.stopped, [(DevicePlace::Pci((1, 0, 0)), false), (DevicePlace::Pci((1, 0, 0)), true), (port, false), (port, true)]);
+        // USB devices come after the board's own.
+        let DevicePlace::Usb(port) = port else { panic!() };
+        let entry = wolfos_model::usb_ledger::Entry { port, ids: Some((0x627, 1)), kind: "keyboard", name: usb_ledger::Name::from_descriptor(&[8, 3, b'K', 0, b'e', 0, b'y', 0]), ..Default::default() };
+        procs.usb = vec![entry, wolfos_model::usb_ledger::Entry { ids: None, name: usb_ledger::Name::default(), kind: "device", state: wolfos_model::usb_ledger::State::Failed("port_reset_timeout"), ..entry }];
+        let said = run("devices 2", &mut procs);
+        assert!(said.contains("\r\nusb3.2 0627:0001 keyboard, Key, in use\r\nusb3.2 device, port reset timeout\r\n"), "{said}");
+        // Twelve lines as long as they get are not cut.
+        procs.usb = vec![wolfos_model::usb_ledger::Entry { name: usb_ledger::Name::from_descriptor(&[[58, 3].as_slice(), &[b'x', 0].repeat(28)].concat()), kind: "smart card reader", state: wolfos_model::usb_ledger::State::LetGo, ..entry }; 10];
+        (procs.devices, procs.unlisted) = (0, 0);
+        assert_eq!(run("devices", &mut procs).matches("let go, can be pulled out\r\n").count(), 10);
+        assert!(run("devices errors", &mut procs).contains("no device had trouble\r\n"));
+        let trouble = Trouble { second: 75, what: wolfos_model::usb_ledger::What::Usb(port), why: "transfer_timeout", times: 1 };
+        procs.troubles = vec![trouble, Trouble { second: 3700, what: wolfos_model::usb_ledger::What::Disk, why: "unplugged", times: 3 }];
+        let said = run("devices errors", &mut procs);
+        assert!(said.contains("\r\n   1:15  usb3.2: transfer timeout\r\n  61:40  disk: unplugged, 3 times\r\n"), "{said}");
         assert!(run(&format!("devices {}", usize::MAX), &mut procs).contains("no devices here\r\n"));
         // The help still fits one reply, its last line included.
         assert!(run("help", &mut procs).contains("sound [PID 0-100|mute|unmute]\r\n"));

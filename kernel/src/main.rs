@@ -637,7 +637,11 @@ mod vtd_driver_proof;
 mod vtd_unit;
 // Several drivers behind the one unit, around the desktop (ADR-0435).
 #[cfg(protected_desktop)]
-mod vtd_devices;
+mod protected_devices;
+#[cfg(protected_desktop)]
+mod protected_units;
+#[cfg(protected_desktop)]
+mod amdvi_isolation_probe;
 #[cfg(all(
     feature = "ahci-iommu-smoke",
     any(
@@ -752,19 +756,27 @@ compile_error!("ahci-fault-smoke must be built without the other AHCI proofs: ea
 mod ahci_iommu_smoke;
 #[cfg(feature = "ahci-wolffs-smoke")]
 mod ahci_wolffs_smoke;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod xhci_layout;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
+mod xhci_regs;
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod hid_report;
 // The USB desktop flavors decode their keyboard in the desktop itself.
 #[cfg(all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")))]
 mod usb_keyboard;
 #[cfg(all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")))]
 mod input_event;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod xhci_device;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(any(feature = "xhci-smoke", protected_desktop))]
 mod usb_storage;
+// USB sound, for the proof's driver and the desktop's (ADR-0476).
+#[cfg(any(feature = "usb-audio-smoke", protected_desktop))]
+mod usb_audio_stream;
+// The desktop's own USB host: keyboards, pointers and a disk (ADR-0474).
+#[cfg(protected_desktop)]
+mod usb_host;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
@@ -777,6 +789,8 @@ mod iommu_qemu_smoke;
 mod qemu_edu_msi;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_lapic_msi;
+#[cfg(amdvi_unit)]
+mod amdvi_unit;
 #[cfg(feature = "qemu-amdvi-smoke")]
 mod amdvi_qemu_smoke;
 #[cfg(feature = "acpi-s3-smoke")]
@@ -919,7 +933,7 @@ mod terminal_smoke;
 mod desktop_terminal_smoke;
 #[cfg(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 mod desktop_terminal_live;
-#[cfg(feature = "usb-desktop-terminal-smoke")]
+#[cfg(any(feature = "usb-desktop-terminal-smoke", protected_desktop))]
 mod usb_boot_hid;
 #[cfg(any(test, feature = "qemu-qxl-rom-smoke"))]
 mod qxl_rom_contract;
@@ -1100,6 +1114,8 @@ mod aml;
 mod pci_osc;
 mod acpi_pm_timer;
 mod acpi_walk;
+#[cfg(wolfos_desktop)]
+mod acpi_sensors;
 #[cfg(wolfos_desktop)]
 mod device_watch;
 #[cfg(wolfos_desktop)]
@@ -2502,6 +2518,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             cpus: mp.cpus().len(),
             pci: pci_summary,
             power,
+            acpi: acpi_info,
             hhdm: hhdm.offset,
             medium: start_medium::find(),
             fonts: start_medium::fonts(),
@@ -2517,7 +2534,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         {
             desktop_session::prepare(boot);
             #[cfg(protected_desktop)]
-            vtd_devices::run(hhdm.offset, entries);
+            {
+                protected_devices::run(hhdm.offset, entries);
+                desktop_session::leave();
+            }
             #[cfg(not(protected_desktop))]
             if !vtd_driver_proof::verify(hhdm.offset, entries) {
                 serial::write_fmt(format_args!("WOLFOS_{}_IOMMU_TEST_FAILED\n", vtd_driver_proof::TAG));

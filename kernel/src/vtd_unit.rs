@@ -1,18 +1,18 @@
 //! What every session behind an Intel VT-d unit shares (ADR-0200, ADR-0395,
 //! ADR-0435): the unit's registers and fault records, the sealed state its
 //! producers check, and publishing, checking and revoking the frames of one
-//! device. `vtd_driver_proof` runs one driver over it, `vtd_devices` several.
+//! device. `vtd_driver_proof` runs one driver over it, `protected_devices` several.
 
 use crate::dma_protection::{
     DmaAccess as PolicyAccess, DmaDomain, DmaMappingLease, InvalidationCompletion,
-    InvalidationRequest, PciDevice,
+    InvalidationEvidence, InvalidationRequest, PciDevice,
 };
 use crate::iommu_backend::{
-    DeclaredUnit, DmaAccess, DmaPageTables, IommuError, IommuMmioWindow, IommuTablePage,
+    DeclaredUnit, DmaAccess, DmaPageTables, DmaTablesApplied, IommuError, IommuMmioWindow, IommuTablePage,
     IommuUnitRegisters, PciFunction, VTD_IR_TABLE_ENTRIES, VTD_REG_CAP, VTD_REG_ECAP,
     VTD_REG_FSTS, VTD_REG_VERSION, VtdCapabilities,
     VtdContextTable, VtdIotlbGranularity, VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdRootTable,
-    VtdRootTableVerified, VtdUnitOwner, flush_vtd_domain_iotlb_queued,
+    VtdDomainIotlbFlushed, VtdRootTableVerified, VtdUnitOwner, flush_vtd_domain_iotlb_queued,
 };
 #[cfg(not(protected_desktop))]
 use crate::iommu_backend::{VTD_REG_GCMD, VTD_REG_GSTS, flush_vtd_domain_iotlb};
@@ -22,7 +22,7 @@ use crate::vtd_ir_layout::{GSTS_IRES, GSTS_QIES, GSTS_TES};
 #[cfg(not(protected_desktop))]
 use crate::vtd_driver_proof::TAG;
 #[cfg(protected_desktop)]
-use crate::vtd_devices::TAG;
+use crate::protected_devices::TAG;
 
 pub(crate) const PAGE_BYTES: usize = 4096;
 pub(crate) const PAGE: u64 = PAGE_BYTES as u64;
@@ -325,66 +325,17 @@ pub(crate) fn refused(stage: &'static str) -> impl Fn(IommuError) -> &'static st
     }
 }
 
-/// Apply one ledger request to the page tables, run `before` (TE on for
-/// the first publish), then prove the invalidation through the sealed
-/// producer for the unit's mode: the register producer before interrupt
-/// remapping, the queued one after (VT-d forbids register invalidation
-/// while QI is on). The ledger accepts the completion only with that
-/// producer's evidence for this exact request (ADR-0140); any failure
-/// records the request failed.
-pub(crate) fn complete<const N: usize>(
+/// Apply one ledger request to the page tables, then have `flush` prove the
+/// invalidation through a sealed producer of the unit. The ledger accepts the
+/// completion only with that producer's evidence for this exact request
+/// (ADR-0140); any failure records the request failed.
+pub(crate) fn complete<const N: usize, E: Into<InvalidationEvidence>>(
     domain: &mut DmaDomain<N>,
     request: InvalidationRequest,
     tables: &mut DmaPageTables<'_>,
-    unit: &mut Unitregs<'_>,
-    seal: &mut Seal<'_, '_>,
-    before: impl FnOnce(&mut Unitregs<'_>, &mut Seal<'_, '_>) -> Result<(), &'static str>,
+    flush: impl FnOnce(DmaTablesApplied) -> Result<E, &'static str>,
 ) -> Result<InvalidationCompletion, &'static str> {
-    let flushed = tables
-        .apply(request)
-        .map_err(refused("table_apply"))
-        .and_then(|applied| {
-            before(unit, seal)?;
-            match &seal.ir {
-                #[cfg(protected_desktop)]
-                None => Err("ir_token_missing"),
-                #[cfg(not(protected_desktop))]
-                None => {
-                    let evidence = flush_vtd_domain_iotlb(
-                        &seal.owner,
-                        &seal.root,
-                        unit,
-                        seal.root_table,
-                        &*seal.context,
-                        applied,
-                        MAX_POLLS,
-                    )
-                    .map_err(refused("iotlb_register"))?;
-                    unit.iotlb_register += 1;
-                    Ok(evidence)
-                }
-                Some(ir) => {
-                    let evidence = flush_vtd_domain_iotlb_queued(
-                        &mut seal.owner,
-                        unit,
-                        seal.declared,
-                        &seal.root,
-                        ir,
-                        seal.root_table,
-                        &*seal.context,
-                        applied,
-                        MAX_POLLS,
-                    )
-                    .map_err(refused("iotlb_queued"))?;
-                    if !evidence.queued() || evidence.granularity() != VtdIotlbGranularity::Domain {
-                        return Err("iotlb_queued_granularity");
-                    }
-                    unit.iotlb_queued += 1;
-                    Ok(evidence)
-                }
-            }
-        });
-    match flushed {
+    match tables.apply(request).map_err(refused("table_apply")).and_then(flush) {
         Ok(evidence) => domain
             .record_invalidation_complete(evidence)
             .map_err(|_| "ledger_rejected_completion"),
@@ -395,19 +346,65 @@ pub(crate) fn complete<const N: usize>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn revoke<const N: usize>(
-    domain: &mut DmaDomain<N>,
-    tables: &mut DmaPageTables<'_>,
+/// The sealed VT-d flush for the unit's mode: the register producer before
+/// interrupt remapping, the queued one after (VT-d forbids register
+/// invalidation while QI is on).
+pub(crate) fn flush(
     unit: &mut Unitregs<'_>,
     seal: &mut Seal<'_, '_>,
+    applied: DmaTablesApplied,
+) -> Result<VtdDomainIotlbFlushed, &'static str> {
+    match &seal.ir {
+        #[cfg(protected_desktop)]
+        None => Err("ir_token_missing"),
+        #[cfg(not(protected_desktop))]
+        None => {
+            let evidence = flush_vtd_domain_iotlb(
+                &seal.owner,
+                &seal.root,
+                unit,
+                seal.root_table,
+                &*seal.context,
+                applied,
+                MAX_POLLS,
+            )
+            .map_err(refused("iotlb_register"))?;
+            unit.iotlb_register += 1;
+            Ok(evidence)
+        }
+        Some(ir) => {
+            let evidence = flush_vtd_domain_iotlb_queued(
+                &mut seal.owner,
+                unit,
+                seal.declared,
+                &seal.root,
+                ir,
+                seal.root_table,
+                &*seal.context,
+                applied,
+                MAX_POLLS,
+            )
+            .map_err(refused("iotlb_queued"))?;
+            if !evidence.queued() || evidence.granularity() != VtdIotlbGranularity::Domain {
+                return Err("iotlb_queued_granularity");
+            }
+            unit.iotlb_queued += 1;
+            Ok(evidence)
+        }
+    }
+}
+
+pub(crate) fn revoke<const N: usize, E: Into<InvalidationEvidence>>(
+    domain: &mut DmaDomain<N>,
+    tables: &mut DmaPageTables<'_>,
     leases: &mut [Option<DmaMappingLease>; N],
     frames: &Mapped<N>,
     role: usize,
+    flush: impl FnOnce(DmaTablesApplied) -> Result<E, &'static str>,
 ) -> Result<(), &'static str> {
     let lease = leases[role].take().ok_or("role_not_mapped")?;
     let request = domain.unmap(lease).map_err(|_| "ledger_unmap")?;
-    let completion = complete(domain, request, tables, unit, seal, |_, _| Ok(()))?;
+    let completion = complete(domain, request, tables, flush)?;
     let InvalidationCompletion::Revoked(range) = completion else {
         return Err("revocation_record_mismatch");
     };
@@ -416,7 +413,6 @@ pub(crate) fn revoke<const N: usize>(
     }
     Ok(())
 }
-
 
 /// What a unit's own registers say of it.
 pub(crate) struct Described {

@@ -1,5 +1,5 @@
-//! PS/2 mouse on the i8042's auxiliary port: the standard three-byte
-//! packet decoder (pure, host-tested) and, in the kernel, the bounded
+//! PS/2 mouse on the i8042's auxiliary port: the packet decoder, of three
+//! bytes or, for a mouse with a wheel, four (pure, host-tested) and, in the kernel, the bounded
 //! controller sequence that turns the port and the mouse's reports on.
 //!
 //! Encodings come from the reference copies in the project's refs folder:
@@ -219,8 +219,9 @@ mod controller {
     }
 
     /// Turn the auxiliary port and the mouse's reports on, with its IRQ
-    /// enabled in the controller's mode byte; whether it has a wheel. Keyboard input is held off
-    /// meanwhile and turned back on before returning, either way.
+    /// enabled in the controller's mode byte; whether it has a wheel.
+    /// Keyboard input is held off meanwhile and turned back on before
+    /// returning, either way.
     pub fn enable() -> Result<bool, &'static str> {
         command(KBD_DISABLE)?;
         // Anything already waiting belongs to no one now.
@@ -331,5 +332,19 @@ mod tests {
         for (dx, dy, b) in [(40, 30, 0), (-127, 127, 1), (0, -64, 4), (127, -127, 3)] {
             assert_eq!(packet(&mut p, wire(dx, dy, b)), Some(Motion { dx, dy, buttons: b, wheel: 0 }));
         }
+    }
+
+    #[test]
+    fn a_mouse_with_a_wheel_sends_a_fourth_byte() {
+        let mut p = Packets::with_wheel();
+        for (byte, wheel) in [(1u8, 1), (0xff, -1), (0, 0), (0x80, -128)] {
+            assert_eq!(packet(&mut p, [0x08 | 0x10, 0xfe, 0]), None);
+            assert_eq!(p.feed(byte), Some(Motion { dx: -2, dy: 0, buttons: 0, wheel }));
+        }
+        // Its turns count even where the motion overflowed.
+        assert_eq!(packet(&mut p, [0x08 | 0x40, 9, 9]), None);
+        assert_eq!(p.feed(2), Some(Motion { dx: 0, dy: 0, buttons: 0, wheel: 2 }));
+        // The next first byte is looked at as one.
+        assert_eq!((p.feed(0x01), p.dropped()), (None, 1));
     }
 }

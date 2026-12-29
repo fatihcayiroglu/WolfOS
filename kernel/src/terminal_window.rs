@@ -737,7 +737,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Changes, Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, App, CORES, CoreState, CoreTicks, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
+    use super::desktop_shell::{Action, App, CORES, CoreState, CoreTicks, DevicePlace, Facts, Installed, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell, Spaced, sensor_lines};
     use super::gfx_raster::Rect;
     use core::cell::RefCell;
     use wolfos_model::paint::{Covers, Glyphs, Map, Painter, detailed};
@@ -749,6 +749,7 @@ pub mod desk {
     use super::wolf_files::{self, Files};
     use super::wolf_settings::{self, Change, NetNow, Settings};
     use wolfos_model::net_policy::{self, Name, Policy};
+    use wolfos_model::power_sensors::Flow;
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
     use super::{Keymap, encode};
@@ -767,6 +768,7 @@ pub mod desk {
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
     use wolfos_model::device_manager::Dma;
     use wolfos_model::device_profile::Profile;
+    use wolfos_model::usb_ledger;
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
@@ -931,6 +933,9 @@ pub mod desk {
     /// The most a paste adds to the command line.
     const PASTE_BYTES: usize = 120;
     const DELETE: u16 = 0x4c;
+    const BACKSPACE: u16 = 0x2a;
+    const E: u16 = 0x08;
+    const S: u16 = 0x16;
     /// A notice's longest text, and how long it stays (3 s at 100 Hz).
     const NOTICE_BYTES: usize = 80;
     const NOTICE_TICKS: u64 = 300;
@@ -939,7 +944,19 @@ pub mod desk {
     const LEFT: u16 = 0x50;
     const RIGHT: u16 = 0x4f;
     /// WolfMonitor's pages.
-    const MONITOR_PAGES: u8 = 4;
+    const MONITOR_PAGES: u8 = 5;
+    const DEVICE_PAGE: u8 = 3;
+    /// Devices shown at once, between a head of two rows and the last row.
+    const DEVICE_ROWS: usize = MONITOR_ROWS - 3;
+
+    /// What the page of devices shows (ADR-0479).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum DeviceView {
+        List,
+        One(DevicePlace),
+        Troubles,
+    }
+
     /// Status bar and frames sit this far below the top and apart.
     /// The status bar fills the first screen's top edge, as tall as its two
     /// rows and a margin above and below; the work area begins under it.
@@ -1317,6 +1334,12 @@ pub mod desk {
         /// WolfMonitor's page (ADR-0366): the machine, its processors, or
         /// where each program runs. Left and Right turn them.
         monitor_page: u8,
+        device_view: DeviceView,
+        /// The chosen row of its list, and what came of the last wish.
+        device_row: usize,
+        device_said: &'static str,
+        /// The batteries' charge as the status bar shows it.
+        charge: Option<(u8, Flow)>,
         /// CPU use per process: the ticks each had at the last sample,
         /// the tick that sample was taken at, and the share each used
         /// since the one before, in percent.
@@ -1856,6 +1879,10 @@ pub mod desk {
                 ended: 0,
                 selected: 0,
                 monitor_page: 0,
+                device_view: DeviceView::List,
+                device_row: 0,
+                device_said: "",
+                charge: None,
                 cpu: CpuSample::new(),
                 cores: CoreSample::new(),
                 now: 0,
@@ -2070,6 +2097,7 @@ pub mod desk {
                     self.monitor_page = (self.monitor_page + 1) % MONITOR_PAGES;
                     return self.show_monitor();
                 }
+                _ if self.monitor_page == DEVICE_PAGE => return self.device_key(code),
                 _ if self.monitor_page != 0 => return Ok(()),
                 _ => {}
             }
@@ -2362,7 +2390,9 @@ pub mod desk {
         /// each minute.
         pub fn tell_time(&mut self, unix: Option<u64>) -> Result<(), DeskError> {
             self.facts.unix = unix;
-            if self.minute != self.this_minute() {
+            let charge = self.procs.as_deref_mut().and_then(|procs| procs.sensors().charge()).map(|charge| (charge.percent, charge.flow));
+            if self.minute != self.this_minute() || self.charge != charge {
+                self.charge = charge;
                 self.show_status()?;
             }
             Ok(())
@@ -3000,6 +3030,11 @@ pub mod desk {
             self.leaving = Some((action, typed, progress.given));
             self.notify(b"writing your files to the disk first")?;
             Ok(Action::None)
+        }
+
+        /// The machine's power button: as `poweroff`, after the disk.
+        pub fn power_off(&mut self) -> Result<Outcome, DeskError> {
+            Ok(Outcome { repaint: None, ran: None, action: self.leave(Action::Poweroff, false)? })
         }
 
         /// What the person asked for when they left, if the disk has kept
@@ -4189,7 +4224,7 @@ pub mod desk {
                 if !speaker.speaking() || self.helper.spoken.0 != self.helper.shown.0 {
                     return Ok(());
                 }
-                speaker.at()
+                speaker.around()
             };
             let (cols, rows) = self.helper.caption.grid();
             let page = lines(self.helper.narrator.text(), cols, rows).take_while(|&(from, _)| from <= at).count().saturating_sub(1) / rows;
@@ -4681,18 +4716,53 @@ pub mod desk {
             screen: &mut dyn Output,
         ) -> Result<Option<Rect>, DeskError> {
             let (dx, dy) = self.slowed(dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
-            if dx != 0 || dy != 0 {
+            let event = if dx == 0 && dy == 0 {
+                None
+            } else if self.second.is_none() {
+                Some(Event::PointerBy { dx, dy })
+            } else {
+                // Screens of different heights leave corners of the
+                // canvas that neither shows.
+                let from = self.router.pointer();
+                let to = (from.0.saturating_add(dx), from.1.saturating_add(dy));
+                let (x, y) = self.outputs.pointer(from, to).unwrap_or(from);
+                Some(Event::PointerTo { x, y })
+            };
+            self.steer(event, buttons, held, screen)
+        }
+
+        /// The pointer put at one 32768th of the first screen's glass each
+        /// way, as a tablet has it, whichever way the screen is turned.
+        #[cfg(any(test, protected_desktop))]
+        pub fn pointer_at_glass(
+            &mut self,
+            (x, y): (u16, u16),
+            buttons: u8,
+            held: &mut u8,
+            screen: &mut dyn Output,
+        ) -> Result<Option<Rect>, DeskError> {
+            let to = self.sizes()[0].zip(self.screen_view(0)).map(|((width, height), on)| {
+                let along = |at: u16, size: u64| (u64::from(at) * size >> 15) as u32;
+                let (x, y) =
+                    on.turn.shown((width as u32, height as u32), on.inset, (along(x, width), along(y, height)));
+                let (wide, high) = on.view.logical_size();
+                let part = |at: i32, size: u32| on.view.unit(at).clamp(0, size as i32 - 1);
+                (on.left + part(x, wide), on.top + part(y, high))
+            });
+            let event = to.filter(|&to| to != self.router.pointer()).map(|(x, y)| Event::PointerTo { x, y });
+            self.steer(event, buttons, held, screen)
+        }
+
+        /// Follow the pointer to where `event` takes it, then the buttons.
+        fn steer(
+            &mut self,
+            event: Option<Event>,
+            buttons: u8,
+            held: &mut u8,
+            screen: &mut dyn Output,
+        ) -> Result<Option<Rect>, DeskError> {
+            if let Some(event) = event {
                 self.helper.typed = false;
-                let event = if self.second.is_none() {
-                    Event::PointerBy { dx, dy }
-                } else {
-                    // Screens of different heights leave corners of the
-                    // canvas that neither shows.
-                    let from = self.router.pointer();
-                    let to = (from.0.saturating_add(dx), from.1.saturating_add(dy));
-                    let (x, y) = self.outputs.pointer(from, to).unwrap_or(from);
-                    Event::PointerTo { x, y }
-                };
                 let moved = self.router.handle(&mut self.desktop, event)?;
                 if let Some(Delivery::Pointer { id, x, y, buttons }) = moved
                     && let Some(slot) = program(id)
@@ -4761,7 +4831,7 @@ pub mod desk {
             };
             self.gui_tap = false;
             if let Some(slot) = program(id) {
-                self.windows.push(slot, app_windows::Event::wheel(x, y, dy, 0));
+                self.windows.push_motion(slot, app_windows::Event::wheel(x, y, dy, self.router.buttons()));
                 return Ok(());
             }
             let usage = if dy < 0 { UP } else { DOWN };
@@ -4782,6 +4852,17 @@ pub mod desk {
                         let _ = self.settings.key(usage, true, self.speed, self.audio, self.setup.ease);
                     }
                     self.show_settings()?;
+                }
+                MONITOR_ID => {
+                    for _ in 0..steps {
+                        self.monitor_key(usage)?;
+                    }
+                }
+                LAUNCHER_ID => {
+                    for _ in 0..steps {
+                        let _ = self.menu.key(usage, true);
+                    }
+                    self.show_launcher()?;
                 }
                 _ => {}
             }
@@ -5230,6 +5311,11 @@ pub mod desk {
                 line.put(b"  ");
                 line.put(&text[11..]);
             }
+            if let Some((percent, flow)) = self.charge {
+                line.put(b"  battery ");
+                line.number(percent.into());
+                line.put(if flow == Flow::Charging { b"% charging" } else { b"%" });
+            }
             let trying = self.trying().map(|(screen, size)| {
                 let left = self.trying.as_mut().map_or(0, |trying| {
                     trying.left = trying.trial.left(self.now).unwrap_or(0);
@@ -5271,7 +5357,8 @@ pub mod desk {
             match self.monitor_page {
                 1 => return self.show_processors(),
                 2 => return self.show_placement(),
-                3 => return self.show_devices(),
+                DEVICE_PAGE => return self.show_devices(),
+                4 => return self.show_sensors(),
                 _ => {}
             }
             let facts = self.facts;
@@ -5514,42 +5601,192 @@ pub mod desk {
         /// WolfMonitor's last page: the machine and its devices, without
         /// what is part of the board (ADR-0470).
         fn show_devices(&mut self) -> Result<(), DeskError> {
-            const SHOWN: usize = 14;
-            let mut text = Line::<768>::new();
+            match self.device_view {
+                DeviceView::List => self.list_devices(),
+                DeviceView::One(at) => self.show_device(at),
+                DeviceView::Troubles => self.show_troubles(),
+            }
+        }
+
+        #[inline(never)]
+        fn list_devices(&mut self) -> Result<(), DeskError> {
+            let mut text = Line::<1024>::new();
             text.put(b"\x1b[?25l\x1b[H\x1b[2J ");
             text.put(self.setup.device.unwrap_or(self.facts.device.decision.profile).name().as_bytes());
             text.put(b"\r\n DEVICE             USE     DMA");
-            let mut found = 0;
+            let count = self.device_at(usize::MAX).1;
+            // Some may have gone since a key was pressed.
+            self.device_row = self.device_row.min(count.saturating_sub(1));
+            let (chosen, mut row) = (self.device_row, 0);
+            let first = (chosen + 1).saturating_sub(DEVICE_ROWS);
             if let Some(procs) = self.procs.as_deref_mut() {
                 procs.devices(&mut |device| {
                     if device.system {
                         return;
                     }
-                    found += 1;
-                    if found > SHOWN {
+                    let own = row;
+                    row += 1;
+                    if !(first..first + DEVICE_ROWS).contains(&own) {
                         return;
                     }
-                    text.put(b"\r\n ");
-                    let kind = device.kind.as_bytes();
-                    text.put(&kind[..kind.len().min(18)]);
-                    for _ in kind.len().min(18)..19 {
-                        text.put(b" ");
-                    }
-                    text.put(device.word.as_bytes());
-                    for _ in device.word.len()..8 {
-                        text.put(b" ");
-                    }
-                    text.put(match device.dma {
-                        Dma::Off => b"off",
-                        Dma::On => b"ON",
-                        Dma::Isolated => b"walled",
-                    });
+                    text.put(if own == chosen { b"\r\n\x1b[7m " } else { b"\r\n " });
+                    let name = if device.name.as_str().is_empty() { device.kind } else { device.name.as_str() };
+                    let dma = match device.dma {
+                        Some(Dma::Off) => "off",
+                        Some(Dma::On) => "ON",
+                        Some(Dma::Isolated) => "walled",
+                        None => "usb",
+                    };
+                    let _ = core::fmt::write(&mut text, format_args!("{name:18.18} {:8}{dma}\x1b[m", device.word));
                 });
             }
-            if found > SHOWN {
-                text.put(b"\r\n and ");
-                text.number((found - SHOWN) as u64);
-                text.put(b" more");
+            let _ = if count == 0 {
+                core::fmt::write(&mut text, format_args!("\r\n No devices   E: errors"))
+            } else {
+                core::fmt::write(&mut text, format_args!("\r\n {} of {count}  Enter: more  E: errors", chosen + 1))
+            };
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// The device in a row of WolfMonitor's list, and how many there are.
+        fn device_at(&mut self, row: usize) -> (Option<DevicePlace>, usize) {
+            let (mut found, mut count) = (None, 0);
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.devices(&mut |device| if !device.system {
+                    if count == row {
+                        found = Some(device.at);
+                    }
+                    count += 1;
+                });
+            }
+            (found, count)
+        }
+
+        /// All there is to know of one device, and what can be done with it.
+        #[inline(never)]
+        fn show_device(&mut self, at: DevicePlace) -> Result<(), DeskError> {
+            let mut text = Line::<1024>::new();
+            text.put(b"\x1b[?25l\x1b[H\x1b[2J ");
+            let mut there = false;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.devices(&mut |device| {
+                    if device.at != at {
+                        return;
+                    }
+                    there = true;
+                    let name = if device.name.as_str().is_empty() { device.kind } else { device.name.as_str() };
+                    let _ = core::fmt::write(&mut text, format_args!("{name:.32}\r\n\r\n Kind    {:.24}\r\n Place   {at}", device.kind));
+                    if let Some((vendor, id)) = device.ids {
+                        let _ = core::fmt::write(&mut text, format_args!("\r\n Number  {vendor:04x}:{id:04x}"));
+                    }
+                    let _ = core::fmt::write(&mut text, format_args!("\r\n Use     {:.24}\r\n State   {}", Spaced(device.support), device.word));
+                    let memory = match device.dma {
+                        Some(Dma::Off) => "cannot reach it",
+                        Some(Dma::On) => "NOT LIMITED",
+                        Some(Dma::Isolated) => "its own domain only",
+                        None => "through its controller",
+                    };
+                    let _ = core::fmt::write(&mut text, format_args!("\r\n Memory  {memory}"));
+                });
+                let mut last = None;
+                procs.troubles(&mut |trouble| if matches!((trouble.what, at), (usb_ledger::What::Usb(port), DevicePlace::Usb(own)) if port == own) {
+                    last = Some(*trouble);
+                });
+                if let Some(trouble) = last {
+                    let _ = core::fmt::write(&mut text, format_args!("\r\n Error   {:.24}", Spaced(trouble.why)));
+                }
+            }
+            if !there {
+                text.put(b"It is no longer there.");
+            }
+            if !self.device_said.is_empty() {
+                let _ = core::fmt::write(&mut text, format_args!("\r\n\r\n {:.32}", self.device_said));
+            }
+            text.put(b"\r\n");
+            if there {
+                text.put(b"\r\n S  let go, to take it out\r\n R  reset");
+            }
+            text.put(b"\r\n Esc  the list");
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// What went wrong with devices, the newest first.
+        #[inline(never)]
+        fn show_troubles(&mut self) -> Result<(), DeskError> {
+            let mut text = Line::<1024>::new();
+            text.put(b"\x1b[?25l\x1b[H\x1b[2J Device errors, the newest last");
+            // Two rows each; the first of them give way to later ones.
+            const SHOWN: usize = (MONITOR_ROWS - 3) / 2;
+            let (mut lines, mut count) = ([None; SHOWN], 0);
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.troubles(&mut |trouble| {
+                    lines[count % SHOWN] = Some(*trouble);
+                    count += 1;
+                });
+            }
+            for n in count.saturating_sub(SHOWN)..count {
+                let Some(usb_ledger::Trouble { second, what, why, times }) = lines[n % SHOWN] else { continue };
+                let _ = core::fmt::write(&mut text, format_args!("\r\n {}:{:02} {what}", second / 60, second % 60));
+                if times > 1 {
+                    let _ = core::fmt::write(&mut text, format_args!(", {times} times"));
+                }
+                let _ = core::fmt::write(&mut text, format_args!("\r\n   {:.30}", Spaced(why)));
+            }
+            if count == 0 {
+                text.put(b"\r\n No device had trouble.");
+            }
+            text.put(b"\r\n Esc  the list");
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// A key on WolfMonitor's page of devices.
+        #[inline(never)]
+        fn device_key(&mut self, code: u16) -> Result<(), DeskError> {
+            match (self.device_view, code) {
+                (DeviceView::List, UP) => self.device_row = self.device_row.saturating_sub(1),
+                // Drawing the list keeps it inside.
+                (DeviceView::List, DOWN) => self.device_row += 1,
+                (DeviceView::List, ENTER) => {
+                    let Some(at) = self.device_at(self.device_row).0 else { return Ok(()) };
+                    (self.device_view, self.device_said) = (DeviceView::One(at), "");
+                }
+                (DeviceView::List, E) => self.device_view = DeviceView::Troubles,
+                (DeviceView::One(at), S | R) => {
+                    let done = self.procs.as_deref_mut().map_or(Err("unavailable"), |procs| procs.stop_device(at, code == R));
+                    self.device_said = match (done, at, code) {
+                        (Err(why), ..) => why,
+                        (Ok(()), DevicePlace::Usb(_), R) => "It is looked at anew.",
+                        (Ok(()), _, R) => "Reset and switched off.",
+                        (Ok(()), ..) => "It can be taken out now.",
+                    };
+                }
+                (DeviceView::One(_) | DeviceView::Troubles, ESCAPE | BACKSPACE | ENTER) => self.device_view = DeviceView::List,
+                _ => return Ok(()),
+            }
+            self.show_devices()
+        }
+
+        /// WolfMonitor's sensors: power and temperature (ADR-0478).
+        #[inline(never)]
+        fn show_sensors(&mut self) -> Result<(), DeskError> {
+            let mut text = Line::<768>::new();
+            text.put(b"\x1b[?25l\x1b[H\x1b[2J");
+            let readings = self.procs.as_deref_mut().map(|procs| procs.sensors()).unwrap_or_default();
+            // One more would scroll the first away.
+            let mut left = MONITOR_ROWS;
+            let any = sensor_lines(&readings, &mut |line| {
+                if left == 0 {
+                    return;
+                }
+                text.put(if left == MONITOR_ROWS { b" " } else { b"\r\n " });
+                let _ = core::fmt::write(&mut text, line);
+                left -= 1;
+            });
+            if !any {
+                text.put(b" No battery, temperature or fan");
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -5888,6 +6125,13 @@ pub mod desk {
     struct Line<const N: usize> {
         bytes: [u8; N],
         len: usize,
+    }
+
+    impl<const N: usize> core::fmt::Write for Line<N> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            self.put(text.as_bytes());
+            Ok(())
+        }
     }
 
     impl<const N: usize> Line<N> {
@@ -6537,6 +6781,17 @@ pub mod desk {
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(true));
             desk.key(usage(b'x'), true, facts, &mut b.screen).unwrap();
             assert_eq!(row(&desk, 1), "wolf:~$ x");
+            desk.key(usage(b'x'), false, facts, &mut b.screen).unwrap();
+            // The other way, and Shift doesn't stay held either.
+            for (usage, down) in
+                [(LEFT_ALT, true), (LEFT_SHIFT, true), (TAB, true), (TAB, false), (LEFT_SHIFT, false), (LEFT_ALT, false)]
+            {
+                desk.key(usage, down, facts, &mut b.screen).unwrap();
+            }
+            assert_eq!(desk.focused(), Some(MONITOR_ID));
+            alt_tab(&mut desk, &mut b.screen);
+            desk.key(usage(b'y'), true, facts, &mut b.screen).unwrap();
+            assert_eq!(row(&desk, 1), "wolf:~$ xy");
             // Tab without Alt is the terminal's.
             desk.key(TAB, true, facts, &mut b.screen).unwrap();
             desk.key(TAB, false, facts, &mut b.screen).unwrap();
@@ -6694,6 +6949,20 @@ pub mod desk {
             let got = events(&mut desk, pid, handle);
             assert!(got.contains(&app_windows::Event::button(5, 7, 0, true, 1)), "{got:?}");
             assert!(got.contains(&app_windows::Event::button(5, 7, 0, false, 0)), "{got:?}");
+            // The wheel is heard by the window under the pointer.
+            for steps in [1, 1, -3] {
+                desk.wheel(steps).unwrap();
+            }
+            assert_eq!(events(&mut desk, pid, handle), [app_windows::Event::wheel(5, 7, -1, 0)]);
+            desk.show(SETTINGS_ID).unwrap();
+            let (mx, my, _, _) = desk.window(SETTINGS_ID).unwrap();
+            let row = desk.settings.selected();
+            to(&mut desk, mx + 4, my + 4, &mut 0, &mut b.screen);
+            desk.wheel(1).unwrap();
+            assert_ne!(desk.settings.selected(), row);
+            assert!(events(&mut desk, pid, handle).iter().all(|event| event.bytes[0] != app_windows::WHEEL));
+            desk.show(TERMINAL_ID).unwrap();
+            desk.show(app).unwrap();
             // The close button asks the program; the window stays.
             frame_button(&mut desk, app, CLOSE, &mut b.screen);
             assert_eq!(events(&mut desk, pid, handle).last(), Some(&app_windows::Event::close()));
@@ -7977,6 +8246,12 @@ pub mod desk {
             answer(&mut desk, ENTER_KEY, &mut b.screen);
             let on = desk.screen_view(0).unwrap();
             assert_eq!((on.view.logical_size(), on.turn, on.top), ((720, 1280), Turn::Quarter, 600));
+            // A tablet's places are the glass's, however it is turned.
+            for (at, wanted) in [((0, 0), (0, 1879)), ((32767, 0), (0, 600)), ((0, 32767), (719, 1879)), ((16384, 16384), (360, 1239))] {
+                desk.pointer_at_glass(at, 0, &mut held, &mut b.screen).unwrap();
+                assert_eq!(desk.pointer_at(), wanted, "{at:?}");
+            }
+            assert_eq!(desk.pointer_at_glass((16384, 16384), 0, &mut held, &mut b.screen).unwrap(), None, "it is there already");
             // Both show the same: the primary's desktop, whole, on the other.
             say(&mut desk, b"screens second mirror\r", &mut b.screen);
             answer(&mut desk, ENTER_KEY, &mut b.screen);
@@ -9330,6 +9605,13 @@ pub mod desk {
             assert!(!desk.leaving());
             // Told once, they may.
             assert_eq!(halt(&mut desk, &mut b.screen), Action::Halt);
+            // The machine's own button waits for the disk just so.
+            reach(10, 9, false);
+            assert_eq!(desk.power_off().unwrap().action, Action::None);
+            assert!(desk.leaving());
+            reach(10, 10, false);
+            assert_eq!(go_on!(), Some(Action::Poweroff));
+            assert_eq!(desk.power_off().unwrap().action, Action::Poweroff);
         }
 
         #[test]
@@ -9662,13 +9944,29 @@ pub mod desk {
         struct Reported(Shared, usize);
 
         impl Processes for Reported {
+            fn sensors(&mut self) -> wolfos_model::power_sensors::Readings {
+                use wolfos_model::power_sensors::{Battery, Readings};
+                let battery = Battery { full: Some(100), remaining: Some(self.1 as u32), flow: Flow::Charging, ..Battery::default() };
+                Readings { batteries: [Some(battery), None], adapter: Some(true), ..Readings::default() }
+            }
             fn devices(&mut self, each: &mut dyn FnMut(&super::super::desktop_shell::DeviceInfo)) -> usize {
                 for n in 0..16 {
                     let (kind, word, dma) = if n % 2 == 0 { ("Ethernet", "none", Dma::On) } else { ("wireless or other network", "in use", Dma::Isolated) };
                     // The second is a bridge, which is not shown.
-                    each(&super::super::desktop_shell::DeviceInfo { at: (0, n, 0), ids: (1, 1), kind, support: "", word, dma, system: n == 1 });
+                    each(&super::super::desktop_shell::DeviceInfo { at: super::super::desktop_shell::DevicePlace::Pci((0, n, 0)), ids: Some((1, 1)), kind, name: Default::default(), support: "82574L_held", word, dma: Some(dma), system: n == 1 });
                 }
                 16
+            }
+            fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
+                assert_eq!(at, DevicePlace::Pci((0, 14, 0)));
+                if reset { Err("other devices depend on it") } else { Ok(()) }
+            }
+            fn troubles(&mut self, each: &mut dyn FnMut(&usb_ledger::Trouble)) {
+                use usb_ledger::{Port, Trouble, What};
+                for second in 0..8 {
+                    each(&Trouble { second, what: What::Disk, why: "write_failed", times: 1 });
+                }
+                each(&Trouble { second: 68, what: What::Usb(Port { root: 4, route: 1 }), why: "transfer_timeout", times: 3 });
             }
             fn spawn(&mut self, name: &str, image: &[u8]) -> Result<u64, &'static str> {
                 self.0.spawn(name, image)
@@ -9741,12 +10039,44 @@ pub mod desk {
             assert_eq!(mon_row(&desk, 2).trim_end(), "   1 spin      3 0xc        2   0%");
             desk.monitor_key(RIGHT).unwrap();
             let page: Vec<String> = (0..17).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
-            assert_eq!(page[..5], [" Desktop", " DEVICE             USE     DMA", " Ethernet           none    ON", " Ethernet           none    ON", " wireless or other  in use  walled"]);
-            assert_eq!(page[16], " and 1 more");
+            assert_eq!(page[..5], [" Unknown PC", " DEVICE             USE     DMA", " Ethernet           none    ON", " Ethernet           none    ON", " wireless or other  in use  walled"]);
+            assert_eq!(page[16], " 1 of 15  Enter: more  E: errors");
+            let page = |desk: &Desk| -> Vec<String> { (0..17).map(|r| mon_row(desk, r).trim_end().to_string()).collect() };
+            // Down past the end stays on the last, and the list follows.
+            for _ in 0..20 {
+                desk.monitor_key(DOWN).unwrap();
+            }
+            assert_eq!(page(&desk)[15..], [" wireless or other  in use  walled", " 15 of 15  Enter: more  E: errors"]);
+            assert_eq!(chosen_row(&desk.monitor), Some(15));
+            desk.monitor_key(UP).unwrap();
+            desk.monitor_key(ENTER).unwrap();
+            assert_eq!(page(&desk)[..13], [
+                " Ethernet", "", " Kind    Ethernet", " Place   00:0e.0", " Number  0001:0001", " Use     82574L held", " State   none",
+                " Memory  NOT LIMITED", "", " S  let go, to take it out", " R  reset", " Esc  the list", "",
+            ]);
+            desk.monitor_key(S).unwrap();
+            assert_eq!(page(&desk)[9], " It can be taken out now.");
+            desk.monitor_key(R).unwrap();
+            assert_eq!(page(&desk)[9], " other devices depend on it");
+            desk.monitor_key(ESCAPE).unwrap();
+            desk.monitor_key(E).unwrap();
+            // Nine troubles, of which seven fit.
+            let errors = page(&desk);
+            assert_eq!(errors[..3], [" Device errors, the newest last", " 0:02 disk", "   write failed"]);
+            assert_eq!(errors[13..], [" 1:08 usb4.1, 3 times", "   transfer timeout", " Esc  the list", ""]);
+            desk.monitor_key(BACKSPACE).unwrap();
+            assert_eq!(page(&desk)[0], " Unknown PC");
+            desk.monitor_key(RIGHT).unwrap();
+            let page: Vec<String> = (0..3).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
+            assert_eq!(page, [" Battery 1   4%, charging", " Charger     connected", ""]);
+            desk.tell_time(None).unwrap();
+            let status = String::from_utf8_lossy(&desk.status().row_text(0)).to_string();
+            assert!(status.contains("  battery 4% charging"), "{status}");
             desk.monitor_key(RIGHT).unwrap();
             assert!(mon_row(&desk, 0).starts_with(" CPUs"));
-            desk.monitor_key(LEFT).unwrap();
-            desk.monitor_key(LEFT).unwrap();
+            for _ in 0..3 {
+                desk.monitor_key(LEFT).unwrap();
+            }
             assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
         }
 

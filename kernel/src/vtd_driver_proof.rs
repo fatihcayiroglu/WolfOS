@@ -97,7 +97,7 @@ use crate::vtd_isolation_probe as probe;
 pub(crate) use crate::vtd_unit::PAGE_BYTES;
 use crate::vtd_unit::{
     CANARY, Described, GSTS_ROOT_TABLE_POINTER, IOVA_WIDTH, MARK, MAX_POLLS, Mapped, PAGE, REASON_WRITE,
-    SECOND_LEVEL_PAGES, Seal, Unitregs, agrees, complete, describe, page_bytes, refused, revoke, source_id,
+    SECOND_LEVEL_PAGES, Seal, Unitregs, agrees, complete, describe, flush, page_bytes, refused, revoke, source_id,
     table_page,
 };
 use crate::{pmm, serial};
@@ -379,7 +379,7 @@ fn translated(
                 .map_err(|_| "ledger_map")?;
             leases[role] = Some(lease);
             let te_on = &mut live.te_on;
-            let outcome = complete(&mut domain, publish, &mut tables, unit, &mut seal, |unit, seal| {
+            let outcome = complete(&mut domain, publish, &mut tables, |applied| {
                 if role == 0 {
                     *te_on = true;
                     enable_vtd_unit_os_after_root_verified(
@@ -391,7 +391,7 @@ fn translated(
                     )
                     .map_err(refused("translation_on"))?;
                 }
-                Ok(())
+                flush(unit, &mut seal, applied)
             })?;
             if outcome != InvalidationCompletion::Published {
                 return Err("publish_record_mismatch");
@@ -496,7 +496,7 @@ fn translated(
 
                 // Revoke one read target through the queued producer; its
                 // old address must stop working.
-                revoke(&mut domain, &mut tables, unit, &mut seal, &mut leases, &mapped, REVOKED)?;
+                revoke(&mut domain, &mut tables, &mut leases, &mapped, REVOKED, |applied| flush(unit, &mut seal, applied))?;
                 agrees(&domain, &tables, device, &mapped, REVOKED, false)?;
                 frames.page(REVOKED).fill(MARK);
                 probes.revoke_status = io.read(iova(REVOKED))?;
@@ -530,7 +530,7 @@ fn translated(
         }
         for role in 0..FRAMES {
             if leases[role].is_some() {
-                revoke(&mut domain, &mut tables, unit, &mut seal, &mut leases, &mapped, role)?;
+                revoke(&mut domain, &mut tables, &mut leases, &mapped, role, |applied| flush(unit, &mut seal, applied))?;
             }
             agrees(&domain, &tables, device, &mapped, role, false)?;
             frames.dma[role] = frames.phys[role];

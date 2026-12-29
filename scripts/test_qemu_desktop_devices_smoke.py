@@ -1,0 +1,66 @@
+import unittest
+
+from protected_desktop_smoke import DEVICES
+from qemu_desktop_devices_smoke import check_left_alone, check_used
+
+OFF = "WOLFOS_ACPI_POWEROFF "
+
+
+def log(devices):
+    lines = ["WOLFOS_DEVICES_BEGIN unit=0xfed90000 version=0x10 cap=0xd2 ecap=0xf mgaw=48 fault_records=1 bus_masters_stopped=2 attached=0 te=1 ir=1"]
+    for n, name in enumerate(devices):
+        frames, *kinds = DEVICES[name]
+        lines.append(f"WOLFOS_DEVICE_ATTACHED name={name} bdf=00:0{n + 1}.0 sid={8 * (n + 1):#06x} domain={n + 1} iova_base={0x40_0000_0000 + (n << 30):#x} "
+                     f"mapped={frames} read_only={kinds[0]} write_only={kinds[1]} read_write={kinds[2]} isolation=111111 permits=1")
+    lines += ["WOLFOS_DESKTOP_READY width=1280", "WOLFOS_DESKTOP_HALT"]
+    for n, name in reversed(list(enumerate(devices))):
+        lines.append(f"WOLFOS_DEVICE_CLOSED name={name} domain={n + 1} mappings_revoked={DEVICES[name][0]} detached=1 bus_master_left=0")
+    mapped = sum(DEVICES[name][0] for name in devices)
+    lines += [f"WOLFOS_DEVICES_OK served={len(devices)} iotlb_queued={2 * mapped} iotlb_register=0 iec_queued=1 iqa_latched=1 canary_intact=1 te=0 ir=0",
+              "WOLFOS_DEVICES_RETURNED frames=1 unit_unmapped=1 page_tables_kept=4", OFF + "pm1a_before=0x0001"]
+    return lines
+
+
+class Devices(unittest.TestCase):
+    ALL = ("nvme", "e1000e", "hda")
+
+    def check(self, lines, devices=ALL):
+        return check_used("\r\n".join(lines) + "\r\n", devices, OFF)
+
+    def test_every_device_is_let_go_before_the_machine_is(self):
+        good = log(self.ALL)
+        self.assertIsNone(self.check(good))
+        self.assertIsNone(self.check(log(("ahci",)), ("ahci",)))
+        # Off before the devices were closed.
+        self.assertEqual(self.check([*good[:5], good[-1], *good[5:-1]]), "evidence out of order")
+        for gone in range(len(good)):
+            self.assertIsNotNone(self.check(good[:gone] + good[gone + 1:]), good[gone])
+
+    def test_an_amd_unit_has_lines_of_its_own(self):
+        good = log(self.ALL)
+        mapped = sum(DEVICES[name][0] for name in self.ALL)
+        amd = ["WOLFOS_DEVICES_BEGIN unit=0xfed80000 family=amdvi efr=0x29d3 covered=256 blocked=256 bus_masters_stopped=2 attached=0 te=1 ir=1",
+               *good[1:-3], f"WOLFOS_DEVICES_OK served=3 family=amdvi domain_flushes={2 * mapped} canary_intact=1 te=0 ir=0", *good[-2:]]
+        check = lambda lines, amd: check_used("\r\n".join(lines) + "\r\n", self.ALL, OFF, amd=amd)
+        self.assertIsNone(check(amd, True))
+        self.assertIsNotNone(check(amd, False))
+        self.assertIsNotNone(check(good, True))
+        self.assertIn("mapping", check([line.replace(f"flushes={2 * mapped}", "flushes=1") for line in amd], True))
+
+    def test_a_device_left_out_or_aimed_astray_is_no_normal_boot(self):
+        good = log(self.ALL)
+        for line in ("WOLFOS_DEVICE_LEFT_OUT name=hda reason=x", "WOLFOS_DEVICE_FAULT name=hda", "WOLFOS_DEVICE_OK name=hda unmapped_denied=1"):
+            self.assertIn("forbidden", self.check([*good, line]))
+        self.assertIn("mapping", self.check([line.replace("mappings_revoked=8", "mappings_revoked=7") for line in good]))
+        self.assertIn("domain", self.check([line.replace("domain=2 iova", "domain=1 iova") for line in good]))
+
+    def test_a_machine_whose_devices_are_not_used_has_none_touched(self):
+        good = "WOLFOS_DEVICES_NOT_USED reason=untried_hardware\r\nWOLFOS_DESKTOP_HALT\r\nWOLFOS_DEVICES_NONE\r\n"
+        self.assertIsNone(check_left_alone(good, "untried_hardware"))
+        self.assertIsNotNone(check_left_alone(good, "pci_bridge_present"))
+        self.assertIsNotNone(check_left_alone(good + "WOLFOS_DISK_FOUND bus=nvme\r\n", "untried_hardware"))
+        self.assertIsNotNone(check_left_alone(good.replace("WOLFOS_DESKTOP_HALT\r\n", ""), "untried_hardware"))
+
+
+if __name__ == "__main__":
+    unittest.main()
