@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """QEMU acceptance for the machine's sensors (ADR-0478) and for what WolfOS
-does by them (ADR-0487).
+does by them (ADR-0487, ADR-0498).
 
 QEMU has no battery, so it is given a laptop's table, scripts/acpi/laptop.asl,
 whose programs read what this test puts at the I/O ports of QEMU's
@@ -162,6 +162,41 @@ def saving(iso, folder):
         guest.close()
 
 
+def shining(iso, folder):
+    """The screen's own light is what was chosen, and goes down with it."""
+    table, lamp = folder / "laptop.aml", folder / "lamp"
+    table.write_bytes(bytes.fromhex(TABLE.read_text())[36:])
+    guest = Guest(iso, ["VGA,id=one"], folder, more=[
+        "-device", "pc-testdev", "-acpitable", f"sig=SSDT,rev=2,oem_id=WOLFOS,oem_table_id=LAPTOP,data={table}",
+        "-chardev", f"file,id=lamp,path={lamp}", "-device", "isa-debugcon,iobase=0x5e9,chardev=lamp"])
+    level = lambda percent, why: f"WOLFOS_PANEL_LIGHT_SET percent={percent} for={why}\r?\n"
+    try:
+        guest.wait(READY, seconds=240)
+        guest.wait(r"WOLFOS_PANEL_LIGHT levels=8 lowest=5 highest=100 now=Some\(80\)")
+        put(guest, 57, 0, 41, 23)
+        for command, percent in (("brightness 55", 60), ("brightness up", 80), ("brightness down", 60), ("brightness auto", 80), ("brightness 40", 40)):
+            start = guest.mark()
+            guest.type(command)
+            guest.wait(level(percent, "On"), start, seconds=20)
+        start = guest.mark()
+        guest.type("power saver")
+        guest.wait(level(25, "Dim"), start, seconds=90)
+        guest.wait(level(5, "Dark"), start, seconds=90)
+        guest.press("z")
+        guest.wait(level(40, "On"), start, seconds=10)
+        put(guest, 57, SHUT, 41, 23)
+        guest.wait(level(5, "Dark"), guest.mark(), seconds=20)
+        said = list(lamp.read_bytes())
+        if said != [60, 80, 60, 80, 40, 25, 5, 40, 5]:
+            raise ValueError(f"the screen was made {said} bright")
+        print("PASS: the machine's own screen is as bright as chosen, and dark when nobody looks", flush=True)
+    except Exception:
+        print(guest.text[-4000:])
+        raise
+    finally:
+        guest.close()
+
+
 def pressed(guest):
     start = guest.mark()
     guest.qmp.run("system_powerdown")
@@ -205,9 +240,9 @@ def main():
     iso = parser.parse_args().iso
     with tempfile.TemporaryDirectory() as folder:
         base = pathlib.Path(folder)
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             jobs = []
-            for name, test in (("laptop", laptop), ("bare", bare), ("saving", saving)):
+            for name, test in (("laptop", laptop), ("bare", bare), ("saving", saving), ("shining", shining)):
                 (base / name).mkdir()
                 jobs.append(pool.submit(test, iso, base / name))
             for job in jobs:

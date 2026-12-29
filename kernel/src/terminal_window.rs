@@ -2386,7 +2386,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, power: before.power, lid: before.lid, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, power: before.power, lid: before.lid, bright: before.bright, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2450,7 +2450,7 @@ pub mod desk {
         /// `facts` with what only the desktop knows.
         fn complete(&self, facts: Facts) -> Facts {
             let (width, height) = self.display.unwrap_or((facts.width, facts.height));
-            Facts { width, height, sound: self.speaker.borrow().heard, setup: self.setup, zone: self.zone, screens: self.infos(), ..facts }
+            Facts { panel: self.facts.panel, width, height, sound: self.speaker.borrow().heard, setup: self.setup, zone: self.zone, screens: self.infos(), ..facts }
         }
 
         /// How the desktop is shown on that screen now.
@@ -2474,6 +2474,27 @@ pub mod desk {
         #[cfg(wolfos_desktop)]
         pub fn power(&self) -> (wolfos_model::power_policy::Profile, wolfos_model::power_policy::Lid) {
             (self.setup.power, self.setup.lid)
+        }
+
+        /// How bright the machine's own screen is to be, 0 as it was found.
+        #[cfg(wolfos_desktop)]
+        pub fn bright(&self) -> u8 {
+            self.setup.bright
+        }
+
+        /// How bright that is, where it can be set (ADR-0498).
+        pub fn tell_panel(&mut self, panel: Option<wolfos_model::panel_light::Now>) -> Result<(), DeskError> {
+            if self.facts.panel == panel {
+                return Ok(());
+            }
+            self.facts.panel = panel;
+            self.show_settings()
+        }
+
+        /// Brighter (+1) or darker (-1), if there is such a screen.
+        pub fn brighten(&mut self, step: i8) -> Result<(), DeskError> {
+            let Some(now) = self.facts.panel else { return Ok(()) };
+            self.change_setup(Setup { bright: now.stepped(step), ..self.setup })
         }
 
         /// It is `unix` now, if the machine knows: the status bar follows
@@ -3060,6 +3081,7 @@ pub mod desk {
                     self.change_setup(Setup { letters: LETTERS[next], ..self.setup })?;
                 }
                 Change::Power(step) => self.change_setup(Setup { power: self.setup.power.step(step), ..self.setup })?,
+                Change::Bright(step) => self.brighten(step)?,
                 Change::Lid(step) => self.change_setup(Setup { lid: self.setup.lid.step(step), ..self.setup })?,
                 Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
                 Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
@@ -3332,7 +3354,7 @@ pub mod desk {
                             if known {
                                 (read.width, read.height) = (own.width, own.height);
                             }
-                            (read.setup, read.zone, read.screens) = (own.setup, own.zone, own.screens);
+                            (read.setup, read.zone, read.screens, read.panel) = (own.setup, own.zone, own.screens, own.panel);
                             seen = Some(read);
                             read
                         };
@@ -6409,6 +6431,7 @@ pub mod desk {
             let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
             self.settings.net = self.network_now();
             self.settings.device = self.facts.device.decision;
+            self.settings.panel = self.facts.panel.map(|now| now.level);
             let window = &mut *self.settings_window;
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
@@ -6620,6 +6643,7 @@ pub mod desk {
                 zone: 0,
                 power_plan: true,
                 no_sleep: None,
+                panel: None,
                 device: Default::default(),
             }
         }
@@ -6825,6 +6849,28 @@ pub mod desk {
             assert!(status.contains("display 1024x768"));
             // Every pixel of the desktop was painted.
             assert!(b.screen[..800 * 600].iter().all(|&p| p >> 24 == 0xff));
+        }
+
+        #[test]
+        fn the_brightness_is_chosen_where_there_is_a_screen_for_it() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_layout(KeyLayout::Us).unwrap();
+            type_line(&mut desk, b"brightness 40\r", &mut b.screen);
+            desk.brighten(1).unwrap();
+            assert_eq!(desk.setup.bright, 0);
+            let now = |level| Some(wolfos_model::panel_light::Now { level, darker: 30, brighter: 50 });
+            desk.tell_panel(now(80)).unwrap();
+            type_line(&mut desk, b"brightness 40\r", &mut b.screen);
+            assert_eq!(desk.setup.bright, 40);
+            desk.tell_panel(now(40)).unwrap();
+            desk.brighten(1).unwrap();
+            assert_eq!(desk.setup.bright, 50);
+            // What else is known is read anew; this is not.
+            desk.sample(facts(), (0, 0), &mut b.screen).unwrap();
+            type_line(&mut desk, b"brightness down\r", &mut b.screen);
+            assert_eq!(desk.setup.bright, 30);
         }
 
         #[test]

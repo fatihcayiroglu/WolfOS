@@ -29,7 +29,7 @@ use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::device_manager::{At, Dma, parse_at};
 use wolfos_model::usb_ledger::{self, Trouble};
 use wolfos_model::device_profile::{Profile, Seen};
-use wolfos_model::power_policy;
+use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
@@ -56,7 +56,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
-    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
+    b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
 /// The commands whose last word Tab completes with the volume's names.
@@ -114,6 +114,9 @@ pub struct Facts {
     pub power_plan: bool,
     /// Why the machine can't sleep, if it can't (ADR-0494).
     pub no_sleep: Option<&'static str>,
+    /// How bright the machine's own screen is while it is used, where that
+    /// can be set (ADR-0498).
+    pub panel: Option<panel_light::Now>,
     /// What kind of machine the firmware describes (ADR-0469).
     pub device: Seen,
 }
@@ -545,6 +548,27 @@ fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut R
         None => reply.line(format_args!("screen: stays on")),
     }
     reply.line(format_args!("lid closed: {}", setup.lid.name()));
+}
+
+/// `brightness`: how bright a laptop's own screen is (ADR-0498);
+/// `brightness 60` has it so, and `brightness auto` as it was found.
+#[inline(never)]
+fn brightness_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("brightness");
+    let Some(now) = facts.panel else {
+        return reply.put(b"brightness: no screen of this machine lets it be set\r\n");
+    };
+    let chosen = match wanted {
+        b"" => return reply.line(format_args!("brightness: {}%{}", now.level, if facts.setup.bright == 0 { ", as the firmware left it" } else { "" })),
+        b"auto" => Some(0),
+        b"up" => Some(now.brighter),
+        b"down" => Some(now.darker),
+        number => core::str::from_utf8(number).ok().and_then(|text| text.parse().ok()).filter(|percent| (1..=100).contains(percent)),
+    };
+    match chosen {
+        Some(bright) => reply.action = Action::Setup(Setup { bright, ..facts.setup }),
+        None => reply.put(b"brightness 1 to 100 | up | down | auto\r\n"),
+    }
 }
 
 /// `device`: what kind of machine this is, and why (ADR-0469); `device
@@ -3298,6 +3322,11 @@ impl Shell {
                     Some(why) => reply.line(format_args!("this machine does not hibernate: {}", Spaced(why))),
                 };
             }
+            if let Some(rest) = copy[..n].strip_prefix(b"brightness")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return brightness_command(trim(rest), facts, reply);
+            }
             if let Some(rest) = copy[..n].strip_prefix(b"power")
                 && rest.first().is_none_or(|&b| b == b' ')
             {
@@ -3555,6 +3584,7 @@ mod tests {
             zone: 180,
             power_plan: true,
             no_sleep: None,
+            panel: None,
             device: Seen::default(),
         }
     }
@@ -4786,6 +4816,30 @@ mod tests {
         assert!(run("help", &mut procs).contains("sound [PID 0-100|mute|unmute]\r\n"));
         assert!(run("help", &mut procs).contains("Ctrl-L clears\r\n"));
         assert!(run("sounds", &mut procs).contains("sounds"));
+    }
+
+    #[test]
+    fn brightness_is_set_only_where_there_is_such_a_screen() {
+        let ask = |line: &str, panel: Option<u8>, bright| {
+            let mut shell = Shell::new();
+            let setup = Setup { bright, ..Setup::PLAIN };
+            let mut reply = shell.input(line.as_bytes(), || Facts { panel: panel.map(|level| panel_light::Now { level, darker: 70, brighter: 90 }), setup, ..facts() });
+            let action = core::mem::replace(&mut reply.action, Action::None);
+            (action, text(&reply).to_string())
+        };
+        let set = |bright| Action::Setup(Setup { bright, ..Setup::PLAIN });
+        assert!(ask("brightness\r", None, 0).1.contains("no screen of this machine lets it be set"));
+        assert_eq!(ask("brightness 50\r", None, 0).0, Action::None);
+        assert!(ask("brightness\r", Some(80), 0).1.contains("brightness: 80%, as the firmware left it\r\n"));
+        assert!(ask("brightness\r", Some(80), 80).1.contains("brightness: 80%\r\n"));
+        for (line, bright) in [("brightness 5\r", 5), ("brightness 100\r", 100), ("brightness up\r", 90), ("brightness down\r", 70)] {
+            assert_eq!(ask(line, Some(80), 0).0, set(bright), "{line}");
+        }
+        assert_eq!(ask("brightness auto\r", Some(80), 20).0, set(0));
+        for wrong in ["0", "101", "-5", "half", "5 5"] {
+            let (action, said) = ask(&format!("brightness {wrong}\r"), Some(80), 0);
+            assert!(action == Action::None && said.contains("1 to 100"), "{wrong}: {said}");
+        }
     }
 
     #[test]

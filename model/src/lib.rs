@@ -27,6 +27,7 @@ pub mod pairing;
 pub mod cpu_speed;
 pub mod idle_nap;
 pub mod power_policy;
+pub mod panel_light;
 pub mod power_sensors;
 pub mod usb_ledger;
 pub mod usb_video;

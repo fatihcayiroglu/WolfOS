@@ -144,6 +144,9 @@ pub struct Setup {
     /// What it does about power, and what closing its lid does (ADR-0487).
     pub power: power_policy::Profile,
     pub lid: Lid,
+    /// How bright a laptop's own screen is, in percent; 0 is as it was
+    /// found (ADR-0498).
+    pub bright: u8,
 }
 
 /// The sizes text windows offer: `AUTO`, and those whose cells are whole units.
@@ -168,7 +171,7 @@ impl Default for Setup {
 }
 
 impl Setup {
-    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, ease: Ease::PLAIN, device: None, power: power_policy::Profile::Balanced, lid: Lid::Dark };
+    pub const PLAIN: Self = Self { scales: [AUTO; SCREENS], turns: [Turn::None; SCREENS], place: Place::Right, primary: 0, letters: AUTO, ease: Ease::PLAIN, device: None, power: power_policy::Profile::Balanced, lid: Lid::Dark, bright: 0 };
 
     /// The primary among the screens that are on, and where each one that
     /// shows desktop of its own is, given how large a canvas each shows.
@@ -265,6 +268,11 @@ impl Setup {
                 out(b"\n");
             }
         }
+        if self.bright != 0 {
+            out(b"brightness=");
+            out(&number(self.bright.into()));
+            out(b"\n");
+        }
         if let Some(profile) = self.device {
             out(b"device=");
             out(profile.code().as_bytes());
@@ -309,6 +317,7 @@ impl Setup {
             b"voice" => Language::find(value).map(|language| self.ease.language = language),
             b"voicespeed" => number().filter(|v| RATES.contains(v)).map(|v| self.ease.rate = v),
             b"voicevolume" => number().filter(|&v| v <= 100).map(|v| self.ease.loud = v as u8),
+            b"brightness" => number().filter(|v| (1..=100).contains(v)).map(|v| self.bright = v as u8),
             b"device" => Profile::find(value).map(|profile| self.device = Some(profile)),
             b"power" => power_policy::Profile::find(value).map(|power| self.power = power),
             b"lid" => Lid::find(value).map(|lid| self.lid = lid),
@@ -432,16 +441,16 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, power: power_policy::Profile::Performance, lid: Lid::PowerOff, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below } };
+                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, power: power_policy::Profile::Performance, lid: Lid::PowerOff, bright: 60, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, power: power_policy::Profile::Saver, lid: Lid::PowerOff, device: Some(Profile::Server), ease: Ease { contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=server\npower=saver\nlid=off\n");
+        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, power: power_policy::Profile::Saver, lid: Lid::PowerOff, bright: 5, device: Some(Profile::Server), ease: Ease { contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\nbrightness=005\ndevice=server\npower=saver\nlid=off\n");
         let mut setup = all;
-        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("device", "toaster"), ("power", "fast"), ("lid", ""), ("colour", "1")] {
+        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("device", "toaster"), ("power", "fast"), ("lid", ""), ("brightness", "0"), ("brightness", "101"), ("colour", "1")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");
         }
         assert_eq!(setup, all);

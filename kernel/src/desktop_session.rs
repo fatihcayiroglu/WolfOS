@@ -1455,6 +1455,8 @@ fn facts(boot: &Boot) -> Facts {
         no_sleep: crate::desktop_sleep::refusal(),
         #[cfg(not(protected_desktop))]
         no_sleep: Some("not_in_this_build"),
+        // Told as soon as it is known.
+        panel: None,
     }
 }
 
@@ -1614,6 +1616,7 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
         shown.set_light(desk, light);
         serial::write_fmt(format_args!("WOLFOS_POWER_LIGHT light={light:?} profile={}\n", profile.code()));
     }
+    light_panel(desk, policy.light());
     if let Some(ceiling) = step.ceiling {
         serial::write_fmt(format_args!("WOLFOS_POWER_CEILING percent={ceiling} heat={}\n", policy.slowed()));
     }
@@ -1647,6 +1650,17 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
             }
         }
         OFF.store(NOW, Ordering::Relaxed);
+    }
+}
+
+/// Have a laptop's own screen as bright as it is to be, and see to the keys
+/// for it (ADR-0498).
+#[inline(never)]
+fn light_panel(desk: &mut Desk<'_>, light: power_policy::Light) {
+    let (panel, key) = crate::acpi_sensors::shine(desk.bright(), light);
+    let done = desk.tell_panel(panel).and_then(|()| if key == 0 { Ok(()) } else { desk.brighten(key) });
+    if let Err(error) = done {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=brightness reason={error}\n"));
     }
 }
 
@@ -2566,6 +2580,7 @@ fn desktop(
     while crate::device_watch::heard().is_some() {}
     crate::cpu_speed::start();
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
+    light_panel(&mut desk, power_policy::Light::On);
     loop {
         let input = next(&mut keyboard, &mut pointer, &services, || shown.present(&desk));
         // Two presses are one double click only if they are close in time.

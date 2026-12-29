@@ -13,6 +13,8 @@ use limine::memmap::{Entry, MEMMAP_ACPI_NVS};
 use wolfos_model::acpi_access::{self, Ports};
 use wolfos_model::aml_vm::{Done, Error, Host, ROOT, Space, Vm};
 use wolfos_model::embedded_controller::{self, Controller};
+use wolfos_model::panel_light::{Now, Panel};
+use wolfos_model::power_policy::Light;
 use wolfos_model::power_sensors::{Charge, Flow, Readings, Sensors};
 use x86_64::instructions::port::Port;
 use x86_64::structures::paging::{PageTableFlags, mapper::{Translate, TranslateResult}};
@@ -34,6 +36,9 @@ const LOW: u8 = 10;
 
 struct State {
     sensors: Sensors,
+    panel: Panel,
+    /// A key for a brighter (+1) or a darker (-1) screen was pressed.
+    dimmer: i8,
     reach: Reach,
     /// The embedded controller in the tables, 0 for none.
     controller: u16,
@@ -53,6 +58,8 @@ type Told = (Option<(u8, Flow)>, Option<bool>, Option<bool>, Option<i32>, Option
 static mut VM: Tables = Tables::EMPTY;
 static mut STATE: State = State {
     sensors: Sensors::NEW,
+    panel: Panel::NEW,
+    dimmer: 0,
     reach: Reach { entries: &[], hhdm: 0, ports: Ports { power: [0; 4], smi: 0, controller: None }, controller: Controller::NEW, began: (0, 0) },
     controller: 0,
     button: None,
@@ -262,7 +269,7 @@ impl embedded_controller::Ports for Wires {
 /// clock runs.
 #[inline(never)]
 pub fn start(entries: &'static [&'static Entry], hhdm: u64, info: crate::acpi_layout::RsdpInfo, plan: Option<&acpi_walk::PowerPlan>) {
-    let (State { sensors, reach, controller, button, next, any, .. }, vm) = state();
+    let (State { sensors, panel, reach, controller, button, next, any, .. }, vm) = state();
     (reach.entries, reach.hhdm, reach.began) = (entries, hhdm, (user_app::ticks(), cycles()));
     // Without a FADT nobody knows which ports are the firmware's.
     let Some(plan) = plan else { return };
@@ -312,6 +319,10 @@ pub fn start(entries: &'static [&'static Entry], hhdm: u64, info: crate::acpi_la
         }
     }
     *any = sensors.find(vm, reach);
+    panel.find(vm, reach);
+    if let Some((levels, lowest, highest)) = panel.range() {
+        serial::write_fmt(format_args!("WOLFOS_PANEL_LIGHT levels={levels} lowest={lowest} highest={highest} now={:?}\n", panel.level(0)));
+    }
     *next = user_app::ticks();
     let [adapters, lids, batteries, zones, fans] = sensors.counts();
     serial::write_fmt(format_args!(
@@ -352,7 +363,8 @@ pub fn sleeping() {
 #[cfg(protected_desktop)]
 #[inline(never)]
 pub fn woken() {
-    let (State { reach, button, next, .. }, vm) = state();
+    let (State { panel, reach, button, next, .. }, vm) = state();
+    panel.woken();
     if vm.loaded().names != 0 && vm.child(ROOT, b"_WAK").is_some() {
         let _ = vm.evaluate(reach, ROOT, b"_WAK", &[SUSPENDED]);
     }
@@ -385,7 +397,7 @@ fn find_controller(vm: &mut Tables, reach: &mut Reach) -> u16 {
 /// pressed.
 #[inline(never)]
 pub fn step(now: u64, tell: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> bool {
-    let (State { sensors, reach, controller, button, next, told, warned, any }, vm) = state();
+    let (State { sensors, panel, dimmer, reach, controller, button, next, told, warned, any }, vm) = state();
     if now < *next {
         return false;
     }
@@ -400,7 +412,7 @@ pub fn step(now: u64, tell: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> bool {
             return true;
         }
     }
-    if *controller != 0 && listen(vm, reach, *controller) {
+    if *controller != 0 && listen(vm, reach, *controller, panel.id(), dimmer) {
         return true;
     }
     if !*any || !sensors.step(vm, reach) {
@@ -421,7 +433,7 @@ pub fn step(now: u64, tell: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> bool {
 /// What the embedded controller has to tell: its own program for it runs.
 /// True if that says that the power button was pressed.
 #[inline(never)]
-fn listen(vm: &mut Tables, reach: &mut Reach, id: u16) -> bool {
+fn listen(vm: &mut Tables, reach: &mut Reach, id: u16, panel: u16, dimmer: &mut i8) -> bool {
     let Ok(mut wires) = Wires::new(reach) else { return false };
     let Some(number) = reach.controller.query(&mut wires) else { return false };
     let digit = |value: u8| b"0123456789ABCDEF"[usize::from(value & 15)];
@@ -429,7 +441,27 @@ fn listen(vm: &mut Tables, reach: &mut Reach, id: u16) -> bool {
     if vm.child(id, &name).is_none() || vm.evaluate(reach, id, &name, &[]).is_err() {
         return false;
     }
-    matches!(vm.take_notified(), Some((of, 0x80)) if vm.is_device(of) && vm.is(reach, of, b"PNP0C0C"))
+    match vm.take_notified() {
+        // The keys a laptop has for its screen's light (ACPI 6.5, B.7).
+        Some((of, key @ (0x86 | 0x87))) if panel != 0 && of == panel => {
+            *dimmer = if key == 0x86 { 1 } else { -1 };
+            false
+        }
+        Some((of, 0x80)) => vm.is_device(of) && vm.is(reach, of, b"PNP0C0C"),
+        _ => false,
+    }
+}
+
+/// Have the machine's own screen as bright as `chosen` in percent, 0 for its
+/// own, and `light` want it (ADR-0498). How bright it is while it is used, if
+/// that can be set, and the key for it that was pressed.
+#[inline(never)]
+pub fn shine(chosen: u8, light: Light) -> (Option<Now>, i8) {
+    let (State { panel, reach, dimmer, .. }, vm) = state();
+    if let Some(level) = panel.show(vm, reach, chosen, light) {
+        serial::write_fmt(format_args!("WOLFOS_PANEL_LIGHT_SET percent={level} for={light:?}\n"));
+    }
+    (panel.now(chosen).filter(|_| !panel.given_up()), core::mem::take(dimmer))
 }
 
 fn say(readings: &Readings, charge: Option<Charge>, told: &mut Option<Told>) {
