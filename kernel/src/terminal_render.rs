@@ -15,6 +15,7 @@ pub mod terminal;
 #[cfg(not(test))]
 use crate::terminal;
 
+use wolfos_model::theme::Theme;
 use terminal::{BOLD, Cell, INVERSE, Rows, Terminal, UNDERLINE};
 
 pub const GLYPH_COLS: usize = 5;
@@ -41,6 +42,34 @@ pub const PALETTE: [u32; 16] = [
     0xff55_ffff,
     0xffff_ffff,
 ];
+
+/// The same on a light ground (ADR-0496): what is black there is the paper
+/// here, and what is white the ink.
+pub const LIGHT: [u32; 16] = [
+    0xfffa_fbfc,
+    0xffb3_261e,
+    0xff1b_7a2f,
+    0xff8a_5a00,
+    0xff1f_4fc4,
+    0xff93_29a8,
+    0xff0b_6c7e,
+    0xff2a_2f38,
+    0xff5f_6673,
+    0xffc4_2b22,
+    0xff17_7a33,
+    0xff85_5b00,
+    0xff2d_5be3,
+    0xffa3_2bb5,
+    0xff00_707f,
+    0xff00_0000,
+];
+
+pub const fn palette(theme: Theme) -> &'static [u32; 16] {
+    match theme {
+        Theme::Light => &LIGHT,
+        Theme::Dark | Theme::Strong => &PALETTE,
+    }
+}
 
 /// Five high-order bits per row, `0x10` the leftmost pixel, for 0x20..0x7e.
 pub const GLYPHS: [[u8; GLYPH_ROWS]; 95] = [
@@ -499,17 +528,17 @@ fn check(cols: usize, rows: usize, target: &Target<'_>) -> Result<(), Error> {
 /// Foreground and background for a cell.
 #[cfg(any(test, not(wolfos_desktop)))]
 pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
-    colours_on(cell, cursor, PALETTE[0])
+    colours_on(cell, cursor, PALETTE[0], &PALETTE)
 }
 
 /// The same where the first background colour shows as `ground`.
-fn colours_on(cell: Cell, cursor: bool, ground: u32) -> (u32, u32) {
+fn colours_on(cell: Cell, cursor: bool, ground: u32, palette: &[u32; 16]) -> (u32, u32) {
     let mut fg = cell.fg();
     if cell.attrs() & BOLD != 0 && fg < 8 {
         fg += 8;
     }
-    let bg = if cell.bg() == 0 { ground } else { PALETTE[usize::from(cell.bg())] };
-    let (mut fg, mut bg) = (PALETTE[usize::from(fg)], bg);
+    let bg = if cell.bg() == 0 { ground } else { palette[usize::from(cell.bg())] };
+    let (mut fg, mut bg) = (palette[usize::from(fg)], bg);
     if (cell.attrs() & INVERSE != 0) != cursor {
         core::mem::swap(&mut fg, &mut bg);
     }
@@ -518,13 +547,13 @@ fn colours_on(cell: Cell, cursor: bool, ground: u32) -> (u32, u32) {
 
 /// Draw the cells of `term` that the painter's tile shows, each
 /// `CELL_W` x `CELL_H` units (ADR-0445). At 100% this is what
-/// [`Renderer::frame`] draws, on `ground` where that is black. In high
-/// `contrast` every character is far from its background (ADR-0458).
+/// [`Renderer::frame`] draws, on `ground` where that is black. No
+/// character is closer to its background than `theme` lets it (ADR-0458).
 #[cfg(any(test, wolfos_desktop))]
 pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     term: &Terminal<COLS, ROWS, NAMES>,
     cursor: Option<(usize, usize)>,
-    (ground, contrast): (u32, bool),
+    (ground, theme): (u32, Theme),
     painter: &mut wolfos_model::paint::Painter<'_, '_>,
 ) {
     let (width, height) = (CELL_W as u32, CELL_H as u32);
@@ -533,8 +562,8 @@ pub fn paint<const COLS: usize, const ROWS: usize, const NAMES: usize>(
     let cols = cols.start..cols.end.min(all_cols);
     for row in rows.start..rows.end.min(all_rows) {
         let look = |col: usize| {
-            let (fg, bg) = colours_on(term.cell(row, col), cursor == Some((row, col)), ground);
-            (if contrast { wolfos_model::ease::readable(fg, bg) } else { fg }, bg)
+            let (fg, bg) = colours_on(term.cell(row, col), cursor == Some((row, col)), ground, palette(theme));
+            (wolfos_model::ease::readable(fg, bg, theme.least()), bg)
         };
         let y = (row * CELL_H) as i32;
         // A line with anything the designs here don't have is set as a whole.
@@ -707,6 +736,16 @@ mod tests {
     /// At 100% a painted terminal is what the renderer draws, pixel for
     /// pixel, whatever tiles it is painted in.
     #[test]
+    fn on_paper_every_colour_can_be_read() {
+        use wolfos_model::ease::contrast;
+        for (n, &colour) in LIGHT.iter().enumerate().skip(1) {
+            assert!(contrast(colour, LIGHT[0]) >= 45, "{n}: {}", contrast(colour, LIGHT[0]));
+        }
+        assert!(contrast(LIGHT[15], LIGHT[0]) >= contrast(LIGHT[7], LIGHT[0]));
+        assert_eq!((palette(Theme::Light)[0], palette(Theme::Strong)[0]), (LIGHT[0], PALETTE[0]));
+    }
+
+    #[test]
     fn painted_cells_are_the_rendered_ones() {
         use wolfos_model::{display_viewport::{Area, Viewport}, paint::{self, Glyphs, Map, Painter}};
         const COLS: usize = 14;
@@ -727,7 +766,7 @@ mod tests {
                 let mut tile = vec![0; (w * h) as usize];
                 let mut painter = Painter::new(&mut tile, map, Area { x, y, width: w, height: h }, &mut glyphs).unwrap();
                 painter.enter(0, 0, width, height);
-                paint(&term, renderer.cursor(), (PALETTE[0], false), &mut painter);
+                paint(&term, renderer.cursor(), (PALETTE[0], Theme::Dark), &mut painter);
                 for (row, line) in tile.chunks(w as usize).enumerate() {
                     let at = (y as usize + row) * width as usize + x as usize;
                     assert_eq!(line, &drawn[at..at + w as usize], "{x},{y} row {row}");

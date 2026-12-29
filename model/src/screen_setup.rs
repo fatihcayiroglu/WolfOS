@@ -229,7 +229,7 @@ impl Setup {
             out(&number(self.letters));
             out(b"\n");
         }
-        for (on, line) in [(self.ease.contrast, &b"contrast=1\n"[..]), (self.ease.sticky, b"sticky=1\n"), (self.ease.reader, b"reader=1\n"), (self.ease.keys, b"mousekeys=1\n")] {
+        for (on, line) in [(self.ease.light, &b"theme=light\n"[..]), (self.ease.contrast, b"contrast=1\n"), (self.ease.sticky, b"sticky=1\n"), (self.ease.reader, b"reader=1\n"), (self.ease.keys, b"mousekeys=1\n")] {
             if on {
                 out(line);
             }
@@ -285,6 +285,11 @@ impl Setup {
             b"scale" => scale().map(|scale| self.scales = [scale; SCREENS]),
             b"scale2" => scale().map(|scale| self.scales[1] = scale),
             b"text" => number().filter(|v| LETTERS.contains(v)).map(|v| self.letters = v),
+            b"theme" => match value {
+                b"light" => Some(self.ease.light = true),
+                b"dark" => Some(self.ease.light = false),
+                _ => None,
+            },
             b"contrast" => switch(value).map(|on| self.ease.contrast = on),
             b"sticky" => switch(value).map(|on| self.ease.sticky = on),
             b"reader" => switch(value).map(|on| self.ease.reader = on),
@@ -416,16 +421,16 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below } };
+                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { light: turn == Turn::Quarter, contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, device: Some(Profile::Server), ease: Ease { contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=server\n");
+        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, device: Some(Profile::Server), ease: Ease { light: true, contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ntheme=light\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\ndevice=server\n");
         let mut setup = all;
-        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("device", "toaster"), ("colour", "1")] {
+        for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("theme", "blue"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("device", "toaster"), ("colour", "1")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");
         }
         assert_eq!(setup, all);

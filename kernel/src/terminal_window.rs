@@ -76,6 +76,8 @@ use terminal_render::{CELL_H, CELL_W, Renderer};
 use terminal_render::{PALETTE, Target};
 #[cfg(any(test, wolfos_desktop))]
 use wolfos_model::paint::Painter;
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::theme::Theme;
 
 /// The size of a character shown `percent` as large: whole units at each
 /// size there is.
@@ -201,16 +203,15 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         self.redraw(desktop)
     }
 
-    /// Draw what the painter's tile shows of the window it is at, in high
-    /// contrast or not.
+    /// Draw what the painter's tile shows of the window it is at.
     #[cfg(any(test, wolfos_desktop))]
-    pub fn paint(&self, contrast: bool, painter: &mut Painter<'_, '_>) {
-        self.paint_on((terminal_render::PALETTE[0], contrast), painter);
+    pub fn paint(&self, theme: Theme, painter: &mut Painter<'_, '_>) {
+        self.paint_on((terminal_render::palette(theme)[0], theme), painter);
     }
 
     /// The same with a colour for its black background.
     #[cfg(any(test, wolfos_desktop))]
-    fn paint_on(&self, ground: (u32, bool), painter: &mut Painter<'_, '_>) {
+    fn paint_on(&self, ground: (u32, Theme), painter: &mut Painter<'_, '_>) {
         painter.zoom(self.zoom);
         terminal_render::paint(&self.term, self.renderer.cursor(), ground, painter);
     }
@@ -769,6 +770,7 @@ pub mod desk {
     use wolfos_model::screen_modes::{self, Info, SCREENS, Trial, Verdict};
     use wolfos_model::device_manager::Dma;
     use wolfos_model::device_profile::Profile;
+    use wolfos_model::theme::Theme;
     use wolfos_model::usb_ledger;
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
@@ -785,6 +787,7 @@ pub mod desk {
     #[cfg(test)]
     use wolfos_model::display_viewport::{MIN_WIDTH, MIN_HEIGHT};
     pub const BACKGROUND: u32 = 0xff1b_2433;
+    const LIGHT_BACKGROUND: u32 = 0xffb9_cbe0;
 
     pub const STATUS_ID: u32 = 1;
     pub const TERMINAL_ID: u32 = 2;
@@ -2296,7 +2299,7 @@ pub mod desk {
 
         /// What is around the glass.
         pub fn rim_colour(&self) -> u32 {
-            if self.setup.ease.contrast { taskbar::ground(true).1 } else { 0xffd9_904a }
+            if self.setup.ease.contrast { taskbar::ground(Theme::Strong).1 } else { 0xffd9_904a }
         }
 
         /// Whether the number pad moves the pointer.
@@ -2699,6 +2702,10 @@ pub mod desk {
             self.setup.ease.pointer
         }
 
+        fn theme(&self) -> Theme {
+            self.setup.ease.theme()
+        }
+
         /// Draw what the painter's tile shows of the desktop.
         pub fn paint(&self, painter: &mut Painter<'_, '_>) {
             // Everything below the topmost window that fills the tile is
@@ -2708,7 +2715,11 @@ pub mod desk {
             let count = self.desktop.shown().count();
             let first = hidden.map_or(0, |from_top| count - 1 - from_top);
             if hidden.is_none() {
-                painter.clear(if self.setup.ease.contrast { taskbar::ground(true).0 } else { self.desktop.background() });
+                painter.clear(match self.theme() {
+                    Theme::Dark => self.desktop.background(),
+                    Theme::Light => LIGHT_BACKGROUND,
+                    Theme::Strong => taskbar::ground(Theme::Strong).0,
+                });
             }
             for window in self.desktop.shown().skip(first) {
                 let (id, x, y, width, height) = window;
@@ -2721,46 +2732,47 @@ pub mod desk {
                         && let Ok((x, y, width, height)) = self.desktop.bounds(app + FRAME)
                     {
                         painter.enter(x, y, width, height);
-                        window_frame::edge(painter, width, height, (self.active == Some(app), self.setup.ease.contrast));
+                        window_frame::edge(painter, width, height, (self.active == Some(app), self.theme()));
                     }
                 }
             }
         }
 
         fn paint_window(&self, id: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
-            let strong = self.setup.ease.contrast;
+            let theme = self.theme();
             match id {
                 STATUS_ID => {
-                    taskbar::paint_status(painter, width, height, strong);
+                    taskbar::paint_status(painter, width, height, theme);
                     let ((left, top), margin) = (self.corner(), STATUS_MARGIN as i32);
                     painter.enter(left + margin, top + margin, Status::WIDTH, Status::HEIGHT);
-                    self.status.paint_on((taskbar::ground(strong).0, strong), painter);
+                    self.status.paint_on((taskbar::ground(theme).0, theme), painter);
                 }
                 VIEW_ID => self.paint_view(width, painter),
                 LAUNCHER_ID => {
-                    painter.fill(0, 0, width, height, super::terminal_render::PALETTE[0]);
-                    window_frame::edge(painter, width, height, (true, strong));
+                    painter.fill(0, 0, width, height, super::terminal_render::palette(theme)[0]);
+                    window_frame::edge(painter, width, height, (true, theme));
                     if let Ok((x, y, ..)) = self.desktop.bounds(id) {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
-                        self.launcher_window.paint(strong, painter);
-                        launcher::paint_icons(painter, self.menu.chosen());
+                        self.launcher_window.paint(theme, painter);
+                        let palette = super::terminal_render::palette(theme);
+                        launcher::paint_icons(painter, self.menu.chosen(), (palette[7], palette[0]));
                     }
                 }
                 CAPTION_ID => {
-                    painter.fill(0, 0, width, height, super::terminal_render::PALETTE[0]);
-                    painter.fill(0, 0, width, 1, taskbar::ground(strong).1);
+                    painter.fill(0, 0, width, height, super::terminal_render::palette(theme)[0]);
+                    painter.fill(0, 0, width, 1, taskbar::ground(theme).1);
                     if let Ok((x, y, ..)) = self.desktop.bounds(id) {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
-                        self.helper.caption.paint(strong, painter);
+                        self.helper.caption.paint(theme, painter);
                     }
                 }
-                _ if SNAP_IDS.contains(&id) => window_frame::strip(painter, width, height, strong),
+                _ if SNAP_IDS.contains(&id) => window_frame::strip(painter, width, height, theme),
                 INPUT_ID => {
-                    painter.fill(0, 0, width, height, super::terminal_render::PALETTE[0]);
-                    window_frame::edge(painter, width, height, (true, strong));
+                    painter.fill(0, 0, width, height, super::terminal_render::palette(theme)[0]);
+                    window_frame::edge(painter, width, height, (true, theme));
                     if let Ok((x, y, ..)) = self.desktop.bounds(id) {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
-                        self.input.window.paint(strong, painter);
+                        self.input.window.paint(theme, painter);
                     }
                 }
                 TASKBAR_ID => {
@@ -2769,14 +2781,14 @@ pub mod desk {
                     let buttons: [taskbar::Button<'_>; APPS.len()] =
                         core::array::from_fn(|i| (label(self.windows, apps[i]), states[slot(apps[i])], icon(apps[i])));
                     // `bar_apps` gives as many as fit.
-                    let _ = taskbar::paint(painter, width, &buttons[..count], taskbar::Look { open, contrast: strong, chosen });
+                    let _ = taskbar::paint(painter, width, &buttons[..count], taskbar::Look { open, theme, chosen });
                 }
                 _ if APPS.contains(&id) => self.paint_content(id, width, height, painter),
                 _ => {
                     if let Some(app) = app_of(id) {
                         // No window is smaller than its frame's buttons.
                         let _ = window_frame::paint(
-                            painter, width, height, label(self.windows, app), (self.active == Some(app), strong), resizable(app),
+                            painter, width, height, label(self.windows, app), (self.active == Some(app), theme), resizable(app),
                         );
                     }
                 }
@@ -2786,13 +2798,13 @@ pub mod desk {
         /// Draw what is in an application's window, in the window the painter
         /// is at.
         fn paint_content(&self, app: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
-            let strong = self.setup.ease.contrast;
+            let theme = self.theme();
             match app {
-                TERMINAL_ID => self.term.paint(strong, painter),
-                MONITOR_ID => self.monitor.paint(strong, painter),
-                SETTINGS_ID => self.settings_window.paint(strong, painter),
-                FILES_ID => self.files_window.paint(strong, painter),
-                EDITOR_ID => self.editor_window.paint(strong, painter),
+                TERMINAL_ID => self.term.paint(theme, painter),
+                MONITOR_ID => self.monitor.paint(theme, painter),
+                SETTINGS_ID => self.settings_window.paint(theme, painter),
+                FILES_ID => self.files_window.paint(theme, painter),
+                EDITOR_ID => self.editor_window.paint(theme, painter),
                 _ => {
                     if let (Ok(pixels), Ok(detail)) = (self.desktop.pixels(app), self.desktop.detail(app)) {
                         painter.image(width, height, detail, pixels);
@@ -2836,10 +2848,13 @@ pub mod desk {
         /// but small.
         #[inline(never)]
         fn paint_view(&self, width: u32, painter: &mut Painter<'_, '_>) {
-            let strong = self.setup.ease.contrast;
+            let theme = self.theme();
             let Ok((left, top, _, height)) = self.desktop.bounds(VIEW_ID) else { return };
-            let (ground, bright) = taskbar::ground(strong);
-            let (black, plain, white) = (super::terminal_render::PALETTE[0], super::terminal_render::PALETTE[7], 0xffff_ffff);
+            let (ground, bright) = taskbar::ground(theme);
+            let (black, plain, white) = {
+                let palette = super::terminal_render::palette(theme);
+                (palette[0], palette[7], palette[15])
+            };
             painter.fill(0, 0, width, height, ground);
             for (n, count) in (0..SPACES).zip(self.space_counts()) {
                 let (x, y, w, h) = overview::space(n, SPACES, width);
@@ -9293,7 +9308,7 @@ pub mod desk {
             type_line(&mut desk, b"net app ask serve\r", &mut b.screen);
             assert_eq!(read(&mut desk, net_policy::FILE), b"app ask serve\nrule block out any 25\n");
             taskbar_button(&mut desk, 2, &mut b.screen);
-            for _ in 0..24 { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            for _ in 0..25 { press(&mut desk, DOWN_KEY, &mut b.screen); }
             press(&mut desk, 0x4f, &mut b.screen);
             press(&mut desk, DOWN_KEY, &mut b.screen);
             press(&mut desk, 0x4f, &mut b.screen);
@@ -9372,6 +9387,43 @@ pub mod desk {
             assert!(set_row(&desk, 3).contains("Pointer speed    3x"));
             // Applying it wrote nothing back.
             assert_eq!(desk.settings_saves(), 2);
+        }
+
+        #[test]
+        fn the_light_theme_is_light_everywhere_readable_and_kept() {
+            let mut b = bufs();
+            let mut screens = two((1024, 768), None, [0; 2]);
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_scale(100).unwrap();
+            desk.launch(FILES_ID).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            say(&mut desk, b"access theme light\r", &mut b.screen);
+            let luminous = |colour: u32| wolfos_model::ease::contrast(colour, 0xff00_0000) > 100;
+            let light = |screen: &[u32]| screen[..1024 * 768].iter().filter(|&&colour| luminous(colour)).count();
+            assert!(light(&b.screen) > 1024 * 768 * 9 / 10, "{}", light(&b.screen));
+            // What is written in the terminal, the prompt's colours too.
+            let (x, y, w, h) = desk.window(TERMINAL_ID).unwrap();
+            let paper = super::super::terminal_render::LIGHT[0];
+            let mut seen = std::collections::BTreeSet::new();
+            for row in y as usize..y as usize + h as usize {
+                seen.extend(&b.screen[row * 1024 + x as usize..][..w as usize]);
+            }
+            assert!(seen.len() > 3 && seen.contains(&paper), "{seen:x?}");
+            assert!(seen.iter().all(|&colour| colour == paper || wolfos_model::ease::contrast(colour, paper) >= 45), "{seen:x?}");
+            assert!(String::from_utf8(read(&mut desk, "settings.conf")).unwrap().contains("theme=light\n"));
+            // The menu and the task view are light too, and high contrast
+            // goes before it.
+            task_view(&mut desk, &mut b.screen);
+            assert!(light(&b.screen) > 1024 * 768 * 9 / 10);
+            press(&mut desk, ESCAPE, &mut b.screen);
+            say(&mut desk, b"access contrast on\r", &mut b.screen);
+            assert!(light(&b.screen) < 1024 * 768 / 5);
+            say(&mut desk, b"access contrast off\r", &mut b.screen);
+            assert!(light(&b.screen) > 1024 * 768 * 9 / 10);
+            say(&mut desk, b"access theme dark\r", &mut b.screen);
+            assert!(b.screen[..1024 * 768].contains(&BACKGROUND) && light(&b.screen) < 1024 * 768 / 5);
         }
 
         #[test]

@@ -80,6 +80,7 @@ pub mod unicode_text;
 pub mod overview;
 pub mod snap;
 pub mod spaces;
+pub mod theme;
 pub mod trash;
 pub mod display_scale;
 pub mod ease;

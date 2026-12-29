@@ -3,16 +3,15 @@
 
 use crate::lens::Look;
 use crate::speech::Language;
+use crate::theme::Theme;
 
 /// The pointer's sizes, in percent.
 pub const POINTERS: [u16; 3] = [100, 150, 200];
 
-/// The least contrast text has with its ground in high contrast, in tenths:
-/// what WCAG 2 asks for at its highest level.
-const LEAST: u32 = 70;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ease {
+    /// Dark on light, where the contrast is not high (ADR-0496).
+    pub light: bool,
     /// High contrast.
     pub contrast: bool,
     /// Ctrl, Shift, Alt and AltGr wait for the next key.
@@ -35,8 +34,16 @@ pub struct Ease {
 }
 
 impl Ease {
-    pub const PLAIN: Self = Self { contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
+    pub const PLAIN: Self = Self { light: false, contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
         language: Language::English, rate: 100, loud: 100, keys: false };
+
+    pub const fn theme(&self) -> Theme {
+        match (self.contrast, self.light) {
+            (true, _) => Theme::Strong,
+            (false, true) => Theme::Light,
+            (false, false) => Theme::Dark,
+        }
+    }
 }
 
 /// A colour channel's light, of 65535: sRGB's curve.
@@ -60,9 +67,9 @@ pub fn contrast(a: u32, b: u32) -> u32 {
 }
 
 /// `colour` moved no further towards white or black than it takes to be read
-/// on `ground`.
-pub fn readable(colour: u32, ground: u32) -> u32 {
-    if contrast(colour, ground) >= LEAST {
+/// on `ground`, with a contrast of `least` where black or white have that.
+pub fn readable(colour: u32, ground: u32, least: u32) -> u32 {
+    if contrast(colour, ground) >= least {
         return colour;
     }
     let towards = if contrast(0xffff_ffff, ground) >= contrast(0xff00_0000, ground) { 255 } else { 0 };
@@ -72,7 +79,7 @@ pub fn readable(colour: u32, ground: u32) -> u32 {
             let [r, g, b] = rgb.map(|channel| ((u32::from(channel) * (8 - step) + towards * step) / 8) as u8);
             u32::from_be_bytes([alpha, r, g, b])
         })
-        .find(|&moved| contrast(moved, ground) >= LEAST)
+        .find(|&moved| contrast(moved, ground) >= least)
         .unwrap_or(0xff00_0000 | towards * 0x01_0101)
 }
 
@@ -304,13 +311,15 @@ mod tests {
             // Some grounds are too grey for even black and white.
             let best = contrast(0xffff_ffff, ground).max(contrast(0xff00_0000, ground));
             for &colour in &colours {
-                let read = readable(colour, ground);
-                assert!(contrast(read, ground) >= LEAST.min(best), "{colour:x} on {ground:x}: {read:x}");
+                for least in Theme::ALL.map(Theme::least) {
+                    let read = readable(colour, ground, least);
+                    assert!(contrast(read, ground) >= least.min(best), "{colour:x} on {ground:x}: {read:x}");
+                }
             }
         }
         // Red stays red, and what can be read stays as it is.
-        let red = readable(0xffaa_0000, 0xff00_0000).to_be_bytes();
+        let red = readable(0xffaa_0000, 0xff00_0000, 70).to_be_bytes();
         assert!(red[1] > red[2] + 40 && red[2] == red[3], "{red:x?}");
-        assert_eq!(readable(0xffaa_aaaa, 0xff00_0000), 0xffaa_aaaa);
+        assert_eq!(readable(0xffaa_aaaa, 0xff00_0000, 70), 0xffaa_aaaa);
     }
 }

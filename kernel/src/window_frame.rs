@@ -22,6 +22,7 @@ use crate::text_line;
 pub use text_line::text;
 use terminal_render::{CELL_W, GLYPH_ROWS};
 use wolfos_model::paint::{Painter, Pattern};
+use wolfos_model::theme::Theme;
 
 /// Height of the title bar, border included.
 pub const TITLE_H: u32 = 16;
@@ -43,22 +44,30 @@ struct Colours {
 const ACTIVE: Colours = Colours { edge: 0xff5b_8fd6, title: 0xff2f_6db5, text: 0xffff_ffff };
 const INACTIVE: Colours = Colours { edge: 0xff4a_505c, title: 0xff3a_3f4a, text: 0xffa8_aeb8 };
 
+/// The same on light ground (ADR-0496).
+const LIGHT_ACTIVE: Colours = Colours { edge: 0xff2f_6db5, title: 0xff2f_6db5, text: 0xffff_ffff };
+const LIGHT_INACTIVE: Colours = Colours { edge: 0xffa3_adbb, title: 0xffdd_e2e9, text: 0xff4e_5663 };
+
 /// The same in high contrast (ADR-0458).
 const STRONG_ACTIVE: Colours = Colours { edge: 0xffff_ffff, title: 0xffff_ffff, text: 0xff00_0000 };
 const STRONG_INACTIVE: Colours = Colours { edge: 0xffaa_aaaa, title: 0xff00_0000, text: 0xffff_ffff };
 
-const fn colours(focused: bool, strong: bool) -> Colours {
-    match (focused, strong) {
-        (true, false) => ACTIVE,
-        (false, false) => INACTIVE,
-        (true, true) => STRONG_ACTIVE,
-        (false, true) => STRONG_INACTIVE,
+const fn colours(focused: bool, theme: Theme) -> Colours {
+    match (focused, theme) {
+        (true, Theme::Dark) => ACTIVE,
+        (false, Theme::Dark) => INACTIVE,
+        (true, Theme::Light) => LIGHT_ACTIVE,
+        (false, Theme::Light) => LIGHT_INACTIVE,
+        (true, Theme::Strong) => STRONG_ACTIVE,
+        (false, Theme::Strong) => STRONG_INACTIVE,
     }
 }
 
 /// What shows between a window's edge and its content where the scale
 /// leaves a pixel to neither.
-const INSIDE: u32 = 0xff00_0000;
+const fn inside(theme: Theme) -> u32 {
+    terminal_render::palette(theme)[0]
+}
 
 /// The frame's size around content of `width` x `height`.
 pub const fn outer(width: u32, height: u32) -> (u32, u32) {
@@ -186,16 +195,16 @@ const GRIP_MARKS: [u16; GRIP as usize] = [0, 0b000100, 0b001010, 0b010101, 0b101
 /// Draw a frame of `width` x `height`, its outer size, in the window the
 /// painter is at; a resizable one has a maximise button and the grip strip.
 /// Characters outside printable ASCII show as `?`; a title too long for the
-/// bar is cut. `look` is whether it is focused, and whether in high contrast.
+/// bar is cut. `look` is whether it is focused, and its colours.
 /// None, with nothing drawn, if the buttons have no room.
-pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8], look: (bool, bool), resizable: bool) -> Option<()> {
+pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8], look: (bool, Theme), resizable: bool) -> Option<()> {
     let least = if resizable { (MIN_RESIZABLE_WIDTH, TITLE_H + GRIP) } else { (MIN_WIDTH, TITLE_H + BORDER) };
     if width < least.0 || height < least.1 {
         return None;
     }
     let colours = colours(look.0, look.1);
     let (w, h) = (width as i32, height as i32);
-    painter.fill(0, 0, width, height, INSIDE);
+    painter.fill(0, 0, width, height, inside(look.1));
     painter.fill(0, 0, width, TITLE_H, colours.title);
     if resizable {
         painter.fill(0, h - GRIP as i32, width, GRIP, colours.edge);
@@ -222,12 +231,17 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8
 }
 
 /// Draw a strip of the outline that shows where a window would go.
-pub fn strip(painter: &mut Painter<'_, '_>, width: u32, height: u32, strong: bool) {
-    painter.fill(0, 0, width, height, if strong { 0xffff_ffff } else { 0xff7a_b8ff });
+pub fn strip(painter: &mut Painter<'_, '_>, width: u32, height: u32, theme: Theme) {
+    let colour = match theme {
+        Theme::Dark => 0xff7a_b8ff,
+        Theme::Light => 0xff2f_6db5,
+        Theme::Strong => 0xffff_ffff,
+    };
+    painter.fill(0, 0, width, height, colour);
 }
 
 /// Draw a frame's outer edge alone.
-pub fn edge(painter: &mut Painter<'_, '_>, width: u32, height: u32, look: (bool, bool)) {
+pub fn edge(painter: &mut Painter<'_, '_>, width: u32, height: u32, look: (bool, Theme)) {
     painter.outline(0, 0, width, height, colours(look.0, look.1).edge);
 }
 
@@ -257,11 +271,11 @@ mod tests {
     use super::*;
 
     fn draw(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
-        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, false), false))
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, Theme::Dark), false))
     }
 
     fn draw_resizable(pixels: &mut [u32], width: u32, height: u32, pitch: u32, title: &[u8], focused: bool) -> Option<()> {
-        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, false), true))
+        picture(pixels, width, height, pitch, |p| paint(p, width, height, title, (focused, Theme::Dark), true))
     }
 
     const W: u32 = 120;
@@ -297,10 +311,10 @@ mod tests {
             // The desktop behind is black.
             assert!(contrast(c.edge, 0xff00_0000) >= 70);
             let mut p = vec![0; 200 * 60];
-            picture(&mut p, 200, 60, 200, |p| paint(p, 200, 60, b"Title", (focused, true), true)).unwrap();
+            picture(&mut p, 200, 60, 200, |p| paint(p, 200, 60, b"Title", (focused, Theme::Strong), true)).unwrap();
             assert_eq!((p[0], p[200 * 2 + 3]), (c.edge, c.title));
             // The content's first pixels stay its own.
-            assert_eq!(p[200 * 30 + 1], INSIDE);
+            assert_eq!(p[200 * 30 + 1], inside(Theme::Dark));
         }
     }
 
@@ -314,7 +328,7 @@ mod tests {
             assert_eq!(at(&p, 1, 1), c.title);
             assert_eq!(at(&p, W - 2, TITLE_H - 1), c.title);
             // The inside is opaque and covered by the content.
-            assert_eq!(at(&p, 50, 30), INSIDE);
+            assert_eq!(at(&p, 50, 30), inside(Theme::Dark));
             assert!(p.iter().all(|&px| px >> 24 == 0xff));
         }
         assert_ne!(title_colour(true), title_colour(false));
