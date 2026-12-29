@@ -34,6 +34,7 @@ use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::POINTERS;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
+use wolfos_model::screen_keys;
 use wolfos_model::speech::{Language, RATES};
 use wolfos_model::screen_setup::{LETTERS, Place, Setup, Turn};
 use wolfos_model::line_edit::{Did, Line};
@@ -683,6 +684,7 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
         b"sticky" => switch().map(|on| ease.sticky = on),
         b"reader" => switch().map(|on| ease.reader = on),
         b"keys" => switch().map(|on| ease.keys = on),
+        b"board" => screen_keys::Show::find(rest).map(|show| ease.board = show),
         b"voice" => Language::find(rest).map(|language| ease.language = language),
         b"speed" => percent(rest, &RATES).map(|rate| ease.rate = rate),
         b"volume" => core::str::from_utf8(rest.strip_suffix(b"%").unwrap_or(rest)).ok().and_then(|text| text.parse().ok())
@@ -721,9 +723,11 @@ fn access_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     if !facts.sound {
         reply.put(b" (no sound device: it only writes)");
     }
+    reply.put(b"\r\nscreen keyboard ");
+    reply.put(ease.board.name().as_bytes());
     reply.put(b"\r\n");
     if changed.is_none() {
-        reply.put(b"access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
+        reply.put(b"access contrast on|off, access sticky on|off\r\naccess pointer 100|150|200\r\naccess magnify off|150|200|300|400|600|800|screen|lens|strip\r\naccess reader on|off, access keys on|off, access board on|off|auto\r\naccess voice en|tr, access speed 50-400, access volume 0-100\r\naccess tree says what the open windows are made of\r\n");
     }
 }
 
@@ -4166,10 +4170,11 @@ mod tests {
             (b"magnify 300", Ease { zoom: 300, ..plain }), (b"magnify 800%", Ease { zoom: 800, ..plain }), (b"magnify off", plain),
             (b"magnify lens", Ease { look: Look::Glass, ..plain }), (b"magnify strip", Ease { look: Look::Strip, ..plain }),
             (b"voice tr", Ease { language: Language::Turkish, ..plain }), (b"speed 200%", Ease { rate: 200, ..plain }), (b"volume 35", Ease { loud: 35, ..plain }),
+            (b"board on", Ease { board: screen_keys::Show::On, ..plain }), (b"board off", Ease { board: screen_keys::Show::Off, ..plain }), (b"board auto", plain),
         ] {
             assert_eq!(ask(line).0, Action::Setup(Setup { ease, ..Setup::PLAIN }), "{line:?}");
         }
-        for wrong in [&b"magnify 250"[..], b"magnify", b"magnify 99999999", b"reader", b"keys maybe", b"voice xx", b"speed 210", b"volume 101", b"volume -1", b"volume"] {
+        for wrong in [&b"magnify 250"[..], b"magnify", b"magnify 99999999", b"reader", b"keys maybe", b"board", b"board yes", b"voice xx", b"speed 210", b"volume 101", b"volume -1", b"volume"] {
             let (action, shown) = ask(wrong);
             assert!(action == Action::None && shown.contains("access magnify off|150"), "{shown}");
         }

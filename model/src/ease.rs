@@ -2,6 +2,7 @@
 //! apart, a larger pointer, and modifier keys that wait for the next key.
 
 use crate::lens::Look;
+use crate::screen_keys::Show;
 use crate::speech::Language;
 
 /// The pointer's sizes, in percent.
@@ -32,11 +33,13 @@ pub struct Ease {
     pub loud: u8,
     /// The number pad moves the pointer.
     pub keys: bool,
+    /// The keyboard on the screen (ADR-0500).
+    pub board: Show,
 }
 
 impl Ease {
     pub const PLAIN: Self = Self { contrast: false, sticky: false, pointer: 100, zoom: 100, look: Look::Screen, reader: false,
-        language: Language::English, rate: 100, loud: 100, keys: false };
+        language: Language::English, rate: 100, loud: 100, keys: false, board: Show::Auto };
 }
 
 /// A colour channel's light, of 65535: sRGB's curve.

@@ -1994,6 +1994,11 @@ pub(crate) fn let_go(port: usb_ledger::Port, again: bool) -> Result<(), &'static
     with(|host| host.let_go(port, again)).unwrap_or(Err("no USB controller is used"))
 }
 
+/// Whether there is a touch screen, whose touches move the pointer.
+pub(crate) fn touched() -> bool {
+    with(|host| host.devices.iter().flatten().any(|device| matches!(device.kind, Some(Kind::Touchscreen { .. })))).unwrap_or(false)
+}
+
 /// Whether a USB pointer is there.
 pub(crate) fn points() -> bool {
     with(|host| {

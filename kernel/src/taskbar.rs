@@ -87,6 +87,12 @@ const fn strong(state: State) -> Colours {
     Colours { button, text }
 }
 
+/// A key's ground and ink on the keyboard on the screen (ADR-0500).
+pub const fn look(state: State, contrast: bool) -> (u32, u32) {
+    let c = if contrast { strong(state) } else { colours(state) };
+    (c.button, c.text)
+}
+
 /// The bars' ground and the line along them.
 pub const fn ground(contrast: bool) -> (u32, u32) {
     if contrast { (0xff00_0000, 0xffff_ffff) } else { (BAR, TOP_EDGE) }

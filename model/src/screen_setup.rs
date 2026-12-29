@@ -6,6 +6,7 @@
 use crate::display_layout::{Arrangement, Layout};
 use crate::display_viewport::{AUTO, Area, SCALES};
 use crate::device_profile::Profile;
+use crate::screen_keys::Show;
 use crate::power_policy::{self, Lid};
 use crate::ease::{Ease, POINTERS};
 use crate::lens::{Look, ZOOMS};
@@ -261,6 +262,7 @@ impl Setup {
         for (own, value, name) in [
             (self.ease.language == Language::English, self.ease.language.code(), &b"voice="[..]),
             (self.ease.look == Look::Screen, self.ease.look.name(), b"magnifier="),
+            (self.ease.board == Show::Auto, self.ease.board.name(), b"screenkeys="),
         ] {
             if !own {
                 out(name);
@@ -314,6 +316,7 @@ impl Setup {
             b"magnify" => number().filter(|v| ZOOMS.contains(v)).map(|v| self.ease.zoom = v),
             b"pointer" => number().filter(|v| POINTERS.contains(v)).map(|v| self.ease.pointer = v),
             b"magnifier" => Look::find(value).map(|look| self.ease.look = look),
+            b"screenkeys" => Show::find(value).map(|show| self.ease.board = show),
             b"voice" => Language::find(value).map(|language| self.ease.language = language),
             b"voicespeed" => number().filter(|v| RATES.contains(v)).map(|v| self.ease.rate = v),
             b"voicevolume" => number().filter(|&v| v <= 100).map(|v| self.ease.loud = v as u8),
@@ -441,14 +444,14 @@ mod tests {
         for scales in [[150, 150], [100, 200], [0, 75], [400, 0]] {
             for (turn, _) in TURNS {
                 for (place, _) in PLACES {
-                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, power: power_policy::Profile::Performance, lid: Lid::PowerOff, bright: 60, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below } };
+                    let setup = Setup { scales, turns: [turn, turn.step(1)], place, primary: scales[1] as u8 & 1, letters: 150, power: power_policy::Profile::Performance, lid: Lid::PowerOff, bright: 60, device: Profile::step(None, scales[0] as i8 & 7), ease: Ease { contrast: turn == Turn::None, sticky: place == Place::Left, pointer: 150, zoom: 300, look: Look::Strip.step(scales[0] as i8 & 1), reader: turn == Turn::Half, language: Language::Turkish, rate: 300, loud: 5, keys: place == Place::Below, board: if place == Place::Below { Show::On } else { Show::Off } } };
                     assert_eq!(read(&text(setup)), setup);
                 }
             }
         }
         assert_eq!(text(Setup { scales: [150; 2], ..Setup::PLAIN }), "scale=150\n");
-        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, power: power_policy::Profile::Saver, lid: Lid::PowerOff, bright: 5, device: Some(Profile::Server), ease: Ease { contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true } };
-        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\nbrightness=005\ndevice=server\npower=saver\nlid=off\n");
+        let all = Setup { scales: [100, 75], turns: [Turn::Half, Turn::ThreeQuarters], place: Place::Mirror, primary: 1, letters: 200, power: power_policy::Profile::Saver, lid: Lid::PowerOff, bright: 5, device: Some(Profile::Server), ease: Ease { contrast: true, sticky: true, pointer: 200, zoom: 800, look: Look::Strip, reader: true, language: Language::Turkish, rate: 400, loud: 90, keys: true, board: Show::Off } };
+        assert_eq!(text(all), "scale=100\nscale2=075\nturn=180\nturn2=270\nsecond=mirror\nprimary=2\ntext=200\ncontrast=1\nsticky=1\nreader=1\nmousekeys=1\npointer=200\nmagnify=800\nvoicespeed=400\nvoicevolume=090\nvoice=tr\nmagnifier=strip\nscreenkeys=off\nbrightness=005\ndevice=server\npower=saver\nlid=off\n");
         let mut setup = all;
         for (name, value) in [("scale", "110"), ("scale", ""), ("scale2", "1000"), ("turn", "45"), ("second", "behind"), ("primary", "3"), ("primary", ""), ("text", "125"), ("contrast", "2"), ("sticky", "on"), ("pointer", "400"), ("magnify", "250"), ("reader", "yes"), ("mousekeys", ""), ("device", "toaster"), ("power", "fast"), ("lid", ""), ("brightness", "0"), ("brightness", "101"), ("colour", "1")] {
             assert!(!setup.load(name.as_bytes(), value.as_bytes()), "{name}={value}");

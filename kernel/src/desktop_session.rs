@@ -1811,6 +1811,14 @@ fn typed(
     ran(done, "key", boot, packets, services, desk, shown)
 }
 
+/// A real keyboard was used: the one on the screen may go.
+fn real_key(down: bool, desk: &mut Desk<'_>) -> bool {
+    if down && let Err(error) = desk.real_key() {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=keyboard reason={error}\n"));
+    }
+    false
+}
+
 /// What came of a pointer's movement or buttons. Whether the desktop is to
 /// end.
 #[inline(never)]
@@ -1827,7 +1835,16 @@ fn pointed(
         let (chosen, action) = desk.take_action();
         chosen.is_some().then_some(Outcome { repaint, ran: chosen, action })
     });
-    ran(done, "pointer", boot, packets, services, desk, shown)
+    if ran(done, "pointer", boot, packets, services, desk, shown) {
+        return true;
+    }
+    // Pressed or let go on the keyboard on the screen (ADR-0500).
+    while let Some(key) = desk.take_typed() {
+        if typed(key, desk, shown, boot, packets, services) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The input path's counts, said before the desktop stops or tries to.
@@ -2653,7 +2670,7 @@ fn desktop(
                     if event.down && event.usage < 0xe0 {
                         crate::usb_host::typed();
                     }
-                    if typed((event.usage, event.down), &mut desk, &mut shown, &boot, &packets, &services) {
+                    if real_key(event.down, &mut desk) || typed((event.usage, event.down), &mut desk, &mut shown, &boot, &packets, &services) {
                         return halt(&mut desk, &services);
                     }
                 }
@@ -2678,7 +2695,7 @@ fn desktop(
                 }
                 let done = match event {
                     UsbEvent::Key { usage, down } => {
-                        if typed((usage, down), &mut desk, &mut shown, &boot, &packets, &services) {
+                        if real_key(down, &mut desk) || typed((usage, down), &mut desk, &mut shown, &boot, &packets, &services) {
                             return halt(&mut desk, &services);
                         }
                         None
@@ -2692,7 +2709,10 @@ fn desktop(
                     ),
                     UsbEvent::Place { x, y, buttons: now } => {
                         buttons.1 = now;
-                        Some(desk.pointer_at_glass((x, y), buttons.0 | now, &mut held, &mut shown))
+                        let before = held;
+                        let done = desk.pointer_at_glass((x, y), buttons.0 | now, &mut held, &mut shown);
+                        let finger = !before & held & 1 != 0 && crate::usb_host::touched();
+                        Some(if finger { done.and_then(|_| desk.finger(&mut shown)) } else { done })
                     }
                 };
                 if done.is_some_and(|done| pointed(done, &mut desk, &mut shown, &boot, &packets, &services)) {

@@ -96,6 +96,7 @@ pub mod hibernation;
 pub mod icons;
 pub mod lens;
 pub mod narrator;
+pub mod screen_keys;
 pub mod screen_modes;
 pub mod screen_setup;
 pub mod speech;
