@@ -92,6 +92,8 @@ fn list(window: u64) {
     }
     send(names, wm::SETREDRAW, 1, 0);
     set_text(window, PLACE, &folder);
+    let place = STARTS.iter().position(|(_, at)| folder.eq_ignore_ascii_case(at)).map_or(-1, |n| n as i64);
+    send(item(window, PLACES), 0x14e, place as u64, 0);
     with(|f| f.there = all.into_iter().map(|(name, info)| (name, info.folder)).collect());
 }
 fn go(window: u64, folder: &str) {

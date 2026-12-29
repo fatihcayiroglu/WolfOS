@@ -816,7 +816,8 @@ fn show_window(window: u64) {
     let by = windows.to_picture(window);
     let (x, y) = windows.client_corner(caret.window);
     let seen = if caret.window != 0 { windows.visible(caret.window, true, false) } else { Region::none() };
-    let place = Place::sized(caret.at.0 + x + by.0, caret.at.1 + y + by.1, caret.size.0, caret.size.1).common(&seen.bounds());
+    // Menus and dialogs may lie over it.
+    let place = seen.within(&Place::sized(caret.at.0 + x + by.0, caret.at.1 + y + by.1, caret.size.0, caret.size.1)).bounds();
     let Some(shown) = windows.all.get_mut(&window).and_then(|w| w.shown.as_mut()) else { return };
     let (width, height) = shown.size;
     gdi::with_surface(window, |surface| {
