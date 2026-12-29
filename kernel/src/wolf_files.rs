@@ -2917,7 +2917,7 @@ mod tests {
     #[test]
     fn files_with_a_program_of_their_own_are_shown_by_it() {
         assert_eq!([shown_by("a.bmp"), shown_by("A.BMP"), shown_by(".wav"), shown_by("bmp"), shown_by("a.bmp.txt"), shown_by("ağ.x"), shown_by("")],
-            [Some("view"), Some("view"), Some("play"), None, None, None, None]);
+            [Some("view"), Some("view"), Some("media"), None, None, None, None]);
         assert_eq!([shown_by("a.png"), shown_by("a.b.JPG"), shown_by("ğ.jpeg"), shown_by("a.jpgs")], [Some("view"), Some("view"), Some("view"), None]);
     }
 

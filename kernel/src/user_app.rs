@@ -69,7 +69,7 @@ fn is_loader(name: &str, file: &[u8]) -> bool {
 }
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 33] = [
+pub static PROGRAMS: [(&str, &str); 34] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -102,11 +102,12 @@ pub static PROGRAMS: [(&str, &str); 33] = [
     ("calc", "a calculator: calc, calc SUM, calc 5 km in mi, calc graph sin x (Rust)"),
     ("view", "shows and changes pictures: view FILE|FOLDER (Rust)"),
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
+    ("media", "plays sounds: media FILE|FOLDER, with WAV, FLAC or MP3 (Rust)"),
     ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 33] = [
+static IMAGES: [&[u8]; 34] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -139,6 +140,7 @@ static IMAGES: [&[u8]; 33] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.elf")),
 ];
 

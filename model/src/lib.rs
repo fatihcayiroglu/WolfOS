@@ -118,6 +118,7 @@ pub mod narrator;
 pub mod screen_keys;
 pub mod screen_modes;
 pub mod screen_setup;
+pub mod sound_file;
 pub mod speech;
 pub mod speech_english;
 pub mod speech_sounds;
