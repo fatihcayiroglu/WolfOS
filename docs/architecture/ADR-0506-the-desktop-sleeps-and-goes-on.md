@@ -52,6 +52,18 @@ the machine slept is byte for byte what the change left; a lid closed once is on
 sleep; without S3, or with a bridge, it refuses. `make acpi-s3-smoke` still proves
 the registers one by one.
 
+## A processor that came too late
+
+On a busy host about one wake in seven lost its second processor. The firmware
+starts all processors itself when the machine wakes. One that had no turn since
+then took the firmware's INIT and the kernel's for a single one, went where the
+firmware's start-up IPI had sent it, found nothing there any more, and a second
+start-up IPI does not reach a processor that runs. Now each of four tries begins
+with an INIT; none is sent to a processor that already took its state back, whose
+stack is then in use. The wait looks at memory instead of writing to ports, which
+kept QEMU's one lock from the processor waited for, and is timed by the HPET. 60
+of 60 wakes beside three busy loops kept every processor.
+
 ## Limits
 
 **QEMU only. On a physical machine WolfOS refuses to sleep**, for want of any
