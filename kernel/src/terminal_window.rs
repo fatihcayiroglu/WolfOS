@@ -2689,6 +2689,7 @@ pub mod desk {
 
         /// Why the memory may not be put on the disk, if nobody allowed that:
         /// whoever has the disk could read it (ADR-0513).
+        #[cfg(protected_desktop)]
         pub fn guarded(&self) -> Option<&'static str> {
             (!self.setup.exposed).then_some(crate::desktop_shell::NOT_ALLOWED)
         }

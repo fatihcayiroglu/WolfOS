@@ -527,6 +527,7 @@ pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Argument
 
 /// Why the memory is not put on the disk: nobody said that it may lie there
 /// without a key that is kept elsewhere (ADR-0513).
+#[cfg(protected_desktop)]
 pub const NOT_ALLOWED: &str = "the_disk_would_show_what_is_open";
 
 /// `power`: how the machine treats power (ADR-0487); `power saver` and the
