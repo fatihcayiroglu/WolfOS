@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QEMU acceptance for the desktop's hibernation (ADR-0497).
+"""QEMU acceptance for the desktop's hibernation (ADR-0509).
 
 WolfOS is installed from the CD onto a blank NVMe disk and from then on starts
 from that disk alone. `hibernate` ends QEMU, and the next start is another

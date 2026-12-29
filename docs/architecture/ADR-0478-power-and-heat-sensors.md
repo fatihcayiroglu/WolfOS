@@ -25,7 +25,7 @@ A laptop tells of its battery only through programs in its firmware's tables
   not the port that orders firmware code to run; PCI configuration space to
   read. Everything else ends the method. No method is run that sets anything:
   no charge limit, fan level or trip point (a screen's light is the one
-  exception, ADR-0498).
+  exception, ADR-0510).
 - **The embedded controller** (`embedded_controller`) is spoken to as ACPI
   says, 20 ms a byte at the most, and left alone after three failures. What it
   wants to tell is asked for, and the firmware's method for it is run.

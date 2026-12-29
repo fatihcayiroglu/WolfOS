@@ -1237,7 +1237,7 @@ pub fn run_aps() {
 }
 
 /// Have no program run on any AP, and nothing asked of one, for the machine is
-/// to sleep (ADR-0494): what they run comes back after its slice, and nothing is
+/// to sleep (ADR-0506): what they run comes back after its slice, and nothing is
 /// ordered any more. False if that is not so within a second. Interrupts are
 /// off on return.
 #[cfg(protected_desktop)]

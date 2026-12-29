@@ -1,4 +1,4 @@
-//! What hibernation keeps on the disk (ADR-0497): the memory of a stopped
+//! What hibernation keeps on the disk (ADR-0509): the memory of a stopped
 //! machine in the blocks of its WolfFS volume that no file uses.
 //!
 //! The volume does not know of it and is not changed. Its last free block is

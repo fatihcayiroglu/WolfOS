@@ -1,4 +1,4 @@
-//! The keyboard on the screen (ADR-0500): where its keys are and what a
+//! The keyboard on the screen (ADR-0512): where its keys are and what a
 //! finger or the pointer on them types.
 //!
 //! It types HID usages as a keyboard does, so layouts, dead keys, shortcuts

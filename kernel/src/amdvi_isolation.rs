@@ -44,7 +44,7 @@ pub struct AmdViFunctionView {
     pub entry: [u64; 4],
     /// The kernel's table of 512 interrupt entries for the function, if just
     /// now all were read zero but for the one message the kernel lets it send
-    /// (ADR-0496), if any: it lets no other interrupt through.
+    /// (ADR-0508), if any: it lets no other interrupt through.
     pub interrupt_table: Option<u64>,
     /// Other entries that let a device through with the same domain id or
     /// the same page tables, and those that could not be read.

@@ -33,7 +33,7 @@ pub struct Ease {
     pub loud: u8,
     /// The number pad moves the pointer.
     pub keys: bool,
-    /// The keyboard on the screen (ADR-0500).
+    /// The keyboard on the screen (ADR-0512).
     pub board: Show,
 }
 

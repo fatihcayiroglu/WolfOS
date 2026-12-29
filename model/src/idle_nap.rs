@@ -1,5 +1,5 @@
 //! How long the first processor may sleep, and how many ticks of the clock
-//! passed meanwhile (ADR-0495).
+//! passed meanwhile (ADR-0507).
 //!
 //! The clock is a counter that runs down from `divisor` 100 times a second
 //! and tells of each end with an interrupt. While the processor sleeps that

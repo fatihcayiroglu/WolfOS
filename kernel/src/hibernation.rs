@@ -1,4 +1,4 @@
-//! Hibernation (ADR-0497): the memory of the stopped machine on the disk
+//! Hibernation (ADR-0509): the memory of the stopped machine on the disk
 //! WolfOS starts from, and back at the next start.
 //!
 //! `take` copies every frame in use while nothing else runs and no device can

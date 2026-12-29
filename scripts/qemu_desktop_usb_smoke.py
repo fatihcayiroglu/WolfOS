@@ -5,7 +5,7 @@ everybody starts, with an xHCI controller behind VT-d.
 1. A keyboard, a mouse and a blank stick: typed at, a key held, clicked and
    the stick formatted and written; keyboard and mouse are unplugged with a
    key and a button held, PS/2 takes over, and both are plugged in again;
-   then a tablet, which types on the keyboard on the screen (ADR-0500);
+   then a tablet, which types on the keyboard on the screen (ADR-0512);
    then the stick is pulled out and the desktop goes on.
 2. The same stick again: its files are there. A keyboard and a tablet behind
    hubs, unplugged with them; a sound device, and devices nothing here can

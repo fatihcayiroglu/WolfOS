@@ -799,7 +799,7 @@ pub mod desk {
     pub const INPUT_ID: u32 = 40;
     /// What the screen reader says, above the taskbar (ADR-0460).
     pub const CAPTION_ID: u32 = 41;
-    /// The keyboard on the screen, right above the taskbar (ADR-0500).
+    /// The keyboard on the screen, right above the taskbar (ADR-0512).
     pub const BOARD_ID: u32 = 46;
     /// The outline of where a window moved now would go (ADR-0493).
     pub const SNAP_IDS: [u32; 4] = [42, 43, 44, 45];
@@ -2523,7 +2523,7 @@ pub mod desk {
             self.setup.bright
         }
 
-        /// How bright that is, where it can be set (ADR-0498).
+        /// How bright that is, where it can be set (ADR-0510).
         pub fn tell_panel(&mut self, panel: Option<wolfos_model::panel_light::Now>) -> Result<(), DeskError> {
             if self.facts.panel == panel {
                 return Ok(());

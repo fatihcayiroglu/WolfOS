@@ -1,4 +1,4 @@
-//! The desktop's sleep in S3 (ADR-0494).
+//! The desktop's sleep in S3 (ADR-0506).
 //!
 //! The session runs on a stack of its own, called by the innermost of the
 //! devices' drivers. To sleep it goes back to them as if it had ended: each
@@ -87,7 +87,7 @@ pub struct Woken {
 pub enum Way {
     /// In S3.
     Memory,
-    /// Switched off, with its memory on the disk (ADR-0497).
+    /// Switched off, with its memory on the disk (ADR-0509).
     Disk,
     /// It is a new one, and goes on as the one `hibernation::load` read.
     Back,

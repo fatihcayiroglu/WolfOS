@@ -1,4 +1,4 @@
-//! The light of a laptop's own screen (ADR-0498): how bright it can be, as
+//! The light of a laptop's own screen (ADR-0510): how bright it can be, as
 //! its firmware says, and which of that is wanted now.
 //!
 //! The firmware names its levels and sets them; nothing else than one of them

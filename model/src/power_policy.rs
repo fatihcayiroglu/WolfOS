@@ -66,7 +66,7 @@ pub enum Lid {
     #[default]
     Dark,
     Sleep,
-    /// Off, with the session kept on the disk (ADR-0497).
+    /// Off, with the session kept on the disk (ADR-0509).
     Hibernate,
     PowerOff,
 }

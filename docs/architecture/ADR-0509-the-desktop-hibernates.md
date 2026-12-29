@@ -1,6 +1,6 @@
-# ADR-0497: The desktop hibernates
+# ADR-0509: The desktop hibernates
 
-Status: accepted. Follows ADR-0494 (sleep in S3), ADR-0459 (WolfStart) and
+Status: accepted. Follows ADR-0506 (sleep in S3), ADR-0459 (WolfStart) and
 ADR-0480 to 0483 (the disk behind a cache that promises).
 
 ## Problem
@@ -71,7 +71,7 @@ seconds to write on the development machine's emulated disk.
 ## Limits
 
 **QEMU only. On a physical machine WolfOS refuses to**, for the reasons of
-ADR-0494. The disk has to have room for what is not zero, at most what is in use,
+ADR-0506. The disk has to have room for what is not zero, at most what is in use,
 and more than half of the memory has to be free, for the copies are made there. An
 SSD may keep the erased header's old cells. Streams and connections end, as with
 sleep.

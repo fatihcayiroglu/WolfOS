@@ -1,4 +1,4 @@
-# ADR-0498: The light of a laptop's own screen
+# ADR-0510: The light of a laptop's own screen
 
 Status: accepted.
 

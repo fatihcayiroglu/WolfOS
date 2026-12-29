@@ -61,7 +61,7 @@ pub(crate) trait Remapper {
     fn take_fault(&mut self) -> Result<Fault, &'static str>;
     fn detach(&mut self, target: DetachTarget, root: u64) -> Result<DetachEvidence, &'static str>;
     /// Let an attached device interrupt processor `cpu` with `vector`, by one
-    /// message and no other: its address and data (ADR-0496). `place` is the
+    /// message and no other: its address and data (ADR-0508). `place` is the
     /// device's own among those attached.
     fn let_ring(&mut self, device: PciFunction, place: usize, vector: u8, cpu: u8) -> Result<(u32, u32), &'static str>;
     /// Take that back, once the device sends no more.

@@ -33,7 +33,7 @@ pub trait Nic {
     #[cfg(net_link)]
     fn link_up(&self) -> Option<bool>;
     /// The driver is about to look for frames, and did, and there were some
-    /// or not: for a device that interrupts (ADR-0496).
+    /// or not: for a device that interrupts (ADR-0508).
     #[cfg(net_stack)]
     fn look(&mut self) {}
     #[cfg(net_stack)]

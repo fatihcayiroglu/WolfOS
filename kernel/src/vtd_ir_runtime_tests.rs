@@ -1931,7 +1931,7 @@ fn translation_off_under_ir_keeps_ir_then_the_root_shutdown_tolerates_latched_ir
     );
 }
 
-/// A machine back from the disk (ADR-0497) opens the unit another kernel shut
+/// A machine back from the disk (ADR-0509) opens the unit another kernel shut
 /// down since the last reset: both pointers' status bits are still set.
 #[test]
 fn a_unit_whose_shutdown_was_proven_opens_again_only_for_who_expects_it() {

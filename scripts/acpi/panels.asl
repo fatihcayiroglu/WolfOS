@@ -1,4 +1,4 @@
-// Screens as laptops' tables name them (ADR-0498), for model/src/panel_light.rs
+// Screens as laptops' tables name them (ADR-0510), for model/src/panel_light.rs
 // alone. Made into panels.aml.hex the way laptop.asl is.
 DefinitionBlock ("panels.aml", "SSDT", 2, "WOLFOS", "PANELS", 1)
 {

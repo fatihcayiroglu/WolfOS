@@ -4144,7 +4144,7 @@ mod tests {
         assert!(files.disk_mark().is_some() && files.disk_mark() != mark);
     }
 
-    /// What hibernation writes into (ADR-0497) belongs to neither this state
+    /// What hibernation writes into (ADR-0509) belongs to neither this state
     /// of the volume nor to the one before, and all else does.
     #[test]
     fn what_the_volume_can_spare_holds_nothing_of_it() {

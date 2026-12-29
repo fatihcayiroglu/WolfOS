@@ -146,7 +146,7 @@ pub struct Setup {
     pub power: power_policy::Profile,
     pub lid: Lid,
     /// How bright a laptop's own screen is, in percent; 0 is as it was
-    /// found (ADR-0498).
+    /// found (ADR-0510).
     pub bright: u8,
 }
 

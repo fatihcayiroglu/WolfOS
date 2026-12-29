@@ -72,7 +72,7 @@ pub enum Row {
     Rate,
     Loud,
     Keys,
-    /// The keyboard on the screen (ADR-0500).
+    /// The keyboard on the screen (ADR-0512).
     Board,
     /// The network: used or not, and what each program that uses it may do
     /// without asking (ADR-0464).
@@ -82,7 +82,7 @@ pub enum Row {
     Rules,
     /// What kind of machine it is, or that the firmware says (ADR-0469).
     Device,
-    /// How bright its own screen is (ADR-0498).
+    /// How bright its own screen is (ADR-0510).
     Bright,
     /// How it treats power, and what its lid does (ADR-0487).
     Power,

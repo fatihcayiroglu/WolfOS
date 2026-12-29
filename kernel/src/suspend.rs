@@ -1,6 +1,6 @@
 //! Suspend to RAM (ACPI S3) and what comes back from it: the trampoline
 //! firmware wakes the machine at, this processor's state, and the PCI
-//! configuration a reset clears (ADR-0416, ADR-0494).
+//! configuration a reset clears (ADR-0416, ADR-0506).
 //!
 //! `acpi_s3_smoke` proves it by itself, early in the boot; the desktop
 //! sleeps with it once its devices are let go.
@@ -644,7 +644,7 @@ impl Armed {
 
     /// Keep this processor's state and call `copy`, which is to keep the
     /// machine's memory. True where that memory was brought back at another
-    /// start (ADR-0497), false in the machine that goes on.
+    /// start (ADR-0509), false in the machine that goes on.
     #[cfg(protected_desktop)]
     pub fn keep(&self, copy: extern "C" fn(*mut u8) -> u64) -> bool {
         // SAFETY: as in `sleep`; what comes back is this page and this stack.
@@ -710,7 +710,7 @@ pub fn cpu_now() -> Cpu {
     }
 }
 
-/// An application processor's sleep (ADR-0494): its state is kept in `page`,
+/// An application processor's sleep (ADR-0506): its state is kept in `page`,
 /// a frame of its own, until `wake` starts it again. `asleep` is told once the
 /// state is kept, and must not return.
 ///

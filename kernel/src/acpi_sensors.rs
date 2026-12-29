@@ -453,7 +453,7 @@ fn listen(vm: &mut Tables, reach: &mut Reach, id: u16, panel: u16, dimmer: &mut 
 }
 
 /// Have the machine's own screen as bright as `chosen` in percent, 0 for its
-/// own, and `light` want it (ADR-0498). How bright it is while it is used, if
+/// own, and `light` want it (ADR-0510). How bright it is while it is used, if
 /// that can be set, and the key for it that was pressed.
 #[inline(never)]
 pub fn shine(chosen: u8, light: Light) -> (Option<Now>, i8) {

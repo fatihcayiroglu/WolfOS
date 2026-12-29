@@ -1664,7 +1664,7 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
 }
 
 /// Have a laptop's own screen as bright as it is to be, and see to the keys
-/// for it (ADR-0498).
+/// for it (ADR-0510).
 #[inline(never)]
 fn light_panel(desk: &mut Desk<'_>, light: power_policy::Light) {
     let (panel, key) = crate::acpi_sensors::shine(desk.bright(), light);
@@ -1838,7 +1838,7 @@ fn pointed(
     if ran(done, "pointer", boot, packets, services, desk, shown) {
         return true;
     }
-    // Pressed or let go on the keyboard on the screen (ADR-0500).
+    // Pressed or let go on the keyboard on the screen (ADR-0512).
     while let Some(key) = desk.take_typed() {
         if typed(key, desk, shown, boot, packets, services) {
             return true;
@@ -2335,7 +2335,7 @@ pub fn run_prepared(
         Ok(())
     }
     // It may leave its devices for the machine to sleep, and is called again
-    // with new ones (ADR-0494).
+    // with new ones (ADR-0506).
     #[cfg(protected_desktop)]
     crate::desktop_sleep::call(device, link, disk)
 }

@@ -1962,7 +1962,7 @@ pub struct VtdUnitOwner {
 #[cfg(any(test, feature = "qemu-iommu-smoke", vtd_driver_proof))]
 impl VtdUnitOwner {
     /// This unit was in use since its reset and its shutdown was verified
-    /// (ADR-0497): RTPS and IRTPS stay set in it, for no command clears them.
+    /// (ADR-0509): RTPS and IRTPS stay set in it, for no command clears them.
     /// They are then no reason to refuse it; every other bit still is.
     ///
     /// What is lost is that SRTP and SIRTP are seen to complete by a bit that
@@ -4948,7 +4948,7 @@ pub fn forget_amdvi_devices<R: IommuUnitRegisters>(
 
 /// Have the owned, translating AMD-Vi unit look a device's interrupts up in
 /// the table of 512 entries at `new` from now on, no more in the one at `old`
-/// (ADR-0496), and wait until it has dropped what it cached of either.
+/// (ADR-0508), and wait until it has dropped what it cached of either.
 ///
 /// Refuses, without writing anything, a stale owner or token, a ring that is
 /// not idle and a device whose interrupts are not looked up at `old`. Should

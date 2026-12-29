@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """QEMU acceptance for the machine's sensors (ADR-0478) and for what WolfOS
-does by them (ADR-0487, ADR-0498, ADR-0499).
+does by them (ADR-0487, ADR-0510, ADR-0511).
 
 QEMU has no battery, so it is given a laptop's table, scripts/acpi/laptop.asl,
 whose programs read what this test puts at the I/O ports of QEMU's

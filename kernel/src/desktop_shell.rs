@@ -113,10 +113,10 @@ pub struct Facts {
     pub sound: bool,
     /// Whether the firmware gave a power plan (FADT and `\_S5`).
     pub power_plan: bool,
-    /// Why the machine can't sleep, if it can't (ADR-0494).
+    /// Why the machine can't sleep, if it can't (ADR-0506).
     pub no_sleep: Option<&'static str>,
     /// How bright the machine's own screen is while it is used, where that
-    /// can be set (ADR-0498).
+    /// can be set (ADR-0510).
     pub panel: Option<panel_light::Now>,
     /// What kind of machine the firmware describes (ADR-0469).
     pub device: Seen,
@@ -202,9 +202,9 @@ pub enum Action {
     Halt,
     Poweroff,
     Reboot,
-    /// Suspend to RAM (ADR-0494).
+    /// Suspend to RAM (ADR-0506).
     Sleep,
-    /// Switch off with the memory on the disk (ADR-0497).
+    /// Switch off with the memory on the disk (ADR-0509).
     Hibernate,
     /// Open `Shell::edit_path` in WolfEditor.
     Edit,
@@ -560,7 +560,7 @@ impl core::fmt::Display for Watts {
     }
 }
 
-/// `energy`: what the machine uses, and which programs (ADR-0499).
+/// `energy`: what the machine uses, and which programs (ADR-0511).
 #[inline(never)]
 fn energy_command(procs: &mut dyn Processes, reply: &mut Reply) {
     /// Those that used the most; the reply has no room for all.
@@ -592,7 +592,7 @@ fn energy_command(procs: &mut dyn Processes, reply: &mut Reply) {
     }
 }
 
-/// `brightness`: how bright a laptop's own screen is (ADR-0498);
+/// `brightness`: how bright a laptop's own screen is (ADR-0510);
 /// `brightness 60` has it so, and `brightness auto` as it was found.
 #[inline(never)]
 fn brightness_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
@@ -1004,7 +1004,7 @@ pub trait Processes {
     /// each and in at most 33 columns.
     fn speeds(&mut self, _line: &mut dyn FnMut(core::fmt::Arguments<'_>)) {}
     /// What the processors use, in mW, and what about went to a program since
-    /// it began, in mJ (ADR-0499). None where nothing measures it.
+    /// it began, in mJ (ADR-0511). None where nothing measures it.
     fn watts(&mut self) -> Option<u32> {
         None
     }

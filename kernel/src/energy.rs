@@ -1,4 +1,4 @@
-//! What the processors and each program use (ADR-0499), as
+//! What the processors and each program use (ADR-0511), as
 //! `wolfos_model::energy` counts it: once a second, from the desktop's loop.
 use wolfos_model::energy::{Ledger, Meter};
 

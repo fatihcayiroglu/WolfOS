@@ -1,4 +1,4 @@
-//! What the processors use, and which program it goes to (ADR-0499).
+//! What the processors use, and which program it goes to (ADR-0511).
 //!
 //! Intel's and AMD's processors count the energy of the whole package in a
 //! register. It says nothing of who used it: what is above the least the

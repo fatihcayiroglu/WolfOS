@@ -1,7 +1,7 @@
 //! The network service's backend over one NIC (ADR-0431): `net_stack` fed
 //! from the driver's rings, polled by the desktop's loop on the boot CPU.
 //! The clock wakes that loop 100 times a second; while the device's own
-//! interrupt does (ADR-0496) and the stack waits for nothing but frames, once.
+//! interrupt does (ADR-0508) and the stack waits for nothing but frames, once.
 
 use wolfos_model::net_policy::{Mask, Policy};
 use wolfos_model::net_service::{Address, Backend, Error, Kind, Network, Phase};
