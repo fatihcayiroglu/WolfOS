@@ -2,11 +2,12 @@
 
 ## Güncelleme 2026-12-29 (son) — WolfVault, TPM ve çökme kaydı
 
-- PR #702 (ADR-0514..0523) yeşil P0 ve uyarı denetimiyle birleşti: main `4370cc6`. Main P0 koşusu 52596004144 izleniyor;
-  o yeşil olmadan sonraki PR birleştirilmez.
+- PR #702 (ADR-0514..0523) yeşil P0 ve uyarı denetimiyle birleşti: main `4370cc6`. Main P0 koşusu 52596004144 yeşil bitti.
 - Yalnızca bu yedekte (sonraki PR'a girecek):
   - 0524 parola (Argon2id, X25519), kilit ekranı, mühürlü uyku görüntüsü; parolası olan masaüstü kilitli başlar
   - 0525 anahtarın bir parçası TPM'de (`vault set tpm`; tpm-crb ve tpm-tis, swtpm ile QEMU'da)
+  - 0531 kullanıcı hesapları: `people add|remove|name`, `signout`; kişinin kökü `people/AD/` (WolfFS yol çözümünde),
+    kapıda kişi seçimi, ilk girişte parola; `scripts/qemu_desktop_people_smoke.py` geçti
   - 0530 `media`: WAV/FLAC/MP3 çalar (kendi okuyucuları), QEMU ses kaydıyla sınandı
   - 0529 `view`: döndürme, aynalama, kırpma, ışık, kopya kaydı (PNG/JPEG), klasör ve gösteri
   - 0528 kurtarma anahtarı (`vault recovery`)
@@ -17,8 +18,9 @@
   Sonra e1000e/nvme/ahci/wolfaudio-desktop yapılarının derlenmesi düzeltildi; 13 yapı derleniyor. Kurulum, oturum, uyku,
   uyku görüntüsü ve protected sınamaları koşuyor; geçerse yeni PR (ADR-0524..0527) açılır.
 - `desktop` yığın çerçevesi 32040'tan 18472 bayta indi. normal, qemu-tpm-tis, qemu-tpm-crb 0 uyarı.
-- Boş: ADR 0531, sistem çağrısı 96.
-- Sırada: PR; sonra kullanıcı hesapları, ölçülü önyükleme (PCR), WolfMedia/WolfStore, donanım;
+- 88d2368 (0524..0531) üzerinde paketin tam yerel sınaması baştan koşuyor; geçerse PR açılır.
+- Boş: ADR 0532, sistem çağrısı 96.
+- Sırada: PR; sonra ölçülü önyükleme (PCR), programlara dil bilgisi, WolfStore, 4 MiB'den büyük dosyalar, donanım;
   WolfBridge'de PE32, D3DCompile, DirectSound/WASAPI, WolfDX hızı.
 
 ## Güncelleme 2026-12-29 (gece) — WolfDX ve SDL
