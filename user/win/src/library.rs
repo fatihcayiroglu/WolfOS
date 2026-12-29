@@ -2,7 +2,7 @@
 //! gives them. What is not here is not there: a program that calls it is ended
 //! with its name (`load::place_file`).
 
-use crate::{ask, common, control, crt, cxx, dialog, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, sound, stdio, stream, sync, text, time, user, version, window};
+use crate::{ask, common, control, crt, cxx, dialog, dx, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, sound, stdio, stream, sync, text, time, user, version, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
@@ -19,7 +19,7 @@ pub struct Own {
     functions: fn() -> &'static [Function],
 }
 
-static ALL: [Own; 20] = [
+static ALL: [Own; 22] = [
     Own {
         name: "kernel32.dll",
         also: &["kernelbase.dll", "api-ms-win-core-", "ext-ms-win-core-"],
@@ -42,6 +42,8 @@ static ALL: [Own; 20] = [
     Own { name: "oleaut32.dll", also: &[], numbers: &[(2, "SysAllocString"), (3, "SysReAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"), (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")], functions: || &AUTOMATION.0 },
     Own { name: "version.dll", also: &["api-ms-win-core-version-"], numbers: &[], functions: || &VERSION.0 },
     Own { name: "winmm.dll", also: &["winmmbase.dll", "api-ms-win-mm-"], numbers: &[(2, "PlaySoundA")], functions: || &MEDIA.0 },
+    Own { name: "d3d11.dll", also: &[], numbers: &[], functions: || &DRAWING.0 },
+    Own { name: "dxgi.dll", also: &[], numbers: &[], functions: || &SHOWING.0 },
     Own { name: "uxtheme.dll", also: &[], numbers: &[], functions: || &THEME.0 },
     Own {
         name: "ws2_32.dll",
@@ -2017,4 +2019,14 @@ static SOCKETS: Table<56> = Table([
     ("setsockopt", socket::set_option as *const ()),
     ("shutdown", socket::shutdown as *const ()),
     ("socket", socket::socket as *const ()),
+]);
+static DRAWING: Table<2> = Table([
+    ("D3D11CreateDevice", dx::create_device as *const ()),
+    ("D3D11CreateDeviceAndSwapChain", dx::create_device_and_chain as *const ()),
+]);
+static SHOWING: Table<4> = Table([
+    ("CreateDXGIFactory", dx::create_factory as *const ()),
+    ("CreateDXGIFactory1", dx::create_factory as *const ()),
+    ("CreateDXGIFactory2", dx::create_factory_2 as *const ()),
+    ("DXGIGetDebugInterface1", dx::no_debugging as *const ()),
 ]);

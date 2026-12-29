@@ -931,6 +931,7 @@ dependencies = [
  "wolfos",
  "wolfos-model",
  "wolfos-winpe",
+ "wolfos-wolfdx",
 ]
 
 [[package]]

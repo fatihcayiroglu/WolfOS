@@ -113,6 +113,7 @@ WolfOS is an independent Rust OS, not a Linux distribution. Build and own our na
 - Windows programs use the network through Winsock (ADR-0519), once the user allows it; every program can end one side of a stream and ask who is on the other. QEMU evidence.
 - Windows programs throw and catch C++ exceptions (ADR-0520). The published 7-Zip packs and unpacks files, checked in CI. QEMU evidence.
 - Windows programs play, record and keep time through winmm (ADR-0521). The host hears every sample as computed. QEMU evidence; no DirectSound or WASAPI yet.
+- Windows programs draw with Direct3D 11 and DXGI, feature level 10_0 (ADR-0522), by WolfDX on the processor in their own process. Programs may take 1022 pages. QEMU evidence; slow, no way to WolfGPU yet.
 - QEMU 10.0.13 TCG can set the resume flag in the saved frame for an external x86 interrupt. That emulator change accounts for the observed `RFLAGS=0x10202` rejection on unchanged `main`. The same six Ring3 fixtures passed on CI QEMU 8.2.2 with the original flag checks. [QEMU source change](https://github.com/qemu/qemu/commit/69cb498c56263a5ae484fd4fef920d3d3eea04c8)
 - Compare against Windows, Linux and macOS using reproducible boot, latency, energy, security, crash recovery, workload and compatibility benchmarks. Do not promise universal compatibility, zero bugs or superiority without evidence.
 - This proposal adds no executable code, changes no CI gates, and does not supersede existing acceptance criteria.

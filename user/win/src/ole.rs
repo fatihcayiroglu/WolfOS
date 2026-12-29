@@ -35,10 +35,10 @@ macro_rules! method {
         call(object $(, $value)*)
     }};
 }
-fn add_ref(object: u64) {
+pub fn add_ref(object: u64) {
     method!(object, 1, ());
 }
-fn release(object: u64) {
+pub fn release(object: u64) {
     method!(object, 2, ());
 }
 

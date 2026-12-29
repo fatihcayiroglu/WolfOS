@@ -681,8 +681,7 @@ fn common_two_pt_payloads_match_legacy_control_and_pass_independent_admission() 
                 pml4,
                 pdpt,
                 pd,
-                pt0,
-                pt1: Some(pt1),
+                pts: [Some(pt0), Some(pt1), None],
             };
             mapper.populate(&mut buffers).unwrap();
             mapper.audit(&buffers).unwrap();

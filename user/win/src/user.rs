@@ -600,7 +600,7 @@ pub extern "win64" fn adjust_rect_dpi(place: *mut Place, style: u32, menu: u32, 
 
 // The one monitor.
 
-const MONITOR: u64 = 0x1_0001;
+pub const MONITOR: u64 = 0x1_0001;
 pub extern "win64" fn monitor_of_window(_window: u64, _flags: u32) -> u64 {
     MONITOR
 }

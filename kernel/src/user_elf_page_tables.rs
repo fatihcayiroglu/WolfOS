@@ -1,4 +1,4 @@
-//! Byte-derived, bounded one/two-PT mapping recipe shared by Ring3 launches.
+//! Byte-derived, bounded mapping (one to three PTs) recipe shared by Ring3 launches.
 //!
 //! A recipe borrows no hardware or memory, owns no frames and cannot free
 //! them. The caller authenticates PMM ownership, destination HHDM pointers,
@@ -8,13 +8,13 @@ use crate::{
     elf64_page_image::{materialize_pages, Backings, MaterializeError, PageBacking, PageContents, PAGE_SIZE},
     elf64_preflight::{PAGE_BYTES, USER_END},
     user_elf_launch_layout::{
-        BudgetedLaunch, LaunchError, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES,
+        BudgetedLaunch, LaunchError, BOUNDED_TABLE_FRAMES, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, MAX_PAGE_TABLES,
         plan_bounded_with_budget,
     },
 };
 
 pub const ENTRIES: usize = 512;
-const MAX_FRAMES: usize = TWO_PT_TABLE_FRAMES + MAX_LEAVES;
+const MAX_FRAMES: usize = BOUNDED_TABLE_FRAMES + MAX_LEAVES;
 /// How many LOAD pages a staging report tells of: the first ones. Every byte
 /// of every page is audited against the image afterwards.
 pub const REPORTED: usize = 8;
@@ -75,8 +75,7 @@ pub struct TableBuffers<'a> {
     pub pml4: &'a mut [u64; ENTRIES],
     pub pdpt: &'a mut [u64; ENTRIES],
     pub pd: &'a mut [u64; ENTRIES],
-    pub pt0: &'a mut [u64; ENTRIES],
-    pub pt1: Option<&'a mut [u64; ENTRIES]>,
+    pub pts: [Option<&'a mut [u64; ENTRIES]>; MAX_PAGE_TABLES],
 }
 
 /// Immutable metadata, not an address-space owner or execution authorization.
@@ -86,7 +85,7 @@ pub struct ElfPageTables<'f> {
     launch: BudgetedLaunch,
     slot: usize,
     base: u64,
-    regions: [u64; 2],
+    regions: [u64; MAX_PAGE_TABLES],
     region_count: usize,
     frames: &'f [u64],
 }
@@ -132,7 +131,7 @@ impl<'f> ElfPageTables<'f> {
 
     /// The recipe again, of a launch, a slot and a lease `bind` accepted.
     pub(crate) fn bound(launch: BudgetedLaunch, slot: usize, frames: &'f [u64]) -> Self {
-        let mut regions = [0; 2];
+        let mut regions = [0; MAX_PAGE_TABLES];
         let mut region_count = 0;
         for leaf in launch.layout.leaves() {
             let region = leaf.virtual_address >> 21;
@@ -207,7 +206,7 @@ impl<'f> ElfPageTables<'f> {
     }
 
     fn check_buffers(&self, tables: &TableBuffers<'_>) -> Result<(), MappingError> {
-        if tables.pt1.is_some() != (self.region_count == 2) {
+        if (0..MAX_PAGE_TABLES).any(|n| tables.pts[n].is_some() != (n < self.region_count)) {
             return Err(MappingError::TableCount);
         }
         Ok(())
@@ -263,12 +262,8 @@ impl<'f> ElfPageTables<'f> {
             .iter()
             .chain(tables.pdpt.iter())
             .chain(tables.pd.iter())
-            .chain(tables.pt0.iter())
+            .chain(tables.pts.iter().flatten().flat_map(|pt| pt.iter()))
             .any(|entry| *entry != 0)
-            || tables
-                .pt1
-                .as_ref()
-                .is_some_and(|pt| pt.iter().any(|entry| *entry != 0))
         {
             return Err(MappingError::DirtyTable);
         }
@@ -276,9 +271,8 @@ impl<'f> ElfPageTables<'f> {
             tables.pml4[i] = self.expected(0, i);
             tables.pdpt[i] = self.expected(1, i);
             tables.pd[i] = self.expected(2, i);
-            tables.pt0[i] = self.expected(3, i);
-            if let Some(pt) = tables.pt1.as_deref_mut() {
-                pt[i] = self.expected(4, i);
+            for (n, pt) in tables.pts.iter_mut().flatten().enumerate() {
+                pt[i] = self.expected(3 + n, i);
             }
         }
         Ok(())
@@ -292,11 +286,7 @@ impl<'f> ElfPageTables<'f> {
             if tables.pml4[i] != self.expected(0, i)
                 || tables.pdpt[i] != self.expected(1, i)
                 || tables.pd[i] != self.expected(2, i)
-                || tables.pt0[i] != self.expected(3, i)
-                || tables
-                    .pt1
-                    .as_ref()
-                    .is_some_and(|pt| pt[i] != self.expected(4, i))
+                || tables.pts.iter().flatten().enumerate().any(|(n, pt)| pt[i] != self.expected(3 + n, i))
             {
                 return Err(MappingError::MismatchedTable);
             }

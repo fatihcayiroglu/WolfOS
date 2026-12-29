@@ -7,7 +7,8 @@ published for Windows, builds tests/windows/hello with YASM, as that was: four
 programs it starts and listens to. What comes out runs, and a second Ninja
 finds nothing to do. 7-Zip, as it was published, packs two files and unpacks
 them. Another program that is called win may not do what win
-may. `gui.exe` checks windows, drawing, controls and settings,
+may. `solid.exe` draws with
+Direct3D 11, reads what it drew, and turns a box in its window. `gui.exe` checks windows, drawing, controls and settings,
 and then says what a person does with its window by keys and mouse. In
 Notepad2, as it was published, a program is written, saved, opened again and
 shown in its colours. On one processor and on two.
@@ -26,11 +27,12 @@ from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
     ("win throw", 0, []),
+    ("win solid", 0, []),
     ("win yasm --version", 0, []),
     ("win ninja", 0, [0, 0, 0, 0]),
     ("win hello", 36, []),
@@ -217,6 +219,21 @@ def use_gui(person: Person) -> str:
     return said
 
 
+def use_solid(person: Person) -> None:
+    """See solid.exe's box, turn it and close it; what it saw itself is in how it ends."""
+    def front() -> bool:
+        screen = person.look()
+        places = [(169, 146, "ff0000"), (368, 146, "00ff00"), (169, 345, "0000ff"), (368, 345, "ffffff"), (219, 206, "ff8080"), (168, 146, "003366")]
+        return all(colour(screen, x, y) == wanted for x, y, wanted in places)
+
+    until("the box", front)
+    person.write(" ")
+    # Its other sides are not lit.
+    until("another side", lambda: colour(person.look(), 240, 160) == "400000")
+    until("the box again", front)
+    person.press("alt", "f4")
+
+
 def write_with_notepad2(person: Person) -> None:
     desktop = person.desktop
     begun = len(desktop.output)
@@ -240,7 +257,7 @@ def read_with_notepad2(person: Person) -> None:
     person.press("alt", "f4")
 
 
-ACTIONS = {"win gui": use_gui, "win notepad2": write_with_notepad2, "win notepad2 wolf.c": read_with_notepad2}
+ACTIONS = {"win solid": use_solid, "win gui": use_gui, "win notepad2": write_with_notepad2, "win notepad2 wolf.c": read_with_notepad2}
 
 
 def run(iso: Path, programs: Path, cpus: int) -> str:
