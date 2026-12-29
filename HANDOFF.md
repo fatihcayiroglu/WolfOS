@@ -41,11 +41,14 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
 
 ## Sıradaki işler
 
-1. PR 696 (depolama, `claude/vigilant-curie-djd7ef`): ilk head'de P0 ve denetim yeşildi; main (PR 695 ile)
-   dala alındı, CI yeniden koşuyor. Yeşilse ve main `01ad2d3` P0'ı yeşilse birleştir, sonra main CI'ı doğrula.
-2. PR 695 (`claude/sweet-darwin-ihya4k`, başka oturum) birleşti: USB, AMD-Vi, USB ses, touchpad ve
-   algılayıcılar ADR-0473..0479. Bunları yeniden yapma, o dala dokunma. Yukarıdaki
-   "kurtarılamayanlar" listesi o PR ile karşılanıyor.
-3. Sonra o PR'da olmayanlar: WolfPower'ın kalanı (tickless, C/P durumları, askıya alma), öteki paketler.
+1. PR 696 (depolama, ADR-0480..0483) birleşti: main `b6fa00b`. Main P0 koşusu 52428989910 izleniyor;
+   yeşil olmadan yeni PR birleştirme.
+2. PR 698 (`claude/sweet-darwin-ihya4k`, başka oturum): dokunmatik ekran, USB kamera, WolfPower
+   profilleri, işlemci hızı (ADR-0485..0488). O işleri yapma, o dala dokunma.
+3. Benim paketim (paket 6, masaüstü), dal `claude/vigilant-curie-djd7ef`:
+   - ADR-0489 bitti (`3aa41ee`): WolfFiles çöp kutusu, klasör kopyalama, alt klasörlerde arama,
+     `trash` komutu. Host testleri ve QEMU masaüstü oturumu geçti; `make test` ve öteki sürümler paket sonunda.
+   - Sıradaki: sanal masaüstleri (ADR-0490), sonra çoklu seçim, köşelere yaslama.
 
-Boş ADR numarası: 0485 (0484 Bluetooth, PR 697, birleşti). Boş sistem çağrısı: 89. QEMU kanıtı fiziksel donanım desteği değildir.
+Boş ADR numarası: 0490. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
+QEMU kanıtı fiziksel donanım desteği değildir.
