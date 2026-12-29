@@ -3,7 +3,7 @@
 //!
 //! Everything is done from the desktop's own loop, at each tick of the clock,
 //! or when the controller interrupts and once a second if that is all there
-//! is to wait for (ADR-0491). A port's device is given time to settle, reset if it needs that, addressed,
+//! is to wait for (ADR-0496). A port's device is given time to settle, reset if it needs that, addressed,
 //! read and configured. One that fails is reset and tried again twice and
 //! then left alone until it is unplugged; the others go on. A controller that
 //! stops answering is reset with all its devices, a few times at most, and

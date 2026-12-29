@@ -234,7 +234,7 @@ struct Host<'a> {
     stuck: Cell<bool>,
 }
 
-/// A device's one interrupt message (ADR-0491).
+/// A device's one interrupt message (ADR-0496).
 #[derive(Clone, Copy)]
 struct Bell {
     which: device_bell::Of,

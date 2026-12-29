@@ -1,4 +1,4 @@
-//! The first processor's sleep past the clock's ticks (ADR-0490).
+//! The first processor's sleep past the clock's ticks (ADR-0495).
 //!
 //! The PIT goes on; its interrupt is held off at the 8259, which remembers
 //! one, and this processor's local APIC timer ends the sleep. Boot CPU only.

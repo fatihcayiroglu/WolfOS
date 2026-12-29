@@ -1,6 +1,6 @@
 //! Suspend to RAM (ACPI S3) and what comes back from it: the trampoline
 //! firmware wakes the machine at, this processor's state, and the PCI
-//! configuration a reset clears (ADR-0416, ADR-0489).
+//! configuration a reset clears (ADR-0416, ADR-0494).
 //!
 //! `acpi_s3_smoke` proves it by itself, early in the boot; the desktop
 //! sleeps with it once its devices are let go.
@@ -699,7 +699,7 @@ pub fn cpu_now() -> Cpu {
     }
 }
 
-/// An application processor's sleep (ADR-0489): its state is kept in `page`,
+/// An application processor's sleep (ADR-0494): its state is kept in `page`,
 /// a frame of its own, until `wake` starts it again. `asleep` is told once the
 /// state is kept, and must not return.
 ///

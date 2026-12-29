@@ -59,6 +59,17 @@ pub enum Note {
     Unsaved,
 }
 
+/// What the pointer does where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Put the cursor there.
+    At,
+    /// Select from where the cursor was.
+    To,
+    /// Select the word there.
+    Word,
+}
+
 #[derive(Clone, Copy)]
 struct Bytes<const N: usize> {
     bytes: [u8; N],
@@ -513,6 +524,56 @@ impl Editor {
         chars(&self.text[self.line_start(at)..at])
     }
 
+    /// The place in the line that begins at `start` where cell `column` is,
+    /// or its end.
+    fn at_column(&self, start: usize, column: usize) -> usize {
+        let end = self.line_end(start);
+        let (mut at, mut cells) = (start, 0);
+        while at < end {
+            let next = self.next(at);
+            cells += chars(&self.text[at..next]);
+            if cells > column {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// The pointer is at a row and column of the window as it is shown: put
+    /// the cursor there (ADR-0491). Above and below the text it goes on by a
+    /// line, so a selection reaches what is not shown.
+    pub fn point(&mut self, (row, column): (i32, i32), reach: Reach) {
+        if reach != Reach::To && row < 1 {
+            return;
+        }
+        if self.note == Note::ConfirmClose {
+            self.note = Note::None;
+        }
+        let mut line = (self.top as i64 + i64::from(row) - 1).max(self.top as i64 - 1).max(0);
+        let mut start = 0;
+        while line > 0 {
+            let end = self.line_end(start);
+            if end == self.len {
+                break;
+            }
+            (start, line) = (end + 1, line - 1);
+        }
+        let at = self.at_column(start, column.max(0) as usize);
+        match reach {
+            Reach::At => (self.anchor, self.cursor) = (None, at),
+            Reach::To => {
+                self.anchor.get_or_insert(self.cursor);
+                self.cursor = at;
+            }
+            Reach::Word => {
+                let text = core::str::from_utf8(&self.text[start..self.line_end(start)]).unwrap_or("");
+                let (from, to) = line_edit::word_at(text, at - start);
+                (self.anchor, self.cursor) = (Some(start + from), start + to);
+            }
+        }
+    }
+
     /// Up or down one line, keeping the column where the line allows.
     fn vertical(&self, down: bool) -> usize {
         let column = self.column(self.cursor);
@@ -529,15 +590,7 @@ impl Editor {
             }
             self.line_start(start - 1)
         };
-        let end = self.line_end(target);
-        let mut at = target;
-        for _ in 0..column {
-            if at >= end {
-                break;
-            }
-            at = self.next(at);
-        }
-        at
+        self.at_column(target, column)
     }
 
     /// The window's text: a title row, the lines from the first one shown,
@@ -711,6 +764,51 @@ mod tests {
 
     fn text(e: &Editor) -> &str {
         core::str::from_utf8(e.text()).unwrap()
+    }
+
+    #[test]
+    fn the_pointer_puts_the_cursor_and_selects() {
+        let mut e = editor("one two\n日本 x\nthree\nlast");
+        let mut out = vec![0; 4096];
+        // The first row is the title.
+        e.point((0, 3), Reach::At);
+        assert_eq!(e.cursor, 0);
+        e.point((1, 4), Reach::At);
+        assert_eq!((e.cursor, e.selection()), (4, None));
+        e.point((1, 99), Reach::To);
+        assert_eq!(e.selection(), Some((4, 7)));
+        // Each half of a wide letter is that letter.
+        for (column, at) in [(0, 8), (1, 8), (2, 11), (3, 11), (4, 14), (5, 15), (9, 16)] {
+            e.point((2, column), Reach::At);
+            assert_eq!(e.cursor, at, "{column}");
+        }
+        e.point((1, 5), Reach::Word);
+        assert_eq!(e.selection(), Some((4, 7)));
+        e.point((1, 3), Reach::Word);
+        assert_eq!(e.selection(), Some((3, 4)));
+        e.point((9, 0), Reach::Word);
+        assert_eq!((e.cursor, e.selection()), (27, Some((23, 27))));
+        // Held below or above the text it goes on by a line.
+        e.point((1, 0), Reach::At);
+        e.render(20, 4, &mut out).unwrap();
+        e.point((3, 0), Reach::To);
+        assert_eq!(e.selection(), Some((0, 17)));
+        e.render(20, 4, &mut out).unwrap();
+        assert_eq!(e.top, 1);
+        e.point((0, 0), Reach::To);
+        assert_eq!(e.cursor, 0);
+        e.point((-5, 0), Reach::To);
+        e.render(20, 4, &mut out).unwrap();
+        assert_eq!((e.cursor, e.top), (0, 0));
+        // What is typed replaces what was selected.
+        e.point((1, 0), Reach::Word);
+        e.input(b"1");
+        assert!(text(&e).starts_with("1 two\n"));
+        let mut e = editor("");
+        for reach in [Reach::At, Reach::To, Reach::Word] {
+            e.point((3, 3), reach);
+        }
+        assert_eq!((e.cursor, e.selection()), (0, None));
     }
 
     const LEFT: &[u8] = b"\x1b[D";

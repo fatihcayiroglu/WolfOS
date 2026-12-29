@@ -221,6 +221,11 @@ pub fn paint(painter: &mut Painter<'_, '_>, width: u32, height: u32, title: &[u8
     Some(())
 }
 
+/// Draw a strip of the outline that shows where a window would go.
+pub fn strip(painter: &mut Painter<'_, '_>, width: u32, height: u32, strong: bool) {
+    painter.fill(0, 0, width, height, if strong { 0xffff_ffff } else { 0xff7a_b8ff });
+}
+
 /// Draw a frame's outer edge alone.
 pub fn edge(painter: &mut Painter<'_, '_>, width: u32, height: u32, look: (bool, bool)) {
     painter.outline(0, 0, width, height, colours(look.0, look.1).edge);

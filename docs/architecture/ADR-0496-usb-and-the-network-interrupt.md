@@ -1,8 +1,8 @@
-# ADR-0491: USB and the network interrupt
+# ADR-0496: USB and the network interrupt
 
 ## Context
 
-ADR-0490 lets the first processor sleep past the clock's ticks when nothing has
+ADR-0495 lets the first processor sleep past the clock's ticks when nothing has
 to be asked. Behind a remapping unit something always had to be: the USB host
 and the network's driver were polled 100 times a second, for the unit let no
 device interrupt. A laptop with a USB mouse would never have slept.

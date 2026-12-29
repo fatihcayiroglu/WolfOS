@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The desktop's first processor sleeps when it has nothing to do (ADR-0490).
+"""The desktop's first processor sleeps when it has nothing to do (ADR-0495).
 
 1. With nothing running and no device to look after, it sleeps past the clock's
    ticks and loses none: the ticks agree with the HPET.
 2. While a program runs on another processor it sleeps too, and still answers
    the keyboard at once.
 3. With a USB keyboard and a network behind each kind of remapping unit it
-   sleeps past the ticks as well (ADR-0491): their interrupts wake it, so a
+   sleeps past the ticks as well (ADR-0496): their interrupts wake it, so a
    key typed on that keyboard is answered long before the next look would be.
 
 How much of a host processor QEMU uses says nothing of a machine's power."""

@@ -1,5 +1,5 @@
 //! Whether a device's interrupts can be relied on to end the processor's
-//! sleep (ADR-0491).
+//! sleep (ADR-0496).
 //!
 //! The interrupt says only that there may be something: whoever looks after
 //! the device finds out what, as if it had come to look by itself. Until the

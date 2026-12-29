@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QEMU acceptance for the desktop's sleep in S3 (ADR-0489).
+"""QEMU acceptance for the desktop's sleep in S3 (ADR-0494).
 
 QEMU resets every device and processor when it suspends, and SeaBIOS jumps to
 the vector WolfOS left in the FACS once it is woken. So whatever works after

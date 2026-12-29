@@ -1,4 +1,4 @@
-# ADR-0490: The first processor sleeps too
+# ADR-0495: The first processor sleeps too
 
 ## Context
 

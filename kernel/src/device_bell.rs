@@ -1,4 +1,4 @@
-//! The interrupts of the desktop's devices (ADR-0491): each is one message
+//! The interrupts of the desktop's devices (ADR-0496): each is one message
 //! through the remapping unit to the boot CPU, and does no more than end its
 //! sleep. What the device has to say its driver finds out from the desktop's
 //! loop, as it does without any interrupt.

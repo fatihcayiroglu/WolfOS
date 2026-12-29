@@ -11,7 +11,7 @@
 //! The bootloader's HHDM alias of the same physical frames stays mapped
 //! and is not guarded.
 //!
-//! The protected desktop's session has a second stack like it (ADR-0489):
+//! The protected desktop's session has a second stack like it (ADR-0494):
 //! the drivers' frames, which are below the session on the first one, can
 //! then end while the session waits, and be made anew.
 

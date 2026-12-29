@@ -4927,7 +4927,7 @@ pub fn forget_amdvi_devices<R: IommuUnitRegisters>(
 
 /// Have the owned, translating AMD-Vi unit look a device's interrupts up in
 /// the table of 512 entries at `new` from now on, no more in the one at `old`
-/// (ADR-0491), and wait until it has dropped what it cached of either.
+/// (ADR-0496), and wait until it has dropped what it cached of either.
 ///
 /// Refuses, without writing anything, a stale owner or token, a ring that is
 /// not idle and a device whose interrupts are not looked up at `old`. Should

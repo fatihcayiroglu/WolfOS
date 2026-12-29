@@ -76,7 +76,7 @@ pub fn refusal_name(refusal: Option<StackAliasRefusal>) -> &'static str {
 
 const MAX_STACK_PAGES: usize = 64;
 
-/// The protected desktop's session has a stack of its own (ADR-0489).
+/// The protected desktop's session has a stack of its own (ADR-0494).
 #[cfg(protected_desktop)]
 fn session_stack() -> Option<Option<(usize, usize)>> {
     Some(Some(crate::bsp_stack::session_range()))

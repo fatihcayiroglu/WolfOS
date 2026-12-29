@@ -2159,6 +2159,7 @@ fn lifecycle(state: State) -> &'static str {
     match state {
         State::Closed => "closed",
         State::Minimized => "minimized",
+        State::Away => "away",
         State::Open | State::Focused => "open",
     }
 }
@@ -2189,7 +2190,7 @@ pub fn run_prepared(
         Ok(())
     }
     // It may leave its devices for the machine to sleep, and is called again
-    // with new ones (ADR-0489).
+    // with new ones (ADR-0494).
     #[cfg(protected_desktop)]
     crate::desktop_sleep::call(device, link, disk)
 }
@@ -2457,7 +2458,10 @@ fn desktop(
     crate::cpu_speed::start();
     crate::acpi_sensors::start(boot.entries, boot.hhdm, boot.acpi, boot.power.as_ref());
     loop {
-        match next(&mut keyboard, &mut pointer, &services, || shown.present(&desk)) {
+        let input = next(&mut keyboard, &mut pointer, &services, || shown.present(&desk));
+        // Two presses are one double click only if they are close in time.
+        desk.tell_ticks(user_app::ticks());
+        match input {
             Input::Idle => {
                 // One time slice; the desk shows what came of it, and
                 // WolfMonitor's process rows a few times a second.

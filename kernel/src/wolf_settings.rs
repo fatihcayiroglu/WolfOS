@@ -380,6 +380,26 @@ impl Settings {
         }
     }
 
+    /// A press on the window's row `row`: chooses what is there, and on what
+    /// is chosen already gives the key that changes it, with `back` the other
+    /// way. The rows that say how many more there are go on to those.
+    pub fn click(&mut self, row: i32, back: bool) -> Option<u16> {
+        const LAST: usize = 2 + SHOWN;
+        match usize::try_from(row) {
+            Ok(1) if self.first > 0 => Some(PAGE_UP),
+            Ok(LAST) if self.first + SHOWN < ROWS.len() => Some(PAGE_DOWN),
+            Ok(row @ 2..LAST) => {
+                let chosen = self.first + row - 2;
+                if chosen == self.row {
+                    return Some(if back { LEFT } else { RIGHT });
+                }
+                self.row = chosen;
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// The window's text for the current values, as terminal output.
     pub fn text(&self, (layout, other): (&[u8], &[u8]), speed: u8, audio: Controls, setup: Setup, screens: [Info; SCREENS], out: &mut impl FnMut(&[u8])) {
         let after = ROWS.len() - self.first - SHOWN;
@@ -568,6 +588,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_chooses_and_a_second_changes() {
+        let mut s = Settings::new();
+        // The title, and nothing above; then the rows.
+        assert_eq!((s.click(0, false), s.click(1, false), s.click(-3, false), s.row), (None, None, None, 0));
+        assert_eq!((s.click(4, false), s.row), (None, 2));
+        assert_eq!((s.click(4, false), s.click(4, true)), (Some(RIGHT), Some(LEFT)));
+        // Below them the rest, and then what is above.
+        assert_eq!(s.click(2 + SHOWN as i32, false), Some(PAGE_DOWN));
+        s.key(PAGE_DOWN, true, 1, Controls::default(), Ease::PLAIN);
+        assert!(s.first > 0);
+        assert_eq!(s.click(1, false), Some(PAGE_UP));
+        assert_eq!((s.click(2, false), s.row), (None, s.first));
+        assert_eq!(s.click(99, false), None);
+    }
 
     pub fn layouts(place: usize) -> (KeyLayout, KeyLayout) {
         (KeyLayout::at(place), KeyLayout::Us)

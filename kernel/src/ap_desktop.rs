@@ -104,7 +104,7 @@ pub const DONE: u8 = 5;
 pub const FLUSH: u8 = 6;
 pub const FLUSHED: u8 = 7;
 /// The BSP asks the idle AP to keep its state and stop, for the machine is to
-/// sleep (ADR-0489); it is `DOZING` until it is started and back, and `IDLE`.
+/// sleep (ADR-0494); it is `DOZING` until it is started and back, and `IDLE`.
 #[cfg(protected_desktop)]
 pub const DOZE: u8 = 8;
 #[cfg(protected_desktop)]
@@ -555,7 +555,7 @@ fn finish(mailbox: &Mailbox, kind: u8) {
 }
 
 /// Let the BSP see `state`, and wake it if it sleeps until there is something
-/// to see (ADR-0490).
+/// to see (ADR-0495).
 fn tell(mailbox: &Mailbox, state: u8) {
     mailbox.state.store(state, Ordering::SeqCst);
     if BSP_REST.must_ring() {
@@ -1038,7 +1038,7 @@ pub fn usage() -> (u64, [Option<u64>; CPUS]) {
     (ALL_TICKS.load(Ordering::Relaxed), busy)
 }
 
-/// The processors' part in the machine's sleep (ADR-0489).
+/// The processors' part in the machine's sleep (ADR-0494).
 #[cfg(protected_desktop)]
 pub mod machine_sleep {
     use super::*;

@@ -1,4 +1,4 @@
-//! The desktop's sleep in S3 (ADR-0489).
+//! The desktop's sleep in S3 (ADR-0494).
 //!
 //! The session runs on a stack of its own, called by the innermost of the
 //! devices' drivers. To sleep it goes back to them as if it had ended: each

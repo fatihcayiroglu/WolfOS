@@ -40,6 +40,8 @@ pub enum State {
     Closed,
     /// Running, its window hidden: a press brings it back.
     Minimized,
+    /// Running on another desktop: a press goes there (ADR-0490).
+    Away,
     /// Running and shown.
     Open,
     /// Shown and holding the keyboard: a press minimises it.
@@ -68,7 +70,7 @@ struct Colours {
 const fn colours(state: State) -> Colours {
     match state {
         State::Closed => Colours { button: BAR, text: 0xff8e_96a2 },
-        State::Minimized => Colours { button: 0xff26_2a32, text: 0xffa8_aeb8 },
+        State::Minimized | State::Away => Colours { button: 0xff26_2a32, text: 0xffa8_aeb8 },
         State::Open => Colours { button: 0xff3a_3f4a, text: 0xffd8_dce2 },
         State::Focused => Colours { button: 0xff2f_6db5, text: 0xffff_ffff },
     }
@@ -78,7 +80,7 @@ const fn colours(state: State) -> Colours {
 /// outline, and the focused one by being the only light one.
 const fn strong(state: State) -> Colours {
     let (button, text) = match state {
-        State::Closed | State::Minimized => (0xff00_0000, 0xffaa_aaaa),
+        State::Closed | State::Minimized | State::Away => (0xff00_0000, 0xffaa_aaaa),
         State::Open => (0xff00_0000, 0xffff_ffff),
         State::Focused => (0xffff_ffff, 0xff00_0000),
     };

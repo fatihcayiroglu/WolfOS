@@ -1,4 +1,4 @@
-# ADR-0489: The desktop sleeps and goes on
+# ADR-0494: The desktop sleeps and goes on
 
 ## Context
 
