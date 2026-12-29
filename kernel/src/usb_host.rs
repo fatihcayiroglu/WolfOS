@@ -1901,6 +1901,11 @@ fn pointer_layout(descriptor: &[u8]) -> Done<PointerLayout> {
 /// The host while the desktop runs inside `serve`, and whether it is in use
 /// now. Boot CPU only, and no interrupt handler comes here.
 static HOST: AtomicPtr<Host<'static>> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Whether a USB controller is in use.
+pub fn present() -> bool {
+    !HOST.load(Ordering::Relaxed).is_null()
+}
 static IN_USE: AtomicBool = AtomicBool::new(false);
 /// Too large for a stack. `serve` alone borrows it, for as long as it runs.
 static mut ENGINE: Engine = Engine::new();

@@ -22,8 +22,11 @@ const KEPT: usize = 256;
 /// How long a flush is waited for, in ticks. Well within what a sound or the
 /// eye bridges, and longer than most disks take.
 const PATIENCE: u64 = 2;
-/// Looks at a command before the desktop goes on without it.
-const LOOKS: u32 = 2000;
+/// How long the disk is waited for before the desktop goes on without it, in
+/// clocks of the PIT: 0.1 ms, in which a fast one is done with a command, and
+/// 1 ms with everything it gets done meanwhile. Programs have to wait as long.
+const GRACE: u64 = 119;
+const TURN: u64 = 1193;
 
 struct State {
     /// Set only while the driver is lent.
@@ -91,16 +94,31 @@ pub(crate) fn lend(drive: &'static mut dyn Drive) -> &'static mut dyn Disk {
     }
 }
 
-/// Give the disk what waits for it, for a tick at most.
-pub(crate) fn carry_on() {
-    let until = user_app::ticks() + 1;
+/// Give the disk what waits for it, for a moment. Whether there is more that it
+/// would take at once.
+pub(crate) fn carry_on() -> bool {
     state(|queue, drive| {
-        let mut looks = 0;
-        while queue.busy() && looks < LOOKS && user_app::ticks() < until {
-            looks = if queue.step(drive) { 0 } else { looks + 1 };
+        let mut clock = crate::legacy_pit::Elapsed::new(user_app::TICK_HZ);
+        let mut moved = 0;
+        while queue.busy() {
+            let now = clock.clocks();
+            if now >= TURN {
+                return true;
+            }
+            if queue.step(drive) {
+                moved = now;
+            } else if now >= moved + GRACE {
+                return false;
+            }
             core::hint::spin_loop();
         }
-    });
+        false
+    }) == Some(true)
+}
+
+/// Whether something still has to go to the disk.
+pub(crate) fn busy() -> bool {
+    state(|queue, _| queue.busy()) == Some(true)
 }
 
 /// Wait until nothing waits any more: the machine is about to stop.

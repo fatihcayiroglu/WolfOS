@@ -235,6 +235,9 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
 static SLOT_OF: [AtomicUsize; MAX_BOOT_CPUS] = [const { AtomicUsize::new(0) }; MAX_BOOT_CPUS];
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicU64 = AtomicU64::new(0);
+/// The BSP's local APIC, and whether it sleeps.
+static BSP_ID: AtomicU32 = AtomicU32::new(0);
+static BSP_REST: Rest = Rest::new();
 static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
 static PRESENT: AtomicUsize = AtomicUsize::new(0);
 static BSP_BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -286,6 +289,7 @@ pub fn map_own(hhdm: u64, bsp_id: u32, entries: &[&Entry]) -> bool {
     if mapper.translate_addr(va).map(|a| a.as_u64()) != Some(base) {
         return false;
     }
+    BSP_ID.store(bsp_id, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
     if local_id() != bsp_id {
         return false;
@@ -484,7 +488,7 @@ fn slice(mailbox: &Mailbox) {
     // owner; it maps the kernel half as the boot root does.
     unsafe { load_cr3(root) };
     mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Release);
-    mailbox.state.store(LOADED, Ordering::Release);
+    tell(mailbox, LOADED);
     loop {
         mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
@@ -540,14 +544,24 @@ fn flush(mailbox: &Mailbox, cpu: usize) {
         }
     }
     mailbox.flushed_ok.store(ok, Ordering::Relaxed);
-    mailbox.state.store(FLUSHED, Ordering::Release);
+    tell(mailbox, FLUSHED);
 }
 
 fn finish(mailbox: &Mailbox, kind: u8) {
     mailbox.kind.store(kind, Ordering::Relaxed);
     mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
     mailbox.slices.fetch_add(1, Ordering::Relaxed);
-    mailbox.state.store(DONE, Ordering::Release);
+    tell(mailbox, DONE);
+}
+
+/// Let the BSP see `state`, and wake it if it sleeps until there is something
+/// to see (ADR-0490).
+fn tell(mailbox: &Mailbox, state: u8) {
+    mailbox.state.store(state, Ordering::SeqCst);
+    if BSP_REST.must_ring() {
+        // Not sent: it looks at its next tick.
+        let _ = send_to(BSP_ID.load(Ordering::Relaxed), WAKE_VECTOR);
+    }
 }
 
 /// SAFETY: `root` must map the kernel half as the boot root does.
@@ -859,10 +873,15 @@ pub fn recall(cpu: usize) -> bool {
 
 /// BSP: send the fixed IPI `vector` to an AP. False if it did not leave.
 fn send(m: &Mailbox, vector: u8) -> bool {
+    send_to(m.lapic_id.load(Ordering::Relaxed), vector)
+}
+
+/// Send the fixed IPI `vector` from this processor to another. Interrupts are
+/// off, or nothing in one sends any.
+fn send_to(target: u32, vector: u8) -> bool {
     if !icr_idle() {
         return false;
     }
-    let target = m.lapic_id.load(Ordering::Relaxed);
     let Ok(ipi) = ipi_layout::directed_fixed_ipi(local_id(), target, vector, read(ipi_layout::ICR_LOW_OFFSET))
     else {
         return false;
@@ -873,7 +892,7 @@ fn send(m: &Mailbox, vector: u8) -> bool {
     icr_idle()
 }
 
-/// Whether the BSP's last IPI has left its local APIC, waiting a moment.
+/// Whether this processor's last IPI has left its local APIC, waiting a moment.
 fn icr_idle() -> bool {
     for _ in 0..ICR_SPINS {
         if read(ipi_layout::ICR_LOW_OFFSET) & ipi_layout::DELIVERY_PENDING == 0 {
@@ -933,6 +952,48 @@ pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, Us
     };
     m.state.store(IDLE, Ordering::Release);
     Some((trap, frame))
+}
+
+/// Whether an AP has something for the BSP.
+fn told() -> bool {
+    MAILBOXES.iter().any(|m| matches!(m.state.load(Ordering::SeqCst), LOADED | DONE | FLUSHED))
+}
+
+/// The BSP: run `halt`, which ends at any interrupt, unless an AP has
+/// something for it; one that has something meanwhile sends an interrupt.
+/// Interrupts are off before.
+pub fn rest(halt: impl FnOnce()) {
+    BSP_REST.sleep(told, halt);
+}
+
+/// The local APIC's timer of the BSP, which nothing else uses.
+pub mod boot_timer {
+    use super::*;
+
+    /// Have it run down from `count`, and interrupt at 0 if `rings`. None if
+    /// the APIC is not mapped or not in use.
+    pub fn start(count: u32, rings: bool) -> Option<()> {
+        if BASE.load(Ordering::Acquire) == 0 || read(SVR) & 1 << 8 == 0 {
+            return None;
+        }
+        write(SVR, read(SVR) & !0xff | u32::from(SPURIOUS_VECTOR));
+        write(DIVIDE, DIVIDE_16);
+        write(LVT_TIMER, if rings { 0 } else { MASKED } | u32::from(WAKE_VECTOR));
+        write(INITIAL_COUNT, count);
+        Some(())
+    }
+    pub fn left() -> u32 {
+        read(CURRENT_COUNT)
+    }
+    pub fn stop() {
+        write(LVT_TIMER, MASKED | u32::from(WAKE_VECTOR));
+        write(INITIAL_COUNT, 0);
+    }
+}
+
+/// Ticks the BSP slept past, with no program on any processor.
+pub fn skip(ticks: u64) {
+    ALL_TICKS.fetch_add(ticks, Ordering::Relaxed);
 }
 
 /// The BSP's clock tick: count each CPU's busy ticks, the BSP's when

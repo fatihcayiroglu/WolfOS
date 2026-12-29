@@ -479,6 +479,8 @@ jobs:
         run: make desktop-sensors-smoke
       - name: The desktop sleeps in S3 and goes on with its programs, devices and 1, 2, 4, 8 and 16 CPUs; a changed disk is left alone (QEMU)
         run: make desktop-sleep-smoke
+      - name: The first CPU sleeps past the clock's ticks without losing any, and while a program runs on another (QEMU)
+        run: make desktop-idle-smoke
       - name: Desktop programs on 1, 2, 4, 8 and 16 CPUs with their own SSE/AVX registers, affinity, recall moves, and an AP that stops answering (QEMU)
         run: make desktop-smp-smoke
       - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot

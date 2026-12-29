@@ -163,6 +163,10 @@ impl<N: Nic> Backend for Online<'_, N> {
         }
     }
 
+    fn polled(&self) -> bool {
+        self.fault.is_none()
+    }
+
     fn decide(&mut self, policy: &Policy, mask: &dyn Fn(usize) -> Option<Mask>) {
         self.stack.set_filters(policy.filters(), mask);
         if !self.off && policy.off {

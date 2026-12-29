@@ -190,12 +190,16 @@ impl<'a> Shown<'a> {
     }
 
     /// Show what was painted, on each screen that has it wait for a refresh.
-    pub fn present(&mut self, desk: &Desk<'_>) {
+    /// Whether something still waits for a refresh.
+    pub fn present(&mut self, desk: &Desk<'_>) -> bool {
+        let mut waits = false;
         for n in 0..SCREENS {
             if core::mem::take(&mut self.broken[n]) | !self.adapters.borrow_mut().present(n, user_app::ticks()) {
                 self.paint_again(desk, n);
             }
+            waits |= self.adapters.borrow().waits(n);
         }
+        waits
     }
 
     /// Light the screens, dim them, or have them dark: then nothing is

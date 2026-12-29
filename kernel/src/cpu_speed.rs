@@ -162,6 +162,13 @@ pub fn told() -> Option<Told> {
     paces().as_ref().map(|paces| paces.told)
 }
 
+/// Whether the local APIC's timer goes on while this processor sleeps: in
+/// `hlt` it does, in a deeper state only if CPUID says so (ARAT).
+pub fn timer_goes_on() -> bool {
+    const ARAT: u32 = 1 << 2;
+    HINT.load(Ordering::Relaxed) == 0 || __cpuid(0).eax >= 6 && __cpuid(6).eax & ARAT != 0
+}
+
 /// Sleep until an interrupt, which is taken on the way out. Interrupts are
 /// off before and on after; `sti` lets none in before the sleep, so one that
 /// came since the last look for work ends it at once.

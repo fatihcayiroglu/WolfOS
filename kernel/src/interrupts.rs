@@ -543,6 +543,12 @@ pub fn initialize() {
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
     #[cfg(wolfos_desktop)]
     idt[crate::ps2_irq::AUX_VECTOR].set_handler_fn(crate::ps2_irq::irq12);
+    // The other processors and its own timer wake it (ADR-0490).
+    #[cfg(wolfos_desktop)]
+    {
+        idt[crate::ap_desktop::WAKE_VECTOR].set_handler_fn(crate::ap_desktop::wake);
+        idt[crate::ap_desktop::SPURIOUS_VECTOR].set_handler_fn(crate::ap_desktop::spurious);
+    }
     // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
     #[cfg(feature = "ps2-graphics-ioapic-smoke")]
     idt[crate::ps2_ioapic_route::SPURIOUS_VECTOR].set_handler_fn(crate::ps2_ioapic_route::spurious);

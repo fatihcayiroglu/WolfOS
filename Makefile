@@ -571,6 +571,12 @@ desktop-sleep-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_sleep_smoke.py
 	python3 scripts/qemu_desktop_sleep_smoke.py $(OUT)/wolfos-normal.iso
 
+.PHONY: desktop-idle-smoke
+desktop-idle-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_idle_smoke.py
+	python3 scripts/qemu_desktop_idle_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: desktop-usb-smoke
 desktop-usb-smoke:
 	$(MAKE) iso FLAVOR=normal

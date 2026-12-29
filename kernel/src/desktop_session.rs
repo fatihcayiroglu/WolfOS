@@ -44,7 +44,7 @@ use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
 };
-use crate::user_app::cycles;
+use crate::user_app::{Demand, cycles};
 use crate::user_copy::MAX_COPY;
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
@@ -273,6 +273,10 @@ impl<'d> Services<'d> {
         self.parts().1.pump();
         self.speak();
         self.link.poll();
+    }
+    /// Whether a device or a voice has to be looked after at each tick.
+    fn ticks(&mut self) -> bool {
+        self.queues.sounding() || self.speaker.borrow().speaking() || self.spoken.blocks > 0 || self.link.polled()
     }
     /// Go on with what the screen reader says. Without a device to hear it on
     /// its words are not kept.
@@ -1625,16 +1629,25 @@ fn usb_points() -> bool {
     false
 }
 
+/// Whether the USB host has to be looked after at each tick.
+fn usb_ticks() -> bool {
+    #[cfg(protected_desktop)]
+    return crate::usb_host::present();
+    #[cfg(not(protected_desktop))]
+    false
+}
+
 /// The next byte from either port, sleeping until an IRQ brings one: the
 /// queues are checked with interrupts off, then `sti; hlt` together. Audio
-/// goes on meanwhile: the clock wakes this loop 100 times a second.
-/// What was painted is shown at the display's next refresh.
-fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>, mut refresh: impl FnMut()) -> Input {
+/// goes on meanwhile.
+/// What was painted is shown at the display's next refresh: `refresh` says
+/// whether something still waits for one.
+fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>>, mut refresh: impl FnMut() -> bool) -> Input {
     let idle_until = user_app::ticks() + u64::from(user_app::TICK_HZ);
     loop {
         services.borrow_mut().poll();
-        crate::desktop_disk::carry_on();
-        refresh();
+        let more = crate::desktop_disk::carry_on();
+        let shows = refresh();
         #[cfg(protected_desktop)]
         {
             crate::usb_host::poll();
@@ -1670,14 +1683,27 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
             }
         }
         // Once a second even with nothing to run, for the clock shown.
-        if user_app::runnable() || user_app::ticks() >= idle_until {
+        let now = user_app::ticks();
+        let demand = user_app::demand();
+        let at = match demand {
+            Demand::Now => now,
+            Demand::Tick => u64::MAX,
+            Demand::At(at) => at,
+        };
+        if now >= at.min(idle_until) {
             x86_64::instructions::interrupts::enable();
             return Input::Idle;
         }
-        // The CPU sleeps until an IRQ: input, or the clock, which also
-        // wakes sleeping processes. With both ports stopped the desktop
-        // stays shown.
-        crate::cpu_speed::sleep();
+        if more {
+            x86_64::instructions::interrupts::enable();
+            continue;
+        }
+        // The CPU sleeps until an IRQ: input, another CPU that is done, or the
+        // clock, which also wakes sleeping processes. What has no interrupt of
+        // its own is looked after at each tick; without any the clock's ticks
+        // are slept past. With both ports stopped the desktop stays shown.
+        let ticking = demand == Demand::Tick || shows || services.borrow_mut().ticks() || usb_ticks() || crate::desktop_disk::busy();
+        user_app::rest(if ticking { 0 } else { at.min(idle_until) });
     }
 }
 
@@ -2048,6 +2074,7 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     services.borrow_mut().stop();
     crate::desktop_disk::settle();
     x86_64::instructions::interrupts::disable();
+    crate::idle_clock::report();
     serial::write_fmt(format_args!(
         "WOLFOS_DESKTOP_STACK deepest_kib={} of={}\n",
         crate::bsp_stack::deepest().div_ceil(1024), crate::bsp_stack::BSP_STACK_SIZE / 1024,

@@ -284,6 +284,11 @@ impl Adapters {
         kept
     }
 
+    /// Whether something painted waits for the screen's next refresh.
+    pub fn waits(&self, screen: usize) -> bool {
+        matches!(&self.cards[screen], Some(Card::Ati(card)) if card.waits())
+    }
+
     /// Keep what `report` tells of a screen up to date.
     fn tell(&self, screen: usize) {
         let now = match &self.cards[screen] {
