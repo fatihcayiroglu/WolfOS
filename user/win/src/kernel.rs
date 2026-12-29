@@ -46,6 +46,15 @@ pub extern "win64" fn create_thread(attributes: *const u32, stack: u64, start: u
     }
     handle
 }
+/// In itself; no program may begin a thread in another.
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn remote_thread(process: u64, attributes: *const u32, stack: u64, start: u64, parameter: u64, flags: u32, id: *mut u32) -> u64 {
+    if process != u64::MAX {
+        set_error(files::error::ACCESS_DENIED);
+        return 0;
+    }
+    create_thread(attributes, stack, start, parameter, flags, id)
+}
 pub extern "win64" fn exit_thread(code: u32) {
     fls_over();
     thread::end(code)

@@ -348,14 +348,17 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let mut paint = Paint::default();
             let dc = window::begin_paint(window, &mut paint);
             let size = window::client_size(window);
-            if let Some((bar, pressed)) = state::<Control, _>(window, |c| (c.bar, c.pressed)) {
+            // SBS_SIZEBOX, SBS_SIZEGRIP: windows are sized at WolfOS' own edge.
+            if window::style(window) & 0x18 != 0 {
+                gdi::fill_colour(dc, Place::new(0, 0, size.0, size.1), 0xf0f0f0);
+            } else if let Some((bar, pressed)) = state::<Control, _>(window, |c| (c.bar, c.pressed)) {
                 draw(dc, Place::new(0, 0, size.0, size.1), down, &bar, pressed);
             }
             window::end_paint(window, &paint);
             return 0;
         }
         wm::ERASEBKGND => return 1,
-        wm::LBUTTONDOWN | wm::LBUTTONDBLCLK => {
+        wm::LBUTTONDOWN | wm::LBUTTONDBLCLK if window::style(window) & 0x18 == 0 => {
             let size = window::client_size(window);
             let parent = window::get_parent(window);
             if window::style(window) & ws::TABSTOP != 0 {

@@ -632,3 +632,16 @@ pub extern "win64" fn cursor_info(to: *mut u8) -> u32 {
     crate::message::cursor_pos(to.wrapping_add(16).cast())
 }
 
+pub extern "win64" fn new_cursor(_instance: u64, x: i32, y: i32, width: i32, height: i32, mask: *const u8, colours: *const u8) -> u64 {
+    if width <= 0 || height <= 0 || width > 256 || height > 256 {
+        set_error(INVALID_PARAMETER);
+        return 0;
+    }
+    // Rows of whole words, the mask above the colours.
+    let count = (width as usize).div_ceil(16) * 2 * height as usize;
+    let both: Vec<u8> = bytes(mask, count).iter().chain(bytes(colours, count)).copied().collect();
+    let bitmap = gdi::create_bitmap(width, 2 * height, 1, 1, both.as_ptr());
+    let made = icon_indirect(&IconInfo { icon: 0, x: x as u32, y: y as u32, mask: bitmap, colours: 0 });
+    gdi::delete_object(bitmap);
+    made
+}

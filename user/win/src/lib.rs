@@ -38,6 +38,7 @@ mod message;
 mod nt;
 mod object;
 mod ole;
+mod pages;
 mod process;
 mod profile;
 mod raw;
@@ -50,9 +51,11 @@ mod stdio;
 mod sync;
 mod text;
 mod things;
+mod tree;
 mod thread;
 mod time;
 mod user;
+mod version;
 mod window;
 
 /// The program to run, from where its first thread takes it.

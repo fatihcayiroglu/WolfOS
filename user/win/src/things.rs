@@ -296,7 +296,7 @@ fn title_height(window: u64) -> i32 {
 // The things.
 
 #[derive(Clone, Default)]
-enum Text {
+pub enum Text {
     #[default]
     None,
     Is(Vec<u16>),
@@ -608,18 +608,18 @@ fn hit(window: u64, at: Point) -> (Option<usize>, u32, usize) {
 
 /// NMLVCUSTOMDRAW
 #[repr(C)]
-struct Custom {
-    head: Head,
-    stage: u32,
-    dc: u64,
-    place: Place,
-    item: u64,
-    state: u32,
-    data: i64,
-    text: u32,
-    back: u32,
-    sub: i32,
-    more: [u32; 13],
+pub struct Custom {
+    pub head: Head,
+    pub stage: u32,
+    pub dc: u64,
+    pub place: Place,
+    pub item: u64,
+    pub state: u32,
+    pub data: i64,
+    pub text: u32,
+    pub back: u32,
+    pub sub: i32,
+    pub more: [u32; 13],
 }
 fn draw(window: u64, dc: u64, all: Place) {
     let s = shape(window);
@@ -949,33 +949,36 @@ fn next(window: u64, after: i64, flags: u32) -> i64 {
         -1
     }).unwrap_or(-1)
 }
-/// By what the program says of two things' data, or of their numbers.
-fn sort(window: u64, with_: u64, call: u64, by_number: bool) -> bool {
-    // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(i64, i64, u64) -> i32 = unsafe { mem::transmute(call) };
-    let Some(data) = with(window, |t| t.all.iter().map(|t| t.data).collect::<Vec<_>>()) else { return false };
-    let mut order: Vec<usize> = (0..data.len()).collect();
-    // By hand: what a program answers may not even be an order.
+/// In the order a program says, which may not even be one.
+pub fn order_by<T: Clone>(mut order: Vec<T>, mut fits: impl FnMut(&T, &T) -> bool) -> Vec<T> {
     let mut width = 1;
     while width < order.len() {
         let mut new = Vec::with_capacity(order.len());
         for part in order.chunks(2 * width) {
             let (mut a, mut b) = part.split_at(width.min(part.len()));
-            while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
-                let key = |n: usize| if by_number { n as i64 } else { data[n] };
-                if call(key(x), key(y), with_) <= 0 {
-                    new.push(x);
+            while let (Some(x), Some(y)) = (a.first(), b.first()) {
+                if fits(x, y) {
+                    new.push(x.clone());
                     a = &a[1..];
                 } else {
-                    new.push(y);
+                    new.push(y.clone());
                     b = &b[1..];
                 }
             }
-            new.extend(a.iter().chain(b));
+            new.extend(a.iter().chain(b).cloned());
         }
         order = new;
         width *= 2;
     }
+    order
+}
+/// By what the program says of two things' data, or of their numbers.
+fn sort(window: u64, with_: u64, call: u64, by_number: bool) -> bool {
+    // SAFETY: the program said that this is a function of this kind.
+    let call: extern "win64" fn(i64, i64, u64) -> i32 = unsafe { mem::transmute(call) };
+    let Some(data) = with(window, |t| t.all.iter().map(|t| t.data).collect::<Vec<_>>()) else { return false };
+    let key = |n: usize| if by_number { n as i64 } else { data[n] };
+    let order = order_by((0..data.len()).collect(), |&a, &b| call(key(a), key(b), with_) <= 0);
     with(window, |t| {
         if t.all.len() != order.len() {
             return;
@@ -1621,7 +1624,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }).unwrap_or(0);
             // Boxes are pictures for states, drawn here.
             if with(window, |t| t.ex & CHECKS != 0 && t.images[2] == 0) == Some(true) {
-                let made = check_pictures();
+                let made = check_pictures(false);
                 with(window, |t| t.images[2] = made);
             }
             lay_out(window);
@@ -1669,14 +1672,17 @@ pub fn add_title(window: u64, text: &str, width: i32, right: bool) {
 pub fn chosen(window: u64) -> Vec<usize> {
     with(window, |t| (0..t.states.len()).filter(|&n| t.states[n] & SELECTED != 0).collect()).unwrap_or_default()
 }
-fn check_pictures() -> u64 {
+/// An empty and a full box; trees have a picture for no box before them.
+pub fn check_pictures(none_first: bool) -> u64 {
     let list = common::list_create(16, 16, 0x20, 2, 0);
-    for on in [0, 1] {
+    for on in [None, Some(0), Some(1)].into_iter().skip(usize::from(!none_first)) {
         let dc = gdi::compatible_dc(0);
         let bitmap = gdi::compatible_bitmap(window::get_dc(0), 16, 16);
         let old = gdi::select_object(dc, bitmap);
         gdi::fill_colour(dc, Place::new(0, 0, 16, 16), 0xff00ff);
-        control::draw_check(dc, Place::sized(1, 1, 13, 13), false, on, false);
+        if let Some(on) = on {
+            control::draw_check(dc, Place::sized(1, 1, 13, 13), false, on, false);
+        }
         gdi::select_object(dc, old);
         gdi::delete_dc(dc);
         common::list_add_masked(list, bitmap, 0xff00ff);
@@ -1685,7 +1691,7 @@ fn check_pictures() -> u64 {
     list
 }
 pub fn classes(windows: &mut window::Windows) {
-    for (name, call) in [("SysListView32", proc as window::Call), ("SysHeader32", titles)] {
+    for (name, call) in [("SysListView32", proc as window::Call), ("SysHeader32", titles), ("SysTreeView32", crate::tree::proc)] {
         windows.add_class(name, 11, window::Proc::own(call), 0, user::ARROW, 0);
     }
 }

@@ -508,3 +508,34 @@ pub extern "win64" fn is_unicode(at: *const u8, count: i32, tests: *mut i32) -> 
     maybe(tests, found & asked);
     (found & asked & 10 != 0 && found & 0x200 == 0).into()
 }
+
+/// The numbers of privileges are the same on every Windows; nobody has one.
+const PRIVILEGES: [&str; 34] = [
+    "SeCreateToken", "SeAssignPrimaryToken", "SeLockMemory", "SeIncreaseQuota", "SeMachineAccount", "SeTcb", "SeSecurity", "SeTakeOwnership", "SeLoadDriver", "SeSystemProfile",
+    "SeSystemtime", "SeProfileSingleProcess", "SeIncreaseBasePriority", "SeCreatePagefile", "SeCreatePermanent", "SeBackup", "SeRestore", "SeShutdown", "SeDebug", "SeAudit",
+    "SeSystemEnvironment", "SeChangeNotify", "SeRemoteShutdown", "SeUndock", "SeSyncAgent", "SeEnableDelegation", "SeManageVolume", "SeImpersonate", "SeCreateGlobal", "SeTrustedCredManAccess",
+    "SeRelabel", "SeIncreaseWorkingSet", "SeTimeZone", "SeCreateSymbolicLink",
+];
+pub extern "win64" fn privilege_w(_system: *const u16, name: *const u16, to: *mut u64) -> u32 {
+    let name = crate::text::wide(name);
+    let found = PRIVILEGES.iter().position(|p| name.strip_suffix("Privilege").is_some_and(|n| n.eq_ignore_ascii_case(p)));
+    match found {
+        Some(n) => put(to, n as u64 + 2),
+        // ERROR_NO_SUCH_PRIVILEGE
+        None => crate::thread::set_error(1313),
+    }
+    found.is_some().into()
+}
+/// It succeeds, and the error says that not all were given: none is.
+pub extern "win64" fn adjust(token: u64, disable: u32, new: *const u32, _room: u32, old: *mut u32, needed: *mut u32) -> u32 {
+    if !is_token(token) {
+        crate::thread::set_error(INVALID_HANDLE);
+        return 0;
+    }
+    maybe(old, 0);
+    maybe(needed, 4);
+    let wanted = disable == 0 && !new.is_null() && get(new) != 0;
+    // ERROR_NOT_ALL_ASSIGNED
+    crate::thread::set_error(if wanted { 1300 } else { 0 });
+    1
+}
