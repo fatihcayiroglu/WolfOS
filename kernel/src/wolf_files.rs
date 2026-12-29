@@ -1139,6 +1139,21 @@ impl<'a> Files<'a> {
         Ok(())
     }
 
+    /// The files of the person whose folder is at `path` of the volume, and no
+    /// others, from now on (ADR-0531); with `""` all of them. Nothing of whoever
+    /// was here before is left in the window.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn enter(&mut self, path: &str) -> Result<(), Error> {
+        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.enter(path)?;
+        self.home();
+        self.view.fill(0);
+        self.origins.fill(0);
+        (self.undo, self.last, self.work, self.marks, self.tabs) = (None, None, None, Marks::NEW, Tabs::NEW);
+        (self.edit, self.waits, self.copied, self.by_size) = (None, None, None, false);
+        Ok(())
+    }
+
     /// Wait until every change is on the disk.
     pub fn settle(&mut self) -> Result<(), Error> {
         self.disk.settle().map_err(|_| Error::Io)
@@ -1217,7 +1232,8 @@ impl<'a> Files<'a> {
         }
         for (entry, why) in check.files.bad.iter().flatten() {
             let mut path = [0u8; PATH_BYTES];
-            bad(volume.path(entry, &mut path).unwrap_or(entry.name()), *why);
+            // Whoever is not the owner is not told what others call theirs.
+            bad(volume.path(&volume.seen(*entry), &mut path).unwrap_or("another person's"), *why);
         }
         Ok(check.files.verified)
     }
@@ -2912,6 +2928,37 @@ mod tests {
         assert_eq!(count, 4);
         assert!(free > 400 && free < RAM_BLOCKS as u64, "{free}");
         assert_eq!(names(&files), ["docs/", "notes/", "hello.txt"]);
+    }
+
+    #[test]
+    fn a_person_s_files_are_all_there_are() {
+        let mut ram = vec![0u8; RAM_BYTES];
+        let mut files = Files::start(&mut ram);
+        files.make_folder("people").unwrap();
+        files.make_folder("people/ada").unwrap();
+        files.write_file("secret.txt", b"the owner's").unwrap();
+        files.go_to("docs");
+        files.enter("people/ada").unwrap();
+        assert!(names(&files).is_empty());
+        let mut out = [0; 64];
+        for path in ["secret.txt", "hello.txt", "people", "people/ada", "docs/readme.txt"] {
+            assert_eq!(files.read_file(path, &mut out), Err(Error::NotFound), "{path}");
+            assert!(!files.exists(path));
+        }
+        files.make_folder("docs").unwrap();
+        files.write_file("docs/a.txt", b"hers").unwrap();
+        files.write_file("secret.txt", b"hers").unwrap();
+        assert_eq!(names(&files), ["docs/", "secret.txt"]);
+        files.go_to("docs");
+        let mut path = [0; PATH_BYTES];
+        assert_eq!((files.path(&mut path), names(&files)), ("docs", vec!["a.txt".to_string()]));
+        // Back from the first folder is her root, not the people's folder.
+        files.key(BACKSPACE, true, b"");
+        assert_eq!((files.path(&mut path), names(&files)), ("", vec!["docs/".to_string(), "secret.txt".into()]));
+        assert_eq!(files.enter("people/nobody"), Err(Error::NotFound));
+        files.enter("").unwrap();
+        assert_eq!(files.read_file("secret.txt", &mut out), Ok(11));
+        assert_eq!(files.read_file("people/ada/docs/a.txt", &mut out), Ok(4));
     }
 
     #[test]
