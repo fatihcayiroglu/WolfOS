@@ -155,6 +155,13 @@ impl Router {
         self.drag.map(|drag| drag.id)
     }
 
+    /// Forget every button and key that is down: what saw them go down is out
+    /// of reach.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn let_go(&mut self) {
+        (self.buttons, self.move_held, self.capture, self.drag) = (0, false, None, None);
+    }
+
     fn local<const N: usize>(&self, c: &Compositor<'_, N>, id: u32) -> Option<(i32, i32)> {
         let (x, y, _, _) = c.bounds(id).ok()?;
         Some((self.x - x, self.y - y))

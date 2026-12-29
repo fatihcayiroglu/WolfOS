@@ -33,6 +33,7 @@ use wolfos_model::device_profile::{Profile, Seen};
 use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::POINTERS;
+use wolfos_model::vault::Purpose;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
 use wolfos_model::screen_keys;
@@ -54,7 +55,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault remove", b"vault lock ",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
     b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny",
@@ -207,6 +208,9 @@ pub enum Action {
     Sleep,
     /// Switch off with the memory on the disk (ADR-0509).
     Hibernate,
+    /// Lock the desktop, or ask for a passphrase for this (ADR-0524).
+    Lock,
+    Ask(Purpose),
     /// Open `Shell::edit_path` in WolfEditor.
     Edit,
     /// Open an application, or show it if it is open.
@@ -530,6 +534,41 @@ pub fn sensor_lines(readings: &Readings, put: &mut dyn FnMut(core::fmt::Argument
 #[cfg(protected_desktop)]
 pub const NOT_ALLOWED: &str = "the_disk_would_show_what_is_open";
 
+/// `vault`: whether there is a passphrase, and what it guards (ADR-0524).
+#[inline(never)]
+fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+    reply.ran = Some("vault");
+    let mut setup = facts.setup;
+    let there = setup.vault.is_some();
+    match wanted {
+        b"" => {}
+        b"set" => {
+            reply.action = Action::Ask(if there { Purpose::Replace } else { Purpose::Set });
+            return;
+        }
+        b"remove" if there => {
+            reply.action = Action::Ask(Purpose::Remove);
+            return;
+        }
+        b"lock auto" | b"lock manual" => {
+            setup.patient = wanted == b"lock manual";
+            reply.action = Action::Setup(setup);
+        }
+        b"remove" => {}
+        _ => return reply.put(b"vault set | remove, vault lock auto | manual\r\n"),
+    }
+    let Some(vault) = &setup.vault else {
+        return reply.put(b"no passphrase: the desktop does not lock and nothing is kept secret\r\nfrom who has the disk. `vault set` chooses one\r\n");
+    };
+    reply.line(format_args!("passphrase: set; trying one takes {} MiB, {} times over", vault.cost.blocks / 1024, vault.cost.passes));
+    reply.put(if setup.patient {
+        b"locks: when told to (Wolf+L, `lock`)\r\n"
+    } else {
+        b"locks: when the screen goes dark, before sleep, and on Wolf+L or `lock`\r\n"
+    });
+    reply.put(b"hibernation: only the passphrase opens it\r\nthe files on the disk are not encrypted\r\n");
+}
+
 /// `power`: how the machine treats power (ADR-0487); `power saver` and the
 /// others choose, and `power lid off` what closing the lid does.
 #[inline(never)]
@@ -556,7 +595,7 @@ fn power_command(wanted: &[u8], facts: Facts, readings: &Readings, reply: &mut R
         None => reply.line(format_args!("screen: stays on")),
     }
     reply.line(format_args!("lid closed: {}", setup.lid.name()));
-    reply.put(if setup.exposed { b"hibernation: allowed, readable by who has the disk\r\n" } else { b"hibernation: off\r\n" });
+    reply.put(if setup.vault.is_some() { b"hibernation: only the passphrase opens it\r\n" } else if setup.exposed { b"hibernation: allowed, readable by who has the disk\r\n" } else { b"hibernation: off\r\n" });
 }
 
 /// Milliwatts, shown in watts.
@@ -3443,13 +3482,27 @@ impl Shell {
             if &copy[..n] == b"hibernate" {
                 reply.ran = Some("hibernate");
                 return match facts.no_sleep {
-                    None if !facts.setup.exposed => reply.put(b"not hibernated: whoever has the disk could read what is open.\r\n`power hibernate unprotected` allows it all the same\r\n"),
+                    None if facts.setup.vault.is_none() && !facts.setup.exposed => reply.put(b"not hibernated: whoever has the disk could read what is open.\r\n`vault set` chooses a passphrase that prevents it;\r\n`power hibernate unprotected` allows it all the same\r\n"),
                     None => {
                         reply.action = Action::Hibernate;
                         reply.put(b"saving the session: the next start goes on with it\r\n");
                     }
                     Some(why) => reply.line(format_args!("this machine does not hibernate: {}", Spaced(why))),
                 };
+            }
+            if &copy[..n] == b"lock" {
+                reply.ran = Some("lock");
+                reply.action = Action::Lock;
+                if facts.setup.vault.is_none() {
+                    reply.action = Action::None;
+                    reply.put(b"no passphrase to lock with: `vault set` chooses one\r\n");
+                }
+                return;
+            }
+            if let Some(rest) = copy[..n].strip_prefix(b"vault")
+                && rest.first().is_none_or(|&b| b == b' ')
+            {
+                return vault_command(trim(rest), facts, reply);
             }
             if &copy[..n] == b"energy" {
                 return energy_command(procs, reply);
@@ -3535,7 +3588,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness sleep hibernate halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu gpu pci device devices bluetooth sensors power mem status\r\n  layouts, layout tr|us|de|..., scale auto|100-400, font, clear\r\n  resolution [2] [WxH|off], screens, access, date [zone +HH:MM]\r\n  screenshot [all|window|screen|1|2] [png|bmp], or Print Screen\r\n    (Alt: window, Shift: screen)\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo trash\r\n  programs: run [NAME|FILE.elf [ARG...] [&]], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  packages: pkg list|info|install FILE|remove\r\n  cpus: smp, taskset PID MASK\r\n  audio: mic|camera allow|deny PID, sound [PID 0-100|mute|unmute]\r\n  network: net, net allow|deny PID, net serve PID [all]\r\n  storage: disk, disk check|sync|eject|format|\r\n    install|update|rollback|trust\r\n  energy brightness lock vault sleep hibernate\r\n    halt poweroff reboot\r\n  open: settings, files [FOLDER], monitor, editor [FILE], open APP|PATH\r\n  keys (docs/keys.txt): Tab completes\r\n  Up/Down recall, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -3791,6 +3844,32 @@ mod tests {
         let refused = shell.input(b"\r", || Facts { no_sleep: Some("untried_hardware"), ..facts() });
         assert_eq!(refused.action, Action::None);
         assert!(text(&refused).contains("does not sleep: untried hardware"));
+    }
+
+    #[test]
+    fn a_passphrase_is_asked_for_where_nobody_else_reads_it() {
+        use wolfos_model::{argon2id::Cost, vault::Record};
+        let set = Setup { vault: Some(Record { cost: Cost { blocks: 19 << 10, passes: 3 }, salt: [1; 16], public: [2; 32] }), ..Setup::PLAIN };
+        let mut shell = Shell::new();
+        let mut run = |line: &str, setup| {
+            typed(&mut shell, line.as_bytes());
+            let reply = shell.input(b"\r", || Facts { setup, ..facts() });
+            (reply.action, text(&reply).to_string())
+        };
+        assert_eq!(run("lock", Setup::PLAIN).0, Action::None);
+        assert_eq!(run("lock", set).0, Action::Lock);
+        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set));
+        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace));
+        assert_eq!(run("vault remove", set).0, Action::Ask(Purpose::Remove));
+        assert_eq!(run("vault remove", Setup::PLAIN).0, Action::None);
+        assert_eq!(run("vault lock manual", set).0, Action::Setup(Setup { patient: true, ..set }));
+        assert_eq!(run("vault lock auto", Setup { patient: true, ..set }).0, Action::Setup(set));
+        // One typed behind the command is not taken: it would stay on the screen.
+        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set | remove"));
+        assert!(run("vault", Setup::PLAIN).1.contains("no passphrase"));
+        assert!(run("vault", set).1.contains("19 MiB, 3 times over"));
+        assert_eq!(run("hibernate", set).0, Action::Hibernate);
+        assert!(run("power", set).1.contains("only the passphrase opens it"));
     }
 
     #[test]

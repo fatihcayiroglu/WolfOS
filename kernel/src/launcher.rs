@@ -86,7 +86,7 @@ pub enum Choice {
 const UP: u16 = 0x52;
 const DOWN: u16 = 0x51;
 const ENTER: u16 = 0x28;
-const KEYPAD_ENTER: u16 = 0x58;
+pub const KEYPAD_ENTER: u16 = 0x58;
 const ESCAPE: u16 = 0x29;
 
 /// The most programs the menu knows, and the most bytes of a name.

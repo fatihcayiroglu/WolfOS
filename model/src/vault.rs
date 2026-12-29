@@ -1,0 +1,485 @@
+//! WolfVault (ADR-0524): one passphrase, and what is kept so that nobody who
+//! has the disk can use it.
+//!
+//! Argon2id makes the private half of an X25519 pair of the passphrase. The
+//! disk holds only the public half, the salt and the cost. So the machine can
+//! seal something for the person without asking for anything, as when the
+//! battery is empty, and only who types the passphrase opens it.
+//!
+//! The curve itself is the caller's. No allocation.
+
+use crate::argon2id::{Argon2id, Cost};
+use crate::blake2b::Blake2b;
+
+pub const SALT: usize = 16;
+pub const KEY: usize = 32;
+/// The passphrase's shortest and longest, in bytes of UTF-8.
+pub const SHORTEST: usize = 8;
+pub const LONGEST: usize = 128;
+
+/// Overwrite what is not to be found again.
+pub fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    core::hint::black_box(bytes);
+}
+
+pub fn wipe_words(words: &mut [u64]) {
+    words.fill(0);
+    core::hint::black_box(words);
+}
+
+/// What is known of a passphrase without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub cost: Cost,
+    pub salt: [u8; SALT],
+    pub public: [u8; KEY],
+}
+
+/// The most memory a record may ask for: 256 MiB.
+const MOST_BLOCKS: u32 = 256 << 10;
+const MOST_PASSES: u32 = 16;
+
+impl Record {
+    pub const BYTES: usize = 1 + 4 + 1 + SALT + KEY;
+    pub const TEXT: usize = 2 * Self::BYTES;
+    const VERSION: u8 = 1;
+
+    /// What a machine with `mib` of memory can always spare again.
+    pub const fn cost(mib: u64) -> Cost {
+        Cost { blocks: if mib >= 1024 { 64 << 10 } else { 19 << 10 }, passes: 3 }
+    }
+
+    pub fn encode(&self) -> [u8; Self::BYTES] {
+        let mut out = [0; Self::BYTES];
+        out[0] = Self::VERSION;
+        out[1..5].copy_from_slice(&self.cost.blocks.to_le_bytes());
+        out[5] = self.cost.passes as u8;
+        out[6..6 + SALT].copy_from_slice(&self.salt);
+        out[6 + SALT..].copy_from_slice(&self.public);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; Self::BYTES] = bytes.try_into().ok()?;
+        let cost = Cost { blocks: u32::from_le_bytes(bytes[1..5].try_into().ok()?), passes: bytes[5].into() };
+        let known = bytes[0] == Self::VERSION && Argon2id::takes(cost) && cost.blocks <= MOST_BLOCKS && cost.passes <= MOST_PASSES;
+        known.then_some(Self { cost, salt: bytes[6..6 + SALT].try_into().ok()?, public: bytes[6 + SALT..].try_into().ok()? })
+    }
+
+    /// As a line of `settings.conf` has it.
+    pub fn text(&self) -> [u8; Self::TEXT] {
+        let mut out = [0; Self::TEXT];
+        for (pair, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(self.encode()) {
+            *pair = [byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[usize::from(digit)]);
+        }
+        out
+    }
+
+    pub fn read(text: &[u8]) -> Option<Self> {
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        let mut bytes = [0; Self::BYTES];
+        if text.len() != Self::TEXT {
+            return None;
+        }
+        for (byte, pair) in bytes.iter_mut().zip(text.as_chunks::<2>().0) {
+            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Self::decode(&bytes)
+    }
+}
+
+/// Keys for one sealed thing: of the curve's shared secret and of everything
+/// that is said about the thing in the open, so that none of it can be
+/// exchanged. `use_for` keeps keys for different uses apart. None if the
+/// secret is one that anybody knows.
+pub fn keys(use_for: &[u8], shared: &[u8; KEY], open: &[&[u8]]) -> Option<[u8; 64]> {
+    if shared.iter().fold(0, |all, byte| all | byte) == 0 {
+        return None;
+    }
+    let mut hash = Blake2b::new();
+    for part in [b"WolfVault 1", use_for, shared].into_iter().chain(open.iter().copied()) {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    Some(hash.finish())
+}
+
+/// Whether two keys are the same, without telling by the time it takes.
+fn same(one: &[u8; KEY], other: &[u8; KEY]) -> bool {
+    core::hint::black_box(one.iter().zip(other).fold(0, |all, (a, b)| all | (a ^ b))) == 0
+}
+
+/// Why the passphrase is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The desktop is locked.
+    Unlock,
+    /// There is a machine that hibernated; without the passphrase it is lost.
+    Resume,
+    /// A first passphrase, another one, or none any more.
+    Set,
+    Replace,
+    Remove,
+}
+
+/// What is to be typed now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Current,
+    New,
+    Again,
+}
+
+/// What the person is told besides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    Nothing,
+    Wrong,
+    TooShort,
+    Differs,
+    /// Esc once more loses the machine that hibernated.
+    Leaving,
+    /// It could not be tried.
+    Failed(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    None,
+    /// To be drawn again.
+    Changed,
+    /// The person gave up what they had begun.
+    Left,
+}
+
+/// What came of a try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Wrong,
+    /// The passphrase was right.
+    Open,
+    /// It was, and the next thing is to be typed.
+    Next,
+    /// This is the new one.
+    Keep(Record),
+    /// There is to be none.
+    Remove,
+}
+
+/// What is to be tried: Argon2id of `phrase`. Without a salt it is a new
+/// passphrase, and salt and cost are the caller's to choose.
+pub struct Work<'a> {
+    pub phrase: &'a [u8],
+    pub known: Option<(Cost, [u8; SALT])>,
+}
+
+/// The passphrase being asked for. It shows itself to nobody and is wiped as
+/// soon as it was tried.
+pub struct Asking {
+    purpose: Purpose,
+    stage: Stage,
+    record: Option<Record>,
+    typed: [u8; LONGEST],
+    len: usize,
+    first: [u8; LONGEST],
+    first_len: usize,
+    said: Said,
+    wrong: u32,
+    /// Seconds before which nothing is tried.
+    until: u64,
+    waits: bool,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.clear();
+        wipe(&mut self.first);
+    }
+}
+
+/// So many wrong ones are free.
+const FREE: u32 = 3;
+
+impl Asking {
+    /// None if there is no passphrase to ask for, or one already.
+    pub fn new(purpose: Purpose, record: Option<Record>) -> Option<Self> {
+        if (purpose == Purpose::Set) == record.is_some() {
+            return None;
+        }
+        let stage = if record.is_some() { Stage::Current } else { Stage::New };
+        Some(Self {
+            purpose, stage, record, typed: [0; LONGEST], len: 0, first: [0; LONGEST], first_len: 0,
+            said: Said::Nothing, wrong: 0, until: 0, waits: false,
+        })
+    }
+
+    pub const fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+    pub const fn stage(&self) -> Stage {
+        self.stage
+    }
+    pub const fn said(&self) -> Said {
+        self.said
+    }
+    /// Whether a passphrase is being tried.
+    pub const fn busy(&self) -> bool {
+        self.waits
+    }
+    /// Whether what is on the screen is to be hidden from who does not know
+    /// it: not when its owner sits there and changes it.
+    pub const fn locks(&self) -> bool {
+        matches!(self.purpose, Purpose::Unlock | Purpose::Resume)
+    }
+    /// How many characters were typed.
+    pub fn count(&self) -> usize {
+        self.typed[..self.len].iter().filter(|&&byte| byte & 0xc0 != 0x80).count()
+    }
+    /// The seconds until the next try, at `now`.
+    pub const fn pause(&self, now: u64) -> u64 {
+        self.until.saturating_sub(now)
+    }
+
+    fn clear(&mut self) {
+        wipe(&mut self.typed);
+        self.len = 0;
+    }
+
+    /// `text` was typed: whole characters. What does not fit is left out.
+    pub fn write(&mut self, text: &str) -> Event {
+        if self.waits || text.is_empty() || text.chars().any(char::is_control) || self.len + text.len() > LONGEST {
+            return Event::None;
+        }
+        self.typed[self.len..self.len + text.len()].copy_from_slice(text.as_bytes());
+        self.len += text.len();
+        self.said = Said::Nothing;
+        Event::Changed
+    }
+
+    pub fn back(&mut self) -> Event {
+        if self.waits || self.len == 0 {
+            return Event::None;
+        }
+        loop {
+            self.len -= 1;
+            let byte = core::mem::take(&mut self.typed[self.len]);
+            if byte & 0xc0 != 0x80 {
+                return Event::Changed;
+            }
+        }
+    }
+
+    pub fn escape(&mut self) -> Event {
+        if self.waits {
+            return Event::None;
+        }
+        let empty = self.len == 0;
+        self.clear();
+        match self.purpose {
+            Purpose::Set | Purpose::Replace | Purpose::Remove => Event::Left,
+            Purpose::Resume if empty && self.said == Said::Leaving => Event::Left,
+            Purpose::Resume if empty => {
+                self.said = Said::Leaving;
+                Event::Changed
+            }
+            Purpose::Unlock | Purpose::Resume => {
+                self.said = Said::Nothing;
+                Event::Changed
+            }
+        }
+    }
+
+    pub fn enter(&mut self, now: u64) -> Event {
+        if self.waits || self.len == 0 || self.pause(now) != 0 {
+            return Event::None;
+        }
+        self.said = Said::Nothing;
+        match self.stage {
+            Stage::Current => self.waits = true,
+            Stage::New if self.count() < SHORTEST => {
+                self.said = Said::TooShort;
+                self.clear();
+            }
+            Stage::New => {
+                (self.first, self.first_len) = (self.typed, self.len);
+                self.clear();
+                self.stage = Stage::Again;
+            }
+            Stage::Again if self.first[..self.first_len] == self.typed[..self.len] => self.waits = true,
+            Stage::Again => {
+                self.said = Said::Differs;
+                self.clear();
+                wipe(&mut self.first);
+                self.stage = Stage::New;
+            }
+        }
+        Event::Changed
+    }
+
+    /// What is to be tried now, if anything is.
+    pub fn work(&self) -> Option<Work<'_>> {
+        let known = self.record.filter(|_| self.stage == Stage::Current).map(|record| (record.cost, record.salt));
+        self.waits.then_some(Work { phrase: &self.typed[..self.len], known })
+    }
+
+    /// It could not be tried: what was typed stays.
+    pub fn failed(&mut self, why: &'static str) {
+        (self.waits, self.said) = (false, Said::Failed(why));
+    }
+
+    /// The public key that came of the work, and what it was made with.
+    pub fn answer(&mut self, made: Record, now: u64) -> Verdict {
+        if !core::mem::take(&mut self.waits) {
+            return Verdict::Wrong;
+        }
+        self.clear();
+        wipe(&mut self.first);
+        if self.stage == Stage::Again {
+            return Verdict::Keep(made);
+        }
+        if !self.record.is_some_and(|record| same(&record.public, &made.public)) {
+            self.said = Said::Wrong;
+            self.wrong += 1;
+            if self.wrong >= FREE {
+                self.until = now + (5 << (self.wrong - FREE).min(4)).min(60);
+            }
+            return Verdict::Wrong;
+        }
+        match self.purpose {
+            Purpose::Unlock | Purpose::Resume => Verdict::Open,
+            Purpose::Remove => Verdict::Remove,
+            Purpose::Set | Purpose::Replace => {
+                self.stage = Stage::New;
+                Verdict::Next
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECORD: Record = Record { cost: Cost { blocks: 64, passes: 3 }, salt: [7; SALT], public: [9; KEY] };
+    const OTHER: Record = Record { public: [8; KEY], ..RECORD };
+
+    #[test]
+    fn a_record_is_read_as_it_was_written_and_nothing_else_is() {
+        let text = RECORD.text();
+        assert_eq!(Record::read(&text), Some(RECORD));
+        assert_eq!(Record::read(&text[..text.len() - 2]), None);
+        for (at, byte) in [(0, b'1'), (0, b'x'), (1, b'2'), (10, b'f'), (11, b'0'), (3, b'1'), (8, b'f')] {
+            let mut other = text;
+            other[at] = byte;
+            assert_eq!(Record::read(&other), None, "{at}");
+        }
+        assert!([256, 512, 1024, 65536].iter().all(|&mib| Argon2id::takes(Record::cost(mib)) && u64::from(Record::cost(mib).blocks) <= mib * 1024 / 8));
+    }
+
+    #[test]
+    fn keys_depend_on_all_they_are_for() {
+        let key = |name: &[u8], shared, open: &[&[u8]]| keys(name, &[shared; KEY], open);
+        let one = key(b"a", 1, &[b"xy", b"z"]).unwrap();
+        for other in [key(b"b", 1, &[b"xy", b"z"]), key(b"a", 2, &[b"xy", b"z"]), key(b"a", 1, &[b"x", b"yz"]), key(b"a", 1, &[b"xyz"])] {
+            assert_ne!(other.unwrap(), one);
+        }
+        assert_eq!(key(b"a", 0, &[]), None);
+    }
+
+    fn typed(asking: &mut Asking, text: &str) -> Event {
+        assert_eq!(asking.write(text), Event::Changed);
+        asking.enter(100)
+    }
+
+    #[test]
+    fn a_new_one_is_typed_twice() {
+        assert!(Asking::new(Purpose::Set, Some(RECORD)).is_none() && Asking::new(Purpose::Unlock, None).is_none());
+        let mut asking = Asking::new(Purpose::Set, None).unwrap();
+        typed(&mut asking, "şşşşşşş");
+        assert_eq!((asking.said(), asking.stage(), asking.count()), (Said::TooShort, Stage::New, 0));
+        typed(&mut asking, "a long one");
+        assert_eq!(asking.stage(), Stage::Again);
+        typed(&mut asking, "another one");
+        assert_eq!((asking.said(), asking.stage()), (Said::Differs, Stage::New));
+        typed(&mut asking, "şifre çok uzun");
+        typed(&mut asking, "şifre çok uzun");
+        let work = asking.work().unwrap();
+        assert!(work.phrase == "şifre çok uzun".as_bytes() && work.known.is_none());
+        assert_eq!((asking.write("x"), asking.back(), asking.escape(), asking.enter(100)), (Event::None, Event::None, Event::None, Event::None));
+        assert_eq!(asking.answer(OTHER, 100), Verdict::Keep(OTHER));
+        assert!(asking.typed == [0; LONGEST] && asking.first == [0; LONGEST]);
+    }
+
+    #[test]
+    fn wrong_ones_cost_more_and_more_time() {
+        let mut asking = Asking::new(Purpose::Unlock, Some(RECORD)).unwrap();
+        let mut now = 100;
+        for pause in [0, 0, 5, 10, 20, 40, 60, 60] {
+            asking.write("wrong");
+            assert_eq!(asking.enter(now), Event::Changed);
+            assert_eq!(asking.work().unwrap().known, Some((RECORD.cost, RECORD.salt)));
+            assert_eq!(asking.answer(OTHER, now), Verdict::Wrong);
+            assert_eq!((asking.said(), asking.pause(now), asking.count()), (Said::Wrong, pause, 0));
+            if pause != 0 {
+                asking.write("right");
+                assert_eq!(asking.enter(now + pause - 1), Event::None);
+                assert_eq!(asking.escape(), Event::Changed);
+            }
+            now += pause;
+        }
+        asking.write("right");
+        asking.enter(now);
+        assert_eq!(asking.answer(RECORD, now), Verdict::Open);
+        // Nothing was asked: no answer opens it.
+        assert_eq!(asking.answer(RECORD, now), Verdict::Wrong);
+    }
+
+    #[test]
+    fn only_what_was_begun_can_be_left() {
+        let mut locked = Asking::new(Purpose::Unlock, Some(RECORD)).unwrap();
+        locked.write("abc");
+        assert_eq!([locked.escape(), locked.escape(), locked.escape()], [Event::Changed; 3]);
+        let mut back = Asking::new(Purpose::Resume, Some(RECORD)).unwrap();
+        back.write("abc");
+        assert_eq!([back.escape(), back.escape(), back.escape()], [Event::Changed, Event::Changed, Event::Left]);
+        let mut back = Asking::new(Purpose::Resume, Some(RECORD)).unwrap();
+        back.escape();
+        back.write("a");
+        assert_eq!([back.escape(), back.escape()], [Event::Changed; 2]);
+        for purpose in [Purpose::Replace, Purpose::Remove] {
+            assert_eq!(Asking::new(purpose, Some(RECORD)).unwrap().escape(), Event::Left);
+        }
+    }
+
+    #[test]
+    fn another_one_or_none_needs_the_present_one() {
+        for (purpose, want) in [(Purpose::Replace, Verdict::Next), (Purpose::Remove, Verdict::Remove)] {
+            let mut asking = Asking::new(purpose, Some(RECORD)).unwrap();
+            asking.write("x");
+            asking.enter(0);
+            assert_eq!(asking.answer(OTHER, 0), Verdict::Wrong);
+            asking.write("y");
+            asking.enter(0);
+            assert_eq!(asking.answer(RECORD, 0), want);
+        }
+    }
+
+    #[test]
+    fn a_letter_is_taken_back_whole() {
+        let mut asking = Asking::new(Purpose::Unlock, Some(RECORD)).unwrap();
+        asking.write("aş€");
+        assert_eq!((asking.count(), asking.back(), asking.back(), asking.count()), (3, Event::Changed, Event::Changed, 1));
+        assert_eq!((asking.back(), asking.back()), (Event::Changed, Event::None));
+        assert_eq!(asking.write("\u{8}"), Event::None);
+        assert_eq!(asking.write(&"x".repeat(LONGEST)), Event::Changed);
+        assert_eq!(asking.write("x"), Event::None);
+        asking.enter(0);
+        asking.failed("not_enough_free_memory");
+        assert_eq!((asking.busy(), asking.count(), asking.said()), (false, LONGEST, Said::Failed("not_enough_free_memory")));
+    }
+}

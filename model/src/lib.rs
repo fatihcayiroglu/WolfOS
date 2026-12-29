@@ -53,6 +53,7 @@ pub mod ring3_runqueue;
 // Storage proofs: the page patterns host validators write and drivers read.
 pub mod disk_pattern;
 // Partition tables, and the disk WolfOS is installed on and starts from.
+pub mod argon2id;
 pub mod blake2b;
 pub mod boot_slots;
 pub mod framebuffer_text;
@@ -99,6 +100,7 @@ pub mod display_scale;
 pub mod ease;
 pub mod file_kinds;
 pub mod hibernation;
+pub mod vault;
 pub mod icons;
 pub mod lens;
 pub mod narrator;

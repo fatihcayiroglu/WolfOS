@@ -15,6 +15,7 @@ pub mod terminal;
 #[cfg(not(test))]
 use crate::terminal;
 
+#[cfg(any(test, wolfos_desktop))]
 use wolfos_model::theme::Theme;
 use terminal::{BOLD, Cell, INVERSE, Rows, Terminal, UNDERLINE};
 
@@ -45,6 +46,7 @@ pub const PALETTE: [u32; 16] = [
 
 /// The same on a light ground (ADR-0496): what is black there is the paper
 /// here, and what is white the ink.
+#[cfg(any(test, wolfos_desktop))]
 pub const LIGHT: [u32; 16] = [
     0xfffa_fbfc,
     0xffb3_261e,
@@ -64,6 +66,7 @@ pub const LIGHT: [u32; 16] = [
     0xff00_0000,
 ];
 
+#[cfg(any(test, wolfos_desktop))]
 pub const fn palette(theme: Theme) -> &'static [u32; 16] {
     match theme {
         Theme::Light => &LIGHT,
