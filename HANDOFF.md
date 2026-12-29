@@ -51,7 +51,9 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
    - ADR-0490 bitti (`1141408`): dört sanal masaüstü. Host testleri ve QEMU geçti.
    - ADR-0491 bitti (`136d553`): fare WolfFiles, WolfEditor, WolfSettings ve WolfMonitor içinde çalışıyor.
      Host testleri ve QEMU (PS/2 fareyle taşıma, çift tık) geçti.
-   - Sıradaki: çoklu seçim, köşelere yaslama; paket sonunda `make test`, dört sürüm, tüm masaüstü testleri, PR.
+   - ADR-0492 bitti (`00c2f5b`): WolfFiles'ta çoklu seçim, toplu silme/taşıma/kopyalama/geri alma.
+   - ADR-0493 bitti: pencereler yarım ve çeyrek ekran (tuşlar, fareyle kenara taşıma).
+   - Sıradaki: paket kapanışı: `make test`, dört sürüm 0 uyarı, tüm masaüstü QEMU testleri, PR, tam P0.
 
-Boş ADR numarası: 0492. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
+Boş ADR numarası: 0494. Boş sistem çağrısı: main'de 89, ama PR 698 kamera için dört numara alıyor.
 QEMU kanıtı fiziksel donanım desteği değildir.
