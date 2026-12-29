@@ -4186,6 +4186,10 @@ pub mod desk {
             if self.launcher_open() && self.focused() != Some(LAUNCHER_ID) {
                 self.close_launcher(false)?;
             }
+            // The window was taken from the pointer: closed, or left behind.
+            if self.drag.is_none() {
+                self.outline(None)?;
+            }
             self.follow()?;
             self.frames()?;
             self.taskbar()?;
@@ -8439,6 +8443,19 @@ pub mod desk {
                 assert_eq!(desk.snapped(TERMINAL_ID).unwrap().1.0, first.0);
                 assert_eq!(desk.snapped(TERMINAL_ID).unwrap().1.1, first.1);
             }
+            // Taken from the pointer meanwhile, nothing of it stays.
+            carry(&mut desk, TERMINAL_ID, (0, 400), &mut held, &mut b.screen);
+            assert_eq!(outline(&desk), 4);
+            for usage in [GUI, LEFT_CTRL] {
+                desk.key(usage, true, facts, &mut b.screen).unwrap();
+            }
+            press(&mut desk, 0x1f, &mut b.screen);
+            assert_eq!((outline(&desk), desk.helper.snap_to), (0, None));
+            press(&mut desk, 0x1e, &mut b.screen);
+            for usage in [LEFT_CTRL, GUI] {
+                desk.key(usage, false, facts, &mut b.screen).unwrap();
+            }
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
             // Away from the edge again there is none, and it is just moved.
             carry(&mut desk, TERMINAL_ID, (0, 400), &mut held, &mut b.screen);
             to(&mut desk, 500, 400, &mut held, &mut b.screen);
