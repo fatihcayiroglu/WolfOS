@@ -317,6 +317,15 @@ impl Asking {
     pub fn count(&self) -> usize {
         self.typed[..self.len].iter().filter(|&&byte| byte & 0xc0 != 0x80).count()
     }
+    /// How often it was wrong, and until when the next try waits.
+    pub const fn tries(&self) -> (u32, u64) {
+        (self.wrong, self.until)
+    }
+    /// It is not asked for the first time.
+    pub fn go_on_from(&mut self, tries: (u32, u64)) {
+        (self.wrong, self.until) = tries;
+    }
+
     /// The seconds until the next try, at `now`.
     pub const fn pause(&self, now: u64) -> u64 {
         self.until.saturating_sub(now)
@@ -539,6 +548,19 @@ mod tests {
         assert_eq!((asking.write("x"), asking.back(), asking.escape(), asking.enter(100)), (Event::None, Event::None, Event::None, Event::None));
         assert_eq!(asking.answer(OTHER, 100), Verdict::Keep(OTHER));
         assert!(asking.typed == [0; LONGEST] && asking.first == [0; LONGEST]);
+    }
+
+    #[test]
+    fn a_pause_goes_on_where_it_was() {
+        let mut before = Asking::new(Purpose::Unlock, Some(RECORD)).unwrap();
+        before.go_on_from((FREE - 1, 0));
+        before.write("wrong one");
+        before.enter(100);
+        before.answer(Record { public: [7; KEY], ..RECORD }, 100);
+        assert_eq!(before.tries(), (FREE, 105));
+        let mut after = Asking::new(Purpose::Unlock, Some(RECORD)).unwrap();
+        after.go_on_from(before.tries());
+        assert_eq!((after.pause(101), after.enter(101)), (4, Event::None));
     }
 
     #[test]

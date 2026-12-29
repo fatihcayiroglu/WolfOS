@@ -19,6 +19,9 @@ mod trash_folder;
 mod marks;
 #[path = "wolf_files_tabs.rs"]
 mod tabs;
+#[cfg(any(test, wolfos_desktop))]
+#[path = "wolf_files_people.rs"]
+mod whose;
 pub use trash_folder::TRASH;
 use marks::{Marks, Slots};
 pub use marks::Pick;
@@ -34,6 +37,8 @@ use wolfos_model::unicode_text;
 use wolfos_model::file_kinds::{KIND, kind, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
+#[cfg(any(test, wolfos_desktop))]
+use wolfos_model::people::People;
 use wolfos_model::system_disk::{self, Slot};
 
 /// Bytes per RAM disk block.
@@ -579,6 +584,9 @@ pub struct Files<'a> {
     work: Option<Work>,
     /// `ORIGINS` as it was read last.
     origins: [u8; ORIGINS_BYTES],
+    /// Who uses the machine, and whose files these are (ADR-0531).
+    #[cfg(any(test, wolfos_desktop))]
+    pub people: People,
 }
 
 /// A check of the volume, some blocks at a time (ADR-0483).
@@ -704,6 +712,8 @@ impl<'a> Files<'a> {
             last: None,
             work: None,
             origins: [0; ORIGINS_BYTES],
+            #[cfg(any(test, wolfos_desktop))]
+            people: People::new(),
         }
     }
 
@@ -1136,21 +1146,6 @@ impl<'a> Files<'a> {
         self.settle()?;
         (self.check, self.volume, self.error) = (None, None, Some(Error::Ejected));
         self.home();
-        Ok(())
-    }
-
-    /// The files of the person whose folder is at `path` of the volume, and no
-    /// others, from now on (ADR-0531); with `""` all of them. Nothing of whoever
-    /// was here before is left in the window.
-    #[cfg(any(test, wolfos_desktop))]
-    pub fn enter(&mut self, path: &str) -> Result<(), Error> {
-        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
-        volume.enter(path)?;
-        self.home();
-        self.view.fill(0);
-        self.origins.fill(0);
-        (self.undo, self.last, self.work, self.marks, self.tabs) = (None, None, None, Marks::NEW, Tabs::NEW);
-        (self.edit, self.waits, self.copied, self.by_size) = (None, None, None, false);
         Ok(())
     }
 
@@ -2648,7 +2643,7 @@ mod tests {
         files.attach_archive(Archive::new(boot_read, boot_list));
     }
 
-    fn names(files: &Files<'_>) -> Vec<String> {
+    pub(super) fn names(files: &Files<'_>) -> Vec<String> {
         files.listing().as_slice().iter()
             .map(|&row| files.row(usize::from(row)).unwrap())
             .map(|e| format!("{}{}", e.name(), if e.is_dir() { "/" } else { "" })).collect()
@@ -2928,37 +2923,6 @@ mod tests {
         assert_eq!(count, 4);
         assert!(free > 400 && free < RAM_BLOCKS as u64, "{free}");
         assert_eq!(names(&files), ["docs/", "notes/", "hello.txt"]);
-    }
-
-    #[test]
-    fn a_person_s_files_are_all_there_are() {
-        let mut ram = vec![0u8; RAM_BYTES];
-        let mut files = Files::start(&mut ram);
-        files.make_folder("people").unwrap();
-        files.make_folder("people/ada").unwrap();
-        files.write_file("secret.txt", b"the owner's").unwrap();
-        files.go_to("docs");
-        files.enter("people/ada").unwrap();
-        assert!(names(&files).is_empty());
-        let mut out = [0; 64];
-        for path in ["secret.txt", "hello.txt", "people", "people/ada", "docs/readme.txt"] {
-            assert_eq!(files.read_file(path, &mut out), Err(Error::NotFound), "{path}");
-            assert!(!files.exists(path));
-        }
-        files.make_folder("docs").unwrap();
-        files.write_file("docs/a.txt", b"hers").unwrap();
-        files.write_file("secret.txt", b"hers").unwrap();
-        assert_eq!(names(&files), ["docs/", "secret.txt"]);
-        files.go_to("docs");
-        let mut path = [0; PATH_BYTES];
-        assert_eq!((files.path(&mut path), names(&files)), ("docs", vec!["a.txt".to_string()]));
-        // Back from the first folder is her root, not the people's folder.
-        files.key(BACKSPACE, true, b"");
-        assert_eq!((files.path(&mut path), names(&files)), ("", vec!["docs/".to_string(), "secret.txt".into()]));
-        assert_eq!(files.enter("people/nobody"), Err(Error::NotFound));
-        files.enter("").unwrap();
-        assert_eq!(files.read_file("secret.txt", &mut out), Ok(11));
-        assert_eq!(files.read_file("people/ada/docs/a.txt", &mut out), Ok(4));
     }
 
     #[test]
