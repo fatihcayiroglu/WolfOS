@@ -88,7 +88,8 @@
 .equ SYS_NET_CONNECT, 69   # (host, length 1..253, port 1..65535) -> handle
 .equ SYS_NET_SEND, 70      # (handle, buffer, bytes 1..1024) -> bytes taken
 .equ SYS_NET_RECEIVE, 71   # same -> bytes, or 0 at the end of the stream
-.equ SYS_NET_CLOSE, 72     # (handle) -> 0; what was taken is still sent
+.equ SYS_NET_CLOSE, 72     # (handle) -> 0; what was taken is still sent. (handle, 1): only
+                           # this side is done, and still hears the other (ADR-0519)
 # Datagrams and callers (ADR-0463). An address is 24 bytes: 4 or 6, 0, the
 # port as a little endian word, a zero long, and 4 or 16 bytes.
 .equ SYS_NET_DATAGRAM, 83  # as CONNECT -> handle; SEND and RECEIVE move one
@@ -102,6 +103,8 @@
 .equ NET_OF_NETWORK, 0
 .equ NET_OF_CONNECTION, 1
 .equ NET_OF_UNSENT, 2
+.equ NET_OF_OTHER, 3         # + 256 * n; (what, handle, address): who is there, n: its name's others
+.equ NET_OF_OWN, 4           # likewise: this side
 .equ NET_DEVICE, 1
 .equ NET_LINK, 2
 .equ NET_ONLINE, 4

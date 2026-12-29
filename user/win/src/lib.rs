@@ -47,6 +47,7 @@ mod scroll;
 mod shell;
 mod shlwapi;
 mod sign;
+mod socket;
 mod stdio;
 mod stream;
 mod sync;

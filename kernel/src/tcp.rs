@@ -820,7 +820,11 @@ impl<S: Store, R: Store> Connection<S, R> {
         // How far it starts past the next expected byte.
         let ahead = segment.seq.wrapping_sub(self.rcv_nxt) as i32;
         if segment.flags & RST != 0 {
-            if ahead == 0 {
+            if ahead == 0 && self.state == State::TimeWait {
+                // Both sides had said everything: nothing was lost (RFC 9293
+                // section 3.10.7.4).
+                self.state = State::Closed;
+            } else if ahead == 0 {
                 self.end(Ended::Reset);
             } else {
                 self.dropped += 1;
@@ -1375,6 +1379,9 @@ mod tests {
         assert_eq!(c.state(), State::Closing);
         from_peer(&mut c, 104, 5002, 1002, ACK, 8192, None, &[]);
         assert_eq!(c.state(), State::TimeWait);
+        // A peer that has forgotten it already says so: nothing is lost.
+        from_peer(&mut c, 105, 5002, 1002, RST, 0, None, &[]);
+        assert_eq!((c.state(), c.ended()), (State::Closed, None));
     }
 
     #[test]

@@ -19,7 +19,7 @@ controls from the system's own libraries, dialogs, and settings in a registry.
 - **Messages** go as Windows has them: a queue for each thread, `SendMessage`
   across threads, painting and timers last, hooks and accelerators, loops of
   their own for menus, dialogs and dragging.
-- **The registry is `C:\\registry.txt`,** text a person can read. Programs write
+- **The registry is `C:\registry.txt`,** text a person can read. Programs write
   `HKEY_CURRENT_USER`; what the machine says of itself can be read only.
 - **Libraries a program loads late** may be missing until they are called, as on
   Windows; the program's own code then says so.

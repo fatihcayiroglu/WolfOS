@@ -1,6 +1,7 @@
 //! What a handle can be of, and the program's table of handles.
 
 use alloc::{
+    boxed::Box,
     collections::VecDeque,
     rc::Rc,
     string::String,
@@ -44,6 +45,7 @@ pub enum Kind {
     /// Memory that is a file's, or nobody's.
     Mapping { data: Option<Rc<Data>>, size: u64, writes: bool },
     Job,
+    Socket(Box<crate::socket::Socket>),
     Watch(Watch),
 }
 

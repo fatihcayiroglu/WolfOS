@@ -46,6 +46,12 @@ pub const CONNECTIONS_PER_APP: usize = 6;
 pub const STATUS_NETWORK: u64 = 0;
 pub const STATUS_CONNECTION: u64 = 1;
 pub const STATUS_UNSENT: u64 = 2;
+/// Who the other side is (ADR-0519): the `ADDRESS` bytes go to the third
+/// argument. EAGAIN while its name is being looked up. Added to it, 256 times
+/// n: the n-th address its name has besides; ENOENT if it has not so many.
+pub const STATUS_OTHER: u64 = 3;
+/// This side's address and port, likewise.
+pub const STATUS_OWN: u64 = 4;
 /// Bits of `STATUS_NETWORK`: a device was admitted, its link is up, it has an
 /// address, the caller may use it, be called by this network, and by all.
 pub const DEVICE: u64 = 1;
@@ -161,6 +167,11 @@ pub trait Backend {
     fn send_to(&mut self, _socket: usize, _to: Address, _data: &[u8]) -> Result<usize, Error> { Err(Error::NoDevice) }
     /// The first datagram that came, if any: who sent it, and its length.
     fn peek_from(&self, _socket: usize, _data: &mut [u8]) -> Result<Option<(Address, usize)>, Error> { Err(Error::NoDevice) }
+    /// The other side's `n`-th address, the one in use first; None if there are
+    /// not so many.
+    fn other(&self, _connection: usize, _n: usize) -> Result<Option<Address>, Error> { Err(Error::NoDevice) }
+    /// This side's; None if it has none yet.
+    fn own(&self, _connection: usize) -> Result<Option<Address>, Error> { Err(Error::NoDevice) }
     fn phase(&self, connection: usize) -> Result<Phase, Error>;
     fn unsent(&self, connection: usize) -> usize;
     /// Take as much as there is room for; how much that was.
@@ -168,6 +179,9 @@ pub trait Backend {
     /// Bytes of the stream, or the first datagram, without consuming them.
     fn peek(&self, connection: usize, data: &mut [u8]) -> Result<usize, Error>;
     fn consume(&mut self, connection: usize, bytes: usize);
+    /// Send what was accepted and then say that there is no more; what the other
+    /// side still sends is heard.
+    fn finish(&mut self, _connection: usize) -> Result<(), Error> { Err(Error::NoDevice) }
     /// Forget the connection. What was accepted is still sent.
     fn close(&mut self, connection: usize);
     /// Forget the connection and send nothing more of it.
@@ -380,6 +394,18 @@ impl<const SLOTS: usize> Service<SLOTS> {
         match number {
             SYS_NET_STATUS if a == STATUS_CONNECTION && c == 0 => Ok(backend.phase(self.connection(pid, b)?.at)? as u64),
             SYS_NET_STATUS if a == STATUS_UNSENT && c == 0 => Ok(backend.unsent(self.connection(pid, b)?.at) as u64),
+            SYS_NET_STATUS if a & 0xff == STATUS_OTHER && a >> 16 == 0 || a == STATUS_OWN => {
+                let Connection { at, role, .. } = self.connection(pid, b)?;
+                let who = if a == STATUS_OWN {
+                    backend.own(at)?.ok_or(Error::Again)?
+                } else {
+                    // Listeners have nobody on the other side.
+                    if matches!(role, Role::Listener | Role::Open) { return Err(Error::Invalid); }
+                    if backend.phase(at)? == Phase::Connecting && backend.other(at, 0)?.is_none() { return Err(Error::Again); }
+                    backend.other(at, (a >> 8) as usize)?.ok_or(Error::NoName)?
+                };
+                if memory.write(c, &who.bytes()) { Ok(0) } else { Err(Error::Fault) }
+            }
             SYS_NET_CONNECT | SYS_NET_DATAGRAM => {
                 let port = u16::try_from(c).ok().filter(|port| *port != 0).ok_or(Error::Invalid)?;
                 if b == 0 || b > MAX_NAME as u64 || a.checked_add(b).is_none() { return Err(Error::Invalid); }
@@ -470,6 +496,11 @@ impl<const SLOTS: usize> Service<SLOTS> {
                 backend.consume(at, n);
                 Ok(n as u64)
             }
+            // Only this side is done (ADR-0519).
+            SYS_NET_CLOSE if b == 1 && c == 0 => {
+                let Connection { at, role: Role::Stream, .. } = self.connection(pid, a)? else { return Err(Error::Invalid) };
+                backend.finish(at).map(|()| 0)
+            }
             SYS_NET_CLOSE if b == 0 && c == 0 => {
                 self.connection(pid, a)?;
                 self.end(backend, |c| c.pid == pid && c.handle == a);
@@ -542,6 +573,18 @@ mod tests {
             Ok(self.letters.first().map(|(from, letter)| { data[..letter.len()].copy_from_slice(letter); (*from, letter.len()) }))
         }
         fn phase(&self, at: usize) -> Result<Phase, Error> { self.open[at].unwrap() }
+        fn other(&self, at: usize, n: usize) -> Result<Option<Address>, Error> {
+            self.phase(at)?;
+            Ok(self.callers.get(n).copied())
+        }
+        fn own(&self, at: usize) -> Result<Option<Address>, Error> {
+            self.phase(at).map(|_| self.online.address.map(|ip| Address::V4(ip, 49152)))
+        }
+        fn finish(&mut self, at: usize) -> Result<(), Error> {
+            self.phase(at)?;
+            self.sent.extend(b"FIN");
+            Ok(())
+        }
         fn unsent(&self, _: usize) -> usize { self.sent.len() }
         fn send(&mut self, at: usize, data: &[u8]) -> Result<usize, Error> {
             self.phase(at)?;
@@ -719,8 +762,8 @@ mod tests {
             assert_eq!(s.call(A, SYS_NET_SEND, args, &mut net, &mut m), no(Error::Invalid));
             assert_eq!(s.call(A, SYS_NET_RECEIVE, args, &mut net, &mut m), no(Error::Invalid));
         }
-        assert_eq!(s.call(A, SYS_NET_CLOSE, [h, 1, 0], &mut net, &mut m), no(Error::Invalid));
-        assert_eq!(s.call(A, SYS_NET_STATUS, [3, h, 0], &mut net, &mut m), no(Error::Invalid));
+        assert_eq!(s.call(A, SYS_NET_CLOSE, [h, 2, 0], &mut net, &mut m), no(Error::Invalid));
+        assert_eq!(s.call(A, SYS_NET_STATUS, [5, h, 0], &mut net, &mut m), no(Error::Invalid));
         assert_eq!(s.call(A, 73, [0; 3], &mut net, &mut m), no(Error::NotImplemented));
     }
 
@@ -796,6 +839,38 @@ mod tests {
             assert_eq!(s.call(A, SYS_NET_SEND_TO, [h, 200, 26], &mut net, &mut m), no(Error::Invalid));
             m.bytes[at] = was;
         }
+    }
+
+    #[test]
+    fn a_connection_says_who_is_at_both_ends() {
+        let (mut s, mut net, mut m) = setup();
+        let h = s.call(A, SYS_NET_CONNECT, [0, 11, 80], &mut net, &mut m);
+        net.open[0] = Some(Ok(Phase::Connecting));
+        assert_eq!(s.call(A, SYS_NET_STATUS, [3, h, 100], &mut net, &mut m), no(Error::Again), "its name is not found yet");
+        let two = [Address::V6([1; 16], 80), Address::V4([10, 0, 2, 9], 80)];
+        (net.callers, net.open[0]) = (two.to_vec(), Some(Ok(Phase::Open)));
+        for (n, who) in two.iter().enumerate() {
+            assert_eq!(s.call(A, SYS_NET_STATUS, [3 | (n as u64) << 8, h, 100], &mut net, &mut m), 0);
+            assert_eq!(m.bytes[100..124], who.bytes());
+        }
+        assert_eq!(s.call(A, SYS_NET_STATUS, [3 | 2 << 8, h, 100], &mut net, &mut m), no(Error::NoName));
+        assert_eq!(s.call(A, SYS_NET_STATUS, [4, h, 100], &mut net, &mut m), 0);
+        assert_eq!(m.bytes[100..124], Address::V4(net.online.address.unwrap(), 49152).bytes());
+        assert_eq!(s.call(A, SYS_NET_STATUS, [4 | 1 << 8, h, 100], &mut net, &mut m), no(Error::Invalid));
+        assert_eq!(s.call(A, SYS_NET_STATUS, [3 | 1 << 16, h, 100], &mut net, &mut m), no(Error::Invalid));
+        assert_eq!(s.call(B, SYS_NET_STATUS, [3, h, 100], &mut net, &mut m), no(Error::BadHandle));
+        m.broken = true;
+        assert_eq!(s.call(A, SYS_NET_STATUS, [3, h, 100], &mut net, &mut m), no(Error::Fault));
+        m.broken = false;
+        assert_eq!(s.call(A, SYS_NET_CLOSE, [h, 1, 0], &mut net, &mut m), 0);
+        assert_eq!(net.sent, b"FIN");
+        assert_eq!(s.call(A, SYS_NET_STATUS, [1, h, 0], &mut net, &mut m), 1, "it is still there");
+        net.open[0] = Some(Err(Error::NoName));
+        assert_eq!(s.call(A, SYS_NET_STATUS, [3, h, 100], &mut net, &mut m), no(Error::NoName), "why it failed");
+        s.serve(A, false).unwrap();
+        let l = s.call(A, SYS_NET_LISTEN, [0, 53, 0], &mut net, &mut m);
+        assert_eq!(s.call(A, SYS_NET_STATUS, [3, l, 100], &mut net, &mut m), no(Error::Invalid));
+        assert_eq!(s.call(A, SYS_NET_CLOSE, [l, 1, 0], &mut net, &mut m), no(Error::Invalid));
     }
 
     #[test]

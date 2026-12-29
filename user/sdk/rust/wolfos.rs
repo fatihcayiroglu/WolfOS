@@ -364,6 +364,17 @@ pub mod net {
                 _ => State::Finished,
             })
         }
+        /// The other side's `n`-th address, the one in use first (ADR-0519):
+        /// EAGAIN while its name is looked up, ENOENT if it has not so many.
+        pub fn other(&self, n: u8) -> Result<Address, u64> { self.end(3 | u64::from(n) << 8) }
+        /// This side's address.
+        pub fn own(&self) -> Result<Address, u64> { self.end(4) }
+        fn end(&self, what: u64) -> Result<Address, u64> {
+            let mut who = Address([0; 24]);
+            check(call(sys::NET_STATUS, what, self.0, who.0.as_mut_ptr() as u64)).map(|_| who)
+        }
+        /// This side has sent everything; the other may go on.
+        pub fn finish(&self) -> Result<(), u64> { check(call(sys::NET_CLOSE, self.0, 1, 0)).map(|_| ()) }
         /// Bytes the other side has not acknowledged.
         pub fn unsent(&self) -> Result<usize, u64> { check(call(sys::NET_STATUS, 2, self.0, 0)).map(|n| n as usize) }
         /// Send all of `data`, sleeping while there is no room.

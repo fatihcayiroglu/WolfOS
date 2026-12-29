@@ -218,6 +218,13 @@ pub fn handle(name: &str) -> Option<u64> {
 }
 
 /// The program's own handle.
+/// The program's file name.
+pub fn program_name() -> String {
+    let base = program();
+    let loaded = LOADED.get();
+    let path = loaded.modules.iter().find(|m| m.base == base).map_or("", |m| &m.path);
+    String::from(path.rsplit('\\').next().unwrap_or(path))
+}
 pub fn program() -> u64 {
     LOADED.get().modules.iter().find(|m| !m.image.library).map_or(0, |m| m.base)
 }
