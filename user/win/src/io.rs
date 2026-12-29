@@ -28,7 +28,7 @@ pub fn passed_on(attributes: *const u32) -> bool {
     !attributes.is_null() && unsafe { attributes.add(4).read_unaligned() } != 0
 }
 
-fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: u32) -> Result<(u64, bool), u32> {
+pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: u32) -> Result<(u64, bool), u32> {
     let inherit = passed_on(attributes);
     let last = path.rsplit(['\\', '/']).next().unwrap_or(path);
     let device = last.trim_end_matches(':').to_ascii_lowercase();
@@ -181,7 +181,7 @@ pub fn write_now(object: &Object, from: &[u8]) -> Result<usize, u32> {
 }
 
 /// Write all, waiting for room.
-fn write_all(object: &Object, from: &[u8]) -> Result<(), u32> {
+pub fn write_all(object: &Object, from: &[u8]) -> Result<(), u32> {
     let mut written = 0;
     while written < from.len() {
         written += thread::wait(thread::FOREVER, || match write_now(object, &from[written..]) {
@@ -293,7 +293,7 @@ pub extern "win64" fn flush(handle: u64) -> u32 {
     })
 }
 
-fn seek(handle: u64, by: i64, from: u32) -> Result<u64, u32> {
+pub fn seek(handle: u64, by: i64, from: u32) -> Result<u64, u32> {
     let object = object::get(handle).ok_or(INVALID_HANDLE)?;
     let Kind::File { data, at, .. } = &object.kind else {
         // ERROR_SEEK_ON_DEVICE has no use here: a pipe has no places.
@@ -356,7 +356,7 @@ fn set_size(data: &files::Data, size: u64) -> Result<(), u32> {
     Ok(())
 }
 
-fn about(handle: u64) -> Result<Info, u32> {
+pub fn about(handle: u64) -> Result<Info, u32> {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { data, .. }) => Ok(data.info()),
         Some(Kind::Folder(path)) => files::info(path),

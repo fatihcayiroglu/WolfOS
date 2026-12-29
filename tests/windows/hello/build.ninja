@@ -1,0 +1,17 @@
+# A Windows program out of its parts, each by YASM, as Ninja does it.
+ninja_required_version = 1.10
+
+rule part
+  command = yasm.exe -f bin -o $out $in
+  description = ASM $out
+
+rule program
+  command = yasm.exe -f bin -o $out program.asm
+  description = LINK $out
+
+build text.bin: part text.asm
+build count.bin: part count.asm
+build main.bin: part main.asm
+build hello.exe: program program.asm | text.bin count.bin main.bin
+
+default hello.exe

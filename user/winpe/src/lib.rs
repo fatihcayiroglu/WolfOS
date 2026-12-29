@@ -4,5 +4,7 @@
 
 extern crate alloc;
 
+pub mod format;
 pub mod pe;
+pub mod scan;
 pub mod unwind;

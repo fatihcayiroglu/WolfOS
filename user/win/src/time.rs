@@ -63,7 +63,7 @@ fn parts(time: u64) -> Parts {
 }
 
 /// How far local time is from UTC, in seconds.
-fn zone() -> i64 {
+pub fn zone() -> i64 {
     match (wolfos::time(), wolfos::local_time()) {
         (Ok(utc), Ok(local)) => (local as i64 - utc as i64 + 30).div_euclid(60) * 60,
         _ => 0,
