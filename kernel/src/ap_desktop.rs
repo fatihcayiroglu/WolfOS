@@ -1090,22 +1090,39 @@ pub mod machine_sleep {
         crate::halt_forever()
     }
 
-    /// Wait for a second by `pause`, and by the clock where there is one: on an
-    /// emulator `pause` takes far less than it says, while the processor
-    /// waited for may not have had its turn on the host. A clock that stands
-    /// still ends it all the same.
-    fn becomes(cpu: usize, wanted: u8) -> bool {
-        const TRIES: u32 = 20_000;
-        const MOST: u32 = 50 * TRIES;
+    /// Wait up to `ms` milliseconds for `done`. Nearly all of it is spent looking at
+    /// memory: a BSP that writes to ports without a break keeps QEMU's one lock
+    /// from the very processor it waits for. Without a clock, or with one that
+    /// stands still, `pause` counts.
+    fn waited(ms: u64, done: impl Fn() -> bool) -> bool {
+        const LOOKS: u32 = 5_000;
         let since = crate::hpet_clock::now_ms();
-        let waited = || match (since, crate::hpet_clock::now_ms()) {
-            (Some(since), Some(now)) => now.saturating_sub(since) >= 1000,
-            _ => true,
-        };
-        (0..MOST).take_while(|&n| n < TRIES || !waited()).any(|_| {
-            suspend::pause(50);
-            state(cpu) == wanted
-        })
+        let mut last = since;
+        let mut still = 0;
+        loop {
+            for _ in 0..LOOKS {
+                if done() {
+                    return true;
+                }
+                core::hint::spin_loop();
+            }
+            let now = crate::hpet_clock::now_ms();
+            if let (Some(since), Some(now)) = (since, now) && now.saturating_sub(since) >= ms {
+                return false;
+            }
+            if now.is_none() || now == last {
+                suspend::pause(50);
+                still += 1;
+                if still >= 20 * ms {
+                    return false;
+                }
+            }
+            last = now;
+        }
+    }
+
+    fn becomes(cpu: usize, wanted: u8) -> bool {
+        waited(1000, || state(cpu) == wanted)
     }
 
     /// BSP: have an online, idle AP keep its state and stop. False if it does
@@ -1133,16 +1150,39 @@ pub mod machine_sleep {
         icr_idle()
     }
 
-    /// BSP: start AP `cpu` where `stop` had it. An INIT, which a processor that
+    /// BSP: start AP `cpu` where `stop` had it: an INIT, which a processor that
     /// was just reset is not hurt by, then the start-up IPI with the
-    /// trampoline's page; twice, as the MultiProcessor Specification has it.
+    /// trampoline's page.
+    ///
+    /// The firmware started all processors too when the machine woke. One that
+    /// had no turn on a busy host since then takes the firmware's INIT and this
+    /// one for a single one, and may go where the firmware's start-up IPI sent
+    /// it, which is nothing any more; another start-up IPI alone would not
+    /// reach it. So each try begins with an INIT, but none is sent to a
+    /// processor that already has its state back.
     pub fn start(cpu: usize, stage: &Stage) -> bool {
+        const TRIES: u32 = 4;
         let Some(m) = mailbox(cpu).filter(|m| m.state.load(Ordering::Acquire) == DOZING) else { return false };
-        stage.aim(m.page.load(Ordering::Acquire) as *mut u8);
-        if !order(m, INIT) {
-            return false;
+        let page = m.page.load(Ordering::Acquire) as *mut u8;
+        stage.aim(page);
+        for _ in 0..TRIES {
+            if !order(m, INIT) {
+                return false;
+            }
+            waited(10, || false);
+            if suspend::is_back(page) {
+                // It came as the INIT was sent: nobody knows how far it got.
+                return false;
+            }
+            if !order(m, START | (stage.trampoline >> 12) as u32) {
+                return false;
+            }
+            if waited(500, || suspend::is_back(page)) {
+                return becomes(cpu, IDLE);
+            }
         }
-        suspend::pause(10_000);
-        (0..2).any(|_| order(m, START | (stage.trampoline >> 12) as u32) && becomes(cpu, IDLE))
+        // It is given up, and is not to come later by itself.
+        order(m, INIT);
+        false
     }
 }

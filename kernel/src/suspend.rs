@@ -32,6 +32,8 @@ const TEMP_CR3: u64 = DATA + 0x40;
 const WAKE_EFER: u64 = DATA + 0x48;
 const RESUME_RIP: u64 = DATA + 0x50;
 const HHDM_SELF: u64 = DATA + 0x58;
+#[cfg(protected_desktop)]
+const BACK: u64 = DATA + 0x130;
 
 /// What the assembly keeps in the trampoline page, for the proof to compare.
 #[cfg(feature = "acpi-s3-smoke")]
@@ -728,8 +730,17 @@ impl Stage {
     /// Have the trampoline bring back the processor that kept its state in
     /// `page`. For one processor at a time.
     pub fn aim(&self, page: *mut u8) {
+        write64(page.wrapping_add(BACK as usize), 0);
         write64(self.page().wrapping_add(HHDM_SELF as usize), page as u64);
     }
+}
+
+/// Whether the processor that kept its state in `page` has it back: from then
+/// on that state is used up, and it must not be started again.
+#[cfg(protected_desktop)]
+pub fn is_back(page: *mut u8) -> bool {
+    // SAFETY: the page `aim` was given; the assembly writes this word.
+    unsafe { read_volatile(page.wrapping_add(BACK as usize).cast::<u64>()) != 0 }
 }
 
 /// Wait about `microseconds`: a write to the diagnostic port takes one on a
