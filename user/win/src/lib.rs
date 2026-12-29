@@ -48,6 +48,7 @@ mod shell;
 mod shlwapi;
 mod sign;
 mod stdio;
+mod stream;
 mod sync;
 mod text;
 mod things;
