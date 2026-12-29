@@ -241,6 +241,25 @@ def snapped(proc, qmp, out, deadline):
     print("PASS: a window carried to the edge filled that half, then a quarter, and went back", flush=True)
 
 
+def side_by_side(proc, qmp, out, deadline):
+    # ADR-0495: WolfMonitor is minimised from the taskbar, and brought back from
+    # among the pictures of all windows, where it comes after WolfTerminal.
+    def state(want, *chords):
+        start = len(out)
+        for chord in chords:
+            qmp.keys(chord)
+            time.sleep(0.2)
+        wait_for(proc, out, f"WOLFOS_DESKTOP_WINDOW app=3 state={want}\r\n".encode(), deadline, start)
+
+    qmp.keys("meta_l-2")
+    time.sleep(0.3)
+    state("minimized", "meta_l-t", "right", "ret")
+    qmp.keys("meta_l-tab")
+    time.sleep(0.5)
+    state("open", "left", "left", "left", "right", "ret")
+    print("PASS: a minimised window came back from among the pictures of all", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
@@ -273,6 +292,7 @@ def main():
                 carried(proc, qmp, out, deadline, 3, 5)
                 desktops(proc, qmp, out, deadline)
                 snapped(proc, qmp, out, deadline)
+                side_by_side(proc, qmp, out, deadline)
                 return 0
             run_app(proc, qmp, out, deadline, "run reader /system/readme.txt", 1, "reader",
                     0, reader_run(1, len(README))[3])
@@ -311,6 +331,7 @@ def main():
             carried(proc, qmp, out, time.monotonic() + 30, 4, 7)
             desktops(proc, qmp, out, time.monotonic() + 30)
             snapped(proc, qmp, out, time.monotonic() + 30)
+            side_by_side(proc, qmp, out, time.monotonic() + 30)
             return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         print(f"FAIL: {error}\n{out[-3000:].decode(errors='replace')}", file=sys.stderr)

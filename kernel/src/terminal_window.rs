@@ -749,6 +749,7 @@ pub mod desk {
     use super::wolf_files::{self, Files, Pick};
     use super::wolf_settings::{self, Change, NetNow, Settings};
     use wolfos_model::net_policy::{self, Name, Policy};
+    use wolfos_model::overview::{self, Grid};
     use wolfos_model::power_sensors::Flow;
     use super::app_windows::{self, AppWindows};
     use super::wolfgfx;
@@ -800,6 +801,8 @@ pub mod desk {
     pub const CAPTION_ID: u32 = 41;
     /// The outline of where a window moved now would go (ADR-0493).
     pub const SNAP_IDS: [u32; 4] = [42, 43, 44, 45];
+    /// All open windows side by side (ADR-0495).
+    pub const VIEW_ID: u32 = 46;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// Windows that Ring 3 programs own (ADR-0349), one per
@@ -813,8 +816,8 @@ pub mod desk {
     ];
     /// Every window the desk keeps: each application's and its frame, the
     /// status bar, the taskbar, the launcher, the input method, the screen
-    /// reader and an outline.
-    const WINDOWS: usize = 2 * APPS.len() + 5 + SNAP_IDS.len();
+    /// reader, an outline and the task view.
+    const WINDOWS: usize = 2 * APPS.len() + 6 + SNAP_IDS.len();
     /// A program window's largest content, and its frame's.
     pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
@@ -1153,6 +1156,7 @@ pub mod desk {
         /// moved now would get.
         snaps: [Option<Snap>; APPS.len()],
         snap_to: Option<(u8, Zone)>,
+        view: Option<View>,
         /// The desktops the windows are on (ADR-0490).
         spaces: Spaces<{ APPS.len() }>,
         /// Programs' images (ADR-0382): WolfGPU textures, each in the range
@@ -1183,6 +1187,7 @@ pub mod desk {
                 spaces: Spaces::new(),
                 snaps: [None; APPS.len()],
                 snap_to: None,
+                view: None,
                 clicked: None,
                 images: [None; IMAGES],
             }
@@ -1208,6 +1213,18 @@ pub mod desk {
         zone: Zone,
         at: (i32, i32, u32, u32),
         before: Before,
+    }
+
+    /// The task view while it is open.
+    #[derive(Clone, Copy)]
+    struct View {
+        /// The application that had the keyboard.
+        from: Option<u32>,
+        chosen: Option<u32>,
+        /// The one the primary button went down on.
+        held: Option<u32>,
+        /// What it showed last.
+        shown: Option<([u32; APPS.len()], usize, Option<u32>, [u8; SPACES as usize])>,
     }
 
     /// How far the pointer moves before it takes a window out of its part.
@@ -1814,6 +1831,8 @@ pub mod desk {
                 desktop.add_painted(id, 0, 0, STRIP, STRIP)?;
                 desktop.set_hidden(id, true)?;
             }
+            desktop.add_painted(VIEW_ID, 0, 0, 1, 1)?;
+            desktop.set_hidden(VIEW_ID, true)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
             // The programs' windows wait hidden at their smallest size
             // until a program asks for one (ADR-0349), below every other
@@ -2524,6 +2543,7 @@ pub mod desk {
             (self.outputs, self.main, self.laid) = (outputs, main, self.setup);
             (self.width, self.height) = (width, height);
             self.drag = None;
+            self.close_view(true)?;
             self.desktop.resize_painted(TASKBAR_ID, width, taskbar::HEIGHT)?;
             // Its buttons are laid out in `taskbar`.
             self.shown = None;
@@ -2665,6 +2685,7 @@ pub mod desk {
 
         /// Have what changed shown on `screen`, and say where it was.
         pub fn compose(&mut self, screen: &mut dyn Output) -> Result<Option<Rect>, DeskError> {
+            self.view_changes()?;
             let changes = self.desktop.take_changes();
             let bounds = changes.bounds(self.desktop.size());
             if core::mem::take(&mut self.helper.turned) || bounds.is_some() {
@@ -2715,11 +2736,7 @@ pub mod desk {
                     painter.enter(left + margin, top + margin, Status::WIDTH, Status::HEIGHT);
                     self.status.paint_on((taskbar::ground(strong).0, strong), painter);
                 }
-                TERMINAL_ID => self.term.paint(strong, painter),
-                MONITOR_ID => self.monitor.paint(strong, painter),
-                SETTINGS_ID => self.settings_window.paint(strong, painter),
-                FILES_ID => self.files_window.paint(strong, painter),
-                EDITOR_ID => self.editor_window.paint(strong, painter),
+                VIEW_ID => self.paint_view(width, painter),
                 LAUNCHER_ID => {
                     painter.fill(0, 0, width, height, super::terminal_render::PALETTE[0]);
                     window_frame::edge(painter, width, height, (true, strong));
@@ -2754,11 +2771,7 @@ pub mod desk {
                     // `bar_apps` gives as many as fit.
                     let _ = taskbar::paint(painter, width, &buttons[..count], taskbar::Look { open, contrast: strong, chosen });
                 }
-                _ if program(id).is_some() => {
-                    if let (Ok(pixels), Ok(detail)) = (self.desktop.pixels(id), self.desktop.detail(id)) {
-                        painter.image(width, height, detail, pixels);
-                    }
-                }
+                _ if APPS.contains(&id) => self.paint_content(id, width, height, painter),
                 _ => {
                     if let Some(app) = app_of(id) {
                         // No window is smaller than its frame's buttons.
@@ -2768,6 +2781,281 @@ pub mod desk {
                     }
                 }
             }
+        }
+
+        /// Draw what is in an application's window, in the window the painter
+        /// is at.
+        fn paint_content(&self, app: u32, width: u32, height: u32, painter: &mut Painter<'_, '_>) {
+            let strong = self.setup.ease.contrast;
+            match app {
+                TERMINAL_ID => self.term.paint(strong, painter),
+                MONITOR_ID => self.monitor.paint(strong, painter),
+                SETTINGS_ID => self.settings_window.paint(strong, painter),
+                FILES_ID => self.files_window.paint(strong, painter),
+                EDITOR_ID => self.editor_window.paint(strong, painter),
+                _ => {
+                    if let (Ok(pixels), Ok(detail)) = (self.desktop.pixels(app), self.desktop.detail(app)) {
+                        painter.image(width, height, detail, pixels);
+                    }
+                }
+            }
+        }
+
+        /// The windows open on the desktop shown, minimised ones too, and
+        /// their places in the task view.
+        fn view_grid(&self) -> (Grid, [u32; APPS.len()], usize) {
+            let (mut apps, mut sizes, mut count) = ([0; APPS.len()], [(0, 0); APPS.len()], 0);
+            for app in APPS {
+                if self.running[slot(app)] && !self.helper.spaces.away(slot(app))
+                    && let Ok((_, _, w, h)) = self.desktop.bounds(app)
+                {
+                    (apps[count], sizes[count]) = (app, (w, h));
+                    count += 1;
+                }
+            }
+            let (_, _, width, height) = self.desktop.bounds(VIEW_ID).unwrap_or_default();
+            (Grid::new((width, height), &sizes[..count]), apps, count)
+        }
+
+        /// The place in the task view of the window chosen there.
+        fn view_chosen(&self, apps: &[u32]) -> Option<usize> {
+            let chosen = self.helper.view?.chosen;
+            apps.iter().position(|&app| Some(app) == chosen)
+        }
+
+        /// How many windows are open on each desktop.
+        fn space_counts(&self) -> [u8; SPACES as usize] {
+            let mut counts = [0; SPACES as usize];
+            for app in APPS.into_iter().filter(|&app| self.running[slot(app)]) {
+                counts[usize::from(self.helper.spaces.of(slot(app)))] += 1;
+            }
+            counts
+        }
+
+        /// Draw the task view: the desktops, and each window as it is now,
+        /// but small.
+        #[inline(never)]
+        fn paint_view(&self, width: u32, painter: &mut Painter<'_, '_>) {
+            let strong = self.setup.ease.contrast;
+            let Ok((left, top, _, height)) = self.desktop.bounds(VIEW_ID) else { return };
+            let (ground, bright) = taskbar::ground(strong);
+            let (black, plain, white) = (super::terminal_render::PALETTE[0], super::terminal_render::PALETTE[7], 0xffff_ffff);
+            painter.fill(0, 0, width, height, ground);
+            for (n, count) in (0..SPACES).zip(self.space_counts()) {
+                let (x, y, w, h) = overview::space(n, SPACES, width);
+                let now = n == self.helper.spaces.now();
+                painter.fill(x, y, w, h, black);
+                painter.outline(x, y, w, h, if now { white } else { bright });
+                let mut line = Line::<32>::new();
+                line.put(b"Desktop ");
+                line.number(u64::from(n) + 1);
+                if count != 0 {
+                    line.put(b" (");
+                    line.number(count.into());
+                    line.put(b")");
+                }
+                window_frame::text(painter, x + 6, y + 6, line.as_bytes(), (w as usize).saturating_sub(8) / CELL_W, (if now { white } else { plain }, black));
+            }
+            let (grid, apps, count) = self.view_grid();
+            let chosen = self.view_chosen(&apps[..count]);
+            for (n, &app) in apps[..count].iter().enumerate() {
+                let (x, y, w, h) = grid.cell(n);
+                if painter.covers(left + x, top + y, w, h) == Covers::Nothing {
+                    continue;
+                }
+                let Ok((_, _, wide, high)) = self.desktop.bounds(app) else { continue };
+                let (px, py, pw, ph) = grid.picture(n, (wide, high));
+                painter.enter(left + px, top + py, pw, ph);
+                painter.shrink(grid.percent);
+                painter.fill(0, 0, wide, high, black);
+                self.paint_content(app, wide, high, painter);
+                painter.enter(left, top, width, height);
+                // Around the picture, not over its first letters.
+                painter.outline(px - 1, py - 1, pw + 2, ph + 2, bright);
+                if chosen == Some(n) {
+                    for edge in 0..2 {
+                        painter.outline(x + edge, y + edge, w - 2 * edge as u32, h - 2 * edge as u32, white);
+                    }
+                }
+                let (nx, ny, nw, nh) = grid.name(n);
+                let colour = if chosen == Some(n) { white } else { plain };
+                let room = (nw.saturating_sub(nh) as usize) / CELL_W;
+                let used = window_frame::text(painter, nx, ny + 2, label(self.windows, app), room, (colour, ground));
+                if self.desktop.hidden(app) == Ok(true) {
+                    window_frame::text(painter, nx + (used * CELL_W) as i32, ny + 2, b" (minimised)", room - used, (colour, ground));
+                }
+                let (cx, cy, ..) = grid.close(n);
+                window_frame::text(painter, cx + 4, cy + 2, b"x", 1, (colour, ground));
+            }
+        }
+
+        /// Have the task view show what is new before all of it is drawn.
+        #[inline(never)]
+        fn view_changes(&mut self) -> Result<(), DeskError> {
+            let Some(view) = self.helper.view else { return Ok(()) };
+            let (grid, apps, count) = self.view_grid();
+            let now = (apps, count, view.chosen, self.space_counts());
+            let whole = view.shown.is_none_or(|was| (was.0, was.1, was.3) != (now.0, now.1, now.3));
+            // Asked of all before the view adds what it changes itself.
+            let mut again = [false; APPS.len()];
+            for (again, &app) in again.iter_mut().zip(&apps[..count]) {
+                let turned = view.shown.is_some_and(|was| was.2 != view.chosen && [was.2, view.chosen].contains(&Some(app)));
+                *again = whole || turned || self.desktop.touched(app)? || self.desktop.touched(app + FRAME)?;
+            }
+            for n in (0..count).filter(|&n| again[n] && !whole) {
+                let (x, y, width, height) = grid.cell(n);
+                self.desktop.changed(VIEW_ID, Rect { x: x as u32, y: y as u32, width, height })?;
+            }
+            if whole {
+                let (_, _, width, height) = self.desktop.bounds(VIEW_ID)?;
+                self.desktop.changed(VIEW_ID, Rect { x: 0, y: 0, width, height })?;
+            }
+            self.helper.view = Some(View { shown: Some(now), ..view });
+            Ok(())
+        }
+
+        #[inline(never)]
+        fn open_view(&mut self) -> Result<(), DeskError> {
+            self.close_launcher(true)?;
+            self.drag = None;
+            self.helper.bar = None;
+            let from = self.focused().and_then(|id| APPS.contains(&id).then_some(id)).or_else(|| self.topmost());
+            let (x, y, width, _) = self.desktop.bounds(TASKBAR_ID)?;
+            let (_, first, ..) = self.desktop.bounds(STATUS_ID)?;
+            let top = first + BELOW_STATUS as i32;
+            let below = if self.setup.ease.reader { CAPTION_H } else { 0 };
+            self.desktop.resize_painted(VIEW_ID, width, (y - top) as u32 - below)?;
+            self.desktop.move_to(VIEW_ID, x, top)?;
+            self.desktop.set_hidden(VIEW_ID, false)?;
+            self.desktop.focus(VIEW_ID)?;
+            self.desktop.raise(TASKBAR_ID)?;
+            self.helper.view = Some(View { from, chosen: from, held: None, shown: None });
+            self.view_settle()
+        }
+
+        /// Something open is chosen, if anything is.
+        fn view_settle(&mut self) -> Result<(), DeskError> {
+            let (_, apps, count) = self.view_grid();
+            if self.view_chosen(&apps[..count]).is_none() && let Some(view) = &mut self.helper.view {
+                view.chosen = apps[..count].first().copied();
+            }
+            Ok(())
+        }
+
+        /// Close the task view. With `refocus`, the keyboard goes back where
+        /// it was, or to the topmost application.
+        fn close_view(&mut self, refocus: bool) -> Result<(), DeskError> {
+            let Some(view) = self.helper.view.take() else { return Ok(()) };
+            self.desktop.set_hidden(VIEW_ID, true)?;
+            let from = view.from.filter(|&app| self.desktop.hidden(app) == Ok(false));
+            match from.or_else(|| self.topmost()) {
+                Some(app) if refocus => self.focus_app(app),
+                _ => Ok(()),
+            }
+        }
+
+        fn toggle_view(&mut self) -> Result<(), DeskError> {
+            if self.helper.view.is_some() { self.close_view(true) } else { self.open_view() }
+        }
+
+        /// Go to the window chosen in the task view.
+        fn view_go(&mut self) -> Result<(), DeskError> {
+            let chosen = self.helper.view.and_then(|view| view.chosen).filter(|&app| self.running[slot(app)]);
+            self.close_view(chosen.is_none())?;
+            chosen.map_or(Ok(()), |app| self.show(app))
+        }
+
+        /// Have `app` closed from the task view. One that asks something
+        /// first is gone to.
+        fn view_close(&mut self, app: u32) -> Result<(), DeskError> {
+            self.close_button(app)?;
+            if app == EDITOR_ID && self.running[slot(app)] {
+                self.close_view(false)?;
+                return self.show(app);
+            }
+            self.view_settle()
+        }
+
+        /// Put `app` on desktop `to`, from the task view.
+        fn view_send(&mut self, app: u32, to: u8) -> Result<(), DeskError> {
+            if to != self.helper.spaces.now() {
+                self.helper.spaces.send(slot(app), to);
+                self.desktop.set_hidden(app, true)?;
+                self.desktop.set_hidden(app + FRAME, true)?;
+            }
+            self.view_settle()
+        }
+
+        /// Show desktop `to` in the task view.
+        fn view_space(&mut self, to: u8) -> Result<(), DeskError> {
+            self.close_view(true)?;
+            self.go_to_space(to)?;
+            self.open_view()
+        }
+
+        #[inline(never)]
+        fn view_key(&mut self, usage: u16) -> Result<(), DeskError> {
+            let (grid, apps, count) = self.view_grid();
+            let at = self.view_chosen(&apps[..count]).unwrap_or(0);
+            let to = match usage {
+                ESCAPE => return self.close_view(true),
+                ENTER | SPACE => return self.view_go(),
+                DELETE => return apps[..count].get(at).map_or(Ok(()), |&app| self.view_close(app)),
+                _ if (DIGIT_1..DIGIT_1 + u16::from(SPACES)).contains(&usage) => {
+                    let to = (usage - DIGIT_1) as u8;
+                    return match apps[..count].get(at) {
+                        Some(&app) if self.shift => self.view_send(app, to),
+                        _ if self.shift => Ok(()),
+                        _ => self.view_space(to),
+                    };
+                }
+                TAB => (at + if self.shift { count.max(1) - 1 } else { 1 }) % count.max(1),
+                LEFT => grid.step(at, overview::Way::Left),
+                RIGHT => grid.step(at, overview::Way::Right),
+                UP => grid.step(at, overview::Way::Up),
+                DOWN => grid.step(at, overview::Way::Down),
+                _ => return Ok(()),
+            };
+            self.view_choose(apps[..count].get(to).copied());
+            Ok(())
+        }
+
+        fn view_choose(&mut self, app: Option<u32>) {
+            if let (Some(view), Some(_)) = (&mut self.helper.view, app) {
+                view.chosen = app;
+            }
+        }
+
+        /// The primary button went down in the task view.
+        #[inline(never)]
+        fn view_press(&mut self, at: (i32, i32), width: u32) -> Result<(), DeskError> {
+            if let Some(to) = overview::space_at(at, SPACES, width) {
+                return self.view_space(to);
+            }
+            let (grid, apps, _) = self.view_grid();
+            let Some(n) = grid.at(at) else { return self.close_view(true) };
+            if grid.closes(n, at) {
+                return self.view_close(apps[n]);
+            }
+            self.view_choose(Some(apps[n]));
+            if let Some(view) = &mut self.helper.view {
+                view.held = Some(apps[n]);
+            }
+            Ok(())
+        }
+
+        /// It went up again: on the same window that is gone to, on a desktop
+        /// it is put there.
+        #[inline(never)]
+        fn view_release(&mut self, app: u32) -> Result<(), DeskError> {
+            let (px, py) = self.router.pointer();
+            let (x, y, width, _) = self.desktop.bounds(VIEW_ID)?;
+            let at = (px - x, py - y);
+            if let Some(to) = overview::space_at(at, SPACES, width) {
+                return self.view_send(app, to);
+            }
+            let (grid, apps, _) = self.view_grid();
+            if grid.at(at).is_some_and(|n| apps[n] == app) { self.view_go() } else { Ok(()) }
         }
 
         /// One press or release of a USB HID keyboard usage. `facts` is
@@ -2939,6 +3227,11 @@ pub mod desk {
                         Choice::Dismissed => self.close_launcher(true)?,
                     }
                 }
+                Some(Delivery::Key { id: VIEW_ID, code, down }) => {
+                    if down {
+                        self.view_key(code as u16)?;
+                    }
+                }
                 Some(Delivery::Key { id: FILES_ID, code, down }) => {
                     // Commands go by key; prompts take the typed text.
                     let typed = delivery.and_then(|d| self.files_window.deliver(d));
@@ -3076,6 +3369,7 @@ pub mod desk {
                     self.settings_change(change)?;
                 }
                 MONITOR_ID if down => self.monitor_click(at.0, back)?,
+                TASKBAR_ID if back => self.toggle_view()?,
                 _ => {}
             }
             Ok(())
@@ -3651,6 +3945,7 @@ pub mod desk {
         #[inline(never)]
         fn go_to_space(&mut self, to: u8) -> Result<(), DeskError> {
             self.drag = None;
+            self.close_view(true)?;
             self.close_launcher(true)?;
             let focused = self.focused().and_then(app_of).map(slot);
             let last = self.helper.spaces.go(to, focused);
@@ -4192,6 +4487,9 @@ pub mod desk {
             if self.drag.is_none() {
                 self.outline(None)?;
             }
+            if self.helper.view.is_some() {
+                if self.focused() == Some(VIEW_ID) { self.view_settle()? } else { self.close_view(false)? }
+            }
             self.follow()?;
             self.frames()?;
             self.taskbar()?;
@@ -4229,6 +4527,7 @@ pub mod desk {
             } else {
                 name.put(match id {
                     LAUNCHER_ID => b"Wolf",
+                    VIEW_ID => self.own("Task view"),
                     _ if app_of(id).is_some() => label(self.windows, id),
                     _ => self.own("Desktop"),
                 });
@@ -4306,6 +4605,23 @@ pub mod desk {
             }
         }
 
+        /// The window chosen in the task view, in words; its place there.
+        fn view_words(&self, line: &mut Line<512>) -> usize {
+            let (_, apps, count) = self.view_grid();
+            let at = self.view_chosen(&apps[..count]);
+            match at {
+                Some(at) => {
+                    line.put(label(self.windows, apps[at]));
+                    if self.desktop.hidden(apps[at]) == Ok(true) {
+                        line.put(b", ");
+                        line.put(self.own("minimised"));
+                    }
+                }
+                None => line.put(self.own("no windows")),
+            }
+            at.unwrap_or(0)
+        }
+
         /// Where the keyboard is in window `id`, or would be: what that is
         /// and what stands there.
         fn where_in(&self, id: u32, line: &mut Line<512>, under: &mut Line<64>) -> (&'static str, Kind, (usize, usize)) {
@@ -4326,6 +4642,7 @@ pub mod desk {
             }
             match id {
                 LAUNCHER_ID => ("menu", Kind::List, chosen(&self.launcher_window, line)),
+                VIEW_ID => ("windows", Kind::List, (self.view_words(line), 0)),
                 SETTINGS_ID => ("list", Kind::List, chosen(self.settings_window, line)),
                 MONITOR_ID => {
                     let row = chosen_row(&self.monitor).unwrap_or(0);
@@ -4555,6 +4872,11 @@ pub mod desk {
                 FILES_ID => row(chosen_row(self.files_window)?, self.files_window.cell(), 0),
                 SETTINGS_ID => row(chosen_row(self.settings_window)?, self.settings_window.cell(), 0),
                 MONITOR_ID => row(chosen_row(&self.monitor)?, self.monitor.cell(), 0),
+                VIEW_ID => {
+                    let (grid, apps, count) = self.view_grid();
+                    let (left, top, width, height) = grid.cell(self.view_chosen(&apps[..count])?);
+                    rect(x + left, y + top, width, height)
+                }
                 LAUNCHER_ID => row(chosen_row(&self.launcher_window)?, self.launcher_window.cell(), INPUT_MARGIN),
                 _ => {
                     let part = self.helper.trees[program(id)?].tree().and_then(|tree| tree.part(tree.focus()?))?;
@@ -4650,7 +4972,9 @@ pub mod desk {
                     let mut speaker = self.speaker.borrow_mut();
                     speaker.paused = !speaker.paused && speaker.speaking();
                 }
+                TAB => self.toggle_view()?,
                 T => {
+                    self.close_view(true)?;
                     self.close_launcher(true)?;
                     self.helper.bar = Some(0);
                 }
@@ -5163,6 +5487,10 @@ pub mod desk {
                 if button == 0 && down && *held == 0 && self.desk_press()? {
                     continue;
                 }
+                if button == 0 && !down && let Some(app) = self.helper.view.as_mut().and_then(|view| view.held.take()) {
+                    self.view_release(app)?;
+                    continue;
+                }
                 if button == 0 && !down && let Some(drag) = self.drag.take() {
                     if !drag.resize {
                         self.drop_window(drag.app, drag.from)?;
@@ -5245,6 +5573,11 @@ pub mod desk {
         /// The menu's entry under the pointer is the chosen one.
         fn hover(&mut self) -> Result<(), DeskError> {
             let (px, py) = self.router.pointer();
+            if self.helper.view.is_some_and(|view| view.held.is_none()) && self.desktop.hit(px, py) == Some(VIEW_ID) {
+                let (x, y, ..) = self.desktop.bounds(VIEW_ID)?;
+                let (grid, apps, _) = self.view_grid();
+                self.view_choose(grid.at((px - x, py - y)).map(|n| apps[n]));
+            }
             if self.launcher_open() && self.desktop.hit(px, py) == Some(LAUNCHER_ID) {
                 let (_, top, _, _) = self.desktop.bounds(LAUNCHER_ID)?;
                 if self.menu.point(self.launcher_row(py - top)) {
@@ -5263,6 +5596,11 @@ pub mod desk {
                 return Ok(false);
             };
             let (wx, wy, ww, wh) = self.desktop.bounds(id)?;
+            if id == VIEW_ID {
+                self.view_press((px - wx, py - wy), ww)?;
+                return Ok(true);
+            }
+            self.close_view(true)?;
             if id == INPUT_ID {
                 let row = ((py - wy - INPUT_MARGIN).max(0) / self.input.window.cell().1 as i32) as usize;
                 if let Some(digit) = row.checked_sub(1).and_then(|at| char::from_digit(at as u32 + 1, 10)) {
@@ -7004,6 +7342,8 @@ pub mod desk {
                     SNAP_IDS[1],
                     SNAP_IDS[2],
                     SNAP_IDS[3],
+                    // And until the task view is opened.
+                    VIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
                     PROGRAM_IDS[0],
@@ -7241,6 +7581,8 @@ pub mod desk {
                     SNAP_IDS[1],
                     SNAP_IDS[2],
                     SNAP_IDS[3],
+                    // And until the task view is opened.
+                    VIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
                     PROGRAM_IDS[0],
@@ -9703,6 +10045,187 @@ pub mod desk {
             for &key in held {
                 desk.key(key, false, facts, screen).unwrap();
             }
+        }
+
+        /// Left GUI and Tab.
+        fn task_view(desk: &mut Desk<'_>, screen: &mut dyn Output) {
+            for (usage, down) in [(LEFT_GUI, true), (TAB, true), (TAB, false), (LEFT_GUI, false)] {
+                desk.key(usage, down, facts, screen).unwrap();
+            }
+        }
+
+        fn view_apps(desk: &Desk<'_>) -> Vec<u32> {
+            let (_, apps, count) = desk.view_grid();
+            apps[..count].to_vec()
+        }
+
+        /// The middle of the picture of `app`, on the canvas.
+        fn picture_of(desk: &Desk<'_>, app: u32) -> (i32, i32) {
+            let (left, top, ..) = desk.window(VIEW_ID).unwrap();
+            let (_, _, w, h) = desk.window(app).unwrap();
+            let n = view_apps(desk).iter().position(|&it| it == app).unwrap();
+            let (x, y, w, h) = desk.view_grid().0.picture(n, (w, h));
+            (left + x + w as i32 / 2, top + y + h as i32 / 2)
+        }
+
+        #[test]
+        fn all_windows_are_seen_side_by_side_and_chosen() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.launch(FILES_ID).unwrap();
+            desk.hide(MONITOR_ID).unwrap();
+            desk.show_status().unwrap();
+            desk.after().unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            let before = b.screen.clone();
+            task_view(&mut desk, &mut b.screen);
+            // Not the launcher, though Left GUI went up; the minimised too.
+            assert_eq!((desk.focused(), desk.launcher_open()), (Some(VIEW_ID), false));
+            assert_eq!(view_apps(&desk), [TERMINAL_ID, MONITOR_ID, FILES_ID]);
+            assert_eq!(desk.helper.view.unwrap().chosen, Some(FILES_ID));
+            let open = b.screen.clone();
+            assert!(open != before);
+            // Closed with nothing chosen, all is as it was.
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_eq!((desk.focused(), desk.state(MONITOR_ID)), (Some(FILES_ID), State::Minimized));
+            assert!(b.screen == before);
+            task_view(&mut desk, &mut b.screen);
+            assert!(b.screen == open);
+            task_view(&mut desk, &mut b.screen);
+            assert!(b.screen == before && desk.focused() == Some(FILES_ID));
+            // By keys: the minimised one comes back.
+            task_view(&mut desk, &mut b.screen);
+            press(&mut desk, LEFT, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.state(MONITOR_ID), State::Focused);
+            // Tab goes round.
+            task_view(&mut desk, &mut b.screen);
+            press(&mut desk, TAB, &mut b.screen);
+            press(&mut desk, TAB, &mut b.screen);
+            assert_eq!(desk.helper.view.unwrap().chosen, Some(TERMINAL_ID));
+            // Another window that takes the keyboard ends it.
+            alt_tab(&mut desk, &mut b.screen);
+            assert!(desk.helper.view.is_none() && desk.focused().and_then(app_of).is_some());
+            // Keys typed there were not the terminal's.
+            assert_eq!(row(&desk, 1), "wolf:~$");
+        }
+
+        #[test]
+        fn the_task_view_shows_what_changes_as_drawn_anew() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // At its own size a picture has every pixel of its window.
+            let part = |screen: &[u32], (x, y): (i32, i32), w: usize, h: usize| -> Vec<u32> {
+                (y as usize..y as usize + h).flat_map(|row| screen[row * 1280 + x as usize..][..w].to_vec()).collect()
+            };
+            let (tx, ty, w, h) = desk.window(TERMINAL_ID).unwrap();
+            let own = part(&b.screen, (tx, ty), w as usize, h as usize);
+            task_view(&mut desk, &mut b.screen);
+            assert_eq!(desk.view_grid().0.percent, 100);
+            let (mx, my) = picture_of(&desk, TERMINAL_ID);
+            let corner = (mx - w as i32 / 2, my - h as i32 / 2);
+            assert!(part(&b.screen, corner, w as usize, h as usize) == own);
+            let first = b.screen.clone();
+            desk.term.write(&mut desk.desktop, b"something new in it\r\n").unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            let changed = b.screen.clone();
+            assert!(changed != first);
+            press(&mut desk, RIGHT, &mut b.screen);
+            assert!(b.screen != changed);
+            press(&mut desk, LEFT, &mut b.screen);
+            assert!(b.screen == changed);
+            // Everything drawn again is the same.
+            let (_, _, width, height) = desk.window(VIEW_ID).unwrap();
+            desk.desktop.changed(VIEW_ID, Rect { x: 0, y: 0, width, height }).unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            assert!(b.screen == changed);
+        }
+
+        #[test]
+        fn the_mouse_opens_closes_and_moves_windows_in_the_task_view() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.launch(FILES_ID).unwrap();
+            // The secondary button on the taskbar opens it and closes it.
+            let right = |desk: &mut Desk<'_>, screen: &mut dyn Output| {
+                let (_, by, ..) = desk.window(TASKBAR_ID).unwrap();
+                let mut held = 0;
+                to(desk, 4, by + 8, &mut held, screen);
+                desk.pointer(0, 0, 2, &mut held, screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+            };
+            right(&mut desk, &mut b.screen);
+            assert_eq!((desk.focused(), desk.helper.view.unwrap().from), (Some(VIEW_ID), Some(FILES_ID)));
+            right(&mut desk, &mut b.screen);
+            assert_eq!((desk.focused(), desk.helper.view.is_none()), (Some(FILES_ID), true));
+            // A press on a picture goes to it, let go elsewhere it does not.
+            task_view(&mut desk, &mut b.screen);
+            let (x, y) = picture_of(&desk, MONITOR_ID);
+            let mut held = 0;
+            to(&mut desk, x, y, &mut held, &mut b.screen);
+            assert_eq!(desk.helper.view.unwrap().chosen, Some(MONITOR_ID), "the pointer chooses");
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            let (fx, fy) = picture_of(&desk, FILES_ID);
+            to(&mut desk, fx, fy, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert!(desk.helper.view.is_some());
+            click(&mut desk, x, y, &mut b.screen);
+            assert_eq!((desk.state(MONITOR_ID), desk.helper.view.is_none()), (State::Focused, true));
+            // Carried to the third desktop.
+            task_view(&mut desk, &mut b.screen);
+            let (left, top, width, _) = desk.window(VIEW_ID).unwrap();
+            let third = overview::space(2, SPACES, width);
+            let third = (left + third.0 + 9, top + third.1 + 9);
+            to(&mut desk, fx, fy, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            to(&mut desk, third.0, third.1, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!((desk.state(FILES_ID), view_apps(&desk)), (State::Away, vec![TERMINAL_ID, MONITOR_ID]));
+            assert_eq!(desk.space_counts(), [2, 0, 1, 0]);
+            // A press on that desktop shows what is there.
+            click(&mut desk, third.0, third.1, &mut b.screen);
+            assert_eq!((desk.helper.spaces.now(), view_apps(&desk), desk.focused()), (2, vec![FILES_ID], Some(VIEW_ID)));
+            // Its cross closes it, and then there is nothing.
+            let (cx, cy, ..) = desk.view_grid().0.close(0);
+            click(&mut desk, left + cx + 5, top + cy + 5, &mut b.screen);
+            assert_eq!((desk.state(FILES_ID), view_apps(&desk)), (State::Closed, vec![]));
+            for usage in [DELETE, LEFT, TAB, DOWN_KEY] {
+                press(&mut desk, usage, &mut b.screen);
+            }
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!((desk.helper.view.is_none(), desk.focused()), (true, None));
+            // By keys: the first desktop, and the terminal to the second.
+            task_view(&mut desk, &mut b.screen);
+            press(&mut desk, DIGIT_1, &mut b.screen);
+            assert_eq!((desk.helper.spaces.now(), desk.helper.view.unwrap().chosen), (0, Some(MONITOR_ID)));
+            press(&mut desk, LEFT, &mut b.screen);
+            desk.key(SHIFT, true, facts, &mut b.screen).unwrap();
+            press(&mut desk, DIGIT_1 + 1, &mut b.screen);
+            desk.key(SHIFT, false, facts, &mut b.screen).unwrap();
+            assert_eq!((desk.state(TERMINAL_ID), view_apps(&desk)), (State::Away, vec![MONITOR_ID]));
+            // A press beside everything closes it.
+            click(&mut desk, left + 3, top + 3, &mut b.screen);
+            assert_eq!((desk.helper.view.is_none(), desk.state(MONITOR_ID)), (true, State::Focused));
+        }
+
+        #[test]
+        fn an_unsaved_text_is_asked_about_from_the_task_view() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.launch(EDITOR_ID).unwrap();
+            press(&mut desk, 0x04, &mut b.screen);
+            task_view(&mut desk, &mut b.screen);
+            press(&mut desk, DELETE, &mut b.screen);
+            assert_eq!((desk.state(EDITOR_ID), desk.helper.view.is_none()), (State::Focused, true));
+            desk.hide(EDITOR_ID).unwrap();
+            task_view(&mut desk, &mut b.screen);
+            desk.view_choose(Some(EDITOR_ID));
+            press(&mut desk, DELETE, &mut b.screen);
+            assert_ne!(desk.state(EDITOR_ID), State::Minimized);
         }
 
         #[test]

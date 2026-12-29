@@ -316,11 +316,11 @@ fn secret_at(line: &str, added: &str) -> bool {
 
 /// One of the narrator's words in `language`: itself where there is no other.
 pub fn own(word: &str, language: Language) -> &str {
-    const TURKISH: [(&str, &str); 61] = [
+    const TURKISH: [(&str, &str); 64] = [
         ("list", "liste"), ("label", "etiket"), ("group", "grup"), ("menu", "menü"), ("text", "metin"), ("buttons", "düğmeler"), ("button", "düğme"), ("program", "program"),
         ("nothing chosen", "seçili öğe yok"), ("edit", "düzenleme"), ("item", "öğe"), ("heading", "başlık"), ("check box", "onay kutusu"),
         ("slider", "kaydırıcı"), ("password", "parola"), ("picture", "resim"), ("on", "açık"), ("off", "kapalı"), ("not available", "kullanılamaz"),
-        ("Taskbar", "Görev çubuğu"), ("Wolf menu", "Wolf menüsü"), ("Desktop", "Masaüstü"), ("closed", "kapalı"), ("minimised", "küçültülmüş"), ("on another desktop", "başka masaüstünde"),
+        ("Taskbar", "Görev çubuğu"), ("Wolf menu", "Wolf menüsü"), ("Task view", "Görev görünümü"), ("windows", "pencereler"), ("no windows", "pencere yok"), ("Desktop", "Masaüstü"), ("closed", "kapalı"), ("minimised", "küçültülmüş"), ("on another desktop", "başka masaüstünde"),
         ("open", "açık"), ("blank", "boş"), ("deleted", "silindi"), ("hidden", "gizli"), ("capital", "büyük"), ("end of line", "satır sonu"),
         ("space", "boşluk"), ("full stop", "nokta"), ("comma", "virgül"), ("colon", "iki nokta"), ("semicolon", "noktalı virgül"),
         ("exclamation mark", "ünlem"), ("question mark", "soru işareti"), ("apostrophe", "kesme"), ("quotation mark", "tırnak"),

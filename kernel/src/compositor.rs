@@ -743,6 +743,17 @@ impl<'a, const N: usize> Compositor<'a, N> {
         core::mem::replace(&mut self.changes, Changes::NONE)
     }
 
+    /// Whether what changed and was not shown yet is where a window is,
+    /// hidden or not.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn touched(&self, id: u32) -> Result<bool, Error> {
+        let area = Area::of(self.window(self.find(id)?));
+        Ok(self.changes.iter().any(|part| {
+            let both = Area::from(part).intersect(area);
+            both.x0 < both.x1 && both.y0 < both.y1
+        }))
+    }
+
     /// A window's top-left corner and size.
     #[cfg(any(
         test,

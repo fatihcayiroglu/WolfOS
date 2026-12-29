@@ -279,6 +279,9 @@ pub enum Covers {
     All,
 }
 
+/// A window's units as large as the canvas's.
+const FULL: u32 = 10_000;
+
 /// Draws into one tile of a screen: `area`'s pixels, row after row without
 /// gaps. Nothing is drawn outside it, nor outside the window it is at.
 pub struct Painter<'a, 'g> {
@@ -288,8 +291,10 @@ pub struct Painter<'a, 'g> {
     /// The window's corner on the canvas, its pixels, and what may be drawn
     /// of them.
     origin: (i32, i32),
-    /// How large the window's own units are, in percent of the canvas's.
-    zoom: u16,
+    /// How large the window's own units are, in 10,000ths of the canvas's:
+    /// its zoom, and how small the picture of it is, both in percent.
+    zoom: u32,
+    small: u16,
     window: Span,
     clip: Span,
     /// How much of what is drawn shows, in 255ths.
@@ -305,7 +310,7 @@ impl<'a, 'g> Painter<'a, 'g> {
         let tile = Span {
             x0: area.x as i32, y0: area.y as i32, x1: end(area.x, area.width)?, y1: end(area.y, area.height)?,
         };
-        (pixels.len() >= count && !tile.empty()).then_some(Self { pixels, map, tile, origin: (0, 0), zoom: 100, window: tile, clip: tile, strength: 255, glyphs })
+        (pixels.len() >= count && !tile.empty()).then_some(Self { pixels, map, tile, origin: (0, 0), zoom: FULL, small: 100, window: tile, clip: tile, strength: 255, glyphs })
     }
 
     fn span(&self, x: i32, y: i32, width: u32, height: u32) -> Span {
@@ -320,8 +325,8 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// The first pixel of the window's unit `at`, across from `corner`, the
     /// window's place on the screen in units of the canvas.
     fn pixel(&self, corner: i32, at: i32) -> i32 {
-        let hundredths = i64::from(corner) * 100 + i64::from(at) * i64::from(self.zoom);
-        -((-hundredths * i64::from(self.map.view.percent())).div_euclid(10_000)) as i32
+        let fine = i64::from(corner) * i64::from(FULL) + i64::from(at) * i64::from(self.zoom);
+        -((-fine * i64::from(self.map.view.percent())).div_euclid(100 * i64::from(FULL))) as i32
     }
 
     fn x(&self, x: i32) -> i32 {
@@ -335,12 +340,12 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// The window's unit that a pixel shows: [`Self::pixel`] back.
     fn unit(&self, corner: i32, at: i32) -> i32 {
         let percent = i64::from(self.map.view.percent());
-        (i64::from(at) * 10_000 - i64::from(corner) * 100 * percent).div_euclid(percent * i64::from(self.zoom)) as i32
+        (i64::from(at) * 100 * i64::from(FULL) - i64::from(corner) * i64::from(FULL) * percent).div_euclid(percent * i64::from(self.zoom)) as i32
     }
 
     /// `length` of the window's units in whole pixels.
     fn length(&self, length: u32) -> u32 {
-        length * u32::from(self.map.view.percent()) * u32::from(self.zoom) / 10_000
+        (u64::from(length) * u64::from(self.map.view.percent()) * u64::from(self.zoom) / (100 * u64::from(FULL))) as u32
     }
 
     /// A part of the window, in its units.
@@ -362,7 +367,7 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// Draw in the window at (`x`, `y`) of the canvas from here on: its
     /// corner is (0, 0) for everything below, and nothing leaves it.
     pub fn enter(&mut self, x: i32, y: i32, width: u32, height: u32) {
-        (self.origin, self.zoom, self.strength) = ((x, y), 100, 255);
+        (self.origin, self.zoom, self.small, self.strength) = ((x, y), FULL, 100, 255);
         self.window = self.span(x, y, width, height);
         self.clip = self.window.within(self.tile);
     }
@@ -380,7 +385,14 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// Make the units of the window entered `percent` as large, so what is
     /// drawn next is too, with the detail of its size (ADR-0455).
     pub fn zoom(&mut self, percent: u16) {
-        self.zoom = percent.max(1);
+        self.zoom = u32::from(percent.max(1)) * u32::from(self.small);
+    }
+
+    /// Draw what the window entered has `percent` as large from here on,
+    /// whatever its own zoom is: a picture of another window (ADR-0495).
+    pub fn shrink(&mut self, percent: u16) {
+        self.small = percent.max(1);
+        self.zoom(100);
     }
 
     /// Fill the whole tile.
@@ -499,8 +511,8 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// Pixels of a unit, in 256ths, and where a place in the window is, in
     /// 256ths of a pixel across and pixels down.
     pub(crate) fn fine(&self, x: i32, y: i32) -> (i32, (i32, i32)) {
-        let scale = i32::from(self.map.view.percent()) * i32::from(self.zoom);
-        (scale * 256 / 10_000, (self.x(x) * 256, self.y(y)))
+        let scale = i64::from(self.map.view.percent()) * i64::from(self.zoom);
+        ((scale * 256 / (100 * i64::from(FULL))) as i32, (self.x(x) * 256, self.y(y)))
     }
 
     /// Whether the tile shows any of these rows of pixels.
@@ -540,14 +552,14 @@ impl<'a, 'g> Painter<'a, 'g> {
     /// parts of several of the image's gets their average, by how much it
     /// shows of each.
     pub fn image(&mut self, width: u32, height: u32, detail: u16, texels: &[u32]) {
-        let whole = self.span(self.origin.0, self.origin.1, width, height);
+        let (whole, own) = (self.part(0, 0, width, height), self.zoom == FULL);
         let (width, height) = (detailed(width, detail), detailed(height, detail));
         if texels.len() < width as usize * height as usize || self.clip.empty() || width == 0 || height == 0 {
             return;
         }
         let part = whole.within(self.clip);
         let percent = i32::from(self.map.view.percent());
-        if percent == i32::from(detail) {
+        if own && percent == i32::from(detail) {
             // The window may begin within a pixel and be one more or less.
             for row in part.y0..part.y1 {
                 let line = ((row - whole.y0) as u32).min(height - 1) as usize * width as usize;
@@ -558,7 +570,7 @@ impl<'a, 'g> Painter<'a, 'g> {
             }
             return;
         }
-        if detail == 100 && percent % 100 == 0 {
+        if own && detail == 100 && percent % 100 == 0 {
             // Whole squares: nothing to average.
             let n = percent / 100;
             for row in part.y0..part.y1 {
@@ -706,6 +718,40 @@ mod tests {
             let one = scene(map, (area.width, area.height), &mut glyphs);
             assert!(one.iter().all(|p| p >> 24 == 0xff));
             assert_eq!(scene(map, (97, 41), &mut glyphs), one, "{percent}");
+        }
+    }
+
+    #[test]
+    fn a_picture_of_a_window_is_all_of_it_and_no_more() {
+        let texels: Vec<u32> = (0..80 * 60).map(|n| if n % 80 < 40 { 0xffff_0000 } else { 0xff00_00ff }).collect();
+        for percent in [75, 100, 150, 400] {
+            for small in [1, 7, 33, 50, 99] {
+                let (w, h) = (80 * u32::from(small) / 100, 60 * u32::from(small) / 100);
+                let (w, h) = (w.max(1), h.max(1));
+                let (wide, high) = (8 * u32::from(percent), 6 * u32::from(percent));
+                let mut pixels = vec![0u32; (wide * high) as usize];
+                let (mut slots, mut samples, mut pool) = (vec![None; SLOTS], vec![0; SAMPLES], vec![0; POOL]);
+                let mut glyphs = Glyphs::new(&mut slots, &mut samples, &mut pool);
+                let map = Map::new(Viewport::scaled(wide.into(), high.into(), percent).unwrap(), 0, 0);
+                let mut p = Painter::new(&mut pixels, map, Area { x: 0, y: 0, width: wide, height: high }, &mut glyphs).unwrap();
+                p.enter(10, 10, w, h);
+                p.shrink(small);
+                p.image(80, 60, 100, &texels);
+                // Its own zoom counts within it.
+                p.zoom(200);
+                p.fill(0, 0, 10, 30, 0xff00_ff00);
+                let area = map.area(10, 10, w, h).unwrap();
+                let seen = |x: u32, y: u32| pixels[(y * wide + x) as usize];
+                assert_eq!(seen(area.x, area.y), 0xff00_ff00, "{percent} {small}");
+                if small >= 33 {
+                    assert_eq!(seen(area.x + area.width * 3 / 8, area.y + area.height / 2), 0xffff_0000, "{percent} {small}");
+                    assert_eq!(seen(area.x + area.width * 3 / 4, area.y + area.height / 2), 0xff00_00ff, "{percent} {small}");
+                }
+                let drawn = pixels.iter().enumerate().filter(|&(_, &pixel)| pixel != 0);
+                assert!(drawn.map(|(at, _)| (at as u32 % wide, at as u32 / wide)).all(|(x, y)| {
+                    (area.x..area.x + area.width).contains(&x) && (area.y..area.y + area.height).contains(&y)
+                }));
+            }
         }
     }
 
