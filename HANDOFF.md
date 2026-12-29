@@ -41,8 +41,7 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
 
 ## Sıradaki işler
 
-1. PR 696 (depolama, ADR-0480..0483) birleşti: main `b6fa00b`. Main P0 koşusu 52428989910 izleniyor;
-   yeşil olmadan yeni PR birleştirme.
+1. PR 696 (depolama, ADR-0480..0483) birleşti: main `b6fa00b`. Main P0 koşusu 52428989910 YEŞİL.
 2. PR 698 (`claude/sweet-darwin-ihya4k`, başka oturum): dokunmatik ekran, USB kamera, WolfPower
    profilleri, işlemci hızı (ADR-0485..0488). O işleri yapma, o dala dokunma.
 3. Benim paketim (paket 6, masaüstü), dal `claude/vigilant-curie-djd7ef`:
