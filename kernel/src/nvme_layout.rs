@@ -288,6 +288,14 @@ pub const fn flush(cid: u16, nsid: u32) -> Command {
     Command::new(NVM_FLUSH, cid, nsid, 0)
 }
 
+/// `command`, a write, with Force Unit Access: it ends once its blocks are on
+/// the medium, not in a cache the power empties. Every controller has it.
+#[cfg(any(test, nvme_desktop))]
+pub const fn through(command: Command) -> Command {
+    let blocks = command.0[12];
+    command.with(12, blocks | 1 << 30)
+}
+
 /// A decoded 16-byte completion queue entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Completion {

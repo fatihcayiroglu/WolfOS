@@ -12,9 +12,14 @@ pub const LEAST_TICKS: u64 = 3;
 /// The longest sleep, in ticks: whoever watches the other processors looks at
 /// least so often.
 pub const MOST_TICKS: u64 = 100;
-/// Clocks of the counter the second timer wakes late, so that the last tick
-/// is over by then.
-const LATE: u64 = 60;
+/// How many times as long as the second timer was measured for it is trusted.
+/// Then a measurement may be off by 5 percent, and what is counted is still off
+/// by less than half a tick.
+const TRUST: u64 = 10;
+/// Clocks of the counter the second timer wakes late: half a millisecond. By then
+/// the last tick is over and its interrupt has come, also from a virtual
+/// machine's counter, which tells of it after it reads so.
+const LATE: u64 = 600;
 
 /// Clocks of the counter since its last tick, when it stands at `count`.
 fn phase(count: u16, divisor: u16) -> u64 {
@@ -48,13 +53,23 @@ impl Rate {
         if ticks < LEAST_TICKS || count == 0 || count > divisor {
             return None;
         }
-        // A timer that holds less is asked for less.
-        let most = self.clocks(u64::from(u32::MAX)) / u64::from(divisor);
+        // A timer that holds less, or is less well known, is asked for less.
+        let most = self.clocks(u64::from(u32::MAX)).min(self.clocks * TRUST) / u64::from(divisor);
         let ticks = ticks.min(MOST_TICKS).min(most);
         if ticks < LEAST_TICKS {
             return None;
         }
         u32::try_from(self.counts(ticks * u64::from(divisor) - phase(count, divisor) + LATE)).ok().filter(|&counts| counts > 0)
+    }
+
+    /// What a sleep of `counts` in which the counter ended `ticks` ticks says
+    /// of the second timer, if that is more than was known: the longer it is
+    /// measured the less it matters when exactly the two were read.
+    pub fn refine(&mut self, counts: u32, ticks: u64, before: u16, after: u16, divisor: u16) {
+        let clocks = (ticks * u64::from(divisor) + phase(after, divisor)).saturating_sub(phase(before, divisor));
+        if clocks > self.clocks && let Some(better) = Self::new(counts, clocks) {
+            *self = better;
+        }
     }
 
     /// Ticks the counter ended while the second timer ran `counts` counts and
@@ -81,14 +96,14 @@ mod tests {
 
     #[test]
     fn a_whole_sleep_ends_just_after_its_last_tick() {
-        for (counts, clocks) in [(52_000u32, 1000u64), (62_500, 1193), (838, 1000), (100, 6000)] {
+        for (counts, clocks) in [(6_204_000u32, 119_310u64), (6_285_000, 120_000), (100_000, 119_310), (2000, 120_000)] {
             let rate = Rate::new(counts, clocks).unwrap();
             for start in [0, 1, 5000, 11_900] {
                 for ticks in [3, 17, 100] {
                     let Some(alarm) = rate.alarm(ticks, stands(start), DIVISOR) else { panic!("{counts} {start} {ticks}") };
                     let end = start + rate.clocks(u64::from(alarm));
                     let told = end / u64::from(DIVISOR);
-                    assert!(told == ticks || counts == 100 && told + 1 >= ticks, "{told} of {ticks} at {counts}/{clocks}");
+                    assert!(told == ticks || counts == 2000 && told + 1 >= ticks, "{told} of {ticks} at {counts}/{clocks}");
                     assert_eq!(rate.passed(alarm, stands(start), stands(end), DIVISOR), told);
                 }
             }
@@ -97,7 +112,7 @@ mod tests {
 
     #[test]
     fn ticks_are_counted_exactly_though_the_timers_run_apart() {
-        let rate = Rate::new(52_000, 1000).unwrap();
+        let rate = Rate::new(6_240_000, 120_000).unwrap();
         for start in (0..11_931).step_by(977) {
             for slept in (0..1_190_000u64).step_by(7919) {
                 let told = (start + slept) / u64::from(DIVISOR);
@@ -112,8 +127,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rough_measurement_gets_better_with_every_sleep_and_loses_no_tick() {
+        // The timer runs at 52 counts a clock; reading the two is off by up to
+        // 250 clocks, a fifth of a millisecond, as beside a busy host.
+        for off in [-250i64, -90, 0, 133, 250] {
+            let mut rate = Rate::new(((5966 + off) * 52) as u32, 5966).unwrap();
+            let (mut now, mut counted) = (4000u64, 0);
+            for nap in 0..40u64 {
+                let before = stands(now);
+                let alarm = rate.alarm(100, before, DIVISOR).unwrap();
+                let slept = u64::from(alarm) / 52 + nap * 311 % 9000;
+                // Each time off the other way.
+                let read = (slept as i64 + if nap % 2 == 0 { off } else { -off }) * 52;
+                let real = (now + slept) / u64::from(DIVISOR);
+                now += slept;
+                let ticks = rate.passed(read as u32, before, stands(now), DIVISOR);
+                rate.refine(read as u32, ticks, before, stands(now), DIVISOR);
+                counted += ticks;
+                assert_eq!(counted, real, "{off} {nap}");
+            }
+            assert!(rate.clocks > 90 * u64::from(DIVISOR), "{off}");
+        }
+    }
+
+    #[test]
     fn what_is_too_short_or_makes_no_sense_is_not_slept() {
-        let rate = Rate::new(52_000, 1000).unwrap();
+        let rate = Rate::new(6_240_000, 120_000).unwrap();
         assert_eq!(rate.alarm(2, 100, DIVISOR), None);
         assert_eq!(rate.alarm(50, 0, DIVISOR), None);
         assert_eq!(rate.alarm(50, DIVISOR + 1, DIVISOR), None);
@@ -122,7 +161,7 @@ mod tests {
             assert_eq!(Rate::new(counts, clocks), None);
         }
         // A fast timer that holds only a few ticks: as many as it holds.
-        let fast = Rate::new(4_000_000, 1000).unwrap();
+        let fast = Rate::new(480_000_000, 120_000).unwrap();
         let alarm = fast.alarm(100, DIVISOR, DIVISOR);
         assert!(alarm.is_none() || fast.clocks(u64::from(alarm.unwrap())) < 1_100_000);
     }

@@ -49,6 +49,12 @@ pub const SYS_MAKE_FOLDER: u64 = 79;
 /// FILE_INFO (80: path, length, 16-byte record): the size (u64), then
 /// `INFO_FOLDER` and `INFO_OWN` bits (u64).
 pub const SYS_FILE_INFO: u64 = 80;
+/// SYNC (88: ticks): waits at most that long until every change made before is
+/// on the disk, this program's saved files among them: 0; -EAGAIN if it takes
+/// longer, -EIO if the disk failed, -ENODEV if the files are only in memory
+/// (ADR-0482). CLOSE saves a file so that a reader finds the old or the new
+/// one whatever happens; only SYNC says that the new one stays.
+pub const SYS_SYNC: u64 = 88;
 pub const INFO_BYTES: usize = 16;
 /// It is a folder; its size is 0.
 pub const INFO_FOLDER: u64 = 1;
@@ -71,6 +77,8 @@ pub const MAX_READ: usize = CHUNK;
 
 pub const ENOENT: u64 = (-2i64) as u64;
 pub const EIO: u64 = (-5i64) as u64;
+pub const EAGAIN: u64 = (-11i64) as u64;
+pub const ENODEV: u64 = (-19i64) as u64;
 pub const EBADF: u64 = (-9i64) as u64;
 pub const ENOMEM: u64 = (-12i64) as u64;
 pub const EACCES: u64 = (-13i64) as u64;
@@ -84,6 +92,51 @@ pub const EFBIG: u64 = (-27i64) as u64;
 pub const ENOSPC: u64 = (-28i64) as u64;
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const ENOTEMPTY: u64 = (-39i64) as u64;
+
+/// The longest SYNC, as other calls that wait (10 s).
+pub const MAX_WAIT: u64 = 1000;
+
+/// The change each SYNC under way waits for. A process makes one call at a
+/// time, so `N` processes need as many.
+pub struct Syncs<const N: usize>([Option<(u64, u64)>; N]);
+
+impl<const N: usize> Syncs<N> {
+    pub const fn new() -> Self {
+        Self([None; N])
+    }
+
+    /// Answer `pid`'s call, made at tick `since`; it is `now`. `None` to be
+    /// asked again. `progress` is `None` without a disk.
+    pub fn call(&mut self, pid: u64, args: [u64; 3], (since, now): (u64, u64), progress: Option<Progress>) -> Option<u64> {
+        let [ticks, 0, 0] = args else { return Some(EINVAL) };
+        if ticks > MAX_WAIT {
+            return Some(EINVAL);
+        }
+        let Some(progress) = progress else { return Some(ENODEV) };
+        let mark = self.0.iter().flatten().find(|wait| wait.0 == pid).map_or(progress.given, |wait| wait.1);
+        let answer = match progress.stays(mark) {
+            Some(true) => 0,
+            Some(false) => EIO,
+            None if now.saturating_sub(since) >= ticks => EAGAIN,
+            None => {
+                if !self.0.iter().flatten().any(|wait| wait.0 == pid) {
+                    let Some(place) = self.0.iter_mut().find(|place| place.is_none()) else { return Some(ENOMEM) };
+                    *place = Some((pid, mark));
+                }
+                return None;
+            }
+        };
+        self.ended(pid);
+        Some(answer)
+    }
+
+    /// `pid` waits for nothing any more.
+    pub fn ended(&mut self, pid: u64) {
+        for place in self.0.iter_mut().filter(|place| place.is_some_and(|wait| wait.0 == pid)) {
+            *place = None;
+        }
+    }
+}
 
 /// A process's memory, reached by its own page tables.
 pub trait UserMemory {
@@ -114,6 +167,8 @@ pub enum Fail {
     BadPlace,
 }
 
+pub use wolfos_model::write_behind::Progress;
+
 #[path = "desktop_vfs.rs"]
 pub mod mount;
 
@@ -135,6 +190,15 @@ pub trait Store {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail>;
     /// The size of what is at `path`, and whether it is a folder.
     fn info(&mut self, path: &str) -> Result<(u64, bool), Fail>;
+    /// Whether `read_file` of `path` would not wait for the disk (ADR-0481).
+    /// If not, it is on its way: ask again as `who`.
+    fn ready(&mut self, _who: u64, _path: &str) -> bool {
+        true
+    }
+    /// Whether a file of `bytes` can be written without waiting.
+    fn room(&mut self, _who: u64, _bytes: usize) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -309,6 +373,25 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
 
     pub fn is_confined(&self, pid: u64) -> bool {
         pid != 0 && self.confined.contains(&pid)
+    }
+
+    /// Whether `call` would not wait for the disk now. If not, what it needs
+    /// is on its way, and the program goes on waiting (ADR-0481).
+    pub fn ready(&self, pid: u64, program: &str, number: u64, args: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> bool {
+        match number {
+            SYS_OPEN => {
+                let mut raw = [0u8; MAX_PATH];
+                let Ok(len) = Self::path_arg(memory, args[0], args[1], &mut raw) else { return true };
+                // One it may not read is refused, not fetched.
+                let may = |path: &&str| !self.is_confined(pid) || own_folder(path, program);
+                inside(&raw[..len]).filter(may).is_none_or(|path| store.ready(pid, path))
+            }
+            SYS_CLOSE => match self.find(pid, args[0]).and_then(|slot| self.open[slot]) {
+                Some(open) if open.writer => store.room(pid, open.offset),
+                _ => true,
+            },
+            _ => true,
+        }
     }
 
     /// What the last call changed on the volume, once.
@@ -809,6 +892,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sync_is_the_c_sdks_number_and_no_other_calls() {
+        assert_eq!(SYS_SYNC, c_sdk_number("SYS_SYNC") as u64);
+        assert!(![SYS_REMOVE, SYS_RENAME, SYS_MAKE_FOLDER, SYS_FILE_INFO].contains(&SYS_SYNC));
+    }
+
     /// A program's memory: one page at 0x40_0000; only its second half is
     /// writable.
     struct Page([u8; 4096]);
@@ -923,7 +1012,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sync_waits_for_what_was_saved_before_it_and_no_more() {
+        let mut syncs = Syncs::<2>::new();
+        let at = |given, kept, failed| Some(Progress { given, kept, failed });
+        // Nothing waits, no disk, nonsense.
+        assert_eq!(syncs.call(1, [0; 3], (5, 5), at(4, 4, false)), Some(0));
+        assert_eq!(syncs.call(1, [9, 0, 0], (5, 5), None), Some(ENODEV));
+        for args in [[MAX_WAIT + 1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            assert_eq!(syncs.call(1, args, (5, 5), at(4, 4, false)), Some(EINVAL));
+        }
+        // Later changes are not waited for.
+        assert_eq!(syncs.call(1, [9, 0, 0], (5, 5), at(6, 4, false)), None);
+        assert_eq!(syncs.call(2, [9, 0, 0], (6, 6), at(8, 4, false)), None);
+        assert_eq!(syncs.call(3, [9, 0, 0], (6, 6), at(8, 4, false)), Some(ENOMEM));
+        assert_eq!(syncs.call(1, [9, 0, 0], (5, 7), at(9, 6, false)), Some(0));
+        // Its time passes, or the disk fails; what was kept before stays.
+        assert_eq!(syncs.call(2, [9, 0, 0], (6, 14), at(9, 7, false)), None);
+        assert_eq!(syncs.call(2, [9, 0, 0], (6, 15), at(9, 7, false)), Some(EAGAIN));
+        assert_eq!(syncs.call(2, [0; 3], (6, 6), at(9, 7, true)), Some(EIO));
+        assert_eq!(syncs.call(1, [9, 0, 0], (6, 6), at(9, 7, false)), None);
+        assert_eq!(syncs.call(1, [9, 0, 0], (6, 7), at(9, 9, true)), Some(0));
+        // One that ended leaves its place.
+        assert_eq!(syncs.call(1, [9, 0, 0], (6, 6), at(9, 7, false)), None);
+        syncs.ended(1);
+        assert_eq!(syncs.0, [None; 2]);
+    }
+
     type Small = AppFiles<4, 2, 6>;
+
+    /// Files still on their way from a disk, and what was asked for.
+    struct Late(Files, Vec<String>);
+
+    impl Store for Late {
+        fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail> { self.0.read_file(path, out) }
+        fn make_folder(&mut self, path: &str) -> Result<(), Fail> { self.0.make_folder(path) }
+        fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Fail> { self.0.write_file(path, data) }
+        fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), Fail> { self.0.list(path, each) }
+        fn remove(&mut self, path: &str) -> Result<(), Fail> { self.0.remove(path) }
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> { self.0.rename(from, to) }
+        fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> { self.0.info(path) }
+        fn ready(&mut self, who: u64, path: &str) -> bool {
+            self.1.push(format!("{who} reads {path}"));
+            false
+        }
+        fn room(&mut self, who: u64, bytes: usize) -> bool {
+            self.1.push(format!("{who} writes {bytes}"));
+            false
+        }
+    }
+
+    #[test]
+    fn only_opening_a_file_and_saving_one_wait_for_the_disk() {
+        let (mut files, mut late) = (Small::new(), Late(Files::seeded(), Vec::new()));
+        let path = |page: &mut Page, path: &str| {
+            page.0[..path.len()].copy_from_slice(path.as_bytes());
+            [BASE, path.len() as u64, 0]
+        };
+        let mut page = page_with("");
+        let mut ready = |files: &Small, number, args, page: &mut Page| files.ready(7, "note", number, args, page, &mut late);
+        let args = path(&mut page, "/hello.txt");
+        assert!(!ready(&files, SYS_OPEN, args, &mut page));
+        // Nonsense is refused at once, and so is what a confined one may not read.
+        assert!(ready(&files, SYS_OPEN, [BASE, 0, 0], &mut page) && ready(&files, SYS_OPEN, [0, 5, 0], &mut page));
+        files.confine(7).unwrap();
+        let args = path(&mut page, "/hello.txt");
+        assert!(ready(&files, SYS_OPEN, args, &mut page));
+        let args = path(&mut page, "data/note/a.txt");
+        assert!(!ready(&files, SYS_OPEN, args, &mut page));
+        let args = path(&mut page, "b.txt");
+        let fd = files.call(7, "note", SYS_CREATE, args, &mut page, &mut Files::default(), &mut [0; 64]);
+        assert_eq!(files.call(7, "note", SYS_WRITE, [fd, BASE, 5], &mut page, &mut Files::default(), &mut [0; 64]), 5);
+        for number in [SYS_READ, SYS_WRITE, SYS_LIST, SYS_REMOVE, SYS_SEEK] {
+            assert!(ready(&files, number, [fd, BASE, 5], &mut page));
+        }
+        assert!(ready(&files, SYS_CLOSE, [fd + 1, 0, 0], &mut page));
+        assert!(!ready(&files, SYS_CLOSE, [fd, 0, 0], &mut page));
+        assert_eq!(late.1, ["7 reads hello.txt", "7 reads data/note/a.txt", "7 writes 5"]);
+    }
 
     fn page_with(path: &str) -> Page {
         let mut page = Page([0; 4096]);

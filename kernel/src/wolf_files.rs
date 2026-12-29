@@ -16,7 +16,8 @@ use crate::wolffs;
 pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
 pub use wolffs::Error;
-use wolffs::{Entry, IoError, NAME_BYTES};
+use wolffs::{Entry, IoError, NAME_BYTES, Progress};
+pub use wolffs::{Step, Verified};
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::file_kinds::{KIND, kind, shown_by};
@@ -166,6 +167,22 @@ impl Disk for Store<'_> {
             Store::System(disk, data) => disk.read(inside(data, lba)?, block),
         }
     }
+    fn progress(&self) -> Progress {
+        match self {
+            Store::Ram(_) => Progress::default(),
+            Store::Disk(disk) | Store::System(disk, _) => disk.progress(),
+        }
+    }
+    fn ready(&mut self, who: u64, room: usize, spans: &wolffs::Spans<'_>) -> bool {
+        match self {
+            Store::Ram(_) => true,
+            Store::Disk(disk) => disk.ready(who, room, spans),
+            Store::System(disk, data) => {
+                let first = data.first;
+                disk.ready(who, room, &|each| spans(&mut |lba, count| each(first + lba, count)))
+            }
+        }
+    }
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
         match self {
             Store::Ram(ram) => ram.write(lba, block),
@@ -275,6 +292,8 @@ const PAGE_DOWN: u16 = 0x4e;
 const DOWN: u16 = 0x51;
 const ENTER: u16 = 0x28;
 const KEYPAD_ENTER: u16 = 0x58;
+/// Shift and the like: keys that do nothing by themselves.
+const FIRST_MODIFIER: u16 = 0xe0;
 const BACKSPACE: u16 = 0x2a;
 const ESCAPE: u16 = 0x29;
 const DELETE: u16 = 0x4c;
@@ -318,6 +337,10 @@ impl Prompt {
         }
     }
 }
+
+/// Who asks for a file with `Files::ready`: a program by its pid, and these.
+pub const BY_FILES: u64 = u64::MAX;
+pub const BY_SHELL: u64 = u64::MAX - 1;
 
 /// A path held between WolfFS calls.
 #[derive(Clone, Copy)]
@@ -418,6 +441,8 @@ pub enum Note {
     /// I was pressed on the selected entry.
     Properties,
     Refused(Error),
+    /// The file a key is about is on its way from the disk.
+    Reading,
 }
 
 pub struct Files<'a> {
@@ -457,6 +482,79 @@ pub struct Files<'a> {
     by_size: bool,
     /// The file WolfEditor should open.
     edit: Option<Held>,
+    /// The key that waits for the disk, and the file it is about.
+    waits: Option<(u16, Held)>,
+    /// The change `settled` waits for.
+    mark: Option<u64>,
+    /// The check under way, or done and not told yet.
+    check: Option<Checking>,
+}
+
+/// A check of the volume, some blocks at a time (ADR-0483).
+struct Checking {
+    /// The person asked for it. Otherwise it began by itself.
+    asked: bool,
+    /// `check` said what the files are like: whoever asks again wants a new one.
+    told: bool,
+    /// The volume was not closed, and how it is has not been told.
+    unclosed: bool,
+    files: wolffs::Check,
+    /// The files are done.
+    read: bool,
+    failed: Option<Error>,
+    kernels: Kernels,
+    done: bool,
+}
+
+impl Checking {
+    fn new(unclosed: bool) -> Self {
+        let kernels = Kernels { state: None, at: None, found: [None; 2], failed: None };
+        Self { asked: false, told: false, unclosed, files: wolffs::Check::new(), read: false, failed: None, kernels, done: false }
+    }
+}
+
+/// The kernels on an installed disk, against their digests.
+struct Kernels {
+    state: Option<system_disk::State>,
+    at: Option<(Slot, system_disk::Intact)>,
+    found: [Option<(Slot, bool)>; 2],
+    failed: Option<system_disk::Error>,
+}
+
+impl Kernels {
+    fn step(&mut self, disk: &mut Store<'_>) -> Step {
+        let Store::System(disk, _) = disk else { return Step::Done };
+        self.go_on(*disk).unwrap_or_else(|why| {
+            self.failed = Some(why);
+            Step::Done
+        })
+    }
+
+    fn go_on(&mut self, disk: &mut dyn Disk) -> Result<Step, system_disk::Error> {
+        let Some(state) = &self.state else {
+            self.state = Some(system_disk::state(&mut Whole(disk))?);
+            return Ok(Step::Went);
+        };
+        let Some((slot, check)) = &mut self.at else {
+            let next = match self.found {
+                [None, _] => state.active,
+                [_, None] if state.previous => state.active.other(),
+                _ => return Ok(Step::Done),
+            };
+            self.at = Some((next, system_disk::Intact::new(state, next)));
+            return Ok(Step::Went);
+        };
+        const MOST: u32 = wolffs::CHECK_BLOCKS as u32;
+        let (first, count) = check.next(state, MOST);
+        if !disk.ready(wolffs::BY_CHECK, 0, &|each| each(first, count.into())) {
+            return Ok(Step::Waits);
+        }
+        if let Some(whole) = check.step(&mut Whole(disk), state, MOST)? {
+            self.found[usize::from(self.found[0].is_some())] = Some((*slot, whole));
+            self.at = None;
+        }
+        Ok(Step::Went)
+    }
 }
 
 impl<'a> Files<'a> {
@@ -500,6 +598,9 @@ impl<'a> Files<'a> {
             search: None,
             by_size: false,
             edit: None,
+            waits: None,
+            mark: None,
+            check: None,
         }
     }
 
@@ -579,6 +680,10 @@ impl<'a> Files<'a> {
         match Volume::mount_into(&mut self.next, &mut store, &mut self.scratch) {
             Ok(()) => {
                 self.switch(store);
+                // A new one has nothing to read.
+                if self.volume.as_ref().is_some_and(|volume| !volume.closed() && volume.generation() > 1) {
+                    self.check = Some(Checking::new(true));
+                }
                 Ok(())
             }
             Err(error) => match store {
@@ -655,12 +760,6 @@ impl<'a> Files<'a> {
         Some(system_disk::state(&mut Whole(*disk)))
     }
 
-    /// Whether the kernel in `slot` of that disk is whole.
-    pub fn kernel_intact(&mut self, state: &system_disk::State, slot: Slot) -> Result<bool, system_disk::Error> {
-        let Store::System(disk, _) = &mut self.disk else { return Err(system_disk::Error::NotInstalled) };
-        system_disk::intact(&mut Whole(*disk), state, slot)
-    }
-
     /// Put the kernel that runs now on the installed disk, to start from
     /// there next time. It must have come from somewhere else.
     pub fn update_system(&mut self) -> Result<system_disk::State, SystemError> {
@@ -720,6 +819,7 @@ impl<'a> Files<'a> {
     /// Use `store`, whose volume is mounted as `next`.
     fn switch(&mut self, store: Store<'a>) {
         self.disk = store;
+        self.check = None;
         core::mem::swap(&mut self.volume, &mut self.next);
         self.next = None;
         self.error = None;
@@ -811,6 +911,32 @@ impl<'a> Files<'a> {
         volume.read(&mut self.disk, &mut self.scratch, path, out)
     }
 
+    /// Whether reading `path`, or with `copies` copying it, would not wait for
+    /// the disk (ADR-0481). If not, it is on its way: ask again as `who`.
+    pub fn ready(&mut self, who: u64, path: &str, copies: bool) -> bool {
+        if self.archive_path(path) {
+            return true;
+        }
+        self.volume.as_ref().is_none_or(|volume| volume.ready(&mut self.disk, who, path, copies))
+    }
+
+    /// `ready`, for what starting the program at `path` reads beside it: the
+    /// registry that says which package it is from.
+    pub fn package_ready(&mut self, who: u64, path: &str) -> bool {
+        #[cfg(wolfos_desktop)]
+        if path.ends_with(".elf") || path.ends_with(".wpkg") {
+            return self.ready(who, crate::wolfpkg::REGISTRY, false);
+        }
+        let _ = (who, path);
+        true
+    }
+
+    /// Whether a file of `bytes` can be written without waiting for the disk.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn room(&mut self, who: u64, bytes: usize) -> bool {
+        self.volume.as_ref().is_none_or(|volume| self.disk.ready(who, volume.room(bytes as u64), &|_| {}))
+    }
+
     /// Write a whole file for WolfEditor, in one WolfFS transaction.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         if self.archive_path(path) { return Err(Error::ReadOnly); }
@@ -832,19 +958,139 @@ impl<'a> Files<'a> {
         volume.copy(&mut self.disk, &mut self.scratch, from, to)
     }
 
+    /// How far the changes made so far have come (ADR-0482). A RAM disk has
+    /// nothing under way, and keeps nothing either: see `on_disk`.
+    pub fn progress(&self) -> Progress {
+        self.disk.progress()
+    }
+
+    /// Whether every change made before this was first asked is on the disk,
+    /// or never will be. `settle` then tells which.
+    pub fn settled(&mut self) -> bool {
+        let progress = self.progress();
+        let mark = *self.mark.get_or_insert(progress.given);
+        let settled = progress.stays(mark).is_some();
+        if settled {
+            self.mark = None;
+        }
+        settled
+    }
+
+    /// Let go of the disk, once everything is on it. There are no files until
+    /// the next start. Refused on the RAM disk, which can't be taken out.
+    pub fn eject(&mut self) -> Result<(), Error> {
+        if !self.on_disk() || self.volume.is_none() {
+            return Err(Error::NotFormatted);
+        }
+        self.close();
+        self.settle()?;
+        (self.check, self.volume, self.error) = (None, None, Some(Error::Ejected));
+        self.home();
+        Ok(())
+    }
+
     /// Wait until every change is on the disk.
     pub fn settle(&mut self) -> Result<(), Error> {
         self.disk.settle().map_err(|_| Error::Io)
     }
 
-    /// Read every file against its checksum (ADR-0207), giving `bad` the
-    /// path of each that fails, and why. Nothing is written.
+    /// Whether a check of every file against its checksum (ADR-0207), and of
+    /// the kernels beside them, is done. If not it is begun, once every change
+    /// is on the disk, and `step_check` goes on with it (ADR-0483). `check`
+    /// and `check_kernels` then tell.
+    pub fn checked(&mut self) -> bool {
+        if self.check.as_ref().is_some_and(|check| check.asked && !check.told) {
+            return self.check.as_ref().is_some_and(|check| check.done);
+        }
+        if !self.settled() {
+            return false;
+        }
+        // The disk's own copy is read. What it failed with is told by `settle`.
+        let _ = self.settle();
+        self.check = Some(Checking { asked: true, ..Checking::new(self.check_unclosed()) });
+        // Memory has nothing to wait for.
+        while !self.on_disk() && self.step_check() == Step::Went {}
+        !self.on_disk()
+    }
+
+    /// Whether the volume was not closed, and the check that asks for is not
+    /// done yet.
+    fn check_unclosed(&self) -> bool {
+        self.check.as_ref().is_some_and(|check| check.unclosed && !check.done)
+    }
+
+    /// Go on with the check under way, if any, without waiting for the disk.
+    pub fn step_check(&mut self) -> Step {
+        let Some(check) = self.check.as_mut().filter(|check| !check.done) else { return Step::Done };
+        let step = match &self.volume {
+            Some(volume) if !check.read => match volume.check(&mut self.disk, &mut self.scratch, &mut check.files) {
+                Ok(Step::Done) => {
+                    check.read = true;
+                    Step::Went
+                }
+                Ok(step) => step,
+                Err(why) => {
+                    (check.failed, check.read) = (Some(why), true);
+                    Step::Went
+                }
+            },
+            _ if check.asked => check.kernels.step(&mut self.disk),
+            _ => Step::Done,
+        };
+        check.done = step == Step::Done;
+        step
+    }
+
+    /// How the check of the files went that began because the volume was not
+    /// closed, once.
+    pub fn take_report(&mut self) -> Option<Result<wolffs::Verified, Error>> {
+        let check = self.check.as_mut().filter(|check| check.unclosed && (check.read || check.done))?;
+        check.unclosed = false;
+        let report = check.failed.map_or(Ok(check.files.verified), Err);
+        if !check.asked {
+            self.check = None;
+        }
+        Some(report)
+    }
+
+    /// What the check that `checked` waited for found: gives `bad` the path of
+    /// the first damaged files, and why.
     pub fn check(&mut self, bad: &mut dyn FnMut(&str, Error)) -> Result<wolffs::Verified, Error> {
+        while !self.checked() {
+            self.step_check();
+        }
         let volume = self.volume.as_ref().ok_or(Error::NotFormatted)?;
-        volume.verify(&mut self.disk, &mut self.scratch, |entry, why| {
+        let check = self.check.as_mut().ok_or(Error::NotFormatted)?;
+        check.told = true;
+        if let Some(why) = check.failed {
+            return Err(why);
+        }
+        for (entry, why) in check.files.bad.iter().flatten() {
             let mut path = [0u8; PATH_BYTES];
-            bad(volume.path(entry, &mut path).unwrap_or(entry.name()), why);
-        })
+            bad(volume.path(entry, &mut path).unwrap_or(entry.name()), *why);
+        }
+        Ok(check.files.verified)
+    }
+
+    /// What it found of the kernels on an installed disk. Ends it.
+    pub fn check_kernels(&mut self, each: &mut dyn FnMut(Slot, bool)) -> Result<(), SystemError> {
+        let Some(check) = self.check.take() else { return Ok(()) };
+        for (slot, whole) in check.kernels.found.into_iter().flatten() {
+            each(slot, whole);
+        }
+        check.kernels.failed.map_or(Ok(()), |why| Err(SystemError::Disk(why)))
+    }
+
+    /// Say on the disk that nothing was cut short, as the session ends
+    /// (ADR-0483): not before a volume that was not closed has been read.
+    pub fn close(&mut self) {
+        if !self.on_disk() || self.progress().failed || self.check_unclosed() {
+            return;
+        }
+        if let Some(volume) = &mut self.volume {
+            // Without the mark the next start reads the files, no more.
+            let _ = volume.close(&mut self.disk, &mut self.scratch);
+        }
     }
 
     /// The entry at `path`; the root has none.
@@ -1266,6 +1512,47 @@ impl<'a> Files<'a> {
         if let Some(prompt) = self.prompt {
             return self.prompt_input(prompt, usage, typed);
         }
+        // Another key is instead of the one that waits.
+        let gave_up = usage < FIRST_MODIFIER && self.waits.take().is_some();
+        if gave_up {
+            self.note = Note::None;
+        }
+        if let Some(about) = self.reads(usage) && !self.ready(BY_FILES, about.as_str(), usage == KEY_V) {
+            self.waits = Some((usage, about));
+            self.note = Note::Reading;
+            return Event::Changed;
+        }
+        match self.press(usage) {
+            Event::None if gave_up => Event::Changed,
+            event => event,
+        }
+    }
+
+    /// The file `usage` would read.
+    fn reads(&self, usage: u16) -> Option<Held> {
+        match usage {
+            KEY_V if self.viewing.is_none() && self.copying => self.cut,
+            ENTER | KEYPAD_ENTER if self.viewing.is_none() => {
+                self.selected_entry().filter(|entry| !entry.is_dir() && shown_by(entry.name()).is_none())?;
+                self.selected_path()
+            }
+            KEY_E => self.selected_entry().filter(|entry| !entry.is_dir()).and_then(|_| self.selected_path()),
+            _ => None,
+        }
+    }
+
+    /// What came of the key that waited for the disk, once it need not.
+    pub fn go_on(&mut self) -> Option<Event> {
+        let (usage, about) = self.waits?;
+        if !self.ready(BY_FILES, about.as_str(), usage == KEY_V) {
+            return None;
+        }
+        (self.waits, self.note) = (None, Note::None);
+        // The folder may have changed under it.
+        Some(if self.reads(usage).is_some_and(|now| now.as_str() == about.as_str()) { self.press(usage) } else { Event::Changed })
+    }
+
+    fn press(&mut self, usage: u16) -> Event {
         let count = self.listing().len;
         // Any other key than a second Delete takes back the question.
         if usage != DELETE && self.confirm.take().is_some() {
@@ -1458,7 +1745,13 @@ impl<'a> Files<'a> {
             if self.capacity_kib() >= 100_000 {
                 (unit, name) = (1 << 20, b" MiB free, ");
             }
-            let place: &[u8] = if self.on_disk() { b"Disk" } else { b"RAM" };
+            let progress = self.progress();
+            let place: &[u8] = match self.on_disk() {
+                false => b"RAM",
+                true if progress.failed => b"Disk FAILED",
+                true if progress.waits() => b"Disk, saving",
+                true => b"Disk",
+            };
             let (free, all) = (free * BLOCK as u64 / unit, self.capacity_kib() * 1024 / unit);
             let digits = |n: u64| n.checked_ilog10().unwrap_or(0) as usize + 1;
             let long = digits(generation) + digits(files as u64) + digits(free) + digits(all) + place.len() + name.len() + b" WolfFS gen ,  files,  of ".len();
@@ -1481,7 +1774,11 @@ impl<'a> Files<'a> {
             } else {
                 // A narrow window: how many, and what is left, as it fits.
                 let name = name.strip_suffix(b", ").unwrap_or(name);
-                if digits(files as u64) + digits(free) + name.len() + b"  files, ".len() <= cols {
+                if (progress.failed || progress.waits()) && place.len() + digits(free) + name.len() + b"  ".len() <= cols {
+                    // That matters more than how many.
+                    w.put(place)?;
+                    w.put(b", ")?;
+                } else if digits(files as u64) + digits(free) + name.len() + b"  files, ".len() <= cols {
                     w.number(files as u64)?;
                     w.put(b" files, ")?;
                 }
@@ -1605,6 +1902,13 @@ impl<'a> Files<'a> {
             }
             return w.put(b"\x1b[m");
         }
+        // Done as WolfFS sees it; the disk may be behind (ADR-0482).
+        let progress = self.progress();
+        let kept: &[u8] = match (progress.failed, progress.waits()) {
+            (true, _) => b" But the disk failed: it may be lost.",
+            (_, true) => b" The disk is still writing it.",
+            _ => b"",
+        };
         let (lead, held, tail): (&[u8], Option<Held>, &[u8]) = match self.note {
             Note::None => match &self.search {
                 // The search stays on the last row while it filters.
@@ -1619,17 +1923,18 @@ impl<'a> Files<'a> {
             },
             Note::Properties => return Some(()),
             Note::Copied => (b" Copied ", self.cut, b": open a folder, press V."),
-            Note::Pasted => (b" Copied.", None, b""),
-            Note::Created => (b" Created.", None, b""),
-            Note::Renamed => (b" Renamed.", None, b""),
+            Note::Pasted => (b" Copied.", None, kept),
+            Note::Reading => (b" Reading ", self.waits.map(|waits| waits.1), b" from the disk..."),
+            Note::Created => (b" Created.", None, kept),
+            Note::Renamed => (b" Renamed.", None, kept),
             Note::Refused(Error::BadName) => (b" Not done: names are 1 to 32 characters, no '/'.", None, b""),
             Note::Refused(Error::IsADirectory) => (b" Not done: folders can't be copied yet.", None, b""),
             Note::Refused(Error::BufferTooSmall) => (b" Not done: file exceeds the operation buffer.", None, b""),
             Note::Refused(Error::ReadOnly) => (b" Not done: the mount is read-only.", None, b""),
             Note::ConfirmDelete => (b" Delete ", self.confirm, b"? Press Delete again."),
-            Note::Deleted => (b" Deleted.", None, b""),
+            Note::Deleted => (b" Deleted.", None, kept),
             Note::Cut => (b" Cut ", self.cut, b": open a folder, press V."),
-            Note::Moved => (b" Moved.", None, b""),
+            Note::Moved => (b" Moved.", None, kept),
             Note::Refused(Error::NotEmpty) => (b" Not done: the folder is not empty.", None, b""),
             Note::Refused(Error::IntoItself) => (b" Not done: a folder can't move into itself.", None, b""),
             Note::Refused(Error::AlreadyExists) => (b" Not done: that name is taken there.", None, b""),
@@ -1713,6 +2018,7 @@ pub const fn error_name(error: Error) -> &'static [u8] {
         Error::Io => b"io",
         Error::Geometry => b"geometry",
         Error::NotFormatted => b"not_formatted",
+        Error::Ejected => b"ejected",
         Error::Corrupt => b"corrupt",
         Error::NotFound => b"not_found",
         Error::BufferTooSmall => b"too_large",
@@ -2550,6 +2856,11 @@ mod tests {
         assert_eq!(files.remove("notes"), Err(Error::NotEmpty));
     }
 
+    thread_local! {
+        /// How often a `Platter` has to be asked for blocks before they are there.
+        static LATE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
     /// A persistent disk in memory that counts flushes.
     struct Platter {
         ram: RamDisk<'static>,
@@ -2573,6 +2884,141 @@ mod tests {
             self.flushes += 1;
             Ok(())
         }
+        fn ready(&mut self, _: u64, _: usize, spans: &wolffs::Spans<'_>) -> bool {
+            let mut asked = 0;
+            spans(&mut |_, count| asked += count);
+            let late = asked > 0 && LATE.get() > 0;
+            LATE.set(LATE.get() - usize::from(late));
+            !late
+        }
+    }
+
+    #[test]
+    fn a_volume_that_was_cut_off_is_read_and_one_that_was_closed_is_not() {
+        let disk = platter(4096);
+        let raw: *mut Platter = disk;
+        // SAFETY: every `Files` is gone before the next uses the disk.
+        let again = || unsafe { &mut *raw };
+        let mut files = started();
+        assert!(files.format_disk(disk).is_ok());
+        files.write_file("a.txt", &[7; 100_000]).unwrap();
+        files.write_file("b.txt", b"b").unwrap();
+        let first = files.entry("a.txt").unwrap().first;
+        drop(files);
+        // Cut off: read by itself, in steps that do not wait for the disk.
+        let mut files = started();
+        assert!(files.use_disk(again()).is_ok());
+        assert_eq!(files.take_report(), None);
+        LATE.set(3);
+        let (mut waits, mut steps) = (0, 0);
+        while files.take_report().inspect(|report| {
+            assert_eq!(*report, Ok(wolffs::Verified { files: 2, bytes: 100_001, bad: 0 }));
+        }).is_none() {
+            waits += usize::from(files.step_check() == Step::Waits);
+            steps += 1;
+            // Left before it is done, the next start reads it again.
+            if steps == 1 {
+                files.close();
+                assert!(!files.volume.as_ref().unwrap().closed());
+            }
+        }
+        assert_eq!(waits, 3);
+        assert!(steps > 5 && files.take_report().is_none() && files.step_check() == Step::Done);
+        // Closed: nothing to read. A change, and it is not closed any more.
+        files.close();
+        drop(files);
+        let mut files = started();
+        assert!(files.use_disk(again()).is_ok());
+        assert_eq!((files.step_check(), files.take_report()), (Step::Done, None));
+        files.write_file("c.txt", b"c").unwrap();
+        drop(files);
+        // Damaged meanwhile. The person asks while it is read: both are told.
+        again().ram.bytes[(first as usize + 150) * BLOCK] ^= 1;
+        let mut files = started();
+        assert!(files.use_disk(again()).is_ok());
+        files.step_check();
+        assert!(!files.checked());
+        while !files.checked() {
+            files.step_check();
+        }
+        let found = wolffs::Verified { files: 3, bytes: 100_002, bad: 1 };
+        assert_eq!(files.take_report(), Some(Ok(found)));
+        let mut bad = Vec::new();
+        assert_eq!(files.check(&mut |path, why| bad.push((path.to_owned(), why))), Ok(found));
+        assert_eq!(bad, [("a.txt".to_owned(), Error::Corrupt)]);
+        files.check_kernels(&mut |_, _| panic!("none is installed")).unwrap();
+        assert_eq!(files.step_check(), Step::Done);
+    }
+
+    #[test]
+    fn a_disk_let_go_of_is_not_used_until_the_next_start() {
+        let mut files = started();
+        assert_eq!(files.eject(), Err(Error::NotFormatted));
+        assert!(files.format_disk(platter(4096)).is_ok());
+        files.write_file("a.txt", b"abc").unwrap();
+        assert!(files.settled());
+        assert_eq!(files.eject(), Ok(()));
+        assert!(files.write_file("a.txt", b"x").is_err() && !files.exists("a.txt"));
+        assert_eq!(files.eject(), Err(Error::NotFormatted));
+        let shown = text(&files);
+        assert!(shown.contains("ejected"), "{shown}");
+    }
+
+    #[test]
+    fn a_key_whose_file_is_still_on_the_disk_waits_and_others_go_on() {
+        let disk = platter(4096);
+        let late = |times| LATE.set(times);
+        let mut files = started();
+        assert!(files.format_disk(disk).is_ok());
+        files.write_file("a.txt", b"abc").unwrap();
+        files.write_file("b.txt", b"b").unwrap();
+        let shown = |files: &Files| {
+            let mut out = Vec::new();
+            files.text_to(60, 16, &mut |bytes| {
+                out.extend_from_slice(bytes);
+                Some(())
+            });
+            String::from_utf8(out).unwrap()
+        };
+        assert!(files.go_on().is_none());
+        // Enter: asked once by the key and once in vain after it.
+        late(2);
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        assert!(shown(&files).contains("Reading a.txt from the disk..."));
+        assert_eq!(files.key(ENTER, false, b""), Event::None);
+        assert_eq!(files.key(FIRST_MODIFIER, true, b""), Event::None);
+        assert!(files.go_on().is_none());
+        assert_eq!(files.go_on(), Some(Event::Opened(3)));
+        assert!(files.go_on().is_none() && !shown(&files).contains("Reading"));
+        files.key(ESCAPE, true, b"");
+        // Another key takes its place, one that does nothing too.
+        for (key, event) in [(DOWN, Event::Changed), (0x3a, Event::Changed), (UP, Event::Changed)] {
+            late(9);
+            assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+            assert_eq!(files.key(key, true, b""), event);
+            late(0);
+            assert!(files.go_on().is_none() && !shown(&files).contains("Reading"));
+        }
+        // A file gone meanwhile is not opened.
+        late(1);
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
+        files.remove("a.txt").unwrap();
+        assert_eq!(files.go_on(), Some(Event::Changed));
+        assert!(files.viewing.is_none());
+        // A copy and the editor wait too.
+        files.make_folder("c").unwrap();
+        files.select(|e| e.name() == "b.txt");
+        late(1);
+        assert_eq!(files.key(KEY_E, true, b""), Event::Changed);
+        assert_eq!(files.go_on(), Some(Event::Edit));
+        files.key(KEY_C, true, b"");
+        files.select(|e| e.name() == "c");
+        files.key(ENTER, true, b"");
+        late(1);
+        assert_eq!(files.key(KEY_V, true, b""), Event::Changed);
+        assert!(!files.exists("c/b.txt"));
+        assert_eq!(files.go_on(), Some(Event::Committed));
+        assert!(files.exists("c/b.txt"));
     }
 
     fn platter(blocks: usize) -> &'static mut Platter {
@@ -2684,7 +3130,10 @@ mod tests {
         let state = files.update_system().unwrap();
         assert_eq!((state.active, state.previous), (Slot::B, true));
         assert_eq!(files.system(), Some(Ok(state)));
-        assert_eq!(files.kernel_intact(&state, Slot::A), Ok(true));
+        let mut kernels = Vec::new();
+        assert!(files.check(&mut |_, _| ()).is_ok());
+        files.check_kernels(&mut |slot, whole| kernels.push((slot, whole))).unwrap();
+        assert_eq!(kernels, [(Slot::B, true), (Slot::A, true)]);
         assert_eq!(files.rollback_system().unwrap().active, Slot::A);
         assert_eq!(files.read_file("keep.txt", &mut out), Ok(4));
         files.write_file("keep.txt", b"kept on").unwrap();

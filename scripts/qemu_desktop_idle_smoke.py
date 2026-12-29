@@ -33,8 +33,9 @@ def check_clock(text: str, quiet: float) -> str | None:
         return f"it slept past {past} ticks in {naps} sleeps; {quiet} s with nothing to do have {quiet * 100:.0f}"
     if ms < quiet * 1000 / 2:
         return f"the HPET counted {ms} ms in {quiet} s"
-    # A tick on either side, and what QEMU's timers make of a busy host.
-    if abs(ticks * 10 - ms) > 30 + ms / 100:
+    # A tick on either side, and what a busy host makes of QEMU's timers: some
+    # ticks come late there, but one lost or won in every sleep is too much.
+    if abs(ticks * 10 - ms) > 30 + ms / 200:
         return f"{ticks} ticks of 10 ms in {ms} ms"
     return None
 

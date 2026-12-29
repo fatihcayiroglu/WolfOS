@@ -61,7 +61,8 @@ pub const FILE_READ: u32 = 1;
 const SIGNED_BYTES: usize = 104;
 
 const APPS: &str = "apps";
-const REGISTRY: &str = "apps/packages.reg";
+/// Says which package each installed program is from.
+pub const REGISTRY: &str = "apps/packages.reg";
 const STAGED_REGISTRY: &str = "apps/packages.new";
 
 /// Keys whose packages count as from a verified publisher. Empty until a

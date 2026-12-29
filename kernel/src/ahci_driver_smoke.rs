@@ -83,7 +83,16 @@ const IDENTIFY: usize = 2;
 const DATA_A: usize = 3;
 const DATA_B: usize = 4;
 const DATA_C: usize = 5;
+#[cfg(not(ahci_desktop))]
 pub(crate) const FRAMES: usize = 6;
+/// The desktop has several commands under way: three more pages for reads and
+/// three for writes, no page for both.
+#[cfg(ahci_desktop)]
+const MORE_IN: usize = 6;
+#[cfg(ahci_desktop)]
+const MORE_OUT: usize = 9;
+#[cfg(ahci_desktop)]
+pub(crate) const FRAMES: usize = 12;
 
 #[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 fn fail(reason: &str) -> bool {
@@ -163,7 +172,7 @@ impl Frames {
 pub(crate) struct Port<'a> {
     port: usize,
     /// Command slots with a table: the driver proof uses every one.
-    #[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
+    #[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
     slots: u32,
     frames: &'a Frames,
     commands: u32,
@@ -186,6 +195,8 @@ impl Port<'_> {
     /// `count` sectors, its data at `buffer` (`bytes` long, 0 for none).
     fn prepare(&self, slot: u32, command: u8, lba: u64, count: u16, buffer: u64, bytes: u32) -> Result<(), &'static str> {
         let write = command == layout::ATA_WRITE_DMA_EXT;
+        #[cfg(ahci_desktop)]
+        let write = write || command == layout::ATA_WRITE_DMA_FUA_EXT;
         let table_offset = slot as usize * TABLE_STRIDE;
         let table = self.frames.dma[TABLES] + table_offset as u64;
         let tables = self.frames.page(TABLES);
@@ -318,7 +329,7 @@ fn receive(port: usize, frames: &Frames, wide: bool) -> Result<(), &'static str>
     let fis = layout::dma_address(frames.dma[LIST] + layout::LIST_BYTES as u64, layout::RECEIVED_FIS_BYTES as u64, wide)
         .map_err(|_| "fis_address")?;
     layout::dma_address(frames.dma[TABLES], 128, wide).map_err(|_| "table_address")?;
-    for role in [IDENTIFY, DATA_A, DATA_B, DATA_C] {
+    for role in IDENTIFY..FRAMES {
         layout::dma_address(frames.dma[role], 2, wide).map_err(|_| "buffer_address")?;
     }
     let at = |register| layout::port_register(port, register);
@@ -406,7 +417,7 @@ fn run<T>(frames: &Frames, body: impl FnOnce(&mut Port, &Identity) -> Result<T, 
     }
     let mut p = Port {
         port,
-        #[cfg(any(feature = "ahci-driver-smoke", all(ahci_translated, not(ahci_desktop))))]
+        #[cfg(any(feature = "ahci-driver-smoke", ahci_translated))]
         slots,
         frames,
         commands: 0,
@@ -719,6 +730,15 @@ pub(crate) mod translated {
         access[DATA_A] = (false, true);
         access[DATA_B] = (false, true);
         access[DATA_C] = (true, true);
+        #[cfg(ahci_desktop)]
+        {
+            let mut more = 0;
+            while more < wolfos_model::write_behind::LANES - 1 {
+                access[super::MORE_IN + more] = (false, true);
+                access[super::MORE_OUT + more] = (true, false);
+                more += 1;
+            }
+        }
         access
     };
     /// The frame a good read lands in after the bypass probe, and the read
@@ -822,11 +842,12 @@ pub(crate) mod translated {
     /// (ADR-0434).
     #[cfg(ahci_desktop)]
     mod desktop {
-        use super::super::{Refusal, SECTOR};
+        use super::super::{SECTOR};
         use super::{DATA_A, DATA_C, FRAMES, Found, Frames, Io, Port, layout, read32, recover, run};
         #[cfg(not(protected_desktop))]
         use crate::desktop_disk;
-        use crate::desktop_disk::{BLOCK, Drive, Failure};
+        use super::super::{Identity, IDENTIFY, fence, Ordering, receive, wait, write32};
+        use crate::desktop_disk::{BLOCK, Command, Drive, Failure, LANES};
         use crate::patience::Patience;
         use crate::serial;
 
@@ -839,65 +860,145 @@ pub(crate) mod translated {
 
         struct Sata<'p, 'f> {
             port: &'p mut Port<'f>,
-            sectors: u64,
-            /// How long the command in slot 0 has been under way.
-            under_way: Option<Patience>,
+            identity: Identity,
+            /// How long the command in each slot has been under way.
+            under_way: [Option<Patience>; SLOTS],
+            /// Commands that went when another failed.
+            cancelled: u32,
+            /// One command at a time until it is known which one fails.
+            alone: bool,
         }
 
-        impl Sata<'_, '_> {
-            /// An error the disk reported is over once the port runs
-            /// again. After one that took too long the port is stopped, and
-            /// stays so.
-            fn settle(&mut self, outcome: Result<(), Refusal>) -> Result<(), Failure> {
-                let Err(refusal) = outcome else { return Ok(()) };
-                let (status, error) = layout::task_file(refusal.tfd);
-                serial::write_fmt(format_args!(
-                    "WOLFOS_AHCI_COMMAND_REFUSED is={:#010x} status={status:#04x} error={error:#04x}\n", refusal.is
-                ));
-                if refusal.is & layout::IS_TFES == 0 || status & layout::STS_ERR == 0 {
-                    return Err(Failure::Broken("command_not_completed"));
-                }
-                recover(self.port).map_err(Failure::Broken)?;
-                Err(Failure::Refused)
+        /// Reads have the first slots, writes the next, the flush the last.
+        const SLOTS: usize = 2 * LANES + 1;
+        const _: () = assert!(super::super::MORE_OUT - super::super::MORE_IN == LANES - 1 && SLOTS <= super::super::MAX_SLOTS as usize);
+
+        const fn command(slot: usize) -> Command {
+            match slot {
+                0..LANES => Command::Read(slot),
+                slot if slot < 2 * LANES => Command::Write(slot - LANES),
+                _ => Command::Flush,
             }
         }
 
+        /// The page a lane reads into, and the one it writes from.
+        const fn page_in(lane: usize) -> usize {
+            if lane == 0 { DATA_A } else { super::super::MORE_IN + lane - 1 }
+        }
+        const fn page_out(lane: usize) -> usize {
+            if lane == 0 { DATA_C } else { super::super::MORE_OUT + lane - 1 }
+        }
+
         impl Sata<'_, '_> {
-            fn start(&mut self, command: u8, lba: u64, bytes: usize) -> Result<(), Failure> {
-                let buffer = if bytes == 0 { 0 } else { self.port.frames.dma[DATA_C] };
-                self.port.prepare(0, command, lba, (bytes / BLOCK) as u16, buffer, bytes as u32).map_err(Failure::Broken)?;
-                self.port.start_issue(1);
-                self.under_way = Some(Patience::new(super::super::WAIT_SPINS / 64));
+            fn start(&mut self, slot: usize, command: u8, lba: u64, role: usize, bytes: usize) -> Result<(), Failure> {
+                let buffer = if bytes == 0 { 0 } else { self.port.frames.dma[role] };
+                self.port.prepare(slot as u32, command, lba, (bytes / BLOCK) as u16, buffer, bytes as u32).map_err(Failure::Broken)?;
+                self.port.start_issue(1 << slot);
+                self.under_way[slot] = Some(Patience::new(super::super::WAIT_SPINS / 64));
                 Ok(())
+            }
+
+            fn mask(&self) -> u32 {
+                self.under_way.iter().enumerate().fold(0, |mask, (slot, command)| mask | u32::from(command.is_some()) << slot)
+            }
+
+            /// A slot whose command has ended, and how.
+            fn look(&mut self) -> Result<Option<(usize, Result<(), Failure>)>, &'static str> {
+                if self.cancelled != 0 {
+                    let slot = self.cancelled.trailing_zeros() as usize;
+                    self.cancelled &= self.cancelled - 1;
+                    return Ok(Some((slot, Err(Failure::Cancelled))));
+                }
+                let mask = self.mask();
+                // The error last: if there is none, what was no longer issued
+                // ended well. If there is one nothing is known of any.
+                let issued = read32(self.port.register(layout::PX_CI));
+                let status = read32(self.port.register(layout::PX_IS));
+                fence(Ordering::SeqCst);
+                let done = mask & !issued;
+                if done != 0 && status & layout::IS_FATAL == 0 {
+                    // Completion interrupts are off; clear what the commands set.
+                    write32(self.port.register(layout::PX_IS), status);
+                    let slot = done.trailing_zeros() as usize;
+                    self.under_way[slot] = None;
+                    return Ok(Some((slot, Ok(()))));
+                }
+                if status & layout::IS_FATAL == 0 {
+                    let mut patient = true;
+                    for command in self.under_way.iter_mut().flatten() {
+                        patient &= command.still();
+                    }
+                    return if patient { Ok(None) } else { Err("command_not_completed") };
+                }
+                // The disk drops all it had. Which one failed is known only
+                // if it was alone.
+                let tfd = read32(self.port.register(layout::PX_TFD));
+                let (state, error) = layout::task_file(tfd);
+                serial::write_fmt(format_args!(
+                    "WOLFOS_AHCI_COMMAND_REFUSED is={status:#010x} status={state:#04x} error={error:#04x}\n"
+                ));
+                self.alone = !mask.is_power_of_two();
+                if self.alone && status & layout::IS_TFES != 0 {
+                    // None of the others may come late to a page used again.
+                    self.restart()?;
+                    self.cancelled = mask;
+                    return self.look();
+                }
+                if status & layout::IS_TFES == 0 || state & layout::STS_ERR == 0 {
+                    return Err("command_not_completed");
+                }
+                recover(self.port)?;
+                self.under_way = [const { None }; SLOTS];
+                Ok(Some((mask.trailing_zeros() as usize, Err(Failure::Refused))))
             }
         }
 
         impl Drive for Sata<'_, '_> {
             fn blocks(&self) -> u64 {
-                self.sectors
+                self.identity.sectors
             }
-            fn read(&mut self, lba: u64, blocks: &mut [u8]) -> Result<(), Failure> {
-                let outcome = self.port.one(0, layout::ATA_READ_DMA_EXT, lba, (blocks.len() / BLOCK) as u16, Some((DATA_A, 0)));
-                self.settle(outcome)?;
-                blocks.copy_from_slice(&self.port.frames.page(DATA_A)[..blocks.len()]);
-                Ok(())
+            fn lanes(&self) -> usize {
+                if self.alone { 0 } else { LANES }
             }
-            fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
-                self.port.frames.page(DATA_C)[..blocks.len()].copy_from_slice(blocks);
-                self.start(layout::ATA_WRITE_DMA_EXT, lba, blocks.len())
+            fn start_read(&mut self, lane: usize, lba: u64, count: usize) -> Result<(), Failure> {
+                self.start(lane, layout::ATA_READ_DMA_EXT, lba, page_in(lane), count * BLOCK)
+            }
+            fn take(&mut self, lane: usize, blocks: &mut [u8]) {
+                blocks.copy_from_slice(&self.port.frames.page(page_in(lane))[..blocks.len()]);
+            }
+            fn start_write(&mut self, lane: usize, lba: u64, blocks: &[u8], through: bool) -> Result<(), Failure> {
+                self.port.frames.page(page_out(lane))[..blocks.len()].copy_from_slice(blocks);
+                let command = if through { layout::ATA_WRITE_DMA_FUA_EXT } else { layout::ATA_WRITE_DMA_EXT };
+                self.start(LANES + lane, command, lba, page_out(lane), blocks.len())
+            }
+            fn writes_through(&self) -> bool {
+                self.identity.writes_through
             }
             fn start_flush(&mut self) -> Result<(), Failure> {
-                self.start(layout::ATA_FLUSH_CACHE_EXT, 0, 0)
+                self.start(2 * LANES, layout::ATA_FLUSH_CACHE_EXT, 0, 0, 0)
             }
-            fn finished(&mut self) -> Option<Result<(), Failure>> {
-                let patience = self.under_way.as_mut()?;
-                let done = match self.port.look(1) {
-                    None if patience.still() => return None,
-                    done => done == Some(true),
-                };
-                self.under_way = None;
-                let outcome = self.port.end(1, done);
-                Some(self.settle(outcome))
+            fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
+                match self.look() {
+                    Ok(ended) => ended.map(|(slot, outcome)| (command(slot), outcome)),
+                    // Which one it says it of makes no difference.
+                    Err(why) => Some((Command::Flush, Err(Failure::Broken(why)))),
+                }
+            }
+            /// An HBA reset, which drops every command, and the port brought
+            /// up again. It must have the same disk.
+            fn restart(&mut self) -> Result<(), &'static str> {
+                (self.under_way, self.cancelled) = ([const { None }; SLOTS], 0);
+                super::super::reset_hba()?;
+                wait(self.port.register(layout::PX_SSTS), layout::link_up).map_err(|_| "link_down_after_reset")?;
+                receive(self.port.port, self.port.frames, layout::capabilities(read32(layout::REG_CAP)).wide)?;
+                self.port.start()?;
+                self.port.require(0, layout::ATA_IDENTIFY, 0, 0, Some((IDENTIFY, 0)), "identify_after_reset_failed")?;
+                let again = layout::identify(&self.port.frames.page(IDENTIFY)[..SECTOR]).map_err(|_| "identify_after_reset_unusable")?;
+                if (again.serial, again.sectors) != (self.identity.serial, self.identity.sectors) {
+                    return Err("other_disk_after_reset");
+                }
+                serial::write_line("WOLFOS_DISK_RESTARTED bus=ahci");
+                Ok(())
             }
             #[cfg(protected_desktop)]
             fn waiting(&mut self) {
@@ -929,7 +1030,10 @@ pub(crate) mod translated {
         ) -> Result<Evidence, &'static str> {
             *controller_was_enabled = read32(layout::REG_GHC) & layout::GHC_AE != 0;
             let (found, (), commands) = run(frames, |port, identity| {
-                desktop(&mut Sata { port, sectors: identity.sectors, under_way: None })?;
+                if (port.slots as usize) < SLOTS {
+                    return Err("too_few_command_slots");
+                }
+                desktop(&mut Sata { port, identity: *identity, under_way: [const { None }; SLOTS], cancelled: 0, alone: false })?;
                 let mut io = Io { port };
                 if io.read(frames.dma[DATA_C])? != 0 {
                     return Err("reference_read_failed");

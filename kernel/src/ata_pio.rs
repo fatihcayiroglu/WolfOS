@@ -5,8 +5,9 @@
 //! AHCI and NVMe move data only by DMA. A PCI IDE controller whose primary
 //! channel is in compatibility mode (class 01:01, programming interface
 //! bit 0 clear) still answers port I/O at 0x1F0-0x1F7 and 0x3F6: this
-//! driver reads and writes one 512-byte sector at a time through the data
-//! port, polling the status register with interrupts off (nIEN), and
+//! driver moves up to eight 512-byte sectors a command through the data
+//! port, looking at the status register with interrupts off (nIEN) and never
+//! waiting for it once the disk is found (ADR-0480), and
 //! never touches the controller's bus-master (DMA) registers or its PCI
 //! command register. QEMU's `piix3-ide` is such a controller; so are older
 //! PCs and current ones with legacy IDE enabled in the firmware.
@@ -46,6 +47,7 @@ const DF: u8 = 1 << 5;
 const DRQ: u8 = 1 << 3;
 const ERR: u8 = 1 << 0;
 const NIEN: u8 = 1 << 1;
+const SRST: u8 = 1 << 2;
 const LBA: u8 = 1 << 6;
 /// Bits 7 and 5 of the device register, set by convention (obsolete).
 const DEVICE_OBSOLETE: u8 = 0xa0;
@@ -58,6 +60,8 @@ const CMD_FLUSH: u8 = 0xe7;
 const ID_LBA_CAPACITY: usize = 60;
 
 pub const SECTOR: usize = 512;
+/// The most sectors a command moves.
+pub const MOST: usize = 8;
 /// The most sectors LBA28 addresses.
 pub const LBA28_SECTORS: u64 = 1 << 28;
 /// How long a wait goes on. A disk may take seconds to flush what it cached,
@@ -79,7 +83,7 @@ pub enum AtaError {
     Timeout,
     /// The device set ERR or DF.
     Device { status: u8, error: u8 },
-    /// An LBA past the disk or LBA28, or a buffer not one sector.
+    /// An LBA past the disk or LBA28, or not 1 to `MOST` whole sectors.
     Range,
 }
 
@@ -91,8 +95,21 @@ pub struct Ata<P: Ports> {
     sectors: u64,
     /// A wait ran out: the disk is not waited for again until it is ready.
     lost: bool,
-    /// The wait for the command under way to end (ADR-0471).
-    under_way: Option<Wait>,
+    under_way: Option<UnderWay>,
+    /// What the command moves.
+    buffer: [u8; MOST * SECTOR],
+}
+
+/// The command under way (ADR-0471, ADR-0480).
+struct UnderWay {
+    command: u8,
+    lba: u64,
+    count: usize,
+    /// Sectors moved so far.
+    moved: usize,
+    /// The disk has it; before that it was still busy.
+    given: bool,
+    wait: Wait,
 }
 
 impl<P: Ports> Ata<P> {
@@ -125,23 +142,12 @@ impl<P: Ports> Ata<P> {
             *word = ports.inw(base + REG_DATA);
         }
         let sectors = identify_sectors(&id)?;
-        Ok(Self { ports, base, control, sectors, lost: false, under_way: None })
+        Ok(Self { ports, base, control, sectors, lost: false, under_way: None, buffer: [0; MOST * SECTOR] })
     }
 
     /// Sectors this driver may use: the disk's, at most LBA28's.
     pub fn sectors(&self) -> u64 {
         self.sectors.min(LBA28_SECTORS)
-    }
-
-    /// Wait until the disk takes a command.
-    fn ready(&mut self) -> Result<(), AtaError> {
-        if self.lost {
-            if self.ports.inb(self.base + REG_STATUS) & (BUSY | DRQ) != 0 {
-                return Err(AtaError::Timeout);
-            }
-            self.lost = false;
-        }
-        wait_not_busy(&mut self.ports, self.base).map(|_| ())
     }
 
     /// Note whether the disk stopped answering.
@@ -150,57 +156,106 @@ impl<P: Ports> Ata<P> {
         result
     }
 
-    fn select(&mut self, lba: u64, command: u8) -> Result<(), AtaError> {
-        if lba >= self.sectors() {
+    fn start(&mut self, command: u8, lba: u64, count: usize) -> Result<(), AtaError> {
+        if command != CMD_FLUSH && !(1..=MOST).contains(&count) || lba.saturating_add(count as u64) > self.sectors() {
             return Err(AtaError::Range);
         }
-        self.ready()?;
-        self.ports.outb(self.base + REG_DEVICE, DEVICE_OBSOLETE | LBA | ((lba >> 24) as u8 & 0x0f));
-        settle(&mut self.ports, self.control);
-        self.ports.outb(self.base + REG_NSECT, 1);
-        self.ports.outb(self.base + REG_LBAL, lba as u8);
-        self.ports.outb(self.base + REG_LBAM, (lba >> 8) as u8);
-        self.ports.outb(self.base + REG_LBAH, (lba >> 16) as u8);
-        self.ports.outb(self.base + REG_CMD, command);
+        if self.lost {
+            if self.ports.inb(self.base + REG_STATUS) & (BUSY | DRQ) != 0 {
+                return Err(AtaError::Timeout);
+            }
+            self.lost = false;
+        }
+        let wait = Wait::new(&mut self.ports);
+        self.under_way = Some(UnderWay { command, lba, count, moved: 0, given: false, wait });
         Ok(())
     }
 
-    pub fn read_sector(&mut self, lba: u64, out: &mut [u8]) -> Result<(), AtaError> {
-        if out.len() != SECTOR {
-            return Err(AtaError::Range);
-        }
-        let result = self.read(lba, out);
-        self.done(result)
+    /// Read `count` sectors; `finished` says how it ended.
+    pub fn start_read(&mut self, lba: u64, count: usize) -> Result<(), AtaError> {
+        self.start(CMD_PIO_READ, lba, count)
     }
 
-    fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<(), AtaError> {
-        self.select(lba, CMD_PIO_READ)?;
-        wait_data(&mut self.ports, self.base)?;
-        for pair in out.chunks_exact_mut(2) {
-            pair.copy_from_slice(&self.ports.inw(self.base + REG_DATA).to_le_bytes());
-        }
-        finished(&mut self.ports, self.base)
+    /// What the last read brought.
+    pub fn take(&self, out: &mut [u8]) {
+        let len = out.len().min(self.buffer.len());
+        out[..len].copy_from_slice(&self.buffer[..len]);
     }
 
-    /// Give the disk a sector to write; `finished` says how it ended.
+    /// Write whole sectors; `finished` says how it ended.
     pub fn start_write(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
-        if data.len() != SECTOR {
+        if data.len() > self.buffer.len() || !data.len().is_multiple_of(SECTOR) {
             return Err(AtaError::Range);
         }
-        let result = self.write(lba, data);
-        self.done(result)
+        self.start(CMD_PIO_WRITE, lba, data.len() / SECTOR)?;
+        self.buffer[..data.len()].copy_from_slice(data);
+        Ok(())
     }
 
-    /// How the command under way ended, or `None` while the disk is busy.
+    /// FLUSH CACHE: it has ended once every completed write is on the medium.
+    pub fn start_flush(&mut self) -> Result<(), AtaError> {
+        self.start(CMD_FLUSH, 0, 0)
+    }
+
+    /// See to the command under way: hand over what the disk is ready for,
+    /// and say how it ended, or `None` while it has not. Never waits.
     pub fn finished(&mut self) -> Option<Result<(), AtaError>> {
-        let wait = self.under_way.as_mut()?;
-        let status = self.ports.inb(self.base + REG_STATUS);
-        if status & BUSY != 0 && wait.goes_on(&mut self.ports) {
-            return None;
-        }
+        let result = self.look()?;
         self.under_way = None;
-        let result = if status & BUSY != 0 { Err(AtaError::Timeout) } else { outcome(&mut self.ports, self.base, status) };
         Some(self.done(result))
+    }
+
+    fn look(&mut self) -> Option<Result<(), AtaError>> {
+        let under_way = self.under_way.as_mut()?;
+        let ports = &mut self.ports;
+        loop {
+            let status = ports.inb(self.base + REG_STATUS);
+            let moves = under_way.moved < under_way.count;
+            if status & BUSY != 0 || under_way.given && moves && status & (DRQ | ERR | DF) == 0 {
+                return (!under_way.wait.goes_on(ports)).then_some(Err(AtaError::Timeout));
+            }
+            if !under_way.given {
+                // What an earlier command left in the status is no concern of this one.
+                under_way.given = true;
+                give(ports, self.base, self.control, under_way);
+                continue;
+            }
+            if status & (ERR | DF) != 0 {
+                return Some(Err(AtaError::Device { status, error: ports.inb(self.base + REG_ERR) }));
+            }
+            if !moves {
+                return Some(Ok(()));
+            }
+            let sector = &mut self.buffer[under_way.moved * SECTOR..][..SECTOR];
+            for pair in sector.chunks_exact_mut(2) {
+                if under_way.command == CMD_PIO_READ {
+                    pair.copy_from_slice(&ports.inw(self.base + REG_DATA).to_le_bytes());
+                } else {
+                    ports.outw(self.base + REG_DATA, u16::from_le_bytes([pair[0], pair[1]]));
+                }
+            }
+            under_way.moved += 1;
+            settle(ports, self.control);
+        }
+    }
+
+    /// Reset the channel after a wait ran out (ATA software reset). What the
+    /// disk was doing is dropped; the next command waits until it is ready.
+    pub fn restart(&mut self) {
+        (self.under_way, self.lost) = (None, false);
+        self.ports.outb(self.control, NIEN | SRST);
+        // At least 5 microseconds.
+        for _ in 0..16 {
+            settle(&mut self.ports, self.control);
+        }
+        self.ports.outb(self.control, NIEN);
+        // 2 ms before the status means anything; a clock that stands still
+        // ends this by the count.
+        let mut wait = Wait::new(&mut self.ports);
+        while self.ports.ms().saturating_sub(wait.start) < 20 && wait.reads < 20_000 {
+            settle(&mut self.ports, self.control);
+            wait.reads += 1;
+        }
     }
 
     #[cfg(test)]
@@ -213,25 +268,20 @@ impl<P: Ports> Ata<P> {
     }
 
     #[cfg(test)]
-    pub fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
-        self.start_write(lba, data)?;
-        self.wait()
-    }
-
-    fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
-        self.select(lba, CMD_PIO_WRITE)?;
-        wait_data(&mut self.ports, self.base)?;
-        for pair in data.chunks_exact(2) {
-            self.ports.outw(self.base + REG_DATA, u16::from_le_bytes([pair[0], pair[1]]));
+    pub fn read_sector(&mut self, lba: u64, out: &mut [u8]) -> Result<(), AtaError> {
+        if out.len() != SECTOR {
+            return Err(AtaError::Range);
         }
-        self.under_way = Some(Wait::new(&mut self.ports));
+        self.start_read(lba, 1)?;
+        self.wait()?;
+        self.take(out);
         Ok(())
     }
 
-    /// FLUSH CACHE: it has ended once every completed write is on the medium.
-    pub fn start_flush(&mut self) -> Result<(), AtaError> {
-        let result = self.flush_cache();
-        self.done(result)
+    #[cfg(test)]
+    pub fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
+        self.start_write(lba, data)?;
+        self.wait()
     }
 
     #[cfg(test)]
@@ -239,17 +289,22 @@ impl<P: Ports> Ata<P> {
         self.start_flush()?;
         self.wait()
     }
+}
 
-    fn flush_cache(&mut self) -> Result<(), AtaError> {
-        self.ready()?;
-        self.ports.outb(self.base + REG_DEVICE, DEVICE_OBSOLETE | LBA);
-        settle(&mut self.ports, self.control);
-        self.ports.outb(self.base + REG_CMD, CMD_FLUSH);
-        // The status register answers for the new command after 400 ns.
-        settle(&mut self.ports, self.control);
-        self.under_way = Some(Wait::new(&mut self.ports));
-        Ok(())
+/// Put a command into the registers of a disk that is not busy.
+fn give<P: Ports>(ports: &mut P, base: u16, control: u16, command: &UnderWay) {
+    let lba = command.lba;
+    ports.outb(base + REG_DEVICE, DEVICE_OBSOLETE | LBA | ((lba >> 24) as u8 & 0x0f));
+    settle(ports, control);
+    if command.count > 0 {
+        ports.outb(base + REG_NSECT, command.count as u8);
+        ports.outb(base + REG_LBAL, lba as u8);
+        ports.outb(base + REG_LBAM, (lba >> 8) as u8);
+        ports.outb(base + REG_LBAH, (lba >> 16) as u8);
     }
+    ports.outb(base + REG_CMD, command.command);
+    // The status register answers for the new command after 400 ns.
+    settle(ports, control);
 }
 
 /// About 400 ns for the device to answer a selection: four reads of the
@@ -312,19 +367,6 @@ fn wait_data<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
             return Err(AtaError::Timeout);
         }
     }
-}
-
-fn finished<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
-    let status = wait_not_busy(ports, base)?;
-    outcome(ports, base, status)
-}
-
-/// What `status` says of a command that has ended.
-fn outcome<P: Ports>(ports: &mut P, base: u16, status: u8) -> Result<(), AtaError> {
-    if status & (ERR | DF) != 0 {
-        return Err(AtaError::Device { status, error: ports.inb(base + REG_ERR) });
-    }
-    Ok(())
 }
 
 /// The LBA28 capacity from IDENTIFY DEVICE data. Word 0 bit 15 clear says
@@ -390,6 +432,7 @@ mod tests {
         buffer: Vec<u16>,
         at: usize,
         writing: Option<u64>,
+        left: u8,
         flushes: usize,
         present: bool,
         atapi: bool,
@@ -406,6 +449,7 @@ mod tests {
                 buffer: Vec::new(),
                 at: 0,
                 writing: None,
+                left: 0,
                 flushes: 0,
                 present: true,
                 atapi: false,
@@ -417,7 +461,12 @@ mod tests {
             u64::from(self.regs[3]) | u64::from(self.regs[4]) << 8 | u64::from(self.regs[5]) << 16
                 | u64::from(self.regs[6] & 0x0f) << 24
         }
+        fn sector(&mut self, lba: u64) {
+            self.buffer = self.disk[lba as usize].chunks(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+            (self.at, self.status) = (0, 0x58);
+        }
         fn command(&mut self, command: u8) {
+            self.left = self.regs[2];
             match command {
                 CMD_ID_ATA if self.atapi => {
                     self.regs[4] = 0x14;
@@ -438,10 +487,8 @@ mod tests {
                     self.regs[1] = 0x10;
                 }
                 CMD_PIO_READ => {
-                    let sector = self.disk[self.lba() as usize];
-                    self.buffer = sector.chunks(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-                    self.at = 0;
-                    self.status = 0x58;
+                    self.writing = None;
+                    self.sector(self.lba());
                 }
                 CMD_PIO_WRITE => {
                     self.buffer.clear();
@@ -486,6 +533,10 @@ mod tests {
             self.at += 1;
             if self.at == self.buffer.len() {
                 self.status = 0x50;
+                self.left = self.left.saturating_sub(1);
+                if self.left > 0 && self.buffer.len() == 256 {
+                    self.sector(self.lba() + u64::from(self.regs[2] - self.left));
+                }
             }
             word
         }
@@ -498,7 +549,9 @@ mod tests {
                 for (i, word) in self.buffer.iter().enumerate() {
                     self.disk[lba][2 * i..2 * i + 2].copy_from_slice(&word.to_le_bytes());
                 }
-                self.status = 0x50;
+                self.buffer.clear();
+                self.left -= 1;
+                if self.left > 0 { self.writing = Some(lba as u64 + 1) } else { self.status = 0x50 }
             }
         }
         fn ms(&mut self) -> u64 {
@@ -544,6 +597,40 @@ mod tests {
         assert_eq!(model.disk[65_536][0], 0);
         assert_eq!(model.disk[1][1], 0);
         assert_eq!(model.disk[69_999][2], (2u64 ^ 69_999) as u8);
+    }
+
+    #[test]
+    fn eight_sectors_go_in_one_command() {
+        let mut model = Model::new(100);
+        let mut ata = Ata::probe(&mut model, PRIMARY, PRIMARY_CONTROL).unwrap();
+        let data: Vec<u8> = (0..MOST * SECTOR).map(|i| (i / 3) as u8).collect();
+        ata.start_write(92, &data).unwrap();
+        ata.wait().unwrap();
+        ata.start_read(92, MOST).unwrap();
+        ata.wait().unwrap();
+        let mut back = vec![0; MOST * SECTOR];
+        ata.take(&mut back);
+        assert_eq!(back, data);
+        for (lba, count) in [(93, MOST), (0, 0), (0, MOST + 1), (u64::MAX, 1)] {
+            assert_eq!(ata.start_read(lba, count), Err(AtaError::Range), "{lba} {count}");
+        }
+        assert_eq!(ata.start_write(0, &data[..700]), Err(AtaError::Range));
+        drop(ata);
+        assert_eq!(model.disk[99][..], data[7 * SECTOR..]);
+    }
+
+    #[test]
+    fn a_reset_makes_the_disk_answer_again_and_is_not_waited_for() {
+        let mut ports = Slow { now: 5, step: 1, reads: 0, busy_ms: u64::MAX, until: 0 };
+        let mut ata = slow(&mut ports);
+        assert_eq!(ata.flush(), Err(AtaError::Timeout));
+        ata.restart();
+        // Still busy with the reset: the command waits, not its caller.
+        ata.ports.until = ata.ports.now + 500;
+        ata.ports.busy_ms = 10;
+        assert_eq!(ata.start_flush(), Ok(()));
+        assert_eq!(ata.finished(), None);
+        assert_eq!(ata.wait(), Ok(()));
     }
 
     #[test]
@@ -609,7 +696,7 @@ mod tests {
     }
 
     fn slow(ports: &mut Slow) -> Ata<&mut Slow> {
-        Ata { ports, base: PRIMARY, control: PRIMARY_CONTROL, sectors: 8, lost: false, under_way: None }
+        Ata { ports, base: PRIMARY, control: PRIMARY_CONTROL, sectors: 8, lost: false, under_way: None, buffer: [0; MOST * SECTOR] }
     }
 
     #[test]

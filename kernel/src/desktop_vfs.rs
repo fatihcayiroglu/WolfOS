@@ -171,6 +171,14 @@ impl Store for MountedStore<'_> {
         self.primary.rename(from, to)
     }
 
+    fn ready(&mut self, who: u64, path: &str) -> bool {
+        self.system(path) || self.primary.ready(who, path)
+    }
+
+    fn room(&mut self, who: u64, bytes: usize) -> bool {
+        self.primary.room(who, bytes)
+    }
+
     fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> {
         if !self.system(path) { return self.primary.info(path); }
         match self.boot.bytes(path) {

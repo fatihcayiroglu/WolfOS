@@ -59,6 +59,21 @@ fn measure() -> Result<Rate, ()> {
     Rate::new(counts, clocks).ok_or(())
 }
 
+/// Where the PIT and the local APIC's timer stand at one moment: read again if
+/// something, such as a virtual machine's host, came between.
+fn both() -> (u16, u32) {
+    let mut best = (0, 0, u32::MAX);
+    for _ in 0..4 {
+        let first = boot_timer::left();
+        let count = legacy_pit::count();
+        let last = boot_timer::left();
+        if first.saturating_sub(last) < best.2 {
+            best = (count, last + first.saturating_sub(last) / 2, first.saturating_sub(last));
+        }
+    }
+    (best.0, best.1)
+}
+
 /// Sleep until an interrupt, at the latest shortly after tick `until`. True if
 /// it slept past ticks; else nothing happened. Interrupts are off before and
 /// on after.
@@ -84,16 +99,22 @@ pub fn nap(until: u64) -> bool {
     let before = legacy_pit::count();
     // A tick that waits already, or came just now, is taken first.
     let alarm = if waits || before > first { None } else { rate.alarm(until.saturating_sub(now), before, DIVISOR) };
-    let Some(alarm) = alarm.and_then(|counts| boot_timer::start(counts, true).map(|()| counts)) else {
+    if alarm.and_then(|counts| boot_timer::start(counts, true)).is_none() {
         outb(MASTER_DATA, mask);
         return false;
-    };
+    }
+    let (start, began) = both();
     crate::cpu_speed::sleep();
     x86_64::instructions::interrupts::disable();
-    let counts = alarm - boot_timer::left();
+    let (after, ended) = both();
     boot_timer::stop();
-    let after = legacy_pit::count();
-    let mut passed = rate.passed(counts, before, after, DIVISOR);
+    let counts = began.saturating_sub(ended);
+    let mut passed = rate.passed(counts, start, after, DIVISOR);
+    rate.refine(counts, passed, start, after, DIVISOR);
+    if start > before {
+        // One ended while the alarm was set.
+        passed += 1;
+    }
     // One waits at the controller, and is counted when it is taken.
     outb(MASTER_DATA, mask);
     if passed > 0 && legacy_pit::count() > after {

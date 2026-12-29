@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Compare how two kernels use a disk (ADR-0483); not a gate.
+
+    measure_desktop_disk.py NAME=NORMAL_ISO...
+
+Each ISO runs the same work on a fresh IDE disk image under QEMU:
+
+- throughput: `disktest 4096 60` without a limit, and the processor time QEMU
+  took for it;
+- how long the desktop is not there: a program not in memory is started from a
+  disk held to eight reads a second, and at once a key opens an application.
+  The time until the desktop says so, at 640x480 and at 8K, less the same with
+  nothing to read;
+- what the kernel takes of the machine's memory.
+
+One row for each. The numbers compare kernels on one host under QEMU's
+software processor, and say nothing about physical machines.
+"""
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+
+from qemu_desktop_slow_disk_smoke import KEYS, enter
+from qemu_desktop_screens_smoke import READY, Guest
+
+DISK_BYTES = 16 << 20
+
+
+def cpu(guest):
+    fields = Path(f"/proc/{guest.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def opened(guest, key="3"):
+    """Seconds until the desktop has gone to another application."""
+    mark, start = guest.mark(), time.monotonic()
+    guest.qmp.run("send-key", keys=[{"type": "qcode", "data": code} for code in ("meta_l", key)])
+    guest.wait("WOLFOS_DESKTOP_FOCUS window=", mark, 60)
+    return time.monotonic() - start
+
+
+def run(iso, work, image, steps):
+    folder = Path(tempfile.mkdtemp(dir=work))
+    more = ["-device", "piix3-ide,id=ide", "-drive", f"if=none,id=disk0,file={image},format=raw",
+            "-device", "ide-hd,drive=disk0,bus=ide.0"]
+    guest = Guest(iso, ["VGA,id=one,vgamem_mb=256"], folder, more=more)
+    try:
+        guest.wait(READY, seconds=180)
+        return steps(guest)
+    finally:
+        guest.close()
+
+
+def measure(iso):
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        image = work / "disk.img"
+        image.write_bytes(bytes(DISK_BYTES))
+        found = {}
+
+        def quick(guest):
+            enter(guest, "disk format", "disk_format")
+            enter(guest, "install hello")
+            before, start = cpu(guest), time.monotonic()
+            mark = guest.mark()
+            enter(guest, "run disktest 4096 60", "run")
+            guest.wait(r"WOLFOS_APP_EXIT name=disktest pid=\d+ exit=0", mark, 120)
+            found["disktest s"], found["cpu s"] = time.monotonic() - start, cpu(guest) - before
+            start = guest.mark()
+            enter(guest, "halt")
+            guest.wait("WOLFOS_DESKTOP_HALT", start, 60)
+
+        run(iso, work, image, quick)
+
+        def slow(size):
+            def steps(guest):
+                mark = guest.mark()
+                guest.type(f"resolution {size}")
+                guest.wait(f"WOLFOS_DESKTOP_SCREEN screen=1 size={size}", mark)
+                guest.press("ret")
+                guest.wait("WOLFOS_DESKTOP_SETTINGS_SAVED ", mark)
+                time.sleep(4)
+                enter(guest, "cd apps")
+                idle = []
+                for key in "3131":
+                    idle.append(opened(guest, key))
+                    time.sleep(1)
+                guest.qmp.run("block_set_io_throttle", device="disk0", bps=0, bps_rd=0, bps_wr=0, iops=0, iops_rd=8, iops_wr=0)
+                for c in "run hello.elf":
+                    guest.press({".": "slash"}.get(c, KEYS.get(c, c)))
+                mark = guest.mark()
+                guest.press("ret")
+                away = opened(guest) - min(idle)
+                guest.wait("WOLFOS_APP_EXIT name=hello", mark, 60)
+                return away
+            return steps
+
+        for size in ("640x480", "7680x4320"):
+            found[f"away s {size}"] = run(iso, work, image, slow(size))
+        return found
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    for argument in sys.argv[1:]:
+        name, iso = argument.split("=", 1)
+        print(name, " ".join(f"{key}={value:.2f}" for key, value in measure(Path(iso)).items()), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

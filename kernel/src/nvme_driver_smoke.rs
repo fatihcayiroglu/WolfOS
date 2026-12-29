@@ -114,7 +114,16 @@ pub(crate) const DATA_B: usize = 6;
     feature = "nvme-wolffs-smoke", feature = "nvme-update-smoke",
 ))]
 pub(crate) const DATA_C: usize = 7;
+#[cfg(not(nvme_desktop))]
 pub(crate) const FRAMES: usize = 8;
+/// The desktop has several commands under way: three more pages for reads and
+/// three for writes, no page for both.
+#[cfg(nvme_desktop)]
+pub(crate) const MORE_IN: usize = 8;
+#[cfg(nvme_desktop)]
+pub(crate) const MORE_OUT: usize = 11;
+#[cfg(nvme_desktop)]
+pub(crate) const FRAMES: usize = 14;
 
 #[cfg(any(
     test,

@@ -74,6 +74,9 @@ pub const SIG_ATAPI: u32 = 0xeb14_0101;
 pub const ATA_IDENTIFY: u8 = 0xec;
 pub const ATA_READ_DMA_EXT: u8 = 0x25;
 pub const ATA_WRITE_DMA_EXT: u8 = 0x35;
+/// The same, ended once the sectors are on the medium.
+#[cfg(any(test, ahci_desktop))]
+pub const ATA_WRITE_DMA_FUA_EXT: u8 = 0x3d;
 // The proofs that write also flush; the fault proof only reads.
 #[cfg(any(test, feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", ahci_translated))]
 pub const ATA_FLUSH_CACHE_EXT: u8 = 0xea;
@@ -231,6 +234,9 @@ pub struct Identity {
     /// Addressable sectors with 48-bit commands.
     pub sectors: u64,
     pub sector_bytes: u32,
+    /// It has WRITE DMA FUA EXT (word 84 bit 6).
+    #[cfg(any(test, ahci_desktop))]
+    pub writes_through: bool,
 }
 
 /// Why IDENTIFY DEVICE data is not usable.
@@ -289,6 +295,9 @@ pub fn identify(data: &[u8]) -> Result<Identity, IdentifyError> {
         model: string(data, 27),
         sectors,
         sector_bytes,
+        // Word 84 is valid when bit 14 is set and bit 15 clear.
+        #[cfg(any(test, ahci_desktop))]
+        writes_through: word(data, 84) & 0xc040 == 0x4040,
     })
 }
 

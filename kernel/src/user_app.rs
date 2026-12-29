@@ -2530,7 +2530,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
         | app_files::SYS_SEEK | app_files::SYS_LIST
-        | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO
+        | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO | app_files::SYS_SYNC
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_IMAGE_DESTROY
         | win_calls::SYS_WIN_ACCESS
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT

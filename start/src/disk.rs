@@ -5,18 +5,27 @@ use wolfos_model::boot_slots::Record;
 use wolfos_model::gpt::{BlockDevice, IoError};
 use wolfos_model::system_disk::{self, Error, SECTOR};
 
-use crate::ata_pio::{self, Ata, LegacyPorts, PRIMARY, PRIMARY_CONTROL};
+use crate::ata_pio::{self, Ata, AtaError, LegacyPorts, PRIMARY, PRIMARY_CONTROL};
 use crate::port;
 
 struct Disk(Ata<LegacyPorts>);
 
 impl Disk {
-    /// Wait for the command under way to end, which the driver bounds.
-    fn ended(&mut self) -> Result<(), IoError> {
+    /// Carry out the command `start` gives, waiting as long as the driver
+    /// allows. A disk that stopped answering is reset and asked once more.
+    fn command(&mut self, start: impl Fn(&mut Ata<LegacyPorts>) -> Result<(), AtaError>) -> Result<(), IoError> {
+        let mut last = false;
         loop {
-            if let Some(result) = self.0.finished() {
-                return result.map_err(|_| IoError);
+            let ended = start(&mut self.0).and_then(|()| loop {
+                if let Some(result) = self.0.finished() {
+                    break result;
+                }
+            });
+            if last || ended != Err(AtaError::Timeout) {
+                return ended.map_err(|_| IoError);
             }
+            self.0.restart();
+            last = true;
         }
     }
 }
@@ -29,15 +38,21 @@ impl BlockDevice for Disk {
         self.0.sectors()
     }
     fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
-        self.0.read_sector(lba, block).map_err(|_| IoError)
+        if block.len() != SECTOR {
+            return Err(IoError);
+        }
+        self.command(|disk| disk.start_read(lba, 1))?;
+        self.0.take(block);
+        Ok(())
     }
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
-        self.0.start_write(lba, block).map_err(|_| IoError)?;
-        self.ended()
+        if block.len() != SECTOR {
+            return Err(IoError);
+        }
+        self.command(|disk| disk.start_write(lba, block))
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        self.0.start_flush().map_err(|_| IoError)?;
-        self.ended()
+        self.command(Ata::start_flush)
     }
 }
 

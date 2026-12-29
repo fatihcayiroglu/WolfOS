@@ -39,7 +39,7 @@ use wolfos_model::speech::Speaker;
 use wolfos_model::wolfgpu_backend::Report;
 use wolfos_model::boot_slots::SlotState;
 use wolfos_model::system_disk;
-use wolfos_model::write_behind::Failure;
+use wolfos_model::write_behind::{Command, Drive, Failure};
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -91,28 +91,41 @@ impl Boot {
 }
 
 /// The persistent disk, when a legacy IDE channel has one (ADR-0342).
-struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>);
+struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>, Command);
 
-/// The driver finds its way back after any error, so none is `Broken`.
-impl crate::desktop_disk::Drive for AtaDisk {
+fn ata_failure(error: ata_pio::AtaError) -> Failure {
+    match error {
+        ata_pio::AtaError::Timeout => Failure::Broken("command_timeout"),
+        _ => Failure::Refused,
+    }
+}
+
+/// One command at a time, moved by the processor itself.
+impl Drive for AtaDisk {
     fn blocks(&self) -> u64 {
         self.0.sectors()
     }
-    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), Failure> {
-        self.0.read_sector(lba, block).map_err(|_| Failure::Refused)
+    fn start_read(&mut self, _: usize, lba: u64, count: usize) -> Result<(), Failure> {
+        self.1 = Command::Read(0);
+        self.0.start_read(lba, count).map_err(ata_failure)
     }
-    fn start_write(&mut self, lba: u64, blocks: &[u8]) -> Result<(), Failure> {
-        self.0.start_write(lba, blocks).map_err(|_| Failure::Refused)
+    fn take(&mut self, _: usize, blocks: &mut [u8]) {
+        self.0.take(blocks);
+    }
+    fn start_write(&mut self, _: usize, lba: u64, blocks: &[u8], _: bool) -> Result<(), Failure> {
+        self.1 = Command::Write(0);
+        self.0.start_write(lba, blocks).map_err(ata_failure)
     }
     fn start_flush(&mut self) -> Result<(), Failure> {
-        self.0.start_flush().map_err(|_| Failure::Refused)
+        self.1 = Command::Flush;
+        self.0.start_flush().map_err(ata_failure)
     }
-    fn finished(&mut self) -> Option<Result<(), Failure>> {
-        Some(self.0.finished()?.map_err(|_| Failure::Refused))
+    fn finished(&mut self) -> Option<(Command, Result<(), Failure>)> {
+        Some((self.1, self.0.finished()?.map_err(ata_failure)))
     }
-    /// The processor hands over every sector itself.
-    fn most(&self) -> usize {
-        1
+    fn restart(&mut self) -> Result<(), &'static str> {
+        self.0.restart();
+        Ok(())
     }
 }
 
@@ -139,7 +152,7 @@ fn find_disk() -> Option<&'static mut dyn wolf_files::Disk> {
             crate::device_watch::claim(controller, "ATA PIO", false);
             // SAFETY: boot CPU only, once, before the desk exists.
             let slot = unsafe { &mut *(&raw mut ATA_DISK) };
-            Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata))))
+            Some(crate::desktop_disk::lend(slot.insert(AtaDisk(ata, Command::Flush))))
         }
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
@@ -198,6 +211,8 @@ unsafe fn open_files() -> &'static mut app_files::AppFiles<8, 2, 2048> {
 static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
 /// Which program started which (ADR-0439).
 static mut CHILDREN: process_calls::Children<{ user_app::MAX * process_calls::PER_PARENT }> = process_calls::Children::new();
+/// Programs that wait until what they saved is on the disk (ADR-0482).
+static mut SYNCS: app_files::Syncs<{ user_app::MAX }> = app_files::Syncs::new();
 /// Who may use audio, and the queues between programs and the device: too
 /// large for the stack. `run` alone borrows them, once.
 static mut AUDIO: audio_service::Service<32> = audio_service::Service::new();
@@ -355,6 +370,12 @@ impl process_calls::Backend for Family<'_, '_, '_> {
     fn free(&self) -> usize {
         user_app::free_slots()
     }
+    fn ready(&mut self, parent: u64, program: process_calls::Program<'_>) -> bool {
+        match program {
+            process_calls::Program::BuiltIn(_) => true,
+            process_calls::Program::Installed { path, .. } => self.desk.ready(parent, path),
+        }
+    }
     fn start(&mut self, parent: u64, program: process_calls::Program<'_>, args: &[u8]) -> Result<u64, process_calls::Error> {
         use process_calls::{Error, Program};
         // As `run` starts it: its own identity, consent to nothing.
@@ -446,6 +467,12 @@ impl app_files::Store for DeskFiles<'_, '_> {
     }
     fn info(&mut self, path: &str) -> Result<(u64, bool), app_files::Fail> {
         self.0.entry_info(path).ok_or(app_files::Fail::NotFound)
+    }
+    fn ready(&mut self, who: u64, path: &str) -> bool {
+        self.0.ready(who, path)
+    }
+    fn room(&mut self, who: u64, bytes: usize) -> bool {
+        self.0.room(who, bytes)
     }
 }
 
@@ -1109,6 +1136,14 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             }
             continue;
         }
+        if request.number == app_files::SYS_SYNC {
+            // SAFETY: boot CPU only; the desktop alone serves calls.
+            let syncs = unsafe { &mut *(&raw mut SYNCS) };
+            if let Some(value) = syncs.call(request.pid, request.args, (request.since, now), desk.progress()) {
+                let _ = user_app::answer(request.pid, value);
+            }
+            continue;
+        }
         // SAFETY: as above, the boot CPU alone serves calls.
         let files = unsafe { open_files() };
         let mounted = !desk.primary_entry_exists("system");
@@ -1116,6 +1151,9 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
         let mut primary = DeskFiles(desk);
         let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
         let mut memory = user_app::WaitingMemory(request.pid);
+        if !files.ready(request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store) {
+            continue;
+        }
         let value = files.call(
             request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
         );
@@ -1203,6 +1241,8 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
                 // Its parent can wait for that now (ADR-0439).
                 // SAFETY: as above.
                 unsafe { (*(&raw mut CHILDREN)).ended(p.pid, exit as i32) };
+                // SAFETY: as above.
+                unsafe { (*(&raw mut SYNCS)).ended(p.pid) };
                 desk.process_ended(&info(p))
             }
         };
@@ -1690,7 +1730,7 @@ fn next(keyboard: &mut bool, pointer: &mut bool, services: &RefCell<Services<'_>
             Demand::Tick => u64::MAX,
             Demand::At(at) => at,
         };
-        if now >= at.min(idle_until) {
+        if now >= at.min(idle_until) || crate::desktop_disk::wanted() {
             x86_64::instructions::interrupts::enable();
             return Input::Idle;
         }
@@ -1719,56 +1759,27 @@ fn typed(
     services: &RefCell<Services<'_>>,
 ) -> bool {
     desk.tell_ticks(user_app::ticks());
-    match desk.key(usage, down, || facts(boot), shown) {
-        Ok(Outcome { ran, action, .. }) => {
-            user_app::set_zone(desk.zone());
-            if let Some(name) = ran {
-                serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
-                if name == "smp" {
-                    log_smp();
-                }
-                if name == "gpu" {
-                    log_gpu();
-                }
-            }
-            if let Action::Screenshot(shot) = action {
-                screenshot(shot, desk, shown);
-            }
-            if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
-                prove(desk);
-            }
-            act(action, boot, packets, services)
-        }
-        Err(error) => {
-            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=key reason={error}\n"));
-            false
-        }
-    }
+    let done = desk.key(usage, down, || facts(boot), shown).map(Some);
+    ran(done, "key", boot, packets, services, desk, shown)
 }
 
 /// What came of a pointer's movement or buttons. Whether the desktop is to
 /// end.
 #[inline(never)]
-fn pointed<T>(
-    done: Result<T, desk::DeskError>,
+fn pointed(
+    done: Result<Option<crate::gfx_raster::Rect>, desk::DeskError>,
     desk: &mut Desk<'_>,
+    shown: &mut Shown<'_>,
     boot: &Boot,
     packets: &ps2_mouse::Packets,
     services: &RefCell<Services<'_>>,
 ) -> bool {
-    if let Err(error) = done {
-        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n"));
-        return false;
-    }
-    // Restart or Power off chosen in the launcher.
-    let (ran, action) = desk.take_action();
-    if let Some(name) = ran {
-        serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
-    }
-    if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
-        prove(desk);
-    }
-    act(action, boot, packets, services)
+    let done = done.map(|repaint| {
+        // Restart or Power off chosen in the launcher.
+        let (chosen, action) = desk.take_action();
+        chosen.is_some().then_some(Outcome { repaint, ran: chosen, action })
+    });
+    ran(done, "pointer", boot, packets, services, desk, shown)
 }
 
 /// The input path's counts, said before the desktop stops or tries to.
@@ -1864,6 +1875,49 @@ fn prove(desk: &mut Desk<'_>) {
         Ok(false) => {}
         Err(why) => serial::write_fmt(format_args!("WOLFOS_SYSTEM_NOT_PROVEN reason={why:?}\n")),
     }
+}
+
+/// Tell of the command that came of a key, or of the disk at last, and do what
+/// it asks of the kernel. True to stop the machine.
+#[inline(never)]
+fn ran(
+    done: Result<Option<Outcome>, desk::DeskError>,
+    stage: &str,
+    boot: &Boot,
+    packets: &ps2_mouse::Packets,
+    services: &RefCell<Services<'_>>,
+    desk: &mut Desk<'_>,
+    shown: &mut Shown<'_>,
+) -> bool {
+    let (ran, action) = match done {
+        Ok(Some(Outcome { ran, action, .. })) => (ran, action),
+        Ok(None) => return false,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage={stage} reason={error}\n"));
+            return false;
+        }
+    };
+    user_app::set_zone(desk.zone());
+    if let Some(name) = ran {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+        if name == "smp" {
+            log_smp();
+        }
+        if name == "gpu" {
+            log_gpu();
+        }
+        if desk.leaving() && matches!(name, "halt" | "poweroff" | "reboot") {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_STAYS until=saved\n"));
+        }
+    }
+    if let Action::Screenshot(shot) = action {
+        screenshot(shot, desk, shown);
+    }
+    if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+        prove(desk);
+        desk.close_files();
+    }
+    act(action, boot, packets, services)
 }
 
 /// Do what a command asked of the machine; true when the desktop is to end.
@@ -2046,6 +2100,23 @@ fn tell(desk: &mut Desk<'_>, text: core::fmt::Arguments<'_>) {
 /// check that gives up on an AP (ADR-0367).
 const HALT_TICKS: u64 = 1000;
 
+/// Say how the files are after WolfOS was cut off, once they have been read,
+/// and go on with that reading (ADR-0483).
+#[inline(never)]
+fn report_check(desk: &mut Desk<'_>) {
+    match desk.check_report() {
+        Some(Ok(read)) => serial::write_fmt(format_args!(
+            "WOLFOS_DISK_CHECK reason=not_closed files={} bytes={} damaged={}\n",
+            read.files, read.bytes, read.bad
+        )),
+        Some(Err(why)) => serial::write_fmt(format_args!("WOLFOS_DISK_CHECK_FAILED reason={why:?}\n")),
+        None => {}
+    }
+    if desk.checking() {
+        crate::desktop_disk::want();
+    }
+}
+
 /// End every program and report it, so nothing runs, and no frame stays
 /// leased, in a halted machine. A program stranded on a lost AP keeps its
 /// frames, as always. Interrupts are off on return.
@@ -2072,6 +2143,7 @@ fn halt(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) {
     }
     // A call answered above may have opened the device again.
     services.borrow_mut().stop();
+    desk.close_files();
     crate::desktop_disk::settle();
     x86_64::instructions::interrupts::disable();
     crate::idle_clock::report();
@@ -2402,6 +2474,11 @@ fn desktop(
                     prove(&mut desk);
                 }
                 watch_devices(&mut watch, now, &mut desk);
+                let done = desk.go_on(|| facts(&boot), &mut shown);
+                report_check(&mut desk);
+                if ran(done, "disk", &boot, &packets, &services, &mut desk, &mut shown) {
+                    return halt(&mut desk, &services);
+                }
                 let pressed = watch_power(now, &mut desk);
                 if pressed {
                     serial::write_line("WOLFOS_POWER_BUTTON");
@@ -2410,8 +2487,8 @@ fn desktop(
                 doze(&mut desk, &mut shown, &boot, &services, (&mut packets, &mut keyboard, &mut pointer, &mut look));
                 let busy = services.borrow_mut().watched();
                 if pressed || save_power(busy, &mut desk, &mut shown) {
-                    prove(&mut desk);
-                    if act(Action::Poweroff, &boot, &packets, &services) {
+                    let done = desk.power_off().map(Some);
+                    if ran(done, "power", &boot, &packets, &services, &mut desk, &mut shown) {
                         return halt(&mut desk, &services);
                     }
                 }
@@ -2448,7 +2525,7 @@ fn desktop(
                 let done = desk.wheel(motion.wheel).and_then(|()| {
                     desk.pointer(motion.dx, motion.dy, buttons.0 | buttons.1, &mut held, &mut shown)
                 });
-                if pointed(done, &mut desk, &boot, &packets, &services) {
+                if pointed(done, &mut desk, &mut shown, &boot, &packets, &services) {
                     return halt(&mut desk, &services);
                 }
             }
@@ -2476,7 +2553,7 @@ fn desktop(
                         Some(desk.pointer_at_glass((x, y), buttons.0 | now, &mut held, &mut shown))
                     }
                 };
-                if done.is_some_and(|done| pointed(done, &mut desk, &boot, &packets, &services)) {
+                if done.is_some_and(|done| pointed(done, &mut desk, &mut shown, &boot, &packets, &services)) {
                     return halt(&mut desk, &services);
                 }
             }
