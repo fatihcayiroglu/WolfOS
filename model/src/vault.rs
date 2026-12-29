@@ -10,6 +10,7 @@
 
 use crate::argon2id::{Argon2id, Cost};
 use crate::blake2b::Blake2b;
+use crate::recovery_key::{self, Spare};
 
 pub const SALT: usize = 16;
 pub const KEY: usize = 32;
@@ -36,6 +37,8 @@ pub struct Record {
     pub public: [u8; KEY],
     /// Whether a part of the key is in the machine's TPM (ADR-0525).
     pub chip: bool,
+    /// Whether a recovery key opens it too (ADR-0528).
+    pub spare: bool,
 }
 
 /// The most memory a record may ask for: 256 MiB.
@@ -45,8 +48,6 @@ const MOST_PASSES: u32 = 16;
 impl Record {
     pub const BYTES: usize = 1 + 4 + 1 + SALT + KEY;
     pub const TEXT: usize = 2 * Self::BYTES;
-    const VERSION: u8 = 1;
-    const WITH_CHIP: u8 = 2;
 
     /// What a machine with `mib` of memory can always spare again.
     pub const fn cost(mib: u64) -> Cost {
@@ -55,7 +56,7 @@ impl Record {
 
     pub fn encode(&self) -> [u8; Self::BYTES] {
         let mut out = [0; Self::BYTES];
-        out[0] = if self.chip { Self::WITH_CHIP } else { Self::VERSION };
+        out[0] = 1 + u8::from(self.chip) + 2 * u8::from(self.spare);
         out[1..5].copy_from_slice(&self.cost.blocks.to_le_bytes());
         out[5] = self.cost.passes as u8;
         out[6..6 + SALT].copy_from_slice(&self.salt);
@@ -66,8 +67,8 @@ impl Record {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; Self::BYTES] = bytes.try_into().ok()?;
         let cost = Cost { blocks: u32::from_le_bytes(bytes[1..5].try_into().ok()?), passes: bytes[5].into() };
-        let known = matches!(bytes[0], Self::VERSION | Self::WITH_CHIP) && Argon2id::takes(cost) && cost.blocks <= MOST_BLOCKS && cost.passes <= MOST_PASSES;
-        known.then_some(Self { cost, salt: bytes[6..6 + SALT].try_into().ok()?, public: bytes[6 + SALT..].try_into().ok()?, chip: bytes[0] == Self::WITH_CHIP })
+        let known = matches!(bytes[0], 1..=4) && Argon2id::takes(cost) && cost.blocks <= MOST_BLOCKS && cost.passes <= MOST_PASSES;
+        known.then_some(Self { cost, salt: bytes[6..6 + SALT].try_into().ok()?, public: bytes[6 + SALT..].try_into().ok()?, chip: bytes[0] % 2 == 0, spare: bytes[0] > 2 })
     }
 
     /// As a line of `settings.conf` has it.
@@ -146,6 +147,8 @@ pub enum Purpose {
     Set(bool),
     Replace(bool),
     Remove,
+    /// A recovery key, in place of the one there may be.
+    Spare,
 }
 
 /// What is to be typed now.
@@ -154,6 +157,8 @@ pub enum Stage {
     Current,
     New,
     Again,
+    /// The recovery key is on the screen, to be written down.
+    Shown,
 }
 
 /// What the person is told besides.
@@ -190,6 +195,8 @@ pub enum Verdict {
     Keep(Record),
     /// There is to be none.
     Remove,
+    /// A recovery key may be made: `show` takes it.
+    Spare,
 }
 
 impl Purpose {
@@ -200,6 +207,7 @@ impl Purpose {
             Self::Set(_) => "set",
             Self::Replace(_) => "replace",
             Self::Remove => "remove",
+            Self::Spare => "recovery",
         }
     }
 }
@@ -212,6 +220,7 @@ impl Verdict {
             Self::Next => "next",
             Self::Keep(_) => "kept",
             Self::Remove => "removed",
+            Self::Spare => "right",
         }
     }
 }
@@ -223,6 +232,8 @@ pub struct Work<'a> {
     pub phrase: &'a [u8],
     pub known: Option<(Cost, [u8; SALT])>,
     pub chip: bool,
+    /// The recovery key was typed: it is tried in place of a passphrase.
+    pub spare: Option<Spare>,
 }
 
 /// The passphrase being asked for. It shows itself to nobody and is wiped as
@@ -242,11 +253,13 @@ pub struct Asking {
     waits: bool,
     /// The right one was given, and the machine that hibernated is on its way.
     opened: bool,
+    key: [u8; recovery_key::TEXT],
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
         self.clear();
+        wipe(&mut self.key);
         wipe(&mut self.first);
     }
 }
@@ -263,7 +276,7 @@ impl Asking {
         let stage = if record.is_some() { Stage::Current } else { Stage::New };
         Some(Self {
             purpose, stage, record, typed: [0; LONGEST], len: 0, first: [0; LONGEST], first_len: 0,
-            said: Said::Nothing, wrong: 0, until: 0, waits: false, opened: false,
+            said: Said::Nothing, wrong: 0, until: 0, waits: false, opened: false, key: [b' '; recovery_key::TEXT],
         })
     }
 
@@ -285,6 +298,21 @@ impl Asking {
     pub const fn locks(&self) -> bool {
         matches!(self.purpose, Purpose::Unlock | Purpose::Resume)
     }
+    /// Whether a recovery key would do as well.
+    pub const fn spare(&self) -> bool {
+        matches!(self.record, Some(Record { spare: true, .. }))
+    }
+    /// The recovery key, while it is to be shown.
+    pub fn key(&self) -> Option<&str> {
+        core::str::from_utf8(&self.key).ok().filter(|_| self.stage == Stage::Shown)
+    }
+    /// Show the recovery key that was made after `Verdict::Spare`.
+    pub fn show(&mut self, spare: &Spare) {
+        if self.purpose == Purpose::Spare {
+            self.key = spare.text();
+            self.stage = Stage::Shown;
+        }
+    }
     /// How many characters were typed.
     pub fn count(&self) -> usize {
         self.typed[..self.len].iter().filter(|&&byte| byte & 0xc0 != 0x80).count()
@@ -301,7 +329,7 @@ impl Asking {
 
     /// `text` was typed: whole characters. What does not fit is left out.
     pub fn write(&mut self, text: &str) -> Event {
-        if self.busy() || text.is_empty() || text.chars().any(char::is_control) || self.len + text.len() > LONGEST {
+        if self.busy() || self.stage == Stage::Shown || text.is_empty() || text.chars().any(char::is_control) || self.len + text.len() > LONGEST {
             return Event::None;
         }
         self.typed[self.len..self.len + text.len()].copy_from_slice(text.as_bytes());
@@ -324,13 +352,14 @@ impl Asking {
     }
 
     pub fn escape(&mut self) -> Event {
-        if self.busy() {
+        // The only time the recovery key is seen is not ended by mistake.
+        if self.busy() || self.stage == Stage::Shown {
             return Event::None;
         }
         let empty = self.len == 0;
         self.clear();
         match self.purpose {
-            Purpose::Set(_) | Purpose::Replace(_) | Purpose::Remove => Event::Left,
+            Purpose::Set(_) | Purpose::Replace(_) | Purpose::Remove | Purpose::Spare => Event::Left,
             Purpose::Resume if empty && self.said == Said::Leaving => Event::Left,
             Purpose::Resume if empty => {
                 self.said = Said::Leaving;
@@ -344,11 +373,15 @@ impl Asking {
     }
 
     pub fn enter(&mut self, now: u64) -> Event {
+        if self.stage == Stage::Shown {
+            return Event::Left;
+        }
         if self.busy() || self.len == 0 || self.pause(now) != 0 {
             return Event::None;
         }
         self.said = Said::Nothing;
         match self.stage {
+            Stage::Shown => {}
             Stage::Current => self.waits = true,
             Stage::New if self.count() < SHORTEST => {
                 self.said = Said::TooShort;
@@ -378,7 +411,9 @@ impl Asking {
             (_, Purpose::Set(chip) | Purpose::Replace(chip)) => chip,
             _ => false,
         };
-        self.waits.then_some(Work { phrase: &self.typed[..self.len], known, chip })
+        let phrase = &self.typed[..self.len];
+        let spare = if known.is_some() && self.spare() { Spare::read(phrase) } else { None };
+        self.waits.then_some(Work { phrase, known, chip, spare })
     }
 
     /// It could not be tried: what was typed stays.
@@ -411,6 +446,7 @@ impl Asking {
                 Verdict::Open
             }
             Purpose::Remove => Verdict::Remove,
+            Purpose::Spare => Verdict::Spare,
             Purpose::Set(_) | Purpose::Replace(_) => {
                 self.stage = Stage::New;
                 Verdict::Next
@@ -423,7 +459,7 @@ impl Asking {
 mod tests {
     use super::*;
 
-    const RECORD: Record = Record { cost: Cost { blocks: 64, passes: 3 }, salt: [7; SALT], public: [9; KEY], chip: false };
+    const RECORD: Record = Record { cost: Cost { blocks: 64, passes: 3 }, salt: [7; SALT], public: [9; KEY], chip: false, spare: false };
     const OTHER: Record = Record { public: [8; KEY], ..RECORD };
 
     #[test]
@@ -458,8 +494,12 @@ mod tests {
         assert_eq!(Record::read(&text), Some(RECORD));
         assert_eq!(Record::read(&text[..text.len() - 2]), None);
         let chip = Record { chip: true, ..RECORD };
-        assert_eq!(Record::read(&chip.text()), Some(chip));
-        for (at, byte) in [(0, b'1'), (0, b'x'), (1, b'3'), (10, b'f'), (11, b'0'), (3, b'1'), (8, b'f')] {
+        for (chip, spare) in [(true, false), (false, true), (true, true)] {
+            let record = Record { chip, spare, ..RECORD };
+            assert_eq!(Record::read(&record.text()), Some(record));
+        }
+        assert_eq!(chip.text()[..2], *b"02");
+        for (at, byte) in [(0, b'1'), (0, b'x'), (1, b'0'), (1, b'5'), (10, b'f'), (11, b'0'), (3, b'1'), (8, b'f')] {
             let mut other = text;
             other[at] = byte;
             assert_eq!(Record::read(&other), None, "{at}");
@@ -559,6 +599,36 @@ mod tests {
             asking.enter(0);
             assert_eq!(asking.answer(RECORD, 0), want);
         }
+    }
+
+    #[test]
+    fn a_recovery_key_is_shown_once_and_does_in_place_of_the_passphrase() {
+        let spare = Spare::new([0x5a; recovery_key::KEY]);
+        let text = spare.text();
+        let text = core::str::from_utf8(&text).unwrap();
+        let mut asking = Asking::new(Purpose::Spare, Some(RECORD)).unwrap();
+        asking.show(&spare);
+        assert!(asking.key() == Some(text));
+        let mut asking = Asking::new(Purpose::Spare, Some(RECORD)).unwrap();
+        typed(&mut asking, text);
+        // There is none yet: it is a passphrase like any other.
+        assert!(asking.work().unwrap().spare.is_none() && asking.key().is_none());
+        assert_eq!(asking.answer(RECORD, 100), Verdict::Spare);
+        asking.show(&spare);
+        assert_eq!((asking.write("x"), asking.escape(), asking.enter(100)), (Event::None, Event::None, Event::Left));
+        assert_eq!(asking.key(), Some(text));
+        let with = Record { spare: true, ..RECORD };
+        for purpose in [Purpose::Unlock, Purpose::Resume, Purpose::Replace(false), Purpose::Remove, Purpose::Spare] {
+            let mut asking = Asking::new(purpose, Some(with)).unwrap();
+            typed(&mut asking, text);
+            assert!(asking.work().unwrap().spare == Some(Spare::new([0x5a; recovery_key::KEY])));
+            assert_ne!(asking.answer(RECORD, 100), Verdict::Wrong);
+            asking.show(&spare);
+            assert_eq!(asking.key().is_some(), purpose == Purpose::Spare);
+        }
+        let mut asking = Asking::new(Purpose::Unlock, Some(with)).unwrap();
+        typed(&mut asking, "a passphrase");
+        assert!(asking.work().unwrap().spare.is_none());
     }
 
     #[test]

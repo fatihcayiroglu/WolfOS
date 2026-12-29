@@ -4548,19 +4548,36 @@ pub mod desk {
             let (purpose, tried) = (asking.purpose(), asking.answer(made, now));
             self.desktop.damage_all();
             match tried {
-                Tried::Wrong | Tried::Next => {}
+                Tried::Wrong | Tried::Next | Tried::Spare => {}
                 // What is on the screen stays until that machine is back.
                 Tried::Open if purpose == Purpose::Resume => self.helper.back = Some(true),
                 Tried::Open => self.unlock()?,
                 Tried::Keep(_) | Tried::Remove => {
+                    let spare = self.setup.vault.is_some_and(|record| record.spare);
                     self.setup.vault = if let Tried::Keep(record) = tried { Some(record) } else { None };
                     self.unlock()?;
                     self.store_settings()?;
-                    self.hint(if self.setup.vault.is_some() { b"The passphrase is set: Wolf+L locks" } else { b"There is no passphrase any more" })?;
+                    self.hint(if self.setup.vault.is_none() { b"There is no passphrase any more" } else if spare { b"The passphrase is set, and the old recovery key is void: `vault recovery` makes one" } else { b"The passphrase is set: Wolf+L locks" })?;
                 }
             }
             self.after()?;
             Ok(tried)
+        }
+
+        /// The recovery key that was asked for is on the disk: it is shown
+        /// now and never again.
+        #[cfg(any(test, wolfos_desktop))]
+        #[inline(never)]
+        pub fn show_spare(&mut self, spare: &wolfos_model::recovery_key::Spare) -> Result<(), DeskError> {
+            if let Some(asking) = &mut self.helper.asking {
+                asking.show(spare);
+            }
+            if let Some(record) = &mut self.setup.vault {
+                record.spare = true;
+            }
+            self.store_settings()?;
+            self.desktop.damage_all();
+            self.after()
         }
 
         fn asking_key(&mut self, usage: u16, down: bool) -> Result<(), DeskError> {
@@ -4668,7 +4685,8 @@ pub mod desk {
         #[inline(never)]
         fn voice_asking(&mut self) {
             let Some(asking) = self.helper.asking.as_ref().filter(|_| self.setup.ease.reader) else { return };
-            let (title, line) = (lock_screen::title(asking), lock_screen::hint(asking));
+            // The recovery key is for who sits there, and heard or not at all.
+            let (title, line) = (lock_screen::title(asking), asking.key().unwrap_or_else(|| lock_screen::hint(asking)));
             self.helper.narrator.look(Place {
                 window: ASKING, title: narrator::own(title, self.setup.ease.language), role: "password", kind: Kind::List,
                 row: line.len() << 8 | usize::from(asking.busy()), col: 0, line: narrator::own(line, self.setup.ease.language), under: "",
@@ -12557,7 +12575,7 @@ pub mod desk {
 
         /// What there is for the passphrase whose public key is all `n`.
         fn record(n: u8) -> Record {
-            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32], chip: false }
+            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32], chip: false, spare: false }
         }
 
         /// Press Enter, and have what was typed give the key `n`.
@@ -12649,11 +12667,24 @@ pub mod desk {
             assert!(desk.locked());
             say(&mut desk, b"a long one", &mut b.screen);
             answer(&mut desk, "a long one", 5, &mut b.screen);
+            // A recovery key is shown until Enter, and kept only as a mark.
+            say(&mut desk, b"vault recovery", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Spare);
+            let before = b.screen.clone();
+            desk.show_spare(&wolfos_model::recovery_key::Spare::new([3; 16])).unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            assert!(b.screen != before && stored(&mut desk) == Some(Record { spare: true, ..record(5) }));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.asks_for() == Some(Purpose::Spare));
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.asks_for().is_none());
             say(&mut desk, b"vault remove", &mut b.screen);
             press(&mut desk, ENTER_KEY, &mut b.screen);
             say(&mut desk, b"not that", &mut b.screen);
             assert_eq!(answer(&mut desk, "not that", 6, &mut b.screen), Tried::Wrong);
-            assert_eq!(stored(&mut desk), Some(record(5)));
+            assert_eq!(stored(&mut desk), Some(Record { spare: true, ..record(5) }));
             say(&mut desk, b"a long one", &mut b.screen);
             assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Remove);
             assert!(stored(&mut desk).is_none() && desk.setup.vault.is_none());

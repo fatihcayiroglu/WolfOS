@@ -27,6 +27,7 @@ pub struct Shown<'a> {
 pub const fn title(asking: &Asking) -> &'static str {
     match (asking.stage(), asking.purpose()) {
         (Stage::New, _) => "Choose a passphrase",
+        (Stage::Shown, _) => "Your recovery key",
         (Stage::Again, _) => "The same once more",
         (Stage::Current, Purpose::Unlock) => "Locked",
         (Stage::Current, Purpose::Resume) => "This machine hibernated",
@@ -45,8 +46,10 @@ pub const fn hint(asking: &Asking) -> &'static str {
         (Said::Differs, ..) => "They were not the same. Once more from the beginning",
         (Said::Leaving, ..) => "Esc again starts without it: what was open is lost",
         (Said::Failed(why), ..) => why,
+        (Said::Nothing, Stage::Shown, _) => "Write it down and keep it away from this machine: it opens what the passphrase opens, and is not shown again. Enter ends",
         (Said::Nothing, Stage::New, _) => "8 characters or more. If it is forgotten nobody can open what it locks",
         (Said::Nothing, Stage::Again, _) => "Enter keeps it, Esc leaves everything as it was",
+        (Said::Nothing, Stage::Current, Purpose::Unlock) if asking.spare() => "Type the passphrase or the recovery key, then Enter",
         (Said::Nothing, Stage::Current, Purpose::Unlock) => "Type the passphrase, then Enter",
         (Said::Nothing, Stage::Current, Purpose::Resume) => "Its passphrase, then Enter, goes on with it. Esc starts without it",
         (Said::Nothing, Stage::Current, _) => "Enter goes on, Esc leaves everything as it was",
@@ -106,6 +109,11 @@ pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high
         y = write(painter, all, y, &time[..10], 100, (plain, ground)) + if large { 24 } else { 6 };
     }
     y = write(painter, all, y, own(title(shown.asking), shown.language), 200, (white, ground)) + 4;
+    if let Some(key) = shown.asking.key() {
+        y = write(painter, (left + 8, wide.saturating_sub(16)), y + 4, key, if large { 200 } else { 100 }, (white, ground)) + 8;
+        write(painter, (left + 8, wide.saturating_sub(16)), y, own(hint(shown.asking), shown.language), 100, (plain, ground));
+        return;
+    }
     // The box, with a dot for each letter as long as they fit.
     const STEP: u32 = 10;
     let (box_w, box_h) = (wide.saturating_sub(16).min(320), 26);
@@ -142,7 +150,7 @@ mod tests {
 
     #[test]
     fn everything_said_is_said_in_turkish_too() {
-        let record = Record { cost: Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [1; 32], chip: false };
+        let record = Record { cost: Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [1; 32], chip: false, spare: false };
         let other = Record { public: [2; 32], ..record };
         let same = |asking: &Asking| {
             for word in [title(asking), hint(asking)] {
@@ -165,6 +173,12 @@ mod tests {
                 }
             }
         }
+        let mut asking = Asking::new(Purpose::Unlock, Some(Record { spare: true, ..record })).unwrap();
+        same(&asking);
+        asking = Asking::new(Purpose::Spare, Some(record)).unwrap();
+        same(&asking);
+        asking.show(&wolfos_model::recovery_key::Spare::new([1; 16]));
+        same(&asking);
         for word in ["Seconds until the next try", "Caps Lock is on"] {
             assert!(own(word, Language::Turkish) != word);
         }

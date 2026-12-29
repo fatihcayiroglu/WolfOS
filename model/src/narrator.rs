@@ -316,7 +316,7 @@ fn secret_at(line: &str, added: &str) -> bool {
 
 /// One of the narrator's words in `language`: itself where there is no other.
 pub fn own(word: &str, language: Language) -> &str {
-    const TURKISH: [(&str, &str); 82] = [
+    const TURKISH: [(&str, &str); 85] = [
         ("list", "liste"), ("label", "etiket"), ("group", "grup"), ("menu", "menü"), ("text", "metin"), ("buttons", "düğmeler"), ("button", "düğme"), ("program", "program"),
         ("nothing chosen", "seçili öğe yok"), ("edit", "düzenleme"), ("item", "öğe"), ("heading", "başlık"), ("check box", "onay kutusu"),
         ("slider", "kaydırıcı"), ("password", "parola"), ("picture", "resim"), ("on", "açık"), ("off", "kapalı"), ("not available", "kullanılamaz"),
@@ -324,6 +324,7 @@ pub fn own(word: &str, language: Language) -> &str {
         // The locked screen.
         ("Seconds until the next try", "Yeni denemeye kalan saniye"), ("Caps Lock is on", "Caps Lock açık"),
         ("Choose a passphrase", "Bir parola seçin"),
+        ("Your recovery key", "Kurtarma anahtarınız"),
         ("The same once more", "Aynısını bir daha yazın"),
         ("Locked", "Kilitli"),
         ("This machine hibernated", "Bu makine oturumu diske kaydetti"),
@@ -336,6 +337,8 @@ pub fn own(word: &str, language: Language) -> &str {
         ("8 characters or more. If it is forgotten nobody can open what it locks", "En az 8 karakter. Unutulursa kilitlediğini kimse açamaz"),
         ("Enter keeps it, Esc leaves everything as it was", "Enter kaydeder, Esc her şeyi olduğu gibi bırakır"),
         ("Type the passphrase, then Enter", "Parolayı yazıp Enter'a basın"),
+        ("Type the passphrase or the recovery key, then Enter", "Parolayı ya da kurtarma anahtarını yazıp Enter'a basın"),
+        ("Write it down and keep it away from this machine: it opens what the passphrase opens, and is not shown again. Enter ends", "Yazıp bu makineden uzakta saklayın: parolanın açtığını açar ve bir daha gösterilmez. Enter bitirir"),
         ("Its passphrase, then Enter, goes on with it. Esc starts without it", "Parolası ve Enter oturumu sürdürür. Esc onsuz başlatır"),
         ("Enter goes on, Esc leaves everything as it was", "Enter sürdürür, Esc her şeyi olduğu gibi bırakır"),
         ("open", "açık"), ("blank", "boş"), ("deleted", "silindi"), ("hidden", "gizli"), ("capital", "büyük"), ("end of line", "satır sonu"),
