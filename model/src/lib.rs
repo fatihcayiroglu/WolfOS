@@ -121,6 +121,7 @@ pub mod vfs_path;
 
 // WolfAudio: the PCM service with its consent and volumes, the mixer that
 // shares a device, and the cursors of a device's never-stopping buffer.
+pub mod arrangement;
 pub mod audio_mixer;
 pub mod audio_route;
 pub mod audio_ring;

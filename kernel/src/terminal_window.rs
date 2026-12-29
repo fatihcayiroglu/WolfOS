@@ -777,6 +777,7 @@ pub mod desk {
     use wolfos_model::lens::{self, Glass, Look, ZOOMS};
     use wolfos_model::narrator::{self, Kind, Narrator, Place, lines};
     use wolfos_model::snap::{self, Next, Way, Zone};
+    use wolfos_model::arrangement::{self, Stood, Watch};
     use wolfos_model::spaces::{self, MOST, Spaces};
     use wolfos_model::speech::Speaker;
     use wolfos_model::screen_setup::{self, LETTERS, Setup, Turn};
@@ -1167,6 +1168,8 @@ pub mod desk {
         /// The screen whose desktop was changed last, while no window has
         /// the keyboard.
         screen: Option<u8>,
+        /// How the windows stood when that was written (ADR-0498).
+        watch: Watch,
         /// Programs' images (ADR-0382): WolfGPU textures, each in the range
         /// of `image_pixels` that `image_memory` gave it (ADR-0389).
         images: [Option<Image>; IMAGES],
@@ -1194,6 +1197,7 @@ pub mod desk {
                 listen: 0,
                 spaces: Spaces::new(),
                 screen: None,
+                watch: Watch::NEW,
                 snaps: [None; APPS.len()],
                 snap_to: None,
                 view: None,
@@ -1249,8 +1253,10 @@ pub mod desk {
         Space(u8),
     }
 
-    /// The file with the desktops, at the volume's root.
+    /// The file with the desktops and how the windows stood, at the volume's
+    /// root, and the most bytes it has when written here.
     const SPACES_FILE: &str = "desktops.conf";
+    const SPACES_BYTES: usize = spaces::STORED + 16 + arrangement::WINDOWS.len() * arrangement::LINE + wolf_editor::PATH_BYTES;
 
     /// How far the pointer moves before it takes a window out of its part.
     const AWAY: i32 = 8;
@@ -2186,6 +2192,9 @@ pub mod desk {
                 self.notice = None;
                 self.show_status()?;
             }
+            if self.helper.watch.due(now) {
+                self.watch_windows();
+            }
             self.show_monitor()?;
             if self.network_now() != self.settings.net {
                 self.show_settings()?;
@@ -2416,7 +2425,7 @@ pub mod desk {
                 return self.show_settings();
             }
             self.lay_out()?;
-            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, ..setup } == before;
+            let safe = Setup { scales: before.scales, letters: before.letters, ease: before.ease, device: before.device, apart: before.apart, keep: before.keep, ..setup } == before;
             if safe {
                 self.store_settings()?;
             } else {
@@ -2699,6 +2708,7 @@ pub mod desk {
             self.show_settings()?;
             // Settings kept from before, if WolfFS holds them.
             self.apply_stored()?;
+            self.put_windows()?;
             self.frames()?;
             self.taskbar()?;
             let (left, top) = self.corner();
@@ -3121,15 +3131,117 @@ pub mod desk {
 
         #[inline(never)]
         fn keep_spaces(&mut self) {
-            let mut text = Line::<{ spaces::STORED }>::new();
+            let mut text = Line::<SPACES_BYTES>::new();
             self.helper.spaces.store(&mut |part| text.put(part));
+            if self.setup.keep {
+                self.windows_stand(&mut text);
+            }
             // Without a volume they last as long as the session, as all does.
             let _ = self.files.write_file(SPACES_FILE, text.as_bytes());
         }
 
+        /// How the desktop's own windows stand, a line each, and the
+        /// desktops the screens show.
+        fn windows_stand(&self, text: &mut Line<SPACES_BYTES>) {
+            for app in self.desktop.order().filter(|app| APPS[..arrangement::WINDOWS.len()].contains(app)) {
+                let at = slot(app);
+                let (true, Ok(screen), Ok((x, y, ..))) = (self.running[at], self.home(app), self.desktop.bounds(app + FRAME)) else { continue };
+                let (left, top, ..) = self.work(screen);
+                let (zone, (x, y, w, h)) = match self.snapped(app) {
+                    Some((zone, before)) => (Some(zone), before),
+                    None => { let (w, h) = self.size_of(app); (None, (x, y, w, h)) }
+                };
+                let spaces = &self.helper.spaces;
+                let stood = Stood { window: at, screen, space: spaces.of(at), minimised: spaces.minimised(at), zone, at: (x - left, y - top), size: (w, h) };
+                stood.store(if app == EDITOR_ID { self.editor.path() } else { "" }, &mut |part| text.put(part));
+            }
+            text.put(b"shown=");
+            for screen in 0..SCREENS as u8 {
+                text.put(&[b'0' + self.helper.spaces.now(screen)]);
+            }
+            text.put(b"\n");
+        }
+
+        /// Write how the windows stand once they have stood so for a while,
+        /// so that a machine that loses its power has them too.
+        #[inline(never)]
+        fn watch_windows(&mut self) {
+            if !self.setup.keep || self.drag.is_some() || self.leaving.is_some() {
+                return;
+            }
+            let mut text = Line::<SPACES_BYTES>::new();
+            self.windows_stand(&mut text);
+            if self.helper.watch.look(arrangement::mark(text.as_bytes()), self.now) {
+                self.keep_spaces();
+            }
+        }
+
+        /// Open the desktop's own windows as they were left, if the person
+        /// wants that and the file says how. Those it does not name stay
+        /// closed.
+        #[inline(never)]
+        fn put_windows(&mut self) -> Result<(), DeskError> {
+            let mut file = [0u8; 2 * SPACES_BYTES];
+            let read = if self.setup.keep { self.files.read_file(SPACES_FILE, &mut file).unwrap_or(0) } else { 0 };
+            let lines = || file[..read].split(|&b| b == b'\n');
+            if !lines().any(|line| Stood::load(line).is_some()) {
+                return Ok(());
+            }
+            self.settle_spaces()?;
+            for app in &APPS[..arrangement::WINDOWS.len()] {
+                if self.running[slot(*app)] && !lines().filter_map(Stood::load).any(|(stood, _)| APPS[stood.window] == *app) {
+                    self.close(*app)?;
+                }
+            }
+            for (stood, file) in lines().filter_map(Stood::load) {
+                self.put_window(stood, file)?;
+            }
+            let shown = lines().find_map(|line| line.strip_prefix(b"shown="));
+            for (screen, to) in (0..SCREENS as u8).zip(shown.unwrap_or(b"")) {
+                if self.outputs.area(screen).is_some() {
+                    self.helper.spaces.go(screen, to.wrapping_sub(b'0'), None);
+                }
+            }
+            for app in APPS {
+                self.seen_or_not(app)?;
+            }
+            match self.topmost_on(self.main).or_else(|| self.topmost()) {
+                Some(app) => self.focus_app(app),
+                None => Ok(self.desktop.unfocus()),
+            }
+        }
+
+        /// Open one window as it stood, as far as the screens allow it now.
+        fn put_window(&mut self, stood: Stood, file: &str) -> Result<(), DeskError> {
+            let app = APPS[stood.window];
+            let on = Some(stood.screen).filter(|&n| self.outputs.area(n).is_some()).unwrap_or(self.main);
+            let (left, top, ..) = self.work(on);
+            self.unsnap(app);
+            self.place(app, left + stood.at.0, top + stood.at.1)?;
+            if resizable(app) {
+                self.set_size(app, on, (stood.size.0.max(1), stood.size.1.max(1)))?;
+            }
+            self.settle_on(app, on, true)?;
+            if app == EDITOR_ID && !file.is_empty() && self.files.exists(file) {
+                let files = &mut *self.files;
+                self.editor.load(file, |buf| files.read_file(file, buf).ok());
+            }
+            self.launch(app)?;
+            if let Some(zone) = stood.zone {
+                let (x, y, ..) = self.desktop.bounds(app + FRAME)?;
+                self.snap(app, on, zone, (x, y))?;
+            }
+            self.raise(app)?;
+            let at = slot(app);
+            self.helper.spaces.stands(at, on);
+            self.helper.spaces.send(at, stood.space);
+            self.helper.spaces.minimise(at, stood.minimised);
+            Ok(())
+        }
+
         #[inline(never)]
         fn apply_spaces(&mut self) {
-            let mut text = [0u8; 2 * spaces::STORED];
+            let mut text = [0u8; 2 * SPACES_BYTES];
             if let Ok(n) = self.files.read_file(SPACES_FILE, &mut text) {
                 self.helper.spaces.load(&text[..n]);
             }
@@ -3575,6 +3687,11 @@ pub mod desk {
                 Change::Place(step) => self.change_setup(Setup { place: self.setup.place.step(step), ..self.setup })?,
                 Change::Primary => self.change_setup(Setup { primary: 1 - self.setup.primary, ..self.setup })?,
                 Change::Apart => self.change_setup(Setup { apart: !self.setup.apart, ..self.setup })?,
+                Change::Keep => {
+                    self.change_setup(Setup { keep: !self.setup.keep, ..self.setup })?;
+                    // Off, the file forgets them.
+                    self.keep_spaces();
+                }
                 Change::Network => self.decide_network(&mut |policy| {
                     (policy.off, policy.damaged) = (!policy.off, false);
                     true
@@ -3755,6 +3872,9 @@ pub mod desk {
         fn leave(&mut self, action: Action, typed: bool) -> Result<Action, DeskError> {
             if !matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
                 return Ok(action);
+            }
+            if self.setup.keep {
+                self.keep_spaces();
             }
             self.files.close();
             let progress = self.files.progress();
@@ -7380,6 +7500,7 @@ pub mod desk {
                 b'0' => 0x27,
                 b' ' => 0x2c,
                 b'\r' => 0x28,
+                b'.' => 0x37,
                 _ => panic!("no usage for {c}"),
             }
         }
@@ -10670,6 +10791,93 @@ pub mod desk {
             desk.helper.spaces = Spaces::new();
             desk.apply_stored().unwrap();
             assert_eq!(space_names(&desk), ["", "see"]);
+        }
+
+        #[test]
+        fn windows_are_open_again_as_they_were_left() {
+            let mut b = bufs();
+            let mut screens = two((1280, 720), Some((1280, 720)), [0b11, 0b11]);
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.set_screens(&mut screens);
+            desk.start(facts(), &mut b.screen).unwrap();
+            choose_layout(&mut desk, "us");
+            desk.change_setup(Setup { keep: true, ..desk.setup }).unwrap();
+            assert!(desk.trying.is_none() && read(&mut desk, "settings.conf").ends_with(b"windows=kept\n"));
+            // The editor with a file at the right, WolfFiles minimised on the
+            // second desktop, the terminal large on the other screen, and no
+            // monitor.
+            desk.files.write_file("notes.txt", b"hello").unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            type_line(&mut desk, b"edit notes.txt\r", &mut b.screen);
+            assert_eq!((desk.focused(), desk.editor_path()), (Some(EDITOR_ID), "notes.txt"));
+            chord(&mut desk, &[LEFT_GUI], RIGHT, &mut b.screen);
+            desk.close(MONITOR_ID).unwrap();
+            desk.launch(FILES_ID).unwrap();
+            desk.resize_app(FILES_ID, 0, 70, 20).unwrap();
+            desk.place(FILES_ID, 200, 90).unwrap();
+            space_keys(&mut desk, DIGIT_1 + 1, true, &mut b.screen);
+            desk.hide(FILES_ID).unwrap();
+            space_keys(&mut desk, DIGIT_1, false, &mut b.screen);
+            desk.focus_app(TERMINAL_ID).unwrap();
+            chord(&mut desk, &[LEFT_GUI, SHIFT], RIGHT, &mut b.screen);
+            desk.toggle_maximize(TERMINAL_ID).unwrap();
+            desk.focus_app(EDITOR_ID).unwrap();
+            desk.after().unwrap();
+            let stand = |desk: &Desk<'_>| APPS[..5].iter().map(|&app| {
+                let open = desk.running[slot(app)];
+                (desk.state(app), open.then(|| (desk.window(app + FRAME), desk.size_of(app), desk.snapped(app).map(|(zone, before)| (zone, before)))))
+            }).collect::<Vec<_>>();
+            let was = stand(&desk);
+            assert_eq!([0, 1, 2, 3, 4].map(|n| was[n].0), [State::Open, State::Closed, State::Closed, State::Away, State::Focused]);
+            // Written by itself once they have stood still, and once only.
+            let kept = |desk: &mut Desk<'_>| String::from_utf8(read(desk, SPACES_FILE)).unwrap();
+            for now in (desk.now + 25..desk.now + 600).step_by(25) {
+                desk.after_processes(now, &mut b.screen).unwrap();
+            }
+            let file = kept(&mut desk);
+            assert!(file.contains("window=editor 0 0 ") && file.contains(" open right notes.txt\n") && file.contains("window=files 0 1 200 ") && file.ends_with("shown=00\n"), "{file}");
+            desk.files.write_file(SPACES_FILE, b"").unwrap();
+            for now in (desk.now + 25..desk.now + 600).step_by(25) {
+                desk.after_processes(now, &mut b.screen).unwrap();
+            }
+            assert_eq!(kept(&mut desk), "", "nothing changed, nothing written");
+            desk.power_off().unwrap();
+            assert_eq!(kept(&mut desk), file);
+            // As a machine that starts: the two windows it opens, on the
+            // first desktop.
+            let start = |desk: &mut Desk<'_>| {
+                for app in [EDITOR_ID, FILES_ID, TERMINAL_ID] {
+                    desk.close(app).unwrap();
+                }
+                desk.helper.spaces = Spaces::new();
+                desk.launch(TERMINAL_ID).unwrap();
+                desk.launch(MONITOR_ID).unwrap();
+                desk.after().unwrap();
+                desk.put_windows().unwrap();
+                desk.after().unwrap();
+            };
+            start(&mut desk);
+            assert_eq!(stand(&desk), was);
+            assert_eq!((desk.editor_path(), desk.helper.spaces.of(slot(FILES_ID))), ("notes.txt", 1));
+            // With one screen, and its file gone, all are still in reach.
+            desk.set_screen(1, None).unwrap();
+            desk.files.remove("notes.txt").unwrap();
+            start(&mut desk);
+            assert_eq!(stand(&desk).iter().map(|(state, _)| *state).collect::<Vec<_>>(), was.iter().map(|(state, _)| *state).collect::<Vec<_>>());
+            assert_eq!((desk.editor_path(), desk.home(TERMINAL_ID).unwrap()), ("", 0));
+            // Damaged lines open nothing; without any all is as ever.
+            desk.files.write_file(SPACES_FILE, b"window=files 0 9 0\nwindow=terminal 9 200 16384 -16384 1 16384 open free\nshown=zz\n").unwrap();
+            start(&mut desk);
+            assert_eq!((desk.state(TERMINAL_ID), desk.state(FILES_ID), desk.state(MONITOR_ID)), (State::Focused, State::Closed, State::Closed));
+            let (left, top, w, h) = desk.work(0);
+            let (x, y, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            assert!(x >= left && y >= top && x + fw as i32 <= left + w as i32 && y + fh as i32 <= top + h as i32);
+            desk.files.write_file(SPACES_FILE, b"desktop=a\n").unwrap();
+            start(&mut desk);
+            assert_eq!((desk.state(MONITOR_ID), desk.state(TERMINAL_ID)), (State::Focused, State::Open));
+            // Switched off, the file has the desktops alone.
+            desk.settings_change(Change::Keep).unwrap();
+            assert_eq!(kept(&mut desk), "desktop=\n".repeat(4));
         }
 
         #[test]
