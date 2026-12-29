@@ -745,7 +745,7 @@ pub mod desk {
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
-    use super::wolf_editor::{self, Editor};
+    use super::wolf_editor::{self, Editor, Reach};
     use super::wolf_files::{self, Files};
     use super::wolf_settings::{self, Change, NetNow, Settings};
     use wolfos_model::net_policy::{self, Name, Policy};
@@ -1144,6 +1144,8 @@ pub mod desk {
         /// Until when changes of a program's words are said: a while after a
         /// key or a click.
         listen: u64,
+        /// The last press in one of the desktop's own windows.
+        clicked: Option<Clicked>,
         /// The desktops the windows are on (ADR-0490).
         spaces: Spaces<{ APPS.len() }>,
         /// Programs' images (ADR-0382): WolfGPU textures, each in the range
@@ -1172,11 +1174,23 @@ pub mod desk {
                 trees: [const { access_tree::Kept::new() }; app_windows::SLOTS],
                 listen: 0,
                 spaces: Spaces::new(),
+                clicked: None,
                 images: [None; IMAGES],
             }
         }
     }
 
+    /// A press of the primary button in a window: in which, at which row and
+    /// column, and when, if another soon after makes two of it.
+    #[derive(Clone, Copy)]
+    struct Clicked {
+        id: u32,
+        at: (i32, i32),
+        when: Option<u64>,
+    }
+
+    /// The most ticks between two presses that are one double click.
+    const DOUBLE_TICKS: u64 = 50;
     /// Ticks for which a program's answer to a key or a click is waited for.
     const LISTEN_TICKS: u64 = 200;
     /// Lines a step of the wheel goes on, and the steps taken from one report.
@@ -2930,67 +2944,8 @@ pub mod desk {
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
                     let _ = delivery.and_then(|d| self.settings_window.deliver(d));
-                    match self.settings.key(code as u16, down, self.speed, self.audio, self.setup.ease) {
-                        Change::None => {}
-                        Change::Selection => self.show_settings()?,
-                        Change::Layout(step) => {
-                            self.set_layout(step_layout(self.layout, step))?;
-                            self.store_settings()?;
-                        }
-                        Change::Other(step) => {
-                            self.other = step_layout(self.other, step);
-                            self.store_settings()?;
-                        }
-                        Change::Speed(speed) => {
-                            self.speed = speed;
-                            self.store_settings()?;
-                        }
-                        Change::Volume(volume) => {
-                            self.audio.set_volume(volume);
-                            self.store_settings()?;
-                        }
-                        Change::Mute(muted) => {
-                            self.audio.set_muted(muted);
-                            self.store_settings()?;
-                        }
-                        Change::Scale(screen, step) => {
-                            if let Some(size) = self.sizes()[screen] {
-                                let (w, h) = self.setup.turns[screen].facing(size);
-                                let mut setup = self.setup;
-                                setup.scales[screen] = Viewport::next_scale(w, h, setup.scales[screen], step);
-                                self.change_setup(setup)?;
-                            }
-                        }
-                        Change::Turn(screen, step) => {
-                            let mut setup = self.setup;
-                            setup.turns[screen] = setup.turns[screen].step(step);
-                            self.change_setup(setup)?;
-                        }
-                        Change::Place(step) => self.change_setup(Setup { place: self.setup.place.step(step), ..self.setup })?,
-                        Change::Primary => self.change_setup(Setup { primary: 1 - self.setup.primary, ..self.setup })?,
-                        Change::Network => self.decide_network(&mut |policy| {
-                            (policy.off, policy.damaged) = (!policy.off, false);
-                            true
-                        })?,
-                        Change::App(app, step) => self.decide_network(&mut |policy| {
-                            let name = wolf_settings::NET_APPS[app];
-                            let access = policy.access(name).step(step);
-                            // Nothing is written over a file still to be mended.
-                            !policy.damaged && Name::new(name).is_some_and(|name| policy.set_access(name, access).is_ok())
-                        })?,
-                        Change::Letters(step) => {
-                            let at = LETTERS.iter().position(|&size| size == self.setup.letters).unwrap_or(0) as isize;
-                            let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
-                            self.change_setup(Setup { letters: LETTERS[next], ..self.setup })?;
-                        }
-                        Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
-                        Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
-                        Change::Screen(screen, step) => {
-                            if let Some(size) = self.infos()[screen].next(step, screen > 0) {
-                                self.try_screen(screen, size)?;
-                            }
-                        }
-                    }
+                    let change = self.settings.key(code as u16, down, self.speed, self.audio, self.setup.ease);
+                    self.settings_change(change)?;
                 }
                 Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
                     self.program_key(id, code, down);
@@ -3006,6 +2961,174 @@ pub mod desk {
             }
             self.after()?;
             Ok(Outcome { repaint: self.compose(screen)?, ran, action })
+        }
+
+        /// Do what WolfSettings asked for.
+        #[inline(never)]
+        fn settings_change(&mut self, change: Change) -> Result<(), DeskError> {
+            match change {
+                Change::None => {}
+                Change::Selection => self.show_settings()?,
+                Change::Layout(step) => {
+                    self.set_layout(step_layout(self.layout, step))?;
+                    self.store_settings()?;
+                }
+                Change::Other(step) => {
+                    self.other = step_layout(self.other, step);
+                    self.store_settings()?;
+                }
+                Change::Speed(speed) => {
+                    self.speed = speed;
+                    self.store_settings()?;
+                }
+                Change::Volume(volume) => {
+                    self.audio.set_volume(volume);
+                    self.store_settings()?;
+                }
+                Change::Mute(muted) => {
+                    self.audio.set_muted(muted);
+                    self.store_settings()?;
+                }
+                Change::Scale(screen, step) => {
+                    if let Some(size) = self.sizes()[screen] {
+                        let (w, h) = self.setup.turns[screen].facing(size);
+                        let mut setup = self.setup;
+                        setup.scales[screen] = Viewport::next_scale(w, h, setup.scales[screen], step);
+                        self.change_setup(setup)?;
+                    }
+                }
+                Change::Turn(screen, step) => {
+                    let mut setup = self.setup;
+                    setup.turns[screen] = setup.turns[screen].step(step);
+                    self.change_setup(setup)?;
+                }
+                Change::Place(step) => self.change_setup(Setup { place: self.setup.place.step(step), ..self.setup })?,
+                Change::Primary => self.change_setup(Setup { primary: 1 - self.setup.primary, ..self.setup })?,
+                Change::Network => self.decide_network(&mut |policy| {
+                    (policy.off, policy.damaged) = (!policy.off, false);
+                    true
+                })?,
+                Change::App(app, step) => self.decide_network(&mut |policy| {
+                    let name = wolf_settings::NET_APPS[app];
+                    let access = policy.access(name).step(step);
+                    // Nothing is written over a file still to be mended.
+                    !policy.damaged && Name::new(name).is_some_and(|name| policy.set_access(name, access).is_ok())
+                })?,
+                Change::Letters(step) => {
+                    let at = LETTERS.iter().position(|&size| size == self.setup.letters).unwrap_or(0) as isize;
+                    let next = (at + isize::from(step)).rem_euclid(LETTERS.len() as isize) as usize;
+                    self.change_setup(Setup { letters: LETTERS[next], ..self.setup })?;
+                }
+                Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
+                Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
+                Change::Screen(screen, step) => {
+                    if let Some(size) = self.infos()[screen].next(step, screen > 0) {
+                        self.try_screen(screen, size)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// The primary (0) or secondary (1) button went down in one of the
+        /// desktop's own windows, or up, at (`x`, `y`) of it (ADR-0491).
+        #[inline(never)]
+        fn own_button(&mut self, id: u32, (x, y): (i32, i32), button: u8, down: bool) -> Result<(), DeskError> {
+            let at = self.cell_at(id, x, y);
+            let twice = down && button == 0 && self.twice(id, at);
+            let back = button == 1;
+            match id {
+                _ if button > 1 || back && !down => {}
+                FILES_ID if button == 0 => {
+                    let event = if down { self.files.press_row(at.0, twice) } else { self.files.let_go(at.0) };
+                    self.files_event(event)?;
+                }
+                EDITOR_ID if button == 0 && down => {
+                    self.editor.point(at, if twice { Reach::Word } else if self.shift { Reach::To } else { Reach::At });
+                    self.show_editor()?;
+                }
+                SETTINGS_ID if down => {
+                    let change = match self.settings.click(at.0, back) {
+                        Some(usage) => self.settings.key(usage, true, self.speed, self.audio, self.setup.ease),
+                        None => Change::Selection,
+                    };
+                    self.settings_change(change)?;
+                }
+                MONITOR_ID if down => self.monitor_click(at.0, back)?,
+                _ => {}
+            }
+            Ok(())
+        }
+
+        /// The pointer moves with the primary button held since it went down
+        /// in this window.
+        #[inline(never)]
+        fn own_drag(&mut self, id: u32, x: i32, y: i32) -> Result<(), DeskError> {
+            let at = self.cell_at(id, x, y);
+            if self.helper.clicked.is_some_and(|clicked| clicked.at == at) {
+                return Ok(());
+            }
+            // Where it was last, so that each cell is told of once.
+            if let Some(clicked) = &mut self.helper.clicked {
+                clicked.at = at;
+                clicked.when = None;
+            }
+            match id {
+                FILES_ID => {
+                    let event = self.files.drag_row(at.0);
+                    self.files_event(event)
+                }
+                EDITOR_ID => {
+                    self.editor.point(at, Reach::To);
+                    self.show_editor()
+                }
+                _ => Ok(()),
+            }
+        }
+
+        /// Whether a press in a row of `id` is the second of two. Every
+        /// press is remembered.
+        fn twice(&mut self, id: u32, at: (i32, i32)) -> bool {
+            let before = self.helper.clicked;
+            let twice = before.is_some_and(|before| {
+                (before.id, before.at.0) == (id, at.0) && before.when.is_some_and(|when| self.now.wrapping_sub(when) <= DOUBLE_TICKS)
+            });
+            // A third one is a first again.
+            self.helper.clicked = Some(Clicked { id, at, when: (!twice).then_some(self.now) });
+            twice
+        }
+
+        /// The row and column of a window's text at a place of its content;
+        /// before the first they are less than 0.
+        fn cell_at(&self, id: u32, x: i32, y: i32) -> (i32, i32) {
+            let (w, h) = match id {
+                FILES_ID => self.files_window.cell(),
+                EDITOR_ID => self.editor_window.cell(),
+                SETTINGS_ID => self.settings_window.cell(),
+                _ => self.monitor.cell(),
+            };
+            (y.div_euclid(h.max(1) as i32), x.div_euclid(w.max(1) as i32))
+        }
+
+        /// WolfMonitor's heading turns its pages; a process is chosen, as the
+        /// arrow keys do it.
+        fn monitor_click(&mut self, row: i32, back: bool) -> Result<(), DeskError> {
+            if row == 0 {
+                return self.monitor_key(if back { LEFT } else { RIGHT });
+            }
+            if self.monitor_page != 0 || back {
+                return Ok(());
+            }
+            let (_, rows) = self.monitor.term.size();
+            // The one that is chosen tells where they begin.
+            let marked = |row: usize| self.monitor.term.cell(row, 1).ch() == '>' && self.monitor.term.cell(row, 0).ch() == ' ';
+            let Some(chosen) = (0..rows).find(|&row| marked(row)) else { return Ok(()) };
+            let Some(process) = (row as usize + self.selected).checked_sub(chosen) else { return Ok(()) };
+            if process < MONITOR_PROCS && self.monitor.term.cell(row as usize, 2).ch().is_ascii_digit() {
+                self.selected = process;
+                self.show_monitor()?;
+            }
+            Ok(())
         }
 
         /// Do what WolfFiles asked for.
@@ -4843,10 +4966,14 @@ pub mod desk {
             if let Some(event) = event {
                 self.helper.typed = false;
                 let moved = self.router.handle(&mut self.desktop, event)?;
-                if let Some(Delivery::Pointer { id, x, y, buttons }) = moved
-                    && let Some(slot) = program(id)
-                {
-                    self.windows.push_motion(slot, app_windows::Event::pointer(x, y, buttons));
+                if let Some(Delivery::Pointer { id, x, y, buttons }) = moved {
+                    match program(id) {
+                        Some(slot) => {
+                            self.windows.push_motion(slot, app_windows::Event::pointer(x, y, buttons));
+                        }
+                        None if buttons & 1 != 0 && self.router.captured() == Some(id) => self.own_drag(id, x, y)?,
+                        None => {}
+                    }
                 }
                 match self.drag {
                     Some(drag) if drag.resize => self.drag_resize(drag)?,
@@ -4880,10 +5007,13 @@ pub mod desk {
                 }
                 pressed |= down;
                 let press = self.router.handle(&mut self.desktop, Event::Button { button, down })?;
-                if let Some(Delivery::Button { id, x, y, button, down }) = press
-                    && let Some(slot) = program(id)
-                {
-                    self.windows.push(slot, app_windows::Event::button(x, y, button, down, buttons));
+                if let Some(Delivery::Button { id, x, y, button, down }) = press {
+                    match program(id) {
+                        Some(slot) => {
+                            self.windows.push(slot, app_windows::Event::button(x, y, button, down, buttons));
+                        }
+                        None => self.own_button(id, (x, y), button, down)?,
+                    }
                 }
             }
             *held = buttons;
@@ -9330,6 +9460,86 @@ pub mod desk {
             assert!(b.screen == first);
             // The keys were nobody else's.
             assert_eq!(row(&desk, 1), "wolf:~$");
+        }
+
+        /// Where a cell of a window's text is.
+        fn cell_of(desk: &Desk<'_>, app: u32, (row, col): (i32, i32), (w, h): (u32, u32)) -> (i32, i32) {
+            let (x, y, _, _) = desk.window(app).unwrap();
+            (x + col * w as i32 + 2, y + row * h as i32 + 2)
+        }
+
+        #[test]
+        fn the_mouse_works_inside_the_desktops_own_windows() {
+            let mut b = bufs();
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.tell_ticks(1000);
+            // WolfFiles: a press chooses, two open, and not two far apart.
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            let size = desk.files_window.cell();
+            let (x, y) = cell_of(&desk, FILES_ID, (3, 5), size);
+            click(&mut desk, x, y, &mut b.screen);
+            assert!(files_row(&desk, 3).starts_with(" > notes/"), "{}", files_row(&desk, 3));
+            desk.tell_ticks(1000 + DOUBLE_TICKS + 1);
+            click(&mut desk, x, y, &mut b.screen);
+            assert_eq!(files_row(&desk, 0), " /");
+            click(&mut desk, x, y, &mut b.screen);
+            assert_eq!(files_row(&desk, 0), " /notes");
+            // A third press is no second one.
+            click(&mut desk, x, y, &mut b.screen);
+            let (px, py) = cell_of(&desk, FILES_ID, (0, 2), size);
+            click(&mut desk, px, py, &mut b.screen);
+            click(&mut desk, px, py, &mut b.screen);
+            assert_eq!(files_row(&desk, 0), " /");
+            // hello.txt carried onto notes.
+            let (fx, fy) = cell_of(&desk, FILES_ID, (4, 5), size);
+            let mut held = 0;
+            to(&mut desk, fx, fy, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, y - fy, 1, &mut held, &mut b.screen).unwrap();
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("Let go to move it into /notes."));
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert!(desk.files.exists("notes/hello.txt") && !desk.files.exists("hello.txt"));
+            // WolfEditor: a word by two presses, a part by a drag, typed over.
+            desk.files.go_to("notes");
+            desk.show_files().unwrap();
+            press(&mut desk, 0x08, &mut b.screen);
+            assert_eq!((desk.focused(), desk.editor_path()), (Some(EDITOR_ID), "notes/hello.txt"));
+            let size = desk.editor_window.cell();
+            let (x, y) = cell_of(&desk, EDITOR_ID, (1, 1), size);
+            click(&mut desk, x, y, &mut b.screen);
+            click(&mut desk, x, y, &mut b.screen);
+            press(&mut desk, 0x4c, &mut b.screen);
+            assert!(editor_row(&desk, 1).starts_with(" from WolfFS."), "{}", editor_row(&desk, 1));
+            to(&mut desk, x, y, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(4 * size.0 as i32, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            desk.pointer(9, 0, 0, &mut held, &mut b.screen).unwrap();
+            press(&mut desk, 0x4c, &mut b.screen);
+            assert!(editor_row(&desk, 1).starts_with("  WolfFS."), "{}", editor_row(&desk, 1));
+            // WolfSettings: the pointer's speed chosen, raised and put back.
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            let size = desk.settings_window.cell();
+            let at = (0..30).find(|&row| latin5(&desk.settings_window.terminal().row_text(row)).contains("Pointer speed")).unwrap();
+            let (x, y) = cell_of(&desk, SETTINGS_ID, (at as i32, 5), size);
+            click(&mut desk, x, y, &mut b.screen);
+            assert_eq!(desk.speed(), 1);
+            click(&mut desk, x, y, &mut b.screen);
+            assert_eq!(desk.speed(), 2);
+            for buttons in [2, 0] {
+                desk.pointer(0, 0, buttons, &mut held, &mut b.screen).unwrap();
+            }
+            assert_eq!(desk.speed(), 1);
+            // WolfMonitor's heading turns its pages.
+            taskbar_button(&mut desk, 1, &mut b.screen);
+            let (x, y) = cell_of(&desk, MONITOR_ID, (0, 3), desk.monitor.cell());
+            click(&mut desk, x, y, &mut b.screen);
+            assert_eq!(desk.monitor_page, 1);
+            for buttons in [2, 0] {
+                desk.pointer(0, 0, buttons, &mut held, &mut b.screen).unwrap();
+            }
+            assert_eq!(desk.monitor_page, 0);
         }
 
         fn files_row(desk: &Desk<'_>, row: usize) -> String {

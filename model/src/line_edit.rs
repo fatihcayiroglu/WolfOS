@@ -74,6 +74,17 @@ fn seen_step(lead: &str, line: &str, at: usize, right: bool) -> Option<Step> {
     })
 }
 
+/// From where to where the word at `at` goes, or what stands there if it is
+/// none.
+pub fn word_at(text: &str, at: usize) -> (usize, usize) {
+    let is = |ch: char| ch.is_alphanumeric() || crate::unicode_text::is_mark(ch) || ch == '_';
+    if !text[at..].starts_with(is) {
+        return (at, if at < text.len() { crate::unicode_text::next_cluster(text, at) } else { at });
+    }
+    let start = text[..at].char_indices().rev().take_while(|&(_, ch)| is(ch)).last().map_or(at, |(n, _)| n);
+    (start, word(text, at, true))
+}
+
 /// The start of the word before `at`, or the end of the one after it.
 pub fn word(text: &str, at: usize, forward: bool) -> usize {
     let is = |ch: char| ch.is_alphanumeric() || crate::unicode_text::is_mark(ch) || ch == '_';
@@ -330,6 +341,18 @@ mod tests {
             }
             assert_eq!(walk("", &text, left, true).0.len(), places.len(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_word_is_found_from_any_letter_of_it() {
+        let text = "ab  naïve_1, नमस्ते日";
+        for (at, word) in [(0, "ab"), (1, "ab"), (2, " "), (3, " "), (4, "naïve_1"), (10, "naïve_1"), (12, ",")] {
+            let (from, to) = word_at(text, at);
+            assert_eq!(&text[from..to], word, "{at}");
+        }
+        let (from, to) = word_at(text, 17);
+        assert_eq!(&text[from..to], "नमस्ते日");
+        assert_eq!((word_at(text, text.len()), word_at("", 0)), ((text.len(), text.len()), (0, 0)));
     }
 
     #[test]
