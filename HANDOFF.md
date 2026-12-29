@@ -41,9 +41,10 @@ Alt+Shift+Tab düzeltmesi ADR-0468'de yeniden yapıldı.
 
 ## Sıradaki işler
 
-1. Depolama paketinin PR'ı (`claude/vigilant-curie-djd7ef`): P0 + uyarı denetimi, birleştirme, main CI.
-2. PR 695 (`claude/sweet-darwin-ihya4k`, başka oturum) USB, AMD-Vi, USB ses, touchpad ve
-   algılayıcıları ADR-0473..0479 ile yapıyor. Bunları yeniden yapma, o dala dokunma. Yukarıdaki
+1. PR 696 (depolama, `claude/vigilant-curie-djd7ef`): ilk head'de P0 ve denetim yeşildi; main (PR 695 ile)
+   dala alındı, CI yeniden koşuyor. Yeşilse ve main `71abcc2` P0'ı yeşilse birleştir, sonra main CI'ı doğrula.
+2. PR 695 (`claude/sweet-darwin-ihya4k`, başka oturum) birleşti: USB, AMD-Vi, USB ses, touchpad ve
+   algılayıcılar ADR-0473..0479. Bunları yeniden yapma, o dala dokunma. Yukarıdaki
    "kurtarılamayanlar" listesi o PR ile karşılanıyor.
 3. Sonra o PR'da olmayanlar: WolfPower'ın kalanı (tickless, C/P durumları, askıya alma), öteki paketler.
 
