@@ -2723,6 +2723,9 @@ pub mod desk {
         /// whoever has the disk could read it (ADR-0513).
         #[cfg(protected_desktop)]
         pub fn guarded(&self) -> Option<&'static str> {
+            if self.comes_back() {
+                return Some("another_session_is_on_the_disk");
+            }
             (self.setup.vault.is_none() && !self.setup.exposed).then_some(crate::desktop_shell::NOT_ALLOWED)
         }
 
@@ -4433,6 +4436,20 @@ pub mod desk {
             self.after()
         }
 
+        /// Before `start`: a machine that hibernated is on the disk, and only
+        /// the passphrase of `record` brings it back.
+        #[cfg(any(test, protected_desktop))]
+        pub fn expect(&mut self, record: Record) {
+            self.helper.asking = Asking::new(Purpose::Resume, Some(record));
+            self.helper.letters = Keymap::new(self.layout.into());
+        }
+
+        /// The passphrase there is.
+        #[cfg(protected_desktop)]
+        pub fn passphrase(&self) -> Option<Record> {
+            self.setup.vault
+        }
+
         /// Lock the desktop, if there is a passphrase and it is not locked.
         pub fn lock(&mut self) -> Result<(), DeskError> {
             match &self.helper.asking {
@@ -4496,6 +4513,12 @@ pub mod desk {
             self.after()
         }
 
+        /// Why a passphrase is asked for, if one is.
+        #[cfg(any(test, wolfos_desktop))]
+        pub fn asks_for(&self) -> Option<Purpose> {
+            self.helper.asking.as_ref().map(Asking::purpose)
+        }
+
         /// The passphrase to be tried, if one is.
         pub fn to_try(&self) -> Option<Work<'_>> {
             self.helper.asking.as_ref().and_then(Asking::work)
@@ -4538,8 +4561,6 @@ pub mod desk {
             let second = self.helper.letters.pending();
             if usage == SPACE && self.gui && down {
                 self.swap_layouts()?;
-                self.helper.letters = Keymap::new(self.layout.into());
-                self.helper.letters.set_caps_lock(self.caps);
                 return Ok(self.desktop.damage_all());
             }
             let now = self.now * TICK_MS / 1000;
@@ -4549,6 +4570,8 @@ pub mod desk {
                 ENTER | launcher::KEYPAD_ENTER => asking.enter(now),
                 ESCAPE => asking.escape(),
                 BACKSPACE => asking.back(),
+                // A shortcut of the desktop, and it does nothing here.
+                _ if self.gui => vault::Event::None,
                 _ => {
                     let mut event = vault::Event::None;
                     for (key, mods) in first.into_iter().chain(second) {
@@ -4621,7 +4644,7 @@ pub mod desk {
                     now.text(&mut text);
                     text
                 });
-                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, layout: self.layout.name(), caps: self.caps, theme };
+                let shown = lock_screen::Shown { asking, pause: self.helper.asked, time, layout: self.layout.name(), caps: self.caps, language: self.setup.ease.language, theme };
                 let high = area.h - board.map_or(0, |board| board.3.min(area.h));
                 lock_screen::paint(painter, (area.x, area.y), (area.w, high), &shown);
             }
@@ -4837,6 +4860,7 @@ pub mod desk {
             self.files_window.keymap().set_layout(keys);
             self.editor_window.keymap().set_layout(keys);
             self.program_keys.set_layout(keys);
+            self.helper.letters.set_layout(keys);
             self.show_status()?;
             self.show_settings()
         }
@@ -8119,6 +8143,10 @@ pub mod desk {
         /// Write the layout and pointer speed in use to WolfFS, in one
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
+            // Another machine waits on the disk: one change, and it is lost.
+            if self.comes_back() {
+                return Ok(());
+            }
             let mut text = [0u8; wolf_settings::FILE_BYTES];
             let n = wolf_settings::store((self.layout, self.other), self.speed, self.audio, self.setup, self.zone, self.chosen, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
@@ -12517,6 +12545,184 @@ pub mod desk {
             assert!(desk.helper.panel_from.is_none() && desk.launcher_open());
             press(&mut desk, ESCAPE, &mut b.screen);
             assert!(desk.focused().and_then(app_of).is_some());
+        }
+
+        /// What there is for the passphrase whose public key is all `n`.
+        fn record(n: u8) -> Record {
+            Record { cost: wolfos_model::argon2id::Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [n; 32] }
+        }
+
+        /// Press Enter, and have what was typed give the key `n`.
+        fn answer(desk: &mut Desk<'_>, typed: &str, n: u8, screen: &mut dyn Output) -> Tried {
+            press(desk, ENTER_KEY, screen);
+            assert_eq!(desk.to_try().map(|work| work.phrase.to_vec()), Some(typed.as_bytes().to_vec()));
+            let tried = desk.tried(record(n)).unwrap();
+            desk.compose(screen).unwrap();
+            tried
+        }
+
+        #[test]
+        fn a_locked_desktop_shows_and_takes_nothing_but_the_passphrase() {
+            const L_KEY: u16 = 0x0f;
+            let mut seen: Vec<Vec<u32>> = Vec::new();
+            for text in [&b"echo first secret"[..], b"ls"] {
+                let mut b = bufs();
+                let mut desk = open!(1280, 800, b).unwrap();
+                desk.start(facts(), &mut b.screen).unwrap();
+                desk.focus_app(TERMINAL_ID).unwrap();
+                // Without a passphrase there is nothing to lock with.
+                chord(&mut desk, &[LEFT_GUI], L_KEY, &mut b.screen);
+                assert!(!desk.locked() && hint(&desk).contains("vault set"));
+                desk.setup.vault = Some(record(1));
+                say(&mut desk, text, &mut b.screen);
+                let line = row(&desk, 1);
+                chord(&mut desk, &[LEFT_GUI], L_KEY, &mut b.screen);
+                assert!(desk.locked() && !desk.launcher_open());
+                desk.notify(b"a letter from somebody").unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                seen.push(b.screen.clone());
+                // No shortcut, picture or button of the desktop does a thing.
+                for (with, key) in [(0xe2, TAB), (LEFT_GUI, N), (LEFT_GUI, TAB), (0xe2, F4), (0xe0, 0x06)] {
+                    chord(&mut desk, &[with], key, &mut b.screen);
+                }
+                press(&mut desk, LEFT_GUI, &mut b.screen);
+                assert_eq!(press(&mut desk, PRINT_SCREEN, &mut b.screen).action, Action::None);
+                wolf_button(&mut desk, &mut b.screen);
+                assert!(desk.locked() && !desk.launcher_open() && desk.helper.view.is_none() && desk.focused() == Some(TERMINAL_ID));
+                assert!(b.screen == *seen.last().unwrap());
+                say(&mut desk, b"wrong one", &mut b.screen);
+                assert!(b.screen != *seen.last().unwrap());
+                assert_eq!(answer(&mut desk, "wrong one", 2, &mut b.screen), Tried::Wrong);
+                assert!(desk.locked());
+                say(&mut desk, b"right one", &mut b.screen);
+                assert_eq!(answer(&mut desk, "right one", 1, &mut b.screen), Tried::Open);
+                assert!(!desk.locked() && desk.focused() == Some(TERMINAL_ID));
+                // Nothing typed there came here, and here it goes on.
+                assert_eq!(row(&desk, 1), line);
+                say(&mut desk, b"x", &mut b.screen);
+                assert_eq!(row(&desk, 1), line.clone() + "x");
+                let mut whole = vec![0; b.screen.len()];
+                desk.desktop.damage_all();
+                desk.compose(&mut whole).unwrap();
+                assert!(whole == b.screen);
+            }
+            // Whatever was open, the locked screen is the same.
+            assert!(seen[0] == seen[1]);
+        }
+
+        #[test]
+        fn a_passphrase_is_chosen_kept_and_taken_back() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            let stored = |desk: &mut Desk<'_>| {
+                let mut text = [0; wolf_settings::FILE_BYTES];
+                let n = desk.files.read_file(wolf_settings::FILE, &mut text).unwrap_or(0);
+                wolf_settings::load(&text[..n]).setup.and_then(|setup| setup.vault)
+            };
+            say(&mut desk, b"vault set", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.asks_for() == Some(Purpose::Set) && !desk.locked());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(desk.asks_for().is_none() && stored(&mut desk).is_none());
+            say(&mut desk, b"vault set", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"a long one", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.to_try().is_none());
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Keep(record(5)));
+            assert!(desk.asks_for().is_none() && stored(&mut desk) == Some(record(5)));
+            assert_eq!(desk.setup.vault, Some(record(5)));
+            say(&mut desk, b"lock", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(desk.locked());
+            say(&mut desk, b"a long one", &mut b.screen);
+            answer(&mut desk, "a long one", 5, &mut b.screen);
+            say(&mut desk, b"vault remove", &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            say(&mut desk, b"not that", &mut b.screen);
+            assert_eq!(answer(&mut desk, "not that", 6, &mut b.screen), Tried::Wrong);
+            assert_eq!(stored(&mut desk), Some(record(5)));
+            say(&mut desk, b"a long one", &mut b.screen);
+            assert_eq!(answer(&mut desk, "a long one", 5, &mut b.screen), Tried::Remove);
+            assert!(stored(&mut desk).is_none() && desk.setup.vault.is_none());
+        }
+
+        #[test]
+        fn while_another_session_waits_on_the_disk_nothing_is_written() {
+            for back in [true, false] {
+                let mut b = bufs();
+                let mut desk = open!(800, 600, b).unwrap();
+                desk.expect(record(1));
+                desk.start(facts(), &mut b.screen).unwrap();
+                let before = desk.files_summary();
+                assert!(desk.comes_back() && desk.locked());
+                chord(&mut desk, &[LEFT_GUI], SPACE, &mut b.screen);
+                desk.close_files();
+                desk.power_off().unwrap();
+                assert_eq!((desk.files_summary(), desk.decided()), (before, None));
+                if back {
+                    say(&mut desk, b"proper one", &mut b.screen);
+                    assert_eq!(answer(&mut desk, "proper one", 1, &mut b.screen), Tried::Open);
+                    // What is shown stays until that machine is there.
+                    assert!(desk.locked() && desk.decided() == Some(true));
+                } else {
+                    press(&mut desk, ESCAPE, &mut b.screen);
+                    assert_eq!(desk.decided(), None);
+                    press(&mut desk, ESCAPE, &mut b.screen);
+                    assert_eq!(desk.decided(), Some(false));
+                }
+                assert_eq!(desk.files_summary(), before);
+                desk.go_on_alone().unwrap();
+                assert!(!desk.comes_back() && !desk.locked());
+                assert!(desk.store_settings().is_ok() && desk.files_summary() != before);
+            }
+        }
+
+        #[test]
+        fn a_locked_screen_fits_and_counts_down_and_its_keys_can_be_touched() {
+            for (w, h) in [(640, 480), (800, 600), (1280, 720), (1920, 1080)] {
+                let mut b = bufs();
+                let mut desk = open!(w, h, b).unwrap();
+                desk.set_display(w.into(), h.into());
+                desk.start(facts(), &mut b.screen).unwrap();
+                desk.setup.vault = Some(record(1));
+                desk.lock().unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                let plain = b.screen.clone();
+                for n in 0..3 {
+                    say(&mut desk, b"wrong", &mut b.screen);
+                    assert_eq!(answer(&mut desk, "wrong", 2, &mut b.screen), Tried::Wrong, "{n}");
+                }
+                let waiting = b.screen.clone();
+                desk.tell_ticks(200);
+                assert!(desk.step_motion(200, &mut b.screen).unwrap().is_some() && b.screen != waiting);
+                say(&mut desk, b"right", &mut b.screen);
+                press(&mut desk, ENTER_KEY, &mut b.screen);
+                assert!(desk.to_try().is_none(), "too soon");
+                desk.tell_ticks(600);
+                desk.step_motion(600, &mut b.screen).unwrap();
+                assert_eq!(answer(&mut desk, "right", 1, &mut b.screen), Tried::Open);
+                desk.lock().unwrap();
+                desk.compose(&mut b.screen).unwrap();
+                assert!(b.screen == plain, "{w}x{h}");
+                // A finger brings the keyboard on the screen, and it writes.
+                let mut held = 0;
+                to(&mut desk, 5, 5, &mut held, &mut b.screen);
+                desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+                desk.finger(&mut b.screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+                assert!(desk.helper.boarded);
+                let (x, y, bw, bh) = desk.window(BOARD_ID).unwrap();
+                let key = screen_keys::keys(bw, bh).find(|key| key.usage == usage(b'k')).unwrap();
+                click(&mut desk, x + key.x + 3, y + key.y + 3, &mut b.screen);
+                while let Some((usage, down)) = desk.take_typed() {
+                    desk.board_key(usage, down, facts, &mut b.screen).unwrap();
+                }
+                assert_eq!(answer(&mut desk, "k", 1, &mut b.screen), Tried::Open);
+            }
         }
 
         #[test]

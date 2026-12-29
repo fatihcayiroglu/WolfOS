@@ -16,7 +16,10 @@ QEMU process that shares nothing with it but the disk's image:
    always;
 4. a laptop whose lid was told to do so hibernates when it is closed, and any
    laptop when its battery is empty, before it is switched off;
-5. WolfOS started from the CD, or without a disk, does not hibernate and goes on.
+5. WolfOS started from the CD, or without a disk, does not hibernate and goes on;
+6. with a passphrase (ADR-0524) and no word about unprotected states, the state
+   comes back for who types it and for nobody else, a person may start without
+   it, and a desktop that was locked or slept takes nothing but the passphrase.
 
 This proves nothing about physical machines, where WolfOS refuses to sleep.
 """
@@ -28,7 +31,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from e1000e_desktop_smoke import ONLINE, PAGE, Host, page
+from e1000e_desktop_smoke import ONLINE, PAGE, Host, command, page
 from protected_desktop_smoke import AMD_UNIT_DEVICE, ATTACHED, FORBIDDEN, NETWORK, TONE, UNIT_DEVICE, USB, sound
 from qemu_desktop_sleep_smoke import AWAKE, DESKTOP, WOKEN, Sleeper, check_cores
 from qemu_desktop_sensors_smoke import SHUT, TABLE, WALL
@@ -38,7 +41,7 @@ DISK_BYTES = 256 << 20
 MAGIC = b"WolfOS sleeps 1\0"
 BLOCK = 512
 SLEEPING = re.compile(r"^WOLFOS_SLEEPING state=disk pci=(\d+) processors_stopped=(\d+) vector=0x[0-9a-f]+ trampoline_bytes=\d+$")
-STORED = re.compile(r"^WOLFOS_HIBERNATED frames=(\d+) stored=(\d+)$")
+STORED = re.compile(r"^WOLFOS_HIBERNATED frames=(\d+) stored=(\d+) passphrase=([01])$")
 LEAP = re.compile(r"^WOLFOS_LEAP frames=(\d+) tables=\d+ code=\d+$")
 VOID = re.compile(r"^WOLFOS_HIBERNATION_VOID reason=(\w+)$")
 BAD = FORBIDDEN + ("WOLFOS_SLEEP_FAILED", "WOLFOS_SLEEP_REFUSED", "WOLFOS_HIBERNATION_ERROR", "WOLFOS_USB_TROUBLE",
@@ -75,7 +78,7 @@ def check_gone(output, cpus):
         return "the memory was not put on the disk"
     if int(sleeping[1][2]) != cpus - 1:
         return f"{sleeping[1][2]} processors were stopped, want {cpus - 1}"
-    frames, kept = map(int, stored[1].groups())
+    frames, kept = int(stored[1][1]), int(stored[1][2])
     if not 0 < kept < frames:
         return f"{kept} of {frames} frames were stored"
     return frames
@@ -446,10 +449,89 @@ def refused(iso, installed):
     print("PASS: started from the CD, or without a disk, the machine does not hibernate and goes on", flush=True)
 
 
+PHRASE, WRONG = "a grey wolf at 3", "a grey wolf at 4"
+
+
+def say(desktop, phrase, purpose, result):
+    start = len(desktop.output)
+    command(desktop.qmp, phrase)
+    desktop.wait(f"WOLFOS_VAULT purpose={purpose} result={result}\r\n", start)
+
+
+def passphrase(installed):
+    with tempfile.TemporaryDirectory(prefix="wolfos-hibernate-") as folder:
+        root = Path(folder)
+        image, kept = root / "disk.img", root / "kept.img"
+        shutil.copyfile(installed, image)
+        machine = Machine(root, image)
+
+        def locked(desktop):
+            desktop.enter("power hibernate off", "WOLFOS_DESKTOP_SETTINGS_SAVED ")
+            desktop.enter("vault set", "WOLFOS_DESKTOP_COMMAND name=vault")
+            command(desktop.qmp, PHRASE)
+            say(desktop, PHRASE, "set", "kept")
+            desktop.enter("lock", "WOLFOS_DESKTOP_COMMAND name=lock\r\n")
+            start = len(desktop.output)
+            say(desktop, "poweroff", "unlock", "wrong")
+            say(desktop, PHRASE, "unlock", "open")
+            if b"WOLFOS_DESKTOP_COMMAND" in desktop.output[start:]:
+                raise ValueError("a locked desktop took a command")
+            desktop.nap()
+            say(desktop, PHRASE, "unlock", "open")
+            desktop.start("spin", allow=False)
+            leave(desktop)
+
+        def back(desktop):
+            desktop.wait("WOLFOS_HIBERNATION_ASKS\r\n")
+            say(desktop, WRONG, "resume", "wrong")
+            say(desktop, PHRASE, "resume", "open")
+            desktop.wait("WOLFOS_DESKTOP_AWAKE ")
+            desktop.hear(1)
+            # There it is not locked: whoever is here has said the words.
+            desktop.kill("spin", 1)
+            desktop.enter("disk check", "WOLFOS_DESKTOP_COMMAND name=disk_check\r\n")
+            desktop.halt()
+
+        def without(desktop):
+            desktop.wait("WOLFOS_HIBERNATION_ASKS\r\n")
+            for _ in range(2):
+                desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": "esc"}])
+                time.sleep(1)
+            desktop.wait("WOLFOS_HIBERNATION_VOID ")
+            desktop.enter("vault remove", "WOLFOS_DESKTOP_COMMAND name=vault")
+            say(desktop, PHRASE, "remove", "removed")
+            desktop.enter("hibernate", "WOLFOS_DESKTOP_COMMAND name=hibernate\r\n")
+            desktop.hear(1)
+            desktop.halt()
+
+        output = machine.run("a passphrase", locked)
+        frames = check_gone(output[output.index("WOLFOS_DESKTOP_AWAKE "):], 2)
+        if not isinstance(frames, int):
+            raise ValueError(frames)
+        if " passphrase=1\r\n" not in output or len(headers(image)) != 1:
+            raise ValueError("the state is not sealed with the passphrase")
+        if PHRASE.encode() in image.read_bytes():
+            raise ValueError("the passphrase is on the disk")
+        shutil.copyfile(image, kept)
+        output = machine.run("the passphrase again", back)
+        # Until then it is a desktop like any other, that asks.
+        said = output.index("WOLFOS_VAULT purpose=resume result=open")
+        require(check_back(output[said:], frames, 1, ("nvme",)))
+        if headers(image):
+            raise ValueError("the state is still on the disk")
+        shutil.copyfile(kept, image)
+        output = machine.run("without it", without)
+        require(check_void(output, "left_by_the_person"))
+        if headers(image) or "WOLFOS_SLEEPING" in output:
+            raise ValueError("a state is on the disk that nobody asked for")
+    print("PASS: a session on the disk came back for the passphrase alone, and a locked desktop opened for it alone",
+          flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("iso", type=Path)
-    parser.add_argument("--only", choices=("vtd", "amdvi", "cpus", "void", "laptop", "refused"))
+    parser.add_argument("--only", choices=("vtd", "amdvi", "cpus", "void", "laptop", "refused", "passphrase"))
     parser.add_argument("--cpus", default="1,2,4,8,16")
     arguments = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wolfos-hibernate-") as folder:
@@ -457,6 +539,7 @@ def main():
             installed = install(arguments.iso, Path(folder))
             tests = {
                 "refused": lambda: refused(arguments.iso, installed), "void": lambda: voided(installed),
+                "passphrase": lambda: passphrase(installed),
                 "laptop": lambda: laptop(installed),
                 "cpus": lambda: [processors(installed, int(cpus)) for cpus in arguments.cpus.split(",")],
                 "vtd": lambda: with_devices(installed, UNIT_DEVICE, "behind VT-d"),

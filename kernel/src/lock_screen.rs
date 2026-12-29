@@ -2,7 +2,9 @@
 //! time, what is asked, a dot for each letter, and nothing of the desktop.
 //! Pure: no devices, no allocation; the desk says what is so.
 
+use wolfos_model::narrator::own;
 use wolfos_model::paint::{Covers, Painter};
+use wolfos_model::speech::Language;
 use wolfos_model::theme::Theme;
 use wolfos_model::vault::{Asking, Purpose, Said, Stage};
 
@@ -18,6 +20,7 @@ pub struct Shown<'a> {
     pub time: Option<[u8; 16]>,
     pub layout: &'a str,
     pub caps: bool,
+    pub language: Language,
     pub theme: Theme,
 }
 
@@ -96,13 +99,13 @@ pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high
     let large = high >= 320;
     let clock = if large { 600 } else { 200 };
     // The time, the date, the title, the box and what is said below it.
-    let needed = height(clock) + 24 + 150;
+    let needed = height(clock) + 24 + 170;
     let mut y = top + ((high as i32 - needed) / 2).max(4);
     if let Some(time) = shown.time.as_ref().and_then(|time| core::str::from_utf8(time).ok()) {
         y = write(painter, all, y, &time[11..], clock, (white, ground));
         y = write(painter, all, y, &time[..10], 100, (plain, ground)) + if large { 24 } else { 6 };
     }
-    y = write(painter, all, y, title(shown.asking), 200, (white, ground)) + 4;
+    y = write(painter, all, y, own(title(shown.asking), shown.language), 200, (white, ground)) + 4;
     // The box, with a dot for each letter as long as they fit.
     const STEP: u32 = 10;
     let (box_w, box_h) = (wide.saturating_sub(16).min(320), 26);
@@ -116,16 +119,54 @@ pub fn paint(painter: &mut Painter<'_, '_>, (left, top): (i32, i32), (wide, high
     }
     y += box_h as i32 + 8;
     let text = (left + 8, wide.saturating_sub(16));
-    y = write(painter, text, y, hint(shown.asking), 100, (plain, ground));
+    y = write(painter, text, y, own(hint(shown.asking), shown.language), 100, (plain, ground));
     if shown.pause != 0 {
-        let mut digits = *b"Again in 000 seconds";
-        for (at, place) in [(9, 100), (10, 10), (11, 1)] {
-            digits[at] = b'0' + (shown.pause.min(999) / place % 10) as u8;
+        let mut digits = *b"000";
+        for (digit, place) in digits.iter_mut().zip([100, 10, 1]) {
+            *digit = b'0' + (shown.pause.min(999) / place % 10) as u8;
         }
+        y = write(painter, text, y, own("Seconds until the next try", shown.language), 100, (plain, ground));
         y = write(painter, text, y, core::str::from_utf8(&digits).unwrap_or(""), 100, (plain, ground));
     }
     y = write(painter, text, y + 4, shown.layout, 100, (line, ground));
     if shown.caps {
-        write(painter, text, y, "Caps Lock is on", 100, (white, ground));
+        write(painter, text, y, own("Caps Lock is on", shown.language), 100, (white, ground));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wolfos_model::argon2id::Cost;
+    use wolfos_model::vault::Record;
+
+    #[test]
+    fn everything_said_is_said_in_turkish_too() {
+        let record = Record { cost: Cost { blocks: 64, passes: 1 }, salt: [1; 16], public: [1; 32] };
+        let other = Record { public: [2; 32], ..record };
+        let same = |asking: &Asking| {
+            for word in [title(asking), hint(asking)] {
+                assert!(own(word, Language::Turkish) != word, "{word}");
+                assert_eq!(own(word, Language::English), word);
+            }
+        };
+        for (purpose, known) in [(Purpose::Unlock, true), (Purpose::Resume, true), (Purpose::Set, false), (Purpose::Remove, true)] {
+            let mut asking = Asking::new(purpose, known.then_some(record)).unwrap();
+            same(&asking);
+            asking.escape();
+            same(&asking);
+            for phrase in ["short", "long enough", "another one", "long enough", "long enough"] {
+                asking.write(phrase);
+                asking.enter(0);
+                same(&asking);
+                if asking.busy() {
+                    asking.answer(other, 0);
+                    same(&asking);
+                }
+            }
+        }
+        for word in ["Seconds until the next try", "Caps Lock is on"] {
+            assert!(own(word, Language::Turkish) != word);
+        }
     }
 }
