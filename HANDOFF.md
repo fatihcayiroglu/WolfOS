@@ -11,8 +11,12 @@ başına masaüstü; 0498 pencere yerleşiminin geri gelmesi; 0499 bildirim pane
 sıçrayan tuşlar, imleç rengi, renk filtreleri, bildirim uyarıları; 0501 hareket çerçevesi ve kapatma; 0502 başlatıcıda arama.
 0496'ya kadar tam QEMU listesi geçti. 0501'e kadar dört sürüm 0 uyarı, yığın 30680/32768.
 
-Kalan: pencere/simge tasarımı, WolfFont kalanları, yüksek çözünürlük ölçümü, QEMU testlerine yeni özellikler,
-paket kapanışı. Boş ADR: 0503. (Aşağıdaki notlar daha eskidir.)
+0503 harf kenarlarında alt piksel; 0504 pencere/başlatıcı tasarımı; 0505 programlara tema bilgisi (EV_LOOK) ve
+bildirim çağrısı (37); yeni `qemu_desktop_comfort_smoke.py`. 0505 imajında session, comfort, pictures geçti.
+
+Kalan: yalnızca paket kapanışı (make test, tam QEMU listesi, access, dört sürüm, PR, P0, birleştirme, main CI, dil
+başına satır raporu). Boş ADR: 0506. PR #698 0485-0490 ve 89-92 çağrılarını kullanıyor; önce o girerse main'i al.
+(Aşağıdaki notlar daha eskidir.)
 
 ## Güncelleme 2026-12-28 (3) — depolama paketi
 
