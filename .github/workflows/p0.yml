@@ -455,7 +455,8 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: x86_64-unknown-none
+          # The second for the Windows programs WolfBridge is tested with.
+          targets: x86_64-unknown-none, x86_64-pc-windows-msvc
           components: rust-src
       - name: Normal boot ends in the desktop; QEMU PS/2 keyboard and mouse type, click and drag a window, screendump, poweroff
         run: make desktop-session-smoke
@@ -471,6 +472,8 @@ jobs:
         run: make desktop-touchpad-smoke
       - name: Programs that raise every exception they can end only themselves, on one processor and on another's
         run: make desktop-fault-smoke
+      - name: Windows programs on the desktop, on one processor and on two; Ninja builds a program with YASM that runs too
+        run: make desktop-windows-smoke
       - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
         run: make desktop-camera-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten
