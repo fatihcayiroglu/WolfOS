@@ -316,11 +316,28 @@ fn secret_at(line: &str, added: &str) -> bool {
 
 /// One of the narrator's words in `language`: itself where there is no other.
 pub fn own(word: &str, language: Language) -> &str {
-    const TURKISH: [(&str, &str); 65] = [
+    const TURKISH: [(&str, &str); 82] = [
         ("list", "liste"), ("label", "etiket"), ("group", "grup"), ("menu", "menü"), ("text", "metin"), ("buttons", "düğmeler"), ("button", "düğme"), ("program", "program"),
         ("nothing chosen", "seçili öğe yok"), ("edit", "düzenleme"), ("item", "öğe"), ("heading", "başlık"), ("check box", "onay kutusu"),
         ("slider", "kaydırıcı"), ("password", "parola"), ("picture", "resim"), ("on", "açık"), ("off", "kapalı"), ("not available", "kullanılamaz"),
         ("Taskbar", "Görev çubuğu"), ("Wolf menu", "Wolf menüsü"), ("Task view", "Görev görünümü"), ("Notices", "Bildirimler"), ("windows", "pencereler"), ("no windows", "pencere yok"), ("Desktop", "Masaüstü"), ("closed", "kapalı"), ("minimised", "küçültülmüş"), ("on another desktop", "başka masaüstünde"),
+        // The locked screen.
+        ("Seconds until the next try", "Yeni denemeye kalan saniye"), ("Caps Lock is on", "Caps Lock açık"),
+        ("Choose a passphrase", "Bir parola seçin"),
+        ("The same once more", "Aynısını bir daha yazın"),
+        ("Locked", "Kilitli"),
+        ("This machine hibernated", "Bu makine oturumu diske kaydetti"),
+        ("The passphrase there is now", "Şimdiki parola"),
+        ("One moment", "Bir saniye"),
+        ("That is not the passphrase", "Parola bu değil"),
+        ("It takes 8 characters or more", "En az 8 karakter gerekli"),
+        ("They were not the same. Once more from the beginning", "İkisi aynı değildi. Baştan bir daha"),
+        ("Esc again starts without it: what was open is lost", "Bir daha Esc onsuz başlatır: açık olanlar kaybolur"),
+        ("8 characters or more. If it is forgotten nobody can open what it locks", "En az 8 karakter. Unutulursa kilitlediğini kimse açamaz"),
+        ("Enter keeps it, Esc leaves everything as it was", "Enter kaydeder, Esc her şeyi olduğu gibi bırakır"),
+        ("Type the passphrase, then Enter", "Parolayı yazıp Enter'a basın"),
+        ("Its passphrase, then Enter, goes on with it. Esc starts without it", "Parolası ve Enter oturumu sürdürür. Esc onsuz başlatır"),
+        ("Enter goes on, Esc leaves everything as it was", "Enter sürdürür, Esc her şeyi olduğu gibi bırakır"),
         ("open", "açık"), ("blank", "boş"), ("deleted", "silindi"), ("hidden", "gizli"), ("capital", "büyük"), ("end of line", "satır sonu"),
         ("space", "boşluk"), ("full stop", "nokta"), ("comma", "virgül"), ("colon", "iki nokta"), ("semicolon", "noktalı virgül"),
         ("exclamation mark", "ünlem"), ("question mark", "soru işareti"), ("apostrophe", "kesme"), ("quotation mark", "tırnak"),

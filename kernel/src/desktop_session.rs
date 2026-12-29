@@ -1646,6 +1646,9 @@ fn save_power(busy: bool, desk: &mut Desk<'_>, shown: &mut Shown<'_>) {
     let step = policy.step(seconds(), profile, lid, &crate::acpi_sensors::readings(), busy);
     if let Some(light) = step.light {
         shown.set_light(desk, light);
+        if light == power_policy::Light::Dark && let Err(error) = desk.left_alone() {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=lock reason={error}\n"));
+        }
         serial::write_fmt(format_args!("WOLFOS_POWER_LIGHT light={light:?} profile={}\n", profile.code()));
     }
     light_panel(desk, policy.light());
@@ -1968,7 +1971,7 @@ const PROVEN_TICKS: u64 = 30 * user_app::TICK_HZ as u64;
 /// A kernel on trial has shown the desktop, with the person's files, for long
 /// enough, or they used it to end the session: WolfStart keeps it (ADR-0459).
 fn prove(desk: &mut Desk<'_>) {
-    if !crate::trial::on() {
+    if !crate::trial::on() || desk.comes_back() {
         return;
     }
     crate::trial::end();
@@ -2043,7 +2046,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets, services: &Ref
             return true;
         }
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) => {}
+        Action::None | Action::Layout(_) | Action::Scale(_) | Action::Resolution(..) | Action::Setup(_) | Action::Zone(_) | Action::Network | Action::Edit | Action::Open(_) | Action::Show(_) | Action::Wait | Action::Tree | Action::Screenshot(_) | Action::Lock | Action::Ask(_) => {}
         Action::Halt => {
             return true;
         }
@@ -2127,21 +2130,33 @@ fn doze<'d>(
     (packets, keyboard, pointer, look): (&mut ps2_mouse::Packets, &mut bool, &mut bool, &mut u64),
 ) {
     let asked = ASKED.load(Ordering::Relaxed);
-    if asked == 0 || user_app::ticks() < asked {
+    // The passphrase of the machine that hibernated was typed.
+    let back = desk.decided() == Some(true);
+    if !back && (asked == 0 || user_app::ticks() < asked) {
         return;
     }
     ASKED.store(0, Ordering::Relaxed);
-    let refused = crate::desktop_sleep::refusal().or((!shown.returns()).then_some("unknown_display"));
+    let refused = crate::desktop_sleep::refusal().or((!back && !shown.returns()).then_some("unknown_display"));
     // Their slices end first: nothing may use the devices any more.
-    let way = if ON_DISK.load(Ordering::Relaxed) { Way::Disk } else { Way::Memory };
+    let way = if back { Way::Back } else if ON_DISK.load(Ordering::Relaxed) { Way::Disk } else { Way::Memory };
     let refused = refused.or_else(|| if way == Way::Disk { desk.guarded().or_else(|| crate::hibernation::refusal(desk.volume_files())) } else { None });
     let refused = refused.or_else(|| (!user_app::quiet_aps()).then_some("a_program_does_not_stop"));
     x86_64::instructions::interrupts::enable();
     if let Some(why) = refused {
         serial::write_fmt(format_args!("WOLFOS_SLEEP_REFUSED reason={why}\n"));
+        if back {
+            return stay(desk, why);
+        }
         slept_or_off(false);
         let what = if way == Way::Disk { "hibernate" } else { "sleep" };
         return tell(desk, format_args!("The machine does not {what}: {}", crate::desktop_shell::Spaced(why)));
+    }
+    if back && let crate::hibernation::Found::Void(why) = crate::hibernation::load(desk.volume_files(), true) {
+        return stay(desk, why);
+    }
+    // Whoever comes to it when it wakes finds it locked.
+    if way == Way::Memory && let Err(error) = desk.left_alone() {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=lock reason={error}\n"));
     }
     services.borrow_mut().stop();
     crate::desktop_disk::settle();
@@ -2168,6 +2183,10 @@ fn doze<'d>(
     slept_or_off(outcome.is_ok());
     if way == Way::Disk && outcome.is_ok() {
         forget_random();
+        // Nobody came back here without the passphrase, if there is one.
+        if desk.locked() && let Err(error) = desk.unlock() {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=lock reason={error}\n"));
+        }
     }
     // The clock, the keyboard and the mouse, as at the start.
     let restored = mode.and_then(ps2_mouse::restore);
@@ -2202,6 +2221,7 @@ fn doze<'d>(
         u8::from(outcome.is_ok()), { let mut live = 0; user_app::each(|_| live += 1); live }, u8::from(lit), u8::from(restored.is_ok()), u8::from(found.is_ok()), u8::from(disk),
     ));
     match outcome {
+        Err(why) if back => stay(desk, why),
         Err(why) => tell(desk, format_args!("The machine did not sleep: {}", crate::desktop_shell::Spaced(why))),
         Ok(woken) if woken.lost > 0 => tell(desk, format_args!("{} processors did not wake up", woken.lost)),
         Ok(_) if !lit => tell(desk, format_args!("A screen did not come back")),
@@ -2235,9 +2255,10 @@ fn take_over(services: &RefCell<Services<'_>>, hands: Option<crate::desktop_slee
 #[inline(never)]
 fn store(boot: &Boot, desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> &'static str {
     let stage = crate::desktop_sleep::stage().unwrap_or(0);
-    match crate::hibernation::write(desk.volume_files(), stage) {
+    let record = desk.passphrase();
+    match crate::hibernation::write(desk.volume_files(), stage, record) {
         Ok(done) => {
-            serial::write_fmt(format_args!("WOLFOS_HIBERNATED frames={} stored={}\n", done.frames, done.stored));
+            serial::write_fmt(format_args!("WOLFOS_HIBERNATED frames={} stored={} passphrase={}\n", done.frames, done.stored, u8::from(record.is_some())));
             services.borrow_mut().stop();
             crate::desktop_disk::settle();
             // SAFETY: boot CPU only; `leave` reads it once the devices are closed.
@@ -2253,14 +2274,49 @@ fn store(boot: &Boot, desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> 
     }
 }
 
+/// This session is the one after all: the other did not come back.
+#[cfg(protected_desktop)]
+#[inline(never)]
+fn stay(desk: &mut Desk<'_>, why: &'static str) {
+    serial::write_fmt(format_args!("WOLFOS_HIBERNATION_VOID reason={why}\n"));
+    if let Err(error) = desk.go_on_alone() {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=lock reason={error}\n"));
+    }
+    tell(desk, format_args!("The saved session did not come back: {}", crate::desktop_shell::Spaced(why)));
+}
+
+/// The person wants to start without the machine that hibernated.
+#[cfg(protected_desktop)]
+#[inline(never)]
+fn start_without(desk: &mut Desk<'_>) {
+    if desk.decided() == Some(false) {
+        crate::hibernation::discard(desk.volume_files());
+        stay(desk, "left_by_the_person");
+    }
+}
+
+/// What a start knows of a machine that hibernated on its disk.
+#[cfg(protected_desktop)]
+enum Before {
+    None,
+    /// It is lost, and why.
+    Lost(&'static str),
+    /// Only this passphrase brings it back.
+    Asks(wolfos_model::vault::Record),
+}
+
 /// Go on as the session that hibernated, if its memory is on `files`' disk.
 /// Comes back if not, with what the user should know of it.
 #[cfg(protected_desktop)]
 #[inline(never)]
-fn come_back(files: &mut wolf_files::Files<'_>, services: &RefCell<Services<'_>>) -> Option<&'static str> {
+fn come_back(files: &mut wolf_files::Files<'_>, services: &RefCell<Services<'_>>) -> Before {
     use crate::hibernation::Found;
-    let why = match crate::hibernation::load(files) {
-        Found::Nothing => return None,
+    let why = match crate::hibernation::load(files, false) {
+        Found::Nothing => return Before::None,
+        Found::Asks(record) => {
+            serial::write_line("WOLFOS_HIBERNATION_ASKS");
+            return Before::Asks(record);
+        }
         Found::Void(why) => why,
         Found::Ready => {
             let (hands, slept) = crate::desktop_sleep::nap(Way::Back);
@@ -2269,7 +2325,7 @@ fn come_back(files: &mut wolf_files::Files<'_>, services: &RefCell<Services<'_>>
         }
     };
     serial::write_fmt(format_args!("WOLFOS_HIBERNATION_VOID reason={why}\n"));
-    Some(why)
+    Before::Lost(why)
 }
 
 #[cfg(protected_desktop)]
@@ -2476,7 +2532,7 @@ fn desktop(
         }
     }
     #[cfg(protected_desktop)]
-    let lost = come_back(wolf_files, &services);
+    let before = come_back(wolf_files, &services);
     // The kernel WolfStart gave up on, which someone waits for.
     let mut gave_up = false;
     if let Some(state) = wolf_files.system() {
@@ -2572,6 +2628,10 @@ fn desktop(
         None => serial::write_line("WOLFOS_DESKTOP_CLOCK_UNAVAILABLE"),
     }
     shown.arrow = found.is_ok();
+    #[cfg(protected_desktop)]
+    if let Before::Asks(record) = before {
+        desk.expect(record);
+    }
     match desk.start(facts(&boot), &mut shown) {
         Ok(_) => user_app::set_zone(desk.zone()),
         Err(error) => {
@@ -2603,7 +2663,7 @@ fn desktop(
     ));
 
     #[cfg(protected_desktop)]
-    if let Some(why) = lost {
+    if let Before::Lost(why) = before {
         tell(&mut desk, format_args!("The saved session did not come back: {}", crate::desktop_shell::Spaced(why)));
     }
     if gave_up && let Err(error) = desk.notify(b"the update did not start: this is the version before it") {
@@ -2669,6 +2729,11 @@ fn desktop(
                     prove(&mut desk);
                 }
                 watch_devices(&mut watch, now, &mut desk);
+                if let Err(error) = crate::vault::step(&mut desk, boot.hhdm) {
+                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=vault reason={error}\n"));
+                }
+                #[cfg(protected_desktop)]
+                start_without(&mut desk);
                 if let Err(error) = desk.step_motion(now, &mut shown) {
                     serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=motion reason={error}\n"));
                 }

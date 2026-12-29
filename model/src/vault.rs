@@ -171,6 +171,30 @@ pub enum Verdict {
     Remove,
 }
 
+impl Purpose {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unlock => "unlock",
+            Self::Resume => "resume",
+            Self::Set => "set",
+            Self::Replace => "replace",
+            Self::Remove => "remove",
+        }
+    }
+}
+
+impl Verdict {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Wrong => "wrong",
+            Self::Open => "open",
+            Self::Next => "next",
+            Self::Keep(_) => "kept",
+            Self::Remove => "removed",
+        }
+    }
+}
+
 /// What is to be tried: Argon2id of `phrase`. Without a salt it is a new
 /// passphrase, and salt and cost are the caller's to choose.
 pub struct Work<'a> {
@@ -193,6 +217,8 @@ pub struct Asking {
     /// Seconds before which nothing is tried.
     until: u64,
     waits: bool,
+    /// The right one was given, and the machine that hibernated is on its way.
+    opened: bool,
 }
 
 impl Drop for Asking {
@@ -214,7 +240,7 @@ impl Asking {
         let stage = if record.is_some() { Stage::Current } else { Stage::New };
         Some(Self {
             purpose, stage, record, typed: [0; LONGEST], len: 0, first: [0; LONGEST], first_len: 0,
-            said: Said::Nothing, wrong: 0, until: 0, waits: false,
+            said: Said::Nothing, wrong: 0, until: 0, waits: false, opened: false,
         })
     }
 
@@ -227,9 +253,9 @@ impl Asking {
     pub const fn said(&self) -> Said {
         self.said
     }
-    /// Whether a passphrase is being tried.
+    /// Whether a passphrase is being tried, or was right and more follows.
     pub const fn busy(&self) -> bool {
-        self.waits
+        self.waits || self.opened
     }
     /// Whether what is on the screen is to be hidden from who does not know
     /// it: not when its owner sits there and changes it.
@@ -252,7 +278,7 @@ impl Asking {
 
     /// `text` was typed: whole characters. What does not fit is left out.
     pub fn write(&mut self, text: &str) -> Event {
-        if self.waits || text.is_empty() || text.chars().any(char::is_control) || self.len + text.len() > LONGEST {
+        if self.busy() || text.is_empty() || text.chars().any(char::is_control) || self.len + text.len() > LONGEST {
             return Event::None;
         }
         self.typed[self.len..self.len + text.len()].copy_from_slice(text.as_bytes());
@@ -262,7 +288,7 @@ impl Asking {
     }
 
     pub fn back(&mut self) -> Event {
-        if self.waits || self.len == 0 {
+        if self.busy() || self.len == 0 {
             return Event::None;
         }
         loop {
@@ -275,7 +301,7 @@ impl Asking {
     }
 
     pub fn escape(&mut self) -> Event {
-        if self.waits {
+        if self.busy() {
             return Event::None;
         }
         let empty = self.len == 0;
@@ -295,7 +321,7 @@ impl Asking {
     }
 
     pub fn enter(&mut self, now: u64) -> Event {
-        if self.waits || self.len == 0 || self.pause(now) != 0 {
+        if self.busy() || self.len == 0 || self.pause(now) != 0 {
             return Event::None;
         }
         self.said = Said::Nothing;
@@ -351,7 +377,11 @@ impl Asking {
             return Verdict::Wrong;
         }
         match self.purpose {
-            Purpose::Unlock | Purpose::Resume => Verdict::Open,
+            Purpose::Unlock => Verdict::Open,
+            Purpose::Resume => {
+                self.opened = true;
+                Verdict::Open
+            }
             Purpose::Remove => Verdict::Remove,
             Purpose::Set | Purpose::Replace => {
                 self.stage = Stage::New;
@@ -451,6 +481,12 @@ mod tests {
         back.escape();
         back.write("a");
         assert_eq!([back.escape(), back.escape()], [Event::Changed; 2]);
+        // Once it is on its way nothing takes that back.
+        back.write("right");
+        back.enter(0);
+        assert_eq!(back.answer(RECORD, 0), Verdict::Open);
+        assert!(back.busy() && back.work().is_none());
+        assert_eq!([back.write("x"), back.escape(), back.enter(0)], [Event::None; 3]);
         for purpose in [Purpose::Replace, Purpose::Remove] {
             assert_eq!(Asking::new(purpose, Some(RECORD)).unwrap().escape(), Event::Left);
         }
