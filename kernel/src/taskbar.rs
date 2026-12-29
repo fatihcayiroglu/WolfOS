@@ -228,9 +228,103 @@ pub fn paint_status(painter: &mut Painter<'_, '_>, width: u32, height: u32, them
     painter.fill(0, height as i32 - 1, width, 1, line);
 }
 
+/// What the signs at the right end of the status bar tell (ADR-0499).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Signs {
+    /// Notices not looked at yet.
+    pub notices: usize,
+    /// They are kept without being shown.
+    pub quiet: bool,
+    /// Whether the network is there, if the machine has one.
+    pub network: Option<bool>,
+    /// Whether sound is heard, if the machine has a device for it.
+    pub sound: Option<bool>,
+    /// The battery's share in percent, and whether it is being charged.
+    pub battery: Option<(u8, bool)>,
+}
+
+/// From the bar's right end to the signs.
+pub const SIGNS_END: i32 = 10;
+
+/// Whether `x` of a bar `width` wide is on the signs or beside them.
+pub fn on_signs(x: i32, width: u32, signs: Signs) -> bool {
+    let count = 1 + i32::from(signs.network.is_some()) + i32::from(signs.sound.is_some()) + 2 * i32::from(signs.battery.is_some());
+    let wide = SIGNS_END + SIGN_STEP * (count + i32::from(signs.notices > 0));
+    (width as i32 - wide..width as i32).contains(&x)
+}
+
+/// A battery's sign: this wide with its end.
+const BATTERY_W: u32 = 14;
+const SIGN_STEP: i32 = 14;
+
+/// Draw them, from the right end at `right`, in a bar whose upper row is at
+/// `y`. A sign stands only for what the machine has.
+pub fn paint_signs(painter: &mut Painter<'_, '_>, (right, y): (i32, i32), signs: Signs, theme: Theme) {
+    let bar = ground(theme).0;
+    let (plain, dim) = (colours_of(State::Open, theme).text, colours_of(State::Closed, theme).text);
+    let accent = if theme == Theme::Light { LIGHT_ACCENT } else { ACCENT };
+    let mut x = right;
+    if let Some((percent, charging)) = signs.battery {
+        x -= BATTERY_W as i32;
+        painter.outline(x, y, BATTERY_W - 2, Icon::SIDE, plain);
+        painter.fill(x + BATTERY_W as i32 - 2, y + 2, 1, Icon::SIDE - 4, plain);
+        let full = BATTERY_W - 6;
+        // Something is seen until it is empty.
+        let filled = (u32::from(percent.min(100)) * full).div_ceil(100);
+        let colour = if charging && theme != Theme::Strong { accent } else { plain };
+        painter.fill(x + 2, y + 2, filled, Icon::SIDE - 4, colour);
+        x -= SIGN_STEP - Icon::SIDE as i32;
+    }
+    for (on, signs) in [(signs.sound, [Icon::Silent, Icon::Sound]), (signs.network, [Icon::Offline, Icon::Network])] {
+        if let Some(on) = on {
+            x -= Icon::SIDE as i32;
+            signs[usize::from(on)].paint(painter, x, y, if on { plain } else { dim });
+            x -= SIGN_STEP - Icon::SIDE as i32;
+        }
+    }
+    if signs.notices > 0 {
+        let count = [b'0' + (signs.notices.min(99) / 10) as u8, b'0' + (signs.notices.min(99) % 10) as u8];
+        let count = &count[usize::from(signs.notices < 10)..];
+        x -= 6 * count.len() as i32;
+        text(painter, x, y - 1, count, 2, (plain, bar));
+        x -= 2;
+    }
+    x -= Icon::SIDE as i32;
+    Icon::Bell.paint(painter, x, y, if signs.notices > 0 && !signs.quiet { accent } else { dim });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_stands_for_what_there_is() {
+        let shown = |signs: Signs, theme: Theme| {
+            let mut pixels = vec![0u32; 120 * 20];
+            window_frame::picture(&mut pixels, 120, 20, 120, |p| {
+                p.fill(0, 0, 120, 20, ground(theme).0);
+                paint_signs(p, (116, 6), signs, theme);
+                Some(())
+            }).unwrap();
+            let lit = |x: usize| (0..20).any(|y| pixels[y * 120 + x] != ground(theme).0);
+            assert!(!lit(0) && !lit(116), "within its room");
+            // Its columns, from the leftmost lit one on.
+            (120 - (0..120).find(|&x| lit(x)).unwrap(), pixels)
+        };
+        for theme in Theme::ALL {
+            let bell = shown(Signs::default(), theme);
+            assert_eq!(bell.0, 4 + 8);
+            let two = shown(Signs { network: Some(true), sound: Some(false), ..Signs::default() }, theme);
+            assert_eq!(two.0, 4 + 2 * 14 + 8);
+            let all = Signs { notices: 12, quiet: false, network: Some(true), sound: Some(true), battery: Some((50, false)) };
+            let whole = shown(all, theme);
+            let left = 120 - whole.0 as i32;
+            assert!(on_signs(left + 6, 126, all) && !on_signs(left - 20, 126, all));
+            assert_eq!(whole.0, 4 + 14 + 6 + 2 * 14 + 12 + 2 + 8);
+            let others = [Signs { network: Some(false), ..all }, Signs { sound: Some(false), ..all }, Signs { battery: Some((10, false)), ..all }, Signs { notices: 13, ..all }, Signs { quiet: true, ..all }];
+            assert!(others.into_iter().all(|other| shown(other, theme).1 != whole.1));
+        }
+    }
 
     fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State)]) -> Option<()> {
         let buttons: Vec<Button<'_>> = buttons.iter().map(|&(label, state)| (label, state, Icon::Program)).collect();
