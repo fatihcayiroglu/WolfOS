@@ -918,6 +918,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-win"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-winpe",
+]
+
+[[package]]
+name = "wolfos-winpe"
+version = "0.1.0"
+
+[[package]]
 name = "wolfos-wlan"
 version = "0.1.0"
 dependencies = [

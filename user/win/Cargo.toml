@@ -1,0 +1,17 @@
+[package]
+name = "wolfos-win"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfOS desktop program: runs Windows programs (WolfBridge, ADR-0515)"
+
+# build.rs builds it for user/x86_64-wolfos.json and links it like every program.
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+wolfos = { path = "../sdk/rust" }
+wolfos-winpe = { path = "../winpe" }

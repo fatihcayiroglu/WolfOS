@@ -1,0 +1,10 @@
+[package]
+name = "wolfos-winpe"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfBridge without the machine: Windows images, unwinding, names, threads and waits (ADR-0515)"
+
+[lib]
+doctest = false
