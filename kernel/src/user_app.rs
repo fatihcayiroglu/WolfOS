@@ -69,7 +69,7 @@ fn is_loader(name: &str, file: &[u8]) -> bool {
 }
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 34] = [
+pub static PROGRAMS: [(&str, &str); 35] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -94,6 +94,7 @@ pub static PROGRAMS: [(&str, &str); 34] = [
     ("record", "records from the microphone: record [MS] (C)"),
     ("fetch", "gets a page by HTTP: fetch HOST[:PORT][/PATH] (C)"),
     ("get", "gets a page by HTTPS or HTTP: get ADDRESS (Rust)"),
+    ("store", "programs from publishers you trust: store (Rust)"),
     ("ask", "sends a line and prints the answer: ask [-u] HOST PORT WORDS (Rust)"),
     ("serve", "is called by others: serve PORT FILE | serve -u PORT (Rust)"),
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
@@ -107,7 +108,7 @@ pub static PROGRAMS: [(&str, &str); 34] = [
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 34] = [
+static IMAGES: [&[u8]; 35] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -132,6 +133,7 @@ static IMAGES: [&[u8]; 34] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-get.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-store.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-serve.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
