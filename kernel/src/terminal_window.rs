@@ -2234,6 +2234,13 @@ pub mod desk {
             self.files.room(who, bytes)
         }
 
+        /// The files themselves, for those programs read and write in parts
+        /// (ADR-0532).
+        #[cfg(wolfos_desktop)]
+        pub fn files(&mut self) -> &mut Files<'static> {
+            self.files
+        }
+
         /// Start the installed program at `path` for another program
         /// (ADR-0439), as `run` would.
         #[cfg(wolfos_desktop)]
@@ -4347,11 +4354,17 @@ pub mod desk {
         pub fn go_on(&mut self, facts: impl FnOnce() -> Facts, screen: &mut dyn Output) -> Result<Option<Outcome>, DeskError> {
             let progress = self.follow_disk()?;
             self.checking = self.files.step_check() == wolf_files::Step::Went;
+            #[cfg(any(test, wolfos_desktop))]
+            self.files.forget_copy();
             let event = self.files.go_on();
             if let Some(event) = event {
                 self.files_event(event)?;
             }
             let entered = self.shell.may_go_on(&mut ShellVolume(&mut *self.files, &mut self.spare));
+            #[cfg(any(test, wolfos_desktop))]
+            {
+                self.checking |= self.files.copy_went();
+            }
             let leaves = self.left()?;
             if !progress && event.is_none() && !entered && leaves.is_none() {
                 return Ok(None);

@@ -477,6 +477,46 @@ impl app_files::Store for DeskFiles<'_, '_> {
     fn room(&mut self, who: u64, bytes: usize) -> bool {
         self.0.room(who, bytes)
     }
+    fn parts(&mut self, _path: Option<&str>) -> Option<&mut dyn app_files::Parts> {
+        Some(self)
+    }
+}
+
+/// Files too large to be kept in memory (ADR-0532).
+impl app_files::Parts for DeskFiles<'_, '_> {
+    fn hold(&mut self, path: &str) -> Result<(u64, u64), app_files::Fail> {
+        self.0.files().hold(path).map_err(fail)
+    }
+    fn check(&mut self, who: u64, id: u64) -> Result<app_files::Checked, app_files::Fail> {
+        use crate::wolf_files::Step;
+        match self.0.files().check_hold(who, id).map_err(fail)? {
+            Step::Waits => Ok(app_files::Checked::Waits),
+            Step::Went => {
+                // There is more to do at once.
+                crate::desktop_disk::want();
+                Ok(app_files::Checked::Went)
+            }
+            Step::Done => Ok(app_files::Checked::Whole),
+        }
+    }
+    fn ready(&mut self, who: u64, id: u64, offset: u64, len: usize) -> bool {
+        self.0.files().hold_ready(who, id, offset, len)
+    }
+    fn read(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, app_files::Fail> {
+        self.0.files().read_hold(id, offset, out).map_err(fail)
+    }
+    fn draft(&mut self) -> Result<u64, app_files::Fail> {
+        self.0.files().draft().map_err(fail)
+    }
+    fn append(&mut self, id: u64, data: &[u8]) -> Result<(), app_files::Fail> {
+        self.0.files().append(id, data).map_err(fail)
+    }
+    fn finish(&mut self, id: u64, path: &str) -> Result<(), app_files::Fail> {
+        self.0.files().finish(id, path).map_err(fail)
+    }
+    fn let_go(&mut self, id: u64) {
+        self.0.files().drop_hold(id);
+    }
 }
 
 /// The desk's side of a program's window calls (ADR-0349).
@@ -1222,7 +1262,9 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             user_app::Drained::Ended(p) => {
                 // SAFETY: the boot CPU alone serves calls; what the process left
                 // open is closed before its exit is reported.
-                let closed = unsafe { open_files().close_all(p.pid) };
+                let files = unsafe { open_files() };
+                let closed = files.close_all(p.pid);
+                files.let_go(&mut DeskFiles(desk));
                 // Before its exit is reported.
                 services.borrow_mut().retire(p.pid);
                 if closed > 0 {

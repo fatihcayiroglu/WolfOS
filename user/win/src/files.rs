@@ -53,8 +53,9 @@ use error::*;
 
 /// The folder `win` may write in.
 const OWN: &str = "data/win/";
-/// The largest file WolfOS takes from a program.
-pub const MOST: usize = 4 * 1024 * 1024;
+/// The largest file a Windows program has open: all of it is in memory, and a
+/// process has 32 MiB.
+pub const MOST: usize = 16 * 1024 * 1024;
 
 fn told(errno: u64) -> u32 {
     match errno {

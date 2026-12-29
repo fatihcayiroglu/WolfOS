@@ -2,7 +2,7 @@
 //! separate, immutable filesystem backed by the kernel's own ELF archive.
 //! This is a component mount, not a string-prefix alias or another copy
 //! of the application images. AppFiles keeps the PID-owned snapshots.
-use super::{Fail, Store};
+use super::{Fail, Parts, Store};
 
 pub const ROOT: &str = "system";
 const APPS: &str = "system/apps";
@@ -181,6 +181,10 @@ impl Store for MountedStore<'_> {
 
     fn room(&mut self, who: u64, bytes: usize) -> bool {
         self.primary.room(who, bytes)
+    }
+
+    fn parts(&mut self, path: Option<&str>) -> Option<&mut dyn Parts> {
+        if path.is_some_and(|path| self.system(path)) { None } else { self.primary.parts(path) }
     }
 
     fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> {
