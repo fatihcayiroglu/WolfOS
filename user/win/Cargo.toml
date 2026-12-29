@@ -16,3 +16,4 @@ doctest = false
 wolfos = { path = "../sdk/rust" }
 libm = "0.2.16"
 wolfos-winpe = { path = "../winpe" }
+wolfos-model = { path = "../../model" }

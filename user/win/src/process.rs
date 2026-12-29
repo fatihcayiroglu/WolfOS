@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::files::{self, error::*};
 use crate::global::Global;
 use crate::object::{self, Kind, Object};
-use crate::{io, load, thread};
+use crate::{io, load, message, thread, window};
 use wolfos::sys;
 
 /// Bytes on their way from one program to another, in memory both have.
@@ -206,7 +206,7 @@ pub fn set_variable(name: &str, value: Option<&str>) {
 /// Whether something may happen that no thread of ours does.
 pub fn outside() -> bool {
     let family = FAMILY.get();
-    !family.children.is_empty() || !family.rings.is_empty()
+    !family.children.is_empty() || !family.rings.is_empty() || window::any_shown()
 }
 
 fn rings(part: *mut u8) -> [Ring; 3] {
@@ -433,6 +433,12 @@ fn region() -> Result<(u64, *mut u8), u32> {
 
 /// Carry what is on its way between programs, and see who has ended.
 pub fn pump() {
+    if window::any_shown() {
+        // What the person does, and what is to be seen of the windows.
+        message::pull();
+        window::show_soon();
+        window::describe();
+    }
     let children = {
         let family = FAMILY.get();
         if family.children.is_empty() {

@@ -1157,7 +1157,8 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
         if request.number == font_service::SYS_FONTS {
             // Much at once: interrupts stay on between its pieces.
             let mut memory = user_app::WaitingMemory(request.pid);
-            let value = font_service::call(request.args, crate::start_medium::fonts(), &mut memory);
+            let memory: &mut dyn app_files::UserMemory = &mut memory;
+            let value = font_service::call(request.args, crate::start_medium::fonts(), memory);
             let _ = user_app::answer(request.pid, value);
             continue;
         }

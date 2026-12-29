@@ -929,6 +929,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "wolfos",
+ "wolfos-model",
  "wolfos-winpe",
 ]
 

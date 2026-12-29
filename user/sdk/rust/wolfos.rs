@@ -854,6 +854,17 @@ impl Gfx {
     pub fn line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16, colour: u32) -> &mut Self {
         self.put(&[3]).put(&x0.to_le_bytes()).put(&y0.to_le_bytes()).put(&x1.to_le_bytes()).put(&y1.to_le_bytes()).put(&colour.to_le_bytes())
     }
+    /// Pixels, `w` to a row and at most 1000 to a list.
+    pub fn bitmap(&mut self, x: i16, y: i16, w: u8, colours: impl ExactSizeIterator<Item = u32>) -> &mut Self {
+        let h = colours.len() / usize::from(w).max(1);
+        self.put(&[5]).put(&x.to_le_bytes()).put(&y.to_le_bytes()).put(&[w, h as u8]);
+        for colour in colours.take(h * usize::from(w)) {
+            self.put(&colour.to_le_bytes());
+        }
+        self
+    }
+    /// How many bytes there is still room for.
+    pub fn left(&self) -> usize { self.bytes.len() - self.len }
     pub fn text(&mut self, x: i16, y: i16, colour: u32, scale: u8, text: &str) -> &mut Self {
         let n = text.len().min(255);
         if self.len + 11 + n > self.bytes.len() {

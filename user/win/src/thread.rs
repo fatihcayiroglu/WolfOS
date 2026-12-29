@@ -10,7 +10,7 @@ use core::arch::{global_asm, naked_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::global::Global;
-use crate::{fault, load};
+use crate::{fault, load, message, window};
 use wolfos::sys;
 
 /// What `TRAP_RETURN` goes on with: R15 to R8, RBP, RDI, RSI, RDX, RCX, RBX,
@@ -354,6 +354,8 @@ pub fn exit_code(id: u32) -> u32 {
 
 /// End the running thread, and with the last one the program.
 pub fn end(code: u32) -> ! {
+    window::thread_ended(id());
+    message::thread_ended(id());
     load::tell_thread(false);
     crate::sync::thread_ended(id());
     let left = {
@@ -381,6 +383,8 @@ pub fn terminate(id: u32, code: u32) -> bool {
         t.exit = code;
         t.now = Now::Ended;
     });
+    window::thread_ended(id);
+    message::thread_ended(id);
     crate::sync::thread_ended(id);
     changed();
     done.is_some()

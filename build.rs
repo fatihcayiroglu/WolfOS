@@ -82,6 +82,9 @@ fn web_app(path: &std::path::Path) {
 /// as `get` is, as Windows programs use vector registers.
 fn windows_app(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/winpe");
+    // The fonts are read as the desktop reads them.
+    println!("cargo:rerun-if-changed=model/src/font.rs");
+    println!("cargo:rerun-if-changed=model/src/fit.rs");
     link_library(path, "win", &cargo_app("win"), &[]);
 }
 

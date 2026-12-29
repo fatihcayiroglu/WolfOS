@@ -110,6 +110,15 @@ pub fn image_at(at: u64) -> Option<(u64, &'static [u8], Option<(usize, usize)>)>
     Some((m.base, bytes(m), m.image.directory(pe::EXCEPTION)))
 }
 
+/// A module's bytes, and of them its resources.
+pub fn resources(module: u64) -> Option<(&'static [u8], &'static [u8])> {
+    let loaded = LOADED.get();
+    let m = loaded.modules.iter().find(|m| m.base == module)?;
+    let (at, size) = m.image.directory(pe::RESOURCE)?;
+    let all = bytes(m);
+    Some((all, all.get(at..at.checked_add(size)?)?))
+}
+
 /// An address as its file has it, if it is in an image: to find it there.
 pub fn place(at: u64) -> u64 {
     let loaded = LOADED.get();
