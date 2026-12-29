@@ -128,7 +128,14 @@ fn bare(full: &str) -> &str {
 }
 
 /// Where a full path is for WolfOS, spelled like it is there where it is there.
-fn native(full: &str) -> Result<String, u32> {
+fn native(path: &str) -> Result<String, u32> {
+    let made;
+    let full = if path.get(1..3) == Some(":\\") {
+        path
+    } else {
+        made = full(path);
+        &made
+    };
     let mut at = match full.as_bytes().first() {
         Some(b'C') => String::from(OWN),
         Some(b'Z') => String::new(),
@@ -344,6 +351,14 @@ pub fn whole(full: &str) -> Option<Vec<u8>> {
     }
     let info = wolfos::file_info(&native).ok()?;
     read(&native, info.size).ok()
+}
+
+/// Put a file in place of what is there, for ourselves.
+pub fn replace(full: &str, bytes: &[u8]) -> Result<(), u32> {
+    let (data, _) = open(full, How::Always, true)?;
+    *data.bytes.borrow_mut() = bytes.into();
+    data.touch();
+    data.save()
 }
 
 /// Open or make a file: it, and whether it was there.

@@ -14,7 +14,8 @@ use crate::window::{self, CAPTION, MENU_HEIGHT};
 use crate::{memory, scroll, text};
 use wolfos_winpe::draw::{Place, Point};
 
-pub use crate::sign::{ARROW, BEAM, draw_ex as draw_icon_ex, load_bitmap, load_icon, name, resource, set_cursor, sign_size, standard_icon, string};
+pub use crate::control::DrawItem;
+pub use crate::sign::{ARROW, BEAM, draw_ex as draw_icon_ex, image_a, image_w, load_bitmap, load_icon, name, resource, set_cursor, sign_size, standard_icon, string};
 
 // Text in a place.
 
@@ -676,10 +677,12 @@ struct Clipboard {
     opener: u64,
     count: u32,
     viewers: Vec<u64>,
+    /// The first of a chain that the windows in it keep themselves.
+    chain: u64,
     /// Texts made from the other kind.
     made: Vec<u64>,
 }
-static CLIPBOARD: Global<Clipboard> = Global::new(Clipboard { data: BTreeMap::new(), open: false, owner: 0, opener: 0, count: 0, viewers: Vec::new(), made: Vec::new() });
+static CLIPBOARD: Global<Clipboard> = Global::new(Clipboard { data: BTreeMap::new(), open: false, owner: 0, opener: 0, count: 0, viewers: Vec::new(), chain: 0, made: Vec::new() });
 const TEXT: u32 = 1;
 const OEM_TEXT: u32 = 7;
 const WIDE_TEXT: u32 = 13;
@@ -701,9 +704,9 @@ pub extern "win64" fn open_clipboard(window: u64) -> u32 {
     1
 }
 pub extern "win64" fn close_clipboard() -> u32 {
-    let (was, viewers) = {
+    let (was, viewers, chain) = {
         let mut c = CLIPBOARD.get();
-        (mem::replace(&mut c.open, false), c.viewers.clone())
+        (mem::replace(&mut c.open, false), c.viewers.clone(), c.chain)
     };
     if !was {
         set_error(1418);
@@ -713,7 +716,37 @@ pub extern "win64" fn close_clipboard() -> u32 {
     viewers.into_iter().for_each(|w| {
         message::post(w, 0x31d, 0, 0);
     });
+    if chain != 0 {
+        // WM_DRAWCLIPBOARD
+        message::post(chain, 0x308, 0, 0);
+    }
     1
+}
+/// The old way to hear of it: each window passes it on to the one before.
+pub extern "win64" fn set_viewer(window: u64) -> u64 {
+    let before = mem::replace(&mut CLIPBOARD.get().chain, window);
+    message::post(window, 0x308, 0, 0);
+    before
+}
+pub extern "win64" fn leave_chain(window: u64, next: u64) -> u32 {
+    let first = CLIPBOARD.get().chain;
+    if first == window {
+        CLIPBOARD.get().chain = next;
+        return 1;
+    }
+    // WM_CHANGECBCHAIN
+    if first != 0 {
+        send(first, 0x30d, window, next as i64);
+    }
+    0
+}
+/// Readers for the blind that hook into programs: there are none; WolfOS asks
+/// the windows itself.
+pub extern "win64" fn notify_event(_event: u32, _window: u64, _object: i32, _child: i32) {}
+/// Moving frames, which WolfOS does not draw.
+pub extern "win64" fn animated_rects(_window: u64, _kind: i32, _from: *const Place, _to: *const Place) -> u32 {
+    set_error(crate::files::error::NOT_SUPPORTED);
+    0
 }
 pub extern "win64" fn empty_clipboard() -> u32 {
     if !CLIPBOARD.get().open {

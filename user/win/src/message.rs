@@ -1260,6 +1260,9 @@ fn dispatch(m: &Message, wide: bool) -> i64 {
     if m.window == 0 {
         return 0;
     }
+    if matches!(m.what, wm::MOUSEMOVE..=0x209 | wm::MOUSELEAVE) {
+        crate::common::pointer_moved(m.window, m.what, m.l);
+    }
     let answer = send_as(m.window, m.what, m.w, m.l, wide);
     if m.what == wm::PAINT {
         // One that does not paint would be asked forever, as on Windows; what

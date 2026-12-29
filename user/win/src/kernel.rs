@@ -688,7 +688,7 @@ pub extern "win64" fn free_environment(at: u64) -> u32 {
     1
 }
 /// `%NAME%` for what is there; what is not stays as it is.
-fn expand(from: &str) -> String {
+pub fn expand(from: &str) -> String {
     let mut whole = String::new();
     let mut rest = from;
     while let Some((before, after)) = rest.split_once('%') {
@@ -852,7 +852,7 @@ pub extern "win64" fn debug_w(text: *const u16) {
 
 // What this says it is: Windows 10, version 22H2.
 
-const VERSION: [u32; 3] = [10, 0, 19045];
+pub const VERSION: [u32; 3] = [10, 0, 19045];
 pub extern "win64" fn version() -> u32 {
     VERSION[0] | VERSION[1] << 8 | VERSION[2] << 16
 }
@@ -1192,6 +1192,91 @@ pub extern "win64" fn compare_small_a(a: *const u8, b: *const u8) -> i32 {
 }
 pub extern "win64" fn compare_small_w(a: *const u16, b: *const u16) -> i32 {
     wide(a).to_lowercase().cmp(&wide(b).to_lowercase()) as i32
+}
+
+macro_rules! older_texts {
+    ($($type:ty, $read:path, $copy:ident $some:ident $append:ident $compare:ident;)*) => {$(
+        pub extern "win64" fn $copy(to: *mut $type, from: *const $type) -> *mut $type {
+            crate::raw::give(to, &$read(from));
+            to
+        }
+        pub extern "win64" fn $some(to: *mut $type, from: *const $type, room: i32) -> *mut $type {
+            crate::message::give_text(&$read(from), to, room.max(0) as usize);
+            to
+        }
+        pub extern "win64" fn $append(to: *mut $type, from: *const $type) -> *mut $type {
+            $copy(to.wrapping_add($read(to).len()), from);
+            to
+        }
+        pub extern "win64" fn $compare(a: *const $type, b: *const $type) -> i32 {
+            // As words are looked up: large letters only decide between same ones.
+            let (a, b) = ($read(a), $read(b));
+            let small = |t: &[$type]| t.iter().map(|&u| if (0x41..=0x5a).contains(&u) { u + 32 } else { u }).collect::<Vec<_>>();
+            small(&a).cmp(&small(&b)).then_with(|| b.cmp(&a)) as i32
+        }
+    )*};
+}
+older_texts! {
+    u16, text::units, copy_w copy_some_w append_w compare_text_w;
+    u8, text::bytes, copy_a copy_some_a append_a compare_text_a;
+}
+/// `GetLocaleInfoA`
+pub extern "win64" fn language_info_a(_language: u32, what: u32, to: *mut u8, room: i32) -> i32 {
+    let mut wide_text = [0u16; 128];
+    let count = language_information(what, wide_text.as_mut_ptr(), 128);
+    if count == 0 {
+        return 0;
+    }
+    // LOCALE_RETURN_NUMBER: four bytes and no text.
+    let bytes: Vec<u8> = if what & 0x2000_0000 != 0 {
+        wide_text[..2].iter().flat_map(|u| u.to_le_bytes()).collect()
+    } else {
+        text::wide(wide_text.as_ptr()).into_bytes().into_iter().chain([0]).collect()
+    };
+    if room == 0 {
+        return bytes.len() as i32;
+    }
+    if (room as usize) < bytes.len() {
+        set_error(INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    crate::raw::room(to, bytes.len()).copy_from_slice(&bytes);
+    bytes.len() as i32
+}
+/// What is looked at in a folder is what it lists: names, sizes and dates.
+fn watch(path: &str, deep: u32) -> u64 {
+    match files::info(&files::full(path)) {
+        Ok(info) if info.folder => object::add(Object::new(Kind::Watch(object::Watch::new(files::full(path), deep != 0))), false),
+        Ok(_) => {
+            set_error(INVALID_PARAMETER);
+            object::INVALID
+        }
+        Err(why) => {
+            set_error(why);
+            object::INVALID
+        }
+    }
+}
+pub extern "win64" fn watch_w(path: *const u16, deep: u32, _what: u32) -> u64 {
+    watch(&wide(path), deep)
+}
+pub extern "win64" fn watch_a(path: *const u8, deep: u32, _what: u32) -> u64 {
+    watch(&narrow(path), deep)
+}
+pub extern "win64" fn watch_on(handle: u64) -> u32 {
+    match object::get(handle).as_deref().map(|o| &o.kind) {
+        Some(Kind::Watch(watch)) => {
+            watch.on();
+            1
+        }
+        _ => answer(Err(INVALID_HANDLE)),
+    }
+}
+pub extern "win64" fn watch_end(handle: u64) -> u32 {
+    match object::get(handle).as_deref().map(|o| &o.kind) {
+        Some(Kind::Watch(_)) => object::close(handle).into(),
+        _ => answer(Err(INVALID_HANDLE)),
+    }
 }
 
 pub extern "win64" fn scale(number: i32, by: i32, over: i32) -> i32 {

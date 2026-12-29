@@ -169,7 +169,7 @@ places! {
 }
 
 /// A command line in words, as Windows' C programs take it apart.
-fn words(line: &str) -> Vec<String> {
+pub fn words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut rest = line.trim_start_matches([' ', '\t']);
     // The program's own name has no `\"` in it.

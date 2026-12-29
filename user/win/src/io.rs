@@ -619,20 +619,19 @@ pub extern "win64" fn rename_a(from: *const u8, to: *const u8) -> u32 {
     rename_ex_a(from, to, 2)
 }
 
-fn copy(from: &str, to: &str, only_new: u32) -> u32 {
-    answer(files::open(&files::full(from), How::There, false).and_then(|(source, _)| {
-        let bytes = source.bytes.borrow().clone();
-        let (data, _) = files::open(&files::full(to), if only_new != 0 { How::New } else { How::Always }, true)?;
-        *data.bytes.borrow_mut() = bytes;
-        data.touch();
-        data.save()
-    }))
+pub fn copy(from: &str, to: &str, only_new: bool) -> Result<(), u32> {
+    let (source, _) = files::open(&files::full(from), How::There, false)?;
+    let bytes = source.bytes.borrow().clone();
+    let (data, _) = files::open(&files::full(to), if only_new { How::New } else { How::Always }, true)?;
+    *data.bytes.borrow_mut() = bytes;
+    data.touch();
+    data.save()
 }
 pub extern "win64" fn copy_w(from: *const u16, to: *const u16, only_new: u32) -> u32 {
-    copy(&wide(from), &wide(to), only_new)
+    answer(copy(&wide(from), &wide(to), only_new != 0))
 }
 pub extern "win64" fn copy_a(from: *const u8, to: *const u8, only_new: u32) -> u32 {
-    copy(&narrow(from), &narrow(to), only_new)
+    answer(copy(&narrow(from), &narrow(to), only_new != 0))
 }
 
 /// Whether a name is one that `*` and `?` stand for.

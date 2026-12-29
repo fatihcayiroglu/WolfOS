@@ -675,6 +675,47 @@ pub extern "win64" fn check_radio(window: u64, first: i32, last: i32, which: i32
 
 // The message box.
 
+/// A dialog of our own: the window, not seen yet, and whom it belongs to.
+pub fn frame(owner: u64, title: &str, size: Point, call: Call) -> (u64, u64) {
+    let mut area = Place::new(0, 0, size.0, size.1);
+    let frame = ws::POPUP | ws::CAPTION | ws::SYSMENU | ws::DLGFRAME;
+    window::adjust_rect_ex(&mut area, frame, 0, 0);
+    let owner = if owner == 0 { 0 } else { window::all().outermost(owner) };
+    let title: Vec<u16> = title.encode_utf16().collect();
+    let window = window::make(New {
+        ex: ws::EX_CONTROLPARENT,
+        class: "#32770",
+        text: &title,
+        style: frame,
+        place: ((gdi::SCREEN.0 - area.width()) / 2, (gdi::SCREEN.1 - area.height()) / 2, area.width(), area.height()),
+        parent: owner,
+        menu: 0,
+        instance: 0,
+        with: 0,
+    });
+    if window != 0 {
+        window::with(window, |w| w.extra.resize(30, 0));
+        set_extra(window, 8, call as usize as u64);
+        with(window, |d| (d.unit, d.wide) = ((7, 13), true));
+    }
+    (window, owner)
+}
+pub fn part(window: u64, class: &str, text: &[u16], style: u32, place: (i32, i32, i32, i32), id: u64) -> u64 {
+    let ex = if matches!(class, "Edit" | "SysListView32" | "ListBox") { ws::EX_CLIENTEDGE } else { 0 };
+    let control = window::make(New { ex, class, text, style: style | ws::CHILD | ws::VISIBLE, place, parent: window, menu: id, instance: 0, with: 0 });
+    send(control, wm::SETFONT, gdi::GUI_FONT, 0);
+    control
+}
+/// Run one until `end`; `first` has the keys, `default` is what Return presses.
+pub fn run_frame((window, owner): (u64, u64), first: u64, default: u32) -> i64 {
+    with(window, |d| (d.default, d.kept) = (default, first));
+    run_window(window, owner)
+}
+/// Whether its procedure takes UTF-16; None for a window that is no dialog.
+pub fn is_wide(window: u64) -> Option<bool> {
+    with(window, |d| d.wide)
+}
+
 /// Shows a text, and answers which button: IDOK 1 to IDCONTINUE 11.
 pub fn message_box(owner: u64, words: &str, title: &str, kind: u32) -> i32 {
     static BUTTONS: [&[(&str, i32)]; 7] = [
@@ -701,32 +742,11 @@ pub fn message_box(owner: u64, words: &str, title: &str, kind: u32) -> i32 {
     let line = buttons.len() as i32 * 88 + 20;
     let width = (left + size.width() + 20).max(line).max(160);
     let tall = size.height().max(if sign { 32 } else { 0 });
-    let mut area = Place::new(0, 0, width, 22 + tall + 22 + 44);
-    let frame = ws::POPUP | ws::CAPTION | ws::SYSMENU | ws::DLGFRAME;
-    window::adjust_rect_ex(&mut area, frame, 0, 0);
-    let owner = if owner == 0 { 0 } else { window::all().outermost(owner) };
-    let title: Vec<u16> = title.encode_utf16().collect();
-    let window = window::make(New {
-        ex: ws::EX_CONTROLPARENT,
-        class: "#32770",
-        text: &title,
-        style: frame,
-        place: ((gdi::SCREEN.0 - area.width()) / 2, (gdi::SCREEN.1 - area.height()) / 2, area.width(), area.height()),
-        parent: owner,
-        menu: 0,
-        instance: 0,
-        with: 0,
-    });
+    let (window, owner) = frame(owner, title, (width, 22 + tall + 22 + 44), box_proc);
     if window == 0 {
         return 0;
     }
-    window::with(window, |w| w.extra.resize(30, 0));
-    set_extra(window, 8, box_proc as Call as usize as u64);
-    let part = |class: &str, text: &[u16], style: u32, place: (i32, i32, i32, i32), id: u64| {
-        let control = window::make(New { ex: 0, class, text, style: style | ws::CHILD | ws::VISIBLE, place, parent: window, menu: id, instance: 0, with: 0 });
-        send(control, wm::SETFONT, gdi::GUI_FONT, 0);
-        control
-    };
+    let part = |class: &str, text: &[u16], style: u32, place: (i32, i32, i32, i32), id: u64| part(window, class, text, style, place, id);
     if sign {
         let icon = part("Static", &[], 3, (14, 20, 32, 32), 20);
         send(icon, 0x170, user::standard_icon(match kind & 0x70 { 0x10 => 32513, 0x20 => 32514, 0x30 => 32515, _ => 32516 }), 0);
@@ -739,7 +759,7 @@ pub fn message_box(owner: u64, words: &str, title: &str, kind: u32) -> i32 {
         let text: Vec<u16> = text.encode_utf16().collect();
         let button = part("Button", &text, ws::TABSTOP | u32::from(first) | if n == 0 { ws::GROUP } else { 0 }, (x, 44 + tall + 9, 80, 26), *id as u64);
         if first {
-            with(window, |d| (d.default, d.kept, d.unit) = (*id as u32, button, (7, 13)));
+            with(window, |d| (d.default, d.kept) = (*id as u32, button));
         }
         x += 88;
     }

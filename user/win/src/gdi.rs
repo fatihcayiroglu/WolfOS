@@ -206,6 +206,8 @@ pub const fn system_brush(n: usize) -> u64 {
     COLOURS + n as u64
 }
 
+/// The one family there is.
+pub const FAMILY: &str = "Noto Sans";
 fn face(name: &str) -> [u16; 32] {
     let mut face = [0; 32];
     face[..31].iter_mut().zip(name.encode_utf16()).for_each(|(to, unit)| *to = unit);
@@ -1776,6 +1778,23 @@ pub extern "win64" fn create_dib_section(_hdc: u64, info: *const u8, usage: u32,
     maybe(to, at);
     GDI.get().add(Object::Bitmap(Bitmap { mono: false, bits: Bits::Program(Section { layout, at: at as *mut u8, ours: mapping == 0 }) }))
 }
+/// A bitmap whose pixels the program can reach, with these in it.
+pub fn section_of(layout: Layout, pixels: &[u8]) -> Option<u64> {
+    let count = layout.bytes();
+    let from = pixels.get(..count).filter(|_| !layout.packed)?;
+    let at = memory::take(count, 8);
+    if at == 0 {
+        return None;
+    }
+    room(at as *mut u8, count).copy_from_slice(from);
+    Some(GDI.get().add(Object::Bitmap(Bitmap { mono: false, bits: Bits::Program(Section { layout, at: at as *mut u8, ours: true }) })))
+}
+pub fn section_from(picture: &Picture) -> Option<u64> {
+    let layout = own_layout(picture.width, picture.height, 32);
+    let mut all = vec![0; layout.bytes()];
+    write_rows(picture, &layout, &mut all, 0);
+    section_of(layout, &all)
+}
 pub extern "win64" fn create_dib_bitmap(_hdc: u64, head: *const u8, flags: u32, bits: *const u8, info: *const u8, usage: u32) -> u64 {
     // CBM_INIT
     if flags & 4 != 0 && !bits.is_null() && !info.is_null() {
@@ -2285,7 +2304,7 @@ pub extern "win64" fn text_face_w(hdc: u64, count: i32, to: *mut u16) -> i32 {
 /// The one family there is, by its own name.
 pub extern "win64" fn enum_fonts_w(hdc: u64, from: *const Font, call: u64, with: i64, _flags: u32) -> i32 {
     let wanted = if from.is_null() { alloc::string::String::new() } else { text::wide(get(from).face.as_ptr()) };
-    const NAME: &str = "Noto Sans";
+    const NAME: &str = FAMILY;
     if !wanted.is_empty() && !wanted.eq_ignore_ascii_case(NAME) {
         return 1;
     }
@@ -2309,6 +2328,37 @@ pub extern "win64" fn enum_fonts_w(hdc: u64, from: *const Font, call: u64, with:
 pub extern "win64" fn enum_families_w(hdc: u64, name: *const u16, call: u64, with: i64) -> i32 {
     let font = Font { face: face(&text::wide(name)), ..Font::default() };
     enum_fonts_w(hdc, &font, call, with, 0)
+}
+
+pub extern "win64" fn enum_old_w(hdc: u64, name: *const u16, call: u64, with: i64) -> i32 {
+    enum_families_w(hdc, name, call, with)
+}
+/// CHARSETINFO by a script, a code page or a font's bits.
+pub extern "win64" fn charset_info(from: u64, to: *mut u32, by: u32) -> u32 {
+    const KNOWN: [(u32, u32, u32); 14] = [
+        (0, 1252, 0), (238, 1250, 1), (204, 1251, 2), (161, 1253, 3), (162, 1254, 4), (177, 1255, 5), (178, 1256, 6),
+        (186, 1257, 7), (163, 1258, 8), (222, 874, 16), (128, 932, 17), (134, 936, 18), (129, 949, 19), (136, 950, 20),
+    ];
+    let found = KNOWN.iter().find(|&&(script, page, bit)| match by {
+        1 => u64::from(script) == from,
+        2 => u64::from(page) == from,
+        // TCI_SRCFONTSIG: the code pages are after the four words of Unicode.
+        3 => get((from as *const u32).wrapping_add(4)) & 1 << bit != 0,
+        _ => false,
+    });
+    let Some(&(script, page, bit)) = found else {
+        crate::thread::set_error(crate::files::error::INVALID_PARAMETER);
+        return 0;
+    };
+    for (n, word) in [script, page, 0, 0, 0, 0, 1 << bit, 0].into_iter().enumerate() {
+        put(to.wrapping_add(n), word);
+    }
+    1
+}
+/// Printing: WolfOS has no printer for programs. SP_ERROR.
+pub extern "win64" fn no_printer() -> i32 {
+    crate::thread::set_error(crate::files::error::NOT_SUPPORTED);
+    -1
 }
 
 /// What was drawn is shown at once.

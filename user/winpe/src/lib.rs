@@ -4,10 +4,14 @@
 
 extern crate alloc;
 
+pub mod dates;
 pub mod dib;
 pub mod draw;
 pub mod format;
+pub mod ini;
+pub mod path;
 pub mod pe;
+pub mod registry;
 pub mod resource;
 pub mod scan;
 pub mod unwind;
