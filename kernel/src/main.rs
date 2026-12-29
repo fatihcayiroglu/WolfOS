@@ -304,6 +304,8 @@ mod launcher;
 #[cfg(any(test, wolfos_desktop))]
 mod taskbar;
 #[cfg(any(test, wolfos_desktop))]
+mod question_text;
+#[cfg(any(test, wolfos_desktop))]
 mod wolf_settings;
 // What is left when the kernel stops (ADR-0526).
 #[cfg(wolfos_desktop)]

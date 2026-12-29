@@ -2639,6 +2639,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | win_calls::SYS_WIN_TITLE..=win_calls::SYS_WIN_SIZE
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS
+        | wolfos_model::questions::SYS_ASK
         | wolfos_model::camera_service::SYS_CAMERA_STATUS..=wolfos_model::camera_service::SYS_CAMERA_CLOSE
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
         | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM

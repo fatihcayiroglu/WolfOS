@@ -42,13 +42,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (!(wolf_audio_status() & AUDIO_MIC_ALLOWED))
-        printf("record: type mic allow %d\n", (int)wolf_getpid());
-    for (int i = 0; !(wolf_audio_status() & AUDIO_MIC_ALLOWED); i++) {
-        if (i == 300) {
-            printf("record: not allowed\n");
-            return 3;
-        }
-        wolf_sleep(10);
+        printf("record: answer the question, or type mic allow %d\n", (int)wolf_getpid());
+    if (wolf_ask_wait(ASK_MICROPHONE, "", 3000)) {
+        printf("record: not allowed\n");
+        return 3;
     }
     i64 in = wolf_audio_open(1);
     if (in < 0) {

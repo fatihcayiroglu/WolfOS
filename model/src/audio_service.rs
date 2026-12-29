@@ -172,6 +172,18 @@ impl<const SLOTS: usize> Service<SLOTS> {
         Ok(())
     }
 
+    /// The process runs an installed package that may be allowed the
+    /// microphone (ADR-0536).
+    pub fn vouch(&mut self, pid: u64) -> Result<(), PermissionError> {
+        self.permissions.vouch(pid, Permission::Microphone)
+    }
+
+    /// Whether the program may record, or None if the person is to say.
+    pub fn decided(&self, pid: u64) -> Option<bool> {
+        if self.permissions.allows(pid, Permission::Microphone) { return Some(true) }
+        (!self.permissions.grantable(pid, Permission::Microphone)).then_some(false)
+    }
+
     /// Called exclusively by the trusted desktop consent action. Denial
     /// closes and purges a live input stream before returning.
     pub fn microphone(&mut self, pid: u64, allow: bool, backend: &mut (impl Backend + ?Sized)) -> Result<(), PermissionError> {
