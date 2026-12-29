@@ -480,16 +480,20 @@ i64 wolf_audio_drain(i64 handle) {
     return queued;
 }
 
+/* What the person allows (ADR-0536). */
+i64 wolf_ask(u64 kind, const char *name) { return wolf_call(SYS_ASK, kind, (u64)name, strlen(name)); }
+i64 wolf_ask_wait(u64 kind, const char *name, u64 ticks) {
+    u64 start = wolf_ticks();
+    i64 answer;
+    while ((answer = wolf_ask(kind, name)) == -EAGAIN && wolf_ticks() - start <= ticks) wolf_sleep(10);
+    return answer;
+}
+
 /* Network (ADR-0431). */
 i64 wolf_net_ask(const char *program, u64 ticks) {
-    u64 start = wolf_ticks();
     if (wolf_net_status() & NET_ALLOWED) return 0;
-    printf("%s: type net allow %d\n", program, (int)wolf_getpid());
-    while (!(wolf_net_status() & NET_ALLOWED)) {
-        if (wolf_ticks() - start > ticks) return -EACCES;
-        wolf_sleep(10);
-    }
-    return 0;
+    printf("%s: answer the question, or type net allow %d\n", program, (int)wolf_getpid());
+    return wolf_ask_wait(ASK_NETWORK, "", ticks) ? -EACCES : 0;
 }
 i64 wolf_net_open(const char *host, u32 port) {
     i64 net = wolf_net_connect(host, strlen(host), port);

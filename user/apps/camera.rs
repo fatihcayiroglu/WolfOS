@@ -131,9 +131,9 @@ fn size(words: &str) -> Option<(u32, u32)> {
 fn allowed() -> bool {
     let has = || camera::status().is_ok_and(|status| status & camera::ALLOWED != 0);
     if !has() {
-        println!("camera: type camera allow {}", wolfos::pid());
+        println!("camera: answer the question, or type camera allow {}", wolfos::pid());
     }
-    (0..300).any(|_| has() || { wolfos::sleep(10); false })
+    wolfos::ask::wait(wolfos::ask::CAMERA, "", 3000).is_ok()
 }
 
 /// The first name that is free.

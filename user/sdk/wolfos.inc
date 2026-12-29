@@ -61,6 +61,11 @@
 .equ SYS_WIN_SIZE, 94      # (window, width << 16 | height) -> 0; EV_RESIZE follows
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
+# Ask the person, in a window of the desktop's own (ADR-0536): 1 the network,
+# 2 to be called, 3 the microphone, 4 the camera, 5 to install the package in
+# this file of the program's own folder, 6 to remove one. No name for 1 to 4.
+.equ SYS_ASK, 96           # (kind, name, length) -> 0, -EAGAIN while unanswered, or why not
+
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
 // bit 11 = caller has volatile microphone consent.

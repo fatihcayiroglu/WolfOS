@@ -31,6 +31,7 @@ use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
+use wolfos_model::questions;
 use wolfos_model::power_policy;
 use wolfos_model::{font_service, random_service};
 use wolfos_model::screen_modes::SCREENS;
@@ -347,6 +348,14 @@ impl<'d> Services<'d> {
             && self.network.enroll(pid, name, image, approved).is_ok()
             && cameras(|service, _| service.enroll(pid, image, approved)).is_ok()
     }
+    /// It runs an installed package that was granted `may`: the person can
+    /// allow it that from now on (ADR-0536).
+    fn vouch(&mut self, pid: u64, may: u32) -> bool {
+        use crate::wolfpkg::{CAMERA, MICROPHONE, NETWORK};
+        (may & NETWORK == 0 || self.network.vouch(pid).is_ok())
+            && (may & MICROPHONE == 0 || self.service.vouch(pid).is_ok())
+            && (may & CAMERA == 0 || cameras(|service, _| service.vouch(pid)).is_ok())
+    }
     /// Consent, streams and connections end with the process.
     fn retire(&mut self, pid: u64) {
         let (service, mut mixer) = self.parts();
@@ -647,8 +656,12 @@ impl Processes for KernelProcs<'_, '_> {
             _ => "cannot read the file",
         })?;
         serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
-        let confine = package_confinement(name, path, &buffer[..n], volume)?;
+        let (confine, may) = package_confinement(name, path, &buffer[..n], volume)?;
         let pid = self.start(name, &buffer[..n], args, None)?;
+        if !self.services.borrow_mut().vouch(pid, may) {
+            let _ = user_app::kill(pid);
+            return Err("the permission ledgers could not enroll the process");
+        }
         if confine {
             // SAFETY: the boot CPU alone serves file calls, and it is here:
             // the program makes none before this.
@@ -883,51 +896,155 @@ impl Processes for KernelProcs<'_, '_> {
         out: &mut dyn FnMut(&[u8]),
     ) -> Result<(), &'static str> {
         use crate::desktop_shell::PackageOp;
-        use crate::wolfpkg::{self, Command, Publisher};
+        use crate::wolfpkg::{self, Command};
         let command = match op {
             PackageOp::List => Command::List,
             PackageOp::Info(path) => Command::Info(path),
             PackageOp::Install { path, unverified } => Command::Install { path, unverified },
             PackageOp::Remove(name) => Command::Remove(name),
+            PackageOp::Publishers => Command::Publishers,
+            PackageOp::Trust(path) => Command::Trust(path),
+            PackageOp::Distrust(name) => Command::Distrust(name),
         };
-        // SAFETY: boot CPU only, and only here; nothing keeps the buffers
-        // after this returns.
-        let (package, scratch) = unsafe { (&mut *(&raw mut PACKAGE_FILE), &mut *(&raw mut PACKAGE_SCRATCH)) };
-        let done = wolfpkg::run(command, &mut PackageFiles(volume), wolfpkg::TRUSTED_APP_KEYS, package, scratch, out)
-            .map_err(|error| {
-                serial::write_fmt(format_args!("WOLFOS_PKG_REFUSED reason={}\n", error.code()));
-                error.reason()
-            })?;
-        if let Some(done) = done {
-            let mut version = [0u8; 11];
-            serial::write_fmt(format_args!(
-                "WOLFOS_PKG op={} name={} version={} publisher={} granted={:#x} previous={:#x}\n",
-                if done.installed { "install" } else { "remove" },
-                done.entry.name(),
-                wolfpkg::version_text(done.entry.version, &mut version),
-                if done.entry.publisher == Publisher::Verified { "verified" } else { "unverified" },
-                done.entry.granted,
-                done.previous.unwrap_or(0),
-            ));
+        package_command(command, volume, out).map_err(wolfpkg::Error::reason)
+    }
+
+    fn may(&mut self, pid: u64, program: &str, kind: questions::Kind) -> Option<i64> {
+        use questions::Kind;
+        let services = &mut *self.services.borrow_mut();
+        let decided = if live(pid) {
+            match kind {
+                Kind::Network | Kind::Serve => services.network.decided(pid, kind == Kind::Serve),
+                Kind::Microphone => services.service.decided(pid),
+                Kind::Camera => cameras(|service, _| service.decided(pid)),
+                Kind::Install | Kind::Remove => None,
+            }
+        } else {
+            Some(false)
+        };
+        if decided == Some(false) {
+            serial::write_fmt(format_args!("WOLFOS_ASK_REFUSED pid={pid} program={program} kind={kind:?}\n"));
         }
-        Ok(())
+        decided.map(|may| if may { 0 } else { questions::EACCES })
+    }
+
+    fn package_told(&mut self, kind: questions::Kind, path: &str, volume: &mut dyn Volume) -> Result<questions::Package, i64> {
+        use crate::wolfpkg::{self, Publisher, Publishers};
+        // SAFETY: boot CPU only; nothing keeps the buffers after this returns.
+        let (package, scratch) = unsafe { (&mut *(&raw mut PACKAGE_FILE), &mut *(&raw mut PACKAGE_SCRATCH)) };
+        let files = &mut PackageFiles(volume);
+        let told = if kind == questions::Kind::Install {
+            wolfpkg::to_install(files, path, wolfpkg::TRUSTED_APP_KEYS, package, scratch)
+        } else {
+            wolfpkg::to_remove(files, path, scratch)
+        };
+        let known = Publishers::read(files).unwrap_or(Publishers::NONE);
+        let told = told.map_err(package_errno)?;
+        let publisher = match &told.entry.publisher {
+            Publisher::Chosen(key) => known.by_key(key).map_or("?", |known| known.name()),
+            Publisher::Verified => "WolfOS",
+            Publisher::Unverified => "?",
+        };
+        let name = |text: &str| questions::Name::new(text.as_bytes()).unwrap_or(questions::Name::EMPTY);
+        Ok(questions::Package {
+            name: name(told.entry.name()), version: told.entry.version, was: told.was,
+            publisher: name(publisher), granted: told.entry.granted, digest: told.digest,
+        })
+    }
+
+    fn asked(&mut self, question: &questions::Question) {
+        serial::write_fmt(format_args!(
+            "WOLFOS_ASK pid={} program={} kind={:?} name={}\n",
+            question.pid, question.program.as_str(), question.kind,
+            question.package.as_ref().map_or("-", |package| package.name.as_str()),
+        ));
+    }
+
+    fn answered(&mut self, question: &questions::Question, yes: bool, path: &str, volume: &mut dyn Volume) -> i64 {
+        use questions::Kind;
+        use crate::wolfpkg::Command;
+        let pid = question.pid;
+        let consent = |done: Result<(), &'static str>| if done.is_ok() { 0 } else { questions::EACCES };
+        let value = match (question.kind, &question.package) {
+            _ if !yes => questions::EACCES,
+            (Kind::Network, _) => consent(self.allow_network(pid, NetConsent::Allow)),
+            (Kind::Serve, _) => consent(self.allow_network(pid, NetConsent::Serve)),
+            (Kind::Microphone, _) => consent(self.microphone(pid, true)),
+            (Kind::Camera, _) => consent(self.camera(pid, true)),
+            (kind, Some(package)) => {
+                let command = if kind == Kind::Install {
+                    Command::InstallTold { path, digest: package.digest }
+                } else {
+                    Command::RemoveTold { name: path, digest: package.digest }
+                };
+                package_command(command, volume, &mut |_| {}).map_or_else(package_errno, |()| 0)
+            }
+            (_, None) => questions::EPERM,
+        };
+        serial::write_fmt(format_args!("WOLFOS_ANSWER pid={pid} kind={:?} yes={} value={value}\n", question.kind, u8::from(yes)));
+        value
     }
 }
 
-/// Whether a program loaded from the volume must read only its own
+/// What a program is told of why nothing was installed or removed.
+fn package_errno(error: crate::wolfpkg::Error) -> i64 {
+    use crate::wolfpkg::Error;
+    match error {
+        Error::Volume(crate::wolfpkg::NO_FILE) | Error::NotInstalled => questions::ENOENT,
+        Error::Unverified | Error::OtherPublisher | Error::BadSignature | Error::Changed => questions::EPERM,
+        Error::NotNewer { .. } | Error::Occupied => questions::EEXIST,
+        Error::Volume(_) | Error::BadRegistry | Error::BadPublishers | Error::WriteCheck => questions::EIO,
+        Error::Full => questions::ENOSPC,
+        _ => questions::EINVAL,
+    }
+}
+
+/// Run a command of WolfPkg on `volume` and log what it changed.
+fn package_command(command: crate::wolfpkg::Command<'_>, volume: &mut dyn Volume, out: &mut dyn FnMut(&[u8])) -> Result<(), crate::wolfpkg::Error> {
+    use crate::wolfpkg::{self, Publisher};
+    // SAFETY: boot CPU only; nothing keeps the buffers after this returns.
+    let (package, scratch) = unsafe { (&mut *(&raw mut PACKAGE_FILE), &mut *(&raw mut PACKAGE_SCRATCH)) };
+    let done = wolfpkg::run(command, &mut PackageFiles(volume), wolfpkg::TRUSTED_APP_KEYS, package, scratch, out)
+        .inspect_err(|error| serial::write_fmt(format_args!("WOLFOS_PKG_REFUSED reason={}\n", error.code())))?;
+    if let Some(done) = done {
+        let mut version = [0u8; wolfpkg::VERSION_BYTES];
+        serial::write_fmt(format_args!(
+            "WOLFOS_PKG op={} name={} version={} publisher={} granted={:#x} previous={:#x}\n",
+            if done.installed { "install" } else { "remove" },
+            done.entry.name(),
+            wolfpkg::version_text(done.entry.version, &mut version),
+            match done.entry.publisher {
+                Publisher::Verified => "verified",
+                Publisher::Chosen(_) => "chosen",
+                Publisher::Unverified => "unverified",
+            },
+            done.entry.granted,
+            done.previous.unwrap_or(0),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a program loaded from the volume is confined, and what it can be
+/// allowed. It must read only its own
 /// folder (ADR-0417): it is the image of an installed package that was
 /// granted no file read, wherever it was copied to. A damaged registry
 /// confines too. The program at `apps/NAME.elf` of an installed package
 /// NAME must still be that package's image, or it does not start.
-fn package_confinement(name: &str, path: &str, image: &[u8], volume: &mut dyn Volume) -> Result<bool, &'static str> {
+fn package_confinement(name: &str, path: &str, image: &[u8], volume: &mut dyn Volume) -> Result<(bool, u32), &'static str> {
     use crate::wolfpkg;
     // SAFETY: boot CPU only; nothing keeps the buffer after this returns.
     let scratch = unsafe { &mut *(&raw mut PACKAGE_SCRATCH) };
-    let Ok(registry) = wolfpkg::installed(&mut PackageFiles(volume), scratch) else {
-        return Ok(true);
+    let Ok(registry) = wolfpkg::in_force(&mut PackageFiles(volume), scratch) else {
+        return Ok((true, 0));
     };
-    wolfpkg::confinement(&registry, name, path, &wolfpkg::sha256(image))
-        .map_err(|_| "the installed program was changed; install its package again")
+    let digest = wolfpkg::sha256(image);
+    let confine = wolfpkg::confinement(&registry, name, path, &digest)
+        .map_err(|_| "the installed program was changed; install its package again")?;
+    // What the person decided for a built-in program's name is not for a
+    // package that took it.
+    let may = if user_app::image(name).is_some() { 0 } else { wolfpkg::vouched(&registry, name, path, &digest) };
+    Ok((confine, may))
 }
 
 const PACKAGE_FILE_BYTES: usize = crate::wolfpkg::MAX_PACKAGE + 1;
@@ -1187,6 +1304,31 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let memory: &mut dyn app_files::UserMemory = &mut memory;
             let value = cameras(|service, camera| service.call(request.pid, request.number, request.args, camera, memory));
             let _ = user_app::answer(request.pid, value);
+            continue;
+        }
+        if request.number == questions::SYS_ASK {
+            // The name is read once, before anything is asked about it.
+            let mut name = [0u8; questions::NAME_BYTES];
+            let [kind, at, len] = request.args;
+            let value = match questions::Kind::of(kind) {
+                Some(kind) if len <= name.len() as u64 && (len > 0) == kind.named() => {
+                    let name = &mut name[..len as usize];
+                    let read = user_app::user_memory(request.pid, |memory| {
+                        if name.is_empty() || memory.read(at, name) { 0 } else { app_files::EFAULT }
+                    });
+                    if read != 0 {
+                        questions::EFAULT
+                    } else {
+                        desk.ask_person(request.pid, request.name.as_str(), kind, name).unwrap_or_else(|error| {
+                            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=ask reason={error}\n"));
+                            questions::EIO
+                        })
+                    }
+                }
+                _ => questions::EINVAL,
+            };
+            changed = true;
+            let _ = user_app::answer(request.pid, value as u64);
             continue;
         }
         if request.number == random_service::SYS_RANDOM {

@@ -29,6 +29,9 @@ mod desktop_shell;
 #[path = "taskbar.rs"]
 mod taskbar;
 #[cfg(test)]
+#[path = "question_text.rs"]
+mod question_text;
+#[cfg(test)]
 #[path = "wolf_settings.rs"]
 mod wolf_settings;
 #[cfg(test)]
@@ -58,7 +61,7 @@ use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
 #[cfg(all(not(test), wolfos_desktop))]
-use crate::{app_windows, desktop_shell, launcher, taskbar, window_frame, wolf_editor, wolf_files, wolf_settings, wolfgfx};
+use crate::{app_windows, desktop_shell, launcher, question_text, taskbar, window_frame, wolf_editor, wolf_files, wolf_settings, wolfgfx};
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -750,6 +753,7 @@ pub mod desk {
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
+    use super::question_text;
     use super::wolf_editor::{self, Editor, Reach};
     use super::wolf_files::{self, Files, Pick};
     use super::wolf_settings::{self, Change, NetNow, Settings};
@@ -784,6 +788,7 @@ pub mod desk {
     use wolfos_model::snap::{self, Next, Way, Zone};
     use wolfos_model::motion::{Area, Glide, Step};
     use wolfos_model::notices::{self, Notices};
+    use wolfos_model::questions::{self, Question, Questions};
     use wolfos_model::arrangement::{self, Stood, Watch};
     use wolfos_model::spaces::{self, MOST, Spaces};
     use wolfos_model::speech::{Language, Speaker};
@@ -823,6 +828,8 @@ pub mod desk {
     /// No window: what the screen reader calls the passphrase's place.
     const ASKING: u32 = 45;
     pub const PANEL_ID: u32 = 47;
+    /// What a program asks of the person (ADR-0536).
+    pub const QUESTION_ID: u32 = 49;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// Windows that Ring 3 programs own (ADR-0349), one per
@@ -836,8 +843,9 @@ pub mod desk {
     ];
     /// Every window the desk keeps: each application's and its frame, the
     /// status bar, the taskbar, the launcher, the input method, the screen
-    /// reader, the keyboard on the screen, an outline and the task view.
-    const WINDOWS: usize = 2 * APPS.len() + 8 + SNAP_IDS.len();
+    /// reader, the keyboard on the screen, an outline, the task view and a
+    /// program's question.
+    const WINDOWS: usize = 2 * APPS.len() + 9 + SNAP_IDS.len();
     /// A program window's largest content, and its frame's.
     pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
@@ -902,6 +910,10 @@ pub mod desk {
     const PANEL_FIRST: usize = 3 + wolf_settings::QUICK.len();
     const PANEL_ROWS: usize = PANEL_FIRST + PANEL_NOTICES + PANEL_WHOLE;
     type PanelWindow = TerminalWindow<PANEL_COLS, PANEL_ROWS, FEW>;
+    type QuestionWindow = TerminalWindow<{ question_text::COLS }, { question_text::ROWS }, FEW>;
+    /// A press on a question that came up just now was meant for what lay
+    /// there before.
+    const QUESTION_TICKS: u64 = 75;
     /// What is being written, and a page of what it could be.
     pub const INPUT_COLS: usize = 44;
     pub const INPUT_ROWS: usize = 1 + input_method::PAGE;
@@ -973,6 +985,7 @@ pub mod desk {
     const INSERT: u16 = 0x49;
     const L: u16 = 0x0f;
     const N: u16 = 0x11;
+    const Y: u16 = 0x1c;
     const F2: u16 = 0x3b;
     const BACKSPACE: u16 = 0x2a;
     const E: u16 = 0x08;
@@ -1216,6 +1229,10 @@ pub mod desk {
         flash: Option<u64>,
         panel: PanelWindow,
         panel_from: Option<Option<u32>>,
+        /// What programs ask, and the window of the first of them (ADR-0536).
+        questions: Questions,
+        question: QuestionWindow,
+        shown_question: Option<Shown>,
         /// The look each program's window was told (ADR-0505), and when it
         /// may tell the person something again.
         told: [Option<(u16, u16)>; app_windows::SLOTS],
@@ -1254,9 +1271,22 @@ pub mod desk {
         images: [Option<Image>; IMAGES],
     }
 
+    /// The question that is shown: which, since when, the button the keyboard
+    /// is on, and the window that had it before.
+    #[derive(Clone, Copy)]
+    struct Shown {
+        number: u32,
+        since: u64,
+        yes: bool,
+        from: Option<u32>,
+    }
+
     impl Helper {
         pub const fn new() -> Self {
             Self {
+                questions: Questions::new(),
+                question: QuestionWindow::small(Layout::Us),
+                shown_question: None,
                 narrator: Narrator::new(),
                 caption: CaptionWindow::small(Layout::Us),
                 shown: (0, 0),
@@ -1747,6 +1777,19 @@ pub mod desk {
 
     /// WolfFiles' volume, and a blank persistent disk waiting for
     /// `disk format` (ADR-0342) or `disk install` (ADR-0437).
+    /// Where the package is that a question is about: a file of the program's
+    /// own to install, or just the name of the one to remove.
+    fn package_place(kind: questions::Kind, program: &str, name: &questions::Name) -> Line<80> {
+        let mut path = Line::new();
+        if kind == questions::Kind::Install {
+            for part in ["data/", program, "/"] {
+                path.put(part.as_bytes());
+            }
+        }
+        path.put(name.as_str().as_bytes());
+        path
+    }
+
     struct ShellVolume<'f>(&'f mut Files<'static>, &'f mut Option<&'static mut dyn wolf_files::Disk>);
 
     impl ShellVolume<'_> {
@@ -2041,6 +2084,8 @@ pub mod desk {
             helper.panel.open_painted(&mut desktop, PANEL_ID, width as i32 - pw as i32, BELOW_STATUS as i32, (PANEL_COLS, PANEL_ROWS))?;
             desktop.resize_painted(PANEL_ID, pw, ph)?;
             desktop.set_hidden(PANEL_ID, true)?;
+            helper.question.open_painted(&mut desktop, QUESTION_ID, 0, BELOW_STATUS as i32, (question_text::COLS, question_text::ROWS))?;
+            desktop.set_hidden(QUESTION_ID, true)?;
             desktop.add_painted(VIEW_ID, 0, 0, 1, 1)?;
             desktop.set_hidden(VIEW_ID, true)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
@@ -2923,6 +2968,9 @@ pub mod desk {
             self.desktop.move_to(LAUNCHER_ID, menu, bar - menu_h as i32)?;
             let (_, _, panel_w, _) = self.desktop.bounds(PANEL_ID)?;
             self.desktop.move_to(PANEL_ID, bars.x + width as i32 - panel_w as i32, bars.y + BELOW_STATUS as i32)?;
+            let (_, _, question_w, _) = self.desktop.bounds(QUESTION_ID)?;
+            let middle = (width as i32 - question_w as i32).max(0) / 2;
+            self.desktop.move_to(QUESTION_ID, bars.x + middle, bars.y + (BELOW_STATUS + MARGIN) as i32)?;
             let cols = ((width - 2 * INPUT_MARGIN as u32) / super::cell(CAPTION_ZOOM).0) as usize;
             self.helper.caption.resize(&mut self.desktop, cols.min(CAPTION_COLS), CAPTION_ROWS)?;
             self.desktop.resize_painted(CAPTION_ID, width, CAPTION_H)?;
@@ -3132,6 +3180,14 @@ pub mod desk {
                     if let Ok((x, y, ..)) = self.desktop.bounds(id) {
                         painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
                         self.helper.panel.paint(theme, painter);
+                    }
+                }
+                QUESTION_ID => {
+                    painter.fill(0, 0, width, height, super::terminal_render::palette(theme)[0]);
+                    window_frame::edge(painter, width, height, (true, theme));
+                    if let Ok((x, y, ..)) = self.desktop.bounds(id) {
+                        painter.enter(x + INPUT_MARGIN, y + INPUT_MARGIN, width - 2 * INPUT_MARGIN as u32, height - 2 * INPUT_MARGIN as u32);
+                        self.helper.question.paint(theme, painter);
                     }
                 }
                 VIEW_ID => self.paint_view(width, painter),
@@ -4000,6 +4056,11 @@ pub mod desk {
                 Some(Delivery::Key { id: PANEL_ID, code, down }) => {
                     if down {
                         self.panel_key(code as u16)?;
+                    }
+                }
+                Some(Delivery::Key { id: QUESTION_ID, code, down }) => {
+                    if down {
+                        self.question_key(code as u16)?;
                     }
                 }
                 Some(Delivery::Key { id: VIEW_ID, code, down }) => {
@@ -5187,7 +5248,12 @@ pub mod desk {
             if self.helper.boarded {
                 self.desktop.raise(BOARD_ID)?;
             }
-            Ok(self.desktop.raise(TASKBAR_ID)?)
+            self.desktop.raise(TASKBAR_ID)?;
+            // Nothing of a program's may lie over a question about one.
+            if self.helper.shown_question.is_some() {
+                self.desktop.raise(QUESTION_ID)?;
+            }
+            Ok(())
         }
 
         /// A real keyboard was used: the one on the screen that came by
@@ -5996,7 +6062,12 @@ pub mod desk {
             let percent = LETTERS.into_iter().filter(|&percent| percent != 0 && percent <= self.text_size()).rfind(|&percent| fits(percent)).unwrap_or(100);
             self.helper.panel.set_zoom(&mut self.desktop, percent)?;
             let (w, h) = self.helper.panel.pixel_size();
-            Ok(self.desktop.resize_painted(PANEL_ID, w + margin, h + margin)?)
+            self.desktop.resize_painted(PANEL_ID, w + margin, h + margin)?;
+            let fits = |percent: u16| question_text::COLS as u32 * super::cell(percent).0 + margin <= self.width;
+            let percent = LETTERS.into_iter().filter(|&percent| percent != 0 && percent <= self.text_size()).rfind(|&percent| fits(percent)).unwrap_or(100);
+            self.helper.question.set_zoom(&mut self.desktop, percent)?;
+            let (w, h) = self.helper.question.pixel_size();
+            Ok(self.desktop.resize_painted(QUESTION_ID, w + margin, h + margin)?)
         }
 
         /// WolfTerminal's grid now.
@@ -6123,6 +6194,7 @@ pub mod desk {
             if self.drag.is_none() && self.helper.flash.is_none() {
                 self.outline(None)?;
             }
+            self.settle_questions()?;
             self.settle_spaces()?;
             if self.helper.view.is_some() {
                 if self.focused() == Some(VIEW_ID) { self.view_settle()? } else { self.close_view(false)? }
@@ -6170,6 +6242,7 @@ pub mod desk {
                     LAUNCHER_ID => b"Wolf",
                     VIEW_ID => self.own("Task view"),
                     PANEL_ID => self.own("Notices"),
+                    QUESTION_ID => self.own("Question"),
                     _ if app_of(id).is_some() => label(self.windows, id),
                     _ => self.own("Desktop"),
                 });
@@ -6296,6 +6369,13 @@ pub mod desk {
                     }
                     None => ("list", Kind::List, chosen(&self.helper.panel, line)),
                 },
+                QUESTION_ID => {
+                    let yes = self.helper.shown_question.is_some_and(|shown| shown.yes);
+                    if let Some(question) = self.helper.questions.first() {
+                        question_text::read(question, self.setup.words, yes, &mut |part| line.put(part));
+                    }
+                    ("buttons", Kind::List, (usize::from(yes), 0))
+                }
                 VIEW_ID => ("windows", Kind::List, (self.view_words(line), 0)),
                 SETTINGS_ID => ("list", Kind::List, chosen(self.settings_window, line)),
                 MONITOR_ID => {
@@ -6533,6 +6613,7 @@ pub mod desk {
                 }
                 LAUNCHER_ID => row(chosen_row(&self.launcher_window)?, self.launcher_window.cell(), INPUT_MARGIN),
                 PANEL_ID => row(chosen_row(&self.helper.panel)?, self.helper.panel.cell(), INPUT_MARGIN),
+                QUESTION_ID => row(0, self.helper.question.cell(), INPUT_MARGIN),
                 _ => {
                     let part = self.helper.trees[program(id)?].tree().and_then(|tree| tree.part(tree.focus()?))?;
                     let (left, top, w, h) = part.place;
@@ -6630,6 +6711,7 @@ pub mod desk {
                 TAB => self.toggle_view()?,
                 L => self.lock_or_say()?,
                 N => self.toggle_panel()?,
+                Y => self.to_question()?,
                 T => {
                     self.close_view(true)?;
                     self.close_launcher(true)?;
@@ -7401,6 +7483,10 @@ pub mod desk {
                 self.panel_press(py - wy, false)?;
                 return Ok(true);
             }
+            if id == QUESTION_ID {
+                self.question_press(px - wx - INPUT_MARGIN, py - wy - INPUT_MARGIN)?;
+                return Ok(true);
+            }
             if id == STATUS_ID && taskbar::on_signs(px - wx, ww, self.helper.signs) {
                 self.toggle_panel()?;
                 return Ok(true);
@@ -7814,6 +7900,8 @@ pub mod desk {
         /// A process ended: every window it still had is closed, so
         /// nothing of it stays on the screen. How many there were.
         pub fn programs_ended(&mut self, pid: u64) -> Result<usize, DeskError> {
+            self.helper.questions.ended(pid);
+            self.settle_questions()?;
             let mut slots = [0usize; app_windows::SLOTS];
             let mut count = 0;
             for slot in self.windows.owned(pid) {
@@ -7830,6 +7918,162 @@ pub mod desk {
                 }
             }
             Ok(count)
+        }
+
+        /// A program asks something of the person (ADR-0536): what it is told
+        /// now, which is that it waits until they answer.
+        #[inline(never)]
+        pub fn ask_person(&mut self, pid: u64, program: &str, kind: questions::Kind, name: &[u8]) -> Result<i64, DeskError> {
+            let (name, Some(asker)) = (questions::Name::new(name), questions::Name::new(program.as_bytes())) else { return Ok(questions::EINVAL) };
+            let name = match (kind.named(), name) {
+                (true, Some(name)) => name,
+                (false, None) => questions::Name::EMPTY,
+                _ => return Ok(questions::EINVAL),
+            };
+            let Some(procs) = self.procs.as_deref_mut() else { return Ok(questions::EPERM) };
+            if !kind.named() && let Some(value) = procs.may(pid, program, kind) {
+                self.helper.questions.settled(pid, kind);
+                self.settle_questions()?;
+                return Ok(value);
+            }
+            if let Some(value) = self.helper.questions.known(pid, kind, &name) {
+                return Ok(value);
+            }
+            let path = package_place(kind, program, &name);
+            let package = if kind.named() {
+                match procs.package_told(kind, path.as_str(), &mut ShellVolume(&mut *self.files, &mut self.spare)) {
+                    Ok(package) => Some(package),
+                    Err(why) => return Ok(why),
+                }
+            } else {
+                None
+            };
+            let value = self.helper.questions.ask(pid, asker, kind, name, package);
+            if value == questions::EAGAIN {
+                let new = Question { number: 0, pid, program: asker, kind, name, package };
+                procs.asked(&new);
+                let mut line = Line::<NOTICE_BYTES>::new();
+                line.put(program.as_bytes());
+                line.put(b": ");
+                line.put(self.own("a question for you"));
+                self.notify(line.as_bytes())?;
+                self.settle_questions()?;
+            }
+            Ok(value)
+        }
+
+        /// Show the first question there is, or none: programs end, and what
+        /// they ask for is allowed in WolfTerminal too.
+        #[inline(never)]
+        fn settle_questions(&mut self) -> Result<(), DeskError> {
+            while let Some(question) = self.helper.questions.first().copied() {
+                let settled = !question.kind.named()
+                    && self.procs.as_deref_mut().is_some_and(|procs| procs.may(question.pid, question.program.as_str(), question.kind).is_some());
+                if !settled {
+                    break;
+                }
+                self.helper.questions.settled(question.pid, question.kind);
+            }
+            let first = self.helper.questions.first().map(|question| question.number);
+            if first == self.helper.shown_question.map(|shown| shown.number) {
+                return Ok(());
+            }
+            let held = self.focused() == Some(QUESTION_ID);
+            let from = if held { self.helper.shown_question.and_then(|shown| shown.from) } else { None };
+            // The keyboard never stays for the next one: that was not read.
+            if held {
+                self.leave_question()?;
+            }
+            self.helper.shown_question = first.map(|number| Shown { number, since: self.now, yes: false, from });
+            self.desktop.set_hidden(QUESTION_ID, first.is_none())?;
+            if first.is_some() {
+                self.desktop.raise(QUESTION_ID)?;
+            }
+            self.show_question()
+        }
+
+        fn leave_question(&mut self) -> Result<(), DeskError> {
+            let from = self.helper.shown_question.and_then(|shown| shown.from).filter(|&id| self.desktop.hidden(id) == Ok(false));
+            match from.or_else(|| self.topmost()) {
+                Some(id) => Ok(self.desktop.focus(id)?),
+                None => Ok(self.desktop.unfocus()),
+            }
+        }
+
+        /// Super+Y: the keyboard goes to the question, on the button that says
+        /// no, and back.
+        fn to_question(&mut self) -> Result<(), DeskError> {
+            let from = self.focused();
+            let Some(shown) = &mut self.helper.shown_question else { return Ok(()) };
+            if from == Some(QUESTION_ID) {
+                self.leave_question()?;
+            } else {
+                (shown.from, shown.yes) = (from, false);
+                self.close_view(true)?;
+                self.close_launcher(true)?;
+                self.desktop.focus(QUESTION_ID)?;
+            }
+            self.show_question()
+        }
+
+        #[inline(never)]
+        fn show_question(&mut self) -> Result<(), DeskError> {
+            let held = self.focused() == Some(QUESTION_ID);
+            let own = self.setup.words;
+            let Helper { questions, question: window, shown_question, .. } = &mut *self.helper;
+            let (Some(shown), Some(question)) = (shown_question, questions.first()) else { return Ok(()) };
+            question_text::write(question, own, held.then_some(shown.yes), &mut |part| window.term.feed(part));
+            window.redraw(&mut self.desktop)?;
+            let (_, _, width, height) = self.desktop.bounds(QUESTION_ID)?;
+            Ok(self.desktop.changed(QUESTION_ID, Rect { x: 0, y: 0, width, height })?)
+        }
+
+        fn question_key(&mut self, usage: u16) -> Result<(), DeskError> {
+            let Some(shown) = &mut self.helper.shown_question else { return Ok(()) };
+            match usage {
+                LEFT => shown.yes = true,
+                RIGHT => shown.yes = false,
+                TAB => shown.yes = !shown.yes,
+                ENTER | SPACE => {
+                    let yes = shown.yes;
+                    return self.answer_question(yes);
+                }
+                ESCAPE => self.leave_question()?,
+                _ => return Ok(()),
+            }
+            self.show_question()
+        }
+
+        /// A press at (`x`, `y`) of its text.
+        fn question_press(&mut self, x: i32, y: i32) -> Result<(), DeskError> {
+            let (w, h) = self.helper.question.cell();
+            let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else { return Ok(()) };
+            let (Some(shown), Some(question)) = (self.helper.shown_question, self.helper.questions.first()) else { return Ok(()) };
+            if self.now.saturating_sub(shown.since) < QUESTION_TICKS {
+                return Ok(());
+            }
+            match question_text::pressed(question, self.setup.words, (y / h) as usize, (x / w) as usize) {
+                Some(yes) => self.answer_question(yes),
+                None => Ok(()),
+            }
+        }
+
+        /// The person answered the question that is shown.
+        #[inline(never)]
+        fn answer_question(&mut self, yes: bool) -> Result<(), DeskError> {
+            let Some(question) = self.helper.questions.first().copied() else { return Ok(()) };
+            self.helper.questions.answer(question.number, yes);
+            let path = package_place(question.kind, question.program.as_str(), &question.name);
+            if let Some(procs) = self.procs.as_deref_mut() {
+                let value = procs.answered(&question, yes, path.as_str(), &mut ShellVolume(&mut *self.files, &mut self.spare));
+                if yes {
+                    self.helper.questions.done(question.number, value);
+                }
+            }
+            if yes && question.kind.named() {
+                self.files_changed()?;
+            }
+            self.settle_questions()
         }
 
         /// Give the window's surface back to WolfGPU; it is freed once no
@@ -9299,6 +9543,8 @@ pub mod desk {
                     SNAP_IDS[3],
                     // And until the task view is opened.
                     PANEL_ID,
+                    // And while no program asks anything.
+                    QUESTION_ID,
                     VIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
@@ -9574,6 +9820,8 @@ pub mod desk {
                     SNAP_IDS[3],
                     // And until the task view is opened.
                     PANEL_ID,
+                    // And while no program asks anything.
+                    QUESTION_ID,
                     VIEW_ID,
                     // The program windows, hidden until a program opens one.
                     PROGRAM_IDS[0] + FRAME,
@@ -12789,6 +13037,148 @@ pub mod desk {
             (0..PANEL_ROWS).map(|n| latin5(&desk.helper.panel.terminal().row_text(n)).trim_end().to_string()).collect()
         }
 
+        /// Programs that ask, and what was done about it.
+        #[derive(Default)]
+        struct Seen {
+            may: Option<i64>,
+            told: Option<questions::Package>,
+            done: Vec<(u64, questions::Kind, bool, String)>,
+        }
+
+        #[derive(Default)]
+        struct Asked(std::rc::Rc<std::cell::RefCell<Seen>>);
+
+        impl Processes for Asked {
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn super::super::desktop_shell::Volume, _: &[u8]) -> Result<u64, &'static str> { Err("no") }
+            fn image(&self, _: &str) -> Option<&'static [u8]> { None }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> { Err("no") }
+            fn set_priority(&mut self, _: u64, _: super::super::desktop_shell::Priority) -> Result<(), &'static str> { Err("no") }
+            fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            fn may(&mut self, _: u64, _: &str, _: questions::Kind) -> Option<i64> { self.0.borrow().may }
+            fn package_told(&mut self, _: questions::Kind, _: &str, _: &mut dyn super::super::desktop_shell::Volume) -> Result<questions::Package, i64> {
+                self.0.borrow().told.ok_or(questions::EPERM)
+            }
+            fn answered(&mut self, question: &Question, yes: bool, path: &str, _: &mut dyn super::super::desktop_shell::Volume) -> i64 {
+                self.0.borrow_mut().done.push((question.pid, question.kind, yes, path.into()));
+                0
+            }
+        }
+
+        #[test]
+        fn only_the_person_answers_what_a_program_asks() {
+            use questions::{EACCES, EAGAIN, EINVAL, Kind};
+            let mut b = bufs();
+            let mut procs = Asked::default();
+            let seen = procs.0.clone();
+            let told = || seen.borrow().done.clone();
+            let set = |may| seen.borrow_mut().may = may;
+            let mut desk = open!(1280, 800, b).unwrap();
+            desk.set_programs(&[], &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.focus_app(TERMINAL_ID).unwrap();
+            let shown = |desk: &Desk<'_>| desk.desktop.hidden(QUESTION_ID) == Ok(false);
+            let row = |desk: &Desk<'_>, n: usize| latin5(&desk.helper.question.terminal().row_text(n)).trim_end().to_string();
+            assert!(!shown(&desk));
+            assert_eq!(desk.ask_person(7, "get", Kind::Network, b"").unwrap(), EAGAIN);
+            assert!(shown(&desk) && row(&desk, 0).contains("get: may it use the network?"));
+            // The keyboard stays where it was: what is typed answers nothing.
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            press(&mut desk, LEFT, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(told().is_empty() && shown(&desk));
+            // Nothing opens over it.
+            desk.focus_app(MONITOR_ID).unwrap();
+            desk.compose(&mut b.screen).unwrap();
+            assert_eq!(desk.desktop.order().last(), Some(QUESTION_ID));
+            // A press in the moment it came up is not for it; later it is.
+            let (x, y, ..) = desk.window(QUESTION_ID).unwrap();
+            let (w, h) = desk.helper.question.cell();
+            let button = |col: u32| (x + INPUT_MARGIN + (col * w + 2) as i32, y + INPUT_MARGIN + (7 * h + 2) as i32);
+            click(&mut desk, button(4).0, button(4).1, &mut b.screen);
+            assert!(told().is_empty());
+            desk.tell_ticks(desk.now + QUESTION_TICKS);
+            click(&mut desk, button(4).0, button(4).1 - 2 * h as i32, &mut b.screen);
+            assert!(told().is_empty(), "beside the buttons");
+            click(&mut desk, button(4).0, button(4).1, &mut b.screen);
+            assert_eq!(told(), [(7, Kind::Network, true, "".into())]);
+            assert!(!shown(&desk));
+            assert_eq!(desk.ask_person(7, "get", Kind::Network, b"").unwrap(), 0);
+            // By the keyboard, which starts on the button that says no.
+            assert_eq!(desk.ask_person(7, "get", Kind::Camera, b"").unwrap(), EAGAIN);
+            assert_eq!(desk.ask_person(8, "record", Kind::Microphone, b"").unwrap(), EAGAIN);
+            desk.focus_app(TERMINAL_ID).unwrap();
+            chord(&mut desk, &[LEFT_GUI], Y, &mut b.screen);
+            assert_eq!(desk.focused(), Some(QUESTION_ID));
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_eq!((desk.focused(), told().len()), (Some(TERMINAL_ID), 1), "it can wait");
+            chord(&mut desk, &[LEFT_GUI], Y, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(told()[1..], [(7, Kind::Camera, false, "".into())]);
+            assert_eq!(desk.ask_person(7, "get", Kind::Camera, b"").unwrap(), EACCES);
+            // The next is shown, and the keyboard is not on it unread.
+            assert!(shown(&desk) && row(&desk, 0).contains("record: may it hear"));
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            // Allowed in WolfTerminal, the question goes.
+            set(Some(0));
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert!(!shown(&desk));
+            assert_eq!(desk.ask_person(8, "record", Kind::Microphone, b"").unwrap(), 0);
+            set(None);
+            // A program that ends asks nothing any more.
+            assert_eq!(desk.ask_person(9, "ask", Kind::Serve, b"").unwrap(), EAGAIN);
+            assert!(shown(&desk));
+            desk.programs_ended(9).unwrap();
+            assert!(!shown(&desk));
+            // A name only where one belongs, and never a path.
+            for (kind, name) in [(Kind::Network, b"x".as_slice()), (Kind::Install, b""), (Kind::Install, b"../x"), (Kind::Remove, b"a/b")] {
+                assert_eq!(desk.ask_person(7, "store", kind, name).unwrap(), EINVAL);
+            }
+            assert_eq!(told().len(), 2);
+        }
+
+        #[test]
+        fn a_package_is_asked_about_with_what_it_is() {
+            use questions::{EAGAIN, EPERM, Kind};
+            let mut b = bufs();
+            let name = |text: &str| questions::Name::new(text.as_bytes()).unwrap();
+            let mut procs = Asked::default();
+            let seen = procs.0.clone();
+            let mut desk = open!(640, 480, b).unwrap();
+            desk.set_programs(&[], &mut procs);
+            desk.start(facts(), &mut b.screen).unwrap();
+            // What is not a trusted package is not even asked about.
+            assert_eq!(desk.ask_person(7, "store", Kind::Install, b"plot.wpkg").unwrap(), EPERM);
+            assert_eq!(desk.desktop.hidden(QUESTION_ID), Ok(true));
+            let plot = questions::Package { name: name("plot"), version: 0x1_0200, was: Some(0x1_0000), publisher: name("ada"), granted: 1, digest: [0; 32] };
+            seen.borrow_mut().told = Some(plot);
+            assert_eq!(desk.ask_person(7, "store", Kind::Install, b"plot.wpkg").unwrap(), EAGAIN);
+            let rows: String = (0..4).map(|n| latin5(&desk.helper.question.terminal().row_text(n)).trim_end().to_string() + "\n").collect();
+            assert!(rows.contains("plot 1.0.0 -> 1.2.0") && rows.contains("From ada") && rows.contains("read your files"), "{rows}");
+            // It fits the smallest screen in any letters.
+            for percent in LETTERS {
+                desk.setup.letters = percent;
+                desk.set_letters().unwrap();
+                let (x, y, w, h) = desk.window(QUESTION_ID).unwrap();
+                assert!(x >= 0 && x as u32 + w <= 640 && y as u32 + h <= 480, "{percent}: {x} {y} {w} {h}");
+            }
+            // Turkish at once, as all else.
+            desk.setup.words = wolfos_model::speech::Language::Turkish;
+            desk.show_question().unwrap();
+            assert!(latin5(&desk.helper.question.terminal().row_text(0)).contains("bir program"));
+            chord(&mut desk, &[LEFT_GUI], Y, &mut b.screen);
+            press(&mut desk, LEFT, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(seen.borrow().done, [(7, Kind::Install, true, "data/store/plot.wpkg".into())]);
+            assert_eq!(desk.ask_person(7, "store", Kind::Install, b"plot.wpkg").unwrap(), 0);
+            assert_eq!(desk.ask_person(7, "store", Kind::Remove, b"plot").unwrap(), EAGAIN);
+            chord(&mut desk, &[LEFT_GUI], Y, &mut b.screen);
+            press(&mut desk, LEFT, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(seen.borrow().done[1].3, "plot");
+        }
+
         #[test]
         fn notices_are_kept_in_a_panel_with_the_quick_settings() {
             let mut b = bufs();
@@ -12909,15 +13299,21 @@ pub mod desk {
                 chord(&mut desk, &[LEFT_GUI], L_KEY, &mut b.screen);
                 assert!(desk.locked() && !desk.launcher_open());
                 desk.notify(b"a letter from somebody").unwrap();
+                desk.helper.questions.ask(7, questions::Name::new(text.get(..2).unwrap()).unwrap(), questions::Kind::Camera, questions::Name::EMPTY, None);
                 desk.compose(&mut b.screen).unwrap();
                 seen.push(b.screen.clone());
                 // No shortcut, picture or button of the desktop does a thing.
-                for (with, key) in [(0xe2, TAB), (LEFT_GUI, N), (LEFT_GUI, TAB), (0xe2, F4), (0xe0, 0x06)] {
+                for (with, key) in [(0xe2, TAB), (LEFT_GUI, N), (LEFT_GUI, Y), (LEFT_GUI, TAB), (0xe2, F4), (0xe0, 0x06)] {
                     chord(&mut desk, &[with], key, &mut b.screen);
                 }
                 press(&mut desk, LEFT_GUI, &mut b.screen);
                 assert_eq!(press(&mut desk, PRINT_SCREEN, &mut b.screen).action, Action::None);
                 wolf_button(&mut desk, &mut b.screen);
+                // Nor is a program's question answered there.
+                desk.tell_ticks(desk.now + QUESTION_TICKS);
+                let (x, y, _, h) = desk.window(QUESTION_ID).unwrap();
+                click(&mut desk, x + 40, y + h as i32 - 2 * CELL_H as i32, &mut b.screen);
+                assert_eq!(desk.helper.questions.waiting(), 1);
                 assert!(desk.locked() && !desk.launcher_open() && desk.helper.view.is_none() && desk.focused() == Some(TERMINAL_ID));
                 assert!(b.screen == *seen.last().unwrap());
                 say(&mut desk, b"wrong one", &mut b.screen);

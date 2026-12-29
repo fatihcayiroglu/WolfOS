@@ -34,6 +34,7 @@ use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::file_seal::Kind;
+use wolfos_model::questions::{self, Question};
 use wolfos_model::vault::Purpose;
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
@@ -59,7 +60,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"vault files", b"vault files on", b"vault files off", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
-    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"pkg publishers", b"pkg trust", b"pkg distrust", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
     b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
@@ -1123,6 +1124,10 @@ pub enum PackageOp<'a> {
     Info(&'a str),
     Install { path: &'a str, unverified: bool },
     Remove(&'a str),
+    /// Whose packages the person trusts, and changes of that (ADR-0536).
+    Publishers,
+    Trust(&'a str),
+    Distrust(&'a str),
 }
 
 /// What the user wants of Bluetooth. Devices are counted from 1, as they are
@@ -1253,6 +1258,23 @@ pub trait Processes {
     /// Change one live program's own volume, under the master volume.
     fn set_sound(&mut self, _pid: u64, _change: SoundChange) -> Result<(), &'static str> {
         Err("no processes on this desktop")
+    }
+    /// What a program asks of the person (ADR-0536) without them: it is
+    /// allowed already (0), or cannot be (an errno). None if they decide.
+    fn may(&mut self, _pid: u64, _program: &str, _kind: questions::Kind) -> Option<i64> {
+        Some(questions::EPERM)
+    }
+    /// What the person is to know of the package at `path`, or of the one of
+    /// that name that is installed; an errno if there is nothing to ask.
+    fn package_told(&mut self, _kind: questions::Kind, _path: &str, _volume: &mut dyn Volume) -> Result<questions::Package, i64> {
+        Err(questions::EPERM)
+    }
+    /// The person was asked.
+    fn asked(&mut self, _question: &Question) {}
+    /// The person answered: do what they allowed. `path` is where the package
+    /// is. 0 or an errno, for the program.
+    fn answered(&mut self, _question: &Question, _yes: bool, _path: &str, _volume: &mut dyn Volume) -> i64 {
+        questions::EPERM
     }
     /// Run a package command on `volume`; what it did goes to `out`.
     fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
@@ -2389,10 +2411,13 @@ impl Shell {
                         .as_ref()
                         .map(|p| PackageOp::Install { path: p.as_str(), unverified: second.is_some() }),
                     (Some(b"remove"), Some(name), None, None) => core::str::from_utf8(name).ok().map(PackageOp::Remove),
+                    (Some(b"publishers"), None, None, None) => Some(PackageOp::Publishers),
+                    (Some(b"trust"), Some(_), None, None) => resolved.as_ref().map(|p| PackageOp::Trust(p.as_str())),
+                    (Some(b"distrust"), Some(name), None, None) => core::str::from_utf8(name).ok().map(PackageOp::Distrust),
                     _ => None,
                 };
                 let Some(op) = op else {
-                    reply.put(b"pkg list | info FILE | install FILE [--unverified] | remove NAME\r\n");
+                    reply.put(b"pkg list | info FILE | install FILE [--unverified] | remove NAME\r\npkg publishers | trust FILE | distrust NAME\r\n");
                     return true;
                 };
                 if let Err(why) = procs.package(op, volume, &mut |bytes| reply.put(bytes)) {
@@ -3028,7 +3053,7 @@ impl Shell {
         let file = match first {
             b"cat" | b"edit" | b"cp" | b"open" | b"editor" => words.next(),
             b"run" => words.next().filter(|name| name.ends_with(b".elf")),
-            b"pkg" => words.next().filter(|&verb| verb == b"info" || verb == b"install").and_then(|_| words.next()),
+            b"pkg" => words.next().filter(|&verb| matches!(verb, b"info" | b"install" | b"trust")).and_then(|_| words.next()),
             _ => None,
         };
         let Some(path) = file.and_then(|file| self.resolve(unquote(file).0)) else { return true };
@@ -5915,7 +5940,10 @@ mod tests {
         assert_eq!(cmd("pkg install ../a.wpkg --unverified").0, "Install { path: \"a.wpkg\", unverified: true }\r\n");
         assert_eq!(cmd("pkg remove plot").0, "Remove(\"plot\")\r\n");
         assert_eq!(cmd("pkg remove busy").0, "pkg: not installed\r\n");
-        let usage = "pkg list | info FILE | install FILE [--unverified] | remove NAME\r\n";
+        let usage = "pkg list | info FILE | install FILE [--unverified] | remove NAME\r\npkg publishers | trust FILE | distrust NAME\r\n";
+        assert_eq!(cmd("pkg trust ../ada.key").0, "Trust(\"ada.key\")\r\n");
+        assert_eq!(cmd("pkg distrust ada").0, "Distrust(\"ada\")\r\n");
+        assert_eq!(cmd("pkg publishers").0, "Publishers\r\n");
         for wrong in ["pkg", "pkg list x", "pkg install", "pkg install a.wpkg --force", "pkg remove", "pkg erase x"] {
             assert_eq!(cmd(wrong), (usage.into(), Some("pkg")), "{wrong}");
         }

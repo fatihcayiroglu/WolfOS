@@ -63,6 +63,18 @@ impl<const SLOTS: usize> Service<SLOTS> {
         Ok(())
     }
 
+    /// The process runs an installed package that may be allowed the camera
+    /// (ADR-0536).
+    pub fn vouch(&mut self, pid: u64) -> Result<(), PermissionError> {
+        self.permissions.vouch(pid, Permission::Camera)
+    }
+
+    /// Whether the program may see, or None if the person is to say.
+    pub fn decided(&self, pid: u64) -> Option<bool> {
+        if self.permissions.allows(pid, Permission::Camera) { return Some(true) }
+        (!self.permissions.grantable(pid, Permission::Camera)).then_some(false)
+    }
+
     /// The user's word, which ends what goes on when it is taken back.
     pub fn allow(&mut self, pid: u64, allow: bool, backend: &mut (impl Backend + ?Sized)) -> Result<(), PermissionError> {
         if allow { return self.permissions.grant(pid, Permission::Camera); }

@@ -34,7 +34,7 @@ enum {
     SYS_TIME = 73,
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
     SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
-    SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95,
+    SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95, SYS_ASK = 96,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
@@ -97,6 +97,14 @@ static inline i64 wolf_audio_xruns(i64 handle) { return wolf_call(SYS_AUDIO_STAT
 i64 wolf_audio_play(i64 handle, const void *pcm, size_t bytes);
 i64 wolf_audio_record(i64 handle, void *pcm, size_t bytes);
 i64 wolf_audio_drain(i64 handle);
+
+/* Ask the person (ADR-0536): the desktop shows them a question in a window of
+ * its own, and only they answer it. 0, -EAGAIN while there is no answer, or
+ * why not. `name` is of a package to install, a file of the program's own
+ * folder, or to remove; else it is "". wolf_ask_wait waits up to `ticks`. */
+enum { ASK_NETWORK = 1, ASK_SERVE = 2, ASK_MICROPHONE = 3, ASK_CAMERA = 4, ASK_INSTALL = 5, ASK_REMOVE = 6 };
+i64 wolf_ask(u64 kind, const char *name);
+i64 wolf_ask_wait(u64 kind, const char *name, u64 ticks);
 
 /* Network (ADR-0431): byte streams to a host's TCP port, by name or
  * address, once the user typed `net allow PID`. At most six at a time, 1024

@@ -52,11 +52,13 @@ pub enum PermissionError {
 struct Entry {
     pid: u64,
     grants: u8,
+    /// What it can be granted as an installed package.
+    vouched: u8,
     file_path: Option<&'static str>,
     approved_image: Option<&'static [u8]>,
 }
 impl Entry {
-    const fn empty() -> Self { Self { pid: 0, grants: 0, file_path: None, approved_image: None } }
+    const fn empty() -> Self { Self { pid: 0, grants: 0, vouched: 0, file_path: None, approved_image: None } }
 }
 
 pub struct AppPermissions<const SLOTS: usize> {
@@ -83,7 +85,7 @@ impl<const SLOTS: usize> AppPermissions<SLOTS> {
         if pid <= self.last_pid { return Err(PermissionError::StalePid) }
         let Some(index) = self.entries.iter().position(|e| e.pid == 0)
         else { return Err(PermissionError::Full) };
-        self.entries[index] = Entry { pid, grants: 0, file_path: None, approved_image: None };
+        self.entries[index] = Entry { pid, ..Entry::empty() };
         self.last_pid = pid;
         Ok(())
     }
@@ -113,6 +115,22 @@ impl<const SLOTS: usize> AppPermissions<SLOTS> {
         if loaded != approved { return Err(PermissionError::ImageMismatch) }
         entry.approved_image = Some(approved);
         Ok(())
+    }
+
+    /// Trusted code found the admitted image to be that of an installed
+    /// package, by the SHA-256 digest in WolfPkg's registry, and the package's
+    /// publisher to be one the person trusts (ADR-0536). It can be granted
+    /// `permission` from now on, and no other because of this.
+    pub fn vouch(&mut self, pid: u64, permission: Permission) -> Result<(), PermissionError> {
+        if permission == Permission::FileRead { return Err(PermissionError::PathRequired) }
+        self.entry_mut(pid)?.vouched |= permission.bit();
+        Ok(())
+    }
+
+    /// Whether `permission` can be granted to it at all.
+    pub fn grantable(&self, pid: u64, permission: Permission) -> bool {
+        pid != 0 && self.entries.iter().find(|entry| entry.pid == pid)
+            .is_some_and(|entry| entry.approved_image.is_some() || entry.vouched & permission.bit() != 0)
     }
 
     /// Whether this PID generation is live in the ledger.
@@ -178,7 +196,9 @@ impl<const SLOTS: usize> AppPermissions<SLOTS> {
             return Err(PermissionError::PathRequired)
         }
         let entry = self.entry_mut(pid)?;
-        if entry.approved_image.is_none() { return Err(PermissionError::UnverifiedImage) }
+        if entry.approved_image.is_none() && entry.vouched & permission.bit() == 0 {
+            return Err(PermissionError::UnverifiedImage)
+        }
         entry.grants |= permission.bit();
         Ok(())
     }
@@ -232,6 +252,23 @@ mod tests {
         ledger.grant(2, Permission::Camera).unwrap();
         assert!(ledger.allows(2, Permission::Camera));
         assert!(!ledger.allows(1, Permission::Camera));
+    }
+
+    #[test]
+    fn an_installed_package_can_be_granted_only_what_it_is_vouched_for() {
+        let mut ledger = AppPermissions::<2>::new();
+        assert_eq!(ledger.vouch(1, Permission::Camera), Err(PermissionError::NotRegistered));
+        ledger.enroll(1).unwrap();
+        assert_eq!(ledger.vouch(1, Permission::FileRead), Err(PermissionError::PathRequired));
+        ledger.vouch(1, Permission::Network).unwrap();
+        assert!(!ledger.allows(1, Permission::Network), "that is still to be asked");
+        assert!(ledger.grantable(1, Permission::Network) && !ledger.grantable(1, Permission::Camera));
+        assert_eq!(ledger.grant(1, Permission::Camera), Err(PermissionError::UnverifiedImage));
+        ledger.grant(1, Permission::Network).unwrap();
+        assert!(ledger.allows(1, Permission::Network) && !ledger.image_verified(1));
+        ledger.retire(1).unwrap();
+        ledger.enroll(2).unwrap();
+        assert!(!ledger.grantable(2, Permission::Network) && !ledger.grantable(1, Permission::Network));
     }
 
     #[test]

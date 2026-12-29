@@ -105,6 +105,7 @@ pub mod sys {
     pub const WIN_TITLE: u64 = 93;
     pub const WIN_SIZE: u64 = 94;
     pub const FONTS: u64 = 95;
+    pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
     pub const AUDIO_OPEN: u64 = 64;
     pub const AUDIO_WRITE: u64 = 65;
@@ -236,6 +237,39 @@ pub mod audio {
     }
 }
 
+/// Ask the person (ADR-0536): the desktop shows them a question in a window of
+/// its own, and only they answer it. Errors are errnos as positive numbers.
+pub mod ask {
+    use super::{call, check, sys};
+    pub const NETWORK: u64 = 1;
+    /// To be called by the computers of this network, and the network.
+    pub const SERVE: u64 = 2;
+    pub const MICROPHONE: u64 = 3;
+    pub const CAMERA: u64 = 4;
+    /// Install the package that is this file of the program's own folder, if
+    /// it is from a publisher the person trusts; remove one, by its name.
+    pub const INSTALL: u64 = 5;
+    pub const REMOVE: u64 = 6;
+    const EAGAIN: u64 = 11;
+
+    /// What the answer is by now: Err(11) while there is none. `name` is the
+    /// package's, or empty. An answer about a package is given once.
+    pub fn now(kind: u64, name: &str) -> Result<(), u64> {
+        check(call(sys::ASK, kind, name.as_ptr() as u64, name.len() as u64)).map(|_| ())
+    }
+
+    /// Ask and wait up to `ticks` for the answer.
+    pub fn wait(kind: u64, name: &str, ticks: u64) -> Result<(), u64> {
+        let start = super::ticks();
+        loop {
+            match now(kind, name) {
+                Err(EAGAIN) if super::ticks() - start <= ticks => super::sleep(10),
+                answer => return answer,
+            }
+        }
+    }
+}
+
 /// The camera (ADR-0486), once the user typed `camera allow PID`. One program
 /// at a time has it. Errors are errnos as positive numbers.
 pub mod camera {
@@ -309,15 +343,11 @@ pub mod net {
     }
 
     fn consent(program: &str, verb: &str, bit: u64, ticks: u64) -> Result<(), u64> {
-        let start = super::ticks();
-        if status() & bit == 0 {
-            println!("{}: type net {} {}", program, verb, super::pid());
+        if status() & bit != 0 {
+            return Ok(());
         }
-        while status() & bit == 0 {
-            if super::ticks() - start > ticks { return Err(EACCES); }
-            super::sleep(10);
-        }
-        Ok(())
+        println!("{}: answer the question, or type net {} {}", program, verb, super::pid());
+        super::ask::wait(if bit == SERVE { super::ask::SERVE } else { super::ask::NETWORK }, "", ticks).map_err(|_| EACCES)
     }
 
     /// A short reason for an errno of these calls.

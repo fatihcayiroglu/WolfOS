@@ -527,6 +527,17 @@ pub fn wait<R>(until: u64, mut test: impl FnMut() -> Option<R>) -> Option<R> {
     }
 }
 
+/// Ask the person for `kind` of `wolfos::ask` and give them so long, while the
+/// other threads go on. Whether they allow it.
+pub fn answer(kind: u64, milliseconds: u32) -> bool {
+    const NONE_YET: u64 = 11;
+    let answered = || match wolfos::ask::now(kind, "") {
+        Err(NONE_YET) => None,
+        answer => Some(answer.is_ok()),
+    };
+    wait(after(milliseconds), answered).unwrap_or(false)
+}
+
 /// The rest of this thread's turn goes to the others.
 pub fn give_turn() {
     if THREADS.get().all.len() > 1 {
