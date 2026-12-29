@@ -12,6 +12,7 @@ from collections import Counter
 from contextlib import contextmanager
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -36,7 +37,10 @@ DEFAULT_CONFIGS = ("default", "qemu-iommu-smoke", "qemu-amdvi-smoke",
                    "apic-timer-smoke", "tlb-shootdown-hardware-smoke",
                    "hpet-ap-timer-smoke", "virtio-net-smoke",
                    "pmm-high-memory-smoke", "framebuffer-console-smoke",
-                   "apic-preempt-smoke", "timer-smoke")
+                   "apic-preempt-smoke", "timer-smoke",
+                   # Desktops with one device of their own, and none protected.
+                   "ahci-desktop-smoke", "wolfaudio-desktop-smoke",
+                   "bluetooth-iommu-smoke")
 OVERRIDES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER",
              "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS")
 
@@ -85,6 +89,32 @@ def build_context(root):
     return {"rustc": checked(["rustc", "-vV"], root),
             "cargo": checked(["cargo", "--version"], root), "rustflags": flags,
             "target": TARGET, "profile": "release", "bin": "wolfos-kernel"}
+
+
+def same_context(old, new, roots):
+    """Whether the two contexts can be compared: they are the same, or one has
+    a `--cfg` more whose name is nowhere in what this repository compiles, so
+    that it chooses code in a dependency alone and no diagnostic of ours."""
+    if {**old, "rustflags": None} != {**new, "rustflags": None}:
+        return False
+    plain, names = [], set()
+    for context in (old, new):
+        flags, rest = list(context["rustflags"]), []
+        while flags:
+            flag = flags.pop(0)
+            if flag == "--cfg" and flags:
+                names.add((flags.pop(0), context is new))
+            else:
+                rest.append(flag)
+        plain.append(rest)
+    if plain[0] != plain[1]:
+        return False
+    differing = {text.split("=")[0].strip() for text, side in names if (text, not side) not in names}
+    if not all(re.fullmatch(r"\w+", name) for name in differing):
+        return False
+    sources = [path for root in roots for path in [*root.rglob("*.rs"), *root.rglob("Cargo.toml")]]
+    return not any(re.search(rf"\b{name}\b", path.read_text(errors="replace"))
+                   for name in differing for path in sources)
 
 
 def configuration_args(root, config):
@@ -194,16 +224,16 @@ def audit(repo, base, head, configurations, report):
     with tempfile.TemporaryDirectory(prefix="wolfos-warning-audit-") as tmp:
         temp = Path(tmp)
         with checkout(repo, base, temp / "base") as old, checkout(repo, head, temp / "head") as new:
-            context = build_context(old)
-            if context != build_context(new):
+            context, head_context = build_context(old), build_context(new)
+            if not same_context(context, head_context, (old, new)):
                 raise AuditError("base/head compiler, target or flags differ")
-            report["context"] = context
+            report["context"], report["head_rustflags"] = context, head_context["rustflags"]
             for config in configurations:
                 results = []
-                for root, source in ((old, "base"), (new, "head")):
+                for root, source, flags in ((old, "base", context), (new, "head", head_context)):
                     for forced in (False, True):
                         target_dir = temp / ("target-" + source + ("-forced" if forced else "-visible"))
-                        results.append(check(root, target_dir, context, config, forced))
+                        results.append(check(root, target_dir, flags, config, forced))
                 bv, bf, hv, hf = results
                 item = compare(bv, hv, bf, hf)
                 report["configurations"][config] = item
