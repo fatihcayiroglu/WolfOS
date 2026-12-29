@@ -40,8 +40,9 @@ none of its parts: it needs its own answer to what those programs call.
 
 ## Limits
 
-- 64-bit programs only: no network, C++ exceptions that are caught, or .NET;
-  windows and the registry came with ADR-0518. 32-bit programs are refused with that reason.
+- 64-bit programs only, and no .NET. Windows and the registry came with
+  ADR-0518, the network with ADR-0519, C++ exceptions with ADR-0520. 32-bit
+  programs are refused with that reason.
 - A program that can only run at one fixed address is refused.
 - 32 MiB of memory, 4 MiB per file, eight programs at once: WolfOS's limits.
 - The checks were not run on Windows itself; their answers follow Microsoft's

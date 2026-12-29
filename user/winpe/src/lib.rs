@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod cxx;
 pub mod dates;
 pub mod dib;
 pub mod draw;

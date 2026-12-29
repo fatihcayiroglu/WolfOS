@@ -1159,3 +1159,6 @@ pub extern "win64" fn register_hot_key(_window: u64, _id: i32, _with: u32, _key:
     set_error(NOT_SUPPORTED);
     0
 }
+pub extern "win64" fn before_ex(_alphabet: u32, start: *const u8, at: *const u8, _flags: u32) -> *const u8 {
+    before_a(start, at)
+}

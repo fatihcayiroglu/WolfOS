@@ -1122,3 +1122,7 @@ pub extern "win64" fn unmap_view(at: u64) -> u32 {
 pub fn views_back() {
     VIEWS.get().iter().for_each(view_back);
 }
+/// `MoveFileWithProgressW`: a rename has no progress to tell of.
+pub extern "win64" fn rename_telling(from: *const u16, to: *const u16, _call: u64, _with: u64, flags: u32) -> u32 {
+    rename_ex_w(from, to, flags)
+}

@@ -20,6 +20,7 @@ mod ask;
 mod common;
 mod control;
 mod crt;
+mod cxx;
 mod dialog;
 mod edit;
 mod fault;

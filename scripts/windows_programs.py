@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Put the Windows programs WolfBridge is tested with into a folder (ADR-0515).
 
-`check.exe`, its libraries, `net.exe` and `gui.exe` are built here, from tests/windows,
-by Rust and its own linker: nothing of Windows is needed. Ninja, YASM
-and Notepad2 are the files their projects published, taken only if every byte is as it was when
-they were first looked at. They only ever run inside WolfOS.
+`check.exe`, its libraries, `net.exe` and `gui.exe` are built here, from
+tests/windows, by Rust and its own linker, and `throw.exe` by Clang: nothing of
+Windows is needed. Ninja, YASM, Notepad2 and 7-Zip are the files their projects
+published, taken only if every byte is as it was when they were first looked at.
+They only ever run inside WolfOS.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +28,8 @@ PUBLISHED = [
      "d160b1d97266f3f28a71b4420a0ad2cd088a7977c2dd3b25af155652d8d8d91f", None),
     ("notepad2.exe", "https://github.com/XhmikosR/notepad2-mod/releases/download/4.2.25.998/Notepad2-mod.4.2.25.998_x64.zip",
      "c893ce4ac5f38ae9500d92f3ff4060542da2eae93a7d602b4bb5c4bec7562516", "Notepad2.exe"),
+    ("7za.exe", "https://github.com/ip7z/7zip/releases/download/24.09/7z2409-extra.7z",
+     "43ae97658d0fc5b4eec4d409d85f7bed74a80945fd5704333a3599e0bd79b5fc", "x64/7za.exe"),
 ]
 
 
@@ -36,6 +40,11 @@ def checked(content: bytes, sha256: str, inside: str | None) -> bytes:
         raise ValueError(f"not the published file: SHA-256 {found}, not {sha256}")
     if inside is None:
         return content
+    if not zipfile.is_zipfile(io.BytesIO(content)):
+        with tempfile.NamedTemporaryFile(suffix=".7z") as archive:
+            archive.write(content)
+            archive.flush()
+            return subprocess.run(["7z", "e", "-so", archive.name, inside], check=True, capture_output=True).stdout
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
         return archive.read(inside)
 
@@ -67,6 +76,21 @@ def build(out: Path) -> None:
     compile_("check.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console")
     compile_("net.exe", "--crate-type=bin", "-C", "link-arg=/entry:mainCRTStartup", "-C", "link-arg=/subsystem:console",
              source=ROOT / "tests/windows/net")
+    # C++, with the runner's Clang; it needs to know what the libraries have.
+    clang = shutil.which("clang") or "clang"
+    names = {
+        "kernel32": ["CreateThread", "ExitProcess", "GetStdHandle", "RaiseException", "WaitForSingleObject", "WriteFile"],
+        "vcruntime140": ["_CxxThrowException", "__CxxFrameHandler3", "__C_specific_handler", "__RTCastToVoid", "__RTDynamicCast",
+                         "__std_terminate", "__uncaught_exceptions", "_purecall", "memcpy", "memset"],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for library, functions in names.items():
+            (Path(tmp) / f"{library}.def").write_text("\n".join([f"LIBRARY {library}.dll", "EXPORTS", *functions, ""]))
+            subprocess.run([linker, "-flavor", "link", "/lib", "/machine:x64", f"/def:{tmp}/{library}.def", f"/out:{tmp}/{library}.lib"], check=True)
+        subprocess.run([clang, f"--target={TARGET}", "-std=c++20", "-O1", "-fexceptions", "-fcxx-exceptions", "-fms-extensions", "-Wall", "-Werror",
+                        "-c", str(ROOT / "tests/windows/throw/throw.cpp"), "-o", f"{tmp}/throw.obj"], check=True)
+        subprocess.run([linker, "-flavor", "link", "/nodefaultlib", "/entry:mainCRTStartup", "/subsystem:console", f"{tmp}/throw.obj",
+                        *(f"{tmp}/{library}.lib" for library in names), f"/out:{out / 'throw.exe'}"], check=True)
     windows = ROOT / "tests/windows/gui"
     resources = out / "gui.res"
     subprocess.run([sys.executable, str(windows / "resources.py"), str(resources)], check=True)

@@ -20,15 +20,15 @@ const STACK_OVERFLOW: u32 = 0xc000_00fd;
 const FAST_FAIL: u32 = 0xc000_0409;
 const UNWIND: u32 = 0xc000_0027;
 /// C++: where to go on is asked of a function of the program.
-const CONSOLIDATE: u32 = 0x8000_0029;
-const LONG_JUMP: u32 = 0x8000_0026;
+pub const CONSOLIDATE: u32 = 0x8000_0029;
+pub const LONG_JUMP: u32 = 0x8000_0026;
 
 const NONCONTINUABLE: u32 = 1;
 const UNWINDING: u32 = 2;
 const EXIT_UNWIND: u32 = 4;
-const TARGET_UNWIND: u32 = 0x20;
+pub const TARGET_UNWIND: u32 = 0x20;
 /// Any of these: the frames are being left, nobody is asked.
-const LEAVING: u32 = 0x66;
+pub const LEAVING: u32 = 0x66;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -98,6 +98,11 @@ impl Context {
         state
     }
 
+    /// The first two arguments of `win_throw`, and who called it.
+    pub fn thrown(&self) -> (u64, u64, u64) {
+        (self.general[1], self.general[2], self.rip)
+    }
+
     fn registers(&self) -> Registers {
         let xmm = core::array::from_fn(|n| {
             let mut bytes = [0; 16];
@@ -125,14 +130,15 @@ struct Pointers {
 /// What a handler is told besides the exception: DISPATCHER_CONTEXT.
 #[repr(C)]
 pub struct Dispatcher {
-    pc: u64,
+    pub pc: u64,
     base: u64,
-    function: u64,
+    /// Its entry in the image's table.
+    pub function: u64,
     frame: u64,
     target: u64,
     context: *mut Context,
     handler: u64,
-    data: u64,
+    pub data: u64,
     history: u64,
     scope: u32,
     gap: u32,
@@ -200,6 +206,13 @@ global_asm!(
     "    mov rdi, rsp",
     "    call {raised}",
     "    ud2",
+    ".global win_throw",
+    "win_throw:",
+    "    sub rsp, 1240",
+    "    KEEP_CONTEXT rsp, 1240",
+    "    mov rdi, rsp",
+    "    call {thrown}",
+    "    ud2",
     ".global win_unwind",
     "win_unwind:",
     "    sub rsp, 1240",
@@ -247,6 +260,7 @@ global_asm!(
     "    ud2",
     jumped = sym jumped,
     raised = sym raised,
+    thrown = sym crate::cxx::throw,
     unwound = sym unwound,
 );
 
@@ -256,6 +270,8 @@ unsafe extern "C" {
     pub fn win_capture();
     pub fn win_raise();
     pub fn win_unwind();
+    /// `_CxxThrowException`.
+    pub fn win_throw();
     /// `_setjmp` and `longjmp`.
     pub fn win_setjmp();
     pub fn win_longjmp();
@@ -393,7 +409,7 @@ fn walk(context: &mut Context, stack: &Stack) -> Option<Frame> {
 type Asks = extern "win64" fn(*mut Record, u64, *mut Context, *mut Dispatcher) -> i32;
 
 /// Ask everyone the program has for this, from the innermost out.
-extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
+pub extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
     let me = thread::id();
     FAULTS.get().asked.push(Asked { thread: me, context });
     let pointers = Pointers { record, context };
@@ -443,6 +459,9 @@ extern "C" fn dispatch(context: *mut Context, record: *mut Record) -> ! {
     let record = unsafe { *record };
     if answer != Some(1) {
         println!("win: the program ended: exception {:#x} at {:#x}", record.code, load::place(record.address));
+        if let Some(name) = crate::cxx::name(&record) {
+            println!("win: nobody caught a {name}");
+        }
         if record.code == ACCESS_VIOLATION {
             let how = match record.information[0] { 0 => "read", 1 => "written", _ => "run" };
             println!("win: {:#x} can not be {how}", record.information[1]);
@@ -490,7 +509,7 @@ fn jump(mut context: Context, buffer: u64, value: u64) -> ! {
 }
 
 /// Leave every frame up to `frame`, telling each, and go on at `target` there.
-fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, value: u64) -> ! {
+pub fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, value: u64) -> ! {
     let mut own = Record { code: UNWIND, flags: 0, next: 0, address: at.rip, count: 0, gap: 0, information: [0; 15] };
     let record = if record.is_null() { &raw mut own } else { record };
     // SAFETY: the program's record, or the one here.
@@ -498,6 +517,8 @@ fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, valu
     let stack = Stack::mine();
     while let Some(step) = walk(&mut at, &stack) {
         let last = step.frame == frame;
+        // SAFETY: as above.
+        crate::cxx::leave(at.general[RSP], unsafe { &*record });
         at.general[RAX] = value;
         if let Some(handler) = step.handler.filter(|h| h.kind & 2 != 0) {
             if last {
@@ -522,6 +543,7 @@ fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, valu
             let tell: Asks = unsafe { core::mem::transmute(told.handler) };
             tell(record, step.frame, told.context, &mut told);
         }
+        crate::cxx::left(step.frame);
         if last {
             // SAFETY: as above.
             let told = unsafe { *record };
@@ -532,6 +554,9 @@ fn unwind_to(mut at: Context, frame: u64, target: u64, record: *mut Record, valu
                 // SAFETY: C++'s own convention: the first argument is the
                 // function that says where to go on.
                 let next: extern "win64" fn(*mut Record) -> u64 = unsafe { core::mem::transmute(told.information[0]) };
+                // It runs a `catch` on this stack: from there the walk goes
+                // on in the frame that has it.
+                FAULTS.get().asked.push(Asked { thread: thread::id(), context: &raw const at });
                 next(record)
             } else {
                 target
