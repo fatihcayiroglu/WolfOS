@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (20) — WolfBrowser betikleri (0559) çalışıyor
+
+- PR 706 main'de (`9747bf7`), main P0 `52752078641` yeşil. PR 707 (0557 + 0558) açık, baş `cdea4a4`, P0 `52757976214` sürüyor,
+  uyarı denetimi `52757976192` yeşil. Önceki koşudaki `normal-boot` kırmızısı mühürleme sınamasındaki yarıştı (disk 192 MiB oldu).
+- Dal `script` `36c22f8` (`wayland` üstünde): 0559. Motor `user/script`, sayfa tarafı `user/page/src/page.js` ve `scripts.rs`,
+  tarayıcı `user/browse/src/live.rs`. Betikler kişi site için izin verene dek (Ctrl+J, `js`) kapalı; liste `data/browse/scripts`.
+  `scripts/browser_scripts_smoke.py` baştan sona, eski `browser_desktop_smoke.py` de geçti (`744c429` ISO'su).
+- Aynı dalda: ağ kesmesinin yanlışlıkla "güvenilmez" sayılması düzeldi (`model/src/device_bell.rs`); QEMU'da henüz denenmedi.
+- `entry!(main, SAYFA)` programın yığınını belirler; tarayıcı 128 sayfa kullanır.
+- Sırada: `script`te `make test` ve ağ sınamaları; PR 707 merge ve main P0; sonra 0559 PR'ı.
+- Boş: ADR 0560, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (19) — WolfLinux pencereleri (0558) bitti
 
 - Dal `wayland` `6cf837b` (`pieces` üstünde): Wayland sunucusu `user/linuxabi/src/wayland/`, pencere `user/linux/src/desk.rs`,
