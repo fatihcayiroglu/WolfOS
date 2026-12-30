@@ -63,7 +63,9 @@ pub struct Lengths {
     pub longer: [u16; 256],
 }
 impl Lengths {
-    const NEW: Self = Self { is_long: EVEN, is_longer: EVEN, short: [EVEN; 8], long: [EVEN; 8], longer: [EVEN; 256] };
+    const fn all(value: u16) -> Self {
+        Self { is_long: value, is_longer: value, short: [value; 8], long: [value; 8], longer: [value; 256] }
+    }
 }
 /// How likely each bit is, by its place. 15 KiB: not for a stack.
 pub struct Models {
@@ -79,18 +81,24 @@ pub struct Models {
     pub letters: [[u16; 768]; 8],
 }
 impl Models {
+    /// Zeros, which take no room in a file. `unpack` makes them new.
+    pub const NONE: Self = Self::all(0);
+
     pub const fn new() -> Self {
+        Self::all(EVEN)
+    }
+    const fn all(value: u16) -> Self {
         Self {
-            is_repeat: [EVEN; 12],
-            is_old: [EVEN; 12],
-            is_older: [[EVEN; 12]; 3],
-            is_more: [EVEN; 12],
-            new_lengths: Lengths::NEW,
-            old_lengths: Lengths::NEW,
-            slots: [[EVEN; 64]; 4],
-            near: [[EVEN; 32]; 14],
-            aligned: [EVEN; ALIGNED],
-            letters: [[EVEN; 768]; 8],
+            is_repeat: [value; 12],
+            is_old: [value; 12],
+            is_older: [[value; 12]; 3],
+            is_more: [value; 12],
+            new_lengths: Lengths::all(value),
+            old_lengths: Lengths::all(value),
+            slots: [[value; 64]; 4],
+            near: [[value; 32]; 14],
+            aligned: [value; ALIGNED],
+            letters: [[value; 768]; 8],
         }
     }
     /// As new ones, in place.
