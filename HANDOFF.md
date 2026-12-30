@@ -1,5 +1,16 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (10) — 705 main'de, WolfTerminal'de eski satırlar
+
+- PR 705 merge edildi: main `730b22e`. main'in P0'ı `52708565038` sürüyor; yeşil olmadan yeni merge yok.
+- Dal `pe32` `8eeade2`: 0545, 0547, 0548, 0549, 0550. Hepsi yeni PR'a girecek.
+- 0550: WolfTerminal'den çıkan satırlar tutulur (Shift+Page/Home/End, tekerlek), `clear` ve oturum kapatma siler. `terminal.rs::Past`.
+  Konfor sınaması ve oturum sınaması geçti.
+- Yerel kapı `891da6d`: `make test`, windows, linux, mac yeşil; `desktop-session-smoke` kırmızıydı, çünkü 0547'nin `mem` satırı kesin
+  olay listesinde yoktu. `1ea4830` ile beklenti eklendi, sınama geçti. Kapının kalanı koşuyor.
+- Sırada: main P0, yeni PR, sonra donanım/uygulama/güvenlik kalemleri.
+- Boş: ADR 0551, sistem çağrısı 98.
+
 ## Güncelleme 2026-12-30 (9) — PE32 devri, soak, USB ağı
 
 - main `d2bf5bb`: kendi P0'ı (52687604957) tamamen yeşil.
