@@ -32,7 +32,8 @@ pub(super) struct Hold {
     runs: [(u64, u64); MAX_RUNS],
     /// A draft's bytes so far, or the file's size.
     size: u64,
-    /// The checksum of those bytes, as `crc32_update` goes on with it.
+    /// The checksum of those bytes. `EMPTY` is all zeros, so that a volume's
+    /// holds are made where they stay and not on the stack first.
     crc: u32,
     /// `None` for a draft. For a file, the checksum it has to have and how many
     /// blocks were checked.
@@ -43,7 +44,7 @@ pub(super) struct Hold {
 }
 
 impl Hold {
-    pub(super) const EMPTY: Self = Self { id: 0, runs: [(0, 0); MAX_RUNS], size: 0, crc: !0, file: None, tag: 0 };
+    pub(super) const EMPTY: Self = Self { id: 0, runs: [(0, 0); MAX_RUNS], size: 0, crc: 0, file: None, tag: 0 };
 
     pub(super) fn runs(&self) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
         self.runs.iter().copied().filter(|run| run.1 != 0)
@@ -132,20 +133,20 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let hold = self.holds[at];
         let Some((expected, read)) = hold.file else { return Ok(Step::Done) };
         if read == blocks_for(hold.size, self.block_size) {
-            return if !hold.crc == expected { Ok(Step::Done) } else { Err(Error::Corrupt) };
+            return if hold.crc == expected { Ok(Step::Done) } else { Err(Error::Corrupt) };
         }
         let count = CHECK_BLOCKS as u64;
         if !dev.ready(who, 0, &|each| hold.part(read, count).for_each(|(first, count)| each(first, count))) {
             return Ok(Step::Waits);
         }
-        let (mut crc, mut done) = (hold.crc, read);
+        let (mut crc, mut done) = (!hold.crc, read);
         for lba in hold.lbas(read, count) {
             dev.read(lba, scratch)?;
             let left = hold.size - done * self.block_size as u64;
             crc = crc32_update(crc, &scratch[..hold.checked(left, self.block_size)]);
             done += 1;
         }
-        (self.holds[at].crc, self.holds[at].file) = (crc, Some((expected, done)));
+        (self.holds[at].crc, self.holds[at].file) = (!crc, Some((expected, done)));
         Ok(Step::Went)
     }
 
@@ -200,7 +201,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let at = self.held(id)?;
         self.trim(at, blocks_for(self.holds[at].size, self.block_size));
         let hold = self.holds[at];
-        Ok((!hold.crc, Runs(hold.runs, hold.runs().count())))
+        Ok((hold.crc, Runs(hold.runs, hold.runs().count())))
     }
 
     /// Add `data` to a draft. All but the last are whole blocks. If it fails
@@ -216,7 +217,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let cipher = self.root.opens(self.holds[at].tag)?;
         self.grow(at, blocks_for(grown, self.block_size))?;
         let hold = &mut self.holds[at];
-        let mut crc = hold.crc;
+        let mut crc = !hold.crc;
         let first = size / self.block_size as u64;
         for (chunk, lba) in data.chunks(self.block_size).zip(hold.lbas(first, data.len().div_ceil(self.block_size) as u64)) {
             scratch.fill(0);
@@ -229,7 +230,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         }
         // So that they leave the queue: nothing names them yet.
         dev.flush()?;
-        (hold.size, hold.crc) = (grown, if cipher.is_some() { crc } else { crc32_update(crc, data) });
+        (hold.size, hold.crc) = (grown, !if cipher.is_some() { crc } else { crc32_update(crc, data) });
         Ok(())
     }
 
@@ -339,7 +340,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let (Some((expected, at)), None) = (self.holds[from].file, self.holds[to].file) else { return Err(Error::Geometry) };
         let blocks = blocks_for(size, self.block_size);
         if at == blocks {
-            return if !self.holds[from].crc == expected { Ok(Step::Done) } else { Err(Error::Corrupt) };
+            return if self.holds[from].crc == expected { Ok(Step::Done) } else { Err(Error::Corrupt) };
         }
         let count = (blocks - at).min(CHECK_BLOCKS as u64);
         let source = self.holds[from];
@@ -349,7 +350,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             return Ok(Step::Waits);
         }
         self.grow(to, at + count)?;
-        let (mut crc, mut made, mut done) = (source.crc, self.holds[to].crc, at * self.block_size as u64);
+        let (mut crc, mut made, mut done) = (!source.crc, !self.holds[to].crc, at * self.block_size as u64);
         for (old, new) in source.lbas(at, count).zip(self.holds[to].lbas(at, count)) {
             dev.read(old, scratch)?;
             crc = crc32_update(crc, &scratch[..source.checked(size - done, self.block_size)]);
@@ -368,8 +369,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if at + count == blocks || (at + count) % FLUSHED == 0 {
             dev.flush()?;
         }
-        (self.holds[from].crc, self.holds[from].file) = (crc, Some((expected, at + count)));
-        (self.holds[to].crc, self.holds[to].size) = (made, done);
+        (self.holds[from].crc, self.holds[from].file) = (!crc, Some((expected, at + count)));
+        (self.holds[to].crc, self.holds[to].size) = (!made, done);
         Ok(Step::Went)
     }
 
