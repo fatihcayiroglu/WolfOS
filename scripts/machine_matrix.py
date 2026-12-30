@@ -102,6 +102,18 @@ MACHINES = [
         True, "ps2", "none_in_virtual_machine", maker="innotek GmbH",
     ),
     Machine(
+        "virtualbox-default-bios", "VirtualBox's defaults: PIIX3 without an HPET, VMSVGA, e1000, 2 CPUs, BIOS",
+        ["-M", "pc,hpet=off", "-vga", "vmware", "-smp", "2", "-nic", "user,model=e1000", "-device", "pci-ohci",
+         "-smbios", "type=1,manufacturer=innotek GmbH,product=VirtualBox"],
+        False, "ps2", "none_in_virtual_machine", maker="innotek GmbH",
+    ),
+    Machine(
+        "virtualbox-default-uefi", "VirtualBox's defaults: PIIX3 without an HPET, VMSVGA, e1000, 2 CPUs, EFI",
+        ["-M", "pc,hpet=off", "-vga", "vmware", "-smp", "2", "-nic", "user,model=e1000", "-device", "pci-ohci",
+         "-smbios", "type=1,manufacturer=innotek GmbH,product=VirtualBox"],
+        True, "ps2", "none_in_virtual_machine", maker="innotek GmbH",
+    ),
+    Machine(
         "pc-no-ps2-uefi", "A newer PC: UEFI, no 8042, USB keyboard and mouse, no IOMMU",
         ["-M", "q35,i8042=off", "-vga", "std", "-smp", "4", "-device", "qemu-xhci", "-device", "usb-kbd",
          "-device", "usb-tablet"],
