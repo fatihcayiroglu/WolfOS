@@ -167,6 +167,26 @@ fn a_site_says_what_runs() {
 }
 
 #[test]
+fn a_page_has_places_of_its_own() {
+    let mut page = Try::new("<script>onpopstate = e => console.log('at', location.pathname + location.hash, JSON.stringify(e.state), history.state === e.state, history.length); onhashchange = e => console.log(new URL(e.newURL).hash);
+        history.replaceState(0, ''); history.pushState({a: 1}, '', '/one'); history.pushState({a: 2}, '', 'two')</script>");
+    assert_eq!(page.wishes, [Wish::Rename("https://a.example/dir/page?q=1".into(), false), Wish::Rename("https://a.example/one".into(), true), Wish::Rename("https://a.example/two".into(), true)]);
+    page.said.clear();
+    let mut travel = |by: i32| { let to = page.scripts.travel(&mut page.shown, by); page.go_on(); to };
+    assert_eq!(travel(1), None);
+    assert_eq!(travel(-1).as_deref(), Some("https://a.example/one"));
+    assert_eq!(travel(-1).as_deref(), Some("https://a.example/dir/page?q=1"));
+    // What is before it is not the page's.
+    assert_eq!(travel(-1), None);
+    assert_eq!(travel(1).as_deref(), Some("https://a.example/one"));
+    page.scripts.renamed(&mut page.shown, "https://a.example/one#x");
+    assert_eq!(page.scripts.travel(&mut page.shown, 1), None);
+    assert!(page.scripts.travel(&mut page.shown, -1).is_some());
+    page.go_on();
+    assert_eq!(page.said, "log: at /one {\"a\":1} true 3\nlog: at /dir/page 0 true 3\nlog: at /one {\"a\":1} true 3\nlog: #x\nlog: at /one {\"a\":1} true 3\nlog: \n");
+}
+
+#[test]
 fn what_the_person_does() {
     let mut page = Try::new("<body><p id=p onclick=\"console.log('p', event.type, event.clientX)\"><b id=b>x</b></p><a id=l href=/to>go</a><a id=no href=/no>no</a>
         <form id=f action=/s><input id=t required><input type=checkbox id=c><input type=radio name=r id=r1 checked><input type=radio name=r id=r2><button id=go>go</button></form><label for=c id=lab>c</label>

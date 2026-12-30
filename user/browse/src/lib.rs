@@ -123,7 +123,7 @@ const TURKISH: &[(&str, &str)] = &[
     ("without its styles", "biçemleri olmadan"), ("scripts are not run", "betikler çalıştırılmaz"), ("en", "tr"),
     ("Scripts", "Betikler"), ("the page has scripts, Ctrl+J runs them", "sayfanın betikleri var, Ctrl+J çalıştırır"),
     ("the page's scripts were ended", "sayfanın betikleri sonlandırıldı"), ("the page leads on and on", "sayfa durmadan başka yere götürüyor"),
-    ("the page wanted to open another", "sayfa bir sekme daha açmak istedi"), ("The page says:", "Sayfa diyor ki:"),
+    ("the page wanted to save another file", "sayfa bir dosya daha kaydetmek istedi"), ("the page wanted to open another", "sayfa bir sekme daha açmak istedi"), ("The page says:", "Sayfa diyor ki:"),
     ("No site's scripts run. Ctrl+J runs those of the site that is shown.", "Hiçbir sitenin betikleri çalışmıyor. Ctrl+J gösterilen sitenin betiklerini çalıştırır."),
     ("The scripts of these sites run:", "Bu sitelerin betikleri çalışıyor:"), ("run no more", "artık çalıştırma"),
     ("the form would be readable on the way", "form yolda okunabilir olurdu"), ("others can read this page on the way", "bu sayfa yolda başkalarınca okunabilir"),
@@ -650,6 +650,10 @@ impl Browser {
                     if answer.status != 200 {
                         return Err("failed");
                     }
+                    // One for what the person did, and no more by itself.
+                    if self.led > 1 {
+                        return Err("the page wanted to save another file");
+                    }
                     self.say("getting it");
                     let _ = self.draw();
                     let (name, size) = self.net.save(&mut answer, &address)?;
@@ -774,7 +778,7 @@ impl Browser {
         };
         let Ok(ticket) = ticket else { return self.say("this address leads nowhere here") };
         let target = String::from(self.tab.target(ticket).unwrap_or(to));
-        let done = self.open(&target, form, false, asked);
+        let done = step.is_some_and(|on| self.travel(on)) || self.open(&target, form, false, asked);
         let _ = self.tab.finish(ticket, done);
     }
 

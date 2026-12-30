@@ -27,7 +27,7 @@ nobody here could check.
 - **What a page may do**: 6 MiB for its values, ten seconds for a task, 200 scripts,
   2 MiB an answer. Escape ends a script at once; then the page stays as it is and
   its scripts are over. By itself a page leads on at most six times, and opens a tab
-  only after the person did something.
+  or saves a file once for what the person did.
 - **Between sites**: requests to another site carry no cookies and say where they
   come from; the answer is given only if that server allows it, and what is more
   than a simple request is asked for first. Cookies marked `HttpOnly` are not shown
@@ -35,6 +35,7 @@ nobody here could check.
   the site says in `Content-Security-Policy` and `integrity` counts.
 - What sites keep (`localStorage`) is in memory only, 256 KiB each, gone with the
   window or with Ctrl+Shift+Delete.
+- Places a page makes for itself (`pushState`) are among those the way back leads to.
 - `entry!` takes the pages of stack a program wants; `browse` has 128 of them.
 
 ## Evidence
