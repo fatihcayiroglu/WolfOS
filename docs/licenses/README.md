@@ -13,3 +13,8 @@ this folder under each crate's name. `win` (ADR-0515) is linked with `libm`.
 | subtle | comparisons that take the same time | BSD-3-Clause |
 | rustls-pki-types, zeroize, once_cell, cfg-if, getrandom | small helpers | MIT or Apache-2.0 |
 | libm | functions of numbers with a point | MIT |
+
+`browse` (ADR-0552) has hashes of the rules of the Public Suffix List
+(https://publicsuffix.org), version 2025-04-07, which is under the Mozilla Public
+License 2.0 (https://mozilla.org/MPL/2.0/). `scripts/build_public_suffixes.py`
+makes them from the list.

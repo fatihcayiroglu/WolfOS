@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod catalog;
+pub mod cookies;
 pub mod http;
 pub mod tls;
 

@@ -16,7 +16,7 @@ wants an engine of WolfOS's own. Everything on a page comes from strangers.
 - `browse` is the program. It paints with the desktop's fonts at the window's own
   pixels and brings pages with the client `get` uses. While a server is waited
   for the window lives, and Escape stops.
-- No script runs and there is no way to run one. No cookie is kept, no referrer
+- No script runs and there is no way to run one. No referrer is
   sent, nothing visited is written down; bookmarks and saved files are in
   `data/browse`.
 - What a page over TLS needs is never asked for in the open, a form filled in on
@@ -41,9 +41,8 @@ server with another's certificate come to nothing.
 
 ## Limits
 
-- Pages that need scripts are empty or do nothing. Sites that want a login
-  usually need cookies, so they do not work.
-- One page to a window, no tabs. Text cannot be chosen and copied.
+- Pages that need scripts are empty or do nothing.
+- Tabs and cookies came with ADR-0552. Text cannot be chosen and copied.
 - Not there: what a page places by coordinates (it stays in the text), pictures of
   a kind other than BMP, PNG and JPEG, frames, sound and film, fonts of a page,
   uneven grids, right-to-left text, compressed answers, HTTP/2.

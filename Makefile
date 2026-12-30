@@ -1688,6 +1688,8 @@ test:
 	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
 	$(OUT)/wolfbrowser_navigation_tests
+	rustc --edition=2024 --test user/wolfbrowser/tabs.rs -o $(OUT)/wolfbrowser_tabs_tests
+	$(OUT)/wolfbrowser_tabs_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_caps.rs -o $(OUT)/virtio_gpu_pci_caps_tests
 	$(OUT)/virtio_gpu_pci_caps_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_bars.rs -o $(OUT)/virtio_gpu_pci_bars_tests

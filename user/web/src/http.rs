@@ -248,17 +248,27 @@ fn headers(head: &[u8]) -> impl Iterator<Item = Option<(&str, &str)>> {
 impl<W: Wire> Answer<W> {
     /// Ask `link`, connected to it, for the page at `address`.
     pub fn get(link: Link<W>, address: &Address) -> Result<Self, Error> {
-        Self::ask(link, address, None)
+        Self::ask(link, address, None, None)
     }
 
-    /// The same, or send it `form`, fields as `application/x-www-form-urlencoded`.
-    pub fn ask(mut link: Link<W>, address: &Address, form: Option<&str>) -> Result<Self, Error> {
+    /// The same, or send it `form`, fields as `application/x-www-form-urlencoded`,
+    /// and with what a [`crate::cookies::Jar`] gives for it.
+    pub fn ask(mut link: Link<W>, address: &Address, form: Option<&str>, cookies: Option<&str>) -> Result<Self, Error> {
         let mut request = String::new();
         let port = address.port != if address.secure { 443 } else { 80 };
         fmt::Write::write_fmt(&mut request, format_args!("{} {} HTTP/1.1\r\nHost: {}", if form.is_some() { "POST" } else { "GET" }, address.path, address.host))
             .and_then(|()| if port { fmt::Write::write_fmt(&mut request, format_args!(":{}", address.port)) } else { Ok(()) })
             .map_err(|_| Error::Address)?;
         request.push_str("\r\nUser-Agent: WolfOS\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
+        if let Some(cookies) = cookies {
+            // Nothing in it may begin another header.
+            if cookies.bytes().any(|b| b < b' ' && b != b'\t' || b == 0x7f) {
+                return Err(Error::Address);
+            }
+            request.push_str("Cookie: ");
+            request.push_str(cookies);
+            request.push_str("\r\n");
+        }
         if let Some(form) = form {
             fmt::Write::write_fmt(&mut request, format_args!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len())).map_err(|_| Error::Address)?;
         }
@@ -323,6 +333,11 @@ impl<W: Wire> Answer<W> {
     /// The first header `name`'s value.
     pub fn header(&self, name: &str) -> Option<&str> {
         headers(&self.head).flatten().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value)
+    }
+
+    /// The values of every header `name`.
+    pub fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        headers(&self.head).flatten().filter(move |(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value)
     }
 
     /// How the body's length is told (RFC 9112 6.3). Two ways at once, or
