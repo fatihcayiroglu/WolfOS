@@ -65,6 +65,23 @@ def foreign_disk(seed: int) -> bytes:
     return bytes(disk)
 
 
+def attached(serial: str) -> set[str]:
+    return set(re.findall(r"(?m)^WOLFOS_DEVICE_ATTACHED name=(\w+) ", serial))
+
+
+def controllers_wrong(with_unit: bool, serial: str) -> str | None:
+    """What is wrong with the controllers the desktop used, if anything.
+    With the unit it drives the NVMe disk and the USB host the stick is on
+    (the SATA disk is a second disk and left alone); without one, none."""
+    used = attached(serial)
+    if with_unit:
+        if not {"nvme", "xhci"} <= used:
+            return f"controllers attached {sorted(used)}"
+    elif used or "WOLFOS_DEVICES_NOT_USED" not in serial:
+        return "a controller was used without a remapping unit"
+    return None
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -126,14 +143,9 @@ def boot(iso: Path, machine: str, work: Path) -> str:
         raise ValueError(f"{machine}: the desktop failed")
     if proc.returncode != 0:
         raise ValueError(f"{machine}: QEMU exited with {proc.returncode}")
-    attached = set(re.findall(r"(?m)^WOLFOS_DEVICE_ATTACHED name=(\w+) ", serial))
-    if extra:
-        # With the unit the desktop drives the NVMe disk and the USB host
-        # the stick is on (a second disk, the SATA one, is left alone).
-        if not {"nvme", "xhci"} <= attached:
-            raise ValueError(f"{machine}: controllers attached {sorted(attached)}")
-    elif attached or "WOLFOS_DEVICES_NOT_USED" not in serial:
-        raise ValueError(f"{machine}: a controller was used without a remapping unit")
+    wrong = controllers_wrong(bool(extra), serial)
+    if wrong:
+        raise ValueError(f"{machine}: {wrong}")
     return serial
 
 
@@ -153,7 +165,7 @@ def main() -> int:
             except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
                 print(f"FAIL: {error}")
                 return 1
-        driven = ", ".join(sorted(set(re.findall(r"(?m)^WOLFOS_DEVICE_ATTACHED name=(\w+) ", serial)))) or "none"
+        driven = ", ".join(sorted(attached(serial))) or "none"
         print(f"PASS ({machine}, QEMU): the live USB started the desktop and powered off; "
               f"the stick and both foreign disks are unchanged (controllers driven: {driven})", flush=True)
     return 0

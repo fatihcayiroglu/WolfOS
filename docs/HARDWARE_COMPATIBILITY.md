@@ -1,0 +1,96 @@
+# Hardware compatibility (ADR-0600)
+
+What is known about starting WolfOS on machines other than QEMU, and how each part
+of it is known. Three kinds of evidence are kept apart:
+
+- **host**: a unit test on the build machine;
+- **QEMU**: QEMU's own device models, dressed with the chipset, devices, firmware and
+  SMBIOS names of another machine; it proves the kernel does not need QEMU-only
+  devices, not that the other machine works;
+- **physical / real hypervisor**: WolfOS run on that computer or in that product.
+
+No physical computer, VMware or VirtualBox has run WolfOS yet. Every such cell below is
+"not tested", and nothing here should be read as support for them.
+
+## Matrix
+
+`make machine-matrix-smoke` writes the QEMU columns again on every CI run
+(`out/machine-matrix.md`). Last written 2026-12-30 on QEMU 8.2 with TCG:
+
+| Machine (QEMU, not the real one) | Firmware | Display | Keyboard | Pointer | IOMMU | Controllers used | Terminal | Power off |
+|---|---|---|---|---|---|---|---|---|
+| QEMU q35, SeaBIOS | bios | 1280x800 | ps2 | ps2 | none_in_virtual_machine (qemu-tcg) | none | yes | yes |
+| QEMU q35, OVMF | uefi | 1280x800 | ps2 | ps2 | none_in_virtual_machine (qemu-tcg) | none | yes | yes |
+| VMware Workstation's devices (i440BX, SVGA II, e1000, EHCI), BIOS | bios | 1024x768 | ps2 | ps2 | none_in_virtual_machine (qemu-tcg) | none | yes | yes |
+| VMware Workstation's devices, EFI firmware | uefi | 1280x800 | ps2 | ps2 | none_in_virtual_machine (qemu-tcg) | none | yes | yes |
+| VirtualBox's devices (PIIX3, VBE display, e1000, OHCI), BIOS | bios | 1280x800 | ps2 | ps2 | none_in_virtual_machine (qemu-tcg) | none | yes | yes |
+| VirtualBox's devices, EFI firmware | uefi | 1280x800 | ps2 | ps2 | none_in_virtual_machine (qemu-tcg) | none | yes | yes |
+| A newer PC: UEFI, no 8042, USB keyboard and mouse, no IOMMU | uefi | 1280x800 | none | none | none_in_virtual_machine (qemu-tcg) | none | no keyboard | not tried |
+| A newer PC with VT-d: UEFI, no 8042, USB keyboard and mouse | uefi | 1280x800 | usb | usb | usable (one_unit) | ahci, xhci | yes | yes |
+
+The hypervisor column says `qemu-tcg` because QEMU's CPUID names itself, as the real
+products do; in VMware the same boot would say `vmware` and advise "Virtualize IOMMU".
+
+| Machine | Physical / real product |
+|---|---|
+| VMware Workstation or ESXi, BIOS and EFI | not tested |
+| VirtualBox, BIOS and EFI | not tested |
+| Any physical PC, BIOS or UEFI, from a USB stick | not tested |
+
+## Live USB
+
+`make live-usb-smoke` (QEMU): the normal ISO is written byte for byte to a USB stick on
+an xHCI controller, next to a SATA and an NVMe disk of another system (protective MBR,
+GPT header, an NTFS boot sector, data). Under SeaBIOS, OVMF and OVMF with VT-d the
+desktop comes up, answers the terminal and powers off; the stick and both disks hash
+the same afterwards. With VT-d the NVMe and USB controllers are driven; the SATA
+controller is not, because the desktop uses one disk. Nothing writes to a disk unless
+its owner types `disk format`, and that refuses a disk whose first 64 blocks are not
+zero.
+
+The ISO is a hybrid image (Limine): `dd if=wolfos-normal.iso of=/dev/sdX bs=4M` gives a
+stick that BIOS and UEFI firmware can start. Secure Boot must be off: WolfOS's loader is
+not signed by a key the firmware knows, and no key is added to make it so.
+
+## What a physical PC needs today
+
+| Part | State | Evidence |
+|---|---|---|
+| BIOS (CSM) and UEFI start, Limine | works in QEMU | QEMU |
+| UEFI GOP and VBE framebuffer, 32 bits per pixel with 8:8:8 masks | works in QEMU; any other pixel format stops the boot before a screen exists | QEMU |
+| ACPI tables (RSDP, XSDT/RSDT, MADT, FADT, MCFG, DMAR, IVRS) | read and checked; firmware errors are refused | host, QEMU |
+| Local APIC in xAPIC mode, I/O APIC | in QEMU | QEMU |
+| Firmware that hands over with the local APIC in x2APIC mode (many newer UEFI PCs) | stops the boot with `WOLFOS_LAPIC_MMIO_ERROR no_xapic_base`: only the MMIO interface is used | host (mode read) |
+| PCIe through ECAM | in QEMU q35 | QEMU |
+| PS/2 keyboard and mouse, also firmware USB legacy emulation | in QEMU; the emulation case is untested | QEMU |
+| USB keyboard and mouse (xHCI) | only behind one usable DMA remapping unit | QEMU with VT-d |
+| NVMe and AHCI disks | only behind one usable DMA remapping unit | QEMU with VT-d and AMD-Vi |
+| Several VT-d or AMD-Vi units, RMRR or IVMD regions, bridges on bus 0 | devices stay off and the reason is shown | host |
+| Serial log | COM1 at 0x3f8 | QEMU |
+
+## Input without DMA
+
+USB controllers write to memory, so without an IOMMU they stay off (Bedo,
+2026-12-30). Ways in that need no DMA:
+
+- **PS/2 port or firmware legacy emulation.** Most firmware with CSM, and some UEFI
+  firmware, offers "USB legacy support", which makes a USB keyboard look like an 8042.
+  WolfOS counts a responding port 0x64 as PS/2, so this works where the firmware
+  keeps it on after boot. It is used as it is, and nothing about it is changed.
+- **Serial console.** COM1 already carries the log; reading commands from it needs no
+  DMA. Not built yet for the desktop.
+- **USB behind an IOMMU.** The way for a newer PC: turn on VT-d or IOMMU in the firmware
+  and WolfOS drives xHCI with the unit (one unit today).
+
+The cases are told apart on the screen and in `WOLFOS_IOMMU_STATUS`:
+
+- `none_in_virtual_machine`: a hypervisor, no unit offered; turn on its virtual IOMMU.
+- `off_or_absent`: bare metal, no DMAR or IVRS table; turn on VT-d or IOMMU in the
+  firmware, or the CPU has none.
+- `not_supported`: units exist but WolfOS does not take them yet; the detail says why.
+
+## Reporting a machine
+
+Type `hw` in the terminal and copy what it says, or send the `WOLFOS_MACHINE` and
+`WOLFOS_IOMMU_STATUS` lines from the serial log. A row moves from "not tested" only
+with such a report from that machine.

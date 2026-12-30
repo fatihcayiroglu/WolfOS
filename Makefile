@@ -653,6 +653,19 @@ desktop-stop-smoke:
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_stop_smoke.py $(OUT)/wolfos-normal.iso
 
+# The normal ISO on QEMU machines dressed as VMware, VirtualBox and newer
+# PCs, and from a USB stick beside other systems' disks (ADR-0600). QEMU
+# only: no VMware, VirtualBox or physical computer is tested here.
+.PHONY: machine-matrix-smoke live-usb-smoke
+machine-matrix-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_machine_matrix.py
+	python3 scripts/machine_matrix.py $(OUT)/wolfos-normal.iso --report $(OUT)/machine-matrix.md
+
+live-usb-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/live_usb_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: desktop-idle-smoke
 desktop-idle-smoke:
 	$(MAKE) iso FLAVOR=normal

@@ -1756,6 +1756,20 @@ fn rtc_register(index: u8) -> u8 {
     })
 }
 
+/// Firmware text in a quoted log field: its own quotes and anything that is
+/// not printable ASCII become `?`.
+struct Quoted(&'static str);
+
+impl core::fmt::Display for Quoted {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write;
+        for c in self.0.chars().take(64) {
+            f.write_char(if c.is_ascii_graphic() && c != '"' || c == ' ' { c } else { '?' })?;
+        }
+        Ok(())
+    }
+}
+
 /// What the desktop takes its input from, for `hw`: bit 0 a PS/2 keyboard,
 /// bit 1 a USB one, bit 2 a PS/2 mouse.
 static INPUT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -3161,6 +3175,24 @@ fn session(
         if desk.focused() == Some(desk::TERMINAL_ID) { "terminal" } else { "none" },
     ));
 
+    // The facts a compatibility report is made of (ADR-0600), for whoever
+    // has the serial log; `hw` shows the same on the screen.
+    {
+        let machine = machine();
+        let named = |text: Option<&'static str>| text.unwrap_or("unknown");
+        serial::write_fmt(format_args!(
+            "WOLFOS_MACHINE firmware={} cpu={} hypervisor={} keyboard={} pointer={} iommu={} iommu_detail={} maker=\"{}\" product=\"{}\"\n",
+            machine.firmware,
+            if machine.cpu.is_empty() { "unknown" } else { machine.cpu },
+            if machine.hypervisor.is_empty() { "unknown" } else { machine.hypervisor },
+            machine.keyboard,
+            machine.pointer,
+            if machine.iommu.is_empty() { "unknown" } else { machine.iommu },
+            if machine.iommu_detail.is_empty() { "unknown" } else { machine.iommu_detail },
+            Quoted(named(boot.device.smbios.maker)),
+            Quoted(named(boot.device.smbios.product)),
+        ));
+    }
     let p = view.physical();
     let frame = adapters.borrow().frame(0).unwrap_or(adapters.borrow().boot);
     serial::write_fmt(format_args!(
