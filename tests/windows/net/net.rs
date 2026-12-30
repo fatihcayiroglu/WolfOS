@@ -73,14 +73,16 @@ struct Asked {
     is: u16,
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn ExitProcess(status: u32) -> !;
     fn GetCommandLineA() -> *const u8;
     fn GetStdHandle(which: u32) -> *mut c_void;
     fn WriteFile(file: *mut c_void, from: *const u8, count: u32, written: *mut u32, overlapped: *mut Overlapped) -> i32;
 }
-#[link(name = "ws2_32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "ws2_32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ws2_32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn WSAStartup(version: u16, to: *mut u8) -> i32;
     fn WSACleanup() -> i32;

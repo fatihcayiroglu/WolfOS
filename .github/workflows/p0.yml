@@ -45,7 +45,7 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: x86_64-unknown-none, x86_64-pc-windows-msvc, x86_64-apple-darwin
+          targets: x86_64-unknown-none, x86_64-pc-windows-msvc, i686-pc-windows-msvc, x86_64-apple-darwin
           components: rust-src
       - name: Offline source contract checks
         run: make test
@@ -464,7 +464,7 @@ jobs:
         with:
           # The second for the Windows programs WolfBridge is tested with, the
           # third for one of those for macOS.
-          targets: x86_64-unknown-none, x86_64-pc-windows-msvc, x86_64-apple-darwin
+          targets: x86_64-unknown-none, x86_64-pc-windows-msvc, i686-pc-windows-msvc, x86_64-apple-darwin
           components: rust-src
       - name: Normal boot ends in the desktop; QEMU PS/2 keyboard and mouse type, click and drag a window, screendump, poweroff
         run: make desktop-session-smoke

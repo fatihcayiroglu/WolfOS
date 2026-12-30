@@ -40,7 +40,8 @@ struct Sound {
     call: Option<extern "C" fn(*mut c_void, *mut u8, i32)>,
     with: *mut c_void,
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn CreateFileA(name: *const c_char, access: u32, share: u32, safety: usize, how: u32, flags: u32, like: usize) -> Handle;

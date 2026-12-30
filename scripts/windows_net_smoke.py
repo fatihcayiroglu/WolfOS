@@ -111,7 +111,7 @@ def picture(desktop: Desktop, iso: Path):
         desktop.qmp.execute("screendump", filename=str(iso.with_suffix(".failed.ppm").resolve()))
 
 
-def host_network(iso: Path, program: bytes) -> str | None:
+def host_network(iso: Path, program: bytes, win: str) -> str | None:
     def give(connection, received):
         if received.endswith(b"\r\n\r\n"):
             connection.sendall(b"HTTP/1.0 200 OK\r\n\r\n" + program)
@@ -124,7 +124,7 @@ def host_network(iso: Path, program: bytes) -> str | None:
         try:
             desktop.ready()
             install(desktop, f"10.0.2.2:{web.port}/net.exe", len(program))
-            pid = desktop.start(f"win net 10.0.2.2 {there.ports[0]} {there.ports[1]} {free_port()}", allow=False)
+            pid = desktop.start(f"{win} net 10.0.2.2 {there.ports[0]} {there.ports[1]} {free_port()}", allow=False)
             desktop.enter(f"net allow {pid}", f"WOLFOS_NET_CONSENT pid={pid} allowed=1\r\n")
             wait_until(lambda: there.heard == [b"a letter", b"longer"], f"the letters never came: {there.received}", 60)
             desktop.let_serve(pid)
@@ -132,7 +132,7 @@ def host_network(iso: Path, program: bytes) -> str | None:
             wait_until(lambda: calls.append(call(ports[0], b"from the host")) or calls[-1] != b"", "it never answered a call")
             calls.append(call(ports[0], b"again"))
             wait_until(lambda: echo(ports[1], b"a letter from the host") == b"a letter from the host", "no letter came back")
-            desktop.ended("win", pid)
+            desktop.ended(win, pid)
             output = desktop.halt()
         except Exception:
             print(desktop.output.decode(errors="replace")[-8000:], file=sys.stderr)
@@ -146,11 +146,11 @@ def host_network(iso: Path, program: bytes) -> str | None:
         return f"the host received {[len(data) for data in there.received]} bytes, {there.received[1:]}"
     if [answer for answer in calls if answer] != [b"from the host", b"again"]:
         return f"the host's calls were answered {calls}"
-    print("PASS: a Windows program called this host and was called: streams, events, letters", flush=True)
+    print(f"PASS: {win}: a Windows program called this host and was called: streams, events, letters", flush=True)
     return None
 
 
-def own_network(iso: Path, program: bytes) -> str | None:
+def own_network(iso: Path, program: bytes, win: str) -> str | None:
     with tempfile.TemporaryDirectory(prefix="wolfos-windows-lan-") as tmp:
         root = Path(tmp)
         with Lan(root, program) as lan:
@@ -158,7 +158,7 @@ def own_network(iso: Path, program: bytes) -> str | None:
             try:
                 desktop.ready()
                 install(desktop, "wolfos.test/", len(program))
-                desktop.ended("win", desktop.start("win net wolfos.test nobody.test"))
+                desktop.ended(win, desktop.start(f"{win} net wolfos.test nobody.test"))
                 output = desktop.halt()
             except Exception:
                 print(desktop.output.decode(errors="replace")[-8000:], file=sys.stderr)
@@ -170,7 +170,7 @@ def own_network(iso: Path, program: bytes) -> str | None:
     # Asked in the old way and in the new.
     problem = check_output(output, leases=1, links_lost=0) or lan.check(unknown=2)
     if not problem:
-        print("PASS: it looked a name up, and heard that another does not exist", flush=True)
+        print(f"PASS: {win}: it looked a name up, and heard that another does not exist", flush=True)
     return problem
 
 
@@ -179,11 +179,13 @@ def main() -> int:
         print(f"usage: {sys.argv[0]} ISO PROGRAMS", file=sys.stderr)
         return 2
     try:
-        program = (Path(sys.argv[2]) / "net.exe").read_bytes()
-        for run in (host_network, own_network):
-            if problem := run(Path(sys.argv[1]), program):
-                print(f"FAIL: {problem}", file=sys.stderr)
-                return 1
+        # Once for 64-bit Windows and once for 32-bit.
+        for win, programs in (("win", ""), ("win32", "x86")):
+            program = (Path(sys.argv[2]) / programs / "net.exe").read_bytes()
+            for run in (host_network, own_network):
+                if problem := run(Path(sys.argv[1]), program, win):
+                    print(f"FAIL: {win}: {problem}", file=sys.stderr)
+                    return 1
     except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
         print(f"FAIL: {type(error).__name__}: {error}", file=sys.stderr)
         return 1

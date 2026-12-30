@@ -570,7 +570,7 @@ desktop-fault-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_fault_smoke.py
 	python3 scripts/qemu_desktop_fault_smoke.py $(OUT)/wolfos-normal.iso
 
-# Windows programs on the desktop: our own, Ninja and YASM (ADR-0515).
+# Windows programs on the desktop: our own, Ninja and YASM, for 64-bit Windows and 32-bit (ADR-0515, ADR-0545).
 .PHONY: desktop-windows-smoke windows-programs
 windows-programs:
 	python3 scripts/windows_programs.py $(OUT)/windows

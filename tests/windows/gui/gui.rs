@@ -12,6 +12,8 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering::SeqCst};
 
 type Window = usize;
+/// Where a dialog has a word for the program: behind two of the system's.
+const OWN: i32 = 2 * size_of::<usize>() as i32;
 type Dc = usize;
 type Proc = extern "system" fn(Window, u32, usize, isize) -> isize;
 
@@ -84,7 +86,8 @@ struct Bars {
     track: i32,
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetStdHandle(which: u32) -> usize;
     fn WriteFile(file: usize, from: *const u8, bytes: u32, done: *mut u32, overlapped: usize) -> i32;
@@ -103,7 +106,8 @@ unsafe extern "system" {
     fn LockResource(at: usize) -> *const u8;
     fn SizeofResource(module: usize, found: usize) -> u32;
 }
-#[link(name = "user32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "user32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn RegisterClassExW(class: *const Class) -> u16;
     fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Window, menu: usize, instance: usize, with: usize) -> Window;
@@ -124,7 +128,9 @@ unsafe extern "system" {
     fn EndPaint(window: Window, from: *const Paint) -> i32;
     fn GetDC(window: Window) -> Dc;
     fn ReleaseDC(window: Window, dc: Dc) -> i32;
+    #[cfg_attr(target_arch = "x86", link_name = "SetWindowLongW")]
     fn SetWindowLongPtrW(window: Window, at: i32, to: isize) -> isize;
+    #[cfg_attr(target_arch = "x86", link_name = "GetWindowLongW")]
     fn GetWindowLongPtrW(window: Window, at: i32) -> isize;
     fn SetWindowTextW(window: Window, text: *const u16) -> i32;
     fn GetWindowTextW(window: Window, to: *mut u16, room: i32) -> i32;
@@ -192,7 +198,8 @@ unsafe extern "system" {
 unsafe extern "C" {
     fn wsprintfW(to: *mut u16, format: *const u16, ...) -> i32;
 }
-#[link(name = "gdi32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "gdi32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "gdi32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn CreateCompatibleDC(dc: Dc) -> Dc;
     fn DeleteDC(dc: Dc) -> i32;
@@ -504,7 +511,7 @@ extern "system" fn sends(window: usize) -> u32 {
 fn register(name: &str, proc: Proc) {
     let name = wide(name);
     unsafe {
-        let class = Class { size: 80, style: 3, proc, class_extra: 0, window_extra: 8, instance: module(), icon: LoadIconW(module(), 11), cursor: LoadCursorW(0, 32512), background: 6, menu: 0, name: name.at(), small: 0 };
+        let class = Class { size: size_of::<Class>() as u32, style: 3, proc, class_extra: 0, window_extra: 8, instance: module(), icon: LoadIconW(module(), 11), cursor: LoadCursorW(0, 32512), background: 6, menu: 0, name: name.at(), small: 0 };
         check("a class", RegisterClassExW(&class) != 0);
         check("not twice", RegisterClassExW(&class) == 0);
     }
@@ -564,8 +571,8 @@ fn windows() {
             }
         }
         check("SendMessage from a thread", WaitForSingleObject(thread, 0) == 0);
-        SetWindowLongPtrW(window, 0, 0x1234_5678_9abc);
-        same("a window's own words", GetWindowLongPtrW(window, 0), 0x1234_5678_9abc);
+        SetWindowLongPtrW(window, 0, 0x1234_5678_9abc_u64 as isize);
+        same("a window's own words", GetWindowLongPtrW(window, 0), 0x1234_5678_9abc_u64 as isize);
         // Subclassing, and children.
         let child = CreateWindowExA(0, c"BUTTON".as_ptr().cast(), c"&Press".as_ptr().cast(), CHILD, 5, 5, 60, 22, window, 7, module(), 0);
         OLD.store(SetWindowLongPtrW(child, -4, over as *const () as isize) as i64, SeqCst);
@@ -660,9 +667,9 @@ fn controls() {
         let mut text = wide("");
         SendMessageW(list, 0x189, 0, text.0.as_mut_ptr() as isize);
         same("sorted", (text.is("Apple"), SendMessageW(list, 0x18b, 0, 0), send_text(list, 0x18f, usize::MAX, "PE")), (true, 3, 2));
-        SendMessageW(list, 0x19a, 1, 0x1_2345_6789);
+        SendMessageW(list, 0x19a, 1, 0x1_2345_6789_u64 as isize);
         SendMessageW(list, 0x186, 1, 0);
-        same("chosen", (SendMessageW(list, 0x188, 0, 0), SendMessageW(list, 0x199, 1, 0), SendMessageW(list, 0x182, 0, 0)), (1, 0x1_2345_6789, 2));
+        same("chosen", (SendMessageW(list, 0x188, 0, 0), SendMessageW(list, 0x199, 1, 0), SendMessageW(list, 0x182, 0, 0)), (1, 0x1_2345_6789_u64 as isize, 2));
         same("one is gone", (SendMessageW(list, 0x188, 0, 0), SendMessageW(list, 0x186, 9, 0)), (0, -1));
         let several = make("LISTBOX", 0x8, 3);
         ["a", "b", "c"].iter().for_each(|t| {
@@ -724,7 +731,7 @@ extern "system" fn asking(window: Window, what: u32, w: usize, l: isize) -> isiz
     unsafe {
         match what {
             INITDIALOG => {
-                SetWindowLongPtrW(window, 16, l);
+                SetWindowLongPtrW(window, OWN, l);
                 ["Ankara", "Berlin", "Cairo"].iter().for_each(|t| {
                     send_text(GetDlgItem(window, 205), 0x180, 0, t);
                     send_text(GetDlgItem(window, 206), 0x143, 0, t);
@@ -762,7 +769,7 @@ extern "system" fn asking(window: Window, what: u32, w: usize, l: isize) -> isiz
             COMMAND if w == 1 => {
                 let mut name = wide("");
                 GetDlgItemTextW(window, 201, name.0.as_mut_ptr(), 64);
-                if GetWindowLongPtrW(window, 16) == 1 {
+                if GetWindowLongPtrW(window, OWN) == 1 {
                     check("what was written", name.is("Wolf"));
                 } else {
                     let mut line = [0u8; 64];
