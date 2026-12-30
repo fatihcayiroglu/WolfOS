@@ -25,6 +25,7 @@ pub mod energy;
 pub mod device_profile;
 pub mod bluetooth_devices;
 pub mod gatt_input;
+pub mod packed;
 pub mod pairing;
 pub mod cpu_speed;
 pub mod idle_nap;

@@ -406,6 +406,10 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 
+# Packs the applications (ADR-0546).
+[profile.release.build-override]
+opt-level = 2
+
 # Its pictures are drawn by the processor, in the program that asks for them.
 [profile.release.package.wolfos-wolfdx]
 opt-level = 3

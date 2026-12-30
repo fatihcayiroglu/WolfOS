@@ -7,6 +7,11 @@
 //! are checked again by the real WolfOS ELF preflight at runtime.
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "build/pack.rs"]
+mod pack;
+#[path = "model/src/packed.rs"]
+mod packed;
+
 fn checked(program: &str, args: &[&str]) {
     let status = Command::new(program).args(args).status()
         .unwrap_or_else(|e| panic!("unable to invoke {program}: {e}"));
@@ -435,6 +440,25 @@ fn nm_symbol(output: &str, name: &str) -> u64 {
     matches[0]
 }
 
+/// Pack every application for the kernel, and look that it comes back (ADR-0546).
+fn pack_apps() {
+    for source in ["build/pack.rs", "model/src/packed.rs"] {
+        println!("cargo:rerun-if-changed={source}");
+    }
+    for entry in fs::read_dir(env::var_os("OUT_DIR").unwrap()).expect("OUT_DIR") {
+        let elf = entry.expect("a file of OUT_DIR").path();
+        let name = elf.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if !name.starts_with("wolfos-app-") || !name.ends_with(".elf") {
+            continue;
+        }
+        let whole = fs::read(&elf).expect("an application");
+        let small = pack::pack(&whole);
+        let mut back = vec![0; packed::length(&small)];
+        assert!(packed::unpack(&small, &mut back).is_some() && back == whole, "{name} does not come back");
+        fs::write(elf.with_extension("packed"), small).expect("a packed application");
+    }
+}
+
 fn main() {
     // The normal flavor, built without features, ends its boot in the
     // desktop; every feature flavor keeps its own ending.
@@ -475,6 +499,7 @@ fn main() {
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");
         desktop_apps();
+        pack_apps();
     }
     // WolfFS's write path: the desktop's volume and the disk proofs that
     // format and change a volume.
