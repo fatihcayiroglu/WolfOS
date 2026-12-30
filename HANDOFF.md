@@ -12,9 +12,11 @@
 - `59ca1c1`: WolfDarwin'de istisnalar (C++ ve Rust panikleri), std::string/cout, getopt, pselect; macOS'un Ninja'sı WolfOS'ta bir proje
   derliyor, Rust'ın kendi macOS kitaplığıyla `kit` geçiyor. `desktop-mac-smoke` 1 ve 2 işlemcide geçti; macho 19 test. P0'a
   `x86_64-apple-darwin` hedefi eklendi. Tam `make test` bu commit'te koşmadı.
+- `105965b`: WolfDarwin'de soketler, `kqueue`, `getaddrinfo`. `net` 1 ve 2 işlemcide ve `scripts/mac_net_smoke.py` ile ağ üzerinden geçti;
+  değişen `linux_net_smoke.py` ve Linux sınaması da yeniden geçti. Yerel kapı (test, desktop-mac, e1000e, desktop-windows) sürüyor.
 - Deneme kolaylığı: `user/darwin` sıradan bir Linux programıdır; kendi derlediğimiz Mach-O'lar bu makinede de denenebilir.
   İndirilmiş programlar yalnızca WolfOS içinde çalıştırılır.
-- Sırada: WolfDarwin'de soketler ve kqueue.
+- Sırada: PR 704'ün merge'i, 0544 için yeni PR; sonra donanım ve güvenlik kalemleri.
 - Boş: ADR 0545, sistem çağrısı 98.
 
 ## Güncelleme 2026-12-30 (6) — WolfLinux'ta soketler
