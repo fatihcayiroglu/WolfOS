@@ -151,6 +151,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
 
     /// Whether `len` bytes at `offset` of a held file can be read without
     /// waiting for the disk; if not, they are on their way.
+    #[cfg(wolfos_desktop)]
     pub fn hold_ready(&self, dev: &mut impl Disk, who: u64, id: u64, offset: u64, len: usize) -> bool {
         let Ok(at) = self.held(id) else { return true };
         let size = self.block_size as u64;

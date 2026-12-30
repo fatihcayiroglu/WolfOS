@@ -50,7 +50,7 @@ controls from the system's own libraries, dialogs, and settings in a registry.
 - Four windows at once for all programs, WolfOS's limit.
 - One font family, no shaping of letters (Arabic, Indic scripts), no input
   methods. `ToUnicode` knows the last key or a US layout.
-- The clipboard is the process's own. Nothing can be dropped from outside.
+- Of the clipboard only text leaves the process (ADR-0553). Nothing can be dropped from outside.
 - No beep, no pointer shapes, no drawing on the screen itself, no layered
   windows, no whole-system hooks.
 - Lists and trees are complete enough for the programs above; toolbars that a

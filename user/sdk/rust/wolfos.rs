@@ -113,6 +113,8 @@ pub mod sys {
     pub const WIN_ACCESS: u64 = 81;
     pub const WIN_TITLE: u64 = 93;
     pub const WIN_SIZE: u64 = 94;
+    pub const CLIP_SET: u64 = 101;
+    pub const CLIP_GET: u64 = 102;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -916,6 +918,40 @@ impl Window {
     /// an EV_RESIZE says how large it became (ADR-0517).
     pub fn size(&self, width: u32, height: u32) -> Result<(), u64> {
         check(call(sys::WIN_SIZE, self.0, ((width as u64) << 16) | height as u64, 0)).map(|_| ())
+    }
+    /// Put `text` on the desktop's clipboard, at most 32 KiB, after the person
+    /// did something in this window; EACCES (13) if they did not (ADR-0553).
+    pub fn copy(&self, text: &str) -> Result<(), u64> {
+        if text.len() > 32 * 1024 {
+            return Err(22);
+        }
+        let mut at = 0u64;
+        loop {
+            let part = text.as_bytes()[at as usize..].chunks(4096).next().unwrap_or(b"");
+            check(call(sys::CLIP_SET, self.0, part.as_ptr() as u64, at << 32 | part.len() as u64))?;
+            at += part.len() as u64;
+            if at as usize == text.len() {
+                return Ok(());
+            }
+        }
+    }
+    /// What is on the clipboard, for `take`, a part at a time that may end within
+    /// a letter: once the person pressed Ctrl+V or Shift+Insert in this window;
+    /// EACCES (13) if they did not.
+    pub fn paste(&self, mut take: impl FnMut(&[u8])) -> Result<(), u64> {
+        let (mut part, mut at) = ([0u8; 1024], 0u64);
+        loop {
+            let len = check(call(sys::CLIP_GET, self.0, part.as_mut_ptr() as u64, at << 32 | part.len() as u64))?;
+            if len == 0 {
+                return Ok(());
+            }
+            take(&part[..(len as usize).min(part.len())]);
+            at += len;
+        }
+    }
+    /// Whether there is a text to paste.
+    pub fn can_paste(&self) -> bool {
+        call(sys::CLIP_GET, self.0, 0, 0) == 1
     }
     /// The next event, waiting up to `timeout` ticks; None if none came.
     pub fn event(&self, timeout: u64) -> Result<Option<Event>, u64> {

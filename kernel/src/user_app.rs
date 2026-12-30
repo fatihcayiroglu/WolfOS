@@ -2776,6 +2776,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO | app_files::SYS_SYNC
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_NOTICE
         | win_calls::SYS_WIN_ACCESS
+        | win_calls::SYS_CLIP_SET..=win_calls::SYS_CLIP_GET
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
         | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE

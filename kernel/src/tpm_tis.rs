@@ -276,7 +276,7 @@ pub fn send<B: TisBus>(bus: &mut B, command: &[u8], budget: u32) -> Result<(), T
 }
 
 /// Whether the answer is there.
-#[cfg(wolfos_desktop)]
+#[cfg(any(test, wolfos_desktop))]
 pub fn finished<B: TisBus>(bus: &mut B) -> bool {
     status(bus) as u8 & (STS_VALID | STS_DATA_AVAIL) == STS_VALID | STS_DATA_AVAIL
 }
@@ -706,6 +706,23 @@ mod tests {
         assert_eq!(tpm.writes.last(), Some(&(REG_ACCESS, ACCESS_ACTIVE_LOCALITY)));
         // Only the three documented registers are ever written.
         assert!(tpm.writes.iter().all(|(offset, _)| matches!(*offset, REG_ACCESS | REG_STS | REG_DATA_FIFO)));
+    }
+
+    #[test]
+    fn an_answer_is_there_once_the_tpm_is_done() {
+        for never in [false, true] {
+            let mut tpm = Model::new(true);
+            tpm.never_complete = never;
+            // Without the locality every bit reads as set.
+            request_locality(&mut tpm, BUDGET).unwrap();
+            assert!(!finished(&mut tpm));
+            send(&mut tpm, &get_random_command(8), BUDGET).unwrap();
+            assert_eq!(finished(&mut tpm), !never);
+            if !never {
+                assert_eq!(receive(&mut tpm, &mut [0; 64], BUDGET), Ok(20));
+                assert!(!finished(&mut tpm));
+            }
+        }
     }
 
     #[test]

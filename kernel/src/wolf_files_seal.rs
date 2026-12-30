@@ -84,6 +84,7 @@ impl Files<'_> {
 
     /// The key kept for any other passphrase than `record`'s is of no more
     /// use.
+    #[cfg(wolfos_desktop)]
     pub fn drop_other_keys(&mut self, record: &Record) {
         self.drop_keys_but(Some(record));
     }
@@ -119,6 +120,7 @@ impl Files<'_> {
     }
 
     /// Open what is sealed with the keys that were given, or seal it.
+    #[cfg(wolfos_desktop)]
     pub fn turn_to(&mut self, opening: bool) {
         if let Some(cipher) = self.volume.as_ref().and_then(|volume| volume.cipher()) {
             self.give_keys(cipher, opening, true);

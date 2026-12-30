@@ -59,6 +59,12 @@
 .equ SYS_CAMERA_CLOSE, 92  # () -> 0
 .equ SYS_WIN_TITLE, 93     # (window, title, length 1..32) -> 0 (ADR-0517)
 .equ SYS_WIN_SIZE, 94      # (window, width << 16 | height) -> 0; EV_RESIZE follows
+# The desktop's clipboard (ADR-0553): put a text there after the person did
+# something in the window, and read it once they pressed Ctrl+V or Shift+Insert
+# there. At most 4096 bytes at once; -EACCES if they did not.
+.equ SYS_CLIP_SET, 101     # (window, text, at << 32 | length) -> how much is there
+.equ SYS_CLIP_GET, 102     # (window, buffer, at << 32 | room) -> length, 0 at the end
+                           # (window, 0, 0) -> 1 if there is a text
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
 # Ask the person, in a window of the desktop's own (ADR-0536): 1 the network,

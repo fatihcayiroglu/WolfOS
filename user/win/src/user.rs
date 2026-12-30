@@ -668,7 +668,9 @@ pub extern "win64" fn display_mode_w(_device: Word, mode: u32, to: *mut u8) -> u
     display_mode(mode, to, 64)
 }
 
-// The clipboard, which the programs of one `win` share.
+// The clipboard, which the programs of one `win` share. Its text is the
+// desktop's, too (ADR-0553): that gets what is copied here, and what is there
+// comes once the person presses Ctrl+V or Shift+Insert.
 
 struct Clipboard {
     /// Windows' memory by format; 0 where it is given when it is asked for.
@@ -682,11 +684,17 @@ struct Clipboard {
     chain: Word,
     /// Texts made from the other kind.
     made: Vec<Word>,
+    /// What the desktop has, as far as is known here.
+    shared: String,
+    /// `count` when it was given that.
+    told: u32,
 }
-static CLIPBOARD: Global<Clipboard> = Global::new(Clipboard { data: BTreeMap::new(), open: false, owner: 0, opener: 0, count: 0, viewers: Vec::new(), chain: 0, made: Vec::new() });
+static CLIPBOARD: Global<Clipboard> = Global::new(Clipboard { data: BTreeMap::new(), open: false, owner: 0, opener: 0, count: 0, viewers: Vec::new(), chain: 0, made: Vec::new(), shared: String::new(), told: 0 });
 const TEXT: u32 = 1;
 const OEM_TEXT: u32 = 7;
 const WIDE_TEXT: u32 = 13;
+/// The longest text the desktop takes.
+const MOST_SHARED: usize = 32 * 1024;
 
 fn memory_of(bytes_: &[u8]) -> Word {
     let at = memory::take(bytes_.len(), 0);
@@ -713,6 +721,7 @@ pub extern "win64" fn close_clipboard() -> u32 {
         set_error(1418);
         return 0;
     }
+    tell_desktop();
     // WM_CLIPBOARDUPDATE
     viewers.into_iter().for_each(|w| {
         message::post(w, 0x31d, 0, 0);
@@ -722,6 +731,47 @@ pub extern "win64" fn close_clipboard() -> u32 {
         message::post(chain, 0x308, 0, 0);
     }
     1
+}
+/// The desktop gets a text that was copied here, and nothing in place of what
+/// is no text or too long.
+fn tell_desktop() {
+    let (new, at) = {
+        let mut c = CLIPBOARD.get();
+        let new = c.told != c.count;
+        c.told = c.count;
+        (new, c.data.get(&WIDE_TEXT).or_else(|| c.data.get(&TEXT)).copied().unwrap_or(0))
+    };
+    let window = window::shown_in(message::active());
+    if !new || window == 0 {
+        return;
+    }
+    let mut text = String::new();
+    if at != 0 {
+        let wide = CLIPBOARD.get().data.contains_key(&WIDE_TEXT);
+        text = if wide { text::wide(at as *const u16) } else { text::narrow(at as *const u8) }.replace("\r\n", "\n");
+    }
+    if text.len() > MOST_SHARED {
+        text.clear();
+    }
+    if window::copy(window, &text) {
+        CLIPBOARD.get().shared = text;
+    }
+}
+/// The person pastes in the desktop's window `window`: what they copied in
+/// another program takes the place of what is here.
+pub fn ask_desktop(window: Word) {
+    let Some(text) = window::paste(window) else { return };
+    let text = String::from_utf8_lossy(&text).into_owned();
+    if text.is_empty() || CLIPBOARD.get().shared == text || open_clipboard(0) == 0 {
+        return;
+    }
+    empty_clipboard();
+    set_clipboard(WIDE_TEXT, memory_of(&text.replace('\n', "\r\n").encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>()));
+    {
+        let mut c = CLIPBOARD.get();
+        (c.shared, c.told) = (text, c.count);
+    }
+    close_clipboard();
 }
 /// The old way to hear of it: each window passes it on to the one before.
 pub extern "win64" fn set_viewer(window: Word) -> Word {

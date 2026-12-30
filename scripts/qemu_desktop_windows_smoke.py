@@ -62,6 +62,7 @@ RUNS += [("win32 throw", 0, [0]), ("open data/win/throw.exe", 0, [])]
 SHORT_RUNS += [("win throw", 0, [0]), ("open data/win/throw.exe", 0, [0])]
 # What gui.exe says by itself, and then of what is done in its window.
 GROUPS = ["drawing", "windows", "menus", "controls", "dialogs", "system", "common", "failed=0", "ready"]
+# "wolf" is what was copied in gui.exe.
 WRITTEN = "int wolf = 7;"
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=win(?:32)? pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=1$", re.M)
 
@@ -194,6 +195,9 @@ def use_gui(person: Person) -> str:
     person.press("alt", "f")
     person.press("s")
     says("command=100 by=0 text=wolf", begun)
+    # What is copied here is pasted in the next program.
+    person.press("shift", "home")
+    person.press("ctrl", "c")
     begun = len(desktop.output)
     person.click(280, 235)
     says("clicked", begun)
@@ -269,7 +273,10 @@ def write_with_notepad2(person: Person) -> None:
     desktop = person.desktop
     begun = len(desktop.output)
     time.sleep(1)
-    person.write(WRITTEN)
+    before, after = WRITTEN.split("wolf")
+    person.write(before)
+    person.press("ctrl", "v")
+    person.write(after)
     person.press("ctrl", "s")
     desktop.wait("title=Save As", begun)
     time.sleep(0.5)

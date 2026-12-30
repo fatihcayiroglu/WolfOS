@@ -19,7 +19,9 @@ mod app_files;
 
 #[cfg(not(test))]
 use crate::app_files;
-use app_files::{EAGAIN, EBADF, EFAULT, EINVAL, EIO, EMFILE, UserMemory};
+use wolfos_model::clipboard;
+pub use wolfos_model::clipboard::{SYS_CLIP_GET, SYS_CLIP_SET};
+use app_files::{EACCES, EAGAIN, EBADF, EFAULT, EINVAL, EIO, EMFILE, UserMemory};
 
 /// `WIN_CREATE(width << 16 | height, title, title_len)`: a handle.
 pub const SYS_WIN_CREATE: u64 = 30;
@@ -54,7 +56,7 @@ pub const SYS_WIN_SIZE: u64 = 94;
 
 /// Whether `number` is one of these calls.
 pub const fn is_window_call(number: u64) -> bool {
-    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS | SYS_WIN_TITLE | SYS_WIN_SIZE)
+    matches!(number, SYS_WIN_CREATE..=SYS_WIN_NOTICE | SYS_WIN_ACCESS | SYS_WIN_TITLE | SYS_WIN_SIZE | SYS_CLIP_SET | SYS_CLIP_GET)
 }
 
 /// The longest wait one `WIN_EVENT` may ask for, in ticks.
@@ -83,6 +85,8 @@ pub enum Refused {
     Desk,
     /// Not so soon again.
     Later,
+    /// The person did not ask for it there.
+    Denied,
 }
 
 impl Refused {
@@ -93,6 +97,7 @@ impl Refused {
             Self::Full => EMFILE,
             Self::Desk => EIO,
             Self::Later => EAGAIN,
+            Self::Denied => EACCES,
         }
     }
 }
@@ -117,6 +122,12 @@ pub trait Windows {
     /// Whole rows of an image from row `y`.
     fn image_write(&mut self, pid: u64, handle: u64, y: u32, rows: &[u32]) -> Result<(), Refused>;
     fn image_destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
+    /// Put a part of a text on the clipboard; how much is there by now.
+    fn clip_set(&mut self, pid: u64, handle: u64, at: usize, part: &[u8]) -> Result<u64, Refused>;
+    /// The clipboard's text from `at` on, as much as there is room for.
+    fn clip_get(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, Refused>;
+    /// Whether there is any.
+    fn clip_any(&mut self, pid: u64, handle: u64) -> Result<bool, Refused>;
 }
 
 /// What to do with a call.
@@ -154,6 +165,8 @@ pub fn call(
         SYS_IMAGE_CREATE if args[0] >> 32 == 0 && args[1] == 0 && args[2] == 0 => {
             windows.image_create(pid, (args[0] >> 16) as u32, (args[0] & 0xffff) as u32)
         }
+        SYS_CLIP_SET => clip_set(pid, args, memory, windows, list),
+        SYS_CLIP_GET => clip_get(pid, args, memory, windows, list),
         SYS_IMAGE_WRITE => image_write(pid, args, memory, windows, list),
         SYS_IMAGE_DESTROY if args[1] == 0 && args[2] == 0 => windows.image_destroy(pid, args[0]).map(|()| 0),
         _ => Err(Refused::Invalid),
@@ -246,6 +259,45 @@ fn copied<'l>(
         }
     }
     Ok(Some(list))
+}
+
+fn clip_set(
+    pid: u64,
+    [handle, from, part]: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Result<u64, Refused> {
+    let len = part & 0xffff_ffff;
+    let set = match copied([handle, from, len], clipboard::PART, memory, list)? {
+        Some(text) => windows.clip_set(pid, handle, (part >> 32) as usize, text),
+        None => Ok(EFAULT),
+    };
+    // The buffer is used for other programs' calls, too.
+    list[..len as usize].fill(0);
+    set
+}
+
+fn clip_get(
+    pid: u64,
+    [handle, to, part]: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Result<u64, Refused> {
+    if (to, part) == (0, 0) {
+        return windows.clip_any(pid, handle).map(u64::from);
+    }
+    let room = (part & 0xffff_ffff) as usize;
+    let Some(list) = list.get_mut(..room).filter(|_| (1..=clipboard::PART).contains(&room)) else {
+        return Err(Refused::Invalid);
+    };
+    let len = windows.clip_get(pid, handle, (part >> 32) as usize, list)?;
+    let mut parts = list[..len].chunks(COPY).enumerate();
+    let written = parts.all(|(n, part)| to.checked_add((n * COPY) as u64).is_some_and(|to| memory.write(to, part)));
+    // As above.
+    list[..len].fill(0);
+    Ok(if written { len as u64 } else { EFAULT })
 }
 
 fn image_write(
@@ -382,6 +434,23 @@ mod tests {
             if width < 64 || height < 48 { return Err(Refused::Invalid); }
             self.drawn.push(vec![width as u8, height as u8]);
             Ok(())
+        }
+        fn clip_set(&mut self, pid: u64, handle: u64, at: usize, part: &[u8]) -> Result<u64, Refused> {
+            self.mine(pid, handle)?;
+            if self.drawn.is_empty() { return Err(Refused::Denied); }
+            self.drawn.push(part.to_vec());
+            Ok((at + part.len()) as u64)
+        }
+        fn clip_get(&mut self, pid: u64, handle: u64, at: usize, to: &mut [u8]) -> Result<usize, Refused> {
+            self.mine(pid, handle)?;
+            let text = self.drawn.last().ok_or(Refused::Denied)?.get(at..).ok_or(Refused::Invalid)?;
+            let len = text.len().min(to.len());
+            to[..len].copy_from_slice(&text[..len]);
+            Ok(len)
+        }
+        fn clip_any(&mut self, pid: u64, handle: u64) -> Result<bool, Refused> {
+            self.mine(pid, handle)?;
+            Ok(!self.drawn.is_empty())
         }
         fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused> {
             self.mine(pid, handle)?;
@@ -553,6 +622,44 @@ mod tests {
         }
         assert_eq!(say(5, &[b'x'; NOTICE_BYTES]), Answer::Now(0));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_NOTICE, [handle, u64::MAX - 8, 9], (0, 0)), Answer::Now(EFAULT));
+    }
+
+    #[test]
+    fn the_clipboards_text_goes_both_ways_in_parts() {
+        let (mut desk, mut page) = (Desk::default(), Page([b'x'; 4096]));
+        page.0[1024..1624].fill(b'y');
+        let mut list = std::vec![0u8; LIST_BYTES];
+        let mut now = |desk: &mut Desk, pid, number, args| match call(pid, number, args, (0, 0), &mut page, desk, &mut list) {
+            Answer::Now(value) => value,
+            Answer::Wait => panic!("neither waits"),
+        };
+        let handle = now(&mut desk, 5, SYS_WIN_CREATE, [(64 << 16) | 48, 0x1000, 1]);
+        assert_eq!(now(&mut desk, 5, SYS_CLIP_SET, [handle, 0x1000, 4]), EACCES);
+        assert_eq!(now(&mut desk, 5, SYS_CLIP_GET, [handle, 0x1000, 4]), EACCES);
+        assert_eq!(now(&mut desk, 5, SYS_CLIP_GET, [handle, 0, 0]), 0);
+        desk.drawn.push(vec![]);
+        // From 7 on, 600 bytes of it.
+        assert_eq!(now(&mut desk, 5, SYS_CLIP_SET, [handle, 0x1400, 7 << 32 | 600]), 607);
+        assert_eq!(desk.drawn.last(), Some(&vec![b'y'; 600]));
+        assert_eq!(now(&mut desk, 5, SYS_CLIP_GET, [handle, 0, 0]), 1);
+        assert_eq!(now(&mut desk, 5, SYS_CLIP_GET, [handle, 0x1000, 5 << 32 | 4096]), 595);
+        assert_eq!(now(&mut desk, 5, SYS_CLIP_GET, [handle, 0x1000, 600 << 32 | 9]), 0);
+        for (number, args, answer) in [
+            (SYS_CLIP_SET, [handle, 0x1000, 4097], EINVAL),
+            (SYS_CLIP_SET, [handle, 0, 4], EFAULT),
+            (SYS_CLIP_GET, [handle, 0x1000, 0], EINVAL),
+            (SYS_CLIP_GET, [handle, 0x1000, 4097], EINVAL),
+            (SYS_CLIP_GET, [handle, 0x1000, 601 << 32 | 9], EINVAL),
+            // Only the first half of the page can be written.
+            (SYS_CLIP_GET, [handle, 0x1700, 600], EFAULT),
+            (SYS_CLIP_GET, [handle, u64::MAX - 8, 600], EFAULT),
+            (SYS_CLIP_GET, [handle + 1, 0x1000, 9], EBADF),
+            (SYS_CLIP_SET, [handle + 1, 0x1000, 9], EBADF),
+        ] {
+            assert_eq!(now(&mut desk, 5, number, args), answer, "{number} {args:x?}");
+        }
+        assert_eq!(now(&mut desk, 6, SYS_CLIP_GET, [handle, 0, 0]), EBADF);
+        assert_eq!((page.0[594], page.0[595], list.iter().all(|&b| b == 0)), (b'y', b'x', true));
     }
 
     #[test]

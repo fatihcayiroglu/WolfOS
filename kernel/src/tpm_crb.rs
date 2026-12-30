@@ -262,7 +262,7 @@ pub fn send<B: CrbBus>(bus: &mut B, layout: CrbLayout, command: &[u8]) -> Result
 }
 
 /// Whether the TPM is done with the command.
-#[cfg(wolfos_desktop)]
+#[cfg(any(test, wolfos_desktop))]
 pub fn finished<B: CrbBus>(bus: &mut B) -> bool {
     bus.read32(REG_CTRL_START) & START_INVOKE == 0
 }
@@ -552,6 +552,18 @@ mod tests {
         !model.assigned()
             && model.written(REG_LOC_CTRL).last() == Some(&LOC_CTRL_RELINQUISH)
             && model.ctrl_sts & (1 << 1) != 0
+    }
+
+    #[test]
+    fn an_answer_is_there_once_the_tpm_is_done() {
+        let mut model = Model::new();
+        request_locality(&mut model, BUDGET).unwrap();
+        cmd_ready(&mut model, BUDGET).unwrap();
+        let layout = read_layout(&mut model, BASE).unwrap();
+        send(&mut model, layout, &get_random_command(4)).unwrap();
+        // The model is done at the third look.
+        assert_eq!([(); 4].map(|()| finished(&mut model)), [false, false, true, true]);
+        assert_eq!(receive(&mut model, layout, &mut [0; 64]), Ok(16));
     }
 
     #[test]

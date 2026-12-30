@@ -93,6 +93,15 @@ const fn cell(percent: u16) -> (u32, u32) {
     (CELL_W as u32 * percent as u32 / 100, CELL_H as u32 * percent as u32 / 100)
 }
 
+/// How far a press in a terminal chooses its letters.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choose {
+    At,
+    To,
+    Word,
+}
+
 /// `NAMES`: as for a [`Terminal`].
 pub struct TerminalWindow<const COLS: usize, const ROWS: usize, const NAMES: usize = { terminal::CLUSTERS }> {
     id: u32,
@@ -252,6 +261,27 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
     #[cfg(any(test, wolfos_desktop))]
     pub fn look_back<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>, lines: isize) -> Result<(), Error> {
         if self.term.look_back(lines) { self.redraw(desktop) } else { Ok(()) }
+    }
+
+    /// Choose the letters from a place on, or up to it (ADR-0553).
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn choose<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>, (row, col): (i32, i32), reach: Choose) -> Result<(), Error> {
+        let (cols, rows) = self.term.size();
+        let (row, col) = (row.clamp(0, rows as i32 - 1) as usize, col.clamp(0, cols as i32 - 1) as usize);
+        match reach {
+            Choose::At => self.term.choose(row, col, false),
+            Choose::To => self.term.choose(row, col, true),
+            Choose::Word => self.term.choose_word(row, col),
+        }
+        self.redraw(desktop)
+    }
+
+    /// Choose nothing; whether anything was.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn choose_none<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<bool, Error> {
+        let was = self.term.choose_none();
+        self.redraw(desktop)?;
+        Ok(was)
     }
 
     /// Keep what leaves the top in `past`.
@@ -4398,6 +4428,10 @@ pub mod desk {
                     self.editor.point(at, if twice { Reach::Word } else if self.shift { Reach::To } else { Reach::At });
                     self.show_editor()?;
                 }
+                TERMINAL_ID if button == 0 && down => {
+                    let reach = if twice { super::Choose::Word } else if self.shift { super::Choose::To } else { super::Choose::At };
+                    self.term.choose(&mut self.desktop, at, reach)?;
+                }
                 SETTINGS_ID if down => {
                     let change = match self.settings.click(at.0, back) {
                         Some(usage) => self.settings.key(usage, true, self.speed, self.audio, self.setup.ease),
@@ -4443,6 +4477,14 @@ pub mod desk {
                     self.editor.point(at, Reach::To);
                     self.show_editor()
                 }
+                TERMINAL_ID => {
+                    // Beyond the first or the last line there may be more.
+                    let rows = self.term.grid().1 as i32;
+                    let more = if at.0 < 0 { 1 } else if at.0 >= rows { -1 } else { 0 };
+                    self.term.look_back(&mut self.desktop, more)?;
+                    self.term.choose(&mut self.desktop, at, super::Choose::To)?;
+                    Ok(())
+                }
                 _ => Ok(()),
             }
         }
@@ -4466,6 +4508,7 @@ pub mod desk {
                 FILES_ID => self.files_window.cell(),
                 EDITOR_ID => self.editor_window.cell(),
                 SETTINGS_ID => self.settings_window.cell(),
+                TERMINAL_ID => self.term.cell(),
                 _ => self.monitor.cell(),
             };
             (y.div_euclid(h.max(1) as i32), x.div_euclid(w.max(1) as i32))
@@ -4657,6 +4700,20 @@ pub mod desk {
         /// line that waited: the command it ran, and what the kernel must do.
         #[inline(never)]
         fn terminal_input(&mut self, bytes: Option<&[u8]>, facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
+                        // Ctrl+C is for what is chosen, if anything is, and
+                        // Escape lets go of it; so does all else that is typed.
+                        if let Some(typed) = bytes && self.term.terminal().has_chosen() {
+                            if typed == b"\x03" {
+                                let term = self.term.terminal();
+                                if !self.editor.clip().set_from(&|put| { term.chosen_text(put); }) {
+                                    self.notify(b"Not copied: it is longer than the clipboard.")?;
+                                }
+                            }
+                            self.term.choose_none(&mut self.desktop)?;
+                            if matches!(typed, b"\x03" | b"\x1b") {
+                                return Ok((None, Action::None));
+                            }
+                        }
                         let mut bytes = bytes;
                         if let (Some(typed), Some(_)) = (bytes, self.shell.foreground()) {
                             let mut pasted = [0u8; PASTE_BYTES];
@@ -4974,6 +5031,7 @@ pub mod desk {
         }
 
         /// It could not be tried.
+        #[cfg(wolfos_desktop)]
         pub fn not_tried(&mut self, why: &'static str) -> Result<(), DeskError> {
             if let Some(asking) = &mut self.helper.asking {
                 asking.failed(why);
@@ -7537,6 +7595,7 @@ pub mod desk {
                 if let Some(Delivery::Button { id, x, y, button, down }) = press {
                     match program(id) {
                         Some(slot) => {
+                            self.editor.clip().pressed(slot as u32, false);
                             self.windows.push(slot, app_windows::Event::button(x, y, button, down, buttons));
                         }
                         None => self.own_button(id, (x, y), button, down)?,
@@ -7754,6 +7813,11 @@ pub mod desk {
                     }
                 }
             }
+            if down {
+                // Ctrl+V, or Shift+Insert.
+                let paste = text[..n] == [CTRL_V] || (usage == INSERT && self.shift && !self.ctrl);
+                self.editor.clip().pressed(slot as u32, paste);
+            }
             self.windows.push(slot, app_windows::Event::key(usage, down, &text[..n]));
         }
 
@@ -7907,6 +7971,13 @@ pub mod desk {
                 self.after().map_err(|_| ProgramError::Desk)?;
             }
             Ok(())
+        }
+
+        /// The clipboard, and which window of programs `pid`'s `handle` is to
+        /// it (ADR-0553).
+        pub fn program_clip(&mut self, pid: u64, handle: u64) -> Result<(&mut wolfos_model::clipboard::Clipboard, u32), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            Ok((self.editor.clip(), slot as u32))
         }
 
         /// Give `pid`'s window `handle` another size (ADR-0517), as large as
@@ -8279,6 +8350,7 @@ pub mod desk {
                 self.release_surface(slot, owner);
             }
             self.windows.destroy(slot);
+            self.editor.clip().closed(slot as u32);
             self.unsnap(PROGRAM_IDS[slot]);
             if self.drag.is_some_and(|drag| drag.app == app) {
                 self.drag = None;
@@ -9821,6 +9893,59 @@ pub mod desk {
         }
 
         #[test]
+        fn letters_of_the_terminal_are_copied_with_the_mouse() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            type_line(&mut desk, b"x bar baz\r", &mut b.screen);
+            let rows = desk.term.grid().1;
+            let (row, col) = (0..rows).find_map(|row| latin5(&desk.terminal().row_text(row)).find("bar baz").map(|col| (row as i32, col as i32))).unwrap();
+            let ((x, y, _, _), (w, h)) = (desk.window(TERMINAL_ID).unwrap(), desk.term.cell());
+            let at = |line: i32, n: i32| {
+                let n = if line == row { col + n } else { n };
+                (x + n * w as i32 + 1, y + line * h as i32 + 1)
+            };
+            let drag = |desk: &mut Desk<'_>, from: (i32, i32), to_: (i32, i32), screen: &mut Vec<u32>| {
+                let mut held = 0;
+                to(desk, from.0, from.1, &mut held, screen);
+                desk.pointer(0, 0, 1, &mut held, screen).unwrap();
+                to(desk, to_.0, to_.1, &mut held, screen);
+                desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+            };
+            to(&mut desk, at(row, 5).0, at(row, 5).1, &mut 0, &mut b.screen);
+            let before = b.screen.clone();
+            drag(&mut desk, at(row, 0), at(row, 5), &mut b.screen);
+            assert!(b.screen != before, "it is seen");
+            // The key is for what is chosen, and the line stays.
+            for &b_ in b"ls" {
+                press(&mut desk, usage(b_), &mut b.screen);
+            }
+            assert!(!desk.terminal().has_chosen(), "typing lets go of it");
+            drag(&mut desk, at(row, 0), at(row, 5), &mut b.screen);
+            chord(&mut desk, &[0xe0], usage(b'c'), &mut b.screen);
+            assert_eq!(desk.editor.clipboard(), b"bar ba");
+            assert!(!desk.terminal().has_chosen());
+            let cursor = desk.terminal().cursor();
+            chord(&mut desk, &[0xe0], usage(b'v'), &mut b.screen);
+            assert_eq!(desk.terminal().cursor(), (cursor.0, cursor.1 + 6), "pasted behind ls");
+            // Twice for a word, which Escape lets go of without the line.
+            click(&mut desk, at(row, 5).0, at(row, 5).1, &mut b.screen);
+            click(&mut desk, at(row, 5).0, at(row, 5).1, &mut b.screen);
+            assert!(desk.terminal().has_chosen());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert_eq!((desk.terminal().has_chosen(), desk.terminal().cursor().1), (false, cursor.1 + 6));
+            // Pulled over the window's top it goes on in the older lines.
+            for _ in 0..4 {
+                chord(&mut desk, &[0xe0], usage(b'c'), &mut b.screen);
+                type_line(&mut desk, b"help\r", &mut b.screen);
+            }
+            drag(&mut desk, at(1, 0), at(-1, 3), &mut b.screen);
+            assert_eq!(desk.terminal().back().0, 1);
+            chord(&mut desk, &[0xe0], usage(b'c'), &mut b.screen);
+            assert_eq!(desk.editor.clipboard().iter().filter(|&&b| b == b'\n').count(), 2);
+        }
+
+        #[test]
         fn older_lines_of_the_terminal_are_a_key_or_the_wheel_away() {
             let mut b = bufs();
             let mut desk = open!(1024, 768, b).unwrap();
@@ -10234,6 +10359,52 @@ pub mod desk {
             assert!(desk.program_restore[0].is_some());
             desk.program_size(6, handle, 200, 120).unwrap();
             assert!(desk.program_restore[0].is_none());
+        }
+
+        #[test]
+        fn programs_share_the_clipboard_as_the_person_copies_and_pastes() {
+            use wolfos_model::clipboard::No;
+            const CTRL: u16 = 0xe0;
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let first = desk.program_create(6, 200, 120, b"First").unwrap();
+            let other = desk.program_create(7, 200, 120, b"Other").unwrap();
+            assert!(matches!(desk.program_clip(6, other), Err(ProgramError::Window(app_windows::Fail::Handle))));
+            let take = |desk: &mut Desk<'_>, pid, handle| {
+                let (clip, window) = desk.program_clip(pid, handle).unwrap();
+                clip.take(window, 0).map(|text| String::from_utf8(text.to_vec()).unwrap())
+            };
+            let give = |desk: &mut Desk<'_>, pid, handle, text: &str| {
+                let (clip, window) = desk.program_clip(pid, handle).unwrap();
+                clip.give(window, 0, text.as_bytes())
+            };
+            // Copied in WolfEditor: neither has it before it is pasted there.
+            desk.editor.set_clipboard("gizli\nsöz");
+            assert_eq!((take(&mut desk, 6, first), take(&mut desk, 7, other)), (Err(No::Denied), Err(No::Denied)));
+            press(&mut desk, usage(b'v'), &mut b.screen);
+            assert_eq!(take(&mut desk, 7, other), Err(No::Denied));
+            chord(&mut desk, &[CTRL], usage(b'v'), &mut b.screen);
+            assert_eq!((take(&mut desk, 6, first), take(&mut desk, 7, other)), (Err(No::Denied), Ok("gizli\nsöz".into())));
+            // The one the person types in may put a text there, once.
+            assert_eq!(give(&mut desk, 6, first, "mine"), Err(No::Denied));
+            chord(&mut desk, &[CTRL], usage(b'c'), &mut b.screen);
+            assert_eq!((give(&mut desk, 7, other, "yeni\r\nmetin"), give(&mut desk, 7, other, "again")), (Ok(11), Err(No::Denied)));
+            assert_eq!(desk.editor.clipboard(), "yeni\nmetin".as_bytes());
+            assert_eq!(take(&mut desk, 7, other), Err(No::Denied));
+            // Shift+Insert asks for it, too; a click lets it copy, no more.
+            chord(&mut desk, &[SHIFT], INSERT, &mut b.screen);
+            assert_eq!(take(&mut desk, 7, other), Ok("yeni\nmetin".into()));
+            desk.show(PROGRAM_IDS[0]).unwrap();
+            let (x, y, _, _) = desk.window(PROGRAM_IDS[0]).unwrap();
+            click(&mut desk, x + 5, y + 7, &mut b.screen);
+            assert_eq!((take(&mut desk, 6, first), give(&mut desk, 6, first, "clicked")), (Err(No::Denied), Ok(7)));
+            // Whoever comes to the place of a window that is gone starts anew.
+            desk.show(PROGRAM_IDS[1]).unwrap();
+            chord(&mut desk, &[CTRL], usage(b'v'), &mut b.screen);
+            desk.program_destroy(7, other).unwrap();
+            let next = desk.program_create(8, 200, 120, b"Next").unwrap();
+            assert_eq!((take(&mut desk, 8, next), give(&mut desk, 8, next, "x")), (Err(No::Denied), Err(No::Denied)));
         }
 
         #[test]

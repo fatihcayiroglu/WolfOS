@@ -35,7 +35,7 @@ enum {
     SYS_SPAWN = 74, SYS_WAIT = 75, SYS_KILL = 76,
     SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
     SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95, SYS_ASK = 96, SYS_FS_BASE = 97,
-    SYS_TERM_READ = 98, SYS_TERM_MODE = 99, SYS_TERM_WRITE = 100,
+    SYS_TERM_READ = 98, SYS_TERM_MODE = 99, SYS_TERM_WRITE = 100, SYS_CLIP_SET = 101, SYS_CLIP_GET = 102,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
@@ -220,6 +220,12 @@ static inline i64 wolf_win_notice(i64 win, const char *text, size_t len) { retur
  * an EV_RESIZE says how large it became (ADR-0517). */
 static inline i64 wolf_win_title(i64 win, const char *title, size_t len) { return wolf_call(SYS_WIN_TITLE, (u64)win, (u64)title, len); }
 static inline i64 wolf_win_size(i64 win, u32 w, u32 h) { return wolf_call(SYS_WIN_SIZE, (u64)win, ((u64)w << 16) | h, 0); }
+/* The desktop's clipboard (ADR-0553). Copy a text after the person did something
+ * in the window: 0. Paste, once they pressed Ctrl+V or Shift+Insert there: the
+ * text, ended by a zero, in `room` bytes, cut at a whole letter; its length.
+ * -EACCES if they did not. */
+i64 wolf_clip_copy(i64 win, const char *text, size_t length);
+i64 wolf_clip_paste(i64 win, char *to, size_t room);
 /* Part of the TrueType collection WolfOS starts with, at most 64 KiB; with
  * nothing but zeros the size of it (ADR-0517). */
 static inline i64 wolf_fonts(u64 offset, void *to, size_t len) { return wolf_call(SYS_FONTS, offset, (u64)to, len); }

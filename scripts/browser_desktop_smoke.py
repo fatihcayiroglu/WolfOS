@@ -184,6 +184,19 @@ class Seen(Desktop):
             counts[colour] = counts.get(colour, 0) + 1
         return counts
 
+    def go(self, x: int, y: int) -> None:
+        """The pointer to a place, from the corner: relative motion has no other."""
+        for step in [(-100, -100)] * 14 + [(x // 10, y // 10)] * 10 + [(x % 10, y % 10)]:
+            self.qmp.execute("input-send-event", events=[
+                {"type": "rel", "data": {"axis": axis, "value": value}} for axis, value in zip("xy", step)])
+            time.sleep(0.02)
+        time.sleep(0.3)
+
+    def button(self, *downs: bool) -> None:
+        for down in downs:
+            self.qmp.execute("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
+            time.sleep(0.08)
+
     def write(self, text: str) -> None:
         for letter in text:
             key(self, *TYPED.get(letter, letter).split())
@@ -236,6 +249,48 @@ def browsing(desktop: Seen, root: Path, site: Site, other: Site, elsewhere: Site
     key(desktop, "alt", "left")
     site.wait("GET /wolf.png", begun)
     time.sleep(2)
+    # Words of the page and its address into a field (ADR-0553): the heading's by
+    # pressing on it twice, then a part of it with the mouse.
+    def field(asked: str, *how: str) -> None:
+        begun = len(site.seen)
+        key(desktop, "home")
+        key(desktop, "tab")
+        key(desktop, "tab")
+        for keys in how:
+            key(desktop, *keys.split())
+        key(desktop, "ret")
+        site.wait(f"GET /find?q={asked}&h=%C5%9F%26", begun)
+        time.sleep(2)
+        begun = len(site.seen)
+        key(desktop, "alt", "left")
+        site.wait("GET /wolf.png", begun)
+        time.sleep(2)
+
+    desktop.go(120, 228)
+    desktop.button(True, False, True, False)
+    time.sleep(1)
+    desktop.screen(root, "chosen")
+    key(desktop, "ctrl", "c")
+    field("Kurtlar", "ctrl v")
+    # What is chosen and not copied changes nothing on the clipboard.
+    desktop.go(70, 228)
+    desktop.button(True)
+    desktop.go(136, 228)
+    desktop.button(False)
+    field("Kurtlar+Kurtlar", "ctrl v", "spc", "ctrl v")
+    desktop.go(70, 228)
+    desktop.button(True)
+    desktop.go(136, 228)
+    desktop.button(False)
+    key(desktop, "shift", "left")
+    key(desktop, "ctrl", "insert")
+    field("Ku", "shift insert")
+    key(desktop, "ctrl", "l")
+    key(desktop, "ctrl", "c")
+    key(desktop, "esc")
+    field(f"https%3A%2F%2F10.0.2.2%3A{site.port}%2F", "ctrl v")
+    print("PASS: words of a page and its address are copied and pasted with the mouse and the keys", flush=True)
+
     begun = len(site.seen)
     key(desktop, "home")
     for _ in range(3):

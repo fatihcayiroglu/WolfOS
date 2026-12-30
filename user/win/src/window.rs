@@ -1009,6 +1009,15 @@ pub fn events(mut each: impl FnMut(Word, u32, wolfos::Event)) {
         }
     }
 }
+/// Put `text` on the desktop's clipboard, as from the desktop's window `window`.
+pub fn copy(window: Word, text: &str) -> bool {
+    with(window, |w| w.shown.as_ref().is_some_and(|shown| shown.window.copy(text).is_ok())).unwrap_or(false)
+}
+/// The desktop's text, if the person pasted in `window`.
+pub fn paste(window: Word) -> Option<Vec<u8>> {
+    let mut text = Vec::new();
+    with(window, |w| w.shown.as_ref().is_some_and(|shown| shown.window.paste(|part| text.extend_from_slice(part)).is_ok())).filter(|&done| done).map(|_| text)
+}
 /// The desktop's window that a window is seen in.
 pub fn shown_in(window: Word) -> Word {
     all().surface(window)
