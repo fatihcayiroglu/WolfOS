@@ -78,6 +78,7 @@ pub mod sys {
     pub const WIN_NOTICE: u64 = 37;
     pub const TRAPS: u64 = 38;
     pub const TRAP_RETURN: u64 = 39;
+    pub const FS_BASE: u64 = 97;
     pub const MEM_MAP: u64 = 40;
     pub const MEM_UNMAP: u64 = 41;
     pub const MEM_PROTECT: u64 = 42;

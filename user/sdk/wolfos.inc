@@ -134,6 +134,7 @@
                           # RBP, RDI, RSI, RDX, RCX, RBX, RAX, RIP, RFLAGS, RSP, vector, error, address)
                           # and goes on at entry, RDI = record, on the stack below it; entry 0 ends that
 .equ SYS_TRAP_RETURN, 39   # (record) -> goes on with its first 18 words
+.equ SYS_FS_BASE, 97       # (address, or 0) -> 0; where FS begins from now on (ADR-0541)
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0

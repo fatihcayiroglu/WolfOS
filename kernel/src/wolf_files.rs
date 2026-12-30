@@ -527,13 +527,13 @@ pub enum Note {
     Reading,
 }
 
-/// The folder whose files get dates (ADR-0516): Windows programs need them,
+/// The folders whose files get dates (ADR-0516): Windows' and Linux' programs need them,
 /// and a volume with dates is refused by WolfOS from before it, to which a
 /// person may want to go back.
-const DATED: &str = "data/win/";
+const DATED: [&str; 2] = ["data/win/", "data/linux/"];
 
 fn dated(clock: fn() -> Option<u64>, path: &str) -> Option<u64> {
-    path.starts_with(DATED).then(clock).flatten()
+    DATED.iter().any(|folder| path.starts_with(folder)).then(clock).flatten()
 }
 
 /// Each field of `Files` with no disk yet, given to macro `$put`.

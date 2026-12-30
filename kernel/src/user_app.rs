@@ -58,18 +58,19 @@ use crate::{
     user_syscall_abi::{self, InterruptReturn, Outcome, SavedGprs, UserSyscallFrame},
 };
 
-/// The one program that may have pages of its heap executable: it loads
-/// Windows programs (ADR-0515). Never writable at the same time.
-const LOADER: &str = "win";
+/// The programs that may have pages of their heap executable, never writable
+/// at the same time, and say where they are to be: they load Windows' and
+/// Linux' programs (ADR-0515, ADR-0541).
+const LOADERS: [&str; 2] = ["win", "linux"];
 
-/// Whether this is that program as it came with the kernel; a file is not
+/// Whether this is such a program as it came with the kernel; a file is not
 /// for being called the same.
 fn is_loader(name: &str, file: &[u8]) -> bool {
-    name == LOADER && image(LOADER) == Some(file)
+    LOADERS.contains(&name) && image(name) == Some(file)
 }
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 36] = [
+pub static PROGRAMS: [(&str, &str); 37] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -106,10 +107,11 @@ pub static PROGRAMS: [(&str, &str); 36] = [
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
     ("media", "plays sounds: media FILE|FOLDER, with WAV, FLAC or MP3 (Rust)"),
     ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
+    ("linux", "runs a Linux program: linux PROGRAM [WORDS] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 36] = [
+static IMAGES: [&[u8]; 37] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -146,6 +148,7 @@ static IMAGES: [&[u8]; 36] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -318,6 +321,8 @@ struct Proc {
     tables: usize,
     /// Pages it mapped at run time (ADR-0350).
     heap: user_heap::Heap,
+    /// Where a program that loads others puts them (ADR-0541).
+    low: user_heap::Low,
     /// Its heap may have executable pages: `is_loader`.
     loader: bool,
     /// Registers to resume with; registered as a saved context while the
@@ -352,9 +357,9 @@ struct Proc {
     /// A slice of it came back from an AP: logged once, so a test can
     /// act on a program known to be running on an AP.
     seen_on_ap: bool,
-    /// What it handles itself, and its GS base, 0 for none (ADR-0514).
+    /// What it handles itself (ADR-0514).
     traps: Traps,
-    gs: u64,
+    bases: Bases,
 }
 
 /// A retirement TLB round in progress: the barrier the CPUs acknowledge in
@@ -922,6 +927,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         tables: table_count,
         // The window hangs from the image's own page directory.
         heap: user_heap::Heap::new(frames[2], rip),
+        low: user_heap::Low::new(frames[0]),
         loader: is_loader(name.as_str(), image),
         frame: UserSyscallFrame {
             registers: SavedGprs { rdi: start.argc, rsi: start.argv, ..SavedGprs::default() },
@@ -948,7 +954,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         reported: false,
         seen_on_ap: false,
         traps: Traps::NONE,
-        gs: 0,
+        bases: Bases::NONE,
     })
 }
 
@@ -1200,21 +1206,19 @@ pub fn step() -> bool {
         return end(index, Exit::BadFrame);
     }
     // Its own registers, never the last program's (ADR-0369).
-    let mut gs = 0;
     if let Some(proc) = t.slots[index].as_ref() {
         fpu_state::restore(&proc.fpu);
-        gs = proc.gs;
+        set_bases(Bases::NONE, proc.bases);
     }
-    set_gs(0, gs);
     RUNNING.store(true, Ordering::Release);
     // SAFETY: the frame passed the Ring 3 entry contract at launch or was
     // saved from this process's own CPL3 trap; every way back loads the
     // boot CR3 and resumes here through wolfos_app_resume.
     unsafe { wolfos_app_enter(&frame, &raw mut t.resume) };
     compiler_fence(Ordering::SeqCst);
-    set_gs(gs, 0);
     // The kernel is soft-float: the registers still hold the program's.
     if let Some(proc) = table().slots[index].as_mut() {
+        set_bases(proc.bases, Bases::NONE);
         fpu_state::save(&mut proc.fpu);
     }
     // A CPL3 trap leaves SS null and may clear DS/ES: load them again.
@@ -1733,7 +1737,7 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     proc.info.slices += 1;
     let (cr3, warm) = proc.tlb.enter(proc.root, cpu, pcid::enabled(), paging::live_maps());
     let tagged = cr3 != proc.root;
-    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, proc.gs) {
+    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, proc.bases) {
         count_entry(t, tagged, warm);
         t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
         t.ap_recalled[slot] = false;
@@ -2039,7 +2043,7 @@ fn reclaim_ended(index: usize) {
     // Retired: no CPU can load the root, so the heap's pages and table go
     // back now, while the page directory they hang from is still owned.
     let frames = &mut HeapFrames { hhdm: t.hhdm };
-    proc.info.heap_freed = proc.heap.release(frames);
+    proc.info.heap_freed = proc.heap.release(frames) + proc.low.release(frames);
     // Its window no longer holds any shared page: its attachments and
     // grants go, and so does any region no one can reach now.
     proc.info.shared_freed = t.regions.ended(frames, proc.info.pid);
@@ -2215,7 +2219,7 @@ fn with_memory<R>(proc: &Proc, hhdm: u64, f: impl FnOnce(&mut dyn app_files::Use
     if leased.len() != proc.info.leased || leased.len() > FRAMES || leased[0] != proc.root || hhdm == 0 {
         return None;
     }
-    Some(f(&mut UserPages { root: proc.root, frames: leased, tables: proc.tables, hhdm, heap: &proc.heap, heap_frame: Cell::new(0) }))
+    Some(f(&mut UserPages { root: proc.root, frames: leased, tables: proc.tables, hhdm, heap: &proc.heap, low: &proc.low, heap_frame: Cell::new(0) }))
 }
 
 struct UserPages<'h> {
@@ -2226,6 +2230,7 @@ struct UserPages<'h> {
     hhdm: u64,
     /// The heap's tables and pages are the process's own too.
     heap: &'h user_heap::Heap,
+    low: &'h user_heap::Low,
     /// The frame recorded for the last entry read, if it was a heap
     /// table's: the only heap frame a copy may touch next. Otherwise 0.
     heap_frame: Cell<u64>,
@@ -2270,7 +2275,7 @@ impl shared_memory::Spaces for Spaces<'_> {
 /// What every live process holds: its lease and its window.
 fn recount(slots: &mut [Option<Proc>; MAX]) {
     for p in slots.iter_mut().flatten().filter(|p| !matches!(p.info.state, State::Ended(_))) {
-        p.info.frames = p.info.leased + p.heap.held();
+        p.info.frames = p.info.leased + p.heap.held() + p.low.held();
     }
 }
 
@@ -2369,6 +2374,10 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
         }
         let frames = &mut HeapFrames { hhdm };
         let [a, b, c] = args;
+        // Both windows' pages count against one limit.
+        proc.low.heap().count_beside(proc.heap.mapped());
+        proc.heap.count_beside(proc.low.heap().mapped());
+        let is_low = proc.loader && a != 0 && user_heap::Low::holds(a);
         let result = match number {
             // The kernel keeps some memory for itself: a program that maps
             // all it can doesn't stop the next one from starting.
@@ -2378,11 +2387,14 @@ fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
                 Err(user_heap::Fail::NoMemory)
             }
             user_heap::SYS_MEM_MAP if c == 0 => proc.heap.map(frames, a, b),
+            user_heap::SYS_MEM_MAP if proc.loader => proc.low.map_at(frames, c, a, b),
+            user_heap::SYS_MEM_UNMAP if c == 0 && is_low => proc.low.heap().unmap(frames, a, b).map(|()| 0),
+            user_heap::SYS_MEM_PROTECT if is_low => proc.low.heap().protect(frames, a, b, c, true).map(|()| 0),
             user_heap::SYS_MEM_UNMAP if c == 0 => proc.heap.unmap(frames, a, b).map(|()| 0),
             user_heap::SYS_MEM_PROTECT => proc.heap.protect(frames, a, b, c, proc.loader).map(|()| 0),
             _ => Err(user_heap::Fail::Invalid),
         };
-        proc.info.frames = proc.info.leased + proc.heap.held();
+        proc.info.frames = proc.info.leased + proc.heap.held() + proc.low.held();
         match result {
             Ok(value) => value,
             Err(user_heap::Fail::Invalid) => app_files::EINVAL,
@@ -2397,8 +2409,8 @@ impl UserPages<'_> {
         if physical & 7 != 0 {
             return None;
         }
-        let record = self.heap.record_of(physical);
-        if record.is_none() && !self.frames[..self.tables].contains(&frame) {
+        let record = self.heap.record_of(physical).or_else(|| self.low.record_of(physical));
+        if record.is_none() && !self.frames[..self.tables].contains(&frame) && !self.low.is_table(frame) {
             return None;
         }
         self.heap_frame.set(record.map_or(0, |(record, index)| page::<[u64; ENTRIES]>(self.hhdm, record)[index]));
@@ -2555,15 +2567,35 @@ fn go_on(frame: &mut UserSyscallFrame, state: &program_trap::State) {
     (frame.hardware.rip, frame.hardware.rflags, frame.hardware.rsp) = (state.rip, state.rflags, state.rsp);
 }
 
-/// This CPU's GS base goes from one program's to the next; the kernel uses
-/// none, and leaves 0 behind.
-pub fn set_gs(from: u64, to: u64) {
+/// Where a program's FS and GS begin, 0 for nowhere: Linux' programs have what
+/// belongs to a thread at the one, Windows' at the other.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Bases {
+    pub fs: u64,
+    pub gs: u64,
+}
+
+impl Bases {
+    pub const NONE: Self = Self { fs: 0, gs: 0 };
+}
+
+/// This CPU's bases go from one program's to the next; the kernel uses none,
+/// and leaves 0 behind.
+pub fn set_bases(from: Bases, to: Bases) {
+    const FS_BASE: u32 = 0xc000_0100;
     const GS_BASE: u32 = 0xc000_0101;
-    if from != to {
-        // SAFETY: every x86-64 CPU has the register, and `to` is 0 or an
-        // address of the lower half, so the write can't fault.
-        unsafe { core::arch::asm!("wrmsr", in("ecx") GS_BASE, in("eax") to as u32, in("edx") (to >> 32) as u32, options(nostack, preserves_flags)) };
+    for (register, from, to) in [(FS_BASE, from.fs, to.fs), (GS_BASE, from.gs, to.gs)] {
+        if from != to {
+            // SAFETY: every x86-64 CPU has the registers, and `to` is 0 or an
+            // address of the lower half, so the write can't fault.
+            unsafe { core::arch::asm!("wrmsr", in("ecx") register, in("eax") to as u32, in("edx") (to >> 32) as u32, options(nostack, preserves_flags)) };
+        }
     }
+}
+
+/// An address a program's FS or GS may begin at.
+fn base_fits(at: u64) -> bool {
+    at == 0 || (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&at)
 }
 
 /// End the running slice: boot CR3 first, then back to step().
@@ -2605,7 +2637,10 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
     // SAFETY: the entry passes its own kernel-stack frame.
     let frame = unsafe { &mut *raw };
     let Some(proc) = running(frame) else { leave(Leave::Exit(Exit::BadFrame)) };
-    match serve_syscall(proc, frame) {
+    let before = proc.bases;
+    let done = serve_syscall(proc, frame);
+    set_bases(before, proc.bases);
+    match done {
         None => raw,
         Some(why) => leave(why),
     }
@@ -2682,18 +2717,25 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             return None;
         }
         program_trap::SYS_TRAPS => {
-            // The GS base takes effect with its next slice.
             let gs = registers.rdx;
-            let gs_fits = gs == 0 || (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&gs);
-            let Some(traps) = Traps::ask(arg0, arg1).filter(|_| gs_fits) else {
+            let Some(traps) = Traps::ask(arg0, arg1).filter(|_| base_fits(gs)) else {
                 registers.rax = user_syscall_abi::EINVAL;
                 return None;
             };
             proc.traps.replace(traps);
-            proc.gs = gs;
+            proc.bases.gs = gs;
             registers.rax = 0;
             proc.frame = *frame;
             return Some(Leave::Yield);
+        }
+        program_trap::SYS_FS_BASE => {
+            registers.rax = if !base_fits(arg0) || arg1 != 0 || registers.rdx != 0 {
+                user_syscall_abi::EINVAL
+            } else {
+                proc.bases.fs = arg0;
+                0
+            };
+            return None;
         }
         program_trap::SYS_TRAP_RETURN => {
             let mut bytes = [0; program_trap::STATE * 8];

@@ -481,6 +481,8 @@ jobs:
         run: make desktop-fault-smoke
       - name: Windows programs on the desktop, on one processor and on two; Ninja builds a program with YASM that runs too
         run: make desktop-windows-smoke
+      - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
+        run: make desktop-linux-smoke
       - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
         run: make desktop-camera-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten

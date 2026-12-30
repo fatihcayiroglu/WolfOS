@@ -910,6 +910,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-linux"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-linuxabi",
+]
+
+[[package]]
+name = "wolfos-linuxabi"
+version = "0.1.0"
+
+[[package]]
 name = "wolfos-model"
 version = "0.1.0"
 
