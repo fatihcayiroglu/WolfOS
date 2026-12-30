@@ -15,7 +15,7 @@ use crate::Word;
 use crate::files::{self, error::*};
 use crate::global::Global;
 use crate::object::{self, Kind, Object};
-use crate::{either, io, load, message, thread, window};
+use crate::{console, either, io, load, message, thread, window};
 use wolfos::sys;
 
 /// Bytes on their way from one program to another, in memory both have.
@@ -97,7 +97,7 @@ const REGION_PAGES: u64 = (MOST * PART / 4096) as u64;
 const RINGS: [(usize, u32); 3] = [(14 * 1024, 2 * 1024), (8 * 1024, 4 * 1024), (12 * 1024, 2 * 1024)];
 const TOLD: usize = 8 * 1024;
 const MAGIC: u32 = 0x4e49_5731;
-const WORDS: usize = 8;
+const WORDS: usize = 9;
 
 /// A standard handle of a program that is started.
 const NOTHING: u32 = 0;
@@ -232,11 +232,16 @@ pub fn begin(command: String) {
     ] {
         set_variable(name, Some(value));
     }
-    let input = object::add(Object::new(Kind::Null), true);
+    console::begin();
+    let input = object::add(Object::new(console::keys()), true);
     let output = object::add(Object::new(Kind::Console), true);
     let errors = object::add(Object::new(Kind::Console), true);
     let mut family = FAMILY.get();
     (family.standard, family.command) = ([input, output, errors], command);
+}
+
+pub fn has_children() -> bool {
+    !FAMILY.get().children.is_empty()
 }
 
 /// The program another one starts, from its part of `region`: what to run.
@@ -271,10 +276,15 @@ pub fn begin_child(region: u64, part: usize) -> Option<String> {
         }
     }
     let _ = files::set_current(&folder);
+    console::begin();
+    if words[8] != 0 {
+        console::set_handler(0, 1);
+    }
     let rings = rings(part);
     let mut standard = [0; 3];
     for n in 0..3 {
         let kind = match words[1 + n] {
+            TERMINAL if n == 0 => console::keys(),
             TERMINAL => Kind::Console,
             RING => {
                 FAMILY.get().rings.push(rings[n]);
@@ -295,6 +305,8 @@ pub fn begin_child(region: u64, part: usize) -> Option<String> {
 
 /// What a program is started with.
 pub struct Start<'a> {
+    /// Ctrl-C is nothing to it.
+    pub deaf: bool,
     pub program: Option<&'a str>,
     pub command: &'a str,
     pub folder: Option<&'a str>,
@@ -371,7 +383,7 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
         let Some(object) = &start.standard[n] else { continue };
         kinds[n] = match &object.kind {
             Kind::Null => NOTHING,
-            Kind::Console => TERMINAL,
+            Kind::Console | Kind::Keys => TERMINAL,
             _ if n == 2 && start.standard[1].as_ref().is_some_and(|output| Rc::ptr_eq(output, object)) => SAME,
             _ => {
                 streams.push(Stream { ring: rings[n], object: object.clone(), into: n == 0 });
@@ -388,9 +400,10 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
             to = to.add(text.len());
         }
         let lengths = texts.map(|text| text.len() as u32);
-        at.cast::<[u32; WORDS]>().write_volatile([MAGIC, kinds[0], kinds[1], kinds[2], lengths[0], lengths[1], lengths[2], lengths[3]]);
+        at.cast::<[u32; WORDS]>().write_volatile([MAGIC, kinds[0], kinds[1], kinds[2], lengths[0], lengths[1], lengths[2], lengths[3], start.deaf.into()]);
     }
     let words = [alloc::format!("{region}"), alloc::format!("{part}")];
+    console::lend();
     let until = wolfos::ticks() + 3000;
     let started = thread::wait(until, || match wolfos::Child::start(runner, &["--child", &words[0], &words[1]]) {
         // No room for a process now: another program may end.

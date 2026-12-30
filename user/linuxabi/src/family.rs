@@ -12,6 +12,8 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+use crate::tty;
+
 /// Processes a family has room for: as many as WolfOS.
 pub const MEMBERS: usize = 8;
 pub const PIPES: usize = 14;
@@ -42,7 +44,8 @@ const PIPE_AT: usize = MEMBER + MEMBERS * 16;
 const PLACE: usize = PIPE_AT + PIPES * 8;
 const CHANGE: usize = PLACE + PLACES * 4;
 const LOG_AT: usize = CHANGE + CHANGES * 4;
-const _: () = assert!(LOG_AT + LOG * 4 <= WORDS && PAGES == 64);
+const TERMINAL: usize = LOG_AT + LOG * 4;
+const _: () = assert!(TERMINAL + tty::SHARED <= WORDS && PAGES == 64);
 
 // A member's words.
 const STATE: usize = 0;
@@ -289,6 +292,13 @@ impl<'a> Board<'a> {
         (0..MEMBERS).filter(|&at| at != self.me).map(|at| self.member_at(at)).filter_map(|w| {
             (self.get(w + SLEEPS) != 0 && self.words[w + SLEEPS].swap(0, Acquire) != 0).then(|| self.wide(w + PORT)).filter(|&port| port != 0)
         })
+    }
+
+    /// What it knows of its terminal.
+    pub fn terminal(&self) -> tty::Shared<'a> {
+        // `new` has seen that there are so many.
+        let words: &'a [AtomicU32] = self.words;
+        tty::Shared::new(words[TERMINAL..].first_chunk().expect("WORDS has room for it"))
     }
 
     // Pipes.

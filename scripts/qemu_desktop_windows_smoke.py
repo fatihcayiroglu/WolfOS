@@ -28,16 +28,19 @@ import tempfile
 import time
 
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
+import terminal_keys
 from wolffs_image import Volume
 
 ROOT = Path(__file__).resolve().parent.parent
-PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "play.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
+PROGRAMS = ["check.exe", "part.dll", "more.dll", "throw.exe", "solid.exe", "typed.exe", "play.exe", "SDL2.dll", "ninja.exe", "yasm.exe", "gui.exe", "notepad2.exe", "7za.exe"]
 # What is run, how it ends, and how those end that it starts.
 RUNS = [
     ("win check", 0, [42]),
     ("win throw", 0, []),
     ("win solid", 0, []),
     ("win play", 0, []),
+    # Each part has a child, and one waits for Ctrl-C, which ends it.
+    ("win typed", terminal_keys.END, [*[0] * 8, 0xC000013A - 2**32, 0, 0, 0]),
     ("win yasm --version", 0, []),
     ("win ninja", 0, [0, 0, 0, 0]),
     ("win hello", 36, []),
@@ -313,7 +316,9 @@ def run(iso: Path, programs: Path, cpus: int, short: bool) -> str:
                 desktop.deadline = time.monotonic() + 60
                 begun = len(desktop.output)
                 name = "win32" if words.startswith("win32 ") else "win"
-                if use := ACTIONS.get(words.replace("win32 ", "win ", 1)):
+                if words.endswith(" typed"):
+                    terminal_keys.type_in(desktop, f"run {words}", name, terminal_keys.WINDOWS)
+                elif use := ACTIONS.get(words.replace("win32 ", "win ", 1)):
                     desktop.deadline += 60
                     desktop.enter(f"run {words}", f"WOLFOS_APP_WINDOW pid={pid} ")
                     said = use(person) or said

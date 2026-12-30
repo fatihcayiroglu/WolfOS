@@ -29,6 +29,8 @@ pub enum Kind {
     Folder(String),
     /// The terminal the program was started in, to write to.
     Console,
+    /// The same, to read what is typed there.
+    Keys,
     /// Nothing to read, and what is written is gone.
     Null,
     /// The end of a pipe to the program that started this one.
@@ -313,6 +315,7 @@ impl Object {
                 }
                 ready
             }
+            Kind::Keys => crate::console::is_ready(),
             Kind::Watch(watch) => watch.look(),
             Kind::Thread(id) => thread::ended(*id),
             Kind::Process(child) => child.exit.get().is_some(),

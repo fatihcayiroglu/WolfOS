@@ -8,7 +8,7 @@ use crate::files::{self, How, Info, error::*};
 use crate::object::{self, End, INVALID, Kind, Object, Overlapped, PENDING, Packet, Waiting, Way};
 use crate::text::{maybe_narrow, maybe_wide, narrow, wide};
 use crate::thread::{self, set_error};
-use crate::{sync, time};
+use crate::{console, sync, time};
 
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
@@ -41,8 +41,9 @@ pub fn create(path: &str, access: u32, attributes: *const u32, how: u32, flags: 
         "conout$" | "con" if access & (WRITE | WRITE_DATA) != 0 => {
             return Ok((object::add(Object::new(Kind::Console), inherit), false));
         }
-        // The terminal gives a program nothing to read.
-        "conin$" | "con" => return Err(ACCESS_DENIED),
+        // Nobody types for this one.
+        "conin$" | "con" if !console::is_there() => return Err(ACCESS_DENIED),
+        "conin$" | "con" => return Ok((object::add(Object::new(Kind::Keys), inherit), false)),
         _ => {}
     }
     let full = files::full(path);
@@ -132,6 +133,7 @@ pub fn read_now(object: &Object, to: &mut [u8]) -> Option<Result<usize, u32>> {
             at.set(at.get() + count as u64);
             count
         }
+        Kind::Keys => console::read_now(to)?,
         Kind::Null => 0,
         Kind::Outside(ring) => match ring.take(to) {
             0 if ring.over() => return Some(Err(BROKEN_PIPE)),
@@ -169,9 +171,7 @@ pub fn write_now(object: &Object, from: &[u8]) -> Result<usize, u32> {
             Ok(from.len())
         }
         Kind::Console => {
-            for &byte in from.iter().filter(|&&byte| byte != b'\r') {
-                wolfos::call(wolfos::sys::PUTC, byte.into(), 0, 0);
-            }
+            console::say(from);
             Ok(from.len())
         }
         Kind::Null => Ok(from.len()),
@@ -231,7 +231,8 @@ pub extern "win64" fn read(handle: Word, to: *mut u8, most: u32, count: *mut u32
         way.serve();
         return answer(Err(IO_PENDING));
     }
-    let done = match read_now(&object, room) {
+    let keys = matches!(object.kind, Kind::Keys);
+    let done = match if keys { Some(Ok(console::read(room))) } else { read_now(&object, room) } {
         Some(done) => done,
         None => thread::wait(thread::FOREVER, || read_now(&object, room)).unwrap_or(Err(BROKEN_PIPE)),
     };
@@ -396,7 +397,7 @@ pub extern "win64" fn size(handle: Word, high: *mut u32) -> u32 {
 pub extern "win64" fn kind(handle: Word) -> u32 {
     match object::get(handle).as_deref().map(|o| &o.kind) {
         Some(Kind::File { .. } | Kind::Folder(_)) => 1,
-        Some(Kind::Console | Kind::Null) => 2,
+        Some(Kind::Console | Kind::Keys | Kind::Null) => 2,
         Some(Kind::Pipe(_) | Kind::Outside(_)) => 3,
         Some(_) => {
             set_error(0);

@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{cxx, cxxlib, file, folder, load, lookup, math, memory, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, thread, time, unwind};
+use crate::{cxx, cxxlib, file, folder, load, lookup, math, memory, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, terminal, thread, time, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -68,6 +68,9 @@ names! {
         strcmp strcpy strcspn strdup strerror strerror_r strlcat strlcpy strlen strncasecmp strncat strncmp strncpy strndup strnlen strnstr
         strpbrk strrchr strsep strsignal strspn strstr strtod strtof strtok strtok_r strtol strtoul strxfrm tolower toupper]
     [system gethostname getloadavg getpagesize sync sysconf sysctl sysctlbyname uname]
+    [terminal
+        cfgetispeed cfgetospeed cfmakeraw cfsetispeed cfsetospeed cfsetspeed tcdrain tcflush tcgetattr tcgetpgrp tcgetsid tcsetattr tcsetpgrp
+        ttyname ttyname_r]
     [thread
         _tlv_atexit _tlv_bootstrap dispatch_once_f dispatch_release dispatch_retain dispatch_semaphore_create dispatch_semaphore_signal
         dispatch_semaphore_wait dispatch_time os_unfair_lock_lock os_unfair_lock_trylock os_unfair_lock_unlock pthread_attr_destroy

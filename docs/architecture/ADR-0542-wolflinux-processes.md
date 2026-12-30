@@ -54,5 +54,5 @@ started from a file, with words.
 - A pipe between processes holds 16 KiB, not 64, and there are 14.
 - If the kernel ends a process, its changes to files that were not saved are
   lost, and its parent sees that it was killed.
-- No job control: nothing is stopped or continued, and a program gets no input
-  from the terminal.
+- No job control: nothing is stopped or continued. Input from the terminal came
+  with ADR-0551.

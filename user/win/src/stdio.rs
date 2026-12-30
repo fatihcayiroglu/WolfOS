@@ -186,6 +186,9 @@ pub extern "efiapi" fn close(n: i32) -> i32 {
 /// Read once, and wait for the first byte: 0 at the end.
 fn read_bytes(n: i32, to: &mut [u8]) -> Result<usize, u32> {
     let object = object::get(number(n)?.handle).ok_or(INVALID_HANDLE)?;
+    if matches!(object.kind, object::Kind::Keys) {
+        return Ok(crate::console::read(to));
+    }
     match thread::wait(thread::FOREVER, || io::read_now(&object, to)) {
         Some(Err(BROKEN_PIPE)) | None => Ok(0),
         Some(done) => done,
@@ -1161,7 +1164,7 @@ fn spawn(mode: u32, program: &str, words: &[String]) -> Result<i64, u32> {
     flush_all();
     let standard = core::array::from_fn(|n| object::get(process::standard(n)));
     let program = process::find(&format!("\"{program}\"")).ok_or(FILE_NOT_FOUND)?;
-    let start = process::Start { program: Some(&program), command: &command, folder: None, environment: None, standard };
+    let start = process::Start { deaf: false, program: Some(&program), command: &command, folder: None, environment: None, standard };
     let child = process::start(start)?;
     match mode {
         0 | 2 => {

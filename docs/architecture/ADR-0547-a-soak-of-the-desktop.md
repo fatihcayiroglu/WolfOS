@@ -14,8 +14,9 @@ window or the volume loses a little of each time was seen by no test.
   windows opened and closed. The order comes from a number that is printed and can be
   given again.
 - `mem` tells the serial line how many frames and how much of the volume are free. After
-  each round both have to be what they were after the second. The first two may keep
-  what is made only once.
+  each round the frames have to be what they were after the second, as the first two
+  may keep what is made only once, and the disk what it was after the first: what the
+  programs wrote is removed file by file.
 - The last rounds may not take three times as long as the first ones. At the end the
   volume is read by the kernel's code on the host.
 - P0 does this for two minutes. By hand it can go on for hours.
@@ -27,8 +28,8 @@ window or the volume loses a little of each time was seen by no test.
 
 - Host tests for what counts as lost and as slow.
 - `make desktop-soak-smoke` on QEMU q35 with two processors.
-- For 20 minutes: 113 rounds with 1243 programs. After the second and after the
-  last there were 95089 free frames and 65466 KiB free on the disk.
+- For 20 minutes: 117 rounds with 1287 programs. After the second and after the
+  last there were 94928 free frames and 65532 KiB free on the disk.
 
 ## Limits
 

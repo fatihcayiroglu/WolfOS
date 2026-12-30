@@ -58,6 +58,7 @@ pub fn found() -> Result<Board<'static>, u64> {
     wolfos::shm_grant(region, 0, Some(true))?;
     attach(region, 0)?;
     let board = board().ok_or(EAGAIN)?;
+    crate::terminal::is_shared(&board.terminal());
     board.enter(NOBODY, 0, 0);
     board.is(0, wolfos::pid() as u32);
     board.set_stage(Stage::Own);

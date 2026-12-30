@@ -31,6 +31,7 @@ use wolfos_model::{wolfgpu, wolfgpu_memory};
 use wolfos_model::display_viewport::{AUTO, Viewport};
 use wolfos_model::process_calls;
 use wolfos_model::camera_service;
+use wolfos_model::console_input;
 use wolfos_model::questions;
 use wolfos_model::power_policy;
 use wolfos_model::{font_service, random_service};
@@ -1240,6 +1241,65 @@ mod sounding {
 #[cfg(protected_desktop)]
 pub(crate) use sounding::keep as keep_sounding;
 
+/// Whether `pid` runs in WolfTerminal: the program it waits for, or one that
+/// started.
+fn in_terminal(desk: &Desk<'_>, pid: u64) -> bool {
+    // SAFETY: boot CPU only; nothing changes them meanwhile.
+    let children = unsafe { &*(&raw const CHILDREN) };
+    desk.foreground().is_some_and(|root| children.descends(pid, root))
+}
+
+fn show_output(desk: &mut Desk<'_>, pid: u64, bytes: &[u8], dropped: bool) -> Result<(), desk::DeskError> {
+    if in_terminal(desk, pid) {
+        desk.console_output(bytes)?;
+        return if dropped { desk.process_output(b"", true) } else { Ok(()) };
+    }
+    desk.process_output(bytes, dropped)
+}
+
+/// Serve a call for WolfTerminal's keys or its screen (ADR-0551); true once
+/// answered.
+#[inline(never)]
+fn console_call(desk: &mut Desk<'_>, request: &user_app::Request, now: u64) -> bool {
+    let (pid, args) = (request.pid, request.args);
+    let mut answer = console_input::Answer::Now(console_input::EFAULT);
+    if request.number == console_input::SYS_TERM_WRITE {
+        let mut bytes = [0u8; console_input::MOST];
+        let value = match args {
+            [at, length, 0] if length <= bytes.len() as u64 => {
+                let bytes = &mut bytes[..length as usize];
+                // Nothing to show only asks where the cursor is.
+                if length == 0 || user_app::user_memory(pid, |memory| u64::from(memory.read(at, bytes))) == 1 {
+                    let mut done = Ok(());
+                    user_app::drain_output(pid, |before, dropped| done = show_output(desk, pid, before, dropped));
+                    if let Err(error) = done.and_then(|()| bytes.chunks(256).try_for_each(|part| show_output(desk, pid, part, false))) {
+                        serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=terminal reason={error}\n"));
+                    }
+                    if in_terminal(desk, pid) {
+                        let (row, column) = desk.terminal().cursor();
+                        column as u64 | (row as u64) << 16
+                    } else {
+                        0
+                    }
+                } else {
+                    console_input::EFAULT
+                }
+            }
+            _ => console_input::EINVAL,
+        };
+        answer = console_input::Answer::Now(value);
+    } else {
+        let may = in_terminal(desk, pid);
+        user_app::user_memory(pid, |memory| {
+            answer = desk.console_call(may, request.number, args, (request.since, now), memory);
+            0
+        });
+    }
+    let console_input::Answer::Now(value) = answer else { return false };
+    let _ = user_app::answer(pid, value);
+    true
+}
+
 /// Show what processes wrote and how ended ones ended, and log the ends.
 /// True if anything changed on the desk.
 #[inline(never)]
@@ -1331,6 +1391,10 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let _ = user_app::answer(request.pid, value as u64);
             continue;
         }
+        if console_input::is_term_call(request.number) {
+            changed |= console_call(desk, &request, now) && request.number == console_input::SYS_TERM_WRITE;
+            continue;
+        }
         if request.number == random_service::SYS_RANDOM {
             let value = user_app::user_memory(request.pid, |memory| random_service::call(request.args, random, memory));
             let _ = user_app::answer(request.pid, value);
@@ -1400,7 +1464,7 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
     user_app::drain(|event| {
         changed = true;
         let result = match event {
-            user_app::Drained::Output(bytes, dropped) => desk.process_output(bytes, dropped),
+            user_app::Drained::Output(pid, bytes, dropped) => show_output(desk, pid, bytes, dropped),
             user_app::Drained::Ended(p) => {
                 // SAFETY: the boot CPU alone serves calls; what the process left
                 // open is closed before its exit is reported.
@@ -1494,6 +1558,7 @@ static mut PROGRAM_WINDOWS: app_windows::AppWindows = app_windows::AppWindows::n
 static mut INPUT_METHOD: desk::Input = desk::Input::new();
 static mut INPUT_READER: Reader = Reader::new();
 static mut HELPER: desk::Helper = desk::Helper::new();
+static mut CONSOLE: console_input::Console = console_input::Console::new();
 static mut SPEAKER: RefCell<Speaker> = RefCell::new(Speaker::new());
 
 /// The windows with grids, built and opened in place: WolfTerminal's
@@ -2960,6 +3025,8 @@ fn session(
         // SAFETY: as for the windows above.
         helper: unsafe { anew(&raw mut HELPER, const { &desk::Helper::new() }) },
         speaker,
+        // SAFETY: as for the windows above.
+        console: unsafe { anew(&raw mut CONSOLE, const { &console_input::Console::new() }) },
         words,
     };
     let mut kernel = KernelProcs { services: services };

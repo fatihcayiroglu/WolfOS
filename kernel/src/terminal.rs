@@ -21,7 +21,8 @@
 //! - ESC: `7`/`8` save/restore cursor, `D` index, `M` reverse index,
 //!   `E` next line, `c` full reset, `[` CSI. Anything else is dropped.
 //! - CSI: `A B C D E F G H f d J K S T L M P @ X m r s u`, `?1h/l`
-//!   (application cursor keys) and `?25h/l`.
+//!   (application cursor keys), `?25h/l`, and `6n`, which
+//!   `take_asked` tells (ADR-0551).
 //!   Up to `MAX_PARAMS` parameters, each clamped to `PARAM_MAX`;
 //!   sequences with intermediates or unknown finals are consumed and
 //!   ignored.
@@ -302,6 +303,8 @@ pub struct Terminal<const COLS: usize, const ROWS: usize, const NAMES: usize = C
     cursor_visible: bool,
     /// DECCKM: cursor keys send `ESC O` instead of `ESC [`.
     application_cursor: bool,
+    /// The cursor's place was asked for.
+    asked: bool,
     state: State,
     params: [u16; MAX_PARAMS],
     count: usize,
@@ -369,6 +372,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             bottom: ROWS - 1,
             cursor_visible: true,
             application_cursor: false,
+            asked: false,
             state: State::Ground,
             params: [0; MAX_PARAMS],
             count: 0,
@@ -403,7 +407,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         // Taken apart, so that a field added later can't be forgotten here.
         let Terminal::<2, 2> {
             cells: _, cols: _, rows: _, top: _, bottom: _, dirty: _, clusters: _, named: _, past: _, back: _,
-            cursor, saved, cursor_visible, application_cursor, state, params, count, private,
+            cursor, saved, cursor_visible, application_cursor, asked, state, params, count, private,
             utf8_left, utf8_value, utf8_len,
         } = Terminal::<2, 2>::new();
         let p = slot.as_mut_ptr();
@@ -424,6 +428,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             (&raw mut (*p).saved).write(saved);
             (&raw mut (*p).cursor_visible).write(cursor_visible);
             (&raw mut (*p).application_cursor).write(application_cursor);
+            (&raw mut (*p).asked).write(asked);
             (&raw mut (*p).state).write(state);
             (&raw mut (*p).params).write(params);
             (&raw mut (*p).count).write(count);
@@ -458,6 +463,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         (self.top, self.bottom) = (0, rows - 1);
         self.cursor_visible = true;
         self.application_cursor = false;
+        self.asked = false;
         self.state = State::Ground;
         self.params = [0; MAX_PARAMS];
         self.count = 0;
@@ -466,6 +472,37 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
         self.utf8_value = 0;
         self.utf8_len = 0;
         self.dirty = Self::all_rows(rows);
+    }
+
+    /// A program that may have changed how the terminal writes is gone: as at
+    /// the start, but for what is shown, and the cursor at a line's beginning.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn calm(&mut self) {
+        self.state = State::Ground;
+        self.utf8_left = 0;
+        (self.cursor.pen, self.saved.pen) = (BLANK, BLANK);
+        (self.top, self.bottom) = (0, self.rows - 1);
+        (self.application_cursor, self.asked) = (false, false);
+        if !self.cursor_visible {
+            self.cursor_visible = true;
+            self.touch(self.cursor.row);
+        }
+        if self.cursor.col != 0 {
+            self.cursor.col = 0;
+            self.line_feed();
+        }
+    }
+
+    /// Whether a program asked where the cursor is (`CSI 6 n`), told once.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn take_asked(&mut self) -> bool {
+        core::mem::take(&mut self.asked)
+    }
+
+    /// Whether the next letter goes to the next line.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn wraps_next(&self) -> bool {
+        self.cursor.pending_wrap
     }
 
     /// Columns and rows in use.
@@ -1065,6 +1102,11 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             }
             return;
         }
+        if last == b'n' {
+            // It moves nothing, not even a letter that waits for its line.
+            self.asked |= self.raw(0) == 6;
+            return;
+        }
         let n = self.param(0, 1);
         let (row, col) = (self.cursor.row, self.cursor.col);
         self.cursor.pending_wrap = false;
@@ -1248,6 +1290,19 @@ mod tests {
         term.reset();
         assert!(!term.look_back(5) && term.back() == (0, 0));
         assert!(term.past.as_ref().unwrap().cells.iter().all(|&cell| cell == BLANK));
+    }
+
+    #[test]
+    fn a_program_that_ended_leaves_no_colours_and_no_region() {
+        let mut term: Terminal<8, 4> = Terminal::new();
+        term.feed(b"a\x1b[31;44;1m\x1b[2;3r\x1b[?25l\x1b[?1h\x1b7\x1b[4;3Hxy\x1b[6n\x1b[1");
+        assert_eq!((term.cursor(), term.take_asked(), term.take_asked()), ((3, 4), true, false));
+        term.calm();
+        assert!(term.cursor_visible() && !term.application_cursor() && !term.take_asked());
+        term.feed(b"m\x1b8n");
+        // The unfinished sequence is gone, and a new line was begun.
+        assert_eq!(shown(&term), ["n", "", "  xy", "m"]);
+        assert_eq!((term.cell(0, 0).fg(), term.cell(0, 0).bg(), term.cell(3, 0).attrs()), (DEFAULT_FG, DEFAULT_BG, 0));
     }
 
     #[test]

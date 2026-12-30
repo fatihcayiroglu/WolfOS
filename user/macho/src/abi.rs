@@ -205,6 +205,63 @@ pub fn open_from_linux(linux: u32) -> u32 {
     OPEN.iter().filter(|f| linux & f.1 == f.1).fold(linux & 3, |all, f| all | f.0)
 }
 
+/// `struct termios`: what a terminal does with what is typed and written, and
+/// Linux', which has fewer keys in another order.
+pub const TERMIOS: usize = 72;
+pub const TERMIOS_LINUX: usize = 36;
+/// Of input, output and lines. Those of the hardware are Linux' moved by four.
+const TYPED: [(u32, u32); 14] = [
+    (1, 1), (2, 2), (4, 4), (8, 8), (0x10, 0x10), (0x20, 0x20), (0x40, 0x40), (0x80, 0x80), (0x100, 0x100),
+    (0x200, 0x400), (0x400, 0x1000), (0x800, 0x800), (0x2000, 0x2000), (0x4000, 0x4000),
+];
+const WRITTEN: [(u32, u32); 6] = [(1, 1), (2, 4), (4, 0x1800), (0x10, 8), (0x20, 0x10), (0x40, 0x20)];
+const LINES: [(u32, u32); 13] = [
+    (1, 0x800), (2, 0x10), (4, 0x20), (8, 8), (0x10, 0x40), (0x20, 0x400), (0x40, 0x200), (0x80, 1), (0x100, 2), (0x400, 0x8000),
+    (0x40_0000, 0x100), (0x2000_0000, 0x4000), (0x8000_0000, 0x80),
+];
+/// Where Linux has each of Darwin's keys.
+const KEYS: [usize; 18] = [4, 11, 16, 2, 14, 3, 12, 18, 0, 1, 10, 17, 8, 9, 15, 13, 6, 5];
+/// How many bytes, and how long: numbers, no keys.
+const NUMBERS: [usize; 2] = [16, 17];
+const HARDWARE: u32 = 0xff00;
+/// 38400, which nobody measures.
+const SPEED: u32 = 0o17;
+
+pub fn termios_to_linux(darwin: &[u8; TERMIOS]) -> [u8; TERMIOS_LINUX] {
+    let flags = |n: usize, table: &[(u32, u32)]| {
+        let is = u32::from_le_bytes([darwin[n * 8], darwin[n * 8 + 1], darwin[n * 8 + 2], darwin[n * 8 + 3]]);
+        table.iter().filter(|f| is & f.0 != 0).fold(0, |all, f| all | f.1)
+    };
+    let hardware = u32::from_le_bytes([darwin[16], darwin[17], darwin[18], darwin[19]]);
+    let mut linux = [0; TERMIOS_LINUX];
+    for (n, word) in [flags(0, &TYPED), flags(1, &WRITTEN), (hardware & HARDWARE) >> 4 | SPEED, flags(3, &LINES)].into_iter().enumerate() {
+        linux[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (own, &at) in KEYS.iter().enumerate() {
+        let key = darwin[32 + own];
+        // No key is 255 here and 0 there.
+        linux[17 + at] = if key == 0xff && !NUMBERS.contains(&own) { 0 } else { key };
+    }
+    linux
+}
+
+pub fn termios(linux: &[u8; TERMIOS_LINUX]) -> [u8; TERMIOS] {
+    let word = |n: usize| u32::from_le_bytes([linux[n * 4], linux[n * 4 + 1], linux[n * 4 + 2], linux[n * 4 + 3]]);
+    let flags = |n: usize, table: &[(u32, u32)]| table.iter().filter(|f| word(n) & f.1 == f.1).fold(0, |all, f| all | f.0);
+    let mut darwin = [0; TERMIOS];
+    for (n, word) in [flags(0, &TYPED), flags(1, &WRITTEN), word(2) << 4 & HARDWARE, flags(3, &LINES)].into_iter().enumerate() {
+        darwin[n * 8..n * 8 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (own, &at) in KEYS.iter().enumerate() {
+        let key = linux[17 + at];
+        darwin[32 + own] = if key == 0 && !NUMBERS.contains(&own) { 0xff } else { key };
+    }
+    for at in [56, 64] {
+        darwin[at..at + 4].copy_from_slice(&38400u32.to_le_bytes());
+    }
+    darwin
+}
+
 /// `mmap`'s.
 pub fn map_to_linux(darwin: u32) -> Option<u32> {
     // Shared, private, fixed; without swap, for a just-in-time compiler: nothing
@@ -266,6 +323,26 @@ pub fn class(c: u8) -> u32 {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_terminal_is_set_as_on_the_other_system() {
+        // Linux' first settings and what macOS calls the same.
+        let mut linux = [0u8; TERMIOS_LINUX];
+        linux[..16].copy_from_slice(&[0, 0x45, 0, 0, 5, 0, 0, 0, 0xbf, 8, 0, 0, 0x3b, 0x8a, 0, 0]);
+        linux[17..36].copy_from_slice(&[3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0]);
+        let darwin = termios(&linux);
+        let word = |n: usize| u64::from_le_bytes(darwin[n * 8..n * 8 + 8].try_into().unwrap());
+        // ICRNL, IXON, IUTF8; OPOST, ONLCR; CS8, CREAD, CLOCAL; ECHOKE, ECHOE,
+        // ECHOK, ECHO, ECHOCTL, ISIG, ICANON, IEXTEN.
+        assert_eq!([word(0), word(1), word(2), word(3)], [0x4300, 3, 0x8b00, 0x5cf]);
+        assert_eq!(darwin[32..52], [4, 255, 255, 127, 23, 21, 18, 255, 3, 28, 26, 255, 17, 19, 22, 15, 1, 0, 0, 0]);
+        assert_eq!((word(7), word(8)), (38400, 38400));
+        assert_eq!(termios_to_linux(&darwin), linux);
+        let mut raw = darwin;
+        (raw[24], raw[25], raw[8], raw[48], raw[49]) = (0, 0, 0, 0, 5);
+        let raw = termios_to_linux(&raw);
+        assert_eq!((&raw[4..8], &raw[12..16], raw[17 + 6], raw[17 + 5]), (&[0; 4][..], &[0; 4][..], 0, 5));
+    }
 
     #[test]
     fn no_number_is_there_twice() {

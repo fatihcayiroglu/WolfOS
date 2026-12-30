@@ -118,6 +118,21 @@ impl<const SLOTS: usize> Children<SLOTS> {
         heard
     }
 
+    /// Whether `pid` is `root`, or was started by it, or by one of those. A
+    /// program whose parent ended belongs to nobody.
+    pub fn descends(&self, pid: u64, root: u64) -> bool {
+        let mut at = pid;
+        // No longer chain than there are children.
+        for _ in 0..=SLOTS {
+            if at == root {
+                return true;
+            }
+            let Some(child) = self.slots.iter().flatten().find(|c| c.pid == at && c.ended.is_none()) else { return false };
+            at = child.parent;
+        }
+        false
+    }
+
     /// Serve `pid`'s call, made at tick `since`; it is `now`.
     pub fn call(
         &mut self,
@@ -367,6 +382,20 @@ mod tests {
         assert_eq!(w.spawn(66, b"hello\0"), Err(-13), "a confined program starts none");
         assert_eq!(w.now(1, SYS_SPAWN, [0x5000, 6, 0], b"hello\0"), Err(-14));
         assert_eq!(w.kernel.started.len(), 1);
+    }
+
+    #[test]
+    fn who_was_started_by_whom_is_known_while_they_live() {
+        let mut w = world();
+        let child = w.spawn(1, b"spin\0").unwrap();
+        let below = w.spawn(child, b"spin\0").unwrap();
+        let other = w.spawn(9, b"spin\0").unwrap();
+        for (pid, root, is) in [(1, 1, true), (child, 1, true), (below, 1, true), (below, child, true), (other, 1, false), (1, child, false), (other, 9, true)] {
+            assert_eq!(w.children.descends(pid, root), is, "{pid} of {root}");
+        }
+        // The one in between ended: nobody answers for the last one.
+        w.children.ended(child, 0);
+        assert!(!w.children.descends(below, 1) && !w.children.descends(child, 1));
     }
 
     #[test]

@@ -78,6 +78,7 @@ def main() -> int:
     try:
         for name in ("check", "into", "crash", "net", "sh"):
             build(out, name, f"{name}.c", "10.15")
+        build(out, "typed", "../linux/typed.c", "10.15")
         build(out, "chained", "check.c", "11.0", "-fixup_chains")
         build(out, "throws", "throws.cc", "10.15")
         build(out, "threw", "throws.cc", "11.0", "-fixup_chains")

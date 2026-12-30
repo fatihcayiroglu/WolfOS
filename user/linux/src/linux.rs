@@ -13,6 +13,7 @@ use crate::{
     memory::{self, Machine},
     open::Table,
     process::{self, End, Lent},
+    terminal,
     thread::{Call, Thread, Wait},
     trap::{self, Trap, VECTORS},
 };
@@ -46,6 +47,8 @@ pub struct Linux {
     /// The tick `SIGALRM` is due at, and how many ticks after it again.
     pub alarm: Option<(u64, u64)>,
     pub mask: u32,
+    /// Whether it has a terminal, where Ctrl-C may be pressed.
+    pub hears: bool,
     /// The processes WolfOS started for this one and did not tell the end of.
     pub started: Vec<u64>,
     /// The children whose end the program had a signal for.
@@ -90,6 +93,7 @@ impl Linux {
             pending: Vec::new(),
             alarm: None,
             mask: 0o022,
+            hears: terminal::is_there(),
             started: Vec::new(),
             told: Vec::new(),
             lent: None,
@@ -230,7 +234,12 @@ impl Linux {
 
     /// The registers to go on with: some thread's that can.
     pub fn next(&mut self) -> State {
+        // Once a tick, and before each rest.
+        let mut listens = self.turn;
         loop {
+            if core::mem::replace(&mut listens, true) {
+                self.hear_terminal();
+            }
             self.hear();
             self.ring();
             let begin = self.threads.iter().position(|t| t.id == self.running).unwrap_or(0) + usize::from(core::mem::take(&mut self.turn));
@@ -254,7 +263,8 @@ impl Linux {
         for wait in self.threads.iter().filter_map(|t| t.wait) {
             until = until.min(if wait.outside { now + 1 } else { wait.until });
         }
-        let ticks = until.saturating_sub(now).clamp(1, 100);
+        // A Ctrl-C does not wake it.
+        let ticks = until.saturating_sub(now).clamp(1, if self.hears { 10 } else { 100 });
         let Some(board) = family::board() else { return wolfos::sleep(ticks) };
         // Others may look at what this one wrote while it waits.
         if files::are_changed() && !board.is_alone() {
@@ -283,7 +293,7 @@ impl Linux {
             wolfos::call(sys::FS_BASE, own, 0, 0);
         }
         self.loaded = (id, own);
-        let clocked = self.threads.len() > 1 || self.alarm.is_some() || !self.started.is_empty() || family::others().is_some();
+        let clocked = self.threads.len() > 1 || self.alarm.is_some() || !self.started.is_empty() || family::others().is_some() || self.hears;
         if clocked != self.clocked {
             self.clocked = clocked;
             trap::ask(clocked);

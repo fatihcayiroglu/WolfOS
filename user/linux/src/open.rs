@@ -12,6 +12,7 @@ use crate::{
     pipe::{Pipe, Reader, WHOLE, Writer},
     process::{Out, Way},
     socket::Socket,
+    terminal,
     thread::Wait,
 };
 use wolfos_linuxabi::{
@@ -104,6 +105,7 @@ impl Open {
             Kind::Writes(pipe) => pipe.shared().is_some(),
             Kind::Socket(socket) => socket.is_outside(),
             Kind::Timer(_) => true,
+            Kind::Device(Device::Terminal) => terminal::is_there(),
             Kind::Watch(watch) => watch.is_outside(),
             _ => false,
         }
@@ -115,6 +117,7 @@ impl Open {
             Kind::Count(..) => self.used[1].get(),
             Kind::Socket(socket) => socket.came(),
             Kind::Timer(timer) => timer.rung(),
+            Kind::Device(Device::Terminal) => terminal::came(self),
             _ => 0,
         }
     }
@@ -132,7 +135,7 @@ impl Open {
             Kind::Socket(socket) => socket.ready(),
             Kind::Timer(timer) => if timer.rung() != 0 { IN } else { 0 },
             Kind::Watch(watch) => if watch.is_ready() { IN } else { 0 },
-            // Nobody types into a program here: reading finds the end at once.
+            Kind::Device(Device::Terminal) => if terminal::is_ready() { IN | OUT } else { OUT },
             _ => IN | OUT,
         }
     }
@@ -163,6 +166,11 @@ const SOCKET: u64 = 8;
 impl Table {
     pub fn new() -> Self {
         let one = |flags| Some(Entry { open: Open::new(Kind::Device(Device::Terminal), "/dev/tty", flags), closes: false });
+        if terminal::is_there() {
+            // As in Linux: one, that can be read and written by any of the three.
+            let one = one(flag::RDWR);
+            return Self(vec![one.clone(), one.clone(), one]);
+        }
         Self(vec![one(0), one(flag::WRONLY), one(flag::WRONLY)])
     }
     pub fn get(&self, number: u64) -> Result<Rc<Open>, u64> {
@@ -330,35 +338,8 @@ impl Table {
     }
 }
 
-/// Text for the terminal.
-fn say(bytes: &[u8]) {
-    static COLUMN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    use core::sync::atomic::Ordering::Relaxed;
-    let put = |b: u8| {
-        wolfos::call(wolfos::sys::PUTC, b.into(), 0, 0);
-    };
-    for &b in bytes {
-        let column = COLUMN.load(Relaxed);
-        match b {
-            b'\n' => {
-                put(b);
-                COLUMN.store(0, Relaxed);
-            }
-            b'\t' => {
-                let next = (column + 8) & !7;
-                (column..next).for_each(|_| put(b' '));
-                COLUMN.store(next, Relaxed);
-            }
-            b'\r' => {}
-            0..b' ' | 0x7f => put(b'?'),
-            b => {
-                put(b);
-                COLUMN.store(column + usize::from(b & 0xc0 != 0x80), Relaxed);
-            }
-        }
-    }
-}
-
+/// How much is typed and read at once at the most.
+pub const MOST_AT_ONCE: usize = 1024;
 const HERE: i32 = -100;
 /// How much one call reads or writes.
 pub const PART: u64 = 1 << 20;
@@ -431,7 +412,8 @@ impl Linux {
         }
         open.use_(false);
         match &open.kind {
-            Kind::Device(Device::Terminal | Device::Null) => Ok(0),
+            Kind::Device(Device::Terminal) => self.read_terminal(open, to),
+            Kind::Device(Device::Null) => Ok(0),
             Kind::Device(Device::Zero | Device::Full) => {
                 to.fill(0);
                 Ok(to.len() as u64)
@@ -498,7 +480,7 @@ impl Linux {
         open.use_(true);
         match &open.kind {
             Kind::Device(Device::Terminal) => {
-                say(from);
+                terminal::say(from);
                 Ok(from.len() as u64)
             }
             Kind::Device(Device::Full) => Err(ENOSPC.into()),
@@ -760,11 +742,12 @@ impl Linux {
         }
     }
 
-    /// `ioctl`: nothing here is a terminal that can be set.
+    /// `ioctl`
     pub fn device_call(&mut self, number: u64, what: u64, value: u64) -> Answer {
         let entry = self.table.entry(number)?;
         let open = entry.open.clone();
         match what as u32 {
+            what if !matches!(what, 0x5421 | 0x5450 | 0x5451) && matches!(open.kind, Kind::Device(Device::Terminal)) => self.terminal_call(what, value),
             // FIONBIO
             0x5421 => {
                 let on = self.get::<u32>(value)? != 0;

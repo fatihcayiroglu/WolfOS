@@ -425,7 +425,7 @@ pub extern "efiapi" fn assert_failed_narrow(what: *const u8, file: *const u8, li
     process::end(3)
 }
 
-/// `signal`: who is to be told of what; only `raise` tells here.
+/// `signal`: who is to be told of what: `raise` tells, and the console of Ctrl-C.
 static SIGNALS: Global<[Word; 32]> = Global::new([0; 32]);
 pub extern "efiapi" fn signal(which: u32, handler: Word) -> Word {
     if !matches!(which, 2 | 4 | 8 | 11 | 15 | 21 | 22) {
@@ -433,6 +433,20 @@ pub extern "efiapi" fn signal(which: u32, handler: Word) -> Word {
         return Word::MAX;
     }
     core::mem::replace(&mut SIGNALS.get()[which as usize], handler)
+}
+/// Tell whoever asked for this one, which is once: whether there was somebody.
+pub fn is_told(which: usize) -> bool {
+    let handler = core::mem::take(&mut SIGNALS.get()[which]);
+    match handler {
+        0 => return false,
+        1 => SIGNALS.get()[which] = 1,
+        at => {
+            // SAFETY: the program gave it as such a function.
+            let handler: extern "efiapi" fn(u32) = unsafe { core::mem::transmute(at) };
+            handler(which as u32);
+        }
+    }
+    true
 }
 pub extern "efiapi" fn raise(which: u32) -> i32 {
     let handler = SIGNALS.get().get_mut(which as usize).map(core::mem::take);

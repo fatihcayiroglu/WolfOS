@@ -165,7 +165,7 @@ fn start(verb: Option<String>, file: &str, words: Option<String>, folder: Option
     }
     let path = process::find(&alloc::format!("\"{file}\"")).ok_or(FILE_NOT_FOUND)?;
     let command = alloc::format!("\"{path}\" {}", words.unwrap_or_default());
-    let started = process::start(process::Start { program: Some(&path), command: command.trim_end(), folder: folder.as_deref().filter(|f| !f.is_empty()), environment: None, standard: [None, None, None] });
+    let started = process::start(process::Start { deaf: false, program: Some(&path), command: command.trim_end(), folder: folder.as_deref().filter(|f| !f.is_empty()), environment: None, standard: [None, None, None] });
     started.map_err(|why| if why == BAD_EXE { 1155 } else { why })
 }
 fn execute(verb: Option<String>, file: &str, words: Option<String>, folder: Option<String>) -> Word {

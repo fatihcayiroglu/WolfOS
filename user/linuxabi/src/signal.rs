@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 pub const HUP: u32 = 1;
+pub const INT: u32 = 2;
 pub const ILL: u32 = 4;
 pub const TRAP: u32 = 5;
 pub const ABRT: u32 = 6;
@@ -15,6 +16,7 @@ pub const ALRM: u32 = 14;
 pub const CHLD: u32 = 17;
 pub const CONT: u32 = 18;
 pub const STOP: u32 = 19;
+pub const WINCH: u32 = 28;
 pub const COUNT: u32 = 64;
 
 /// A set of them, as Linux has it: signal 1 is bit 0.

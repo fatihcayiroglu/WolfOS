@@ -10,7 +10,9 @@ each build a program with the assembler and the linker, and run it.
 ripgrep and fd search the disk, and jq, which can only run at one address,
 reformats a file, all as they were published. A program that breaks its memory
 ends alone, and another WolfOS program that is called linux may not do what
-linux may. On one processor and on two.
+linux may. Keys are
+typed for `typed`, which asks for what Linux' terminal does with them, and at a
+shell, whose programs Ctrl-C ends. On one processor and on two.
 """
 from __future__ import annotations
 
@@ -25,10 +27,11 @@ import time
 
 from linux_programs import LOADER, OWN, POEM, PUBLISHED
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
+import terminal_keys
 from wolffs_image import Volume
 
 SOURCE = Path(__file__).resolve().parent.parent / "tests/linux"
-PROGRAMS = ["check", "dcheck", "family", "dfamily", "net", "dnet", "into", "crash", *OWN, *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "dcheck", "family", "dfamily", "net", "dnet", "typed", "into", "crash", *OWN, *(name for name, *_ in PUBLISHED)]
 BUILT = b"Built inside WolfOS by GNU as and ld\n"
 RECORD = {"name": "kurt", "count": [1, 2.5, None], "own": {"yes": True}}
 # What is run and how it ends.
@@ -45,6 +48,8 @@ RUNS = [
     ("linux dnet", 44),
     ("linux sh shell.sh", 0),
     ("linux sh build.sh", 0),
+    ("linux typed", terminal_keys.END),
+    ("linux sh", terminal_keys.SHELL_END),
     ("linux crash", 139),
     ("linux check", 42),
     # As from WolfFiles: its first bytes say what runs it.
@@ -52,6 +57,7 @@ RUNS = [
     ("linux nobody", 1),
     ("apps/linux.elf", 22),
 ]
+TYPED = {"linux typed": terminal_keys.type_in, "mac typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell}
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=(?:linux|mac) pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
 CHILD = re.compile(r"^WOLFOS_APP_CHILD pid=(\d+) parent=\d+$", re.M)
 SPAWN = re.compile(r"^WOLFOS_APP_SPAWN name=\S+ pid=(\d+) ", re.M)
@@ -101,6 +107,9 @@ def drive(desktop: Desktop, runs: list[tuple[str, int]], picture: Path, where: s
             # Called as its file is.
             opened = words.startswith("open ")
             mark = f"WOLFOS_APP_EXIT name={Path((runs[0][0] if opened else words).split()[0]).stem} pid={pid} "
+            if words in TYPED:
+                TYPED[words](desktop, f"run {words}", words.split()[0])
+                continue
             desktop.enter(words if opened else f"run {words}", mark)
             at = desktop.output.index(mark.encode())
             desktop.wait("\r\n", at)
@@ -150,6 +159,7 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         found, names, made, shell, by_make, by_ninja = (
             volume.get(f"data/linux/{name}").decode() for name in ("found", "names", "made", "shell.said", "build/make.said", "build/ninja.said")
         )
+        said = volume.get("data/linux/said").decode()
         built = [volume.get(f"data/linux/build/{name}") for name in ("made", "out/said")]
     if found != "poem:1:one wolf\npoem:3:three wolves\n":
         raise ValueError(f"{cpus} processors: ripgrep found {found!r}")
@@ -159,6 +169,8 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         raise ValueError(f"{cpus} processors: jq wrote {made!r}")
     if shell != (expected := (programs / "shell.said").read_text()):
         raise ValueError(f"{cpus} processors: the shell said {shell!r}, and on Linux {expected!r}")
+    if said != terminal_keys.SHELL_SAID:
+        raise ValueError(f"{cpus} processors: what was typed at the shell gave {said!r}")
     if built != [BUILT] * 2:
         raise ValueError(f"{cpus} processors: what was built says {built}")
     # Once each, though asked twice.

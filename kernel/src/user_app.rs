@@ -108,7 +108,7 @@ pub static PROGRAMS: [(&str, &str); 39] = [
     ("today", "says the day and the time here: today [FILE to save it in] (C)"),
     ("family", "starts other programs, waits for them and ends one (Rust)"),
     ("disktest", "writes files, reads them back and checks them (C)"),
-    ("calc", "a calculator: calc, calc SUM, calc 5 km in mi, calc graph sin x (Rust)"),
+    ("calc", "a calculator: calc, calc SUM, calc 5 km in mi, calc -, calc graph sin x (Rust)"),
     ("view", "shows and changes pictures: view FILE|FOLDER (Rust)"),
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
     ("media", "plays sounds: media FILE|FOLDER, with WAV, FLAC or MP3 (Rust)"),
@@ -2564,10 +2564,20 @@ pub fn each(mut f: impl FnMut(&Info)) {
 
 /// What `drain` hands the desktop.
 pub enum Drained<'a> {
-    /// Output a process wrote, and whether bytes were dropped.
-    Output(&'a [u8], bool),
+    /// Output process `.0` wrote, and whether bytes were dropped.
+    Output(u64, &'a [u8], bool),
     /// A process ended; its slot is free afterwards.
     Ended(&'a Info),
+}
+
+/// Hand what `pid` wrote byte by byte to `f`, before something it writes at once.
+pub fn drain_output(pid: u64, f: impl FnOnce(&[u8], bool)) {
+    without_interrupts(|| {
+        if let Some(proc) = live(pid).filter(|proc| proc.len > 0 || proc.dropped) {
+            f(&proc.output[..proc.len], proc.dropped);
+            (proc.len, proc.dropped) = (0, false);
+        }
+    })
 }
 
 /// Hand each process's waiting output, then each ended process (once),
@@ -2578,7 +2588,7 @@ pub fn drain(mut f: impl FnMut(Drained<'_>)) {
         for slot in t.slots.iter_mut() {
             if let Some(proc) = slot {
                 if proc.len > 0 || proc.dropped {
-                    f(Drained::Output(&proc.output[..proc.len], proc.dropped));
+                    f(Drained::Output(proc.info.pid, &proc.output[..proc.len], proc.dropped));
                     proc.len = 0;
                     proc.dropped = false;
                 }
@@ -2774,6 +2784,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS
         | wolfos_model::questions::SYS_ASK
+        | wolfos_model::console_input::SYS_TERM_READ..=wolfos_model::console_input::SYS_TERM_WRITE
         | wolfos_model::camera_service::SYS_CAMERA_STATUS..=wolfos_model::camera_service::SYS_CAMERA_CLOSE
         | wolfos_model::net_service::SYS_NET_STATUS..=wolfos_model::net_service::SYS_NET_CLOSE
         | wolfos_model::net_service::SYS_NET_DATAGRAM..=wolfos_model::net_service::SYS_NET_RECEIVE_FROM
