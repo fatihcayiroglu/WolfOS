@@ -1,5 +1,15 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (14) — PR 706, Bluetooth sayfası (0554)
+
+- PR 706'nın ilk CI'ında (`defee09`) `desktop-programs` kırmızıydı: `win typed`, 2 işlemci. Kök neden: ebeveyn çocuğunu beklerken
+  terminal satır kipindeydi, o sırada basılan yukarı ok kayboluyordu. `46aa2a8` ile düzeldi (satır için yazılıp okunmayan tuşlar tuş
+  kipine geçince olduğu gibi verilir). Eski ISO erken basılan tuşlarla takılıyor, yenisi geçiyor.
+- Dal `pe32` `8431b48`: 0554, WolfMonitor'de Bluetooth sayfası ve WolfSettings satırı; aygıt sayfalarında fare.
+  Bluetooth sınaması tamamen geçti. PR 706'ya eklenecek.
+- Sırada: `make test`, oturum ve erişilebilirlik sınamaları, PR'a gönderme, tam P0 ve uyarı denetimi, merge, main P0.
+- Boş: ADR 0555, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (13) — programlar için pano (0553)
 
 - Dal `pe32` `defee09`: 0553. Program panoyu yalnızca kişi kendi penceresinde yapıştırınca okur, yalnızca kişi orada bir şey yapınca
