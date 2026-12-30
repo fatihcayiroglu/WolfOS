@@ -204,11 +204,20 @@ pub fn set_variable(name: &str, value: Option<&str>) {
     }
 }
 
-/// Whether something may happen that no thread of ours does.
-pub fn outside() -> bool {
+/// After how many ticks what no thread of ours does is looked at, though nothing was told.
+pub fn looks() -> Option<u64> {
     let family = FAMILY.get();
-    !family.children.is_empty() || !family.rings.is_empty() || window::any_shown()
+    if !family.rings.is_empty() || family.children.iter().any(|c| !c.streams.borrow().is_empty()) {
+        // Nobody tells what goes through memory.
+        Some(1)
+    } else if window::any_shown() {
+        Some(window::shows().min(SOON))
+    } else {
+        (!family.children.is_empty()).then_some(SOON)
+    }
 }
+/// The rest mostly tells.
+pub const SOON: u64 = 10;
 
 fn rings(part: *mut u8) -> [Ring; 3] {
     RINGS.map(|(at, bytes)| Ring { at: part.wrapping_add(at).cast(), size: bytes - RING_HEAD as u32 })

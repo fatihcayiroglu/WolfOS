@@ -1,5 +1,18 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (29) — 2026-12-30, 23.00 UTC: bekleme, kilitler, Qt (ADR-0565 … 0568)
+
+- Kullanıcının yeni isteği: WolfLinux, WolfBridge, WolfDarwin üretim kalitesine; beş başlık (başarım, Linux, Windows, macOS, tek uygulama deneyimi).
+- Dal `names` = `claude/sweet-darwin-ihya4k` + 0564 … 0568. Henüz PR yok; 0562-0568 tek PR olacak.
+  - 0565: çağrılar yapıldıkları işlemcide yanıtlanır. GTK kayıt penceresi donması bununla çözüldü.
+  - 0566: Qt 5 programları (`make desktop-qt-smoke`).
+  - 0567: `REST` (106): bekleyen program saniyede 1 200 yerine ~10 çağrı yapar; `make desktop-cost-smoke` açılış, boşta CPU ve RAM sınırlarını sınar.
+  - 0568: futex: kayıp uyanma, sıra, robust ve PI kilitler.
+- WolfMonitor'daki %96-100 CPU, bilerek çalıştırılan sonsuz bir kabuk döngüsüydü; boşta programlar %0.
+- Doğrulanan (n7 ISO): linux 1/2 işlemci. Sürüyor: kalan bütün masaüstü sınamaları, sonra `make test`, kurtarma, AP-stall, uyarı denetimi.
+- Sıradaki: WolfFiles'ta çift tıklamayla ELF/EXE/Mach-O, WolfPkg/WolfStore; sonra AppImage/DEB, pano/sürükle-bırak/yazdırma/PDF, GTK 4/Qt 6.
+- Boş: ADR 0569, sistem çağrısı 107.
+
 ## Güncelleme (28) — 2026-12-30, 21.15 UTC: #711 birleşti, uzun adlar (ADR-0564)
 
 - **#711 main'de** (`3d833124`); main P0 sürüyor, yeni birleştirmeden önce yeşil olmalı. #712 (donanım oturumu) ondan önce birleşti.

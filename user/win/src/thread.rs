@@ -352,11 +352,14 @@ fn give_way(now: Now) {
             });
             let sleep = first.min().unwrap_or(FOREVER).saturating_sub(ticks);
             if sleep != 0 {
-                let outside = crate::process::outside() || crate::socket::any() || console::is_asked();
-                // A Ctrl-C does not wake it.
-                let most = if console::is_there() { 10 } else { 100 };
+                let looks = crate::process::looks().unwrap_or(100);
+                let most = if crate::socket::any() || console::is_asked() { crate::process::SOON } else { 100 };
                 drop(threads);
-                wolfos::sleep(if outside { 1 } else { sleep.min(most) });
+                // What it gave last: everything was looked at since (ADR-0567).
+                static KNOWN: Global<u64> = Global::new(0);
+                let known = *KNOWN.get();
+                let now = wolfos::rest(sleep.min(looks).min(most), known);
+                *KNOWN.get() = now;
                 threads = THREADS.get();
             }
             for thread in threads.all.iter_mut() {

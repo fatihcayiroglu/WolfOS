@@ -15,7 +15,7 @@ use crate::{
     open::Table,
     process::{self, End, Lent},
     terminal,
-    thread::{Call, Thread, Wait},
+    thread::{Call, FOREVER, Thread, Wait},
     trap::{self, Trap, VECTORS},
 };
 use wolfos::sys;
@@ -234,7 +234,7 @@ impl Linux {
         self.take_signals();
         let Some(thread) = self.thread(id) else { return false };
         if let Some(wait) = thread.wait {
-            if !wait.outside && !thread.woken && wolfos::ticks() < wait.until {
+            if wait.looks == FOREVER && !thread.woken && wolfos::ticks() < wait.until {
                 return false;
             }
             self.attempt();
@@ -281,15 +281,13 @@ impl Linux {
         let now = wolfos::ticks();
         let mut until = self.alarm.map_or(u64::MAX, |(at, _)| at);
         for wait in self.threads.iter().filter_map(|t| t.wait) {
-            until = until.min(if wait.outside { now + 1 } else { wait.until });
+            until = until.min(wait.until).min(wait.looks);
         }
-        // Neither do windows.
-        if !self.desks.is_empty() {
+        if self.desks.iter().any(Called::is_busy) {
             until = until.min(now + 1);
         }
-        // A Ctrl-C does not wake it.
-        let ticks = until.saturating_sub(now).clamp(1, if self.hears { 10 } else { 100 });
-        let Some(board) = family::board() else { return wolfos::sleep(ticks) };
+        let ticks = until.saturating_sub(now).clamp(1, 100);
+        let Some(board) = family::board() else { return family::rest(ticks) };
         // Others may look at what this one wrote while it waits.
         if files::are_changed() && !board.is_alone() {
             files::settle_all(&board);
@@ -298,7 +296,7 @@ impl Linux {
         if !board.is_alone() {
             files::close_but(0);
         }
-        family::sleep(ticks);
+        family::rest(ticks);
     }
 
     fn go(&mut self, id: u32) -> State {

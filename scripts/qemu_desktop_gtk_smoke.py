@@ -22,7 +22,6 @@ from terminal_keys import begin, finish
 from wolffs_image import Volume
 
 SCHEMAS = "linux glib-compile-schemas /usr/share/glib-2.0/schemas"
-RUNS = [(SCHEMAS, 0), ("linux sh /edit.sh", 0), ("linux gtk3-widget-factory", 0)]
 TEXT = "wolves write"
 # A line of the title of a window that is as high as the screen lets it.
 TITLE = 34
@@ -121,14 +120,15 @@ def use_controls(desktop, start: str, name: str) -> None:
     finish(desktop, at, name, pid, 0)
 
 
-DONE = {SCHEMAS: compile_settings, "linux sh /edit.sh": edit, "linux gtk3-widget-factory": use_controls}
+WORK = {SCHEMAS: compile_settings, "linux sh /edit.sh": edit, "linux gtk3-widget-factory": use_controls}
 
 
-def run(iso: Path, files: Path, cpus: int) -> str:
+def work(iso: Path, files: Path, cpus: int, kind: str, tasks: dict, kept: tuple[str, ...], size: int = 96 << 20) -> list[str]:
+    """Do the `tasks`, each with the words that start its program: what the files `kept` have."""
     with tempfile.TemporaryDirectory(prefix="wolfos-gtk-") as tmp:
         image = Path(tmp) / "disk.img"
         with image.open("wb") as disk:
-            disk.truncate(96 << 20)
+            disk.truncate(size)
         volume = Volume(image, Path(tmp))
         volume.format()
         for folder in ("data", "data/linux"):
@@ -138,11 +138,11 @@ def run(iso: Path, files: Path, cpus: int) -> str:
             volume.mkdir(place) if path.is_dir() else volume.put(place, path.read_bytes())
         # They draw from many libraries at once: more memory than the smallest machine's.
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), "-smp", str(cpus), "-m", "1G"])
-        picture = iso.with_suffix(f".gtk-{cpus}.failed.ppm")
+        picture = iso.with_suffix(f".{kind}-{cpus}.failed.ppm")
         try:
             desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
-            for words, _ in RUNS:
-                DONE[words](desktop, f"run {words}", "linux")
+            for words, use in tasks.items():
+                use(desktop, f"run {words}", "linux")
             desktop.deadline = time.monotonic() + 30
             desktop.enter("halt", "WOLFOS_DESKTOP_HALT\r\n")
             text = desktop.text()
@@ -153,10 +153,14 @@ def run(iso: Path, files: Path, cpus: int) -> str:
             raise
         finally:
             desktop.stop()
-        if problem := check(text, RUNS):
+        if problem := check(text, [(words, 0) for words in tasks]):
             print(text[-6000:], file=sys.stderr)
             raise ValueError(f"{cpus} processors: {problem}")
-        saved, said = (volume.get(f"data/linux/{name}").decode() for name in ("note", "edit.said"))
+        return [volume.get(f"data/linux/{name}").decode() for name in kept]
+
+
+def run(iso: Path, files: Path, cpus: int) -> str:
+    saved, said = work(iso, files, cpus, "gtk", WORK, ("note", "edit.said"))
     if saved != TEXT:
         raise ValueError(f"{cpus} processors: the editor saved {saved!r}")
     if not said.endswith("\n0\n") and said != "0\n" or "CRITICAL" in said or "WARNING" in said:
@@ -164,7 +168,7 @@ def run(iso: Path, files: Path, cpus: int) -> str:
     return f"PASS: {cpus} processors: GTK 3 programs as they were published: a text typed and saved, controls used, all memory given back"
 
 
-def main() -> int:
+def main(run=run) -> int:
     if len(sys.argv) != 3:
         print(f"usage: {sys.argv[0]} ISO FILES", file=sys.stderr)
         return 2

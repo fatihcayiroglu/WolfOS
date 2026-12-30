@@ -14,7 +14,7 @@ use crate::{
     process::{Out, Way},
     socket::Socket,
     terminal,
-    thread::Wait,
+    thread::{FOREVER, Wait, soon},
 };
 use wolfos_linuxabi::{
     PAGE,
@@ -101,18 +101,19 @@ impl Open {
         let used = &self.used[usize::from(writes)];
         used.set(used.get() + 1);
     }
-    /// Whether it changes without this process doing anything.
-    pub fn is_outside(&self) -> bool {
-        match &self.kind {
+    /// When it is looked at again (`Wait`).
+    pub fn looks(&self) -> u64 {
+        let outside = match &self.kind {
             Kind::Reads(pipe) => pipe.shared().is_some(),
             Kind::Writes(pipe) => pipe.shared().is_some(),
-            Kind::Socket(socket) => socket.is_outside(),
-            Kind::Timer(_) => true,
+            Kind::Socket(socket) => return socket.looks(),
+            Kind::Timer(timer) => return timer.rings(),
             Kind::Device(Device::Terminal) => terminal::is_there(),
-            Kind::Watch(watch) => watch.is_outside(),
-            Kind::Notes(noted) => noted.is_watching(),
+            Kind::Watch(watch) => return watch.looks(),
+            Kind::Notes(noted) => return noted.looks(),
             _ => false,
-        }
+        };
+        if outside { soon() } else { FOREVER }
     }
     /// It changes when something new came.
     pub fn came(&self) -> u64 {
@@ -576,7 +577,7 @@ impl Linux {
             return Err(EAGAIN.into());
         }
         self.me().woken = false;
-        Err(Stop::Wait(Wait { until: self.until(None), outside: open.is_outside() }))
+        Err(Stop::Wait(Wait { until: self.until(None), looks: open.looks() }))
     }
     pub fn pipe_news(&mut self, pipe: &Pipe) {
         self.news();
@@ -830,7 +831,7 @@ impl Linux {
         if count > MOST as u64 {
             return Err(EINVAL.into());
         }
-        let (mut ready, mut outside) = (0, false);
+        let (mut ready, mut looks) = (0, FOREVER);
         for n in 0..count {
             let at = list + n * 8;
             let number = self.get::<i32>(at)?;
@@ -839,7 +840,7 @@ impl Linux {
             let is = match self.table.get(number as u64) {
                 _ if number < 0 => 0,
                 Ok(open) => {
-                    outside |= open.is_outside();
+                    looks = looks.min(open.looks());
                     open.ready() & (want | ERR | HUP)
                 }
                 Err(_) => 0x20,
@@ -850,16 +851,16 @@ impl Linux {
         if ready != 0 {
             return Ok(ready);
         }
-        self.waits_for_files(span, outside)
+        self.waits_for_files(span, looks)
     }
 
-    pub fn waits_for_files(&mut self, span: Option<u64>, outside: bool) -> Answer {
+    pub fn waits_for_files(&mut self, span: Option<u64>, looks: u64) -> Answer {
         let until = self.until(span);
         if wolfos::ticks() >= until {
             return Ok(0);
         }
         self.me().woken = false;
-        Err(Stop::Wait(Wait { until, outside }))
+        Err(Stop::Wait(Wait { until, looks }))
     }
 
     /// `select` and `pselect6`: sets of 1024 bits to read, to write, and of
@@ -875,14 +876,14 @@ impl Linux {
                 *word = self.get(at + n as u64 * 8)?;
             }
         }
-        let (mut ready, mut outside) = (0, false);
+        let (mut ready, mut looks) = (0, FOREVER);
         for n in 0..count as usize {
             let bit = 1u64 << (n % 64);
             if wanted.iter().all(|set| set[n / 64] & bit == 0) {
                 continue;
             }
             let open = self.table.get(n as u64)?;
-            outside |= open.is_outside();
+            looks = looks.min(open.looks());
             let is = open.ready();
             // An end can be read, and an error written, without waiting.
             for (which, mask) in [(0, 0x11), (1, 0x0c)] {
@@ -893,7 +894,7 @@ impl Linux {
             }
         }
         if ready == 0 && !matches!(self.me().wait, Some(wait) if wolfos::ticks() >= wait.until) && span != Some(0) {
-            return self.waits_for_files(span, outside);
+            return self.waits_for_files(span, looks);
         }
         for (set, &at) in found.iter().zip(&sets).filter(|(_, at)| **at != 0) {
             for (n, word) in set[..words].iter().enumerate() {

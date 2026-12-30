@@ -13,7 +13,7 @@ use crate::{
     linux::{Answer, Linux, Stop},
     memory::Machine,
     open,
-    thread::{FOREVER, Thread, Wait},
+    thread::{FOREVER, Thread, Wait, soon},
     trap,
 };
 use wolfos::Child;
@@ -137,7 +137,7 @@ impl Linux {
         let board = family::found()?;
         if !board.begin() {
             // Another one is being made; the way is one's at a time.
-            return Err(Stop::Wait(Wait { until: FOREVER, outside: true }));
+            return Err(Stop::Wait(Wait { until: FOREVER, looks: soon() }));
         }
         let borrows = flags & clone::VM != 0 && self.threads.len() == 1;
         let made = self.make(&board, flags, [stack, child_tid, tls], borrows);
@@ -348,7 +348,7 @@ impl Linux {
             self.lent = Some(Lent { memory: false, ..lent });
         }
         if same && matches!(child.stage, Stage::Copy | Stage::Returning) {
-            return Err(Stop::Wait(Wait { until: FOREVER, outside: true }));
+            return Err(Stop::Wait(Wait { until: FOREVER, looks: soon() }));
         }
         self.lent = None;
         Ok(lent.pid.into())
@@ -494,7 +494,7 @@ impl Linux {
         const NOHANG: u64 = 1;
         let (board, ended) = self.child(i64::from(which as i32))?;
         let Some(member) = ended else {
-            return if options & NOHANG != 0 { Ok(0) } else { Err(Stop::Wait(Wait { until: FOREVER, outside: true })) };
+            return if options & NOHANG != 0 { Ok(0) } else { Err(Stop::Wait(Wait { until: FOREVER, looks: soon() })) };
         };
         if status != 0 {
             self.put(status, member.status)?;
@@ -529,7 +529,7 @@ impl Linux {
             (out[4], out[5]) = (member.pid, wolfos_linuxabi::record::PERSON);
             out[6] = if killed != 0 { killed } else { member.status >> 8 };
         } else if options & NOHANG == 0 {
-            return Err(Stop::Wait(Wait { until: FOREVER, outside: true }));
+            return Err(Stop::Wait(Wait { until: FOREVER, looks: soon() }));
         }
         if info != 0 {
             self.put(info, out)?;

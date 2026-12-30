@@ -530,6 +530,11 @@ impl<D: Desk> Server<D> {
         }
     }
 
+    /// A window has to be painted.
+    pub(super) fn is_changed(&self) -> bool {
+        self.surfaces.values().any(|s| s.window().is_some() && matches!(&s.role, Role::Toplevel(top) if !top.changed.is_empty()))
+    }
+
     pub(super) fn paint(&mut self) {
         // What is under the pointer may be another now.
         if let Some((window, at)) = self.pointer_at.filter(|_| self.buttons == 0) {

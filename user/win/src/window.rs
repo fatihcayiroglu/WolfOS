@@ -795,6 +795,12 @@ pub fn show() {
         show_window(window);
     }
 }
+/// In how many ticks there is something to show, or `u64::MAX`.
+pub fn shows() -> u64 {
+    let windows = WINDOWS.get();
+    let changed = windows.all.iter().any(|(&id, w)| w.shown.is_some() && gdi::is_changed(id));
+    if changed { (windows.shown_at + 2).saturating_sub(wolfos::ticks()).max(1) } else { u64::MAX }
+}
 /// The same, but not more often than people see.
 pub fn show_soon() {
     let due = {

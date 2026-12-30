@@ -35,7 +35,7 @@ use wolfos_model::clipboard;
 use wolfos_model::console_input;
 use wolfos_model::questions;
 use wolfos_model::power_policy;
-use wolfos_model::{font_service, random_service};
+use wolfos_model::{font_service, random_service, rest};
 use wolfos_model::screen_modes::SCREENS;
 use wolfos_model::screenshot::Shot;
 use wolfos_model::speech::Speaker;
@@ -1154,6 +1154,15 @@ fn log_gpu() {
 }
 
 /// The processor report on serial, after the shell's `smp` (ADR-0366).
+/// What each process used so far, at this tick (ADR-0567).
+fn log_processes() {
+    let now = user_app::ticks();
+    user_app::each(|p| serial::write_fmt(format_args!(
+        "WOLFOS_APP_USE pid={} name={} now={now} ticks={} syscalls={} frames={}\n",
+        p.pid, p.name.as_str(), p.ticks, p.syscalls, p.frames,
+    )));
+}
+
 fn log_smp() {
     let report = user_app::smp_report();
     serial::write_fmt(format_args!(
@@ -1441,6 +1450,18 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
             let memory: &mut dyn app_files::UserMemory = &mut memory;
             let value = font_service::call(request.args, crate::start_medium::fonts(), memory);
             let _ = user_app::answer(request.pid, value);
+            continue;
+        }
+        if request.number == rest::SYS_REST {
+            let may = in_terminal(desk, request.pid);
+            let [windows, keys] = desk.news(request.pid, may);
+            let services = services.borrow();
+            // SAFETY: boot CPU only; the desktop alone serves calls.
+            let (ports, children) = unsafe { ((*(&raw const PORTS)).news(request.pid), (*(&raw const CHILDREN)).news(request.pid)) };
+            let number = rest::number([windows, keys, ports, children, services.network.news(request.pid, services.link)]);
+            if let Some(value) = rest::call(request.args, (request.since, now), number) {
+                let _ = user_app::answer(request.pid, value);
+            }
             continue;
         }
         if win_calls::is_window_call(request.number) {
@@ -2380,6 +2401,9 @@ fn ran(
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
         if name == "smp" {
             log_smp();
+        }
+        if name == "ps" {
+            log_processes();
         }
         if name == "gpu" {
             log_gpu();

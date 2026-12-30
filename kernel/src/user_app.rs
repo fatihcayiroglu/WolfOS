@@ -29,7 +29,7 @@
 //! Limits: boot CPU only (no SMP placement yet), output is a byte stream
 //! to the desktop.
 
-use wolfos_model::{civil_time::{self, Wall}, packed, program_trap::{self, Traps}};
+use wolfos_model::{civil_time::{self, Wall}, packed, program_trap::{self, Answer, Own, Traps}};
 use core::arch::global_asm;
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -269,7 +269,6 @@ pub struct Request {
 /// System calls beyond the base ABI (`user_syscall_abi`).
 pub const SYS_YIELD: u64 = 20;
 pub const SYS_GETPID: u64 = 21;
-pub const SYS_TICKS: u64 = 22;
 pub const SYS_SLEEP: u64 = 23;
 /// CPU affinity (ADR-0365): AFFINITY_GET() is the caller's mask;
 /// AFFINITY_SET(pid, mask) changes it, for the caller only (pid 0 or its
@@ -429,8 +428,8 @@ struct Proc {
     /// act on a program known to be running on an AP.
     seen_on_ap: bool,
     /// What it handles itself (ADR-0514).
-    traps: Traps,
-    bases: Bases,
+    /// What the processor it runs on answers by itself (ADR-0565).
+    own: Own,
 }
 
 /// A retirement TLB round in progress: the barrier the CPUs acknowledge in
@@ -1029,8 +1028,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         stranded: false,
         reported: false,
         seen_on_ap: false,
-        traps: Traps::NONE,
-        bases: Bases::NONE,
+        own: Own { short: is_loader(name.as_str(), image), ..Own::NONE },
     })
 }
 
@@ -1284,9 +1282,9 @@ pub fn step() -> bool {
     // Its own registers, never the last program's (ADR-0369).
     if let Some(proc) = t.slots[index].as_ref() {
         fpu_state::restore(&proc.fpu);
-        set_bases(Bases::NONE, proc.bases);
+        set_bases(Bases::NONE, Bases::of(&proc.own));
         if proc.loader {
-            user_segments(proc.frame.hardware.ss, proc.bases);
+            user_segments(proc.frame.hardware.ss, Bases::of(&proc.own));
         }
     }
     RUNNING.store(true, Ordering::Release);
@@ -1297,7 +1295,7 @@ pub fn step() -> bool {
     compiler_fence(Ordering::SeqCst);
     // The kernel is soft-float: the registers still hold the program's.
     if let Some(proc) = table().slots[index].as_mut() {
-        set_bases(proc.bases, Bases::NONE);
+        set_bases(Bases::of(&proc.own), Bases::NONE);
         fpu_state::save(&mut proc.fpu);
     }
     // A CPL3 trap leaves SS null and may clear DS/ES: load them again.
@@ -1488,7 +1486,8 @@ fn quarantine(cpu: usize) {
     }
 }
 
-/// Let each AP's running slice go straight on when its time runs out,
+/// Let each AP's running slice go straight on when its time runs out, or
+/// tell the program so if it shares its time out itself,
 /// while nothing else needs that AP: no other process placed on it is
 /// ready, no retirement round waits (rounds need it between slices), and
 /// the slice was not called back. Otherwise it comes back to the BSP at
@@ -1501,7 +1500,7 @@ fn keep_slices() {
         let cpu = slot + 1;
         let alone = t.ap_current[slot].is_some_and(|(index, _, _)| {
             !t.ap_recalled[slot]
-                && t.slots[index].as_ref().is_some_and(|p| !p.kill && p.request.is_none() && now >= p.hold_until && p.traps.takes(program_trap::VECTOR_CLOCK).is_none())
+                && t.slots[index].as_ref().is_some_and(|p| !p.kill && p.request.is_none() && now >= p.hold_until)
                 && !t.slots.iter().enumerate().any(|(i, p)| {
                     i != index && p.as_ref().is_some_and(|p| p.info.cpu == cpu && ready(p, now))
                 })
@@ -1816,7 +1815,7 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     proc.info.slices += 1;
     let (cr3, warm) = proc.tlb.enter(proc.root, cpu, pcid::enabled(), paging::live_maps());
     let tagged = cr3 != proc.root;
-    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, proc.bases, proc.loader) {
+    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, &proc.own) {
         count_entry(t, tagged, warm);
         t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
         t.ap_recalled[slot] = false;
@@ -1875,7 +1874,7 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
     let t = table();
     let slot = cpu - 1;
     let mut fpu = fpu_state::Area::initial();
-    let (trap, mut frame) = ap_desktop::collect(cpu, &mut fpu)?;
+    let (trap, mut frame, own) = ap_desktop::collect(cpu, &mut fpu)?;
     let (index, ticket, since) = t.ap_current[slot].take()?;
     let boot = t.boot_cr3;
     let back = ap_desktop::reported_cr3(cpu);
@@ -1883,6 +1882,8 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
     let hhdm = t.hhdm;
     let proc = t.slots[index].as_mut()?;
     proc.fpu = fpu;
+    proc.info.syscalls += own.calls;
+    proc.own = Own { calls: 0, ..own };
     // The ticks the AP spent at CPL3 for it, not the time to serve it.
     proc.info.ticks += ap_desktop::busy_ticks(cpu).saturating_sub(since);
     let quiet = proc.owner.as_mut().is_some_and(|owner| back == boot && owner.acknowledge_quiescent(ticket, back).is_ok());
@@ -2645,19 +2646,7 @@ fn handed(proc: &mut Proc, hhdm: u64, cs: u64, why: Leave) -> Leave {
     };
     let vector = if why == Leave::Preempted { program_trap::VECTOR_CLOCK } else { u64::from(fault.vector) };
     let rip = proc.frame.hardware.rip;
-    let taken = proc.traps.takes(vector).is_some_and(|at| {
-        let state = program_trap::State {
-            registers: gprs(&proc.frame.registers),
-            rip,
-            rflags: proc.frame.hardware.rflags,
-            rsp: proc.frame.hardware.rsp,
-            short: proc.frame.hardware.cs == cs + SHORT_CODE,
-        };
-        let record = program_trap::record(&state, vector, fault.error, fault.address);
-        with_memory(proc, hhdm, |memory| memory.write(at, &record)).unwrap_or(false)
-    });
-    if taken {
-        let state = proc.traps.enter();
+    if let Some(state) = hand(proc, hhdm, &state_of(&proc.frame, cs), (vector, fault.error, fault.address)) {
         go_on(&mut proc.frame, cs, &state);
         Leave::Preempted
     } else if why == Leave::Preempted {
@@ -2667,13 +2656,42 @@ fn handed(proc: &mut Proc, hhdm: u64, cs: u64, why: Leave) -> Leave {
     }
 }
 
+/// A trap with this vector, error code and address: what `proc` goes on with if
+/// it handles that.
+fn hand(proc: &mut Proc, hhdm: u64, state: &program_trap::State, trap: (u64, u64, u64)) -> Option<program_trap::State> {
+    let mut own = proc.own;
+    let next = own.hand(state, trap, |at, record| with_memory(proc, hhdm, |memory| memory.write(at, record)) == Some(true));
+    proc.own = own;
+    next
+}
+
+/// What a trap's frame says of the program.
+pub fn state_of(frame: &UserSyscallFrame, cs: u64) -> program_trap::State {
+    program_trap::State {
+        registers: gprs(&frame.registers),
+        rip: frame.hardware.rip,
+        rflags: frame.hardware.rflags,
+        rsp: frame.hardware.rsp,
+        short: frame.hardware.cs == cs + SHORT_CODE,
+    }
+}
+
+/// Have a program go on with what its call was answered.
+pub fn answered(frame: &mut UserSyscallFrame, cs: u64, answer: Answer) {
+    match answer {
+        Answer::Value(value) => frame.registers.rax = value,
+        Answer::GoOn(state) => go_on(frame, cs, &state),
+        Answer::Invalid => frame.registers.rax = user_syscall_abi::EINVAL,
+    }
+}
+
 /// The registers in the order a trap record has them.
 fn gprs(r: &SavedGprs) -> [u64; program_trap::REGISTERS] {
     [r.r15, r.r14, r.r13, r.r12, r.r11, r.r10, r.r9, r.r8, r.rbp, r.rdi, r.rsi, r.rdx, r.rcx, r.rbx, r.rax]
 }
 
 /// Have a program go on with `state`; its segments stay the kernel's to say.
-fn go_on(frame: &mut UserSyscallFrame, cs: u64, state: &program_trap::State) {
+pub fn go_on(frame: &mut UserSyscallFrame, cs: u64, state: &program_trap::State) {
     let [r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax] = state.registers;
     frame.registers = SavedGprs { r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax };
     (frame.hardware.rip, frame.hardware.rflags, frame.hardware.rsp) = (state.rip, state.rflags, state.rsp);
@@ -2690,6 +2708,10 @@ pub struct Bases {
 
 impl Bases {
     pub const NONE: Self = Self { fs: 0, gs: 0 };
+
+    pub fn of(own: &Own) -> Self {
+        Self { fs: own.fs, gs: own.gs }
+    }
 }
 
 /// This CPU's bases go from one program's to the next; the kernel uses none,
@@ -2718,11 +2740,6 @@ pub fn user_segments(ss: u64, bases: Bases) {
         FS::set_reg(data);
     }
     set_bases(Bases { fs: !bases.fs, ..bases }, bases);
-}
-
-/// An address a program's FS or GS may begin at.
-fn base_fits(at: u64) -> bool {
-    at == 0 || (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&at)
 }
 
 /// End the running slice: boot CR3 first, then back to step().
@@ -2764,9 +2781,9 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
     // SAFETY: the entry passes its own kernel-stack frame.
     let frame = unsafe { &mut *raw };
     let Some(proc) = running(frame) else { leave(Leave::Exit(Exit::BadFrame)) };
-    let before = proc.bases;
+    let before = Bases::of(&proc.own);
     let done = serve_syscall(proc, frame);
-    set_bases(before, proc.bases);
+    set_bases(before, Bases::of(&proc.own));
     match done {
         None => raw,
         Some(why) => leave(why),
@@ -2780,6 +2797,15 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
     proc.info.syscalls += 1;
     let registers = &mut frame.registers;
     let (number, arg0, arg1) = (registers.rax, registers.rdi, registers.rsi);
+    let mut own = proc.own;
+    let answer = own.answer(number, [arg0, arg1, registers.rdx], ticks(), |at, bytes| {
+        with_memory(proc, table().hhdm, |memory| memory.read(at, bytes)) == Some(true)
+    });
+    if let Some(answer) = answer {
+        proc.own = Own { calls: 0, ..own };
+        answered(frame, table().user_cs, answer);
+        return None;
+    }
     match number {
         SYS_YIELD | SYS_SLEEP => {
             let ticks = if number == SYS_SLEEP { arg0 } else { 0 };
@@ -2806,6 +2832,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | win_calls::SYS_WIN_TITLE..=win_calls::SYS_WIN_SIZE
         | win_calls::SYS_WIN_MOST
+        | wolfos_model::rest::SYS_REST
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS
         | wolfos_model::questions::SYS_ASK
@@ -2850,36 +2877,15 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         }
         program_trap::SYS_TRAPS => {
             let gs = registers.rdx;
-            let Some(traps) = Traps::ask(arg0, arg1).filter(|_| base_fits(gs)) else {
+            let Some(traps) = Traps::ask(arg0, arg1).filter(|_| program_trap::base_fits(gs)) else {
                 registers.rax = user_syscall_abi::EINVAL;
                 return None;
             };
-            proc.traps.replace(traps);
-            proc.bases.gs = gs;
+            proc.own.traps.replace(traps);
+            proc.own.gs = gs;
             registers.rax = 0;
             proc.frame = *frame;
             return Some(Leave::Yield);
-        }
-        program_trap::SYS_FS_BASE => {
-            registers.rax = if !base_fits(arg0) || arg1 != 0 || registers.rdx != 0 {
-                user_syscall_abi::EINVAL
-            } else {
-                proc.bases.fs = arg0;
-                0
-            };
-            return None;
-        }
-        program_trap::SYS_TRAP_RETURN => {
-            let mut bytes = [0; program_trap::STATE * 8];
-            let read = with_memory(proc, table().hhdm, |memory| memory.read(arg0, &mut bytes));
-            match program_trap::resumed(&bytes, proc.loader).filter(|_| read == Some(true)) {
-                Some(state) => {
-                    proc.traps.done();
-                    go_on(frame, table().user_cs, &state);
-                }
-                None => registers.rax = user_syscall_abi::EINVAL,
-            }
-            return None;
         }
         SYS_TIME => {
             registers.rax = match (arg0, arg1, wall_hundredths()) {
@@ -2891,14 +2897,8 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             };
             return None;
         }
-        SYS_GETPID | SYS_TICKS => {
-            registers.rax = if arg0 != 0 || arg1 != 0 {
-                user_syscall_abi::EINVAL
-            } else if number == SYS_GETPID {
-                proc.info.pid
-            } else {
-                ticks()
-            };
+        SYS_GETPID => {
+            registers.rax = if arg0 != 0 || arg1 != 0 { user_syscall_abi::EINVAL } else { proc.info.pid };
             return None;
         }
         _ => {}
@@ -2951,14 +2951,25 @@ pub extern "C" fn wolfos_app_irq0_dispatch(raw: *mut UserSyscallFrame) -> *mut U
     raw
 }
 
-/// A fault taken at CPL3 on the BSP while a process runs ends its slice; it
-/// is ended or handed the fault. Returns if no process runs.
-pub fn user_fault(frame: &UserSyscallFrame, fault: Fault) {
+/// A fault taken at CPL3 on the BSP while a process runs: the process goes on
+/// at once if it handles that, or its slice ends. False if no process runs.
+pub fn user_fault(frame: &mut UserSyscallFrame, fault: Fault) -> bool {
     if frame.hardware.cs & 3 == 3 && RUNNING.load(Ordering::Acquire) {
         let t = table();
         if let Some(proc) = t.slots[t.current].as_mut() {
+            if !proc.kill
+                && frame.hardware.ss == t.user_ss
+                && let Some(state) = hand(proc, t.hhdm, &state_of(frame, t.user_cs), (fault.vector.into(), fault.error, fault.address))
+            {
+                go_on(frame, t.user_cs, &state);
+                if proc.loader {
+                    user_segments(t.user_ss, Bases::of(&proc.own));
+                }
+                return true;
+            }
             proc.frame = *frame;
         }
         leave(Leave::Fault(fault))
     }
+    false
 }
