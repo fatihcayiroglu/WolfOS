@@ -89,6 +89,10 @@ impl Default for Range {
     }
 }
 keeps!(Range);
+/// A bar is no control, and so has a place of its own for it.
+#[derive(Default)]
+struct Bar(Range);
+keeps!(Bar);
 #[derive(Default)]
 struct Choice {
     menu: Held,
@@ -150,7 +154,7 @@ pub const CLASSES: &[Own] = &[
         "valueWraps" wraps; "setValueWraps:" set_wraps; "autorepeat" super::yes; "setAutorepeat:" super::ignored; "objectValue" range_value; "setObjectValue:" range_set_value;
         "drawRect:" stepper_draw; "mouseDown:" stepper_down; "intrinsicContentSize" stepper_size;
     }, class_does: &[] },
-    Own { name: "NSProgressIndicator", parent: "NSView", keeps: keeping::<Range>(), does: does! {
+    Own { name: "NSProgressIndicator", parent: "NSView", keeps: keeping::<Bar>(), does: does! {
         "initWithFrame:" bar_init; "minValue" least; "setMinValue:" set_least; "maxValue" most; "setMaxValue:" set_most; "doubleValue" bar_now; "setDoubleValue:" bar_set; "incrementBy:" bar_more;
         "isIndeterminate" bar_endless; "setIndeterminate:" bar_set_endless; "startAnimation:" bar_start; "stopAnimation:" bar_stop; "style" bar_style; "setStyle:" bar_set_style;
         "setControlSize:" super::ignored; "controlSize" bar_style_none; "setBezeled:" super::ignored; "isBezeled" super::yes; "setDisplayedWhenStopped:" super::ignored; "setUsesThreadedAnimation:" super::ignored;
@@ -660,7 +664,7 @@ extern "C" fn button_draw(object: Id, _: Sel, _: Rect) {
 // What has a least and a most.
 
 fn range(object: Id) -> &'static Range {
-    kept::<Range>(object)
+    if objc::is_kind(object, objc::class("NSProgressIndicator")) { &kept::<Bar>(object).0 } else { kept::<Range>(object) }
 }
 extern "C" fn least(object: Id, _: Sel) -> f64 {
     range(object).least.get()

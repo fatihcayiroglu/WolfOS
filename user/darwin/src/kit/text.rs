@@ -254,9 +254,13 @@ struct Placed {
 #[derive(Default)]
 struct Part(Cell<usize>);
 keeps!(Part);
+/// The same for the storage, which has a place of its own for it: it keeps more.
+#[derive(Default)]
+struct Stored(Cell<usize>);
+keeps!(Stored);
 
 pub const CLASSES: &[Own] = &[
-    Own { name: "NSTextStorage", parent: "NSMutableAttributedString", keeps: keeping::<Part>(), does: does! {
+    Own { name: "NSTextStorage", parent: "NSMutableAttributedString", keeps: keeping::<Stored>(), does: does! {
         "replaceCharactersInRange:withString:" stored; "replaceCharactersInRange:withAttributedString:" stored; "setAttributes:range:" stored; "addAttribute:value:range:" stored;
         "addAttributes:range:" stored; "removeAttribute:range:" stored; "insertAttributedString:atIndex:" stored; "appendAttributedString:" stored; "deleteCharactersInRange:" stored;
         "setAttributedString:" stored; "font" storage_font; "setFont:" storage_set_font;
@@ -297,14 +301,19 @@ fn of(object: Id) -> &'static Text {
 fn part(object: Id) -> Id {
     kept::<Part>(object).0.get() as Id
 }
+/// Its parts know the view, or nobody.
+fn belong(parts: &Text, view: Id) {
+    kept::<Stored>(parts.storage.get()).0.set(view as usize);
+    kept::<Part>(parts.layout.get()).0.set(view as usize);
+    kept::<Part>(parts.container.get()).0.set(view as usize);
+}
 extern "C" fn init(object: Id, _: Sel, frame: Rect) -> Id {
     view::of(object).frame.set(frame);
     let kept = of(object);
     for (class, held) in [("NSTextStorage", &kept.storage), ("NSLayoutManager", &kept.layout), ("NSTextContainer", &kept.container)] {
-        let new = objc::autorelease(objc::new(class));
-        self::kept::<Part>(new).0.set(object as usize);
-        held.set(new);
+        held.set(objc::autorelease(objc::new(class)));
     }
+    belong(kept, object);
     kept.least.set(frame.size);
     object
 }
@@ -313,10 +322,8 @@ extern "C" fn init_with(object: Id, name: Sel, frame: Rect, _: Id) -> Id {
 }
 extern "C" fn end(object: Id, name: Sel) {
     let kept = of(object);
-    for held in [&kept.storage, &kept.layout, &kept.container] {
-        if !held.get().is_null() {
-            self::kept::<Part>(held.get()).0.set(0);
-        }
+    if !kept.storage.get().is_null() {
+        belong(kept, null_mut());
     }
     objc::plain_dealloc(object, name);
 }
@@ -330,18 +337,18 @@ extern "C" fn stored(object: Id, name: Sel, a: usize, b: usize, c: usize, d: usi
         let does: extern "C" fn(Id, Sel, usize, usize, usize, usize) = unsafe { core::mem::transmute(does) };
         does(object, name, a, b, c, d);
     }
-    let view = part(object);
+    let view = kept::<Stored>(object).0.get() as Id;
     if !view.is_null() {
         of(view).known.set(false);
         changed(view);
     }
 }
 extern "C" fn storage_font(object: Id, _: Sel) -> Id {
-    let view = part(object);
+    let view = kept::<Stored>(object).0.get() as Id;
     if view.is_null() { view } else { font(view, core::ptr::null()) }
 }
 extern "C" fn storage_set_font(object: Id, _: Sel, new: Id) {
-    let view = part(object);
+    let view = kept::<Stored>(object).0.get() as Id;
     if !view.is_null() {
         set_font(view, core::ptr::null(), new);
     }

@@ -692,7 +692,8 @@ fn begin() {
         let class = make(parent, own.name.as_bytes(), own.keeps.map(|(_, end)| end));
         if let Some((place, _)) = own.keeps {
             let size = &known(class).size;
-            place().store(size.get(), Relaxed);
+            let other = place().swap(size.get(), Relaxed);
+            assert!(other == 0 || other == size.get(), "{}: what it keeps is another class's", own.name);
             size.set(size.get() + 8);
         }
         put_methods(class, own_methods(own.does), true);
