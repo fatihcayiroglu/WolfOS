@@ -1,5 +1,15 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (19) — WolfLinux pencereleri (0558) bitti
+
+- Dal `wayland` `6cf837b` (`pieces` üstünde): Wayland sunucusu `user/linuxabi/src/wayland/`, pencere `user/linux/src/desk.rs`,
+  paylaşılan bellek `user/linux/src/shared.rs`. Linux masaüstü sınaması 1 ve 2 işlemcide geçti (`window` 45, yayımlanmış
+  `simple-shm` 0); normal ISO uyarısız. Elle: weston'un on istemcisi daha (Cairo/Pango ile) açılıp 0 ile bitti.
+- `make test` bu SHA'da koşuyor.
+- PR 706 (`376b0a5`): uyarı denetimi yeşil, P0 `52740255771` sürüyor.
+- Sırada: PR 706 merge ve main P0; sonra 0557 ile 0558 tek PR.
+- Boş: ADR 0559, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (18) — 64 parça (0557) bitti, WolfLinux pencereleri başladı
 
 - `pieces` dalı bitti: wolffs 102 sınama, depolama, çok dosya ve 4 dakikalık soak (yeni "büyük dosyalar" bölümüyle) geçti.
