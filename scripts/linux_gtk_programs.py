@@ -84,7 +84,7 @@ def arrange(root: Path, out: Path) -> None:
     put("usr/share/mime/magic", MAGIC)
     put("usr/share/mime/globs2", GLOBS.encode())
     put("edit.sh", EDIT.encode())
-    for folder in ("home", "tmp"):
+    for folder in ("home", "tmp", "run"):
         (out / folder).mkdir(exist_ok=True)
 
 
