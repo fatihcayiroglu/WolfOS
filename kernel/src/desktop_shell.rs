@@ -1265,6 +1265,11 @@ pub trait Processes {
     fn bluetooth(&mut self, _ask: BluetoothAsk, _out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
         Err("there is no Bluetooth adapter")
     }
+    /// How Bluetooth is, for WolfMonitor's page (ADR-0554); None without an
+    /// adapter.
+    fn radio(&mut self) -> Option<wolfos_model::bluetooth_page::Now> {
+        None
+    }
     /// Switch a device off that nothing uses, or reset it first (ADR-0470).
     fn stop_device(&mut self, _at: DevicePlace, _reset: bool) -> Result<(), &'static str> {
         Err("unavailable")

@@ -226,7 +226,7 @@ impl Devices {
             return Err("it is in use");
         }
         if self.room_for(found.address).is_none() {
-            return Err("too many devices are known: forget one");
+            return Err("too many are known: forget one");
         }
         (self.call, self.look) = (Some((found.address, found.name, None)), None);
         Ok(found.name)
@@ -421,7 +421,7 @@ impl Devices {
             }
             News::Paired(bond) => {
                 let address = bond.identity.map_or(self.host.peer(), |(_, address)| address);
-                let Some(place) = self.room_for(address) else { return self.refuse(at, "too many devices are known: forget one") };
+                let Some(place) = self.room_for(address) else { return self.refuse(at, "too many are known: forget one") };
                 self.known[place] = Some(Known::kept(self.links[at].name, address, bond, self.lasting));
                 self.links[at].known = Some(place);
                 self.then(at, Next::Open, STEP)

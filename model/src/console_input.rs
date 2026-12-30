@@ -51,6 +51,8 @@ pub const MAX_WAIT: u64 = 1000;
 pub const MOST: usize = 1024;
 const LINE: usize = 1024;
 const WAITING: usize = 2048;
+/// How many keys typed for lines are also kept as they came.
+const AHEAD: usize = 256;
 /// In the queue, where Ctrl-D ended the input.
 const END: u16 = 0x100;
 /// So long a program has to ask after a Ctrl-C it said it would hear of. The
@@ -97,6 +99,12 @@ pub struct Console {
     len: usize,
     /// How much of an escape sequence was typed, where lines are read.
     escape: Escape,
+    /// The keys that made the last `made` bytes to be read and the line: a
+    /// program that asks for keys after they were typed gets those, also the
+    /// ones that write nothing. More than there is room for: they are lost.
+    ahead: [u8; AHEAD],
+    typed: usize,
+    made: usize,
     stops: u8,
     /// Since when a Ctrl-C is not heard.
     unheard: Option<u64>,
@@ -119,7 +127,7 @@ impl Console {
     pub const fn new() -> Self {
         Self {
             owner: None, mode: LINES | ECHO, waiting: [0; WAITING], first: 0, count: 0, line: [0; LINE], len: 0,
-            escape: Escape::No, stops: 0, unheard: None,
+            escape: Escape::No, ahead: [0; AHEAD], typed: 0, made: 0, stops: 0, unheard: None,
         }
     }
 
@@ -131,7 +139,31 @@ impl Console {
             self.line.fill(0);
             (self.owner, self.mode, self.first, self.count, self.len) = (owner, LINES | ECHO, 0, 0, 0);
             (self.escape, self.stops, self.unheard) = (Escape::No, 0, None);
+            self.forget();
         }
+    }
+
+    fn forget(&mut self) {
+        self.ahead.fill(0);
+        (self.typed, self.made) = (0, 0);
+    }
+
+    /// From lines to keys: what was typed of them and not read is there at once.
+    fn as_keys(&mut self) {
+        let rest = self.count - self.made.min(self.count);
+        if (1..=AHEAD).contains(&self.typed) && rest + self.typed <= WAITING {
+            for n in rest..self.count {
+                self.waiting[(self.first + n) % WAITING] = 0;
+            }
+            self.line.fill(0);
+            (self.count, self.len) = (rest, 0);
+            for n in 0..self.typed {
+                self.push(u16::from(self.ahead[n]));
+            }
+        } else if self.room() > self.len {
+            self.give();
+        }
+        self.forget();
     }
 
     pub fn owner(&self) -> Option<u64> {
@@ -171,6 +203,7 @@ impl Console {
                 }
                 self.show(b"^C", screen);
                 (self.count, self.len, self.escape) = (0, 0, Escape::No);
+                self.forget();
                 self.stops = self.stops.wrapping_add(1);
                 self.unheard = self.unheard.or(Some(now));
             } else if self.mode & LINES == 0 {
@@ -179,7 +212,13 @@ impl Console {
                     self.show(if byte == b'\r' { b"\r\n" } else { core::slice::from_ref(&byte) }, screen);
                 }
             } else {
+                if let Some(room) = self.ahead.get_mut(self.typed) {
+                    *room = byte;
+                }
+                self.typed = self.typed.saturating_add(1);
+                let before = self.count;
                 self.edit(byte, screen);
+                self.made += self.count - before;
             }
         }
         Typed::Taken
@@ -303,9 +342,8 @@ impl Console {
             },
             (SYS_TERM_MODE, [mode, 0, 0]) if mode == KEEP || mode & !MODES == 0 => {
                 if mode != KEEP {
-                    if self.mode & LINES != 0 && mode & LINES == 0 && self.room() > self.len {
-                        // What was typed of a line is there at once.
-                        self.give();
+                    if self.mode & LINES != 0 && mode & LINES == 0 {
+                        self.as_keys();
                     }
                     self.mode = mode;
                     self.escape = Escape::No;
@@ -329,6 +367,7 @@ impl Console {
         if waiting(0) == END {
             self.first = (self.first + 1) % WAITING;
             self.count -= 1;
+            self.was_read();
             return Some(0);
         }
         let mut bytes = [0u8; MOST];
@@ -348,7 +387,17 @@ impl Console {
             self.first = (self.first + 1) % WAITING;
         }
         self.count -= n;
+        self.was_read();
         Some(n as u64)
+    }
+
+    /// Of keys that made a line that was read, none come again.
+    fn was_read(&mut self) {
+        if self.count == 0 && self.len == 0 && self.escape == Escape::No {
+            self.forget();
+        } else if self.count < self.made {
+            (self.typed, self.made) = (usize::MAX, self.count);
+        }
     }
 }
 
@@ -523,6 +572,42 @@ mod tests {
         desk.0.answered(b"\x1b[1;1R");
         assert_eq!((desk.read(9), desk.0.returns()), (Ok("\x1b[1;1R".into()), false));
         assert_eq!(desk.mode(32), EINVAL);
+    }
+
+    #[test]
+    fn keys_typed_before_a_program_asks_for_keys_are_not_lost() {
+        let mut desk = Desk::new();
+        // It had keys, starts another program, and will have keys again.
+        desk.mode(0);
+        desk.type_("k");
+        desk.mode(LINES);
+        desk.type_("x\x1b[A\r\x1b[Bab\x7f");
+        desk.mode(0);
+        assert_eq!(desk.read(99), Ok("kx\x1b[A\r\x1b[Bab\x7f".into()));
+        assert!(desk.0.ahead.iter().all(|&b| b == 0) && desk.0.waiting.iter().all(|&b| b == 0) && desk.0.line.iter().all(|&b| b == 0));
+        // A line that was read does not come again, nor one that was begun by then as keys.
+        desk.mode(LINES);
+        desk.type_("one\rtwo\rth\x1b[A");
+        assert_eq!(desk.read(99), Ok("one\n".into()));
+        desk.mode(0);
+        assert_eq!(desk.read(99), Ok("two\nth".into()));
+        desk.mode(LINES);
+        desk.type_("a\r\x04");
+        assert_eq!((desk.read(99), desk.read(99)), (Ok("a\n".into()), Ok("".into())));
+        desk.type_("\x1b[C");
+        desk.mode(0);
+        assert_eq!(desk.read(99), Ok("\x1b[C".into()), "all was read: the next are kept again");
+        // Too many: then as lines have them.
+        desk.mode(LINES);
+        desk.type_(&"y".repeat(AHEAD));
+        desk.type_("\x1b[A\r");
+        desk.mode(0);
+        assert_eq!(desk.read(999), Ok("y".repeat(AHEAD) + "\n"));
+        desk.mode(LINES);
+        desk.type_("z");
+        desk.mode(0);
+        desk.0.belongs_to(Some(9));
+        assert!(desk.0.ahead.iter().all(|&b| b == 0));
     }
 
     #[test]
