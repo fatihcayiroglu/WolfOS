@@ -184,7 +184,7 @@ unsafe impl Sync for Images {}
 static IMAGES: Images = Images {
     room: UnsafeCell::new([0; PLACES[PACKED.len()]]),
     states: [const { AtomicU8::new(Images::PACKED) }; PACKED.len()],
-    models: UnsafeCell::new(packed::Models::new()),
+    models: UnsafeCell::new(packed::Models::NONE),
     in_use: AtomicBool::new(false),
 };
 impl Images {
