@@ -11,8 +11,14 @@ use crate::html::{Document, Id, What};
 /// The largest size or space in pixels: sums of a page's stay far from the
 /// end of `i32`.
 const MOST: i32 = 20_000;
-/// How long a value may get when its variables are put in, and how often.
+/// How long a value may get when its variables are put in, and a length may be.
 const MOST_VALUE: usize = 2048;
+/// How many variables are put into one value: those that hold nothing do not
+/// make it longer.
+const MOST_PUT_IN: u32 = 1000;
+/// How deep brackets and functions of a length may lie in each other. Each takes
+/// some of a program's small stack, whatever a page says.
+const DEEPEST: u32 = 16;
 const MOST_VARIABLES: usize = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,16 +314,25 @@ fn colour(text: &str, on: u32) -> Option<Option<u32>> {
 
 /// A length: `em` and `rem` are in 64ths of a pixel.
 pub fn length(text: &str, em: i32, rem: i32, media: Media) -> Option<Length> {
+    if text.len() > MOST_VALUE {
+        return None;
+    }
+    length_in(text, em, rem, media, DEEPEST)
+}
+
+/// A length that may have functions `deep` in each other.
+fn length_in(text: &str, em: i32, rem: i32, media: Media, deep: u32) -> Option<Length> {
     let text = text.trim();
     let small = |value: i64| value.clamp(-i64::from(MOST), i64::from(MOST)) as i32;
     if let Some(inner) = text.strip_suffix(')') {
         let (name, inner) = inner.split_once('(')?;
+        let deep = deep.checked_sub(1)?;
         return match name.trim() {
-            "calc" | "" | "-webkit-calc" => sum(inner, em, rem, media, 6),
+            "calc" | "" | "-webkit-calc" => sum(inner, em, rem, media, deep),
             "min" | "max" | "clamp" => {
                 let mut all = Vec::new();
                 for part in inner.split(',') {
-                    all.push(sum(part, em, rem, media, 6)?);
+                    all.push(sum(part, em, rem, media, deep)?);
                 }
                 // How wide the room is, is not known yet: the window stands
                 // for it.
@@ -359,9 +374,6 @@ pub fn length(text: &str, em: i32, rem: i32, media: Media) -> Option<Length> {
 
 /// `100% - 2 * 1em`: what is in a `calc()`.
 fn sum(text: &str, em: i32, rem: i32, media: Media, deep: u32) -> Option<Length> {
-    if deep == 0 {
-        return None;
-    }
     let mut total = Length::default();
     let (mut rest, mut sign) = (text.trim(), 1);
     loop {
@@ -390,29 +402,38 @@ fn sum(text: &str, em: i32, rem: i32, media: Media, deep: u32) -> Option<Length>
     }
 }
 
+/// `2 * 1em / 3`: a sheet says how many factors there are, so none of them may
+/// take from the stack.
 fn product(text: &str, em: i32, rem: i32, media: Media, deep: u32) -> Option<Length> {
-    let text = text.trim();
-    if let Some((left, right)) = text.split_once('*').filter(|_| !text.starts_with('(')) {
-        let plain = |text: &str| number(text.trim()).filter(|(_, rest)| rest.is_empty()).map(|(value, _)| value);
-        let (by, what) = match (plain(left), plain(right)) {
-            (Some(by), _) => (by, right),
-            (_, Some(by)) => (by, left),
-            _ => return None,
-        };
-        let one = product(what, em, rem, media, deep - 1)?;
-        let times = |n: i32| (i64::from(n) * by / 1000).clamp(-1_000_000, 1_000_000) as i32;
-        return Some(Length { px: times(one.px).clamp(-MOST, MOST), part: times(one.part) });
+    let plain = |text: &str| number(text.trim()).filter(|(_, rest)| rest.is_empty()).map(|(value, _)| value);
+    let mut text = text.trim();
+    // What the length is multiplied with and divided by, in thousandths; the
+    // last ones are about it first.
+    let mut factors = Vec::new();
+    loop {
+        if let Some((left, right)) = text.split_once('*').filter(|_| !text.starts_with('(')) {
+            let (by, what) = match (plain(left), plain(right)) {
+                (Some(by), _) => (by, right),
+                (_, Some(by)) => (by, left),
+                _ => return None,
+            };
+            factors.push((by, 1000));
+            text = what.trim();
+        } else if let Some((left, right)) = text.rsplit_once('/').filter(|_| !text.ends_with(')')) {
+            factors.push((1000, plain(right).filter(|by| *by != 0)?));
+            text = left.trim();
+        } else {
+            break;
+        }
     }
-    if let Some((left, right)) = text.rsplit_once('/').filter(|_| !text.ends_with(')')) {
-        let (by, _) = number(right.trim()).filter(|(by, rest)| *by != 0 && rest.is_empty())?;
-        let one = product(left, em, rem, media, deep - 1)?;
-        let part = |n: i32| (i64::from(n) * 1000 / by).clamp(-1_000_000, 1_000_000) as i32;
-        return Some(Length { px: part(one.px).clamp(-MOST, MOST), part: part(one.part) });
-    }
-    match text.strip_prefix('(').and_then(|text| text.strip_suffix(')')) {
-        Some(inner) => sum(inner, em, rem, media, deep - 1),
-        None => length(text, em, rem, media),
-    }
+    let one = match text.strip_prefix('(').and_then(|text| text.strip_suffix(')')) {
+        Some(inner) => sum(inner, em, rem, media, deep.checked_sub(1)?)?,
+        None => length_in(text, em, rem, media, deep)?,
+    };
+    Some(factors.into_iter().rev().fold(one, |one, (times, by)| {
+        let part = |n: i32| (i64::from(n) * times / by).clamp(-1_000_000, 1_000_000) as i32;
+        Length { px: part(one.px).clamp(-MOST, MOST), part: part(one.part) }
+    }))
 }
 
 struct Maker<'a> {
@@ -424,7 +445,8 @@ struct Maker<'a> {
 }
 
 /// The value with each `var(--name, else)` replaced; `None` if one is missing.
-fn put_in(value: &str, variables: Option<&BTreeMap<String, String>>, deep: u32) -> Option<String> {
+/// `left` is how many more may be.
+fn put_in(value: &str, variables: Option<&BTreeMap<String, String>>, deep: u32, left: &mut u32) -> Option<String> {
     let mut out = String::new();
     let mut rest = value;
     while let Some(at) = rest.find("var(") {
@@ -443,7 +465,8 @@ fn put_in(value: &str, variables: Option<&BTreeMap<String, String>>, deep: u32) 
         if deep == 0 || out.len() + found.len() > MOST_VALUE {
             return None;
         }
-        out.push_str(&put_in(found.trim(), variables, deep - 1)?);
+        *left = left.checked_sub(1)?;
+        out.push_str(&put_in(found.trim(), variables, deep - 1, left)?);
         rest = &inner[end + 1..];
     }
     out.push_str(rest);
@@ -1033,7 +1056,7 @@ impl Maker<'_> {
         };
         for step in 0..4 {
             for Declaration { name, value, .. } in all().filter(|d| order(&d.name) == step) {
-                let value = if value.contains("var(") { put_in(value, style.variables.as_deref(), 6) } else { Some(value.clone()) };
+                let value = if value.contains("var(") { put_in(value, style.variables.as_deref(), 6, &mut { MOST_PUT_IN }) } else { Some(value.clone()) };
                 if let Some(value) = value {
                     self.put(name, &value, &mut style, parent);
                 }
@@ -1155,6 +1178,69 @@ mod tests {
         }
         assert_eq!(["12", "px", "auto", "calc(", "calc()", "calc(1 / 0)", "1furlong", "", "calc(1px +)", "min()"].map(one), [None; 10]);
         assert_eq!(one(&std::format!("calc({}1px{})", "(".repeat(500), ")".repeat(500))), None);
+    }
+
+    #[test]
+    fn factors_are_counted_however_many() {
+        let one = |text| length(text, 20 * 64, 16 * 64, WINDOW).map(|length| length.of(400));
+        for (text, wanted) in [
+            ("calc(2*3*4px)", 24), ("calc(2 * 6px / 3)", 4), ("calc(96px / 2 / 3 / 4)", 4), ("calc(2px * 3 * (1px + 1px))", -1), ("calc(3 * (1px + 1px))", 6),
+            ("calc((1px + 1px) / 2)", 1), ("calc(calc(1px + 1px) + min(3px, 4px))", 5), ("calc(1px * calc(2px))", -1), ("calc(10px / 4 * 2)", 4),
+        ] {
+            assert_eq!(one(text), (wanted >= 0).then_some(wanted), "{text}");
+        }
+    }
+
+    /// What a program has for its stack (ADR-0438).
+    fn on_a_small_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(64 << 10).spawn(test).unwrap().join().unwrap();
+    }
+
+    /// `n` of `open`, then `1px`, then `n` of `close`.
+    fn nested(open: &str, close: &str, n: usize) -> String {
+        std::format!("calc({}1px{})", open.repeat(n), close.repeat(n))
+    }
+
+    #[test]
+    fn no_sum_takes_the_whole_stack() {
+        on_a_small_stack(|| {
+            for n in [500, 100_000] {
+                for (open, close) in [("1*", ""), ("", "*1"), ("", "/1"), ("(", ")"), ("calc(", ")"), ("min(", ")"), ("1*(", ")"), ("(", ")/1"), ("1*calc(1px + ", ")"), ("1*", "/1")] {
+                    let text = nested(open, close, n);
+                    let found = length(&text, 1024, 1024, WINDOW);
+                    // Factors alone need no stack: they count up to a value's length. That
+                    // the length comes before several of them is not understood yet.
+                    let counts = text.len() <= MOST_VALUE && !text[5..].contains('(') && close != "*1";
+                    assert_eq!(found, counts.then(|| Length::px(1)), "{n} of {open:?} and {close:?}");
+                }
+            }
+            // As deep as it may be, and one more.
+            for open in ["(", "calc(", "min(", "1px - calc("] {
+                assert!(length(&nested(open, ")", DEEPEST as usize - 1), 1024, 1024, WINDOW).is_some(), "{open}");
+                assert_eq!(length(&nested(open, ")", DEEPEST as usize), 1024, 1024, WINDOW), None, "{open}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_page_with_endless_factors_is_still_shown() {
+        for value in [nested("1*", "", 1000), nested("calc(", ")", 1000)] {
+            for html in [std::format!("<p id=a style='width:{value};color:red'>"), std::format!("<style>p{{width:{value};color:red}}</style><p id=a>")] {
+                let css = std::format!("p{{width:{value};margin:{value};color:red}} @media (min-width:{value}){{p{{color:red}}}}");
+                on_a_small_stack(move || assert_eq!(look(&css, &html, "a").colour, 0xffff_0000));
+            }
+        }
+    }
+
+    #[test]
+    fn variables_of_nothing_do_not_take_forever() {
+        let mut css = String::from("p{--v0:;");
+        for n in 1..=5 {
+            css += &std::format!("--v{n}:{};", std::format!("var(--v{})", n - 1).repeat(200));
+        }
+        css += "color:var(--v5) red;background:var(--v1) blue}";
+        let a = look(&css, "<p id=a>", "a");
+        assert_eq!((a.colour, a.ground), (Base::LIGHT.text, Some(0xff00_00ff)));
     }
 
     #[test]

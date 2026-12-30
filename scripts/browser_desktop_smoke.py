@@ -6,7 +6,8 @@ would. This host's OpenSSL serves pages made here, and what it was asked for
 decides, with the pixels of QEMU's screen:
 
 - a page with its sheet and picture: their colours are on the screen;
-- a link is followed and gone back from; a form goes with the address and
+- a link is followed to a page whose sheet would take the whole stack or
+  forever, and gone back from; a form goes with the address and
   another as a body, with what was typed;
 - the page tries what must not happen: a script, a picture that
   could be read on the way, a file of the disk, a server whose certificate is
@@ -144,7 +145,9 @@ def pages(site: Site, plain: Site, other: Site, others: str, elsewhere: Site) ->
 <p><a href="get-it">save</a> <a href="https://10.0.2.2:{other.port}/other">other</a> <a href="file:ca.pem">file</a>""".encode()),
         "/look.css": ("text/css", b"body{background:#135731;color:#fff}.box{background:#e12dc4;width:200px;height:50px}@import url(/imported.css);"),
         "/wolf.png": ("image/png", png(12, 6, PICTURE)),
-        "/two": (html, f"""<title>Second</title><h1>İki</h1><p id=part>two
+        # Sums that once took the whole stack, and variables of nothing that took forever.
+        "/two": (html, f"""<title>Second</title><style>b{{width:calc({"1*" * 1000}1px);height:{"calc(" * 1000}1px{")" * 1000};
+--v0:;{"".join(f"--v{n}:{f'var(--v{n - 1})' * 200};" for n in range(1, 6))}color:var(--v5) red}}</style><h1>İki</h1><p id=part><b>two</b>
 <a href="https://{others}:{elsewhere.port}/else">else</a>""".encode()),
         "/find": (html, b"<title>Found</title>found"),
         "/post": (html, b"<title>Posted</title>posted"),
