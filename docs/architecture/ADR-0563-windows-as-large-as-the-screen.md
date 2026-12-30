@@ -12,6 +12,9 @@ is no `/proc/mounts`, and could not learn when a file changed.
 - **A window may be as large as 1920x1080, if there is memory for it.** 1024x768 is sure
   for each of the four windows, as before. More comes from memory that is free when a
   window is made or its size changed; if there is none, it is as large as is sure.
+- **A window that gets another size keeps what it shows** until its program has drawn it
+  again; only what is new is empty. It was cleared before, and one that changes its size
+  as its texts come, as GTK's do, was dark each time for up to a second.
 - Programs ask how large a window can be now: call 104, `Window::most()` in Rust,
   `wolf_win_most` in C. WolfWin and WolfDarwin tell their programs a screen of that size,
   and WolfLinux's Wayland server a display of that size.
@@ -33,7 +36,8 @@ is no `/proc/mounts`, and could not learn when a file changed.
 
 ## Evidence
 
-- Host tests: sizes with and without memory for them; the server's answer to who asks for
+- Host tests: sizes with and without memory for them; what stays of a window's picture
+  when it grows, shrinks or gets finer; the server's answer to who asks for
   frames; each file of `/proc`, one of them against Linux' own; what `inotify` tells for
   each kind of change, and that events nobody reads don't pile up.
 - `tests/linux/net.c` asks for both, and for the room, on Linux itself and in WolfOS; the

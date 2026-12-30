@@ -12,7 +12,8 @@ that wanted letters other than the terminal's had to bring a font. WolfBridge
   first one.
 - `WIN_SIZE(handle, width << 16 | height)` (94): another size, as when the person
   drags the window's corner. It becomes as large as there is room for, is
-  cleared, and an `EV_RESIZE` says how large.
+  cleared, and an `EV_RESIZE` says how large. (Since ADR-0563 it is not cleared: what it
+  shows stays until the program draws again, and only what is new is empty.)
 - `FONTS(offset, buffer, length)` (95): part of the TrueType collection WolfOS
   starts with, at most 64 KiB at once; all zeros ask for its size. It is the same
   for every program and not secret. A program draws its own letters with it.
