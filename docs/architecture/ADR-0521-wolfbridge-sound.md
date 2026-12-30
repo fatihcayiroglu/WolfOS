@@ -38,4 +38,5 @@ many of them for one beep or for `timeGetTime`.
 - QEMU only; no physical sound device was tried.
 - After `waveOutReset` up to 200 ms that the device already has still sound.
 - The person alone sets the volume of the device; a program sets its own sounds'.
-- No compressed formats, `mciSendString`, `mmio*`, DirectSound or WASAPI.
+- No compressed formats, `mciSendString` or `mmio*`. DirectSound and WASAPI came with
+  ADR-0555.
