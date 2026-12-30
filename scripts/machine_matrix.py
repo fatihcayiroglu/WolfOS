@@ -146,8 +146,9 @@ def run(iso: Path, machine: Machine, work: Path) -> dict:
     try:
         deadline = time.monotonic() + 240
         qmp = Qmp(host, deadline)
-        wait_for(proc, out, b"WOLFOS_MACHINE ", deadline)
-        wait_for(proc, out, b"\n", deadline, out.find(b"WOLFOS_MACHINE "))
+        # The machine's line comes just before READY.
+        wait_for(proc, out, b"WOLFOS_DESKTOP_READY ", deadline)
+        wait_for(proc, out, b"\n", deadline, out.find(b"WOLFOS_DESKTOP_READY "))
         row["desktop"] = True
         if machine.keyboard != "none":
             start = len(out)
