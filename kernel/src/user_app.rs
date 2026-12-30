@@ -118,7 +118,7 @@ pub static PROGRAMS: [(&str, &str); 39] = [
     ("mac", "runs a program for macOS: mac PROGRAM [WORDS] (Rust)"),
 ];
 
-/// Their ELF images, in the same order, packed (ADR-0546).
+/// Their ELF images, in the same order, packed (ADR-0562).
 static PACKED: [&[u8]; PROGRAMS.len()] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.packed")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.packed")),
@@ -174,6 +174,9 @@ const PLACES: [usize; PACKED.len() + 1] = {
 struct Images {
     room: UnsafeCell<[u8; PLACES[PACKED.len()]]>,
     states: [AtomicU8; PACKED.len()],
+    /// What unpacking needs beside it, for one at a time.
+    models: UnsafeCell<packed::Models>,
+    in_use: AtomicBool,
 }
 // SAFETY: `get` gives a part of the room to one writer, and to readers only after
 // that one is done.
@@ -181,6 +184,8 @@ unsafe impl Sync for Images {}
 static IMAGES: Images = Images {
     room: UnsafeCell::new([0; PLACES[PACKED.len()]]),
     states: [const { AtomicU8::new(Images::PACKED) }; PACKED.len()],
+    models: UnsafeCell::new(packed::Models::new()),
+    in_use: AtomicBool::new(false),
 };
 impl Images {
     const PACKED: u8 = 0;
@@ -193,8 +198,15 @@ impl Images {
         let at = unsafe { self.room.get().cast::<u8>().add(PLACES[index]) };
         match self.states[index].compare_exchange(Self::PACKED, Self::BUSY, Ordering::Acquire, Ordering::Acquire) {
             Ok(_) => {
-                // SAFETY: only who made it busy has this part, until it is ready.
-                packed::unpack(PACKED[index], unsafe { core::slice::from_raw_parts_mut(at, count) })?;
+                if self.in_use.swap(true, Ordering::Acquire) {
+                    self.states[index].store(Self::PACKED, Ordering::Release);
+                    return None;
+                }
+                // SAFETY: only who made it busy has this part, until it is ready, and
+                // only who set `in_use` has the models.
+                let done = packed::unpack(PACKED[index], unsafe { core::slice::from_raw_parts_mut(at, count) }, unsafe { &mut *self.models.get() });
+                self.in_use.store(false, Ordering::Release);
+                done?;
                 self.states[index].store(Self::READY, Ordering::Release);
             }
             Err(Self::READY) => {}

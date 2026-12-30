@@ -515,23 +515,30 @@ fn nm_symbol(output: &str, name: &str) -> u64 {
     matches[0]
 }
 
-/// Pack every application for the kernel, and look that it comes back (ADR-0546).
+/// Pack every application for the kernel, and look that it comes back (ADR-0562).
 fn pack_apps() {
     for source in ["build/pack.rs", "model/src/packed.rs"] {
         println!("cargo:rerun-if-changed={source}");
     }
-    for entry in fs::read_dir(env::var_os("OUT_DIR").unwrap()).expect("OUT_DIR") {
-        let elf = entry.expect("a file of OUT_DIR").path();
-        let name = elf.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if !name.starts_with("wolfos-app-") || !name.ends_with(".elf") {
-            continue;
+    let mut all: Vec<_> = fs::read_dir(env::var_os("OUT_DIR").unwrap()).expect("OUT_DIR").map(|entry| entry.expect("a file of OUT_DIR").path()).collect();
+    all.retain(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("wolfos-app-") && name.ends_with(".elf")));
+    // The largest first: each processor takes the next one.
+    all.sort_by_cached_key(|path| std::cmp::Reverse(fs::metadata(path).expect("an application").len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            scope.spawn(|| {
+                while let Some(elf) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let whole = fs::read(elf).expect("an application");
+                    let small = pack::pack(&whole);
+                    let mut back = vec![0; packed::length(&small)];
+                    let is_whole = packed::unpack(&small, &mut back, &mut packed::Models::new()).is_some() && back == whole;
+                    assert!(is_whole, "{} does not come back", elf.display());
+                    fs::write(elf.with_extension("packed"), small).expect("a packed application");
+                }
+            });
         }
-        let whole = fs::read(&elf).expect("an application");
-        let small = pack::pack(&whole);
-        let mut back = vec![0; packed::length(&small)];
-        assert!(packed::unpack(&small, &mut back).is_some() && back == whole, "{name} does not come back");
-        fs::write(elf.with_extension("packed"), small).expect("a packed application");
-    }
+    });
 }
 
 fn main() {
