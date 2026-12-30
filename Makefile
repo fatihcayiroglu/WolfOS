@@ -21,6 +21,8 @@ else ifeq ($(FLAVOR),desktop-ap-stall)
 FEATURES := --features desktop-ap-stall
 else ifeq ($(FLAVOR),x2apic-handover)
 FEATURES := --features x2apic-handover
+else ifeq ($(FLAVOR),live-usb)
+FEATURES := --features live-usb
 else ifeq ($(FLAVOR),pmm-high-memory)
 FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
@@ -676,6 +678,8 @@ machine-matrix-smoke:
 live-usb-smoke:
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/live_usb_smoke.py $(OUT)/wolfos-normal.iso
+	$(MAKE) iso FLAVOR=live-usb
+	python3 scripts/live_usb_smoke.py $(OUT)/wolfos-live-usb.iso --live
 
 .PHONY: desktop-idle-smoke
 desktop-idle-smoke:

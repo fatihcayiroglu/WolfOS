@@ -375,8 +375,9 @@ mod user_trap;
 // Weighted round robin over the desktop's processes (ADR-0346).
 #[cfg(wolfos_desktop)]
 mod run_queue;
-// A persistent disk without DMA: ATA PIO on a legacy IDE channel (ADR-0342).
-#[cfg(wolfos_desktop)]
+// A persistent disk without DMA: ATA PIO on a legacy IDE channel (ADR-0342);
+// not in a live start, which uses no disk of the machine's (ADR-0604).
+#[cfg(all(wolfos_desktop, not(feature = "live-usb")))]
 mod ata_pio;
 #[cfg(any(test, wolfos_desktop))]
 mod desktop_shell;
