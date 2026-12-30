@@ -1,5 +1,13 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (17) — WolfFS veri hatası düzeltildi; 64 parça (0557) yazılıyor
+
+- main'de (0535'ten beri) ciddi hata: 1 MiB'tan büyük, parça parça yazılan dosya komşu dosyanın bloklarına taşabiliyordu
+  (`wolffs_parts.rs` `free_from`). PR 706'nın son commit'i düzeltir; iki yeni sınama eski kodda kırmızıdır.
+- Yerel dal `pieces` (yedekte `backup/vigilant-curie` içinde değil): 0557, dosyalar 64 parçaya kadar. PR 706'dan sonra ayrı PR.
+- Sırada: PR 706 tam P0 ve uyarı denetimi, merge, main P0.
+- Boş: ADR 0558, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (16) — WolfTerminal'de arama (0556)
 
 - `pe32` `5023c88`: 0556, Ctrl+Shift+F ile eski ve görünen satırlarda arama (`kernel/src/terminal.rs` `find`, çubuk
