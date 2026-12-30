@@ -65,7 +65,7 @@ static void say(uint32_t object, uint32_t code, const uint32_t *words, int count
 /* What was told. */
 static uint32_t heard[16 * 1024];
 static size_t held;
-static int globals, formats, configured, synced, entered, keys, pressed, menu_shown, frames, released, copied, pasted, closed, offers;
+static int globals, formats, configured, synced, entered, keys, pressed, menu_shown, frames, waits, released, copied, pasted, closed, offers;
 static int width = 300, height = 200, wanted_width, wanted_height;
 static uint32_t key_map_size, offer, last_serial;
 static char typed[8];
@@ -93,7 +93,9 @@ static void window(void)
 {
     draw(pixels, width * height, RED);
     uint32_t buffer = buffer_of(0, width, height);
-    SAY(SURFACE, 3, FRAME);
+    /* Two sizes can come before the first is shown: the number is free only then. */
+    if (!waits) SAY(SURFACE, 3, FRAME);
+    waits = 1;
     show(SURFACE, buffer, width, height);
     SAY(buffer, 0);
 }
@@ -187,6 +189,7 @@ static void told(uint32_t object, uint32_t code, uint32_t *w)
         close_menu();
     } else if (object == FRAME) {
         frames++;
+        waits = 0;
     } else if (object >= BUFFERS && object < 0xff000000) {
         released++;
     } else if (object == KEYBOARD && code == 0) {
