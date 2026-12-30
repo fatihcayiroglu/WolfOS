@@ -1,5 +1,20 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (3) — ses gerilemesi, ölçülü açılış, WolfStart'ın yazması
+
+- Main `6587f2c` P0 koşusu 52640573414 yeşil. Yerel `wolfbridge` `ac21e98` (hepsi yedekte): 0534..0540.
+- Ses gerilemesi iki commit'ten geliyordu, ikisi de düzeltildi: 0534'ten beri her kopya bit bit ikinci bir CRC sayıyordu (`ff72cf9`),
+  0535'ten beri her ad araması 16384 yuvanın hepsini geziyordu (`26be686`). `protected_desktop_load_smoke.py` artık ilk denemede geçiyor.
+- 0539 ölçülü açılış: `vault set start`; kanıt `scripts/measured_start_smoke.py` (OVMF + swtpm, `make measured-start-smoke`, P0'da yeni adım,
+  `ovmf` paketi). WolfSettings'te parola, yedek anahtar, TPM, dosyalar ve kendi kilitlenme satırları.
+- 0540: WolfStart denemeleri NVMe ve SATA diske de yazıyor. Önce eski IDE kapısı olmayan makinede güncelleme hiç başlamıyordu.
+  `model/src/start_disk.rs`, `start/src/controllers.rs`; kanıt `qemu_desktop_install_smoke.py`.
+- 26be686'da geçen yerel kapı: protected-desktop, e1000e. Oturum sınaması bir betik yarışından düştü (düzeltildi); uyku sınamasında
+  bir ses parçası yan yük altında bölündü, sakin makinede üç kez geçti.
+- ac21e98'de tam yerel kapı koşuyor; geçerse yeni PR (0534..0540) açılır.
+- Sırada: WolfLinux (ADR 0541). `syscall` buyruğu WolfOS'ta #UD verir, program bunu `TRAPS` ile kendisi karşılayabilir (ADR-0514).
+- Boş: ADR 0541, sistem çağrısı 97.
+
 ## Güncelleme 2026-12-30 (2) — WolfBrowser
 
 - Yerel `wolfbridge` `8683a8e`: 0538 WolfBrowser (`user/page` motor, `user/browse` program, `scripts/browser_desktop_smoke.py`
