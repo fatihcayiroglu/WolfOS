@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (27) — 2026-12-30, 20.40 UTC: main'in kırmızısı, GTK sınaması bitti
+
+- main `08d81e4` (#710, donanım oturumu): `desktop-programs` **kırmızı**. Neden #710 değil: `tests/linux/window.c` iki `configure` üst üste gelince
+  kullanımdaki numarayı yeniden kullanıyordu. Düzeltme #711'de (head `caea7830`, main ile birleşik); P0 sürüyor, `compare` yeşil.
+- Yerelde, #711'in üstünde: `int3` SIGTRAP verir; `make desktop-gtk-smoke` (Makefile + p0.yml); pencere boyut değiştirince silinmez
+  (`Compositor::resize_kept`). Yeni ISO ile smoke'lar yineleniyor; önceki ISO'da linux, windows, mac, session, vfs, smp, clock, soak,
+  many_files, family, packages, people, slots, seal, screens, access geçti.
+- Sonra: #711 yeşilse birleştir, main P0'ı doğrula, 0562/0563 için yeni PR.
+- **Sıradaki iş, ADR-0564:** WolfFS adları 32 bayt ve 8 kademe; gerçek programlar takılıyor. Tasarım: tür 3 kayıt, adın devamı (`parent` = sahibin yuvası),
+  mühürlü adlar için `Cipher` ek kaydı da çevirir, superblock'ta yeni bit; `model/src/vfs_path.rs`, `recovery_path_contract.rs`, `wolf_files.rs` sınırları.
+- Boş: ADR 0564, sistem çağrısı 106.
+
 ## Güncelleme (26) — 2026-12-30, 19.20 UTC: GTK programları (ADR-0562, 0563)
 
 - #711 head `9caaa3e6`: `compare`, `desktop-programs` yeşil; `normal-boot`, `build-and-boot` sürüyor. O bitmeden dala yeni commit itilmez;
