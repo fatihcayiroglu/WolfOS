@@ -1,5 +1,13 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (23) — 2026-12-30, 15.50 UTC
+
+- **main** `99e1e2f` (#707); P0'ı `52770944848` sürüyor. **#708** head `7d82a19`: warning audit başarılı, P0 `52771850769` sürüyor. İkisi yeşil olmadan merge yok.
+- **#709** (`claude/browser-css-calc-crash`, `bdd793f`) başka bir oturumun: WolfBrowser'da CSS `calc()` yığını tüketiyordu. Dokunulmadı; `user/page/src/style.rs` değişiyor.
+- **Dal `cocoa`** (ADR-0560, #708'in üstünde): CoreGraphics, CoreText, Wayland istemcisi ve AppKit yazıldı, **hepsi 0 hata, 0 uyarıyla derleniyor**. WolfOS içinde henüz denenmedi.
+- Sırada: libui'nin `timer`, `histogram`, `controlgallery` programları ve bir GLFW denemesi (yalnızca WolfOS içinde çalıştırılır), ADR-0560 metni, yol haritası satırı, ADR-0544 sınırları, mac smoke'a testler, tam kapılar, PR.
+- Boş: ADR 0561, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (22) — PR 707 main'de, WolfDarwin'de Objective-C çalışıyor
 
 - PR 707 (0557 + 0558) birleşti: main `99e1e2f`. PR P0 `52757976214` ve uyarı denetimi yeşil, 0 uyarı. Main P0 `52770944848` sürüyor.
