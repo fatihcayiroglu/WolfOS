@@ -74,6 +74,7 @@ PAINT_WINDOW_2 = "WOLFOS_APP_WINDOW pid=10 handle=0x201 width=240 height=160 tit
 PAINT_CLOSED = "WOLFOS_APP_WINDOWS_CLOSED pid=10 windows=1"
 PAINT_KILLED = ("WOLFOS_APP_EXIT name=paint pid=10 exit=-9 cpl3=1 own_cr3=1 preemptive=1 syscalls=4 ticks=0 "
                 "frames_freed=7 pmm_no_leak=1")
+MEMORY_LINE = "WOLFOS_DESKTOP_MEMORY free_frames=95115 volume_free_kib=4091"
 HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=4115"
 # Every C and Rust program maps itself a stack: 16 pages, a table, a record.
 STACKS = {pid: f"WOLFOS_APP_HEAP_FREED pid={pid} frames=18" for pid in (14, 15, 16, 17, 20, 21)}
@@ -153,6 +154,7 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
             "WOLFOS_NETWORK_OFFLINE adapters=1 drivers=0", "WOLFOS_BOOT_OK"] + ([files_line] if files_line else []) + [ready_line, VIEWPORT_LINE]
     rows += events if events is not None else [
         "WOLFOS_DESKTOP_COMMAND name=mem",
+        MEMORY_LINE,
         "WOLFOS_DESKTOP_COMMAND name=cpu",
         "WOLFOS_DESKTOP_COMMAND name=help",
         "WOLFOS_DESKTOP_COMMAND name=help",
@@ -410,6 +412,13 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
             "WOLFOS_DESKTOP_COMMAND name=mem\r\n", "WOLFOS_DESKTOP_COMMAND name=mem\r\n" + VIEWPORT_LINE + "\r\n")
         with self.assertRaises(ValueError):
             validate(late, SHUTDOWN, 0)
+
+    def test_the_free_memory_is_told_once_and_is_possible(self):
+        for replacement in ("", MEMORY_LINE + "\r\n" + MEMORY_LINE, MEMORY_LINE + " extra=1",
+                            MEMORY_LINE.replace("95115", "0"), MEMORY_LINE.replace("4091", "4096"),
+                            MEMORY_LINE.replace("4091", "none")):
+            with self.assertRaises(ValueError):
+                validate(log().replace(MEMORY_LINE, replacement), SHUTDOWN, 0)
 
     def test_ready_line_is_parsed_and_strict(self):
         r = ready(log())
