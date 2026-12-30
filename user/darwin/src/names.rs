@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{cxx, cxxlib, file, folder, load, math, memory, options, person, process, signal, spawn, stdio, stream, string, system, thread, time, unwind};
+use crate::{cxx, cxxlib, file, folder, load, lookup, math, memory, options, person, process, queue, signal, socket, spawn, stdio, stream, string, system, thread, time, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -40,6 +40,12 @@ names! {
         lround modf modff nearbyint nextafter nextafterf nexttoward pow powf remainder remainderf rint rintf round roundf scalb scalbln sin
         sinf sinh sinhf sqrt sqrtf tan tanf tanh tanhf tgamma tgammaf trunc truncf y0 y1 yn]
     [memory aligned_alloc calloc free malloc malloc_size posix_memalign realloc reallocf valloc]
+    [lookup
+        freeaddrinfo gai_strerror getaddrinfo gethostbyname getnameinfo inet_addr inet_aton inet_ntoa inet_ntop inet_pton]
+    [queue kevent kqueue]
+    [socket
+        accept bind connect getpeername getsockname getsockopt if_indextoname if_nametoindex listen recv recvfrom recvmsg send sendmsg
+        sendto setsockopt shutdown socket socketpair]
     [options getopt getopt_long]
     [person
         getegid geteuid getgid getgrgid getgrgid_r getgrnam getgrnam_r getgroups getpwnam getpwnam_r getpwuid getpwuid_r getuid setgid
@@ -221,6 +227,7 @@ fn thing(name: &str) -> Option<*const ()> {
         "___stdinp" => stdio::named(0),
         "___stdoutp" => stdio::named(1),
         "___stderrp" => stdio::named(2),
+        "_h_errno" => lookup::H_ERRNO.at(),
         "_optarg" => options::WORD.at().cast(),
         "_optind" => options::NEXT.at().cast(),
         "_opterr" => options::SAY.at().cast(),

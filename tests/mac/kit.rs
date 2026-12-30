@@ -1,11 +1,13 @@
 //! Rust's own library on macOS, for scripts/qemu_desktop_mac_smoke.py: threads,
-//! panics that are caught, files, time and processes as every program in Rust
+//! panics that are caught, files, time, sockets and processes as every program in Rust
 //! has them. Ends with 49.
 
 use std::{
     collections::HashMap,
     env, fs,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
+    os::unix::net::UnixStream,
     panic,
     process::{Command, Stdio, exit},
     sync::{Arc, Barrier, Condvar, Mutex, OnceLock, RwLock, atomic::{AtomicUsize, Ordering}, mpsc},
@@ -111,6 +113,44 @@ fn files() -> io::Result<()> {
     Ok(())
 }
 
+fn sockets() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let at = listener.local_addr()?;
+    let server = thread::spawn(move || {
+        for one in listener.incoming().take(3) {
+            let (mut from, mut to) = (one.as_ref().unwrap(), one.as_ref().unwrap());
+            io::copy(&mut from, &mut to).unwrap();
+        }
+    });
+    let all: Vec<_> = (0..3u8)
+        .map(|n| {
+            thread::spawn(move || {
+                let mut one = TcpStream::connect_timeout(&at, Duration::from_secs(5)).unwrap();
+                one.set_nodelay(true).unwrap();
+                one.write_all(&vec![n; 3000]).unwrap();
+                one.shutdown(Shutdown::Write).unwrap();
+                let mut back = Vec::new();
+                one.read_to_end(&mut back).unwrap();
+                assert!(back == vec![n; 3000]);
+            })
+        })
+        .collect();
+    all.into_iter().for_each(|t| t.join().unwrap());
+    server.join().unwrap();
+    assert_eq!(TcpStream::connect(at).unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+    let (one, other) = (UdpSocket::bind("127.0.0.1:0")?, UdpSocket::bind("127.0.0.1:0")?);
+    one.set_read_timeout(Some(Duration::from_millis(40)))?;
+    assert_eq!(one.recv(&mut [0; 9]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    other.send_to(b"letter", one.local_addr()?)?;
+    let mut room = [0; 9];
+    assert_eq!(one.recv_from(&mut room)?, (6, other.local_addr()?));
+    assert!(("localhost", 80).to_socket_addrs()?.any(|a| a.to_string() == "127.0.0.1:80"));
+    let (mut near, far) = UnixStream::pair()?;
+    drop(far);
+    assert_eq!(near.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    Ok(())
+}
+
 fn processes() -> io::Result<()> {
     let own = env::current_exe()?;
     let mut child = Command::new(&own).arg("child").env("WOLF", "grey").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -140,6 +180,7 @@ fn main() {
     panics();
     threads();
     files().unwrap();
+    sockets().unwrap();
     assert!(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() > 1_700_000_000);
     if env::args().nth(1).is_none() {
         processes().unwrap();

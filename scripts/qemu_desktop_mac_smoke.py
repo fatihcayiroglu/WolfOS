@@ -4,7 +4,8 @@
 `check` looks whether text, files, time, threads, signals and other processes are
 as macOS has them; it is there with both ways to say what has to be put right in
 a program when it starts. `throws` throws in C++, and `kit` is a program in Rust with
-Rust's own library, whose panics are caught. ripgrep and fd search the disk, jq
+Rust's own library, whose panics are caught. `net` tries sockets and `kqueue` within
+the machine. ripgrep and fd search the disk, jq
 reformats a file and Ninja builds what is not up to date, as they were published
 for macOS. A program that breaks its memory ends alone, and `linux` does not take
 one for its own. On one processor and on two.
@@ -27,7 +28,7 @@ from qemu_desktop_linux_smoke import RECORD, drive
 from wolffs_image import Volume
 
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
-PROGRAMS = ["check", "chained", "throws", "threw", "kit", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "chained", "throws", "threw", "kit", "net", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
 # What is run and how it ends.
 RUNS = [
     ("mac check", 47),
@@ -35,6 +36,7 @@ RUNS = [
     ("mac throws", 48),
     ("mac threw", 48),
     ("mac kit", 49),
+    ("mac net", 50),
     ("mac into found rg -n wolves", 0),
     ("mac rg nothing poem", 1),
     ("mac into names fd check", 0),
