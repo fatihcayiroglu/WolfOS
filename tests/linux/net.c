@@ -18,6 +18,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -187,6 +188,61 @@ static void letters(void)
     ASK(send(two, "gone", 4, 0) == 4 && FAILS(recv(two, text, sizeof text, 0), ECONNREFUSED));
     close(two);
     close(three);
+}
+
+/* Say `text`, with open files. */
+static ssize_t say_with(int to, const char *text, const int *files, int count)
+{
+    char control[CMSG_SPACE(4 * sizeof(int))] = {0};
+    struct iovec piece = {(void *)text, strlen(text)};
+    struct msghdr message = {.msg_iov = &piece, .msg_iovlen = 1, .msg_control = control, .msg_controllen = CMSG_SPACE(count * sizeof(int))};
+    struct cmsghdr *head = CMSG_FIRSTHDR(&message);
+    *head = (struct cmsghdr){.cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS, .cmsg_len = CMSG_LEN(count * sizeof(int))};
+    memcpy(CMSG_DATA(head), files, count * sizeof(int));
+    return sendmsg(to, &message, 0);
+}
+/* Hear so much; the files that came, and how many. */
+static ssize_t hear_with(int from, char *text, size_t size, int *files, int *count, int room, int *flags)
+{
+    char control[CMSG_SPACE(4 * sizeof(int))];
+    struct iovec piece = {text, size};
+    struct msghdr message = {.msg_iov = &piece, .msg_iovlen = 1, .msg_control = control, .msg_controllen = room ? CMSG_SPACE(room * sizeof(int)) : 0};
+    ssize_t length = recvmsg(from, &message, MSG_CMSG_CLOEXEC);
+    struct cmsghdr *head = CMSG_FIRSTHDR(&message);
+    *count = 0;
+    if (head && head->cmsg_level == SOL_SOCKET && head->cmsg_type == SCM_RIGHTS) {
+        *count = (head->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        memcpy(files, CMSG_DATA(head), *count * sizeof(int));
+    }
+    *flags = message.msg_flags;
+    return length;
+}
+/* Open files go with what is said to the other end. */
+static void files_sent(void)
+{
+    int ends[2], hole[2], came[4], count, flags;
+    char text[32] = "";
+    ASK(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0 && pipe(hole) == 0);
+    ASK(write(ends[0], "one", 3) == 3 && say_with(ends[0], "two", hole, 2) == 3 && say_with(ends[0], "three", hole, 1) == 5);
+    close(hole[1]);
+    /* What was said before is heard with it, but nothing of the next one. */
+    ASK(hear_with(ends[1], text, 32, came, &count, 4, &flags) >= 3 && !memcmp(text, "one", 3));
+    if (!count) ASK(hear_with(ends[1], text, 32, came, &count, 4, &flags) == 3 && !memcmp(text, "two", 3));
+    ASK(count == 2 && !(flags & MSG_CTRUNC) && fcntl(came[1], F_GETFD) == FD_CLOEXEC);
+    /* It is the same pipe, open as long as that one is. */
+    ASK(write(came[1], "deep", 4) == 4 && read(hole[0], text, 32) == 4 && !memcmp(text, "deep", 4));
+    ASK(close(came[1]) == 0 && read(came[0], text, 32) == 0 && close(came[0]) == 0);
+    /* Without room for them they are let go, which is told. */
+    ASK(hear_with(ends[1], text, 32, came, &count, 0, &flags) == 5 && count == 0 && (flags & MSG_CTRUNC));
+    close(hole[0]);
+    int file = memfd_create("sent", 0);
+    ASK(write(file, "shared", 6) == 6 && say_with(ends[1], "x", &file, 1) == 1 && close(file) == 0);
+    ASK(hear_with(ends[0], text, 1, came, &count, 4, &flags) == 1 && count == 1 && pread(came[0], text, 6, 0) == 6 && !memcmp(text, "shared", 6));
+    close(came[0]);
+    int none = 999;
+    ASK(FAILS(say_with(ends[0], "x", &none, 1), EBADF));
+    close(ends[0]);
+    close(ends[1]);
 }
 
 static void unix_ones(void)
@@ -374,6 +430,7 @@ int main(void)
     streams();
     letters();
     unix_ones();
+    files_sent();
     events();
     loop();
     printf("net: %d questions, %d wrong\n", asked, wrong);

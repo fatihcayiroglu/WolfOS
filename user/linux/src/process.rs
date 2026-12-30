@@ -7,6 +7,7 @@
 use alloc::{rc::Rc, string::String, vec, vec::Vec};
 
 use crate::{
+    shared::Source,
     family,
     files::Body,
     linux::{Answer, Linux, Stop},
@@ -226,8 +227,8 @@ impl Linux {
         out.give(&self.vectors_of_mine()[..])?;
         // The files its memory is from, then those it has open.
         let mut bodies: Vec<Rc<Body>> = Vec::new();
-        let regions: Vec<_> = self.space.regions().map(|(at, end, prot, source)| (at, end, prot, source.map(|(body, offset)| (body.clone(), offset)))).collect();
-        for body in regions.iter().filter_map(|r| r.3.as_ref()).map(|s| s.0.clone()).chain(self.table.bodies()) {
+        let regions: Vec<_> = self.space.regions().map(|(at, end, prot, source)| (at, end, prot, source.map(|(source, offset)| (source.clone(), offset)))).collect();
+        for body in regions.iter().filter_map(|r| r.3.as_ref()).map(|s| s.0.body.clone()).chain(self.table.bodies()) {
             if !bodies.iter().any(|b| Rc::ptr_eq(b, &body)) {
                 bodies.push(body);
             }
@@ -240,8 +241,8 @@ impl Linux {
         self.table.show(out, which)?;
         out.number(regions.len() as u64)?;
         for (at, end, prot, source) in &regions {
-            let (body, offset) = source.as_ref().map_or((0, 0), |(body, offset)| (which(body), *offset));
-            for number in [*at, *end, u64::from(*prot), body, offset] {
+            let (body, offset, shared) = source.as_ref().map_or((0, 0, false), |(source, offset)| (which(&source.body), *offset, source.shared));
+            for number in [*at, *end, u64::from(*prot) | u64::from(shared) << 8, body, offset] {
                 out.number(number)?;
             }
         }
@@ -293,7 +294,7 @@ impl Linux {
         linux.table = open::Table::shown(way, body)?;
         for _ in 0..way.number(0)? {
             let [at, end, prot, from, offset] = [way.number(0)?, way.number(0)?, way.number(0)?, way.number(0)?, way.number(0)?];
-            let source = body(from).map(|body| (body, offset));
+            let source = body(from).map(|body| (Source { body, shared: prot >> 8 != 0 }, offset));
             linux.space.map(Some(at), end.checked_sub(at).ok_or(EINVAL)?, prot as u8, source)?;
         }
         loop {
@@ -314,6 +315,7 @@ impl Linux {
             way.bytes(&mut bytes)?;
             linux.space.keep(at, bytes.into());
         }
+        linux.have_shared();
         // Its number is known here before its parent may have said it.
         board.is(at, wolfos::pid() as u32);
         if tell != 0 {

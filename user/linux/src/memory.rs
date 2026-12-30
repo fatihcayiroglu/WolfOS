@@ -1,9 +1,9 @@
 //! The program's memory: `space` on WolfOS's calls, and what is at the
 //! addresses it gives.
 
-use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 
-use crate::{files::Body, linux::Linux};
+use crate::{files::Body, linux::Linux, shared::Source};
 use wolfos::sys;
 use wolfos_linuxabi::{PAGE, errno::*, space::{Fault, Pages, READ, WRITE}};
 
@@ -21,7 +21,7 @@ impl Machine {
 const MOST: u64 = 4096;
 
 impl Pages for Machine {
-    type Source = Rc<Body>;
+    type Source = Source;
 
     fn map(&mut self, at: u64, count: u64) -> bool {
         let mut done = 0;
@@ -45,10 +45,13 @@ impl Pages for Machine {
             panic!("pages at {at:#x} could not be protected");
         }
     }
-    fn fill(&mut self, source: &Rc<Body>, offset: u64, at: u64, length: u64) -> bool {
+    fn fill(&mut self, source: &Source, offset: u64, at: u64, length: u64) -> bool {
         // SAFETY: `space` just made these pages, to write.
         let room = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, length as usize) };
-        source.read_all(offset, room).is_ok()
+        match &*source.body {
+            Body::Memory(memory) if source.shared => memory.map(offset, at, room),
+            body => body.read_all(offset, room).is_ok(),
+        }
     }
     fn take(&mut self, at: u64) -> Box<[u8]> {
         // SAFETY: a page that is there; every one can be read.

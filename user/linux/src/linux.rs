@@ -8,6 +8,7 @@
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 
 use crate::{
+    desk::Called,
     family, files,
     global::Global,
     memory::{self, Machine},
@@ -37,11 +38,17 @@ pub struct Linux {
     pub turn: bool,
     /// Whether the kernel tells the ticks.
     clocked: bool,
+    /// Shared memory that the program has mapped once more than it is: where,
+    /// and how much.
+    pub twice: Vec<(u64, u64)>,
     pub table: Table,
     pub here: String,
     /// Where the memory of `brk` begins, ends, and may end.
     pub brk: (u64, u64),
     pub actions: [Action; signal::COUNT as usize + 1],
+    /// Who has windows, and the tick they were served last.
+    pub desks: Vec<Called>,
+    pub served: u64,
     /// Signals for whichever thread takes them.
     pub pending: Vec<Why>,
     /// The tick `SIGALRM` is due at, and how many ticks after it again.
@@ -86,10 +93,13 @@ impl Linux {
             last: wolfos::pid() as u32,
             turn: false,
             clocked: false,
+            twice: Vec::new(),
             table: Table::new(),
             here: String::from("/"),
             brk: (from, from),
             actions: [Action::default(); signal::COUNT as usize + 1],
+            desks: Vec::new(),
+            served: 0,
             pending: Vec::new(),
             alarm: None,
             mask: 0o022,
@@ -242,6 +252,7 @@ impl Linux {
             }
             self.hear();
             self.ring();
+            self.serve_desks();
             let begin = self.threads.iter().position(|t| t.id == self.running).unwrap_or(0) + usize::from(core::mem::take(&mut self.turn));
             let order: Vec<u32> = (0..self.threads.len()).map(|n| self.threads[(begin + n) % self.threads.len()].id).collect();
             for id in order {
@@ -262,6 +273,10 @@ impl Linux {
         let mut until = self.alarm.map_or(u64::MAX, |(at, _)| at);
         for wait in self.threads.iter().filter_map(|t| t.wait) {
             until = until.min(if wait.outside { now + 1 } else { wait.until });
+        }
+        // Neither do windows.
+        if !self.desks.is_empty() {
+            until = until.min(now + 1);
         }
         // A Ctrl-C does not wake it.
         let ticks = until.saturating_sub(now).clamp(1, if self.hears { 10 } else { 100 });
@@ -293,7 +308,7 @@ impl Linux {
             wolfos::call(sys::FS_BASE, own, 0, 0);
         }
         self.loaded = (id, own);
-        let clocked = self.threads.len() > 1 || self.alarm.is_some() || !self.started.is_empty() || family::others().is_some() || self.hears;
+        let clocked = self.threads.len() > 1 || self.alarm.is_some() || !self.desks.is_empty() || !self.started.is_empty() || family::others().is_some() || self.hears;
         if clocked != self.clocked {
             self.clocked = clocked;
             trap::ask(clocked);

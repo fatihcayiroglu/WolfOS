@@ -4,6 +4,7 @@ use alloc::{rc::Rc, string::String, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 
 use crate::{
+    shared::Source,
     event::{Timer, Watch},
     family,
     files::{self, Body, How, What},
@@ -549,6 +550,10 @@ impl Linux {
         // Who waits for a futex is only woken by name.
         self.threads.iter_mut().filter(|t| t.id != id && t.call.is_some_and(|c| c.number != 202)).for_each(|t| t.woken = true);
     }
+    /// The same when it was no thread that changed it.
+    pub fn wake_all(&mut self) {
+        self.threads.iter_mut().filter(|t| t.wait.is_some() && t.call.is_some_and(|c| c.number != 202)).for_each(|t| t.woken = true);
+    }
 
     pub fn read(&mut self, number: u64, at: u64, length: u64, place: Option<u64>) -> Answer {
         let open = self.table.get(number)?;
@@ -732,6 +737,9 @@ impl Linux {
                 Ok(0)
             }
             6 | 7 | 37 | 38 => Ok(0),
+            // ADD_SEALS, GET_SEALS
+            1033 => self.seals(&open, Some(value)),
+            1034 => self.seals(&open, None),
             // GETPIPE_SZ
             1032 => match &open.kind {
                 Kind::Reads(pipe) => Ok(pipe.room() as u64),
@@ -870,15 +878,27 @@ impl Linux {
             if !open.reads() {
                 return Err(EACCES.into());
             }
+            if flags & 15 != PRIVATE && matches!(**body, Body::Memory(_)) {
+                if offset % PAGE != 0 || prot & 2 != 0 && !open.writes() {
+                    return Err(if offset % PAGE != 0 { EINVAL } else { EACCES }.into());
+                }
+                if flags & NOREPLACE != 0 && !self.space.is_free(at, length) {
+                    return Err(EEXIST.into());
+                }
+                return self.map_shared((flags & (FIXED | NOREPLACE) != 0).then_some(at), length, prot as u8, body, offset);
+            }
             if flags & 15 != PRIVATE && prot & 2 != 0 {
                 // What is written there would have to reach the file.
                 return Err(ENODEV.into());
             }
-            Some((body.clone(), offset))
+            Some((Source { body: body.clone(), shared: false }, offset))
         };
         let fixed = flags & (FIXED | NOREPLACE) != 0;
         if flags & NOREPLACE != 0 && !self.space.is_free(at, length) {
             return Err(EEXIST.into());
+        }
+        if fixed {
+            self.let_go(at, length)?;
         }
         Ok(self.space.map(fixed.then_some(at), length, prot as u8, source)?)
     }

@@ -19,6 +19,7 @@ use crate::{
     global::Global,
     kind,
     process::{Out, Way},
+    shared::Memory,
     time,
 };
 use wolfos::{File, NewFile};
@@ -40,6 +41,8 @@ pub enum Body {
     Held(Held),
     /// In this program itself.
     Within(&'static [u8]),
+    /// It is nowhere but in memory, where others may see it change.
+    Memory(Memory),
 }
 
 /// Contents in memory, the same for all who have the file open.
@@ -108,6 +111,7 @@ impl Body {
             }
             Self::Held(held) => held.size,
             Self::Within(bytes) => bytes.len() as u64,
+            Self::Memory(memory) => memory.size(),
         }
     }
     pub fn date(&self) -> u64 {
@@ -115,6 +119,7 @@ impl Body {
             Self::Kept(kept) => kept.date.get(),
             Self::Held(held) => held.date,
             Self::Within(_) => 0,
+            Self::Memory(memory) => memory.date.get(),
         }
     }
 
@@ -129,6 +134,7 @@ impl Body {
                 to[..count].copy_from_slice(&from[..count]);
                 Ok(count)
             }
+            Self::Memory(memory) => Ok(memory.read(at, to)),
             Self::Within(bytes) => {
                 let from = bytes.get(usize::try_from(at).unwrap_or(usize::MAX)..).unwrap_or(&[]);
                 let count = from.len().min(to.len());
@@ -175,11 +181,14 @@ impl Body {
     fn kept(&self) -> Result<&Kept, u64> {
         match self {
             Self::Kept(kept) => Ok(kept),
-            Self::Held(_) | Self::Within(_) => Err(EBADF),
+            Self::Held(_) | Self::Within(_) | Self::Memory(_) => Err(EBADF),
         }
     }
 
     pub fn write(&self, at: u64, from: &[u8]) -> Result<(), u64> {
+        if let Self::Memory(memory) = self {
+            return memory.write(at, from);
+        }
         let kept = self.kept()?;
         kept.own_turn()?;
         let end = at.checked_add(from.len() as u64).filter(|&end| end <= MOST).ok_or(EFBIG)? as usize;
@@ -195,6 +204,9 @@ impl Body {
     }
 
     pub fn cut(&self, size: u64) -> Result<(), u64> {
+        if let Self::Memory(memory) = self {
+            return memory.cut(size);
+        }
         let kept = self.kept()?;
         if size > MOST {
             return Err(EFBIG);
@@ -212,7 +224,7 @@ impl Body {
     pub fn save(&self) -> Result<(), u64> {
         match self {
             Self::Kept(kept) => kept.save(),
-            Self::Held(_) | Self::Within(_) => Ok(()),
+            Self::Held(_) | Self::Within(_) | Self::Memory(_) => Ok(()),
         }
     }
 
@@ -225,7 +237,7 @@ impl Body {
                 kept.look_again();
                 Ok(())
             }
-            Self::Held(_) | Self::Within(_) => Ok(()),
+            Self::Held(_) | Self::Within(_) | Self::Memory(_) => Ok(()),
         }
     }
 
@@ -252,6 +264,10 @@ impl Body {
                 out.number(held.size)?;
                 out.number(held.date)?;
             }
+            Self::Memory(memory) => {
+                out.number(4)?;
+                memory.show(out)?;
+            }
             Self::Within(_) => {
                 out.number(3)?;
                 out.text("")?;
@@ -262,7 +278,11 @@ impl Body {
         Ok(())
     }
     pub fn shown(way: &mut impl Way) -> Result<Rc<Self>, u64> {
-        let (which, native) = (way.number(0)?, way.text("")?);
+        let which = way.number(0)?;
+        if which == 4 {
+            return Memory::shown(way).map(|memory| Rc::new(Self::Memory(memory)));
+        }
+        let native = way.text("")?;
         let (size, date) = (way.number(0)?, way.number(0)?);
         let on_volume = |native| Held { native, file: RefCell::new(None), used: Cell::new(0), size, date };
         match which {
@@ -430,6 +450,11 @@ fn have(native: &str) -> Result<File, u64> {
 /// is saved meanwhile is not missed.
 fn sequence() -> u32 {
     family::board().map_or(0, |board| board.sequence())
+}
+
+/// A file without a name that has these bytes.
+pub fn nameless(bytes: Vec<u8>) -> Rc<Body> {
+    keep(None, bytes, 0, 0)
 }
 
 fn keep(native: Option<String>, bytes: Vec<u8>, date: u64, seen: u32) -> Rc<Body> {

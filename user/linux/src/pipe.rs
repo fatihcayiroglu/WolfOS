@@ -1,12 +1,12 @@
 //! Pipes: between threads here, and between processes on the family's board.
 
-use alloc::{collections::VecDeque, rc::Rc};
+use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ops::Deref,
 };
 
-use crate::family;
+use crate::{family, open::Open};
 use wolfos_linuxabi::{
     errno::*,
     family::{Board, Moved},
@@ -24,6 +24,11 @@ pub struct Pipe {
     shared: Cell<Option<usize>>,
     /// Grows with whatever comes, for `epoll`'s edges.
     came: Cell<u64>,
+    /// Open files that were sent with a byte (`SCM_RIGHTS`), by how many were
+    /// written before it; and how many were written and read here.
+    rights: RefCell<VecDeque<(u64, Vec<Rc<Open>>)>>,
+    written: Cell<u64>,
+    taken: Cell<u64>,
 }
 
 impl Pipe {
@@ -52,6 +57,39 @@ impl Pipe {
         if self.shared.get().is_some() { wolfos_linuxabi::family::PIPE } else { PIPE }
     }
     pub fn read(&self, to: &mut [u8]) -> Moved {
+        // The files of two messages are never told as one's.
+        let most = self.rights.borrow().get(1).map_or(usize::MAX, |(at, _)| at.saturating_sub(self.taken.get()).max(1) as usize);
+        let most = most.min(to.len());
+        let moved = self.read_any(&mut to[..most]);
+        if let Moved::Bytes(count) = moved {
+            self.taken.set(self.taken.get() + count as u64);
+        }
+        moved
+    }
+    /// The files that came with what was read.
+    pub fn rights(&self) -> Vec<Rc<Open>> {
+        let mut rights = self.rights.borrow_mut();
+        let mut all = Vec::new();
+        while rights.front().is_some_and(|(at, _)| *at < self.taken.get()) {
+            all.extend(rights.pop_front().map(|(_, files)| files).unwrap_or_default());
+        }
+        all
+    }
+    /// Whether somebody in this process reads it: nobody else can be given
+    /// files.
+    pub fn is_read_here(&self) -> bool {
+        self.readers.get() != 0
+    }
+    /// Write, and have `files` go with the first of it.
+    pub fn write_with(&self, from: &[u8], files: Vec<Rc<Open>>) -> Moved {
+        let at = self.written.get();
+        let moved = self.write(from);
+        if !files.is_empty() && matches!(moved, Moved::Bytes(1..)) {
+            self.rights.borrow_mut().push_back((at, files));
+        }
+        moved
+    }
+    fn read_any(&self, to: &mut [u8]) -> Moved {
         if let Some((board, n)) = self.board() {
             return board.read_pipe(n, to);
         }
@@ -76,6 +114,13 @@ impl Pipe {
         Moved::Bytes(bytes.len().min(to.len()))
     }
     pub fn write(&self, from: &[u8]) -> Moved {
+        let moved = self.write_any(from);
+        if let Moved::Bytes(count) = moved {
+            self.written.set(self.written.get() + count as u64);
+        }
+        moved
+    }
+    fn write_any(&self, from: &[u8]) -> Moved {
         self.came.set(self.came.get() + 1);
         if let Some((board, n)) = self.board() {
             return board.write_pipe(n, from);

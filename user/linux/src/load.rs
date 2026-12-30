@@ -3,6 +3,7 @@
 use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
 
 use crate::{
+    shared::Source,
     files::{self, Body, How, What},
     kind,
     linux::Linux,
@@ -136,6 +137,8 @@ impl Linux {
 
     fn placed(&mut self, full: &str, main: File, other: Option<File>, words: &[Vec<u8>], surroundings: &[Vec<u8>]) -> Result<(), Refused> {
         let (from, to) = (crate::memory::FROM, crate::memory::TO);
+        self.let_go(from, to - from)?;
+        self.twice.clear();
         self.space.unmap(from, to - from)?;
         self.brk = (from, from);
         let base = self.place(&main)?;
@@ -224,7 +227,7 @@ impl Linux {
             if part.stored == 0 {
                 continue;
             }
-            self.space.map(Some(at), stored, part.prot, Some((file.body.clone(), part.offset - gap)))?;
+            self.space.map(Some(at), stored, part.prot, Some((Source { body: file.body.clone(), shared: false }, part.offset - gap)))?;
             // What is behind the file's part in its last page is not its.
             let rest = stored.next_multiple_of(PAGE) - stored;
             if part.prot & WRITE != 0 && rest != 0 {
