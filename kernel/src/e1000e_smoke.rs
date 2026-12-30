@@ -442,7 +442,10 @@ pub(crate) fn serve(
     probes: impl FnOnce(&mut Io<'_, '_>, &Frames) -> Result<(), &'static str>,
 ) -> Result<Evidence, &'static str> {
     let (mut port, mac, mut random) = start(frames, controller_was_enabled)?;
-    crate::net_device::run(&mut port, mac, &mut random, desktop)?;
+    #[cfg(protected_desktop)]
+    crate::net_device::run(&mut crate::net_route::Route::new(&mut port, Some(mac)), Some(mac), &mut random, desktop)?;
+    #[cfg(not(protected_desktop))]
+    crate::net_device::run(&mut port, Some(mac), &mut random, desktop)?;
     probe(frames, &mut port, mac, probes)?;
     Ok(Evidence { mac, link: e1000e::link(&Regs) })
 }

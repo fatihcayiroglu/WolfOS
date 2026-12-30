@@ -27,7 +27,8 @@ window or the volume loses a little of each time was seen by no test.
 
 - Host tests for what counts as lost and as slow.
 - `make desktop-soak-smoke` on QEMU q35 with two processors.
-- SOAK
+- For 20 minutes: 113 rounds with 1243 programs. After the second and after the
+  last there were 95089 free frames and 65466 KiB free on the disk.
 
 ## Limits
 

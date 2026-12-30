@@ -598,6 +598,13 @@ desktop-mac-smoke: mac-programs
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_mac_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/mac
 
+# An adapter and a telephone on USB bring the network (ADR-0548).
+.PHONY: desktop-usb-network-smoke
+desktop-usb-network-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_usb_network_smoke.py
+	python3 scripts/qemu_desktop_usb_network_smoke.py $(OUT)/wolfos-normal.iso
+
 # A USB camera's pictures and microphone on the desktop (ADR-0486).
 .PHONY: desktop-camera-smoke
 desktop-camera-smoke:

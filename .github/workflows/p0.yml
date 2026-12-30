@@ -475,6 +475,8 @@ jobs:
         run: make desktop-fault-smoke
       - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
         run: make desktop-camera-smoke
+      - name: A network plugged into USB on the desktop, an adapter and a telephone, with broken and late answers, pulled out, and beside a built-in one
+        run: make desktop-usb-network-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten
         run: make desktop-bluetooth-smoke
       - name: A USB speaker and a headset with a microphone on the desktop take over what sounds and give it back, sample for sample

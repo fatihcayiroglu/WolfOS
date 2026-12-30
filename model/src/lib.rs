@@ -33,6 +33,7 @@ pub mod power_policy;
 pub mod panel_light;
 pub mod power_sensors;
 pub mod usb_ledger;
+pub mod usb_net;
 pub mod usb_video;
 pub mod display_features;
 pub mod bmp;
