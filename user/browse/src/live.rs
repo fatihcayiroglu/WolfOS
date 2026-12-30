@@ -292,18 +292,12 @@ impl Browser {
                         self.say("the page wanted to open another");
                     }
                 }
-                Wish::Rename(to) => {
-                    let whole = to.split('#').next().unwrap_or("");
-                    if let Some(from) = From::parse(whole).filter(|from| site_of(from) == site_of(&self.page.from)) {
-                        if self.page.document.first("base").is_none() {
-                            self.page.base = from.clone();
-                        }
-                        self.address = from.text();
-                        self.page.from = from;
-                        if self.on != On::Address {
-                            self.field = Field::new(&self.address);
-                        }
-                        self.stale = true;
+                Wish::Rename(to, comes) => {
+                    if !self.rename(&to) {
+                    } else if !comes {
+                        self.tab.rename(&to);
+                    } else if let Ok(ticket) = self.tab.begin(&to) {
+                        let _ = self.tab.finish(ticket, true);
                     }
                 }
                 Wish::Send { form, by } => {
@@ -327,6 +321,32 @@ impl Browser {
                 Wish::Console(_) | Wish::Ask(_) => {}
             }
         }
+    }
+
+    /// The page is at another address of its site.
+    fn rename(&mut self, to: &str) -> bool {
+        let whole = to.split('#').next().unwrap_or("");
+        let Some(from) = From::parse(whole).filter(|from| site_of(from) == site_of(&self.page.from)) else { return false };
+        if self.page.document.first("base").is_none() {
+            self.page.base = from.clone();
+        }
+        self.address = from.text();
+        self.page.from = from;
+        if self.on != On::Address {
+            self.field = Field::new(&self.address);
+        }
+        self.stale = true;
+        true
+    }
+
+    /// Back or on, if that is a place the page itself was at.
+    pub fn travel(&mut self, on: bool) -> bool {
+        let Some(Some(to)) = self.with(|scripts, shown| scripts.travel(shown, if on { 1 } else { -1 })) else { return false };
+        self.rename(&to);
+        if let Some((_, name)) = to.split_once('#') {
+            self.to_name(name);
+        }
+        true
     }
 
     /// Whether the page has something to do now, or in how many ticks.

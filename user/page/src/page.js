@@ -978,19 +978,25 @@
     get ancestorOrigins() { return []; },
   };
   for (const name of ["protocol", "host", "hostname", "port", "pathname", "search", "hash"]) define(location, name, () => new URL(location.href)[name], (value) => { const url = new URL(location.href); url[name] = value; goes(url.href, false); });
-  let remembered = null, length = 1;
+  // The places this page was at, its own and those in it, and which it is at.
+  const past = [{ address: location.href, kept: null }];
+  let at_past = 0;
+  const come = (address, kept) => { past.length = at_past + 1; past.push({ address, kept }); if (past.length > 32) past.shift(); at_past = past.length - 1; };
   const history = {
-    get length() { return length; }, get state() { return remembered; }, scrollRestoration: "auto",
-    pushState(what, _, to) { moved(what, to); length++; }, replaceState(what, _, to) { moved(what, to); },
+    get length() { return past.length; }, get state() { return past[at_past].kept; }, scrollRestoration: "auto",
+    pushState(what, _, to) { moved(what, to, true); }, replaceState(what, _, to) { moved(what, to, false); },
     back() { ask("history", -1); }, forward() { ask("history", 1); }, go(by) { if (by) ask("history", Math.sign(by)); else ask("reload"); },
   };
-  const moved = (what, to) => {
+  const moved = (what, to, comes) => {
+    const kept = structuredClone(what);
+    let address = location.href;
     if (to !== undefined && to !== null) {
       const url = new URL(to, document.baseURI);
       if (url.origin !== location.origin) refuse("SecurityError", "another site's address cannot be shown");
-      ask("rename", url.href);
+      address = url.href;
     }
-    remembered = structuredClone(what);
+    ask("rename", address, comes);
+    if (comes) come(address, kept); else past[at_past] = { address, kept };
   };
 
   // What a site keeps, as long as the window is open; one tab's own, as long as it is.
@@ -1290,7 +1296,16 @@
       case "submit": { const form = wrap(given[0]); if (form.noValidate || form.checkValidity()) sent(form, wrap(given[1])); return; }
       case "answer": { const [number, why, status, url, headers, text] = given; const one = asked.get(number); if (!one) return; asked.delete(number); if (why) one.no(new TypeError(why)); else { const answer = new Response(text, { status, url, headers }); one.yes(answer); } return; }
       case "failed": own.failed(given[0]); return;
-      case "hash": send(new kindOf.HashChangeEvent("hashchange", { oldURL: given[0], newURL: given[1] }), window); return;
+      case "travel": {
+        const to = past[at_past + given[0]], from = location.href;
+        if (!to) return;
+        at_past += given[0];
+        ask("went", to.address);
+        send(new kindOf.PopStateEvent("popstate", { state: to.kept }), window);
+        if (to.address !== from && to.address.split("#")[0] === from.split("#")[0]) send(new kindOf.HashChangeEvent("hashchange", { oldURL: from, newURL: to.address }), window);
+        return to.address;
+      }
+      case "hash": come(given[1], null); send(new kindOf.HashChangeEvent("hashchange", { oldURL: given[0], newURL: given[1] }), window); return;
     }
   };
 })

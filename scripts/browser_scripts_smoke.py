@@ -39,12 +39,13 @@ const box = document.createElement('div');
 box.className = 'box';
 box.innerHTML = '<b>press</b> <i>here</i>';
 document.getElementById('app').append(box);
-box.addEventListener('click', event => { box.style.background = '#e12dc4'; tell('clicked', {n: counter.up(), on: event.target.tagName, left: event.clientX > 0}) });
+box.addEventListener('click', event => { box.style.background = '#e12dc4'; tell('clicked', {n: counter.up(), on: event.target.tagName, left: event.clientX > 0}); history.pushState('deep', '', '/deep') });
 document.querySelector('form').addEventListener('submit', event => {
   event.preventDefault();
   tell('typed', {value: new FormData(event.target).get('q'), keys, inputs});
 });
 let keys = '', inputs = 0;
+addEventListener('popstate', event => tell('back', {path: location.pathname, state: event.state, list: history.length}));
 document.addEventListener('keydown', event => { keys += event.key });
 document.querySelector('input').oninput = () => inputs++;
 addEventListener('load', async () => {
@@ -166,9 +167,12 @@ def browsing(desktop: Seen, root: Path, site: Site, elsewhere: Site, others: str
     time.sleep(2)
     if desktop.screen(root, "clicked").get(CLICKED, 0) < 20_000:
         raise ValueError("the click did not change the page")
-    if any(path == "/sent" for _, path, *_ in site.seen):
-        raise ValueError("a form was sent that the script kept")
-    print("PASS: scripts hear the keyboard, the mouse and a form before it is sent", flush=True)
+    key(desktop, "alt", "left")
+    expect("gone back", told(site, "back", begun), {"path": "/app", "state": None, "list": 2})
+    if any(path in ("/sent", "/deep") for _, path, *_ in site.seen):
+        raise ValueError("a form or a place of the page was asked for that the script kept")
+    expect("asked for since", site.paths()[begun:], ["POST /told?typed", "POST /told?clicked", "POST /told?back"])
+    print("PASS: scripts hear the keyboard, the mouse and the way back, and a form before it is sent", flush=True)
 
     def visit(address: str) -> None:
         key(desktop, "ctrl", "l")

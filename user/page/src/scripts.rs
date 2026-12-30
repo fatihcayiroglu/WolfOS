@@ -116,6 +116,18 @@ pub struct Place {
     pub language: &'static str,
 }
 
+impl Place {
+    /// Be at another address, and what is beside it too unless the page says
+    /// where that is; the old one.
+    fn go(&mut self, to: &str) -> String {
+        let whole = |address: &str| String::from(address.split('#').next().unwrap_or(""));
+        if self.base == whole(&self.address) {
+            self.base = whole(to);
+        }
+        core::mem::replace(&mut self.address, to.into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub number: u32,
@@ -134,7 +146,7 @@ pub enum Wish {
     Reload,
     History(i32),
     /// Show this address for the page, of the same site.
-    Rename(String),
+    Rename(String, bool),
     Ask(Request),
     Send { form: Id, by: Option<Id> },
     /// Do what a click there does by itself.
@@ -440,9 +452,11 @@ impl World {
                 if policy::origin(words(0)) != policy::origin(&self.place.address) {
                     return Err("another site's address cannot be shown".into());
                 }
-                self.place.address = words(0).into();
-                self.wish(Wish::Rename(words(0).into()));
+                self.place.go(words(0));
+                self.wish(Wish::Rename(words(0).into(), is_on(1)));
             }
+            // One of the places the page was at.
+            "went" => _ = self.place.go(words(0)),
             "fetch" => return Ok(self.fetch(given).map_or(Data::None, text)),
             "newElement" => {
                 let made = self.shown.document.new_element(words(0));
@@ -924,9 +938,17 @@ impl Scripts {
 
     /// A place in the page was gone to.
     pub fn renamed(&mut self, shown: &mut Shown, address: &str) {
-        let old = core::mem::replace(&mut self.world.borrow_mut().place.address, address.into());
+        let old = self.world.borrow_mut().place.go(address);
         if old != address {
             self.tell(shown, "hash", [text(&old), text(address)].into());
+        }
+    }
+
+    /// Go back (-1) or on (1) if that is a place this page was at; its address.
+    pub fn travel(&mut self, shown: &mut Shown, by: i32) -> Option<String> {
+        match self.tell(shown, "travel", [Data::Number(by.into())].into())? {
+            Data::Text(address) => Some(address),
+            _ => None,
         }
     }
 
