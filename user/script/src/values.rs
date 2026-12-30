@@ -238,7 +238,7 @@ impl Engine {
             Two::In => {
                 let Value::Object(object) = right else { return self.wrong("in needs an object") };
                 let key = self.key(&left)?;
-                Value::Bool(self.has(object, key))
+                Value::Bool(self.has(object, key)?)
             }
             Two::InstanceOf => Value::Bool(self.is_of(&left, &right)?),
             _ => {
@@ -286,7 +286,11 @@ impl Engine {
         }
         let Value::Object(prototype) = self.get(class, names::PROTOTYPE)? else { return Ok(false) };
         let Value::Object(object) = value else { return Ok(false) };
-        let mut at = self.heap.object(*object).parent;
+        let mut object = *object;
+        while let Kind::Proxy { target, .. } = self.heap.object(object).kind {
+            object = target;
+        }
+        let mut at = self.heap.object(object).parent;
         while let Some(parent) = at {
             if parent == prototype {
                 return Ok(true);

@@ -50,7 +50,7 @@ impl Engine {
 
     fn described_in(&mut self, value: &Value, depth: u32) -> alloc::string::String {
         use crate::heap::{Held, Kind};
-        use alloc::string::String;
+        use alloc::{string::String, vec::Vec};
         let Value::Object(object) = value else {
             return if let Value::Text(text) = value && depth > 0 { alloc::format!("{:?}", text.string()) } else { self.told_of(value) };
         };
@@ -66,7 +66,9 @@ impl Engine {
             return "…".into();
         }
         let (list, mut all) = (matches!(it.kind, Kind::List(_)), String::new());
-        for (at, key) in self.seen_keys(*object).into_iter().take(30).enumerate() {
+        // A proxy would have to be asked.
+        let keys = if matches!(it.kind, Kind::Proxy { .. }) { Vec::new() } else { self.seen_keys(*object).unwrap_or_default() };
+        for (at, key) in keys.into_iter().take(30).enumerate() {
             if at > 0 {
                 all += ", ";
             }
@@ -74,7 +76,7 @@ impl Engine {
                 all += &self.shown(key);
                 all += ": ";
             }
-            let held = self.own(*object, key).map(|property| property.held);
+            let held = self.own(*object, key).ok().flatten().map(|property| property.held);
             all += &if let Some(Held::Value(value)) = held { self.described_in(&value, depth + 1) } else { "…".into() };
         }
         if list { alloc::format!("[{all}]") } else { alloc::format!("{{{all}}}") }

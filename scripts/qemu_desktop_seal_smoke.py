@@ -18,8 +18,11 @@ import time
 
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_hibernate_smoke import command as line_of, say
-from qemu_desktop_pictures_smoke import DISK_BYTES
 from wolffs_image import Volume
+
+# All of the disk is gone over, which has to last until the power is cut: a fast
+# machine was done with 64 MiB before that.
+DISK_BYTES = 192 << 20
 
 # Typed with the same keys on a Turkish keyboard, which a new desktop has.
 FIRST, SECOND = "a grey wolf at 3", "she boards a boat"

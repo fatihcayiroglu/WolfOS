@@ -43,6 +43,11 @@ words! {
     25 EMPTY "",
     26 FLAGS "flags",
     27 SOURCE "source",
+    28 HAS "has",
+    29 DELETE "deleteProperty",
+    30 OWN_KEYS "ownKeys",
+    31 APPLY "apply",
+    32 CONSTRUCT "construct",
 }
 
 /// Symbols by their place, the first four being the language's.

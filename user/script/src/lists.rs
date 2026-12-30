@@ -2,6 +2,7 @@
 use alloc::vec::Vec;
 
 use crate::heap::*;
+use crate::names;
 use crate::own::at;
 use crate::run::{Engine, Got};
 use crate::values;
@@ -110,7 +111,14 @@ impl Engine {
     }
 
     pub fn is_list(&self, value: &Value) -> bool {
-        matches!(value, Value::Object(object) if matches!(self.heap.object(*object).kind, Kind::List(_)))
+        match value {
+            Value::Object(object) => match self.heap.object(*object).kind {
+                Kind::List(_) => true,
+                Kind::Proxy { target, .. } => self.is_list(&Value::Object(target)),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     fn goes_through(&mut self, this: &Value, what: What) -> Got<Value> {
@@ -132,7 +140,18 @@ impl Engine {
                 return Ok(done);
             }
         }
-        self.wrong("this is no list")
+        if !matches!(this, Value::Object(_)) {
+            return self.wrong("this is no list");
+        }
+        // What only looks like one, or is behind a proxy.
+        let mut values = self.items(this)?;
+        let done = change(&mut values);
+        let length = values.len();
+        for (value, at) in values.into_iter().zip(0..) {
+            self.set(this, Key::index(at), value, true)?;
+        }
+        self.set(this, names::LENGTH, Value::Number(length as f64), true)?;
+        Ok(done)
     }
 
     fn flatten(&mut self, values: Vec<Value>, depth: f64, all: &mut Vec<Value>) -> Got<()> {
@@ -174,7 +193,7 @@ fn new_list(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value> {
 
 fn splice(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<Value> {
     let length = match this {
-        Value::Object(object) => if let Kind::List(values) = &engine.heap.object(*object).kind { values.len() } else { 0 },
+        Value::Object(object) => if let Kind::List(values) = &engine.heap.object(*object).kind { values.len() } else { engine.items(this)?.len() },
         _ => 0,
     };
     let from = engine.place(given.first(), length, if given.is_empty() { length } else { 0 })?;

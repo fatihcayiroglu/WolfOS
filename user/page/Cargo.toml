@@ -8,3 +8,7 @@ description = "WolfBrowser without the machine: HTML, CSS, layout and forms (ADR
 
 [lib]
 doctest = false
+
+[dependencies]
+wolfos-script = { path = "../script" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

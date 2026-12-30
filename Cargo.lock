@@ -942,6 +942,10 @@ version = "0.1.0"
 [[package]]
 name = "wolfos-page"
 version = "0.1.0"
+dependencies = [
+ "sha2",
+ "wolfos-script",
+]
 
 [[package]]
 name = "wolfos-script"

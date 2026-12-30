@@ -5,7 +5,7 @@
 //! Everything here comes from strangers. There is no unsafe code, no
 //! recursion deeper than [`html::DEEPEST`], and what a page may hold is
 //! bounded; what is over a bound is left out and [`html::Document::cut`] says
-//! so. Scripts are never run.
+//! so. [`scripts`] runs those of a page, if whoever shows it wants that (ADR-0559).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -19,5 +19,7 @@ pub mod field;
 pub mod form;
 pub mod html;
 pub mod layout;
+pub mod policy;
+pub mod scripts;
 pub mod style;
 pub mod text;

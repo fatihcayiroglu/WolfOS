@@ -95,6 +95,8 @@ struct Cookie {
     path: String,
     /// It came over TLS.
     secure: bool,
+    /// No script may see it.
+    hidden: bool,
     with: With,
     /// In seconds; without, it stays as long as the jar.
     until: Option<u64>,
@@ -125,7 +127,21 @@ impl Jar {
     /// What `address` answered in one `Set-Cookie`, at `now` in seconds. The
     /// caller has seen that it is the site that is looked at.
     pub fn take(&mut self, told: &str, address: &Address, now: u64) {
-        let Some(cookie) = read(told, address, now) else { return };
+        if let Some(cookie) = read(told, address, now) {
+            self.keep(cookie, now);
+        }
+    }
+
+    /// The same from a script of the page at `address`, which can neither make
+    /// nor change one that is hidden from scripts.
+    pub fn take_from_script(&mut self, told: &str, address: &Address, now: u64) {
+        let Some(cookie) = read(told, address, now).filter(|cookie| !cookie.hidden) else { return };
+        if !self.0.iter().any(|old| old.hidden && old.is_same(&cookie)) {
+            self.keep(cookie, now);
+        }
+    }
+
+    fn keep(&mut self, cookie: Cookie, now: u64) {
         // One that changes keeps its place.
         let at = self.0.iter().position(|old| old.is_same(&cookie));
         match at {
@@ -162,7 +178,16 @@ impl Jar {
             Asked::Link => with != With::Strict,
             Asked::Form => with == With::All,
         };
-        let mut all: Vec<&Cookie> = self.0.iter().filter(|cookie| cookie.is_for(address) && may(cookie.with) && cookie.until.is_none_or(|until| until > now)).collect();
+        self.told(address, now, |cookie| may(cookie.with))
+    }
+
+    /// What a script of the page at `address` sees.
+    pub fn show(&self, address: &Address, now: u64) -> String {
+        self.told(address, now, |cookie| !cookie.hidden).unwrap_or_default()
+    }
+
+    fn told(&self, address: &Address, now: u64, may: impl Fn(&Cookie) -> bool) -> Option<String> {
+        let mut all: Vec<&Cookie> = self.0.iter().filter(|cookie| cookie.is_for(address) && may(cookie) && cookie.until.is_none_or(|until| until > now)).collect();
         // The nearer path first, else the older.
         all.sort_by_key(|cookie| core::cmp::Reverse(cookie.path.len()));
         let mut text = String::new();
@@ -210,6 +235,7 @@ fn read(told: &str, address: &Address, now: u64) -> Option<Cookie> {
         below: false,
         path: if folder.is_empty() { "/" } else { folder }.into(),
         secure: address.secure,
+        hidden: false,
         with: With::Lax,
         until: None,
     };
@@ -239,6 +265,8 @@ fn read(told: &str, address: &Address, now: u64) -> Option<Cookie> {
             }
         } else if name.eq_ignore_ascii_case("expires") {
             until = date(value).or(until);
+        } else if name.eq_ignore_ascii_case("httponly") {
+            cookie.hidden = true;
         } else if name.eq_ignore_ascii_case("secure") {
             secure = true;
         } else if name.eq_ignore_ascii_case("samesite") {
@@ -423,5 +451,19 @@ mod tests {
             jar.take("a=1", &at(&format!("https://site{n}.com/")), NOW);
         }
         assert_eq!(jar.0.len(), MOST);
+    }
+
+    #[test]
+    fn scripts_neither_see_nor_change_what_is_hidden_from_them() {
+        let (page, mut jar) = (Address::parse("https://shop.example/a").unwrap(), Jar::default());
+        jar.take("id=secret; HttpOnly; Path=/", &page, 5);
+        jar.take("theme=dark; Path=/", &page, 5);
+        assert_eq!(jar.show(&page, 6), "theme=dark");
+        for told in ["id=other; Path=/", "id=; Max-Age=0; Path=/", "new=1; HttpOnly"] {
+            jar.take_from_script(told, &page, 6);
+        }
+        assert_eq!(jar.give(&page, Asked::Own, 6).unwrap(), "id=secret; theme=dark");
+        jar.take_from_script("theme=light; Path=/", &page, 6);
+        assert_eq!(jar.show(&page, 6), "theme=light");
     }
 }

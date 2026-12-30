@@ -4,10 +4,11 @@ use alloc::vec::Vec;
 
 use crate::heap::*;
 use crate::own::at;
-use crate::run::{Engine, Stop};
+use crate::run::{Data, Engine, Got};
 use crate::values;
 
 const PRELUDE: &str = include_str!("prelude.js");
+const DEEPEST: u32 = 8;
 
 impl Engine {
     pub(crate) fn prelude(&mut self) {
@@ -15,8 +16,8 @@ impl Engine {
         self.give(own, &[
             ("give", 2, |engine, _, given| {
                 if let (Value::Object(object), Value::Object(from)) = (at(given, 0), at(given, 1)) {
-                    for key in engine.keys(*from) {
-                        if let Some(property) = engine.own(*from, key) {
+                    for key in engine.keys(*from)? {
+                        if let Some(property) = engine.own(*from, key)? {
                             let flags = if let Held::Value(_) = property.held { QUIET } else { CHANGE };
                             engine.heap.object_mut(*object).properties.set(key, Property { held: property.held, flags });
                         }
@@ -45,25 +46,88 @@ impl Engine {
                 let why = engine.text(at(given, 0))?.string();
                 engine.wrong(why)
             }),
-            ("tell", 2, |engine, _, given| {
+            ("ask", 1, |engine, _, given| {
                 let what = engine.text(at(given, 0))?.string();
-                let told: Vec<crate::run::Data> = given[1..].iter().map(|value| crate::run::Data::Text(engine.described(value))).collect();
-                if let Some(host) = &mut engine.host
-                    && let Err(why) = host.ask(&what, &told)
-                {
-                    return Err(Stop::Throw(engine.error("Error", &why)));
+                let told = given[1.min(given.len())..].iter().map(|value| engine.to_data(value)).collect::<Got<Vec<Data>>>()?;
+                match engine.host.as_mut().map_or(Ok(Data::None), |host| host.ask(&what, &told)) {
+                    Ok(data) => Ok(engine.data(data)),
+                    Err(why) => engine.fail("Error", why),
                 }
-                Ok(Value::Undefined)
+            }),
+            ("described", 1, |engine, _, given| Ok(engine.described(at(given, 0)).into())),
+            // Parts of the page: what one is for scripts, a new one, and its number.
+            ("node", 1, |engine, _, given| Ok(match at(given, 0) {
+                Value::Number(part) => engine.nodes.get(&(*part as u32)).map_or(Value::Undefined, |at| Value::Object(*at)),
+                _ => Value::Undefined,
+            })),
+            ("make", 2, |engine, _, given| {
+                let (Value::Number(part), Value::Object(parent)) = (at(given, 0), at(given, 1)) else { return engine.wrong("no part of the page") };
+                let made = engine.heap.add(Object::new(Some(*parent), Kind::Node(*part as u32)));
+                engine.nodes.insert(*part as u32, made);
+                // What the part itself takes in the page.
+                engine.heap.taken += 1500;
+                Ok(Value::Object(made))
+            }),
+            ("id", 1, |engine, _, given| Ok(match at(given, 0) {
+                Value::Object(object) => if let Kind::Node(part) = engine.heap.object(*object).kind { Value::Number(part.into()) } else { Value::Undefined },
+                _ => Value::Undefined,
+            })),
+            // What an attribute says is done at an event.
+            ("handler", 2, |engine, _, given| {
+                let (name, text) = (engine.text(at(given, 0))?.string(), engine.text(at(given, 1))?.string());
+                engine.evaluate(&name, &alloc::format!("(function {name}(event) {{{text}\n}})"))
             }),
         ]);
         let resume = self.with(self.parents.function, Kind::Special(Special::Resume));
         let key = self.names.of("resume");
         self.define(own, key, resume, ALL);
         self.fuel = u64::MAX;
-        let made = self.evaluate("prelude", PRELUDE);
-        let made = made.and_then(|function| self.call(&function, Value::Undefined, alloc::vec![Value::Object(own)]));
+        let made = self.extend("prelude", PRELUDE, own);
+        self.kept.push(Value::Object(own));
         self.fuel = 0;
         // It is the same every time, so a test sees it.
         debug_assert!(made.is_ok(), "{:?}", made.err().map(|stop| self.why(&stop)));
+    }
+    /// Run a script that is a function of what the engine's own scripts may do.
+    fn extend(&mut self, name: &str, text: &str, own: Ref) -> Got<Value> {
+        let function = self.evaluate(name, text)?;
+        self.call(&function, Value::Undefined, alloc::vec![Value::Object(own)])
+    }
+
+    /// The same for one the host brings; what it returns is kept as the last of
+    /// `kept`.
+    pub fn bring(&mut self, name: &str, text: &str) -> Got<()> {
+        let Some(Value::Object(own)) = self.kept.first().cloned() else { return Ok(()) };
+        let made = self.extend(name, text, own)?;
+        self.kept.push(made);
+        Ok(())
+    }
+
+    /// A value for the host: no objects but lists.
+    pub fn to_data(&mut self, value: &Value) -> Got<Data> {
+        self.to_data_in(value, 0)
+    }
+
+    fn to_data_in(&mut self, value: &Value, depth: u32) -> Got<Data> {
+        Ok(match value {
+            Value::Undefined | Value::Empty | Value::Null => Data::None,
+            Value::Bool(value) => Data::Bool(*value),
+            Value::Number(value) => Data::Number(*value),
+            Value::Object(_) if depth < DEEPEST && self.is_list(value) => Data::List(self.items(value)?.iter().map(|value| self.to_data_in(value, depth + 1)).collect::<Got<Vec<Data>>>()?),
+            value => Data::Text(self.text(value)?.string()),
+        })
+    }
+
+    pub fn data(&mut self, data: Data) -> Value {
+        match data {
+            Data::None => Value::Undefined,
+            Data::Bool(value) => Value::Bool(value),
+            Data::Number(value) => Value::Number(value),
+            Data::Text(text) => self.words(text),
+            Data::List(all) => {
+                let all = all.into_iter().map(|data| self.data(data)).collect();
+                self.list(all)
+            }
+        }
     }
 }

@@ -101,7 +101,7 @@ impl Engine {
             self.define(error, names::MESSAGE, message, QUIET);
         }
         if let Value::Object(more) = at(given, 1)
-            && self.has(*more, names::CAUSE)
+            && self.has(*more, names::CAUSE)?
         {
             let cause = self.get(at(given, 1), names::CAUSE)?;
             self.define(error, names::CAUSE, cause, QUIET);
@@ -133,7 +133,7 @@ impl Engine {
         self.give(parents.object, &[
             ("hasOwnProperty", 1, has_own), ("isPrototypeOf", 1, is_parent), ("propertyIsEnumerable", 1, |engine, this, given| {
                 let (object, key) = (engine.to_object(this)?, engine.key(at(given, 0))?);
-                Ok(Value::Bool(engine.own(object, key).is_some_and(|property| property.flags & SEEN != 0)))
+                Ok(Value::Bool(engine.own(object, key)?.is_some_and(|property| property.flags & SEEN != 0)))
             }),
             ("toString", 0, object_text), ("toLocaleString", 0, |engine, this, _| engine.text(this).map(Value::Text)), ("valueOf", 0, |engine, this, _| engine.to_object(this).map(Value::Object)),
         ]);
@@ -240,17 +240,27 @@ impl Engine {
         self.give(parents.generator, &[("@iterator", 0, |_, this, _| Ok(this.clone()))]);
         self.tag(parents.generator, "Generator");
 
+        let proxies = self.object();
+        self.class("Proxy", 2, |engine, _, given| {
+            engine.target = Value::Undefined;
+            let (Value::Object(target), Value::Object(handler)) = (at(given, 0), at(given, 1)) else { return engine.wrong("Proxy needs an object and what it does instead") };
+            engine.proxies = true;
+            let kind = Kind::Proxy { target: *target, handler: *handler, runs: engine.heap.object(*target).can_be_called() };
+            let parent = engine.heap.object(*target).parent.unwrap_or(engine.parents.object);
+            Ok(engine.with(parent, kind))
+        }, proxies, &[]);
+
         let reflect = self.object();
         self.known("Reflect", Value::Object(reflect));
         self.give(reflect, &[
             ("ownKeys", 1, |engine, _, given| {
                 let object = engine.to_object(at(given, 0))?;
-                let keys = engine.keys(object).into_iter().map(|key| engine.key_value(key)).collect();
+                let keys = engine.keys(object)?.into_iter().map(|key| engine.key_value(key)).collect();
                 Ok(engine.list(keys))
             }),
             ("has", 2, |engine, _, given| {
                 let (object, key) = (engine.to_object(at(given, 0))?, engine.key(at(given, 1))?);
-                Ok(Value::Bool(engine.has(object, key)))
+                engine.has(object, key).map(Value::Bool)
             }),
             ("get", 2, |engine, _, given| {
                 let (object, key) = (engine.to_object(at(given, 0))?, engine.key(at(given, 1))?);
@@ -263,7 +273,7 @@ impl Engine {
             }),
             ("deleteProperty", 2, |engine, _, given| {
                 let (object, key) = (engine.to_object(at(given, 0))?, engine.key(at(given, 1))?);
-                Ok(Value::Bool(engine.delete(object, key)))
+                engine.delete(object, key).map(Value::Bool)
             }),
             ("defineProperty", 3, |engine, this, given| refusal(define_property(engine, this, given).map(drop))),
             ("getOwnPropertyDescriptor", 2, descriptor), ("getPrototypeOf", 1, parent_of),
@@ -290,7 +300,7 @@ impl Engine {
         let object = self.to_object(at(given, 0))?;
         let of = Value::Object(object);
         let mut all = Vec::new();
-        for key in self.seen_keys(object) {
+        for key in self.seen_keys(object)? {
             let name = self.key_value(key);
             all.push(match what {
                 What::Keys => name,
@@ -330,7 +340,7 @@ impl Engine {
 
     fn own_names(&mut self, value: &Value, symbols: bool) -> Got<Value> {
         let object = self.to_object(value)?;
-        let mut keys: Vec<Key> = self.keys(object).into_iter().filter(|key| key.is_symbol() == symbols).collect();
+        let mut keys: Vec<Key> = self.keys(object)?.into_iter().filter(|key| key.is_symbol() == symbols).collect();
         if !symbols && matches!(self.heap.object(object).kind, Kind::List(_) | Kind::Boxed(Value::Text(_))) {
             keys.push(names::LENGTH);
         }
@@ -385,8 +395,8 @@ fn assign(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value> {
     let object = Value::Object(engine.to_object(at(given, 0))?);
     for from in given.iter().skip(1).filter(|from| !matches!(from, Value::Undefined | Value::Null)) {
         let from = engine.to_object(from)?;
-        for key in engine.keys(from) {
-            if engine.own(from, key).is_some_and(|property| property.flags & SEEN != 0) {
+        for key in engine.keys(from)? {
+            if engine.own(from, key)?.is_some_and(|property| property.flags & SEEN != 0) {
                 let value = engine.get(&Value::Object(from), key)?;
                 engine.set(&object, key, value, true)?;
             }
@@ -408,13 +418,19 @@ fn create(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<Value> {
 }
 
 fn define_property(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value> {
+    if let Value::Object(object) = at(given, 0)
+        && let Kind::Proxy { target, .. } = engine.heap.object(*object).kind
+    {
+        define_property(engine, &Value::Undefined, &[Value::Object(target), at(given, 1).clone(), at(given, 2).clone()])?;
+        return Ok(at(given, 0).clone());
+    }
     let (Value::Object(object), Value::Object(told)) = (at(given, 0), at(given, 2)) else { return engine.wrong("defineProperty needs an object and what it is") };
     let key = engine.key(at(given, 1))?;
-    let had = engine.own(*object, key);
+    let had = engine.own(*object, key)?;
     let from = at(given, 2);
     let mut flags = 0;
     for (name, flag) in [(names::WRITABLE, WRITE), (names::ENUMERABLE, SEEN), (names::CONFIGURABLE, CHANGE)] {
-        let is = if engine.has(*told, name) {
+        let is = if engine.has(*told, name)? {
             let is = engine.get(from, name)?;
             engine.truth(&is)
         } else {
@@ -422,14 +438,14 @@ fn define_property(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value
         };
         flags |= if is { flag } else { 0 };
     }
-    let asked = engine.has(*told, names::GET) || engine.has(*told, names::SET);
+    let asked = engine.has(*told, names::GET)? || engine.has(*told, names::SET)?;
     let held = if asked {
-        if engine.has(*told, names::VALUE) || engine.has(*told, names::WRITABLE) {
+        if engine.has(*told, names::VALUE)? || engine.has(*told, names::WRITABLE)? {
             return engine.wrong("a property has a value or is asked for, not both");
         }
         let (mut get, mut set) = if let Some(Property { held: Held::Asked(get, set), .. }) = &had { (get.clone(), set.clone()) } else { Default::default() };
         for (name, function) in [(names::GET, &mut get), (names::SET, &mut set)] {
-            if engine.has(*told, name) {
+            if engine.has(*told, name)? {
                 *function = engine.get(from, name)?;
                 if !matches!(function, Value::Undefined) && !engine.is_function(function) {
                     return engine.wrong("this is not a function");
@@ -438,7 +454,7 @@ fn define_property(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value
         }
         flags &= !WRITE;
         Held::Asked(get, set)
-    } else if engine.has(*told, names::VALUE) {
+    } else if engine.has(*told, names::VALUE)? {
         Held::Value(engine.get(from, names::VALUE)?)
     } else {
         had.as_ref().map_or(Held::Value(Value::Undefined), |had| had.held.clone())
@@ -471,8 +487,8 @@ fn define_property(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value
 
 fn define_properties(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<Value> {
     let from = engine.to_object(at(given, 1))?;
-    for key in engine.keys(from) {
-        if engine.own(from, key).is_some_and(|property| property.flags & SEEN != 0) {
+    for key in engine.keys(from)? {
+        if engine.own(from, key)?.is_some_and(|property| property.flags & SEEN != 0) {
             let told = engine.get(at(given, 1), key)?;
             let key = engine.key_value(key);
             define_property(engine, this, &[at(given, 0).clone(), key, told])?;
@@ -483,7 +499,7 @@ fn define_properties(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<
 
 fn descriptor(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value> {
     let (object, key) = (engine.to_object(at(given, 0))?, engine.key(at(given, 1))?);
-    let Some(property) = engine.own(object, key) else { return Ok(Value::Undefined) };
+    let Some(property) = engine.own(object, key)? else { return Ok(Value::Undefined) };
     let told = engine.object();
     match property.held {
         Held::Value(value) => {
@@ -503,7 +519,7 @@ fn descriptor(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value> {
 fn descriptors(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<Value> {
     let object = engine.to_object(at(given, 0))?;
     let all = engine.object();
-    for key in engine.keys(object) {
+    for key in engine.keys(object)? {
         let name = engine.key_value(key);
         let told = descriptor(engine, this, &[Value::Object(object), name])?;
         engine.define(all, key, told, ALL);
@@ -513,6 +529,9 @@ fn descriptors(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<Value>
 
 fn parent_of(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value> {
     let object = engine.to_object(at(given, 0))?;
+    if let Kind::Proxy { target, .. } = engine.heap.object(object).kind {
+        return parent_of(engine, &Value::Undefined, &[Value::Object(target)]);
+    }
     Ok(engine.heap.object(object).parent.map_or(Value::Null, Value::Object))
 }
 
@@ -528,7 +547,7 @@ fn from_entries(engine: &mut Engine, _: &Value, given: &[Value]) -> Got<Value> {
 
 fn has_own(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<Value> {
     let (object, key) = (engine.to_object(this)?, engine.key(at(given, 0))?);
-    Ok(Value::Bool(engine.own(object, key).is_some()))
+    Ok(Value::Bool(engine.own(object, key)?.is_some()))
 }
 
 fn is_parent(engine: &mut Engine, this: &Value, given: &[Value]) -> Got<Value> {

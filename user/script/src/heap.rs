@@ -266,6 +266,9 @@ pub enum Kind {
     Native { run: Native, name: Key, length: u8, builds: bool },
     Special(Special),
     Bound { of: Ref, this: Value, given: Vec<Value> },
+    Proxy { target: Ref, handler: Ref, runs: bool },
+    /// A part of the host's page, by its number there.
+    Node(u32),
     /// A number, text or the like that was made an object.
     Boxed(Value),
     Error,
@@ -292,7 +295,7 @@ impl Object {
     }
 
     pub fn can_be_called(&self) -> bool {
-        matches!(self.kind, Kind::Function { .. } | Kind::Native { .. } | Kind::Special(_) | Kind::Bound { .. })
+        matches!(self.kind, Kind::Function { .. } | Kind::Native { .. } | Kind::Special(_) | Kind::Bound { .. } | Kind::Proxy { runs: true, .. })
     }
 }
 
@@ -365,13 +368,25 @@ impl Heap {
         self.things.len() - self.free.len()
     }
 
-    /// Give back what `roots` do not lead to.
-    pub fn search(&mut self, roots: impl FnOnce(&mut Marks)) {
+    pub fn is_there(&self, at: Ref) -> bool {
+        self.things.get(at.0 as usize).is_some_and(|thing| !matches!(thing, Thing::Free))
+    }
+
+    /// Give back what `roots` do not lead to, nor what `more` says is to be kept
+    /// along with that, until it says nothing.
+    pub fn search(&mut self, roots: impl FnOnce(&mut Marks), mut more: impl FnMut(&Marks) -> Vec<Ref>) {
         self.marks.clear();
         self.marks.resize(self.things.len(), false);
         let mut marks = Marks { marks: core::mem::take(&mut self.marks), left: Vec::new(), size: 0 };
         roots(&mut marks);
-        while let Some(at) = marks.left.pop() {
+        loop {
+            let Some(at) = marks.left.pop() else {
+                more(&marks).into_iter().for_each(|at| marks.one(at));
+                if marks.left.is_empty() {
+                    break;
+                }
+                continue;
+            };
             match &self.things[at.0 as usize] {
                 Thing::Object(object) => marks.object(object),
                 Thing::Variable(value) => {
@@ -399,6 +414,10 @@ pub struct Marks {
 }
 
 impl Marks {
+    pub fn has(&self, at: Ref) -> bool {
+        self.marks.get(at.0 as usize).is_some_and(|mark| *mark)
+    }
+
     pub fn one(&mut self, at: Ref) {
         if let Some(mark) = self.marks.get_mut(at.0 as usize)
             && !core::mem::replace(mark, true)
@@ -453,6 +472,7 @@ impl Marks {
                 self.value(this);
                 self.values(given);
             }
+            Kind::Proxy { target, handler, .. } => [target, handler].into_iter().for_each(|at| self.one(*at)),
             Kind::Boxed(value) => self.value(value),
             Kind::Map(pairs) | Kind::Set(pairs) => self.pairs(pairs),
             Kind::Each(Each::List(at, ..) | Each::Pairs(at, ..)) => self.one(*at),
