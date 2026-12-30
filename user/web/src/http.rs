@@ -98,7 +98,13 @@ impl Address {
     /// Where a `Location` leads from here: a whole address, or a path here.
     /// Never from a secret page to one that can be read on the way.
     pub fn follow(&self, location: &str) -> Option<Self> {
-        let next = if let Some(rest) = location.strip_prefix("//") {
+        self.join(location).filter(|next| next.secure || !self.secure)
+    }
+
+    /// Where `location`, as a page here writes it, is: for a person who asks
+    /// to go there.
+    pub fn join(&self, location: &str) -> Option<Self> {
+        Some(if let Some(rest) = location.strip_prefix("//") {
             let mut whole = String::from(if self.secure { "https://" } else { "http://" });
             whole.push_str(rest);
             Self::parse(&whole)?
@@ -117,9 +123,22 @@ impl Address {
                 return None;
             }
             Self { path: tidy(&path), ..self.clone() }
-        };
-        (next.secure || !self.secure).then_some(next)
+        })
     }
+}
+
+/// An address as pages write it, as it is sent: blanks and letters of other
+/// alphabets by their bytes' numbers, line ends not at all.
+pub fn clean(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.trim_matches(|c: char| c <= ' ').bytes().filter(|b| !matches!(b, b'\t' | b'\n' | b'\r')) {
+        if (0x21..0x7f).contains(&b) && !matches!(b, b'"' | b'<' | b'>') {
+            out.push(b.into());
+        } else {
+            let _ = fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// `path` without `.` and `..` steps, as RFC 3986 5.2.4 takes them out.
@@ -228,13 +247,23 @@ fn headers(head: &[u8]) -> impl Iterator<Item = Option<(&str, &str)>> {
 
 impl<W: Wire> Answer<W> {
     /// Ask `link`, connected to it, for the page at `address`.
-    pub fn get(mut link: Link<W>, address: &Address) -> Result<Self, Error> {
+    pub fn get(link: Link<W>, address: &Address) -> Result<Self, Error> {
+        Self::ask(link, address, None)
+    }
+
+    /// The same, or send it `form`, fields as `application/x-www-form-urlencoded`.
+    pub fn ask(mut link: Link<W>, address: &Address, form: Option<&str>) -> Result<Self, Error> {
         let mut request = String::new();
         let port = address.port != if address.secure { 443 } else { 80 };
-        fmt::Write::write_fmt(&mut request, format_args!("GET {} HTTP/1.1\r\nHost: {}", address.path, address.host))
+        fmt::Write::write_fmt(&mut request, format_args!("{} {} HTTP/1.1\r\nHost: {}", if form.is_some() { "POST" } else { "GET" }, address.path, address.host))
             .and_then(|()| if port { fmt::Write::write_fmt(&mut request, format_args!(":{}", address.port)) } else { Ok(()) })
             .map_err(|_| Error::Address)?;
-        request.push_str("\r\nUser-Agent: WolfOS\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+        request.push_str("\r\nUser-Agent: WolfOS\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
+        if let Some(form) = form {
+            fmt::Write::write_fmt(&mut request, format_args!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len())).map_err(|_| Error::Address)?;
+        }
+        request.push_str("\r\n");
+        request.push_str(form.unwrap_or(""));
         link.write(request.as_bytes())?;
         let mut answer = Self { link, status: 0, head: Vec::new(), ahead: Vec::new(), at: 0, length: Length::Over };
         // 1xx answers are told before the real one.

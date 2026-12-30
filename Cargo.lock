@@ -868,6 +868,16 @@ name = "wolfos"
 version = "0.1.0"
 
 [[package]]
+name = "wolfos-browse"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-model",
+ "wolfos-page",
+ "wolfos-web",
+]
+
+[[package]]
 name = "wolfos-get"
 version = "0.1.0"
 dependencies = [

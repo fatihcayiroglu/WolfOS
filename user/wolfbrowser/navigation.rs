@@ -1,7 +1,7 @@
-//! WolfBrowser user-space navigation state. No network, HTML, URL parsing,
-//! origin authorization, or kernel integration is provided here.
+//! WolfBrowser's history of one tab. No network, HTML, URL parsing,
+//! or origin authorization is provided here.
 //! A successful completion means the caller accepted the navigation; a
-//! future loader must validate URLs/redirects and isolate renderer processes.
+//! loader must validate addresses and redirects.
 extern crate alloc;
 
 use alloc::{string::String, vec::Vec};

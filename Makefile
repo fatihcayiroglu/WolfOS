@@ -1201,6 +1201,8 @@ protected-desktop-smoke: windows-programs
 	python3 scripts/windows_sound_smoke.py $(OUT)/wolfos-protected-desktop.iso $(OUT)/windows
 	# WolfStore gets packages by HTTPS (ADR-0537).
 	python3 scripts/store_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
+	# WolfBrowser shows pages, sends forms and saves files (ADR-0538).
+	python3 scripts/browser_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
 
 .PHONY: e1000e-desktop-smoke
 e1000e-desktop-smoke: windows-programs
@@ -1673,7 +1675,7 @@ test:
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
-	cargo test -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-page -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfpkg.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')

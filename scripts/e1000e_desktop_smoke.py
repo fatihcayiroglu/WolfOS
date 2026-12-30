@@ -410,11 +410,17 @@ def policy(iso: Path) -> str | None:
             decide("on", rules=1)
             desktop.wait("WOLFOS_NET_LINK up=1\r\n", back)
             ask(at, "back", 0)
-            # Blocked for good: not even consent for one run.
+            # Blocked for good: its question is answered with no before
+            # anybody sees it (ADR-0536), and there is not even consent for
+            # one run of what goes on running.
             decide("app ask block", rules=1)
             pid = desktop.start(f"ask {at} blocked", allow=False)
+            desktop.wait(f"WOLFOS_ASK_REFUSED pid={pid} program=ask kind=Network\r\n")
+            desktop.ended("ask", pid, 3)
+            desktop.enter("net app spin block", "WOLFOS_NET_POLICY network=on apps=2 rules=1 readable=1\r\n")
+            pid = desktop.start("spin", allow=False)
             desktop.enter(f"net allow {pid}", f"WOLFOS_NET_CONSENT_REFUSED pid={pid} reason=blocked\r\n")
-            desktop.kill("ask", pid)
+            desktop.kill("spin", pid)
             output = desktop.halt()
         except Exception:
             print(desktop.output.decode(errors="replace")[-8000:], file=sys.stderr)
