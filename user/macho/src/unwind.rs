@@ -33,6 +33,8 @@ pub struct Tables {
     pub base: u64,
     pub short: (u64, u64),
     pub dwarf: (u64, u64),
+    /// Linux' list of what is in the second, sorted, and how many there are.
+    pub sorted: (u64, u64),
 }
 
 /// What is known about a function.
@@ -63,6 +65,13 @@ fn last(count: u64, what: u64, begin: impl Fn(u64) -> Option<u64>) -> Option<u64
 
 /// The function with this address in it, if anything is known about it.
 pub fn find<M: Memory>(memory: &M, tables: &Tables, at: u64) -> Option<Function> {
+    let (list, count) = tables.sorted;
+    if count != 0 {
+        // Two distances each from the list's head: a function, and its description.
+        let one = |n: u64, part: u64| Some(list.wrapping_add_signed((half(memory, list + 12 + n * 8 + part * 4)? as i32).into()));
+        let n = last(count, at, |n| one(n, 0))?;
+        return described(memory, tables, one(n, 1)?).filter(|known| at < known.end).map(|known| known.function);
+    }
     if tables.short.1 >= 28 {
         let found = find_short(memory, tables, at)?;
         return match found.how {
@@ -591,7 +600,7 @@ mod tests {
         assert_eq!(table.len(), 112);
         table.extend(halves(&[2, 8 | 2 << 16, 0x300, 0x0201_0000, 0x340, 0]));
         let memory = Parts(vec![(SHORT, table.clone()), (BASE + 0x4000, words(&[0x1234]))]);
-        let tables = Tables { base: BASE, short: (SHORT, table.len() as u64), dwarf: (DWARF, 0) };
+        let tables = Tables { base: BASE, sorted: (0, 0), short: (SHORT, table.len() as u64), dwarf: (DWARF, 0) };
         let at = |by: u64| find(&memory, &tables, BASE + by);
         assert_eq!(at(0x110).map(|f| (f.start - BASE, f.personality, f.how)), Some((0x100, 0, How::Short(common))));
         let one = at(0x17f).unwrap();
@@ -670,7 +679,7 @@ mod tests {
         let stack = words(&[1, 2, 3, 4, 5, 6]);
         let below = words(&[8, 9]);
         let memory = Parts(vec![(DWARF, table.clone()), (BASE + 0x4000, words(&[0x1234])), (STACK, stack.clone()), (STACK - 16, below)]);
-        let tables = Tables { base: BASE, short: (0, 0), dwarf: (DWARF, table.len() as u64) };
+        let tables = Tables { base: BASE, sorted: (0, 0), short: (0, 0), dwarf: (DWARF, table.len() as u64) };
         let one = find(&memory, &tables, BASE + 0x63f).unwrap();
         assert_eq!((one.start, one.personality, one.language), (BASE + 0x600, 0x1234, BASE + 0x7000));
         assert_eq!(find(&memory, &tables, BASE + 0x640), None);
@@ -696,6 +705,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_sorted_list_says_where() {
+        let table = dwarf();
+        let list = DWARF + 0x1000;
+        // Three functions; only the middle one's description is there.
+        let from = |to: u64| to.wrapping_sub(list) as u32;
+        let own = DWARF + 32;
+        let head = halves(&[0, 0, 3, from(BASE + 0x500), from(DWARF + 0x800), from(BASE + 0x600), from(own), from(BASE + 0x700), from(DWARF + 0x900)]);
+        let memory = Parts(vec![(DWARF, table), (list, head), (BASE + 0x4000, words(&[0x1234]))]);
+        let tables = Tables { base: BASE, sorted: (list, 3), short: (0, 0), dwarf: (DWARF, 0x1000) };
+        let at = |by: u64| find(&memory, &tables, BASE + by).map(|one| one.start - BASE);
+        assert_eq!([0x4ff, 0x500, 0x600, 0x63f, 0x640, 0x700].map(at), [None, None, Some(0x600), Some(0x600), None, None]);
     }
 
     #[test]

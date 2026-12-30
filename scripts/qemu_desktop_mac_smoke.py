@@ -3,7 +3,8 @@
 
 `check` looks whether text, files, time, threads, signals and other processes are
 as macOS has them; it is there with both ways to say what has to be put right in
-a program when it starts. `throws` throws in C++, and `kit` is a program in Rust with
+a program when it starts. `throws` throws in C++, `objects` is in
+Objective-C with Foundation, built twice (ADR-0560), and `kit` is a program in Rust with
 Rust's own library, whose panics are caught. `net` tries sockets and `kqueue` within
 the machine. ripgrep and fd search the disk, jq
 reformats a file and Ninja builds what is not up to date, as they were published
@@ -29,13 +30,15 @@ import terminal_keys
 from wolffs_image import Volume
 
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
-PROGRAMS = ["check", "chained", "throws", "threw", "kit", "net", "typed", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "chained", "throws", "threw", "objects", "counted", "kit", "net", "typed", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
 # What is run and how it ends.
 RUNS = [
     ("mac check", 47),
     ("mac chained", 47),
     ("mac throws", 48),
     ("mac threw", 48),
+    ("mac objects", 51),
+    ("mac counted", 51),
     ("mac kit", 49),
     ("mac net", 50),
     ("mac into found rg -n wolves", 0),

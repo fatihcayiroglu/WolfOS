@@ -12,7 +12,7 @@ use core::{
 };
 
 use crate::{
-    memory, process,
+    memory, objc, process,
     raw::{self, get, put, text},
     say, thread,
     unwind::{self, Caller, Context, Thrown, from_caller},
@@ -281,7 +281,7 @@ extern "C" fn ended(_: i32, thrown: *mut Thrown) {
     drop_one(at(of(thrown)).thing);
 }
 
-extern "C" fn allocate(size: usize) -> *mut u8 {
+pub extern "C" fn allocate(size: usize) -> *mut u8 {
     let Some(place) = memory::aligned(16, size_of::<Header>() + size) else { stop_program(null_mut()) };
     raw::room(place, size_of::<Header>() + size).fill(0);
     let thing = place.wrapping_add(size_of::<Header>());
@@ -321,7 +321,7 @@ from_caller! {
     bad_typeid_ rdi bad_typeid_from;
     bad_length rdi bad_length_from;
 }
-extern "C" fn throw_from(thing: *mut u8, kind: *const Type, end: Option<End>, caller: *const Caller) -> ! {
+pub extern "C" fn throw_from(thing: *mut u8, kind: *const Type, end: Option<End>, caller: *const Caller) -> ! {
     let one = at(header(thing));
     one.refs.store(1, Relaxed);
     (one.kind, one.end) = (kind, end);
@@ -355,7 +355,7 @@ pub extern "C" fn rethrow_from(caller: *const Caller) -> ! {
     stop_program(way)
 }
 
-extern "C" fn begin_catch(way: *mut Thrown) -> *mut u8 {
+pub extern "C" fn begin_catch(way: *mut Thrown) -> *mut u8 {
     let caught = &thread::me().caught;
     let one = of(way);
     if !is_ours(way) {
@@ -376,7 +376,7 @@ extern "C" fn begin_catch(way: *mut Thrown) -> *mut u8 {
     waiting.set(waiting.get().saturating_sub(1));
     h.adjusted
 }
-extern "C" fn end_catch() {
+pub extern "C" fn end_catch() {
     let caught = &thread::me().caught;
     let one: *mut Header = caught.get().cast();
     if one.is_null() {
@@ -484,6 +484,8 @@ fn stop_program(way: *mut Thrown) -> ! {
     }
     if way.is_null() || !is_ours(way) {
         say("the program gave up");
+    } else if objc::is_taken(at(of(way)).kind) {
+        objc::nobody_takes(get(at(of(way)).thing.cast()));
     } else {
         let one = at(of(way));
         let name = String::from_utf8_lossy(text(get(one.kind).name));
@@ -556,6 +558,9 @@ fn is_class(t: *const Type) -> bool {
 /// Whether one who asks for `wanted` takes a thing of `thrown`, and what they
 /// get: where that part of it is, or the pointer it is.
 fn takes(wanted: *const Type, thrown: *const Type, thing: *const u8) -> Option<*const u8> {
+    if objc::is_taken(wanted) || objc::is_taken(thrown) {
+        return (objc::is_taken(wanted) && objc::is_taken(thrown) && objc::takes(wanted, get(thing.cast()))).then_some(thing);
+    }
     if kind_of(wanted) == POINTER {
         let to_none = text(get(thrown).name) == b"Dn";
         if to_none {

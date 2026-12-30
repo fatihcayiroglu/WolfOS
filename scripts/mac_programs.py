@@ -5,7 +5,9 @@
 `check`, `into`, `crash`, `net`, `sh` and, in C++, `throws` are built here from
 tests/mac by clang and LLVM's linker, with a header of our own: there is nothing of Apple's in
 them. `check` and `throws` are there twice, with what is to be put right when they
-start said in the older way and in the newer. `kit` is in Rust, with Rust's own
+start said in the older way and in the newer. `objects`, in Objective-C with a
+header of our own too, keeps count of who holds what itself, `counted` is the same
+with the compiler doing it. `kit` is in Rust, with Rust's own
 library for macOS. ripgrep, fd, jq and Ninja are the files their projects
 published for macOS, taken only if every byte is as it was when they were first
 looked at.
@@ -46,10 +48,10 @@ def tool(name: str) -> str:
     raise ValueError(f"{name} is not on this machine")
 
 
-def build(out: Path, name: str, source: str, system: str, *words: str) -> None:
+def build(out: Path, name: str, source: str, system: str, *words: str, kind: list[str] = []) -> None:
     thing = out / f"{name}.o"
-    own = ["-std=c++17", "-nostdinc++"] if source.endswith(".cc") else []
-    subprocess.run([tool("clang"), "-target", f"x86_64-apple-macos{system}", *own, "-O1", "-Wall", "-Wextra", "-Werror", "-nostdinc", "-fno-builtin",
+    own = {".cc": ["-std=c++17", "-nostdinc++"], ".m": ["-fobjc-exceptions", "-fobjc-weak", "-fblocks"]}.get(Path(source).suffix, [])
+    subprocess.run([tool("clang"), "-target", f"x86_64-apple-macos{system}", *own, *kind, "-O1", "-Wall", "-Wextra", "-Werror", "-nostdinc", "-fno-builtin",
                     "-c", str(SOURCE / source), "-o", str(thing)], check=True)
     subprocess.run([tool("ld64.lld"), "-arch", "x86_64", "-platform_version", "macos", system, system, "-undefined", "dynamic_lookup", *words,
                     "-o", str(out / name), str(thing), str(SOURCE / "libSystem.tbd")], check=True)
@@ -82,6 +84,8 @@ def main() -> int:
         build(out, "chained", "check.c", "11.0", "-fixup_chains")
         build(out, "throws", "throws.cc", "10.15")
         build(out, "threw", "throws.cc", "11.0", "-fixup_chains")
+        build(out, "objects", "objects.m", "10.15")
+        build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
         build_kit(out)
         for name, url, sha256, part in PUBLISHED:
             (out / name).write_bytes(inside(checked(fetch(url), sha256, None), part))

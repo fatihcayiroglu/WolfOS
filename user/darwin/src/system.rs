@@ -13,7 +13,7 @@ pub extern "C" fn errno_at() -> *mut i32 {
     thread::me().errno.as_ptr()
 }
 
-fn processors() -> u64 {
+pub fn processors() -> u64 {
     let mut set = [0u64; 16];
     let count = sys!(204, 0, 128, set.as_mut_ptr()).unwrap_or(0) as usize;
     set[..count / 8].iter().map(|w| u64::from(w.count_ones())).sum::<u64>().max(1)
