@@ -1,8 +1,9 @@
 //! What programs call in ntdll, with NTSTATUS as the answer.
 
+use crate::Word;
 use crate::files::error::*;
 use crate::object::Overlapped;
-use crate::{fault, io, kernel, thread};
+use crate::{io, kernel, thread};
 
 /// Windows' errors and the native numbers for them.
 const BOTH: [(u32, u32); 16] = [
@@ -31,10 +32,10 @@ pub extern "win64" fn error(status: u32) -> u32 {
     BOTH.iter().find(|(_, s)| *s == status).map_or(317, |&(error, _)| error)
 }
 
-pub extern "win64" fn close(handle: u64) -> u32 {
+pub extern "win64" fn close(handle: Word) -> u32 {
     if io::close(handle) != 0 { 0 } else { status(thread::error()) }
 }
-pub extern "win64" fn terminate(handle: u64, code: u32) -> u32 {
+pub extern "win64" fn terminate(handle: Word, code: u32) -> u32 {
     // With no handle it is the other threads that end.
     if handle == 0 {
         thread::alone();
@@ -44,8 +45,8 @@ pub extern "win64" fn terminate(handle: u64, code: u32) -> u32 {
 }
 
 /// Where to begin and how it went, in the native way: the place is a pointer.
-type Transfer = fn(u64, *mut u8, u32, *mut u32, *mut Overlapped) -> u32;
-fn transfer(does: Transfer, handle: u64, told: [u64; 3], result: *mut u64, bytes: *mut u8, count: u32, at: *const i64) -> u32 {
+type Transfer = fn(Word, *mut u8, u32, *mut u32, *mut Overlapped) -> u32;
+fn transfer(does: Transfer, handle: Word, told: [Word; 3], result: *mut Word, bytes: *mut u8, count: u32, at: *const i64) -> u32 {
     // An event, or a function to call later, is for reading without waiting.
     if told != [0; 3] {
         return status(NOT_SUPPORTED);
@@ -72,27 +73,10 @@ fn transfer(does: Transfer, handle: u64, told: [u64; 3], result: *mut u64, bytes
     status
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn read(handle: u64, event: u64, call: u64, with: u64, result: *mut u64, to: *mut u8, count: u32, at: *const i64, _key: u64) -> u32 {
+pub extern "win64" fn read(handle: Word, event: Word, call: Word, with: Word, result: *mut Word, to: *mut u8, count: u32, at: *const i64, _key: Word) -> u32 {
     transfer(|h, b, n, d, o| io::read(h, b, n, d, o), handle, [event, call, with], result, to, count, at)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn write(handle: u64, event: u64, call: u64, with: u64, result: *mut u64, from: *mut u8, count: u32, at: *const i64, _key: u64) -> u32 {
+pub extern "win64" fn write(handle: Word, event: Word, call: Word, with: Word, result: *mut Word, from: *mut u8, count: u32, at: *const i64, _key: Word) -> u32 {
     transfer(|h, b, n, d, o| io::write(h, b, n, d, o), handle, [event, call, with], result, from, count, at)
-}
-
-// `RtlRaiseException`: the record's code, flags and words are what
-// `RaiseException` takes.
-core::arch::global_asm!(
-    ".global win_raise_record",
-    "win_raise_record:",
-    "    mov rax, rcx",
-    "    mov ecx, [rax]",
-    "    mov edx, [rax + 4]",
-    "    mov r8d, [rax + 24]",
-    "    lea r9, [rax + 32]",
-    "    jmp {raise}",
-    raise = sym fault::win_raise,
-);
-unsafe extern "C" {
-    pub fn win_raise_record();
 }

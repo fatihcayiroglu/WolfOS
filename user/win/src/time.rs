@@ -1,5 +1,6 @@
 //! Windows' clocks.
 
+use crate::Word;
 use crate::thread::set_error;
 use wolfos::Date;
 
@@ -88,7 +89,7 @@ pub extern "win64" fn file_to_local(from: *const u64, to: *mut u64) -> u32 {
     unsafe { to.write_unaligned(from.read_unaligned().wrapping_add_signed(zone() * 10_000_000)) }
     1
 }
-pub extern "win64" fn system_to_local(_zone: u64, from: *const Parts, to: *mut Parts) -> u32 {
+pub extern "win64" fn system_to_local(_zone: Word, from: *const Parts, to: *mut Parts) -> u32 {
     let mut time = 0;
     if system_to_file(from, &mut time) == 0 {
         return 0;
@@ -200,7 +201,7 @@ macro_rules! written_as {
         pub extern "win64" fn $narrow(_language: u32, flags: u32, time: *const Parts, picture: *const u8, to: *mut u8, room: i32) -> i32 {
             written(time, crate::text::maybe_narrow(picture), $picture(flags), $date).map_or(0, |t| hand_over(t.as_bytes(), to, room))
         }
-        pub extern "win64" fn $by_name(_language: u64, flags: u32, time: *const Parts, picture: *const u16, to: *mut u16, room: i32) -> i32 {
+        pub extern "win64" fn $by_name(_language: Word, flags: u32, time: *const Parts, picture: *const u16, to: *mut u16, room: i32) -> i32 {
             $wide(0, flags, time, picture, to, room)
         }
     )*};

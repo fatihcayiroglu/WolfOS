@@ -156,6 +156,13 @@ static GDT_STORAGE: BootCell<GlobalDescriptorTable> = BootCell::new();
 static IDT_STORAGE: BootCell<InterruptDescriptorTable> = BootCell::new();
 static IDT_READY: AtomicBool = AtomicBool::new(false);
 
+/// 32-bit code in Ring 3, right after the 64-bit kind (`user_app::SHORT_CODE`):
+/// for programs that load 32-bit programs of other systems (ADR-0545).
+#[cfg(wolfos_desktop)]
+fn short_code() -> Descriptor {
+    Descriptor::UserSegment(x86_64::structures::gdt::DescriptorFlags::USER_CODE32.bits())
+}
+
 // P2 one-vCPU isolated QEMU preflight ONLY. No CPL3 switch is performed.
 // The future TSS.RSP0 stack is not the double-fault IST stack.
 #[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
@@ -271,6 +278,7 @@ pub fn initialize_secondary(index: usize) -> bool {
         // In the BSP's order, so a program's selectors mean the same here.
         let user_ds = gdt.append(Descriptor::user_data_segment());
         let user_cs = gdt.append(Descriptor::user_code_segment());
+        gdt.append(short_code());
         crate::ap_desktop::record_selectors(index, user_cs.0 | 3, user_ds.0 | 3);
     }
     // SAFETY: each AP writes its private permanent GDT once.
@@ -473,6 +481,8 @@ pub fn initialize() {
         // isolated IRETQ transition, not a change in current CS/SS.
         let user_ds = gdt.append(Descriptor::user_data_segment());
         let user_cs = gdt.append(Descriptor::user_code_segment());
+        #[cfg(wolfos_desktop)]
+        gdt.append(short_code());
         USER_CS_EXPECTED.store(usize::from(user_cs.0 | 3), Ordering::Release);
         USER_DS_EXPECTED.store(usize::from(user_ds.0 | 3), Ordering::Release);
         USER_TSS_SELECTOR_EXPECTED.store(usize::from(tss_sel.0), Ordering::Release);

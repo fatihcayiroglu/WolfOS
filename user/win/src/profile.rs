@@ -2,6 +2,7 @@
 
 use alloc::{string::String, vec::Vec};
 
+use crate::Word;
 use crate::files::{self, error::*};
 use crate::io::answer;
 use crate::message::give_text;
@@ -158,13 +159,13 @@ fn search(folders: Option<String>, name: &str, ending: Option<String>) -> Result
     let mut all = folders.split(';').filter(|f| !f.is_empty()).map(|f| files::full(&alloc::format!("{f}\\{name}")));
     all.find(|path| files::info(path).is_ok()).ok_or(FILE_NOT_FOUND)
 }
-pub extern "win64" fn search_w(folders: *const u16, name: *const u16, ending: *const u16, room: u32, to: *mut u16, part: *mut u64) -> u32 {
+pub extern "win64" fn search_w(folders: *const u16, name: *const u16, ending: *const u16, room: u32, to: *mut u16, part: *mut Word) -> u32 {
     match search(maybe_wide(folders), &wide(name), maybe_wide(ending)) {
         Ok(path) => {
             let count = crate::text::give_wide(&path, to, room as usize);
             if count < room {
                 let last = path.rfind('\\').map_or(0, |n| path[..n + 1].encode_utf16().count());
-                crate::raw::maybe(part, to as u64 + 2 * last as u64);
+                crate::raw::maybe(part, to as Word + 2 * last as Word);
             }
             count
         }

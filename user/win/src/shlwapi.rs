@@ -2,6 +2,7 @@
 
 use alloc::{string::String, vec::Vec};
 
+use crate::Word;
 use crate::files;
 use crate::message::give_text;
 use crate::raw::{get, put};
@@ -70,17 +71,17 @@ pub extern "win64" fn append_into_a(to: *mut u8, from: *const u8, room: i32) -> 
     copy_some_a(to.wrapping_add(there), from, room - there as i32);
     to
 }
-pub extern "win64" fn twice_w(from: *const u16) -> u64 {
+pub extern "win64" fn twice_w(from: *const u16) -> Word {
     let text = units(from);
-    let at = memory::local_alloc(0, 2 * text.len() as u64 + 2);
+    let at = memory::local_alloc(0, 2 * text.len() as Word + 2);
     if at != 0 {
         crate::raw::give(at as *mut u16, &text);
     }
     at
 }
-pub extern "win64" fn twice_a(from: *const u8) -> u64 {
+pub extern "win64" fn twice_a(from: *const u8) -> Word {
     let text = bytes(from);
-    let at = memory::local_alloc(0, text.len() as u64 + 1);
+    let at = memory::local_alloc(0, text.len() as Word + 1);
     if at != 0 {
         crate::raw::give(at as *mut u8, &text);
     }
@@ -414,7 +415,7 @@ pub extern "win64" fn unescape_w(from: *mut u16, to: *mut u16, room: *mut u32, f
     give_url(&out, to, room)
 }
 /// WolfOS has nothing to complete paths in fields with.
-pub extern "win64" fn auto_complete(_window: u64, _flags: u32) -> u32 {
+pub extern "win64" fn auto_complete(_window: Word, _flags: u32) -> u32 {
     // E_NOTIMPL
     0x8000_4001
 }

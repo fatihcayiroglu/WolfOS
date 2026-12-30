@@ -4,6 +4,7 @@
 
 use alloc::{string::String, vec::Vec};
 
+use crate::Word;
 use crate::files::{self, error::*, same_name};
 use crate::global::Global;
 use crate::raw::{get, maybe, put};
@@ -17,7 +18,7 @@ const KEY_DELETED: u32 = 1018;
 /// REG_MULTI_SZ
 const LIST: u32 = 7;
 /// Handles of keys, apart from all others.
-const FIRST: u64 = 0x5245_0000;
+const FIRST: Word = 0x5245_0000;
 
 struct State {
     all: Option<Registry>,
@@ -28,7 +29,7 @@ struct State {
 }
 static STATE: Global<State> = Global::new(State { all: None, seen: None, changed: false, open: Vec::new() });
 
-fn root(key: u64) -> Option<&'static str> {
+fn root(key: Word) -> Option<&'static str> {
     Some(match key as u32 {
         0x8000_0000 => "HKEY_LOCAL_MACHINE\\Software\\Classes",
         0x8000_0001 => "HKEY_CURRENT_USER",
@@ -81,24 +82,24 @@ impl State {
         self.seen = files::info(FILE).ok().map(|i| (i.size, i.date));
         Ok(())
     }
-    fn path(&self, key: u64) -> Result<(String, bool), u32> {
+    fn path(&self, key: Word) -> Result<(String, bool), u32> {
         if let Some(root) = root(key) {
             return Ok((root.into(), true));
         }
         let n = key.checked_sub(FIRST).filter(|n| n % 4 == 0).ok_or(INVALID_HANDLE)? / 4;
         self.open.get(n as usize).cloned().flatten().ok_or(INVALID_HANDLE)
     }
-    fn add(&mut self, path: String, writes: bool) -> u64 {
+    fn add(&mut self, path: String, writes: bool) -> Word {
         let n = self.open.iter().position(Option::is_none).unwrap_or(self.open.len());
         if n == self.open.len() {
             self.open.push(None);
         }
         self.open[n] = Some((path, writes));
-        FIRST + 4 * n as u64
+        FIRST + 4 * n as Word
     }
 }
 /// The state and the key's path, in which to look.
-fn within(key: u64, more: Option<&str>) -> Result<(core::cell::RefMut<'static, State>, String, bool), u32> {
+fn within(key: Word, more: Option<&str>) -> Result<(core::cell::RefMut<'static, State>, String, bool), u32> {
     let mut state = STATE.get();
     let (mut path, writes) = state.path(key)?;
     state.read();
@@ -126,7 +127,7 @@ pub fn save() {
 // Rights: anything that writes, or all.
 const WRITES: u32 = 0x5200_0026;
 
-fn open(key: u64, name: Option<String>, rights: u32, to: *mut u64) -> u32 {
+fn open(key: Word, name: Option<String>, rights: u32, to: *mut Word) -> u32 {
     code((|| {
         let (mut state, path, _) = within(key, name.as_deref())?;
         if !known(&mut state)?.has(&path) {
@@ -142,19 +143,19 @@ fn open(key: u64, name: Option<String>, rights: u32, to: *mut u64) -> u32 {
         Ok(())
     })())
 }
-pub extern "win64" fn open_w(key: u64, name: *const u16, _options: u32, rights: u32, to: *mut u64) -> u32 {
+pub extern "win64" fn open_w(key: Word, name: *const u16, _options: u32, rights: u32, to: *mut Word) -> u32 {
     open(key, maybe_wide(name), rights, to)
 }
-pub extern "win64" fn open_a(key: u64, name: *const u8, _options: u32, rights: u32, to: *mut u64) -> u32 {
+pub extern "win64" fn open_a(key: Word, name: *const u8, _options: u32, rights: u32, to: *mut Word) -> u32 {
     open(key, maybe_narrow(name), rights, to)
 }
-pub extern "win64" fn open_old_w(key: u64, name: *const u16, to: *mut u64) -> u32 {
+pub extern "win64" fn open_old_w(key: Word, name: *const u16, to: *mut Word) -> u32 {
     open(key, maybe_wide(name), 0x200_0000, to)
 }
-pub extern "win64" fn open_old_a(key: u64, name: *const u8, to: *mut u64) -> u32 {
+pub extern "win64" fn open_old_a(key: Word, name: *const u8, to: *mut Word) -> u32 {
     open(key, maybe_narrow(name), 0x200_0000, to)
 }
-fn create(key: u64, name: Option<String>, rights: u32, to: *mut u64, how: *mut u32) -> u32 {
+fn create(key: Word, name: Option<String>, rights: u32, to: *mut Word, how: *mut u32) -> u32 {
     code((|| {
         let (mut state, path, _) = within(key, name.as_deref())?;
         let new = !known(&mut state)?.has(&path);
@@ -173,20 +174,20 @@ fn create(key: u64, name: Option<String>, rights: u32, to: *mut u64, how: *mut u
     })())
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn create_w(key: u64, name: *const u16, _zero: u32, _class: u64, _options: u32, rights: u32, _security: u64, to: *mut u64, how: *mut u32) -> u32 {
+pub extern "win64" fn create_w(key: Word, name: *const u16, _zero: u32, _class: Word, _options: u32, rights: u32, _security: Word, to: *mut Word, how: *mut u32) -> u32 {
     create(key, maybe_wide(name), rights, to, how)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn create_a(key: u64, name: *const u8, _zero: u32, _class: u64, _options: u32, rights: u32, _security: u64, to: *mut u64, how: *mut u32) -> u32 {
+pub extern "win64" fn create_a(key: Word, name: *const u8, _zero: u32, _class: Word, _options: u32, rights: u32, _security: Word, to: *mut Word, how: *mut u32) -> u32 {
     create(key, maybe_narrow(name), rights, to, how)
 }
-pub extern "win64" fn create_old_w(key: u64, name: *const u16, to: *mut u64) -> u32 {
+pub extern "win64" fn create_old_w(key: Word, name: *const u16, to: *mut Word) -> u32 {
     create(key, maybe_wide(name), 0x200_0000, to, core::ptr::null_mut())
 }
-pub extern "win64" fn create_old_a(key: u64, name: *const u8, to: *mut u64) -> u32 {
+pub extern "win64" fn create_old_a(key: Word, name: *const u8, to: *mut Word) -> u32 {
     create(key, maybe_narrow(name), 0x200_0000, to, core::ptr::null_mut())
 }
-pub extern "win64" fn close(key: u64) -> u32 {
+pub extern "win64" fn close(key: Word) -> u32 {
     if root(key).is_some() {
         return 0;
     }
@@ -196,7 +197,7 @@ pub extern "win64" fn close(key: u64) -> u32 {
         state.save()
     }))
 }
-pub extern "win64" fn flush(key: u64) -> u32 {
+pub extern "win64" fn flush(key: Word) -> u32 {
     let mut state = STATE.get();
     code(state.path(key).and_then(|_| state.save()))
 }
@@ -231,7 +232,7 @@ fn hand_over(data: &[u8], to: *mut u8, size: *mut u32) -> u32 {
     crate::raw::room(to, data.len()).copy_from_slice(data);
     0
 }
-fn value_of(key: u64, more: Option<&str>, name: &str) -> Result<Value, u32> {
+fn value_of(key: Word, more: Option<&str>, name: &str) -> Result<Value, u32> {
     let (mut state, path, _) = within(key, more)?;
     let all = known(&mut state)?;
     if !all.has(&path) {
@@ -239,7 +240,7 @@ fn value_of(key: u64, more: Option<&str>, name: &str) -> Result<Value, u32> {
     }
     all.get(&path, name).cloned().ok_or(FILE_NOT_FOUND)
 }
-pub extern "win64" fn query_w(key: u64, name: *const u16, _zero: u64, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
+pub extern "win64" fn query_w(key: Word, name: *const u16, _zero: Word, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
     match value_of(key, None, &maybe_wide(name).unwrap_or_default()) {
         Ok(value) => {
             maybe(kind, value.kind);
@@ -248,7 +249,7 @@ pub extern "win64" fn query_w(key: u64, name: *const u16, _zero: u64, kind: *mut
         Err(why) => why,
     }
 }
-pub extern "win64" fn query_a(key: u64, name: *const u8, _zero: u64, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
+pub extern "win64" fn query_a(key: Word, name: *const u8, _zero: Word, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
     match value_of(key, None, &maybe_narrow(name).unwrap_or_default()) {
         Ok(value) => {
             maybe(kind, value.kind);
@@ -259,7 +260,7 @@ pub extern "win64" fn query_a(key: u64, name: *const u8, _zero: u64, kind: *mut 
 }
 /// RegGetValue: only of the kinds wanted, with what `%NAME%` stands for.
 #[allow(clippy::too_many_arguments)]
-fn get_value(key: u64, more: Option<String>, name: Option<String>, flags: u32, kind: *mut u32, to: *mut u8, size: *mut u32, is_wide: bool) -> u32 {
+fn get_value(key: Word, more: Option<String>, name: Option<String>, flags: u32, kind: *mut u32, to: *mut u8, size: *mut u32, is_wide: bool) -> u32 {
     let mut value = match value_of(key, more.as_deref(), &name.unwrap_or_default()) {
         Ok(value) => value,
         Err(why) => return why,
@@ -288,13 +289,13 @@ fn get_value(key: u64, more: Option<String>, name: Option<String>, flags: u32, k
     let data = if is_wide { value.data } else { narrowed(&value) };
     hand_over(&data, to, size)
 }
-pub extern "win64" fn get_value_w(key: u64, more: *const u16, name: *const u16, flags: u32, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
+pub extern "win64" fn get_value_w(key: Word, more: *const u16, name: *const u16, flags: u32, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
     get_value(key, maybe_wide(more), maybe_wide(name), flags, kind, to, size, true)
 }
-pub extern "win64" fn get_value_a(key: u64, more: *const u8, name: *const u8, flags: u32, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
+pub extern "win64" fn get_value_a(key: Word, more: *const u8, name: *const u8, flags: u32, kind: *mut u32, to: *mut u8, size: *mut u32) -> u32 {
     get_value(key, maybe_narrow(more), maybe_narrow(name), flags, kind, to, size, false)
 }
-fn set(key: u64, name: &str, kind: u32, data: &[u8]) -> u32 {
+fn set(key: Word, name: &str, kind: u32, data: &[u8]) -> u32 {
     code((|| {
         let (mut state, path, writes) = within(key, None)?;
         may_write(&path)?;
@@ -312,13 +313,13 @@ fn set(key: u64, name: &str, kind: u32, data: &[u8]) -> u32 {
         Ok(())
     })())
 }
-pub extern "win64" fn set_w(key: u64, name: *const u16, _zero: u32, kind: u32, data: *const u8, size: u32) -> u32 {
+pub extern "win64" fn set_w(key: Word, name: *const u16, _zero: u32, kind: u32, data: *const u8, size: u32) -> u32 {
     set(key, &maybe_wide(name).unwrap_or_default(), kind, crate::raw::bytes(data, size as usize))
 }
-pub extern "win64" fn set_a(key: u64, name: *const u8, _zero: u32, kind: u32, data: *const u8, size: u32) -> u32 {
+pub extern "win64" fn set_a(key: Word, name: *const u8, _zero: u32, kind: u32, data: *const u8, size: u32) -> u32 {
     set(key, &maybe_narrow(name).unwrap_or_default(), kind, &widened(kind, crate::raw::bytes(data, size as usize)))
 }
-fn unset(key: u64, name: &str) -> u32 {
+fn unset(key: Word, name: &str) -> u32 {
     code((|| {
         let (mut state, path, writes) = within(key, None)?;
         may_write(&path)?;
@@ -332,13 +333,13 @@ fn unset(key: u64, name: &str) -> u32 {
         Ok(())
     })())
 }
-pub extern "win64" fn unset_w(key: u64, name: *const u16) -> u32 {
+pub extern "win64" fn unset_w(key: Word, name: *const u16) -> u32 {
     unset(key, &maybe_wide(name).unwrap_or_default())
 }
-pub extern "win64" fn unset_a(key: u64, name: *const u8) -> u32 {
+pub extern "win64" fn unset_a(key: Word, name: *const u8) -> u32 {
     unset(key, &maybe_narrow(name).unwrap_or_default())
 }
-fn delete(key: u64, name: Option<String>, all_of_it: bool) -> u32 {
+fn delete(key: Word, name: Option<String>, all_of_it: bool) -> u32 {
     code((|| {
         let (mut state, path, _) = within(key, name.as_deref())?;
         may_write(&path)?;
@@ -353,16 +354,16 @@ fn delete(key: u64, name: Option<String>, all_of_it: bool) -> u32 {
         Ok(())
     })())
 }
-pub extern "win64" fn delete_w(key: u64, name: *const u16) -> u32 {
+pub extern "win64" fn delete_w(key: Word, name: *const u16) -> u32 {
     delete(key, maybe_wide(name), false)
 }
-pub extern "win64" fn delete_a(key: u64, name: *const u8) -> u32 {
+pub extern "win64" fn delete_a(key: Word, name: *const u8) -> u32 {
     delete(key, maybe_narrow(name), false)
 }
-pub extern "win64" fn delete_ex_w(key: u64, name: *const u16, _view: u32, _zero: u32) -> u32 {
+pub extern "win64" fn delete_ex_w(key: Word, name: *const u16, _view: u32, _zero: u32) -> u32 {
     delete(key, maybe_wide(name), false)
 }
-pub extern "win64" fn delete_tree_w(key: u64, name: *const u16) -> u32 {
+pub extern "win64" fn delete_tree_w(key: Word, name: *const u16) -> u32 {
     delete(key, maybe_wide(name), true)
 }
 
@@ -375,7 +376,7 @@ fn name_to<T: Copy + Default>(units: &[T], to: *mut T, count: *mut u32) -> u32 {
     put(count, units.len() as u32);
     0
 }
-fn key_at(key: u64, n: u32) -> Result<String, u32> {
+fn key_at(key: Word, n: u32) -> Result<String, u32> {
     let (mut state, path, _) = within(key, None)?;
     let all = known(&mut state)?;
     if !all.has(&path) {
@@ -384,26 +385,26 @@ fn key_at(key: u64, n: u32) -> Result<String, u32> {
     all.inside(&path).get(n as usize).map(|name| String::from(*name)).ok_or(NO_MORE_ITEMS)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn each_key_w(key: u64, n: u32, to: *mut u16, count: *mut u32, _zero: u64, _class: u64, _class_count: u64, time: *mut u64) -> u32 {
+pub extern "win64" fn each_key_w(key: Word, n: u32, to: *mut u16, count: *mut u32, _zero: Word, _class: Word, _class_count: Word, time: *mut Word) -> u32 {
     maybe(time, 0);
     key_at(key, n).map_or_else(|why| why, |name| name_to(&name.encode_utf16().collect::<Vec<_>>(), to, count))
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn each_key_a(key: u64, n: u32, to: *mut u8, count: *mut u32, _zero: u64, _class: u64, _class_count: u64, time: *mut u64) -> u32 {
+pub extern "win64" fn each_key_a(key: Word, n: u32, to: *mut u8, count: *mut u32, _zero: Word, _class: Word, _class_count: Word, time: *mut Word) -> u32 {
     maybe(time, 0);
     key_at(key, n).map_or_else(|why| why, |name| name_to(name.as_bytes(), to, count))
 }
-pub extern "win64" fn each_key_old_w(key: u64, n: u32, to: *mut u16, count: u32) -> u32 {
+pub extern "win64" fn each_key_old_w(key: Word, n: u32, to: *mut u16, count: u32) -> u32 {
     let mut count = count;
     each_key_w(key, n, to, &mut count, 0, 0, 0, core::ptr::null_mut())
 }
-fn value_at(key: u64, n: u32) -> Result<Value, u32> {
+fn value_at(key: Word, n: u32) -> Result<Value, u32> {
     let (mut state, path, _) = within(key, None)?;
     let key = known(&mut state)?.key(&path).ok_or(KEY_DELETED)?;
     key.values.values().nth(n as usize).cloned().ok_or(NO_MORE_ITEMS)
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn each_value_w(key: u64, n: u32, to: *mut u16, count: *mut u32, _zero: u64, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
+pub extern "win64" fn each_value_w(key: Word, n: u32, to: *mut u16, count: *mut u32, _zero: Word, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
     let value = match value_at(key, n) {
         Ok(value) => value,
         Err(why) => return why,
@@ -415,7 +416,7 @@ pub extern "win64" fn each_value_w(key: u64, n: u32, to: *mut u16, count: *mut u
     }
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn each_value_a(key: u64, n: u32, to: *mut u8, count: *mut u32, _zero: u64, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
+pub extern "win64" fn each_value_a(key: Word, n: u32, to: *mut u8, count: *mut u32, _zero: Word, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
     let value = match value_at(key, n) {
         Ok(value) => value,
         Err(why) => return why,
@@ -428,7 +429,7 @@ pub extern "win64" fn each_value_a(key: u64, n: u32, to: *mut u8, count: *mut u3
 }
 /// How many keys and values there are and how long the longest is.
 #[allow(clippy::too_many_arguments)]
-fn about(key: u64, keys: *mut u32, longest_key: *mut u32, values: *mut u32, longest_name: *mut u32, longest: *mut u32, time: *mut u64) -> u32 {
+fn about(key: Word, keys: *mut u32, longest_key: *mut u32, values: *mut u32, longest_name: *mut u32, longest: *mut u32, time: *mut Word) -> u32 {
     code((|| {
         let (mut state, path, _) = within(key, None)?;
         let all = known(&mut state)?;
@@ -445,7 +446,7 @@ fn about(key: u64, keys: *mut u32, longest_key: *mut u32, values: *mut u32, long
     })())
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn about_key(key: u64, _class: u64, class_count: *mut u32, _zero: u64, keys: *mut u32, longest_key: *mut u32, longest_class: *mut u32, values: *mut u32, longest_name: *mut u32, longest: *mut u32, security: *mut u32, time: *mut u64) -> u32 {
+pub extern "win64" fn about_key(key: Word, _class: Word, class_count: *mut u32, _zero: Word, keys: *mut u32, longest_key: *mut u32, longest_class: *mut u32, values: *mut u32, longest_name: *mut u32, longest: *mut u32, security: *mut u32, time: *mut Word) -> u32 {
     maybe(class_count, 0);
     maybe(longest_class, 0);
     maybe(security, 0);
@@ -455,15 +456,15 @@ pub extern "win64" fn about_key(key: u64, _class: u64, class_count: *mut u32, _z
 // Who runs the program: a user with no more rights than others.
 
 /// OpenProcessToken and OpenThreadToken give a handle that only these take.
-const TOKEN: u64 = 0x544f_4b00;
-pub extern "win64" fn open_token(_process: u64, _rights: u32, to: *mut u64) -> u32 {
+const TOKEN: Word = 0x544f_4b00;
+pub extern "win64" fn open_token(_process: Word, _rights: u32, to: *mut Word) -> u32 {
     put(to, TOKEN);
     1
 }
-pub fn is_token(handle: u64) -> bool {
+pub fn is_token(handle: Word) -> bool {
     handle == TOKEN
 }
-pub extern "win64" fn token_information(token: u64, what: u32, to: *mut u8, room: u32, needed: *mut u32) -> u32 {
+pub extern "win64" fn token_information(token: Word, what: u32, to: *mut u8, room: u32, needed: *mut u32) -> u32 {
     let value: u32 = match (is_token(token), what) {
         (false, _) => {
             crate::thread::set_error(INVALID_HANDLE);
@@ -516,18 +517,18 @@ const PRIVILEGES: [&str; 34] = [
     "SeSystemEnvironment", "SeChangeNotify", "SeRemoteShutdown", "SeUndock", "SeSyncAgent", "SeEnableDelegation", "SeManageVolume", "SeImpersonate", "SeCreateGlobal", "SeTrustedCredManAccess",
     "SeRelabel", "SeIncreaseWorkingSet", "SeTimeZone", "SeCreateSymbolicLink",
 ];
-pub extern "win64" fn privilege_w(_system: *const u16, name: *const u16, to: *mut u64) -> u32 {
+pub extern "win64" fn privilege_w(_system: *const u16, name: *const u16, to: *mut Word) -> u32 {
     let name = crate::text::wide(name);
     let found = PRIVILEGES.iter().position(|p| name.strip_suffix("Privilege").is_some_and(|n| n.eq_ignore_ascii_case(p)));
     match found {
-        Some(n) => put(to, n as u64 + 2),
+        Some(n) => put(to, n as Word + 2),
         // ERROR_NO_SUCH_PRIVILEGE
         None => crate::thread::set_error(1313),
     }
     found.is_some().into()
 }
 /// It succeeds, and the error says that not all were given: none is.
-pub extern "win64" fn adjust(token: u64, disable: u32, new: *const u32, _room: u32, old: *mut u32, needed: *mut u32) -> u32 {
+pub extern "win64" fn adjust(token: Word, disable: u32, new: *const u32, _room: u32, old: *mut u32, needed: *mut u32) -> u32 {
     if !is_token(token) {
         crate::thread::set_error(INVALID_HANDLE);
         return 0;

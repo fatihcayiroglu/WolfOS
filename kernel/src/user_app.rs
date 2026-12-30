@@ -34,7 +34,7 @@ use core::arch::global_asm;
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use x86_64::{
-    instructions::segmentation::{Segment, DS, ES, SS},
+    instructions::segmentation::{Segment, DS, ES, FS, SS},
     registers::control::Cr3,
     structures::gdt::SegmentSelector,
 };
@@ -1211,6 +1211,9 @@ pub fn step() -> bool {
     if let Some(proc) = t.slots[index].as_ref() {
         fpu_state::restore(&proc.fpu);
         set_bases(Bases::NONE, proc.bases);
+        if proc.loader {
+            user_segments(proc.frame.hardware.ss, proc.bases);
+        }
     }
     RUNNING.store(true, Ordering::Release);
     // SAFETY: the frame passed the Ring 3 entry contract at launch or was
@@ -1241,7 +1244,7 @@ pub fn step() -> bool {
     if current != boot || owner.acknowledge_quiescent(ticket, current).is_err() {
         return end(index, Exit::BadFrame);
     }
-    leave = handed(proc, hhdm, leave);
+    leave = handed(proc, hhdm, t.user_cs, leave);
     let owner = proc.owner.as_mut().expect("running process has an owner");
     match leave {
         Leave::Exit(exit) => return end(index, exit),
@@ -1739,7 +1742,7 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     proc.info.slices += 1;
     let (cr3, warm) = proc.tlb.enter(proc.root, cpu, pcid::enabled(), paging::live_maps());
     let tagged = cr3 != proc.root;
-    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, proc.bases) {
+    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu, proc.bases, proc.loader) {
         count_entry(t, tagged, warm);
         t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
         t.ap_recalled[slot] = false;
@@ -1764,10 +1767,20 @@ fn count_entry(t: &mut Table, tagged: bool, warm: bool) {
     }
 }
 
+/// The descriptor of 32-bit code is the one after that of 64-bit code.
+pub const SHORT_CODE: u64 = 8;
+
+/// Whether a program was in a kind of code it may have: 32-bit code only those
+/// that load other systems' programs (ADR-0545).
+fn code_fits(user_cs: u64, cs: u64, loader: bool) -> bool {
+    cs == user_cs || loader && cs == user_cs + SHORT_CODE
+}
+
 /// Whether `frame`, brought back from CPL3, is one the program may resume.
-fn user_frame(t: &Table, frame: &UserSyscallFrame) -> bool {
+fn user_frame(t: &Table, index: usize, frame: &UserSyscallFrame) -> bool {
     let hardware = frame.hardware;
-    let valid = hardware.cs == t.user_cs
+    let loader = t.slots[index].as_ref().is_some_and(|proc| proc.loader);
+    let valid = code_fits(t.user_cs, hardware.cs, loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
         && user_syscall_abi::desktop_rflags(hardware.rflags)
@@ -1792,7 +1805,7 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
     let (index, ticket, since) = t.ap_current[slot].take()?;
     let boot = t.boot_cr3;
     let back = ap_desktop::reported_cr3(cpu);
-    let user_ok = matches!(trap, ap_desktop::Trap::Fault(_)) || user_frame(t, &frame);
+    let user_ok = matches!(trap, ap_desktop::Trap::Fault(_)) || user_frame(t, index, &frame);
     let hhdm = t.hhdm;
     let proc = t.slots[index].as_mut()?;
     proc.fpu = fpu;
@@ -1853,7 +1866,7 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
         end(index, Exit::Killed);
         return None;
     }
-    let why = handed(proc, hhdm, why);
+    let why = handed(proc, hhdm, t.user_cs, why);
     let owner = proc.owner.as_mut()?;
     match why {
         Leave::Exit(exit) => {
@@ -2530,7 +2543,7 @@ pub fn drain(mut f: impl FnMut(Drained<'_>)) {
 
 /// A slice ended: hand the program its fault, or its lost turn, if it asked for
 /// that (ADR-0514). Why it ended then: a fault nobody handles ends it.
-fn handed(proc: &mut Proc, hhdm: u64, why: Leave) -> Leave {
+fn handed(proc: &mut Proc, hhdm: u64, cs: u64, why: Leave) -> Leave {
     let fault = match why {
         Leave::Fault(fault) => fault,
         Leave::Preempted => Fault::default(),
@@ -2544,13 +2557,14 @@ fn handed(proc: &mut Proc, hhdm: u64, why: Leave) -> Leave {
             rip,
             rflags: proc.frame.hardware.rflags,
             rsp: proc.frame.hardware.rsp,
+            short: proc.frame.hardware.cs == cs + SHORT_CODE,
         };
         let record = program_trap::record(&state, vector, fault.error, fault.address);
         with_memory(proc, hhdm, |memory| memory.write(at, &record)).unwrap_or(false)
     });
     if taken {
         let state = proc.traps.enter();
-        go_on(&mut proc.frame, &state);
+        go_on(&mut proc.frame, cs, &state);
         Leave::Preempted
     } else if why == Leave::Preempted {
         why
@@ -2565,10 +2579,11 @@ fn gprs(r: &SavedGprs) -> [u64; program_trap::REGISTERS] {
 }
 
 /// Have a program go on with `state`; its segments stay the kernel's to say.
-fn go_on(frame: &mut UserSyscallFrame, state: &program_trap::State) {
+fn go_on(frame: &mut UserSyscallFrame, cs: u64, state: &program_trap::State) {
     let [r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax] = state.registers;
     frame.registers = SavedGprs { r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax };
     (frame.hardware.rip, frame.hardware.rflags, frame.hardware.rsp) = (state.rip, state.rflags, state.rsp);
+    frame.hardware.cs = if state.short { cs + SHORT_CODE } else { cs };
 }
 
 /// Where a program's FS and GS begin, 0 for nowhere: Linux' programs have what
@@ -2597,6 +2612,20 @@ pub fn set_bases(from: Bases, to: Bases) {
     }
 }
 
+/// The segments of a program that may have 32-bit code (ADR-0545), which looks
+/// at them where 64-bit code does not. The kernel does neither; it loads its own
+/// again after the slice. To load FS clears where it begins.
+pub fn user_segments(ss: u64, bases: Bases) {
+    let data = SegmentSelector(ss as u16);
+    // SAFETY: every way here has the data descriptor of Ring 3 in `ss`.
+    unsafe {
+        DS::set_reg(data);
+        ES::set_reg(data);
+        FS::set_reg(data);
+    }
+    set_bases(Bases { fs: !bases.fs, ..bases }, bases);
+}
+
 /// An address a program's FS or GS may begin at.
 fn base_fits(at: u64) -> bool {
     at == 0 || (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&at)
@@ -2622,7 +2651,7 @@ fn running(frame: &UserSyscallFrame) -> Option<&'static mut Proc> {
     let (root, _) = Cr3::read();
     let proc = t.slots[t.current].as_mut()?;
     let valid = root.start_address().as_u64() == proc.root
-        && hardware.cs == t.user_cs
+        && code_fits(t.user_cs, hardware.cs, proc.loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
         && user_syscall_abi::desktop_rflags(hardware.rflags)
@@ -2744,10 +2773,10 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         program_trap::SYS_TRAP_RETURN => {
             let mut bytes = [0; program_trap::STATE * 8];
             let read = with_memory(proc, table().hhdm, |memory| memory.read(arg0, &mut bytes));
-            match program_trap::resumed(&bytes).filter(|_| read == Some(true)) {
+            match program_trap::resumed(&bytes, proc.loader).filter(|_| read == Some(true)) {
                 Some(state) => {
                     proc.traps.done();
-                    go_on(frame, &state);
+                    go_on(frame, table().user_cs, &state);
                 }
                 None => registers.rax = user_syscall_abi::EINVAL,
             }

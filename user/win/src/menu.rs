@@ -3,6 +3,7 @@
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 
+use crate::{Long, Word, either};
 use crate::files::error::INVALID_PARAMETER;
 use crate::gdi;
 use crate::global::Global;
@@ -23,10 +24,10 @@ struct Item {
     state: u32,
     id: u32,
     text: String,
-    inside: u64,
-    data: u64,
+    inside: Word,
+    data: Word,
     /// Bitmaps: not checked, checked, its own.
-    marks: [u64; 3],
+    marks: [Word; 3],
 }
 impl Item {
     fn separator(&self) -> bool {
@@ -39,19 +40,19 @@ impl Item {
 #[derive(Clone, Debug, Default)]
 struct Menu {
     items: Vec<Item>,
-    data: u64,
+    data: Word,
 }
 struct Menus {
-    all: BTreeMap<u64, Menu>,
-    last: u64,
+    all: BTreeMap<Word, Menu>,
+    last: Word,
     /// Tables of keys: FVIRTKEY and the like, key, command.
-    keys: BTreeMap<u64, Vec<(u8, u16, u16)>>,
+    keys: BTreeMap<Word, Vec<(u8, u16, u16)>>,
     /// Whether a menu has the keys and the pointer now.
     open: bool,
 }
 static MENUS: Global<Menus> = Global::new(Menus { all: BTreeMap::new(), last: 0x1000_0000, keys: BTreeMap::new(), open: false });
 
-fn with<R>(menu: u64, f: impl FnOnce(&mut Menu) -> R) -> Option<R> {
+fn with<R>(menu: Word, f: impl FnOnce(&mut Menu) -> R) -> Option<R> {
     let answer = MENUS.get().all.get_mut(&menu).map(f);
     if answer.is_none() {
         // ERROR_INVALID_MENU_HANDLE
@@ -59,17 +60,17 @@ fn with<R>(menu: u64, f: impl FnOnce(&mut Menu) -> R) -> Option<R> {
     }
     answer
 }
-fn items(menu: u64) -> Vec<Item> {
+fn items(menu: Word) -> Vec<Item> {
     MENUS.get().all.get(&menu).map(|m| m.items.clone()).unwrap_or_default()
 }
-fn add(menu: Menu) -> u64 {
+fn add(menu: Menu) -> Word {
     let mut menus = MENUS.get();
     menus.last += 4;
     let handle = menus.last;
     menus.all.insert(handle, menu);
     handle
 }
-fn from_lines(lines: Vec<resource::Line>) -> u64 {
+fn from_lines(lines: Vec<resource::Line>) -> Word {
     let items = lines.into_iter().map(|line| Item {
         kind: line.flags & 0xb60,
         state: line.flags & 0x108b,
@@ -80,43 +81,43 @@ fn from_lines(lines: Vec<resource::Line>) -> u64 {
     }).collect();
     add(Menu { items, data: 0 })
 }
-pub fn load(module: u64, name: Name) -> u64 {
+pub fn load(module: Word, name: Name) -> Word {
     match user::resource(module, &Name::Number(resource::MENU), &name) {
         Some(from) => from_memory(from.as_ptr()),
         None => 0,
     }
 }
-fn from_memory(at: *const u8) -> u64 {
+fn from_memory(at: *const u8) -> Word {
     resource::menu(&|n| Some(get(at.cast::<u16>().wrapping_add(n)))).map_or(0, from_lines)
 }
-pub extern "win64" fn load_indirect(at: *const u8) -> u64 {
+pub extern "win64" fn load_indirect(at: *const u8) -> Word {
     from_memory(at)
 }
-pub extern "win64" fn load_a(module: u64, name: u64) -> u64 {
+pub extern "win64" fn load_a(module: Word, name: Word) -> Word {
     load(module, user::name(name, false))
 }
-pub extern "win64" fn load_w(module: u64, name: u64) -> u64 {
+pub extern "win64" fn load_w(module: Word, name: Word) -> Word {
     load(module, user::name(name, true))
 }
-pub extern "win64" fn create() -> u64 {
+pub extern "win64" fn create() -> Word {
     add(Menu::default())
 }
-pub fn destroy_menu(menu: u64) -> bool {
+pub fn destroy_menu(menu: Word) -> bool {
     let Some(gone) = MENUS.get().all.remove(&menu) else { return false };
     gone.items.iter().filter(|i| i.inside != 0).for_each(|i| {
         destroy_menu(i.inside);
     });
     true
 }
-pub extern "win64" fn destroy(menu: u64) -> u32 {
+pub extern "win64" fn destroy(menu: Word) -> u32 {
     destroy_menu(menu).into()
 }
-pub extern "win64" fn is_menu(menu: u64) -> u32 {
+pub extern "win64" fn is_menu(menu: Word) -> u32 {
     MENUS.get().all.contains_key(&menu).into()
 }
 
 /// The menu an item is in and its number there, by number or by command.
-fn find(menu: u64, which: u32, by_place: bool) -> Option<(u64, usize)> {
+fn find(menu: Word, which: u32, by_place: bool) -> Option<(Word, usize)> {
     let items = items(menu);
     if by_place {
         return ((which as usize) < items.len()).then_some((menu, which as usize));
@@ -125,13 +126,13 @@ fn find(menu: u64, which: u32, by_place: bool) -> Option<(u64, usize)> {
     let own = items.iter().position(|i| i.inside == 0 && i.id == which && !i.separator() || i.inside != 0 && i.inside as u32 == which);
     own.map(|n| (menu, n)).or_else(|| items.iter().filter(|i| i.inside != 0).find_map(|i| find(i.inside, which, false)))
 }
-fn change<R>(menu: u64, which: u32, by_place: bool, f: impl FnOnce(&mut Item) -> R) -> Option<R> {
+fn change<R>(menu: Word, which: u32, by_place: bool, f: impl FnOnce(&mut Item) -> R) -> Option<R> {
     let (menu, n) = find(menu, which, by_place)?;
     with(menu, |m| f(&mut m.items[n]))
 }
 const BY_PLACE: u32 = 0x400;
 
-fn old_item(flags: u32, id: u64, text: String) -> Item {
+fn old_item(flags: u32, id: Word, text: String) -> Item {
     let opens = flags & 0x10 != 0;
     Item {
         kind: flags & 0xb64 & !4 | flags & 4,
@@ -142,7 +143,7 @@ fn old_item(flags: u32, id: u64, text: String) -> Item {
         ..Item::default()
     }
 }
-fn insert(menu: u64, before: u32, flags: u32, item: Item) -> u32 {
+fn insert(menu: Word, before: u32, flags: u32, item: Item) -> u32 {
     let place = if before == u32::MAX { None } else { find(menu, before, flags & BY_PLACE != 0) };
     let (menu, at) = place.unwrap_or((menu, usize::MAX));
     with(menu, |m| {
@@ -151,61 +152,61 @@ fn insert(menu: u64, before: u32, flags: u32, item: Item) -> u32 {
     }).is_some().into()
 }
 /// Bitmaps in the place of text are not shown: only text is taken.
-fn old_text(flags: u32, at: u64, wide: bool) -> String {
+fn old_text(flags: u32, at: Word, wide: bool) -> String {
     if flags & 0x904 != 0 || at >> 16 == 0 { String::new() } else { window::name_at(at, wide) }
 }
-pub extern "win64" fn append_a(menu: u64, flags: u32, id: u64, text: u64) -> u32 {
+pub extern "win64" fn append_a(menu: Word, flags: u32, id: Word, text: Word) -> u32 {
     insert(menu, u32::MAX, flags, old_item(flags, id, old_text(flags, text, false)))
 }
-pub extern "win64" fn append_w(menu: u64, flags: u32, id: u64, text: u64) -> u32 {
+pub extern "win64" fn append_w(menu: Word, flags: u32, id: Word, text: Word) -> u32 {
     insert(menu, u32::MAX, flags, old_item(flags, id, old_text(flags, text, true)))
 }
-pub extern "win64" fn insert_a(menu: u64, before: u32, flags: u32, id: u64, text: u64) -> u32 {
+pub extern "win64" fn insert_a(menu: Word, before: u32, flags: u32, id: Word, text: Word) -> u32 {
     insert(menu, before, flags, old_item(flags, id, old_text(flags, text, false)))
 }
-pub extern "win64" fn insert_w(menu: u64, before: u32, flags: u32, id: u64, text: u64) -> u32 {
+pub extern "win64" fn insert_w(menu: Word, before: u32, flags: u32, id: Word, text: Word) -> u32 {
     insert(menu, before, flags, old_item(flags, id, old_text(flags, text, true)))
 }
-fn modify(menu: u64, which: u32, flags: u32, new: Item) -> u32 {
+fn modify(menu: Word, which: u32, flags: u32, new: Item) -> u32 {
     change(menu, which, flags & BY_PLACE != 0, |item| *item = Item { marks: item.marks, data: item.data, ..new }).is_some().into()
 }
-pub extern "win64" fn modify_a(menu: u64, which: u32, flags: u32, id: u64, text: u64) -> u32 {
+pub extern "win64" fn modify_a(menu: Word, which: u32, flags: u32, id: Word, text: Word) -> u32 {
     modify(menu, which, flags, old_item(flags, id, old_text(flags, text, false)))
 }
-pub extern "win64" fn modify_w(menu: u64, which: u32, flags: u32, id: u64, text: u64) -> u32 {
+pub extern "win64" fn modify_w(menu: Word, which: u32, flags: u32, id: Word, text: Word) -> u32 {
     modify(menu, which, flags, old_item(flags, id, old_text(flags, text, true)))
 }
-fn take_out(menu: u64, which: u32, flags: u32) -> Option<Item> {
+fn take_out(menu: Word, which: u32, flags: u32) -> Option<Item> {
     let (menu, n) = find(menu, which, flags & BY_PLACE != 0)?;
     with(menu, |m| m.items.remove(n))
 }
-pub extern "win64" fn remove(menu: u64, which: u32, flags: u32) -> u32 {
+pub extern "win64" fn remove(menu: Word, which: u32, flags: u32) -> u32 {
     take_out(menu, which, flags).is_some().into()
 }
-pub extern "win64" fn delete(menu: u64, which: u32, flags: u32) -> u32 {
+pub extern "win64" fn delete(menu: Word, which: u32, flags: u32) -> u32 {
     let Some(item) = take_out(menu, which, flags) else { return 0 };
     if item.inside != 0 {
         destroy_menu(item.inside);
     }
     1
 }
-pub extern "win64" fn count(menu: u64) -> i32 {
+pub extern "win64" fn count(menu: Word) -> i32 {
     with(menu, |m| m.items.len() as i32).unwrap_or(-1)
 }
-pub extern "win64" fn inside(menu: u64, n: i32) -> u64 {
+pub extern "win64" fn inside(menu: Word, n: i32) -> Word {
     items(menu).get(n as usize).map_or(0, |i| i.inside)
 }
-pub extern "win64" fn item_id(menu: u64, n: i32) -> u32 {
+pub extern "win64" fn item_id(menu: Word, n: i32) -> u32 {
     items(menu).get(n as usize).map_or(u32::MAX, |i| if i.inside != 0 { u32::MAX } else { i.id })
 }
-pub extern "win64" fn check(menu: u64, which: u32, flags: u32) -> u32 {
+pub extern "win64" fn check(menu: Word, which: u32, flags: u32) -> u32 {
     change(menu, which, flags & BY_PLACE != 0, |item| {
         let old = item.state & 8;
         item.state = item.state & !8 | flags & 8;
         old
     }).unwrap_or(u32::MAX)
 }
-pub extern "win64" fn check_radio(menu: u64, first: u32, last: u32, which: u32, flags: u32) -> u32 {
+pub extern "win64" fn check_radio(menu: Word, first: u32, last: u32, which: u32, flags: u32) -> u32 {
     let mut any = false;
     for n in first..=last {
         change(menu, n, flags & BY_PLACE != 0, |item| {
@@ -218,42 +219,42 @@ pub extern "win64" fn check_radio(menu: u64, first: u32, last: u32, which: u32, 
     }
     any.into()
 }
-pub extern "win64" fn enable(menu: u64, which: u32, flags: u32) -> u32 {
+pub extern "win64" fn enable(menu: Word, which: u32, flags: u32) -> u32 {
     change(menu, which, flags & BY_PLACE != 0, |item| {
         let old = item.state & 3;
         item.state = item.state & !3 | flags & 3;
         old
     }).unwrap_or(u32::MAX)
 }
-pub extern "win64" fn state(menu: u64, which: u32, flags: u32) -> u32 {
+pub extern "win64" fn state(menu: Word, which: u32, flags: u32) -> u32 {
     let Some((menu, n)) = find(menu, which, flags & BY_PLACE != 0) else { return u32::MAX };
     let item = &items(menu)[n];
     let flags = item.state | item.kind;
     if item.inside == 0 { flags } else { flags & 0xff | 0x10 | (items(item.inside).len() as u32) << 8 }
 }
-fn get_text(menu: u64, which: u32, flags: u32) -> Option<String> {
+fn get_text(menu: Word, which: u32, flags: u32) -> Option<String> {
     find(menu, which, flags & BY_PLACE != 0).map(|(menu, n)| items(menu)[n].text.clone())
 }
-pub extern "win64" fn text_a(menu: u64, which: u32, to: *mut u8, room: i32, flags: u32) -> i32 {
+pub extern "win64" fn text_a(menu: Word, which: u32, to: *mut u8, room: i32, flags: u32) -> i32 {
     let Some(text) = get_text(menu, which, flags) else { return 0 };
     if to.is_null() { text.len() as i32 } else { message::give_text(text.as_bytes(), to, room.max(0) as usize) as i32 }
 }
-pub extern "win64" fn text_w(menu: u64, which: u32, to: *mut u16, room: i32, flags: u32) -> i32 {
+pub extern "win64" fn text_w(menu: Word, which: u32, to: *mut u16, room: i32, flags: u32) -> i32 {
     let Some(text) = get_text(menu, which, flags) else { return 0 };
     let text: Vec<u16> = text.encode_utf16().collect();
     if to.is_null() { text.len() as i32 } else { message::give_text(&text, to, room.max(0) as usize) as i32 }
 }
-pub extern "win64" fn set_marks(menu: u64, which: u32, flags: u32, no: u64, yes: u64) -> u32 {
+pub extern "win64" fn set_marks(menu: Word, which: u32, flags: u32, no: Word, yes: Word) -> u32 {
     change(menu, which, flags & BY_PLACE != 0, |item| {
         item.marks[0] = no;
         item.marks[1] = yes;
     }).is_some().into()
 }
-pub extern "win64" fn set_default(menu: u64, which: u32, by_place: u32) -> u32 {
+pub extern "win64" fn set_default(menu: Word, which: u32, by_place: u32) -> u32 {
     with(menu, |m| m.items.iter_mut().for_each(|i| i.state &= !0x1000));
     (which == u32::MAX || change(menu, which, by_place != 0, |item| item.state |= 0x1000).is_some()).into()
 }
-pub extern "win64" fn get_default(menu: u64, by_place: u32, _flags: u32) -> u32 {
+pub extern "win64" fn get_default(menu: Word, by_place: u32, _flags: u32) -> u32 {
     let items = items(menu);
     items.iter().position(|i| i.state & 0x1000 != 0).map_or(u32::MAX, |n| if by_place != 0 { n as u32 } else { items[n].id })
 }
@@ -262,7 +263,7 @@ pub extern "win64" fn get_default(menu: u64, by_place: u32, _flags: u32) -> u32 
 /// the text, its length, and a bitmap.
 fn read_info(item: &mut Item, from: *const u8, wide: bool) {
     let word = |n: usize| get(from.wrapping_add(n).cast::<u32>());
-    let long = |n: usize| get(from.wrapping_add(n).cast::<u64>());
+    let long = |n: usize| get(from.wrapping_add(n).cast::<Word>());
     let mask = word(4);
     if mask & 0x110 != 0 {
         item.kind = word(8);
@@ -274,24 +275,24 @@ fn read_info(item: &mut Item, from: *const u8, wide: bool) {
         item.id = word(16);
     }
     if mask & 4 != 0 {
-        item.inside = long(24);
+        item.inside = long(either(24, 20));
     }
     if mask & 8 != 0 {
-        (item.marks[1], item.marks[0]) = (long(32), long(40));
+        (item.marks[1], item.marks[0]) = (long(either(32, 24)), long(either(40, 28)));
     }
     if mask & 0x20 != 0 {
-        item.data = long(48);
+        item.data = long(either(48, 32));
     }
     if mask & 0x40 != 0 || mask & 0x10 != 0 && item.kind & 0x904 == 0 {
-        item.text = if long(56) == 0 { String::new() } else { window::name_at(long(56), wide) };
+        item.text = if long(either(56, 36)) == 0 { String::new() } else { window::name_at(long(either(56, 36)), wide) };
     }
-    if mask & 0x80 != 0 && word(0) >= 80 {
-        item.marks[2] = long(72);
+    if mask & 0x80 != 0 && word(0) >= either(80, 48) {
+        item.marks[2] = long(either(72, 44));
     }
 }
 fn write_info(item: &Item, to: *mut u8, wide: bool) {
     let word = |n: usize, v: u32| put(to.wrapping_add(n).cast(), v);
-    let long = |n: usize, v: u64| put(to.wrapping_add(n).cast(), v);
+    let long = |n: usize, v: Word| put(to.wrapping_add(n).cast(), v);
     let mask = get(to.wrapping_add(4).cast::<u32>());
     if mask & 0x110 != 0 {
         word(8, item.kind);
@@ -303,18 +304,18 @@ fn write_info(item: &Item, to: *mut u8, wide: bool) {
         word(16, item.id);
     }
     if mask & 4 != 0 {
-        long(24, item.inside);
+        long(either(24, 20), item.inside);
     }
     if mask & 8 != 0 {
-        long(32, item.marks[1]);
-        long(40, item.marks[0]);
+        long(either(32, 24), item.marks[1]);
+        long(either(40, 28), item.marks[0]);
     }
     if mask & 0x20 != 0 {
-        long(48, item.data);
+        long(either(48, 32), item.data);
     }
     if mask & 0x50 != 0 {
-        let at = get(to.wrapping_add(56).cast::<u64>());
-        let room = get(to.wrapping_add(64).cast::<u32>()) as usize;
+        let at = get(to.wrapping_add(either(56, 36)).cast::<Word>());
+        let room = get(to.wrapping_add(either(64, 40)).cast::<u32>()) as usize;
         let units: Vec<u16> = item.text.encode_utf16().collect();
         let length = match (at, wide) {
             (0, true) => units.len(),
@@ -322,30 +323,30 @@ fn write_info(item: &Item, to: *mut u8, wide: bool) {
             (_, true) => message::give_text(&units, at as *mut u16, room),
             (_, false) => message::give_text(item.text.as_bytes(), at as *mut u8, room),
         };
-        word(64, length as u32);
+        word(either(64, 40), length as u32);
     }
-    if mask & 0x80 != 0 && get(to.cast::<u32>()) >= 80 {
-        long(72, item.marks[2]);
+    if mask & 0x80 != 0 && get(to.cast::<u32>()) >= either(80, 48) {
+        long(either(72, 44), item.marks[2]);
     }
 }
-fn insert_info(menu: u64, before: u32, by_place: u32, from: *const u8, wide: bool) -> u32 {
+fn insert_info(menu: Word, before: u32, by_place: u32, from: *const u8, wide: bool) -> u32 {
     let mut item = Item::default();
     read_info(&mut item, from, wide);
     insert(menu, before, if by_place != 0 { BY_PLACE } else { 0 }, item)
 }
-pub extern "win64" fn insert_item_a(menu: u64, before: u32, by_place: u32, from: *const u8) -> u32 {
+pub extern "win64" fn insert_item_a(menu: Word, before: u32, by_place: u32, from: *const u8) -> u32 {
     insert_info(menu, before, by_place, from, false)
 }
-pub extern "win64" fn insert_item_w(menu: u64, before: u32, by_place: u32, from: *const u8) -> u32 {
+pub extern "win64" fn insert_item_w(menu: Word, before: u32, by_place: u32, from: *const u8) -> u32 {
     insert_info(menu, before, by_place, from, true)
 }
-pub extern "win64" fn set_item_a(menu: u64, which: u32, by_place: u32, from: *const u8) -> u32 {
+pub extern "win64" fn set_item_a(menu: Word, which: u32, by_place: u32, from: *const u8) -> u32 {
     change(menu, which, by_place != 0, |item| read_info(item, from, false)).is_some().into()
 }
-pub extern "win64" fn set_item_w(menu: u64, which: u32, by_place: u32, from: *const u8) -> u32 {
+pub extern "win64" fn set_item_w(menu: Word, which: u32, by_place: u32, from: *const u8) -> u32 {
     change(menu, which, by_place != 0, |item| read_info(item, from, true)).is_some().into()
 }
-fn item_info(menu: u64, which: u32, by_place: u32, to: *mut u8, wide: bool) -> u32 {
+fn item_info(menu: Word, which: u32, by_place: u32, to: *mut u8, wide: bool) -> u32 {
     match find(menu, which, by_place != 0) {
         Some((menu, n)) => {
             write_info(&items(menu)[n], to, wide);
@@ -354,50 +355,50 @@ fn item_info(menu: u64, which: u32, by_place: u32, to: *mut u8, wide: bool) -> u
         None => 0,
     }
 }
-pub extern "win64" fn get_item_a(menu: u64, which: u32, by_place: u32, to: *mut u8) -> u32 {
+pub extern "win64" fn get_item_a(menu: Word, which: u32, by_place: u32, to: *mut u8) -> u32 {
     item_info(menu, which, by_place, to, false)
 }
-pub extern "win64" fn get_item_w(menu: u64, which: u32, by_place: u32, to: *mut u8) -> u32 {
+pub extern "win64" fn get_item_w(menu: Word, which: u32, by_place: u32, to: *mut u8) -> u32 {
     item_info(menu, which, by_place, to, true)
 }
 /// MENUINFO: only its data is kept.
-pub extern "win64" fn set_info(menu: u64, from: *const u8) -> u32 {
+pub extern "win64" fn set_info(menu: Word, from: *const u8) -> u32 {
     let mask = get(from.wrapping_add(4).cast::<u32>());
-    let data = get(from.wrapping_add(32).cast::<u64>());
+    let data = get(from.wrapping_add(either(32, 24)).cast::<Word>());
     with(menu, |m| {
         if mask & 8 != 0 {
             m.data = data;
         }
     }).is_some().into()
 }
-pub extern "win64" fn get_info(menu: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn get_info(menu: Word, to: *mut u8) -> u32 {
     let mask = get(to.wrapping_add(4).cast::<u32>());
     let Some(data) = with(menu, |m| m.data) else { return 0 };
     if mask & 8 != 0 {
-        put(to.wrapping_add(32).cast(), data);
+        put(to.wrapping_add(either(32, 24)).cast(), data);
     }
     1
 }
 /// The menu every window has for its title; here it can only be asked for,
 /// since the desktop has the title.
-pub extern "win64" fn system_menu(window: u64, back: u32) -> u64 {
+pub extern "win64" fn system_menu(window: Word, back: u32) -> Word {
     if back != 0 || window::is_window(window) == 0 {
         return 0;
     }
     const NAME: &str = "WolfBridge.SystemMenu";
-    let known = window::get_prop_w(window, NAME.encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr() as u64);
+    let known = window::get_prop_w(window, NAME.encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr() as Word);
     if known != 0 {
         return known;
     }
     let item = |id: u32, text: &str| Item { id, text: text.into(), kind: if text.is_empty() { 0x800 } else { 0 }, ..Item::default() };
     let menu = add(Menu { items: [item(0xf120, "&Restore"), item(0xf030, "Ma&ximize"), item(0, ""), item(0xf060, "&Close\tAlt+F4")].into(), data: 0 });
-    window::set_prop_w(window, NAME.encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr() as u64, menu);
+    window::set_prop_w(window, NAME.encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr() as Word, menu);
     menu
 }
 
 // Drawing.
 
-fn font_dc(window: u64) -> u64 {
+fn font_dc(window: Word) -> Word {
     let dc = window::get_window_dc(window);
     gdi::select_object(dc, gdi::GUI_FONT);
     dc
@@ -410,7 +411,7 @@ fn plain(text: &str) -> Vec<u16> {
     user::without_marks(&units(text)).0
 }
 /// Where each word of a bar is, along it.
-fn bar_places(dc: u64, menu: u64, place: Place) -> Vec<Place> {
+fn bar_places(dc: Word, menu: Word, place: Place) -> Vec<Place> {
     let mut x = place.left;
     items(menu).iter().map(|item| {
         let wide = gdi::extent(dc, &plain(&item.text)).0 + 16;
@@ -418,7 +419,7 @@ fn bar_places(dc: u64, menu: u64, place: Place) -> Vec<Place> {
         Place { left: x - wide, right: x, ..place }
     }).collect()
 }
-pub fn draw_bar(window: u64, dc: u64, menu: u64, place: Place, on: Option<usize>) {
+pub fn draw_bar(window: Word, dc: Word, menu: Word, place: Place, on: Option<usize>) {
     gdi::fill(dc, place, gdi::system_brush(30));
     gdi::select_object(dc, gdi::GUI_FONT);
     gdi::set_back_mode(dc, 1);
@@ -448,14 +449,14 @@ fn rows(items: &[Item], width: i32) -> Vec<Place> {
     }).collect()
 }
 struct Open {
-    menu: u64,
-    window: u64,
+    menu: Word,
+    window: Word,
     chosen: Option<usize>,
     /// Lines that do not fit are reached by going on.
     first: i32,
 }
 /// A menu's window at a place of the screen; `beside` is what it opens from.
-fn open(owner: u64, menu: u64, at: Point, beside: Option<Place>, right: bool, up: bool) -> Open {
+fn open(owner: Word, menu: Word, at: Point, beside: Option<Place>, right: bool, up: bool) -> Open {
     send(owner, wm::INITMENUPOPUP, menu, 0);
     let items = items(menu);
     let dc = font_dc(owner);
@@ -499,7 +500,7 @@ fn open(owner: u64, menu: u64, at: Point, beside: Option<Place>, right: bool, up
     open
 }
 impl Open {
-    fn choose(&mut self, owner: u64, chosen: Option<usize>) {
+    fn choose(&mut self, owner: Word, chosen: Option<usize>) {
         if self.chosen == chosen {
             return;
         }
@@ -529,20 +530,20 @@ impl Open {
     }
 }
 /// WM_MENUSELECT
-fn tell(owner: u64, menu: u64, chosen: Option<usize>) {
+fn tell(owner: Word, menu: Word, chosen: Option<usize>) {
     let items = items(menu);
     let Some(item) = chosen.and_then(|n| items.get(n)) else { return };
-    let id = if item.inside != 0 { chosen.unwrap_or(0) as u64 } else { item.id.into() };
-    let flags = u64::from(item.state & 0xb | item.kind & 0x900 | if item.inside != 0 { 0x10 } else { 0 } | 0x80);
-    send(owner, wm::MENUSELECT, id & 0xffff | flags << 16, menu as i64);
+    let id = if item.inside != 0 { chosen.unwrap_or(0) as Word } else { item.id.into() };
+    let flags = Word::from(item.state & 0xb | item.kind & 0x900 | if item.inside != 0 { 0x10 } else { 0 } | 0x80);
+    send(owner, wm::MENUSELECT, id & 0xffff | flags << 16, menu as Long);
 }
 /// The window of an open menu.
-pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
     match what {
         wm::CREATE => {
             let menu = get(l as *const window::Create).with;
             window::with(window, |w| {
-                w.data = menu as i64;
+                w.data = menu as Long;
                 w.state = Some(Box::new(None::<usize>));
             });
             return 0;
@@ -551,7 +552,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         wm::PAINT => {
             let mut paint = Paint::default();
             let dc = window::begin_paint(window, &mut paint);
-            let menu = window::with(window, |w| w.data).unwrap_or(0) as u64;
+            let menu = window::with(window, |w| w.data).unwrap_or(0) as Word;
             let chosen = window::state::<Option<usize>, _>(window, |c| *c).flatten();
             let (width, height) = window::client_size(window);
             let all = Place::new(0, 0, width, height);
@@ -571,7 +572,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
     }
     window::default_w(window, what, w, l)
 }
-fn draw_row(dc: u64, item: &Item, row: Place, chosen: bool, _window: u64) {
+fn draw_row(dc: Word, item: &Item, row: Place, chosen: bool, _window: Word) {
     if item.separator() {
         let y = (row.top + row.bottom) / 2;
         gdi::fill(dc, Place::new(row.left + MARK, y, row.right - 2, y + 1), gdi::system_brush(16));
@@ -620,8 +621,8 @@ fn letter(text: &str) -> Option<char> {
     char::from_u32(unit.into()).and_then(|c| c.to_lowercase().next())
 }
 struct Bar {
-    window: u64,
-    menu: u64,
+    window: Word,
+    menu: Word,
     /// Of the bar's words, on the screen.
     places: Vec<Place>,
     place: Place,
@@ -640,7 +641,7 @@ enum Done {
 }
 /// Let the person choose, until it is done. `open_` are the menus that are
 /// open, the first one first.
-fn choose(owner: u64, bar: Option<&Bar>, mut on: Option<usize>, mut stack: Vec<Open>, right_too: bool, mut pressed: bool) -> Done {
+fn choose(owner: Word, bar: Option<&Bar>, mut on: Option<usize>, mut stack: Vec<Open>, right_too: bool, mut pressed: bool) -> Done {
     let mut done = Done::Nothing;
     let close_from = |stack: &mut Vec<Open>, n: usize| {
         while stack.len() > n {
@@ -678,7 +679,7 @@ fn choose(owner: u64, bar: Option<&Bar>, mut on: Option<usize>, mut stack: Vec<O
         if message::captured() != owner {
             return false;
         }
-        message::hook(-1, 2, 0, m as *const Message as i64);
+        message::hook(-1, 2, 0, m as *const Message as Long);
         // Take what is chosen, or open what it opens.
         let take = |stack: &mut Vec<Open>, by_keys: bool| -> Option<bool> {
             let last = stack.last()?;
@@ -874,7 +875,7 @@ fn choose(owner: u64, bar: Option<&Bar>, mut on: Option<usize>, mut stack: Vec<O
 }
 /// The bar of a window has the pointer (at a place of the screen) or the keys
 /// (with the letter that was pressed, or 0).
-pub fn track_bar(window: u64, at: Option<Point>, key: Option<u16>) {
+pub fn track_bar(window: Word, at: Option<Point>, key: Option<u16>) {
     let menu = window::get_menu(window);
     let Some(place) = window::edges(window).and_then(|e| e.menu).filter(|_| !items(menu).is_empty() && !MENUS.get().open) else { return };
     let dc = font_dc(window);
@@ -911,7 +912,7 @@ pub fn track_bar(window: u64, at: Option<Point>, key: Option<u16>) {
 }
 /// TPM_*: centre 4, right 8, over it 0x20 as half and 0x20, the command as the
 /// answer 0x100, no messages 0x80, either button 2.
-fn popup(menu: u64, flags: u32, at: Point, owner: u64) -> u32 {
+fn popup(menu: Word, flags: u32, at: Point, owner: Word) -> u32 {
     if window::is_window(owner) == 0 || is_menu(menu) == 0 {
         set_error(INVALID_PARAMETER);
         return 0;
@@ -940,14 +941,14 @@ fn popup(menu: u64, flags: u32, at: Point, owner: u64) -> u32 {
         Done::Nothing => u32::from(flags & 0x100 == 0),
     }
 }
-pub extern "win64" fn track_popup(menu: u64, flags: u32, x: i32, y: i32, _zero: i32, owner: u64, _place: *const Place) -> u32 {
+pub extern "win64" fn track_popup(menu: Word, flags: u32, x: i32, y: i32, _zero: i32, owner: Word, _place: *const Place) -> u32 {
     popup(menu, flags, (x, y), owner)
 }
-pub extern "win64" fn track_popup_ex(menu: u64, flags: u32, x: i32, y: i32, owner: u64, _not_over: *const u8) -> u32 {
+pub extern "win64" fn track_popup_ex(menu: Word, flags: u32, x: i32, y: i32, owner: Word, _not_over: *const u8) -> u32 {
     popup(menu, flags, (x, y), owner)
 }
 /// A menu of ours: texts, what they answer, and whether they can be chosen.
-pub fn quick(owner: u64, at: Point, lines: &[(&str, u32, bool)]) -> u32 {
+pub fn quick(owner: Word, at: Point, lines: &[(&str, u32, bool)]) -> u32 {
     let items = lines.iter().map(|&(text, id, on)| Item {
         kind: if text.is_empty() { 0x800 } else { 0 },
         state: if on { 0 } else { 3 },
@@ -960,7 +961,7 @@ pub fn quick(owner: u64, at: Point, lines: &[(&str, u32, bool)]) -> u32 {
     destroy_menu(menu);
     chosen
 }
-pub extern "win64" fn item_rect(window: u64, menu: u64, n: u32, to: *mut Place) -> u32 {
+pub extern "win64" fn item_rect(window: Word, menu: Word, n: u32, to: *mut Place) -> u32 {
     let Some(place) = window::edges(window).and_then(|e| e.menu).filter(|_| window::get_menu(window) == menu) else { return 0 };
     let dc = font_dc(window);
     let places = bar_places(dc, menu, place);
@@ -983,42 +984,42 @@ pub extern "win64" fn end_menu() -> u32 {
 
 // Keys that stand for commands.
 
-fn load_keys(module: u64, name: Name) -> u64 {
+fn load_keys(module: Word, name: Name) -> Word {
     match user::resource(module, &Name::Number(resource::ACCELERATOR), &name) {
         Some(from) => add_keys(resource::accelerators(from)),
         None => 0,
     }
 }
-fn add_keys(keys: Vec<(u8, u16, u16)>) -> u64 {
+fn add_keys(keys: Vec<(u8, u16, u16)>) -> Word {
     let mut menus = MENUS.get();
     menus.last += 4;
     let handle = menus.last;
     menus.keys.insert(handle, keys);
     handle
 }
-pub extern "win64" fn load_keys_a(module: u64, name: u64) -> u64 {
+pub extern "win64" fn load_keys_a(module: Word, name: Word) -> Word {
     load_keys(module, user::name(name, false))
 }
-pub extern "win64" fn load_keys_w(module: u64, name: u64) -> u64 {
+pub extern "win64" fn load_keys_w(module: Word, name: Word) -> Word {
     load_keys(module, user::name(name, true))
 }
 /// ACCEL: 6 bytes each.
-pub extern "win64" fn create_keys(from: *const u8, count: i32) -> u64 {
+pub extern "win64" fn create_keys(from: *const u8, count: i32) -> Word {
     let all = bytes(from, count.max(0) as usize * 6);
     add_keys(all.chunks_exact(6).map(|k| (k[0] & 0x1f, u16::from_le_bytes([k[2], k[3]]), u16::from_le_bytes([k[4], k[5]]))).collect())
 }
-pub extern "win64" fn destroy_keys(keys: u64) -> u32 {
+pub extern "win64" fn destroy_keys(keys: Word) -> u32 {
     MENUS.get().keys.remove(&keys).is_some().into()
 }
-pub extern "win64" fn translate(window: u64, keys: u64, m: *const Message) -> u32 {
+pub extern "win64" fn translate(window: Word, keys: Word, m: *const Message) -> u32 {
     let m = get(m);
     let table = MENUS.get().keys.get(&keys).cloned().unwrap_or_default();
     let is = |key: u16| message::key_state(key.into()) < 0;
     let held = u8::from(is(vk::SHIFT)) << 2 | u8::from(is(vk::CONTROL)) << 3 | u8::from(is(vk::MENU)) << 4;
     let found = table.iter().find(|(flags, key, _)| match m.what {
-        wm::KEYDOWN | wm::SYSKEYDOWN => flags & 1 != 0 && u64::from(*key) == m.w && flags & 0x1c == held,
-        wm::CHAR => flags & 1 == 0 && u64::from(*key) == m.w && flags & 0x10 == 0,
-        wm::SYSCHAR => flags & 1 == 0 && u64::from(*key) == m.w && flags & 0x10 != 0,
+        wm::KEYDOWN | wm::SYSKEYDOWN => flags & 1 != 0 && Word::from(*key) == m.w && flags & 0x1c == held,
+        wm::CHAR => flags & 1 == 0 && Word::from(*key) == m.w && flags & 0x10 == 0,
+        wm::SYSCHAR => flags & 1 == 0 && Word::from(*key) == m.w && flags & 0x10 != 0,
         _ => false,
     });
     let Some(&(_, _, id)) = found else { return 0 };
@@ -1031,7 +1032,7 @@ pub extern "win64" fn translate(window: u64, keys: u64, m: *const Message) -> u3
         }
     }
     if window::is_enabled(window) != 0 {
-        send(window, wm::COMMAND, u64::from(id) | 1 << 16, 0);
+        send(window, wm::COMMAND, Word::from(id) | 1 << 16, 0);
     }
     1
 }
@@ -1039,7 +1040,7 @@ pub extern "win64" fn translate(window: u64, keys: u64, m: *const Message) -> u3
 /// that is chosen.
 pub fn role(w: &window::Window) -> (Option<Role>, bool, Option<String>) {
     let chosen = w.state.as_ref().and_then(|s| s.downcast_ref::<Option<usize>>()).copied().flatten();
-    let items = items(w.data as u64);
+    let items = items(w.data as Word);
     let item = chosen.and_then(|n| items.get(n));
     let text = item.map(|i| String::from_utf16_lossy(&plain(&i.text.replace('\t', " "))));
     (Some(Role::Menu), item.is_some_and(|i| i.state & 8 != 0), Some(text.unwrap_or_default()))

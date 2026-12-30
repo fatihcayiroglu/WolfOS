@@ -3,6 +3,7 @@
 
 use alloc::{string::String, vec, vec::Vec};
 
+use crate::{Word, either};
 use crate::files::{self, error::*};
 use crate::message::give_text;
 use crate::raw::{get, give, length, maybe, put};
@@ -75,29 +76,29 @@ fn there(which: u32) -> Option<&'static str> {
     Some(path)
 }
 const INVALID: u32 = 0x8007_0057;
-pub extern "win64" fn folder_path_w(_window: u64, which: u32, _token: u64, _flags: u32, to: *mut u16) -> u32 {
+pub extern "win64" fn folder_path_w(_window: Word, which: u32, _token: Word, _flags: u32, to: *mut u16) -> u32 {
     let path = there(which);
     give(to, &path.unwrap_or("").encode_utf16().collect::<Vec<_>>());
     if path.is_some() { 0 } else { INVALID }
 }
-pub extern "win64" fn folder_path_a(_window: u64, which: u32, _token: u64, _flags: u32, to: *mut u8) -> u32 {
+pub extern "win64" fn folder_path_a(_window: Word, which: u32, _token: Word, _flags: u32, to: *mut u8) -> u32 {
     let path = there(which);
     give(to, path.unwrap_or("").as_bytes());
     if path.is_some() { 0 } else { INVALID }
 }
-pub extern "win64" fn special_path_w(window: u64, to: *mut u16, which: u32, _create: u32) -> u32 {
+pub extern "win64" fn special_path_w(window: Word, to: *mut u16, which: u32, _create: u32) -> u32 {
     (folder_path_w(window, which, 0, 0, to) == 0).into()
 }
-pub extern "win64" fn special_path_a(window: u64, to: *mut u8, which: u32, _create: u32) -> u32 {
+pub extern "win64" fn special_path_a(window: Word, to: *mut u8, which: u32, _create: u32) -> u32 {
     (folder_path_a(window, which, 0, 0, to) == 0).into()
 }
-pub extern "win64" fn make_folders_w(_window: u64, path: *const u16, _security: u64) -> u32 {
+pub extern "win64" fn make_folders_w(_window: Word, path: *const u16, _security: Word) -> u32 {
     make_whole(&wide(path)).err().unwrap_or(0)
 }
 
 // Item lists: one item with the path in it, and the end.
 
-fn list_of(path: &str) -> u64 {
+fn list_of(path: &str) -> Word {
     let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let size = 4 + units.len() * 2;
     let at = memory::take(size + 2, 0);
@@ -124,16 +125,16 @@ pub extern "win64" fn path_of_list_a(list: *const u16, to: *mut u8) -> u32 {
     give(to, path.as_deref().unwrap_or("").as_bytes());
     path.is_some().into()
 }
-pub extern "win64" fn special_list(_window: u64, which: u32, to: *mut u64) -> u32 {
+pub extern "win64" fn special_list(_window: Word, which: u32, to: *mut Word) -> u32 {
     let list = there(which).map_or(0, list_of);
     put(to, list);
     if list != 0 { 0 } else { INVALID }
 }
-pub extern "win64" fn free_list(at: u64) {
+pub extern "win64" fn free_list(at: Word) {
     memory::give(at);
 }
 /// BROWSEINFO: owner, root, name, title, flags, callback, parameter, picture.
-pub extern "win64" fn browse_w(from: *const u64) -> u64 {
+pub extern "win64" fn browse_w(from: *const Word) -> Word {
     let word = |n: usize| get(from.wrapping_add(n));
     let title = maybe_wide(word(3) as *const u16).unwrap_or("Choose a folder:".into());
     let root = path_in(word(1) as *const u16);
@@ -145,11 +146,11 @@ pub extern "win64" fn browse_w(from: *const u64) -> u64 {
     list_of(&path)
 }
 /// The desktop as an object that lists: there is none. E_NOTIMPL.
-pub extern "win64" fn no_object(to: *mut u64) -> u32 {
+pub extern "win64" fn no_object(to: *mut Word) -> u32 {
     maybe(to, 0);
     0x8000_4001
 }
-pub extern "win64" fn no_data(_folder: u64, _list: u64, _what: u32, _to: u64, _room: u32) -> u32 {
+pub extern "win64" fn no_data(_folder: Word, _list: Word, _what: u32, _to: Word, _room: u32) -> u32 {
     INVALID
 }
 
@@ -167,7 +168,7 @@ fn start(verb: Option<String>, file: &str, words: Option<String>, folder: Option
     let started = process::start(process::Start { program: Some(&path), command: command.trim_end(), folder: folder.as_deref().filter(|f| !f.is_empty()), environment: None, standard: [None, None, None] });
     started.map_err(|why| if why == BAD_EXE { 1155 } else { why })
 }
-fn execute(verb: Option<String>, file: &str, words: Option<String>, folder: Option<String>) -> u64 {
+fn execute(verb: Option<String>, file: &str, words: Option<String>, folder: Option<String>) -> Word {
     match start(verb, file, words, folder) {
         Ok(_) => 42,
         Err(why) => {
@@ -181,45 +182,45 @@ fn execute(verb: Option<String>, file: &str, words: Option<String>, folder: Opti
         }
     }
 }
-pub extern "win64" fn execute_w(_window: u64, verb: *const u16, file: *const u16, words: *const u16, folder: *const u16, _show: i32) -> u64 {
+pub extern "win64" fn execute_w(_window: Word, verb: *const u16, file: *const u16, words: *const u16, folder: *const u16, _show: i32) -> Word {
     execute(maybe_wide(verb), &wide(file), maybe_wide(words), maybe_wide(folder))
 }
-pub extern "win64" fn execute_a(_window: u64, verb: *const u8, file: *const u8, words: *const u8, folder: *const u8, _show: i32) -> u64 {
+pub extern "win64" fn execute_a(_window: Word, verb: *const u8, file: *const u8, words: *const u8, folder: *const u8, _show: i32) -> Word {
     execute(maybe_narrow(verb), &narrow(file), maybe_narrow(words), maybe_narrow(folder))
 }
 /// SHELLEXECUTEINFO: verb at 16, file 24, words 32, folder 40, answer 56, process 104.
 pub extern "win64" fn execute_ex_w(at: *mut u8) -> u32 {
-    let word = |n: usize| get(at.wrapping_add(n).cast::<u64>());
+    let word = |n: usize| get(at.wrapping_add(n).cast::<Word>());
     let text = |n: usize| maybe_wide(word(n) as *const u16);
-    match start(text(16), &text(24).unwrap_or_default(), text(32), text(40)) {
+    match start(text(either(16, 12)), &text(either(24, 16)).unwrap_or_default(), text(either(32, 20)), text(either(40, 24))) {
         Ok(child) => {
-            put(at.wrapping_add(56).cast::<u64>(), 42);
+            put(at.wrapping_add(either(56, 32)).cast::<Word>(), 42);
             // SEE_MASK_NOCLOSEPROCESS
             let wants = get(at.wrapping_add(4).cast::<u32>()) & 0x40 != 0;
-            put(at.wrapping_add(104).cast::<u64>(), if wants { crate::object::add(crate::object::Object::new(crate::object::Kind::Process(child)), false) } else { 0 });
+            put(at.wrapping_add(either(104, 56)).cast::<Word>(), if wants { crate::object::add(crate::object::Object::new(crate::object::Kind::Process(child)), false) } else { 0 });
             1
         }
         Err(why) => {
-            put(at.wrapping_add(56).cast::<u64>(), if why <= 5 { why.into() } else { 31 });
+            put(at.wrapping_add(either(56, 32)).cast::<Word>(), if why <= 5 { why.into() } else { 31 });
             set_error(why);
             0
         }
     }
 }
 /// CommandLineToArgv: one block, the places first.
-pub extern "win64" fn words_w(line: *const u16, count: *mut i32) -> u64 {
+pub extern "win64" fn words_w(line: *const u16, count: *mut i32) -> Word {
     let line = wide(line);
     let words = if line.is_empty() { vec![crate::load::path(0).unwrap_or_default()] } else { crate::crt::words(&line) };
     let texts: Vec<Vec<u16>> = words.iter().map(|w| w.encode_utf16().collect()).collect();
-    let at = memory::local_alloc(0, texts.iter().map(|t| 8 + 2 * t.len() as u64 + 2).sum::<u64>() + 8);
+    let at = memory::local_alloc(0, texts.iter().map(|t| 8 + 2 * t.len() as Word + 2).sum::<Word>() + 8);
     if at == 0 {
         return 0;
     }
-    let (places, mut to) = (at as *mut u64, at + 8 * texts.len() as u64 + 8);
+    let (places, mut to) = (at as *mut Word, at + 8 * texts.len() as Word + 8);
     for (n, text) in texts.iter().enumerate() {
         put(places.wrapping_add(n), to);
         give(to as *mut u16, text);
-        to += 2 * text.len() as u64 + 2;
+        to += 2 * text.len() as Word + 2;
     }
     put(places.wrapping_add(texts.len()), 0);
     put(count, texts.len() as i32);
@@ -240,7 +241,7 @@ fn kind_name(path: &str, is_folder: bool) -> String {
 /// SHFILEINFOW: icon, its number, attributes, name 260 and kind 80. Flags:
 /// icon 0x100, name 0x200, kind 0x400, attributes 0x800, number 0x4000, small
 /// 1, by attributes only 0x10, an item list 8.
-pub extern "win64" fn file_info_w(path: *const u16, attributes: u32, to: *mut u8, size: u32, flags: u32) -> u64 {
+pub extern "win64" fn file_info_w(path: *const u16, attributes: u32, to: *mut u8, size: u32, flags: u32) -> Word {
     let path = if flags & 8 != 0 { path_in(path).unwrap_or_default() } else { wide(path) };
     let is_folder = if flags & 0x10 != 0 { attributes & 0x10 != 0 } else {
         match files::info(&files::full(&path)) {
@@ -255,27 +256,27 @@ pub extern "win64" fn file_info_w(path: *const u16, attributes: u32, to: *mut u8
     let picture = if is_folder { 1 } else { u32::from(path.to_ascii_lowercase().ends_with(".exe")) * 2 };
     if !to.is_null() && size >= 692 {
         if flags & 0x100 != 0 {
-            put(to.cast::<u64>(), common::file_icon(picture, flags & 1 != 0));
+            put(to.cast::<Word>(), common::file_icon(picture, flags & 1 != 0));
         }
         if flags & 0x4100 != 0 {
-            put(to.wrapping_add(8).cast::<u32>(), picture);
+            put(to.wrapping_add(either(8, 4)).cast::<u32>(), picture);
         }
         if flags & 0x800 != 0 {
-            put(to.wrapping_add(12).cast::<u32>(), if is_folder { 0x2000_0000 } else { 0x4000_0000 });
+            put(to.wrapping_add(either(12, 8)).cast::<u32>(), if is_folder { 0x2000_0000 } else { 0x4000_0000 });
         }
         if flags & 0x200 != 0 {
             let bare = path.trim_end_matches('\\');
             let name = bare.rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or(&path);
-            give_text(&name.encode_utf16().collect::<Vec<_>>(), to.wrapping_add(16).cast(), 260);
+            give_text(&name.encode_utf16().collect::<Vec<_>>(), to.wrapping_add(either(16, 12)).cast(), 260);
         }
         if flags & 0x400 != 0 {
-            give_text(&kind_name(&path, is_folder).encode_utf16().collect::<Vec<_>>(), to.wrapping_add(536).cast(), 80);
+            give_text(&kind_name(&path, is_folder).encode_utf16().collect::<Vec<_>>(), to.wrapping_add(either(536, 532)).cast(), 80);
         }
     }
     // SHGFI_SYSICONINDEX answers the list the number is in.
     if flags & 0x4000 != 0 { common::file_list(flags & 1 != 0) } else { 1 }
 }
-pub extern "win64" fn extract_icons_w(path: *const u16, first: i32, large: *mut u64, small: *mut u64, count: u32) -> u32 {
+pub extern "win64" fn extract_icons_w(path: *const u16, first: i32, large: *mut Word, small: *mut Word, count: u32) -> u32 {
     let path = files::full(&wide(path));
     let program = crate::load::path(0).unwrap_or_default();
     // Out of the program itself, which most ask for; others are not opened.
@@ -344,10 +345,10 @@ fn meant(path: &str) -> Result<Vec<String>, u32> {
 /// SHFILEOPSTRUCTW, packed as it is in 64 bits: window, function, from, to,
 /// flags, whether it was stopped.
 pub extern "win64" fn operation_w(at: *mut u8) -> u32 {
-    let word = |n: usize| get(at.wrapping_add(n).cast::<u64>());
-    let (window, what, flags) = (word(0), get(at.wrapping_add(8).cast::<u32>()), get(at.wrapping_add(32).cast::<u16>()));
-    let (from, to) = (several(word(16) as *const u16), several(word(24) as *const u16));
-    put(at.wrapping_add(36).cast::<u32>(), 0);
+    let word = |n: usize| get(at.wrapping_add(n).cast::<Word>());
+    let (window, what, flags) = (word(0), get(at.wrapping_add(either(8, 4)).cast::<u32>()), get(at.wrapping_add(either(32, 16)).cast::<u16>()));
+    let (from, to) = (several(word(either(16, 8)) as *const u16), several(word(either(24, 12)) as *const u16));
+    put(at.wrapping_add(either(36, 18)).cast::<u32>(), 0);
     let done = (|| {
         let mut all = Vec::new();
         for path in &from {
@@ -360,7 +361,7 @@ pub extern "win64" fn operation_w(at: *mut u8) -> u32 {
                 all => alloc::format!("Delete these {} items?", all.len()),
             };
             if crate::dialog::message_box(window, &text, "Delete", 0x24) != 6 {
-                put(at.wrapping_add(36).cast::<u32>(), 1);
+                put(at.wrapping_add(either(36, 18)).cast::<u32>(), 1);
                 return Ok(());
             }
         }
@@ -386,7 +387,7 @@ pub extern "win64" fn operation_w(at: *mut u8) -> u32 {
 // Files that are dropped on a window. None come from WolfOS; a program can
 // have a list of them in its clipboard.
 
-pub extern "win64" fn drag_accept(_window: u64, _on: u32) {}
+pub extern "win64" fn drag_accept(_window: Word, _on: u32) {}
 /// DROPFILES: where the names are, a point, two flags; the last: UTF-16.
 pub extern "win64" fn dropped_w(drop: *const u8, which: u32, to: *mut u16, room: u32) -> u32 {
     if drop.is_null() {
@@ -422,12 +423,12 @@ pub extern "win64" fn dropped_at(drop: *const u8, to: *mut [i32; 2]) -> u32 {
 }
 /// There are no small pictures beside a clock here, and no bar of windows that
 /// programs could ask or move.
-pub extern "win64" fn no_tray(_what: u32, _data: u64) -> u32 {
+pub extern "win64" fn no_tray(_what: u32, _data: Word) -> u32 {
     set_error(NOT_SUPPORTED);
     0
 }
-pub extern "win64" fn no_bar(_what: u32, _data: u64) -> u64 {
+pub extern "win64" fn no_bar(_what: u32, _data: Word) -> Word {
     0
 }
 /// A list of documents used last is not kept.
-pub extern "win64" fn no_recent(_flags: u32, _what: u64) {}
+pub extern "win64" fn no_recent(_flags: u32, _what: Word) {}

@@ -1,5 +1,6 @@
-//! Windows images for x86-64, PE32+ (ADR-0515): what a file says, checked, and
-//! what has to be done to run it at an address of our choosing.
+//! Windows images, PE32+ for x86-64 (ADR-0515) and PE32 for x86 (ADR-0545): what
+//! a file says, checked, and what has to be done to run it at an address of our
+//! choosing.
 //!
 //! Nothing in the file is believed: every offset, count and address is checked
 //! against the file or the image before it is used, and a file that breaks the
@@ -10,7 +11,7 @@ use alloc::vec::Vec;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     NotWindows,
-    /// Made for this machine type, not x86-64.
+    /// Made for this machine type, not the one that was asked for.
     Machine(u16),
     Damaged(&'static str),
     /// Not movable, and its address is not ours to give.
@@ -44,6 +45,10 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at.checked_add(8)?)?.try_into().ok()?))
 }
 
+/// The machines there are programs for here.
+pub const X64: u16 = 0x8664;
+pub const X86: u16 = 0x14c;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Section {
     /// Where it is in the image, and how much of the image it takes.
@@ -67,6 +72,8 @@ pub enum Page {
 #[derive(Clone, Debug)]
 pub struct Image {
     pub library: bool,
+    /// Bytes of an address: 8, or 4 for x86.
+    word: usize,
     pub entry: usize,
     /// The address its own pointers are written for.
     pub base: u64,
@@ -83,7 +90,13 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn parse(file: &[u8]) -> Result<Self, Error> {
+    /// The machine a file is made for, if it is one of Windows'.
+    pub fn machine(file: &[u8]) -> Option<u16> {
+        let header = u32_at(file.strip_prefix(b"MZ").map(|_| file)?, 0x3c)? as usize;
+        (file.get(header..)?.get(..4)? == b"PE\0\0").then(|| u16_at(file, header + 4))?
+    }
+
+    pub fn parse(file: &[u8], wanted: u16) -> Result<Self, Error> {
         if file.get(..2) != Some(b"MZ") {
             return Err(Error::NotWindows);
         }
@@ -93,17 +106,22 @@ impl Image {
             return Err(Error::NotWindows);
         }
         let machine = u16_at(file, header + 4).ok_or(short)?;
-        if machine != 0x8664 {
+        if machine != wanted {
             return Err(Error::Machine(machine));
         }
         let count = usize::from(u16_at(file, header + 6).ok_or(short)?);
         let optional_bytes = usize::from(u16_at(file, header + 20).ok_or(short)?);
         let flags = u16_at(file, header + 22).ok_or(short)?;
         let o = file.get(header + 24..).and_then(|h| h.get(..optional_bytes)).ok_or(short)?;
-        if u16_at(o, 0) != Some(0x20b) || o.len() < 112 {
-            return Err(Error::Damaged("it is not PE32+"));
+        // The two kinds differ in how long addresses are, and in where what is
+        // behind the first of them has its place.
+        let long = machine == X64;
+        let (magic, table) = if long { (0x20b, 108) } else { (0x10b, 92) };
+        if u16_at(o, 0) != Some(magic) || o.len() < table + 4 {
+            return Err(Error::Damaged("its header is another machine's"));
         }
         let word = |at| u32_at(o, at).unwrap_or(0) as usize;
+        let address = |far, near| if long { u64_at(o, far) } else { u32_at(o, near).map(u64::from) }.unwrap_or(0);
         let (entry, section_step, file_step) = (word(16), word(32), word(36));
         let (size, headers) = (word(56), word(60));
         if section_step < PAGE || !section_step.is_power_of_two() || !file_step.is_power_of_two() || !(512..=65536).contains(&file_step) {
@@ -113,8 +131,8 @@ impl Image {
             return Err(Error::Damaged("its size makes no sense"));
         }
         let mut directories = [(0, 0); 16];
-        for (n, directory) in directories.iter_mut().enumerate().take(word(108).min(16)) {
-            let (at, length) = (u32_at(o, 112 + n * 8).ok_or(short)? as usize, u32_at(o, 116 + n * 8).ok_or(short)? as usize);
+        for (n, directory) in directories.iter_mut().enumerate().take(word(table).min(16)) {
+            let (at, length) = (u32_at(o, table + 4 + n * 8).ok_or(short)? as usize, u32_at(o, table + 8 + n * 8).ok_or(short)? as usize);
             // The fourth is an offset in the file, of signatures.
             if n != 4 && length != 0 && at != 0 {
                 if at.checked_add(length).is_none_or(|end| end > size) {
@@ -150,15 +168,16 @@ impl Image {
         }
         Ok(Self {
             library: flags & 0x2000 != 0,
+            word: if long { 8 } else { 4 },
             entry,
-            base: u64_at(o, 24).unwrap_or(0),
+            base: address(24, 28),
             size: size.next_multiple_of(PAGE),
             headers,
             // The linker may have left the table away, or said that it did.
             movable: flags & 1 == 0,
             anywhere: u16_at(o, 70).unwrap_or(0) & 0x40 != 0,
             subsystem: u16_at(o, 68).unwrap_or(0),
-            stack: u64_at(o, 72).unwrap_or(0),
+            stack: address(72, 72),
             sections,
             directories,
         })
@@ -200,15 +219,15 @@ impl Image {
             for slot in (at + 8..at + block).step_by(2) {
                 let entry = u16_at(memory, slot).ok_or(wrong)?;
                 let target = page + usize::from(entry & 0xfff);
-                match entry >> 12 {
-                    0 => {}
-                    10 => {
+                match (entry >> 12, self.word) {
+                    (0, _) => {}
+                    (10, 8) | (3, 4) => {
                         // Neither the table itself nor what lies outside.
-                        if target < end && target + 8 > self.directories[RELOCATION].0 {
+                        if target < end && target + self.word > self.directories[RELOCATION].0 {
                             return Err(wrong);
                         }
-                        let value = u64_at(memory, target).ok_or(wrong)?.wrapping_add(by);
-                        memory[target..target + 8].copy_from_slice(&value.to_le_bytes());
+                        let value = self.word_at(memory, target).ok_or(wrong)?.wrapping_add(by);
+                        memory[target..target + self.word].copy_from_slice(&value.to_le_bytes()[..self.word]);
                     }
                     _ => return Err(wrong),
                 }
@@ -216,6 +235,16 @@ impl Image {
             at += block;
         }
         Ok(())
+    }
+
+    /// Whether it can only be where it says.
+    pub fn is_fixed(&self) -> bool {
+        !self.movable || self.directories[RELOCATION].1 == 0 && !self.anywhere
+    }
+
+    /// An address of its machine's.
+    fn word_at(&self, memory: &[u8], at: usize) -> Option<u64> {
+        if self.word == 8 { u64_at(memory, at) } else { u32_at(memory, at).map(u64::from) }
     }
 
     /// What each page of the image is for once it is ready.
@@ -266,17 +295,17 @@ pub fn each_import<'a>(image: &Image, memory: &'a [u8], mut each: impl FnMut(Imp
         let library = text(memory, library).ok_or(wrong)?;
         let names = if names == 0 { slots } else { names };
         for n in 0.. {
-            let entry = u64_at(memory, names + n * 8).ok_or(wrong)?;
+            let entry = image.word_at(memory, names + n * image.word).ok_or(wrong)?;
             if entry == 0 {
                 break;
             }
-            let what = if entry >> 63 != 0 {
+            let what = if entry >> (image.word * 8 - 1) != 0 {
                 Wanted::Number(entry as u16)
             } else {
                 Wanted::Name(text(memory, usize::try_from(entry).map_err(|_| wrong)?.checked_add(2).ok_or(wrong)?).ok_or(wrong)?)
             };
-            let slot = slots + n * 8;
-            if slot + 8 > memory.len() {
+            let slot = slots + n * image.word;
+            if slot + image.word > memory.len() {
                 return Err(wrong);
             }
             each(Import { library, what, slot, late })?;
@@ -370,14 +399,14 @@ pub fn tls(image: &Image, memory: &[u8], base: u64) -> Result<Option<Tls>, Error
     let Some((at, _)) = image.directory(TLS) else { return Ok(None) };
     let wrong = Error::Damaged("its thread-local storage");
     let inside = |address: u64| usize::try_from(address.wrapping_sub(base)).ok().filter(|&at| at < memory.len()).ok_or(wrong);
-    let word = |n: usize| u64_at(memory, at + n * 8).ok_or(wrong);
+    let word = |n: usize| image.word_at(memory, at + n * image.word).ok_or(wrong);
     let (start, end) = (word(0)?, word(1)?);
     let filled = usize::try_from(end.checked_sub(start).ok_or(wrong)?).map_err(|_| wrong)?;
     let from = if filled == 0 { 0 } else { inside(start)? };
     if from + filled > memory.len() {
         return Err(wrong);
     }
-    let zeros = u32_at(memory, at + 32).ok_or(wrong)? as usize;
+    let zeros = u32_at(memory, at + 4 * image.word).ok_or(wrong)? as usize;
     if filled + zeros > MOST {
         return Err(wrong);
     }
@@ -469,7 +498,7 @@ pub(crate) mod tests {
     }
 
     fn placed(f: &[u8], base: u64) -> (Image, Vec<u8>) {
-        let image = Image::parse(f).unwrap();
+        let image = Image::parse(f, X64).unwrap();
         let mut memory = vec![0; image.size];
         image.place(f, &mut memory, base).unwrap();
         (image, memory)
@@ -493,7 +522,7 @@ pub(crate) mod tests {
         let refused = |change: &dyn Fn(&mut Vec<u8>)| {
             let mut f = file();
             change(&mut f);
-            Image::parse(&f).err()
+            Image::parse(&f, X64).err()
         };
         assert_eq!(refused(&|_| {}), None);
         assert_eq!(refused(&|f| f[0] = b'X'), Some(Error::NotWindows));
@@ -530,7 +559,7 @@ pub(crate) mod tests {
             for value in [0, 1, 0x7f, 0x80, 0xff] {
                 let mut f = f.clone();
                 f[at] = value;
-                let Ok(image) = Image::parse(&f) else { continue };
+                let Ok(image) = Image::parse(&f, X64) else { continue };
                 let mut memory = vec![0; image.size];
                 if image.place(&f, &mut memory, 0x80_0100_0000).is_err() {
                     continue;
@@ -547,7 +576,7 @@ pub(crate) mod tests {
         for change in [|f: &mut Vec<u8>| directory(f, RELOCATION, 0, 0), |f: &mut Vec<u8>| f[PE + 22] |= 1] {
             let mut f = file();
             change(&mut f);
-            let image = Image::parse(&f).unwrap();
+            let image = Image::parse(&f, X64).unwrap();
             assert_eq!(image.place(&f, &mut vec![0; image.size], 0x1000_0000), Err(Error::Fixed));
             assert_eq!(image.place(&f, &mut vec![0; image.size], BASE), Ok(()));
         }
@@ -557,7 +586,7 @@ pub(crate) mod tests {
             directory(&mut f, RELOCATION, 0, 0);
             f[PE + 22] |= stripped;
             f[PE + 24 + 70] |= 0x40;
-            let image = Image::parse(&f).unwrap();
+            let image = Image::parse(&f, X64).unwrap();
             assert_eq!(image.place(&f, &mut vec![0; image.size], 0x1000_0000), want);
         }
     }
@@ -594,5 +623,67 @@ pub(crate) mod tests {
         let (image, memory) = placed(&f, BASE);
         assert_eq!(tls(&image, &memory, BASE), Ok(Some(Tls { from: 0x3020, filled: 16, zeros: 8, index: 0x3000, told: 0 })));
         assert!(tls(&image, &memory, BASE + 0x1000_0000).is_err());
+    }
+
+    /// The same three sections for x86, with what is behind them filled in.
+    fn short_file() -> Vec<u8> {
+        let mut f = file();
+        put(&mut f, PE + 4, &[0x4c, 1]);
+        put(&mut f, OPTIONAL, &[0x0b, 1]);
+        put64(&mut f, OPTIONAL + 24, 0x40_0000 << 32);
+        put32(&mut f, OPTIONAL + 72, 1 << 18);
+        f[OPTIONAL + 92..OPTIONAL + 240].fill(0);
+        put32(&mut f, OPTIONAL + 92, 16);
+        for (n, at, length) in [(RELOCATION, 0x2000, 12), (IMPORT, 0x2040, 40), (TLS, 0x2100, 24)] {
+            put32(&mut f, OPTIONAL + 96 + n * 8, at);
+            put32(&mut f, OPTIONAL + 100 + n * 8, length);
+        }
+        put(&mut f, 0x408, &[0x10, 0x30, 0, 0]);
+        put64(&mut f, 0x610, 0x40_1010 | 0x5555 << 32);
+        for (at, value) in [(0x440, 0x2080), (0x44c, 0x20c0), (0x450, 0x3080), (0x480, 0x20a0), (0x484, 1 << 31 | 17)] {
+            put32(&mut f, at, value);
+        }
+        put(&mut f, 0x4a2, b"Open\0");
+        put(&mut f, 0x4c0, b"a.dll\0");
+        for (n, value) in [0x40_3020, 0x40_3030, 0x40_3000, 0, 8].into_iter().enumerate() {
+            put32(&mut f, 0x500 + n * 4, value);
+        }
+        // The storage's addresses are moved with the rest.
+        put32(&mut f, 0x404, 12);
+        f
+    }
+
+    #[test]
+    fn a_program_for_x86_is_laid_out_with_its_short_addresses() {
+        let f = short_file();
+        assert_eq!((Image::machine(&f), Image::machine(&file()), Image::machine(b"MZ")), (Some(X86), Some(X64), None));
+        assert_eq!(Image::parse(&f, X64).err(), Some(Error::Machine(X86)));
+        assert_eq!(Image::parse(&file(), X86).err(), Some(Error::Machine(X64)));
+        let image = Image::parse(&f, X86).unwrap();
+        assert_eq!((image.base, image.stack, image.entry, image.is_fixed()), (0x40_0000, 1 << 18, 0x1010, false));
+        let mut memory = vec![0; image.size];
+        image.place(&f, &mut memory, 0x123_0000).unwrap();
+        // Only four bytes are an address.
+        assert_eq!(u64_at(&memory, 0x3010), Some(0x123_1010 | 0x5555 << 32));
+        let mut found = Vec::new();
+        each_import(&image, &memory, |import| Ok(found.push((import.what, import.slot)))).unwrap();
+        assert_eq!(found, [(Wanted::Name("Open"), 0x3080), (Wanted::Number(17), 0x3084)]);
+        assert_eq!(tls(&image, &memory, 0x40_0000), Ok(Some(Tls { from: 0x3020, filled: 16, zeros: 8, index: 0x3000, told: 0 })));
+    }
+
+    #[test]
+    fn nor_does_one_for_x86_with_any_byte_changed() {
+        let f = short_file();
+        for at in 0..f.len() {
+            for value in [0, 1, 0x7f, 0x80, 0xff] {
+                let mut f = f.clone();
+                f[at] = value;
+                let Ok(image) = Image::parse(&f, X86) else { continue };
+                let mut memory = vec![0; image.size];
+                if image.place(&f, &mut memory, 0x123_0000).is_ok() {
+                    let _ = (each_import(&image, &memory, |_| Ok(())), tls(&image, &memory, 0x40_0000));
+                }
+            }
+        }
     }
 }

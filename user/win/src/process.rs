@@ -11,6 +11,7 @@ use alloc::{rc::Rc, string::String, vec::Vec};
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::Word;
 use crate::files::{self, error::*};
 use crate::global::Global;
 use crate::object::{self, Kind, Object};
@@ -130,7 +131,7 @@ struct Family {
     looked: u64,
     this: Option<Rc<Child>>,
     /// Our own standard handles: input, output, errors.
-    pub standard: [u64; 3],
+    pub standard: [Word; 3],
     /// Rings to the program that started this one.
     rings: Vec<Ring>,
     environment: Vec<(String, String)>,
@@ -165,11 +166,11 @@ pub fn this() -> Rc<Child> {
         .clone()
 }
 
-pub fn standard(n: usize) -> u64 {
+pub fn standard(n: usize) -> Word {
     FAMILY.get().standard[n]
 }
 
-pub fn set_standard(n: usize, handle: u64) {
+pub fn set_standard(n: usize, handle: Word) {
     FAMILY.get().standard[n] = handle;
 }
 

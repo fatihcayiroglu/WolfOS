@@ -2,11 +2,16 @@
 //! gives them. What is not here is not there: a program that calls it is ended
 //! with its name (`load::place_file`).
 
+use crate::Word;
+#[cfg(target_pointer_width = "64")]
+use crate::catch;
+#[cfg(target_pointer_width = "32")]
+use crate::x86::MACHINE;
 use crate::{ask, common, control, crt, cxx, devices, dialog, dx, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, sound, stdio, stream, sync, text, time, user, version, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
-struct Table<const N: usize>([Function; N]);
+pub struct Table<const N: usize>(pub [Function; N]);
 // SAFETY: names and addresses that never change.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
@@ -87,19 +92,22 @@ static ALL: [Own; 23] = [
 ];
 
 /// Their handles: addresses where no program can have anything.
-const FIRST: u64 = 0x7ff8_0000_0000;
-const STEP: u64 = 0x1_0000;
+#[cfg(target_pointer_width = "64")]
+const FIRST: Word = 0x7ff8_0000_0000;
+#[cfg(target_pointer_width = "32")]
+const FIRST: Word = 0x7c80_0000;
+const STEP: Word = 0x1_0000;
 
-pub fn by_handle(handle: u64) -> Option<&'static Own> {
+pub fn by_handle(handle: Word) -> Option<&'static Own> {
     let from = handle.checked_sub(FIRST).filter(|from| from % STEP == 0)?;
     ALL.get((from / STEP) as usize)
 }
 
 /// The handle of a library by its name in small letters.
-pub fn by_name(name: &str) -> Option<u64> {
+pub fn by_name(name: &str) -> Option<Word> {
     let exact = ALL.iter().position(|own| own.name == name);
     let n = exact.or_else(|| ALL.iter().position(|own| own.also.iter().any(|also| name.starts_with(also))))?;
-    Some(FIRST + n as u64 * STEP)
+    Some(FIRST + n as Word * STEP)
 }
 
 /// Whether a file of this name beside the program is used instead of ours: a
@@ -109,7 +117,7 @@ pub fn replaced(name: &str) -> bool {
 }
 
 impl Own {
-    pub fn find(&self, wanted: Wanted<'_>) -> Option<u64> {
+    pub fn find(&self, wanted: Wanted<'_>) -> Option<Word> {
         // Most of Windows' numbers differ from version to version, so programs
         // name what they want.
         let name = match wanted {
@@ -117,12 +125,33 @@ impl Own {
             Wanted::Number(number) => self.numbers.iter().find(|n| n.0 == number)?.1,
         };
         let functions = (self.functions)();
-        functions.binary_search_by(|(known, _)| (*known).cmp(name)).ok().map(|n| functions[n].1 as u64)
+        let look = |all: &[Function]| all.binary_search_by(|(known, _)| (*known).cmp(name)).ok().map(|n| all[n].1 as Word);
+        look(functions).or_else(|| look(&MACHINE.0).filter(|_| matches!(self.name, "kernel32.dll" | "ntdll.dll" | "msvcrt.dll")))
     }
 }
 
 // In the order of their bytes, for the search.
-static KERNEL: Table<391> = Table([
+/// What only programs for x86-64 can ask for, of whichever library.
+#[cfg(target_pointer_width = "64")]
+static MACHINE: Table<16> = Table([
+    ("??1type_info@@UEAA@XZ", kernel::same_alphabet as *const ()),
+    ("??2@YAPEAX_K@Z", crt::new as *const ()),
+    ("??3@YAXPEAX@Z", crt::free as *const ()),
+    ("??3@YAXPEAX_K@Z", crt::free as *const ()),
+    ("??_U@YAPEAX_K@Z", crt::new as *const ()),
+    ("??_V@YAXPEAX@Z", crt::free as *const ()),
+    ("??_V@YAXPEAX_K@Z", crt::free as *const ()),
+    ("RtlLookupFunctionEntry", fault::lookup as *const ()),
+    ("RtlRestoreContext", fault::restore as *const ()),
+    ("RtlUnwindEx", fault::win_unwind as *const ()),
+    ("RtlVirtualUnwind", fault::virtual_unwind as *const ()),
+    ("__C_specific_handler", fault::c_handler as *const ()),
+    ("__CxxFrameHandler4", catch::handler_packed as *const ()),
+    ("__intrinsic_setjmp", fault::win_setjmp as *const ()),
+    ("__intrinsic_setjmpex", fault::win_setjmp as *const ()),
+    ("_setjmpex", fault::win_setjmp as *const ()),
+]);
+static KERNEL: Table<386> = Table([
     ("AcquireSRWLockExclusive", sync::slim_take as *const ()),
     ("AcquireSRWLockShared", sync::slim_take_shared as *const ()),
     ("AddVectoredExceptionHandler", fault::add_vectored as *const ()),
@@ -151,7 +180,7 @@ static KERNEL: Table<391> = Table([
     ("CreateFileMappingA", kernel::mapping_a as *const ()),
     ("CreateFileMappingW", kernel::mapping_w as *const ()),
     ("CreateFileW", io::create_file_w as *const ()),
-    ("CreateHardLinkW", kernel::no_such_function as *const ()),
+    ("CreateHardLinkW", kernel::no_such_function::<3> as *const ()),
     ("CreateIoCompletionPort", io::create_port as *const ()),
     ("CreateJobObjectW", kernel::create_job as *const ()),
     ("CreateMutexA", kernel::mutex_a as *const ()),
@@ -174,7 +203,7 @@ static KERNEL: Table<391> = Table([
     ("DeleteCriticalSection", sync::section_drop as *const ()),
     ("DeleteFileA", io::delete_a as *const ()),
     ("DeleteFileW", io::delete_w as *const ()),
-    ("DeviceIoControl", kernel::no_such_function as *const ()),
+    ("DeviceIoControl", kernel::no_such_function::<8> as *const ()),
     ("DisableThreadLibraryCalls", load::quiet as *const ()),
     ("DosDateTimeToFileTime", time::dos_to_file as *const ()),
     ("DuplicateHandle", io::duplicate as *const ()),
@@ -197,11 +226,11 @@ static KERNEL: Table<391> = Table([
     ("FindFirstFileExA", io::find_first_ex_a as *const ()),
     ("FindFirstFileExW", io::find_first_ex_w as *const ()),
     ("FindFirstFileW", io::find_first_w as *const ()),
-    ("FindFirstStreamW", kernel::no_streams as *const ()),
+    ("FindFirstStreamW", kernel::no_streams::<4> as *const ()),
     ("FindNextChangeNotification", kernel::watch_on as *const ()),
     ("FindNextFileA", io::find_next_a as *const ()),
     ("FindNextFileW", io::find_next_w as *const ()),
-    ("FindNextStreamW", kernel::not_supported as *const ()),
+    ("FindNextStreamW", kernel::not_supported::<2> as *const ()),
     ("FindResourceA", sign::find_a as *const ()),
     ("FindResourceExA", sign::find_ex_a as *const ()),
     ("FindResourceExW", sign::find_ex_w as *const ()),
@@ -219,7 +248,7 @@ static KERNEL: Table<391> = Table([
     ("FreeEnvironmentStringsW", kernel::free_environment as *const ()),
     ("FreeLibrary", kernel::free_library as *const ()),
     ("FreeResource", sign::free as *const ()),
-    ("GenerateConsoleCtrlEvent", kernel::not_supported as *const ()),
+    ("GenerateConsoleCtrlEvent", kernel::not_supported::<2> as *const ()),
     ("GetACP", text::code_page as *const ()),
     ("GetActiveProcessorCount", kernel::processors as *const ()),
     ("GetCPInfo", text::code_page_info as *const ()),
@@ -239,8 +268,8 @@ static KERNEL: Table<391> = Table([
     ("GetDateFormatA", time::date_a as *const ()),
     ("GetDateFormatEx", time::date_ex as *const ()),
     ("GetDateFormatW", time::date_w as *const ()),
-    ("GetDiskFreeSpaceExW", kernel::not_supported as *const ()),
-    ("GetDiskFreeSpaceW", kernel::not_supported as *const ()),
+    ("GetDiskFreeSpaceExW", kernel::not_supported::<4> as *const ()),
+    ("GetDiskFreeSpaceW", kernel::not_supported::<5> as *const ()),
     ("GetDriveTypeA", kernel::drive_a as *const ()),
     ("GetDriveTypeW", kernel::drive_w as *const ()),
     ("GetEnvironmentStrings", kernel::environment_a as *const ()),
@@ -291,7 +320,7 @@ static KERNEL: Table<391> = Table([
     ("GetProcessAffinityMask", kernel::affinity as *const ()),
     ("GetProcessHeap", memory::process_heap as *const ()),
     ("GetProcessId", kernel::process_id_of as *const ()),
-    ("GetProcessTimes", kernel::not_supported as *const ()),
+    ("GetProcessTimes", kernel::not_supported::<5> as *const ()),
     ("GetQueuedCompletionStatus", io::port_status as *const ()),
     ("GetQueuedCompletionStatusEx", io::port_status_ex as *const ()),
     ("GetShortPathNameW", kernel::long_path_w as *const ()),
@@ -358,12 +387,12 @@ static KERNEL: Table<391> = Table([
     ("InterlockedFlushSList", kernel::list_take as *const ()),
     ("InterlockedPopEntrySList", kernel::list_pop as *const ()),
     ("InterlockedPushEntrySList", kernel::list_push as *const ()),
-    ("IsDebuggerPresent", kernel::no as *const ()),
+    ("IsDebuggerPresent", kernel::no::<0> as *const ()),
     ("IsProcessorFeaturePresent", kernel::feature as *const ()),
     ("IsValidCodePage", text::is_valid_code_page as *const ()),
     ("IsValidLocale", kernel::valid_language as *const ()),
     ("IsValidLocaleName", kernel::valid_language_name as *const ()),
-    ("IsWow64Process", kernel::no_wow as *const ()),
+    ("IsWow64Process", kernel::is_wow as *const ()),
     ("LCMapStringEx", kernel::map_ex as *const ()),
     ("LCMapStringW", kernel::map_w as *const ()),
     ("LeaveCriticalSection", sync::section_leave as *const ()),
@@ -403,7 +432,7 @@ static KERNEL: Table<391> = Table([
     ("QueryPerformanceCounter", time::counter as *const ()),
     ("QueryPerformanceFrequency", time::counter_frequency as *const ()),
     ("RaiseException", fault::win_raise as *const ()),
-    ("ReadConsoleW", kernel::not_supported as *const ()),
+    ("ReadConsoleW", kernel::not_supported::<5> as *const ()),
     ("ReadFile", io::read as *const ()),
     ("ReadProcessMemory", memory::read_process as *const ()),
     ("ReleaseMutex", sync::release_mutex as *const ()),
@@ -416,12 +445,8 @@ static KERNEL: Table<391> = Table([
     ("ResetEvent", sync::reset_event as *const ()),
     ("ResumeThread", kernel::resume_thread as *const ()),
     ("RtlCaptureContext", fault::win_capture as *const ()),
-    ("RtlLookupFunctionEntry", fault::lookup as *const ()),
     ("RtlPcToFileHeader", kernel::image_base as *const ()),
-    ("RtlRestoreContext", fault::restore as *const ()),
     ("RtlUnwind", fault::win_unwind as *const ()),
-    ("RtlUnwindEx", fault::win_unwind as *const ()),
-    ("RtlVirtualUnwind", fault::virtual_unwind as *const ()),
     ("SearchPathW", profile::search_w as *const ()),
     ("SetConsoleCP", kernel::set_terminal_page as *const ()),
     ("SetConsoleCtrlHandler", kernel::terminal_handler as *const ()),
@@ -434,7 +459,7 @@ static KERNEL: Table<391> = Table([
     ("SetEndOfFile", io::set_end as *const ()),
     ("SetEnvironmentVariableA", kernel::set_variable_a as *const ()),
     ("SetEnvironmentVariableW", kernel::set_variable_w as *const ()),
-    ("SetErrorMode", kernel::no as *const ()),
+    ("SetErrorMode", kernel::no::<1> as *const ()),
     ("SetEvent", sync::set_event as *const ()),
     ("SetFileApisToOEM", kernel::same_alphabet as *const ()),
     ("SetFileAttributesA", io::set_attributes_a as *const ()),
@@ -493,7 +518,7 @@ static KERNEL: Table<391> = Table([
     ("WakeConditionVariable", sync::wake_one as *const ()),
     ("WideCharToMultiByte", text::wide_to_multi_byte as *const ()),
     ("WriteConsoleA", io::write_console_a as *const ()),
-    ("WriteConsoleOutputA", kernel::not_supported as *const ()),
+    ("WriteConsoleOutputA", kernel::not_supported::<5> as *const ()),
     ("WriteConsoleW", io::write_console_w as *const ()),
     ("WriteFile", io::write as *const ()),
     ("WritePrivateProfileSectionA", profile::set_section_a as *const ()),
@@ -501,7 +526,6 @@ static KERNEL: Table<391> = Table([
     ("WritePrivateProfileStringA", profile::set_a as *const ()),
     ("WritePrivateProfileStringW", profile::set_w as *const ()),
     ("WriteProcessMemory", memory::write_process as *const ()),
-    ("__C_specific_handler", fault::c_handler as *const ()),
     ("lstrcatA", kernel::append_a as *const ()),
     ("lstrcatW", kernel::append_w as *const ()),
     ("lstrcmpA", kernel::compare_text_a as *const ()),
@@ -515,12 +539,12 @@ static KERNEL: Table<391> = Table([
     ("lstrlenA", kernel::length_a as *const ()),
     ("lstrlenW", kernel::length_w as *const ()),
 ]);
-static NATIVE: Table<35> = Table([
+static NATIVE: Table<30> = Table([
     ("NtClose", nt::close as *const ()),
     ("NtReadFile", nt::read as *const ()),
     ("NtTerminateProcess", nt::terminate as *const ()),
     ("NtWriteFile", nt::write as *const ()),
-    ("NtYieldExecution", kernel::no as *const ()),
+    ("NtYieldExecution", kernel::no::<0> as *const ()),
     ("RtlAcquireSRWLockExclusive", sync::slim_take as *const ()),
     ("RtlAcquireSRWLockShared", sync::slim_take_shared as *const ()),
     ("RtlAddVectoredExceptionHandler", fault::add_vectored as *const ()),
@@ -535,26 +559,21 @@ static NATIVE: Table<35> = Table([
     ("RtlGetVersion", kernel::version_nt as *const ()),
     ("RtlInitializeCriticalSection", sync::section_new as *const ()),
     ("RtlLeaveCriticalSection", sync::section_leave as *const ()),
-    ("RtlLookupFunctionEntry", fault::lookup as *const ()),
     ("RtlNtStatusToDosError", nt::error as *const ()),
     ("RtlPcToFileHeader", kernel::image_base as *const ()),
-    ("RtlRaiseException", nt::win_raise_record as *const ()),
+    ("RtlRaiseException", fault::win_raise_record as *const ()),
     ("RtlReAllocateHeap", memory::heap_realloc as *const ()),
     ("RtlReleaseSRWLockExclusive", sync::slim_give as *const ()),
     ("RtlReleaseSRWLockShared", sync::slim_give_shared as *const ()),
-    ("RtlRestoreContext", fault::restore as *const ()),
     ("RtlSetLastWin32Error", kernel::set_last_error as *const ()),
     ("RtlSizeHeap", memory::heap_size as *const ()),
     ("RtlUnwind", fault::win_unwind as *const ()),
-    ("RtlUnwindEx", fault::win_unwind as *const ()),
-    ("RtlVirtualUnwind", fault::virtual_unwind as *const ()),
     ("RtlWakeAddressAll", sync::wake_all as *const ()),
     ("RtlWakeAddressSingle", sync::wake_one as *const ()),
-    ("__C_specific_handler", fault::c_handler as *const ()),
 ]);
 static ADVAPI: Table<38> = Table([
     ("AdjustTokenPrivileges", registry::adjust as *const ()),
-    ("GetFileSecurityW", kernel::not_supported as *const ()),
+    ("GetFileSecurityW", kernel::not_supported::<5> as *const ()),
     ("GetTokenInformation", registry::token_information as *const ()),
     ("GetUserNameW", kernel::user_name_w as *const ()),
     ("IsTextUnicode", registry::is_unicode as *const ()),
@@ -589,7 +608,7 @@ static ADVAPI: Table<38> = Table([
     ("RegQueryValueExW", registry::query_w as *const ()),
     ("RegSetValueExA", registry::set_a as *const ()),
     ("RegSetValueExW", registry::set_w as *const ()),
-    ("SetFileSecurityW", kernel::not_supported as *const ()),
+    ("SetFileSecurityW", kernel::not_supported::<3> as *const ()),
     ("SystemFunction036", kernel::random_bytes as *const ()),
 ]);
 static BCRYPT: Table<1> = Table([
@@ -599,11 +618,11 @@ static PRNG: Table<1> = Table([
     ("ProcessPrng", kernel::random_prng as *const ()),
 ]);
 static GDI: Table<176> = Table([
-    ("AbortDoc", gdi::no_printer as *const ()),
+    ("AbortDoc", gdi::no_printer::<1> as *const ()),
     ("Arc", gdi::arc as *const ()),
     ("ArcTo", gdi::arc_to as *const ()),
     ("BitBlt", gdi::bit_blt as *const ()),
-    ("ChoosePixelFormat", devices::no_format as *const ()),
+    ("ChoosePixelFormat", devices::no_format::<2> as *const ()),
     ("Chord", gdi::chord as *const ()),
     ("CombineRgn", gdi::combine_region as *const ()),
     ("CreateBitmap", gdi::create_bitmap as *const ()),
@@ -637,10 +656,10 @@ static GDI: Table<176> = Table([
     ("DPtoLP", gdi::from_pixels as *const ()),
     ("DeleteDC", gdi::delete_dc as *const ()),
     ("DeleteObject", gdi::delete_object as *const ()),
-    ("DescribePixelFormat", devices::no_format as *const ()),
+    ("DescribePixelFormat", devices::no_format::<4> as *const ()),
     ("Ellipse", gdi::ellipse as *const ()),
-    ("EndDoc", gdi::no_printer as *const ()),
-    ("EndPage", gdi::no_printer as *const ()),
+    ("EndDoc", gdi::no_printer::<1> as *const ()),
+    ("EndPage", gdi::no_printer::<1> as *const ()),
     ("EnumFontFamiliesExW", gdi::enum_fonts_w as *const ()),
     ("EnumFontFamiliesW", gdi::enum_families_w as *const ()),
     ("EnumFontsW", gdi::enum_old_w as *const ()),
@@ -683,7 +702,7 @@ static GDI: Table<176> = Table([
     ("GetObjectW", gdi::get_object_w as *const ()),
     ("GetPaletteEntries", gdi::palette_entries as *const ()),
     ("GetPixel", gdi::get_pixel as *const ()),
-    ("GetPixelFormat", devices::no_format as *const ()),
+    ("GetPixelFormat", devices::no_format::<1> as *const ()),
     ("GetPolyFillMode", gdi::get_fill_mode as *const ()),
     ("GetROP2", gdi::get_rop2 as *const ()),
     ("GetRegionData", gdi::region_data as *const ()),
@@ -752,7 +771,7 @@ static GDI: Table<176> = Table([
     ("SetDeviceGammaRamp", devices::no_ramp as *const ()),
     ("SetMapMode", gdi::set_map_mode as *const ()),
     ("SetPixel", gdi::set_pixel as *const ()),
-    ("SetPixelFormat", devices::no_format as *const ()),
+    ("SetPixelFormat", devices::no_format::<3> as *const ()),
     ("SetPixelV", gdi::set_pixel_v as *const ()),
     ("SetPolyFillMode", gdi::set_fill_mode as *const ()),
     ("SetROP2", gdi::set_rop2 as *const ()),
@@ -766,12 +785,12 @@ static GDI: Table<176> = Table([
     ("SetViewportOrgEx", gdi::set_view_origin as *const ()),
     ("SetWindowExtEx", gdi::set_window_size as *const ()),
     ("SetWindowOrgEx", gdi::set_window_origin as *const ()),
-    ("StartDocA", gdi::no_printer as *const ()),
-    ("StartDocW", gdi::no_printer as *const ()),
-    ("StartPage", gdi::no_printer as *const ()),
+    ("StartDocA", gdi::no_printer::<2> as *const ()),
+    ("StartDocW", gdi::no_printer::<2> as *const ()),
+    ("StartPage", gdi::no_printer::<1> as *const ()),
     ("StretchBlt", gdi::stretch_blt as *const ()),
     ("StretchDIBits", gdi::stretch_dib as *const ()),
-    ("SwapBuffers", devices::no_format as *const ()),
+    ("SwapBuffers", devices::no_format::<1> as *const ()),
     ("TextOutA", gdi::text_out_a as *const ()),
     ("TextOutW", gdi::text_out_w as *const ()),
     ("TranslateCharsetInfo", gdi::charset_info as *const ()),
@@ -960,10 +979,10 @@ static USER: Table<412> = Table([
     ("GetPropA", window::get_prop_a as *const ()),
     ("GetPropW", window::get_prop_w as *const ()),
     ("GetQueueStatus", message::queue_status as *const ()),
-    ("GetRawInputBuffer", devices::no_raw as *const ()),
-    ("GetRawInputData", devices::no_raw as *const ()),
-    ("GetRawInputDeviceInfoA", devices::no_raw as *const ()),
-    ("GetRawInputDeviceInfoW", devices::no_raw as *const ()),
+    ("GetRawInputBuffer", devices::no_raw::<3> as *const ()),
+    ("GetRawInputData", devices::no_raw::<5> as *const ()),
+    ("GetRawInputDeviceInfoA", devices::no_raw::<4> as *const ()),
+    ("GetRawInputDeviceInfoW", devices::no_raw::<4> as *const ()),
     ("GetRawInputDeviceList", devices::raw_devices as *const ()),
     ("GetScrollInfo", scroll::get_info as *const ()),
     ("GetScrollPos", scroll::get_pos as *const ()),
@@ -1176,7 +1195,7 @@ static USER: Table<412> = Table([
     ("UnregisterClassA", window::unregister_class_a as *const ()),
     ("UnregisterClassW", window::unregister_class_w as *const ()),
     ("UnregisterDeviceNotification", devices::no_such_news as *const ()),
-    ("UpdateLayeredWindow", window::update_layered as *const ()),
+    ("UpdateLayeredWindow", window::update_layered::<9> as *const ()),
     ("UpdateWindow", window::update_window as *const ()),
     ("ValidateRect", window::validate_rect as *const ()),
     ("ValidateRgn", window::validate_region as *const ()),
@@ -1187,8 +1206,8 @@ static USER: Table<412> = Table([
     ("WindowFromPoint", window::window_from_point as *const ()),
     ("wsprintfA", stdio::wsprintf_a as *const ()),
     ("wsprintfW", stdio::wsprintf_w as *const ()),
-    ("wvsprintfA", stdio::vwsprintf_a as *const ()),
-    ("wvsprintfW", stdio::vwsprintf_w as *const ()),
+    ("wvsprintfA", stdio::wvsprintf_a as *const ()),
+    ("wvsprintfW", stdio::wvsprintf_w as *const ()),
 ]);
 static IMAGE: Table<3> = Table([
     ("AlphaBlend", gdi::alpha_blend as *const ()),
@@ -1196,22 +1215,13 @@ static IMAGE: Table<3> = Table([
     ("TransparentBlt", gdi::transparent_blt as *const ()),
 ]);
 /// Microsoft's C library, under all the names it has had.
-static C: Table<515> = Table([
-    ("??1type_info@@UEAA@XZ", kernel::same_alphabet as *const ()),
-    ("??2@YAPEAX_K@Z", crt::new as *const ()),
-    ("??3@YAXPEAX@Z", crt::free as *const ()),
-    ("??3@YAXPEAX_K@Z", crt::free as *const ()),
-    ("??_U@YAPEAX_K@Z", crt::new as *const ()),
-    ("??_V@YAXPEAX@Z", crt::free as *const ()),
-    ("??_V@YAXPEAX_K@Z", crt::free as *const ()),
+static C: Table<503> = Table([
     ("?terminate@@YAXXZ", crt::abort as *const ()),
     ("_CxxThrowException", fault::win_throw as *const ()),
     ("_XcptFilter", crt::filter as *const ()),
-    ("__C_specific_handler", fault::c_handler as *const ()),
-    ("__CxxFrameHandler", cxx::handler as *const ()),
-    ("__CxxFrameHandler2", cxx::handler as *const ()),
-    ("__CxxFrameHandler3", cxx::handler as *const ()),
-    ("__CxxFrameHandler4", cxx::handler_packed as *const ()),
+    ("__CxxFrameHandler", fault::win_cxx_handler as *const ()),
+    ("__CxxFrameHandler2", fault::win_cxx_handler as *const ()),
+    ("__CxxFrameHandler3", fault::win_cxx_handler as *const ()),
     ("__RTCastToVoid", cxx::whole as *const ()),
     ("__RTDynamicCast", cxx::cast as *const ()),
     ("__RTtypeid", cxx::type_of as *const ()),
@@ -1226,8 +1236,6 @@ static C: Table<515> = Table([
     ("__doserrno", crt::dos_errno_at as *const ()),
     ("__getmainargs", crt::main_words as *const ()),
     ("__initenv", crt::INITENV.at() as *const ()),
-    ("__intrinsic_setjmp", fault::win_setjmp as *const ()),
-    ("__intrinsic_setjmpex", fault::win_setjmp as *const ()),
     ("__iob_func", stdio::standard_streams as *const ()),
     ("__lconv_init", crt::zero as *const ()),
     ("__p___argc", crt::argc_at as *const ()),
@@ -1386,7 +1394,6 @@ static C: Table<515> = Table([
     ("_set_new_handler", crt::zero as *const ()),
     ("_set_new_mode", crt::zero as *const ()),
     ("_setjmp", fault::win_setjmp as *const ()),
-    ("_setjmpex", fault::win_setjmp as *const ()),
     ("_setmode", stdio::setmode as *const ()),
     ("_snprintf", stdio::snprintf_old as *const ()),
     ("_snprintf_s", stdio::snprintf_s as *const ()),
@@ -1887,66 +1894,66 @@ static AUTOMATION: Table<10> = Table([
     ("VariantInit", ole::new_variant as *const ()),
 ]);
 static INPUT: Table<13> = Table([
-    ("ImmAssociateContext", ole::no_context as *const ()),
-    ("ImmEscapeW", ole::not_done as *const ()),
-    ("ImmGetCandidateListW", ole::not_done as *const ()),
-    ("ImmGetCompositionStringW", ole::no_composition as *const ()),
-    ("ImmGetContext", ole::no_context as *const ()),
+    ("ImmAssociateContext", ole::no_context::<2> as *const ()),
+    ("ImmEscapeW", ole::not_done::<4> as *const ()),
+    ("ImmGetCandidateListW", ole::not_done::<4> as *const ()),
+    ("ImmGetCompositionStringW", ole::no_composition::<4> as *const ()),
+    ("ImmGetContext", ole::no_context::<1> as *const ()),
     ("ImmGetDefaultIMEWnd", ole::default_keyboard_window as *const ()),
-    ("ImmGetIMEFileNameA", ole::not_done as *const ()),
-    ("ImmNotifyIME", ole::not_done as *const ()),
-    ("ImmReleaseContext", ole::not_done as *const ()),
-    ("ImmSetCandidateWindow", ole::not_done as *const ()),
-    ("ImmSetCompositionFontW", ole::not_done as *const ()),
-    ("ImmSetCompositionStringW", ole::not_done as *const ()),
-    ("ImmSetCompositionWindow", ole::not_done as *const ()),
+    ("ImmGetIMEFileNameA", ole::not_done::<3> as *const ()),
+    ("ImmNotifyIME", ole::not_done::<4> as *const ()),
+    ("ImmReleaseContext", ole::not_done::<2> as *const ()),
+    ("ImmSetCandidateWindow", ole::not_done::<2> as *const ()),
+    ("ImmSetCompositionFontW", ole::not_done::<2> as *const ()),
+    ("ImmSetCompositionStringW", ole::not_done::<6> as *const ()),
+    ("ImmSetCompositionWindow", ole::not_done::<2> as *const ()),
 ]);
 static VERSION: Table<8> = Table([
-    ("GetFileVersionInfoA", version::none_a as *const ()),
+    ("GetFileVersionInfoA", version::none_a::<4> as *const ()),
     ("GetFileVersionInfoExW", version::read_ex_w as *const ()),
     ("GetFileVersionInfoSizeA", version::size_a as *const ()),
     ("GetFileVersionInfoSizeExW", version::size_ex_w as *const ()),
     ("GetFileVersionInfoSizeW", version::size_w as *const ()),
     ("GetFileVersionInfoW", version::read_w as *const ()),
-    ("VerQueryValueA", version::none_a as *const ()),
+    ("VerQueryValueA", version::none_a::<4> as *const ()),
     ("VerQueryValueW", version::query_w as *const ()),
 ]);
 static THEME: Table<7> = Table([
-    ("CloseThemeData", version::no_such_theme as *const ()),
-    ("DrawThemeBackground", version::no_such_theme as *const ()),
-    ("GetWindowTheme", version::not_active as *const ()),
-    ("IsAppThemed", version::not_active as *const ()),
-    ("IsThemeActive", version::not_active as *const ()),
+    ("CloseThemeData", version::no_such_theme::<1> as *const ()),
+    ("DrawThemeBackground", version::no_such_theme::<6> as *const ()),
+    ("GetWindowTheme", version::not_active::<1> as *const ()),
+    ("IsAppThemed", version::not_active::<0> as *const ()),
+    ("IsThemeActive", version::not_active::<0> as *const ()),
     ("OpenThemeData", version::no_theme as *const ()),
-    ("SetWindowTheme", version::no_such_theme as *const ()),
+    ("SetWindowTheme", version::no_such_theme::<3> as *const ()),
 ]);
 static MEDIA: Table<70> = Table([
     ("PlaySound", sound::play_sound_a as *const ()),
     ("PlaySoundA", sound::play_sound_a as *const ()),
     ("PlaySoundW", sound::play_sound_w as *const ()),
-    ("auxGetDevCapsA", sound::no_device as *const ()),
-    ("auxGetDevCapsW", sound::no_device as *const ()),
+    ("auxGetDevCapsA", sound::no_device::<3> as *const ()),
+    ("auxGetDevCapsW", sound::no_device::<3> as *const ()),
     ("auxGetNumDevs", sound::none as *const ()),
-    ("joyGetDevCapsA", sound::no_driver as *const ()),
-    ("joyGetDevCapsW", sound::no_driver as *const ()),
+    ("joyGetDevCapsA", sound::no_driver::<3> as *const ()),
+    ("joyGetDevCapsW", sound::no_driver::<3> as *const ()),
     ("joyGetNumDevs", sound::none as *const ()),
-    ("joyGetPos", sound::no_driver as *const ()),
-    ("joyGetPosEx", sound::no_driver as *const ()),
-    ("joySetCapture", sound::no_driver as *const ()),
-    ("midiInGetDevCapsA", sound::no_device as *const ()),
-    ("midiInGetDevCapsW", sound::no_device as *const ()),
+    ("joyGetPos", sound::no_driver::<2> as *const ()),
+    ("joyGetPosEx", sound::no_driver::<2> as *const ()),
+    ("joySetCapture", sound::no_driver::<4> as *const ()),
+    ("midiInGetDevCapsA", sound::no_device::<3> as *const ()),
+    ("midiInGetDevCapsW", sound::no_device::<3> as *const ()),
     ("midiInGetNumDevs", sound::none as *const ()),
-    ("midiInOpen", sound::no_device as *const ()),
-    ("midiOutGetDevCapsA", sound::no_device as *const ()),
-    ("midiOutGetDevCapsW", sound::no_device as *const ()),
+    ("midiInOpen", sound::no_device::<5> as *const ()),
+    ("midiOutGetDevCapsA", sound::no_device::<3> as *const ()),
+    ("midiOutGetDevCapsW", sound::no_device::<3> as *const ()),
     ("midiOutGetNumDevs", sound::none as *const ()),
-    ("midiOutOpen", sound::no_device as *const ()),
-    ("midiStreamOpen", sound::no_device as *const ()),
-    ("mixerGetDevCapsA", sound::no_device as *const ()),
-    ("mixerGetDevCapsW", sound::no_device as *const ()),
-    ("mixerGetID", sound::no_device as *const ()),
+    ("midiOutOpen", sound::no_device::<5> as *const ()),
+    ("midiStreamOpen", sound::no_device::<6> as *const ()),
+    ("mixerGetDevCapsA", sound::no_device::<3> as *const ()),
+    ("mixerGetDevCapsW", sound::no_device::<3> as *const ()),
+    ("mixerGetID", sound::no_device::<3> as *const ()),
     ("mixerGetNumDevs", sound::none as *const ()),
-    ("mixerOpen", sound::no_device as *const ()),
+    ("mixerOpen", sound::no_device::<5> as *const ()),
     ("sndPlaySoundA", sound::play_sound_old_a as *const ()),
     ("sndPlaySoundW", sound::play_sound_old_w as *const ()),
     ("timeBeginPeriod", sound::time_period as *const ()),
@@ -2061,20 +2068,20 @@ static SHOWING: Table<4> = Table([
     ("DXGIGetDebugInterface1", dx::no_debugging as *const ()),
 ]);
 static DEVICES: Table<16> = Table([
-    ("CM_Get_Device_IDA", devices::no_node as *const ()),
+    ("CM_Get_Device_IDA", devices::no_node::<4> as *const ()),
     ("CM_Get_Parent", devices::no_such_node as *const ()),
     ("CM_Locate_DevNodeA", devices::no_such_node as *const ()),
     ("CM_Locate_DevNodeW", devices::no_such_node as *const ()),
     ("SetupDiDestroyDeviceInfoList", devices::let_list_go as *const ()),
-    ("SetupDiEnumDeviceInfo", devices::nothing_in_it as *const ()),
-    ("SetupDiEnumDeviceInterfaces", devices::nothing_in_it as *const ()),
-    ("SetupDiGetClassDevsA", devices::list as *const ()),
-    ("SetupDiGetClassDevsExW", devices::list as *const ()),
-    ("SetupDiGetClassDevsW", devices::list as *const ()),
-    ("SetupDiGetDeviceInstanceIdA", devices::nothing_in_it as *const ()),
-    ("SetupDiGetDeviceInstanceIdW", devices::nothing_in_it as *const ()),
-    ("SetupDiGetDeviceInterfaceDetailA", devices::nothing_in_it as *const ()),
-    ("SetupDiGetDeviceInterfaceDetailW", devices::nothing_in_it as *const ()),
-    ("SetupDiGetDeviceRegistryPropertyA", devices::nothing_in_it as *const ()),
-    ("SetupDiGetDeviceRegistryPropertyW", devices::nothing_in_it as *const ()),
+    ("SetupDiEnumDeviceInfo", devices::nothing_in_it::<3> as *const ()),
+    ("SetupDiEnumDeviceInterfaces", devices::nothing_in_it::<5> as *const ()),
+    ("SetupDiGetClassDevsA", devices::list::<4> as *const ()),
+    ("SetupDiGetClassDevsExW", devices::list::<7> as *const ()),
+    ("SetupDiGetClassDevsW", devices::list::<4> as *const ()),
+    ("SetupDiGetDeviceInstanceIdA", devices::nothing_in_it::<5> as *const ()),
+    ("SetupDiGetDeviceInstanceIdW", devices::nothing_in_it::<5> as *const ()),
+    ("SetupDiGetDeviceInterfaceDetailA", devices::nothing_in_it::<6> as *const ()),
+    ("SetupDiGetDeviceInterfaceDetailW", devices::nothing_in_it::<6> as *const ()),
+    ("SetupDiGetDeviceRegistryPropertyA", devices::nothing_in_it::<7> as *const ()),
+    ("SetupDiGetDeviceRegistryPropertyW", devices::nothing_in_it::<7> as *const ()),
 ]);

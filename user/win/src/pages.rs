@@ -5,6 +5,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 use core::mem;
 
+use crate::{Long, Word, either};
 use crate::common::{self, Head, Look, head, notify, painted, tell, text_at, text_to, use_font};
 use crate::global::Global;
 use crate::message::{self, focused, send, vk};
@@ -26,15 +27,15 @@ struct Tab {
     text: Vec<u16>,
     image: i32,
     state: u32,
-    data: i64,
+    data: Long,
     place: Place,
 }
 #[derive(Default)]
 struct Tabs {
     all: Vec<Tab>,
     chosen: i32,
-    font: u64,
-    images: u64,
+    font: Word,
+    images: Word,
     size: Point,
     padding: Point,
     least: i32,
@@ -42,12 +43,12 @@ struct Tabs {
     from: i32,
     /// Of all rows.
     height: i32,
-    tips: u64,
+    tips: Word,
 }
-fn with_tabs<R>(window: u64, f: impl FnOnce(&mut Tabs) -> R) -> Option<R> {
+fn with_tabs<R>(window: Word, f: impl FnOnce(&mut Tabs) -> R) -> Option<R> {
     state::<Tabs, R>(window, f)
 }
-fn place_tabs(window: u64) {
+fn place_tabs(window: Word) {
     let (width, height) = window::client_size(window);
     let style = window::style(window);
     let Some((font, images, size, padding, least, texts)) = with_tabs(window, |t| (t.font, t.images, t.size, t.padding, t.least, t.all.iter().map(|t| (t.text.clone(), t.image)).collect::<Vec<_>>())) else { return };
@@ -86,7 +87,7 @@ fn place_tabs(window: u64) {
     });
     window::invalidate(window, None, false);
 }
-fn draw_tabs(window: u64, dc: u64, all: Place) {
+fn draw_tabs(window: Word, dc: Word, all: Place) {
     let style = window::style(window);
     gdi::fill_colour(dc, all, 0xf0f0f0);
     let Some((tabs, chosen, font, images, height)) = with_tabs(window, |t| (t.all.clone(), t.chosen, t.font, t.images, t.height)) else { return };
@@ -106,8 +107,8 @@ fn draw_tabs(window: u64, dc: u64, all: Place) {
         gdi::fill_colour(dc, if on && !buttons { if bottom { Place { top: place.top, ..inner } } else { Place { bottom: place.bottom, ..inner } } } else { inner }, field);
         if style & 0x2000 != 0 {
             let id = control::id(window);
-            let mut item = user::DrawItem { kind: 101, id: id as u32, item: n as u32, action: 1, state: on.into(), window, dc, place: inner, data: tab.data as u64 };
-            send(window::get_ancestor(window, 1), wm::DRAWITEM, id, &raw mut item as i64);
+            let mut item = user::DrawItem { kind: 101, id: id as u32, item: n as u32, action: 1, state: on.into(), window, dc, place: inner, data: tab.data as Word };
+            send(window::get_ancestor(window, 1), wm::DRAWITEM, id, &raw mut item as Long);
             continue;
         }
         let mut words = inner;
@@ -124,7 +125,7 @@ fn draw_tabs(window: u64, dc: u64, all: Place) {
     }
 }
 /// TCN_SELCHANGING may forbid it, TCN_SELCHANGE says that it is so.
-fn choose_tab(window: u64, n: i32) {
+fn choose_tab(window: Word, n: i32) {
     let fine = with_tabs(window, |t| n != t.chosen && (0..t.all.len() as i32).contains(&n)) == Some(true);
     if fine && notify(window, -552) == 0 {
         with_tabs(window, |t| t.chosen = n);
@@ -136,12 +137,12 @@ fn choose_tab(window: u64, n: i32) {
 fn read_tab(from: *const u8, tab: &mut Tab, wide: bool) {
     let word = |n: usize| get(from.wrapping_add(n).cast::<u32>());
     let mask = word(0);
-    if mask & 1 != 0 { tab.text = text_at(get(from.wrapping_add(16).cast()), wide) }
-    if mask & 2 != 0 { tab.image = word(28) as i32 }
-    if mask & 8 != 0 { tab.data = get(from.wrapping_add(32).cast()) }
+    if mask & 1 != 0 { tab.text = text_at(get(from.wrapping_add(either(16, 12)).cast()), wide) }
+    if mask & 2 != 0 { tab.image = word(either(28, 20)) as i32 }
+    if mask & 8 != 0 { tab.data = get(from.wrapping_add(either(32, 24)).cast()) }
     if mask & 0x10 != 0 { tab.state = tab.state & !word(8) | word(4) & word(8) }
 }
-extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
+extern "win64" fn tabs(window: Word, what: u32, w: Word, l: Long) -> Long {
     match what {
         wm::NCCREATE => {
             window::with(window, |v| {
@@ -161,7 +162,7 @@ extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
             place_tabs(window);
             return 0;
         }
-        wm::GETFONT => return with_tabs(window, |t| t.font as i64).unwrap_or(0),
+        wm::GETFONT => return with_tabs(window, |t| t.font as Long).unwrap_or(0),
         wm::SETFOCUS | wm::KILLFOCUS => {
             window::invalidate(window, None, false);
             return 0;
@@ -201,20 +202,20 @@ extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return 0;
         }
-        0x1302 => return with_tabs(window, |t| t.images as i64).unwrap_or(0),
+        0x1302 => return with_tabs(window, |t| t.images as Long).unwrap_or(0),
         0x1303 => {
-            let old = with_tabs(window, |t| mem::replace(&mut t.images, l as u64)).unwrap_or(0);
+            let old = with_tabs(window, |t| mem::replace(&mut t.images, l as Word)).unwrap_or(0);
             place_tabs(window);
-            return old as i64;
+            return old as Long;
         }
-        0x1304 => return with_tabs(window, |t| t.all.len() as i64).unwrap_or(0),
+        0x1304 => return with_tabs(window, |t| t.all.len() as Long).unwrap_or(0),
         0x1305 | 0x133c => {
             let Some(tab) = with_tabs(window, |t| t.all.get(w as usize).cloned()).flatten() else { return 0 };
             let to = l as *mut u8;
             let mask = get(to.cast::<u32>());
-            if mask & 1 != 0 { text_to(&tab.text, get(to.wrapping_add(16).cast()), get(to.wrapping_add(24).cast::<i32>()).max(0) as usize, what == 0x133c); }
-            if mask & 2 != 0 { put(to.wrapping_add(28).cast(), tab.image) }
-            if mask & 8 != 0 { put(to.wrapping_add(32).cast(), tab.data) }
+            if mask & 1 != 0 { text_to(&tab.text, get(to.wrapping_add(either(16, 12)).cast()), get(to.wrapping_add(either(24, 16)).cast::<i32>()).max(0) as usize, what == 0x133c); }
+            if mask & 2 != 0 { put(to.wrapping_add(either(28, 20)).cast(), tab.image) }
+            if mask & 8 != 0 { put(to.wrapping_add(either(32, 24)).cast(), tab.data) }
             if mask & 0x10 != 0 { put(to.wrapping_add(4).cast(), tab.state) }
             return 1;
         }
@@ -231,7 +232,7 @@ extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 t.all.insert(at, tab);
                 // The first is chosen, and what is chosen stays so.
                 if t.chosen < 0 { t.chosen = 0 } else if at as i32 <= t.chosen { t.chosen += 1 }
-                at as i64
+                at as Long
             }).unwrap_or(-1);
             place_tabs(window);
             return at;
@@ -268,7 +269,7 @@ extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x130c => {
             let old = with_tabs(window, |t| mem::replace(&mut t.chosen, if (w as usize) < t.all.len() { w as i32 } else { -1 })).unwrap_or(-1);
             place_tabs(window);
-            return old.into();
+            return old as Long;
         }
         0x1330 => {
             choose_tab(window, w as i32);
@@ -279,10 +280,10 @@ extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let n = with_tabs(window, |t| t.all.iter().position(|t| t.place.holds(at.0, at.1))).flatten();
             // TCHT_NOWHERE 1, ONITEM 6
             put((l as *mut u32).wrapping_add(2), if n.is_some() { 6 } else { 1 });
-            return n.map_or(-1, |n| n as i64);
+            return n.map_or(-1, |n| n as Long);
         }
         // Each keeps eight bytes of the program's, no more.
-        0x130e => return i64::from(w <= 8),
+        0x130e => return Long::from(w <= 8),
         0x1328 => {
             let height = with_tabs(window, |t| t.height).unwrap_or(0);
             let place = get(l as *const Place);
@@ -308,7 +309,7 @@ extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
             return 0;
         }
         0x132c => return with_tabs(window, |t| if t.size.1 > 0 { t.height / t.size.1 } else { t.height / (t.all.first().map_or(1, |t| t.place.height())).max(1) }.into()).unwrap_or(0),
-        0x132d => return with_tabs(window, |t| t.tips as i64).unwrap_or(0),
+        0x132d => return with_tabs(window, |t| t.tips as Long).unwrap_or(0),
         0x132e => {
             with_tabs(window, |t| t.tips = w);
             return 0;
@@ -316,7 +317,7 @@ extern "win64" fn tabs(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x1331 => {
             let old = with_tabs(window, |t| mem::replace(&mut t.least, (l as i32).max(0))).unwrap_or(0);
             place_tabs(window);
-            return old.into();
+            return old as Long;
         }
         _ => {}
     }
@@ -336,8 +337,8 @@ struct Slider {
     every: i32,
     marks: Vec<i32>,
     thumb: i32,
-    beside: [u64; 2],
-    tips: u64,
+    beside: [Word; 2],
+    tips: Word,
     pressed: bool,
 }
 impl Slider {
@@ -348,10 +349,10 @@ impl Slider {
         self.at = at.clamp(self.from.into(), self.to.max(self.from).into()) as i32;
     }
 }
-fn with_slider<R>(window: u64, f: impl FnOnce(&mut Slider) -> R) -> Option<R> {
+fn with_slider<R>(window: Word, f: impl FnOnce(&mut Slider) -> R) -> Option<R> {
     state::<Slider, R>(window, f)
 }
-fn slider_places(window: u64) -> Option<(Place, Place)> {
+fn slider_places(window: Word) -> Option<(Place, Place)> {
     let size = window::client_size(window);
     let style = window::style(window);
     let down = style & 2 != 0;
@@ -367,12 +368,12 @@ fn slider_places(window: u64) -> Option<(Place, Place)> {
         (turned(line), turned(thumb))
     })
 }
-fn mark_place(window: u64, value: i32) -> i32 {
+fn mark_place(window: Word, value: i32) -> i32 {
     let size = window::client_size(window);
     let long = if window::style(window) & 2 != 0 { size.1 } else { size.0 };
     with_slider(window, |s| 13 + (i64::from((long - 27).max(1)) * (i64::from(value) - i64::from(s.from)) / (i64::from(s.to) - i64::from(s.from)).max(1)) as i32).unwrap_or(0)
 }
-fn slider_marks(window: u64) -> Vec<i32> {
+fn slider_marks(window: Word) -> Vec<i32> {
     let style = window::style(window);
     with_slider(window, |s| {
         // TBS_NOTICKS, TBS_AUTOTICKS
@@ -393,7 +394,7 @@ fn slider_marks(window: u64) -> Vec<i32> {
         all
     }).unwrap_or_default()
 }
-fn draw_slider(window: u64, dc: u64, all: Place) {
+fn draw_slider(window: Word, dc: Word, all: Place) {
     gdi::fill_colour(dc, all, 0xf0f0f0);
     let Some((line, thumb)) = slider_places(window) else { return };
     let style = window::style(window);
@@ -424,19 +425,19 @@ fn draw_slider(window: u64, dc: u64, all: Place) {
     }
 }
 /// WM_HSCROLL or WM_VSCROLL to the parent; TB_*
-fn slid(window: u64, code: u32) {
+fn slid(window: Word, code: u32) {
     window::invalidate(window, None, false);
     let at = with_slider(window, |s| s.at).unwrap_or(0);
     let what = if window::style(window) & 2 != 0 { wm::VSCROLL } else { wm::HSCROLL };
-    send(window::get_ancestor(window, 1), what, u64::from(code | if matches!(code, 4 | 5) { (at as u32) << 16 } else { 0 }), window as i64);
+    send(window::get_ancestor(window, 1), what, Word::from(code | if matches!(code, 4 | 5) { (at as u32) << 16 } else { 0 }), window as Long);
 }
-extern "win64" fn slider(window: u64, what: u32, w: u64, l: i64) -> i64 {
-    let changed = |f: &mut dyn FnMut(&mut Slider) -> i64| {
+extern "win64" fn slider(window: Word, what: u32, w: Word, l: Long) -> Long {
+    let changed = |f: &mut dyn FnMut(&mut Slider) -> Long| {
         let old = with_slider(window, |s| f(s)).unwrap_or(0);
         window::invalidate(window, None, false);
         old
     };
-    let read = |f: &dyn Fn(&Slider) -> i64| with_slider(window, |s| f(s)).unwrap_or(0);
+    let read = |f: &dyn Fn(&Slider) -> Long| with_slider(window, |s| f(s)).unwrap_or(0);
     let down = window::style(window) & 2 != 0;
     match what {
         wm::NCCREATE => {
@@ -451,15 +452,15 @@ extern "win64" fn slider(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         wm::KEYDOWN => {
             let (code, by) = match w as u16 {
-                vk::LEFT | vk::UP => (0, read(&|s| -i64::from(s.line))),
+                vk::LEFT | vk::UP => (0, read(&|s| -Long::from(s.line))),
                 vk::RIGHT | vk::DOWN => (1, read(&|s| s.line.into())),
-                vk::PRIOR => (2, read(&|s| -i64::from(s.page()))),
+                vk::PRIOR => (2, read(&|s| -Long::from(s.page()))),
                 vk::NEXT => (3, read(&|s| s.page().into())),
-                vk::HOME => (6, i64::from(i32::MIN)),
-                vk::END => (7, i64::from(i32::MAX)),
+                vk::HOME => (6, Long::from(i32::MIN)),
+                vk::END => (7, Long::from(i32::MAX)),
                 _ => return 0,
             };
-            with_slider(window, |s| s.set(i64::from(s.at) + by));
+            with_slider(window, |s| s.set(i64::from(s.at) + i64::from(by)));
             slid(window, code);
             return 0;
         }
@@ -563,7 +564,7 @@ extern "win64" fn slider(window: u64, what: u32, w: u64, l: i64) -> i64 {
             0
         }),
         0x40f => return slider_marks(window).get(w as usize + 1).map_or(-1, |&m| mark_place(window, m).into()),
-        0x410 => return slider_marks(window).len() as i64,
+        0x410 => return slider_marks(window).len() as Long,
         0x411 => return read(&|s| s.part.0.into()),
         0x412 => return read(&|s| s.part.1.into()),
         0x413 => return changed(&mut |s| {
@@ -598,12 +599,12 @@ extern "win64" fn slider(window: u64, what: u32, w: u64, l: i64) -> i64 {
             s.tips = w;
             0
         }),
-        0x41e => return read(&|s| s.tips as i64),
+        0x41e => return read(&|s| s.tips as Long),
         // The windows at its beginning and its end
         0x420 => {
             let first = w != 0;
-            let old = with_slider(window, |s| mem::replace(&mut s.beside[usize::from(!first)], l as u64)).unwrap_or(0);
-            let (own, size) = (window::place_of(window), window::place_of(l as u64));
+            let old = with_slider(window, |s| mem::replace(&mut s.beside[usize::from(!first)], l as Word)).unwrap_or(0);
+            let (own, size) = (window::place_of(window), window::place_of(l as Word));
             let parent = window::get_ancestor(window, 1);
             let at = window::screen_to_client(parent, (own.left, own.top));
             let (x, y) = if down {
@@ -611,10 +612,10 @@ extern "win64" fn slider(window: u64, what: u32, w: u64, l: i64) -> i64 {
             } else {
                 (if first { at.0 - size.width() } else { at.0 + own.width() }, at.1 + (own.height() - size.height()) / 2)
             };
-            window::set_place(l as u64, 0, x, y, 0, 0, window::NOSIZE | window::NOZORDER | window::NOACTIVATE);
-            return old as i64;
+            window::set_place(l as Word, 0, x, y, 0, 0, window::NOSIZE | window::NOZORDER | window::NOACTIVATE);
+            return old as Long;
         }
-        0x421 => return read(&|s| s.beside[usize::from(w == 0)] as i64),
+        0x421 => return read(&|s| s.beside[usize::from(w == 0)] as Long),
         _ => {}
     }
     window::default_w(window, what, w, l)
@@ -627,29 +628,29 @@ struct Arrows {
     from: i32,
     to: i32,
     at: i32,
-    buddy: u64,
+    buddy: Word,
     base: u32,
     /// After so many seconds by so much.
     steps: Vec<(u32, u32)>,
     pressed: Option<bool>,
     since: u64,
 }
-fn with_arrows<R>(window: u64, f: impl FnOnce(&mut Arrows) -> R) -> Option<R> {
+fn with_arrows<R>(window: Word, f: impl FnOnce(&mut Arrows) -> R) -> Option<R> {
     state::<Arrows, R>(window, f)
 }
-const AGAIN: u64 = 1;
-fn is_list(window: u64) -> bool {
+const AGAIN: Word = 1;
+fn is_list(window: Word) -> bool {
     window::with(window, |w| w.class).is_some_and(|n| window::all().classes.get(n).is_some_and(|c| c.name.eq_ignore_ascii_case("ListBox")))
 }
 /// UDS_SETBUDDYINT: the number stands in the field beside.
-fn write_number(window: u64) {
+fn write_number(window: Word) {
     let style = window::style(window);
     let Some((buddy, at, base)) = with_arrows(window, |a| (a.buddy, a.at, a.base)) else { return };
     if style & 2 == 0 || buddy == 0 {
         return;
     }
     if is_list(buddy) {
-        send(buddy, 0x186, at as u64, 0);
+        send(buddy, 0x186, at as Word, 0);
         return;
     }
     let digits = format!("{}", at.unsigned_abs());
@@ -668,10 +669,10 @@ fn write_number(window: u64) {
     };
     let new: Vec<u16> = text.encode_utf16().chain([0]).collect();
     if window::with(buddy, |b| b.text.clone()).is_none_or(|old| old != new[..new.len() - 1]) {
-        send(buddy, wm::SETTEXT, 0, new.as_ptr() as i64);
+        send(buddy, wm::SETTEXT, 0, new.as_ptr() as Long);
     }
 }
-fn read_number(window: u64) -> Option<i32> {
+fn read_number(window: Word) -> Option<i32> {
     let (buddy, at, base) = with_arrows(window, |a| (a.buddy, a.at, a.base))?;
     if window::style(window) & 2 == 0 || buddy == 0 {
         return Some(at);
@@ -689,7 +690,7 @@ fn read_number(window: u64) -> Option<i32> {
         (a.at == new).then_some(new)
     })?
 }
-fn step(window: u64, up: bool) {
+fn step(window: Word, up: bool) {
     let now = wolfos::ticks();
     read_number(window);
     let Some((at, by, (from, to))) = with_arrows(window, |a| {
@@ -713,23 +714,23 @@ fn step(window: u64, up: bool) {
     write_number(window);
     say_number(window, 4);
 }
-fn say_number(window: u64, code: u32) {
+fn say_number(window: Word, code: u32) {
     let at = with_arrows(window, |a| a.at).unwrap_or(0);
     let what = if window::style(window) & 0x40 != 0 { wm::HSCROLL } else { wm::VSCROLL };
-    send(window::get_ancestor(window, 1), what, u64::from(code | (at as u32) << 16), window as i64);
+    send(window::get_ancestor(window, 1), what, Word::from(code | (at as u32) << 16), window as Long);
 }
-fn set_buddy(window: u64, buddy: u64) -> u64 {
+fn set_buddy(window: Word, buddy: Word) -> Word {
     let old = with_arrows(window, |a| mem::replace(&mut a.buddy, buddy)).unwrap_or(0);
     let style = window::style(window);
     if old != 0 && old != buddy {
-        remove_before(old, buddy_keys as *const () as u64, window);
+        remove_before(old, buddy_keys as *const () as Word, window);
     }
     if buddy == 0 || window::is_window(buddy) == 0 {
         return old;
     }
     // UDS_ARROWKEYS
     if style & 0x20 != 0 {
-        put_before(buddy, buddy_keys as *const () as u64, window, window);
+        put_before(buddy, buddy_keys as *const () as Word, window, window);
     }
     // UDS_ALIGNRIGHT, UDS_ALIGNLEFT: in the field's own place
     if style & 0xc != 0 {
@@ -743,7 +744,7 @@ fn set_buddy(window: u64, buddy: u64) -> u64 {
     }
     old
 }
-extern "win64" fn buddy_keys(window: u64, what: u32, w: u64, l: i64, _id: u64, arrows: u64) -> i64 {
+extern "win64" fn buddy_keys(window: Word, what: u32, w: Word, l: Long, _id: Word, arrows: Word) -> Long {
     if what == wm::KEYDOWN && matches!(w as u16, vk::UP | vk::DOWN) && window::style(window) & ws::DISABLED == 0 {
         with_arrows(arrows, |a| if l >> 30 & 1 == 0 { a.since = wolfos::ticks() });
         step(arrows, w as u16 == vk::UP);
@@ -757,11 +758,11 @@ extern "win64" fn buddy_keys(window: u64, what: u32, w: u64, l: i64, _id: u64, a
     go_on(window, what, w, l)
 }
 /// Whether a place is on the arrow that goes up.
-fn on_upper(window: u64, at: Point) -> bool {
+fn on_upper(window: Word, at: Point) -> bool {
     let size = window::client_size(window);
     if window::style(window) & 0x40 != 0 { at.0 >= size.0 / 2 } else { at.1 < size.1 / 2 }
 }
-extern "win64" fn arrows(window: u64, what: u32, w: u64, l: i64) -> i64 {
+extern "win64" fn arrows(window: Word, what: u32, w: Word, l: Long) -> Long {
     let style = window::style(window);
     match what {
         wm::NCCREATE => {
@@ -846,20 +847,20 @@ extern "win64" fn arrows(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let new = if what == 0x467 { i32::from(l as i16) } else { l as i32 };
             let old = with_arrows(window, |a| mem::replace(&mut a.at, new.clamp(a.from.min(a.to), a.from.max(a.to)))).unwrap_or(0);
             write_number(window);
-            return old.into();
+            return old as Long;
         }
         0x468 => {
             let now = read_number(window);
             let at = with_arrows(window, |a| a.at).unwrap_or(0);
-            return i64::from(at as u32 & 0xffff) | i64::from(now.is_none()) << 16;
+            return (at & 0xffff) as Long | Long::from(now.is_none()) << 16;
         }
         0x472 => {
             let now = read_number(window);
             maybe(l as *mut u32, now.is_none().into());
             return with_arrows(window, |a| a.at.into()).unwrap_or(0);
         }
-        0x469 => return set_buddy(window, w) as i64,
-        0x46a => return with_arrows(window, |a| a.buddy as i64).unwrap_or(0),
+        0x469 => return set_buddy(window, w) as Long,
+        0x46a => return with_arrows(window, |a| a.buddy as Long).unwrap_or(0),
         0x46b => {
             if w == 0 {
                 return 0;
@@ -873,7 +874,7 @@ extern "win64" fn arrows(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let steps = with_arrows(window, |a| a.steps.clone()).unwrap_or_default();
             let to = l as *mut (u32, u32);
             steps.iter().take(w as usize).enumerate().for_each(|(n, s)| put(to.wrapping_add(n), *s));
-            return steps.len() as i64;
+            return steps.len() as Long;
         }
         0x46d => {
             if !matches!(w, 10 | 16) {
@@ -881,18 +882,18 @@ extern "win64" fn arrows(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             let old = with_arrows(window, |a| mem::replace(&mut a.base, w as u32)).unwrap_or(0);
             write_number(window);
-            return old.into();
+            return old as Long;
         }
-        0x46e => return with_arrows(window, |a| a.base.into()).unwrap_or(0),
+        0x46e => return with_arrows(window, |a| a.base as Long).unwrap_or(0),
         _ => {}
     }
     window::default_w(window, what, w, l)
 }
-pub extern "win64" fn arrows_create(style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, id: u32, instance: u64, buddy: u64, upper: i32, lower: i32, at: i32) -> u64 {
+pub extern "win64" fn arrows_create(style: u32, x: i32, y: i32, width: i32, height: i32, parent: Word, id: u32, instance: Word, buddy: Word, upper: i32, lower: i32, at: i32) -> Word {
     let window = window::make(New { ex: 0, class: "msctls_updown32", text: &[], style, place: (x, y, width, height), parent, menu: id.into(), instance, with: 0 });
     if window != 0 {
         set_buddy(window, buddy);
-        send(window, 0x46f, lower as u64, upper.into());
+        send(window, 0x46f, lower as Word, upper.into());
         send(window, 0x471, 0, at.into());
     }
     window
@@ -905,13 +906,13 @@ struct Before {
     /// The window's own, which is called last.
     own: Option<Proc>,
     /// Procedure, number, data; the last one is called first.
-    all: Vec<(u64, u64, u64)>,
+    all: Vec<(Word, Word, Word)>,
     /// How many of them are left to call, for each message being answered.
     left: Vec<usize>,
 }
-static BEFORE: Global<BTreeMap<u64, Before>> = Global::new(BTreeMap::new());
+static BEFORE: Global<BTreeMap<Word, Before>> = Global::new(BTreeMap::new());
 
-pub extern "win64" fn put_before(window: u64, call: u64, id: u64, data: u64) -> u32 {
+pub extern "win64" fn put_before(window: Word, call: Word, id: Word, data: Word) -> u32 {
     let Some(now) = window::with(window, |w| w.proc).filter(|_| call != 0) else { return 0 };
     let first = {
         let mut all = BEFORE.get();
@@ -925,16 +926,16 @@ pub extern "win64" fn put_before(window: u64, call: u64, id: u64, data: u64) -> 
         first
     };
     if first {
-        window::with(window, |w| w.proc = Proc { at: before as *const () as u64, wide: true });
+        window::with(window, |w| w.proc = Proc { at: before as *const () as Word, wide: true });
     }
     1
 }
-pub extern "win64" fn get_before(window: u64, call: u64, id: u64, data: *mut u64) -> u32 {
+pub extern "win64" fn get_before(window: Word, call: Word, id: Word, data: *mut Word) -> u32 {
     let found = BEFORE.get().get(&window).and_then(|b| b.all.iter().find(|b| (b.0, b.1) == (call, id))).map(|b| b.2);
     maybe(data, found.unwrap_or(0));
     found.is_some().into()
 }
-pub extern "win64" fn remove_before(window: u64, call: u64, id: u64) -> u32 {
+pub extern "win64" fn remove_before(window: Word, call: Word, id: Word) -> u32 {
     let (done, own) = {
         let mut all = BEFORE.get();
         let Some(b) = all.get_mut(&window) else { return 0 };
@@ -952,12 +953,12 @@ pub extern "win64" fn remove_before(window: u64, call: u64, id: u64) -> u32 {
     done
 }
 /// The window's own is called directly again, unless the program put another.
-fn give_back(window: u64, own: Option<Proc>) {
+fn give_back(window: Word, own: Option<Proc>) {
     if let Some(own) = own {
-        window::with(window, |w| if w.proc.at == before as *const () as u64 { w.proc = own });
+        window::with(window, |w| if w.proc.at == before as *const () as Word { w.proc = own });
     }
 }
-extern "win64" fn before(window: u64, what: u32, w: u64, l: i64) -> i64 {
+extern "win64" fn before(window: Word, what: u32, w: Word, l: Long) -> Long {
     {
         let mut all = BEFORE.get();
         let Some(b) = all.get_mut(&window) else {
@@ -983,7 +984,7 @@ extern "win64" fn before(window: u64, what: u32, w: u64, l: i64) -> i64 {
     answer
 }
 /// DefSubclassProc
-pub extern "win64" fn go_on(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn go_on(window: Word, what: u32, w: Word, l: Long) -> Long {
     let next = {
         let mut all = BEFORE.get();
         let Some(b) = all.get_mut(&window) else { return 0 };
@@ -1000,7 +1001,7 @@ pub extern "win64" fn go_on(window: u64, what: u32, w: u64, l: i64) -> i64 {
     let answer = match next {
         Some(Ok((call, id, data))) => {
             // SAFETY: the program said that this is a function of this kind.
-            let call: extern "win64" fn(u64, u32, u64, i64, u64, u64) -> i64 = unsafe { mem::transmute(call) };
+            let call: extern "win64" fn(Word, u32, Word, Long, Word, Word) -> Long = unsafe { mem::transmute(call) };
             let answer = call(window, what, w, l, id, data);
             // It may ask for the next one again.
             if let Some(left) = BEFORE.get().get_mut(&window).and_then(|b| b.left.last_mut()) {

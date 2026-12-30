@@ -9,6 +9,7 @@ use alloc::{
 };
 use core::cell::{Cell, RefCell};
 
+use crate::Word;
 use crate::files::{self, Data, Info, error::*};
 use crate::global::Global;
 use crate::process::{Child, Ring};
@@ -20,7 +21,7 @@ pub struct Object {
     pub name: Option<String>,
     /// Where finished operations on it are told: a port, and what it is told
     /// this object is.
-    pub port: RefCell<Option<(Rc<Object>, u64)>>,
+    pub port: RefCell<Option<(Rc<Object>, Word)>>,
 }
 
 pub enum Kind {
@@ -94,7 +95,7 @@ impl Watch {
 #[derive(Clone, Copy)]
 pub struct Packet {
     pub bytes: u32,
-    pub key: u64,
+    pub key: Word,
     pub overlapped: *mut Overlapped,
     pub status: u32,
 }
@@ -102,13 +103,13 @@ pub struct Packet {
 /// Windows' OVERLAPPED.
 #[repr(C)]
 pub struct Overlapped {
-    pub status: u64,
-    pub bytes: u64,
-    pub offset: u64,
-    pub event: u64,
+    pub status: Word,
+    pub bytes: Word,
+    pub offset: [u32; 2],
+    pub event: Word,
 }
 /// `Overlapped::status` while it is under way.
-pub const PENDING: u64 = 0x103;
+pub const PENDING: Word = 0x103;
 
 /// One way through a pipe.
 pub struct Way {
@@ -126,7 +127,7 @@ struct Reading {
     most: usize,
     overlapped: *mut Overlapped,
     /// Whom to tell.
-    port: Option<(Rc<Object>, u64)>,
+    port: Option<(Rc<Object>, Word)>,
 }
 
 /// Bytes a pipe holds before whoever writes has to wait.
@@ -168,7 +169,7 @@ impl Way {
     }
 
     /// Read when there is something to.
-    pub fn read_later(&self, to: *mut u8, most: usize, overlapped: *mut Overlapped, port: Option<(Rc<Object>, u64)>) {
+    pub fn read_later(&self, to: *mut u8, most: usize, overlapped: *mut Overlapped, port: Option<(Rc<Object>, Word)>) {
         self.reads.borrow_mut().push_back(Reading { to, most, overlapped, port });
     }
 
@@ -202,11 +203,11 @@ impl Way {
 }
 
 /// An operation is over: its OVERLAPPED says so, and whoever is to be told is.
-pub fn finish(overlapped: *mut Overlapped, bytes: u32, status: u32, port: Option<(Rc<Object>, u64)>) {
+pub fn finish(overlapped: *mut Overlapped, bytes: u32, status: u32, port: Option<(Rc<Object>, Word)>) {
     // SAFETY: the program said that it stays its until this is over.
     let event = unsafe {
-        (*overlapped).status = u64::from(status);
-        (*overlapped).bytes = u64::from(bytes);
+        (*overlapped).status = Word::from(status);
+        (*overlapped).bytes = Word::from(bytes);
         (*overlapped).event
     };
     // The lowest bit set: the port is not to be told.
@@ -235,7 +236,7 @@ pub struct End {
 pub struct Waiting {
     pub name: String,
     /// `ConnectNamedPipe` under way.
-    pub overlapped: Option<(*mut Overlapped, Option<(Rc<Object>, u64)>)>,
+    pub overlapped: Option<(*mut Overlapped, Option<(Rc<Object>, Word)>)>,
 }
 
 impl End {
@@ -318,7 +319,7 @@ impl Object {
         })
     }
 
-    pub fn told_at(&self) -> Option<(Rc<Object>, u64)> {
+    pub fn told_at(&self) -> Option<(Rc<Object>, Word)> {
         self.port.borrow().clone()
     }
 }
@@ -340,11 +341,11 @@ struct Table(Vec<Option<Handle>>);
 static HANDLES: Global<Table> = Global::new(Table(Vec::new()));
 
 /// The running process and thread, as handles that are always there.
-pub const THIS_PROCESS: u64 = u64::MAX;
-pub const THIS_THREAD: u64 = u64::MAX - 1;
-pub const INVALID: u64 = u64::MAX;
+pub const THIS_PROCESS: Word = Word::MAX;
+pub const THIS_THREAD: Word = Word::MAX - 1;
+pub const INVALID: Word = Word::MAX;
 
-pub fn add(object: Rc<Object>, inherit: bool) -> u64 {
+pub fn add(object: Rc<Object>, inherit: bool) -> Word {
     let mut table = HANDLES.get();
     let at = match table.0.iter().position(Option::is_none) {
         Some(at) => at,
@@ -355,15 +356,15 @@ pub fn add(object: Rc<Object>, inherit: bool) -> u64 {
     };
     table.0[at] = Some(Handle { object, inherit });
     // Small multiples of 4, as programs may count on.
-    (at as u64 + 1) * 4
+    (at as Word + 1) * 4
 }
 
-fn place(handle: u64) -> Option<usize> {
+fn place(handle: Word) -> Option<usize> {
     // The upper half is the sign's, or nothing.
     (handle as u32 % 4 == 0).then(|| (handle as u32 as usize / 4).checked_sub(1))?
 }
 
-pub fn get(handle: u64) -> Option<Rc<Object>> {
+pub fn get(handle: Word) -> Option<Rc<Object>> {
     match handle as u32 {
         u32::MAX => return Some(Object::new(Kind::Process(crate::process::this()))),
         0xffff_fffe => return Some(Object::new(Kind::Thread(thread::id()))),
@@ -372,17 +373,17 @@ pub fn get(handle: u64) -> Option<Rc<Object>> {
     HANDLES.get().0.get(place(handle)?)?.as_ref().map(|h| h.object.clone())
 }
 
-pub fn close(handle: u64) -> bool {
+pub fn close(handle: Word) -> bool {
     // Dropped after the table is let go: it may use it.
     let gone = place(handle).and_then(|at| HANDLES.get().0.get_mut(at).and_then(Option::take));
     gone.is_some()
 }
 
-pub fn inherits(handle: u64) -> Option<bool> {
+pub fn inherits(handle: Word) -> Option<bool> {
     HANDLES.get().0.get(place(handle)?)?.as_ref().map(|h| h.inherit)
 }
 
-pub fn set_inherits(handle: u64, inherit: bool) -> bool {
+pub fn set_inherits(handle: Word, inherit: bool) -> bool {
     let mut table = HANDLES.get();
     let found = place(handle).and_then(|at| table.0.get_mut(at)?.as_mut());
     found.map(|h| h.inherit = inherit).is_some()

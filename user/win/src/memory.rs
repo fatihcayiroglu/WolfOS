@@ -4,6 +4,7 @@ use core::alloc::Layout;
 
 use alloc::vec::Vec;
 
+use crate::Word;
 use crate::files::error::*;
 use crate::global::Global;
 use crate::thread::set_error;
@@ -19,7 +20,7 @@ fn layout(bytes: usize) -> Option<Layout> {
 const ZEROED: u32 = 8;
 const IN_PLACE: u32 = 0x10;
 
-pub fn take(bytes: usize, flags: u32) -> u64 {
+pub fn take(bytes: usize, flags: u32) -> Word {
     let Some(layout) = layout(bytes) else { return 0 };
     // SAFETY: the layout is not empty; the head is inside it.
     unsafe {
@@ -27,17 +28,17 @@ pub fn take(bytes: usize, flags: u32) -> u64 {
         if at.is_null() {
             return 0;
         }
-        at.cast::<u64>().write(bytes as u64);
-        at.add(HEAD) as u64
+        at.cast::<Word>().write(bytes as Word);
+        at.add(HEAD) as Word
     }
 }
 
-fn size(at: u64) -> usize {
+fn size(at: Word) -> usize {
     // SAFETY: `at` is one of `take`'s, says the program.
-    unsafe { ((at as usize - HEAD) as *const u64).read() as usize }
+    unsafe { ((at as usize - HEAD) as *const Word).read() as usize }
 }
 
-pub fn give(at: u64) {
+pub fn give(at: Word) {
     if at != 0
         && let Some(layout) = layout(size(at))
     {
@@ -47,47 +48,47 @@ pub fn give(at: u64) {
 }
 
 /// All heaps are one; each only has a number of its own.
-pub const HEAP: u64 = 0x10_0000;
+pub const HEAP: Word = 0x10_0000;
 
-pub extern "win64" fn process_heap() -> u64 {
+pub extern "win64" fn process_heap() -> Word {
     HEAP
 }
-pub extern "win64" fn heap_create(_options: u32, _first: u64, _most: u64) -> u64 {
+pub extern "win64" fn heap_create(_options: u32, _first: Word, _most: Word) -> Word {
     // Blocks of a heap that is destroyed would have to go with it.
     let mut heaps = HEAPS.get();
-    let number = HEAP + 16 * (heaps.len() as u64 + 1);
+    let number = HEAP + 16 * (heaps.len() as Word + 1);
     heaps.push(Vec::new());
     number
 }
 /// The blocks of each heap but the first.
-static HEAPS: Global<Vec<Vec<u64>>> = Global::new(Vec::new());
+static HEAPS: Global<Vec<Vec<Word>>> = Global::new(Vec::new());
 
-fn with_heap(heap: u64, f: impl FnOnce(&mut Vec<u64>)) {
+fn with_heap(heap: Word, f: impl FnOnce(&mut Vec<Word>)) {
     if let Some(n) = heap.checked_sub(HEAP + 16)
         && let Some(blocks) = HEAPS.get().get_mut(n as usize / 16)
     {
         f(blocks);
     }
 }
-pub extern "win64" fn heap_destroy(heap: u64) -> u32 {
+pub extern "win64" fn heap_destroy(heap: Word) -> u32 {
     let mut blocks = Vec::new();
     with_heap(heap, |all| blocks = core::mem::take(all));
     blocks.into_iter().for_each(give);
     1
 }
-pub extern "win64" fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 {
+pub extern "win64" fn heap_alloc(heap: Word, flags: u32, bytes: Word) -> Word {
     let at = take(bytes as usize, flags);
     if at != 0 {
         with_heap(heap, |blocks| blocks.push(at));
     }
     at
 }
-pub extern "win64" fn heap_free(heap: u64, _flags: u32, at: u64) -> u32 {
+pub extern "win64" fn heap_free(heap: Word, _flags: u32, at: Word) -> u32 {
     with_heap(heap, |blocks| blocks.retain(|&b| b != at));
     give(at);
     1
 }
-pub extern "win64" fn heap_realloc(heap: u64, flags: u32, at: u64, bytes: u64) -> u64 {
+pub extern "win64" fn heap_realloc(heap: Word, flags: u32, at: Word, bytes: Word) -> Word {
     if at == 0 {
         return heap_alloc(heap, flags, bytes);
     }
@@ -108,51 +109,51 @@ pub extern "win64" fn heap_realloc(heap: u64, flags: u32, at: u64, bytes: u64) -
     }
     to
 }
-pub extern "win64" fn heap_size(_heap: u64, _flags: u32, at: u64) -> u64 {
-    if at == 0 { u64::MAX } else { size(at) as u64 }
+pub extern "win64" fn heap_size(_heap: Word, _flags: u32, at: Word) -> Word {
+    if at == 0 { Word::MAX } else { size(at) as Word }
 }
-pub extern "win64" fn heap_validate(_heap: u64, _flags: u32, _at: u64) -> u32 {
+pub extern "win64" fn heap_validate(_heap: Word, _flags: u32, _at: Word) -> u32 {
     1
 }
-pub extern "win64" fn heap_set_information(_heap: u64, _class: u32, _from: u64, _bytes: u64) -> u32 {
+pub extern "win64" fn heap_set_information(_heap: Word, _class: u32, _from: Word, _bytes: Word) -> u32 {
     // The kinds of heap a program may ask for are only faster ones.
     1
 }
 
 /// `LocalAlloc` and `GlobalAlloc`: the handle is the address.
-pub extern "win64" fn local_alloc(flags: u32, bytes: u64) -> u64 {
+pub extern "win64" fn local_alloc(flags: u32, bytes: Word) -> Word {
     let at = take(bytes as usize, if flags & 0x40 != 0 { ZEROED } else { 0 });
     if at == 0 {
         set_error(NOT_ENOUGH_MEMORY);
     }
     at
 }
-pub extern "win64" fn local_realloc(at: u64, bytes: u64, flags: u32) -> u64 {
+pub extern "win64" fn local_realloc(at: Word, bytes: Word, flags: u32) -> Word {
     heap_realloc(HEAP, if flags & 0x40 != 0 { ZEROED } else { 0 }, at, bytes)
 }
-pub extern "win64" fn local_free(at: u64) -> u64 {
+pub extern "win64" fn local_free(at: Word) -> Word {
     give(at);
     0
 }
-pub extern "win64" fn local_lock(at: u64) -> u64 {
+pub extern "win64" fn local_lock(at: Word) -> Word {
     at
 }
-pub extern "win64" fn local_unlock(_at: u64) -> u32 {
+pub extern "win64" fn local_unlock(_at: Word) -> u32 {
     set_error(0);
     0
 }
-pub extern "win64" fn local_size(at: u64) -> u64 {
-    if at == 0 { 0 } else { size(at) as u64 }
+pub extern "win64" fn local_size(at: Word) -> Word {
+    if at == 0 { 0 } else { size(at) as Word }
 }
 
 /// Pages a program took: where, how many, and what each may be used for.
 struct Region {
-    at: u64,
+    at: Word,
     pages: Vec<u32>,
 }
 static REGIONS: Global<Vec<Region>> = Global::new(Vec::new());
 
-const PAGE: u64 = 4096;
+const PAGE: Word = 4096;
 const COMMIT: u32 = 0x1000;
 const RESERVE: u32 = 0x2000;
 
@@ -169,13 +170,13 @@ fn right(protect: u32) -> Result<u64, u32> {
     }
 }
 
-fn set_right(at: u64, pages: u64, right: u64) -> Result<(), u32> {
-    wolfos::check(wolfos::call(sys::MEM_PROTECT, at, pages, right)).map(drop).map_err(|_| INVALID_PARAMETER)
+fn set_right(at: Word, pages: Word, right: u64) -> Result<(), u32> {
+    wolfos::check(wolfos::call(sys::MEM_PROTECT, at.into(), pages.into(), right)).map(drop).map_err(|_| INVALID_PARAMETER)
 }
 
 /// `VirtualAlloc`. WolfOS sets nothing aside without giving it: reserving gives
 /// the pages at once, and counts against what a program may have.
-pub extern "win64" fn virtual_alloc(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 {
+pub extern "win64" fn virtual_alloc(at: Word, bytes: Word, kind: u32, protect: u32) -> Word {
     let done = (|| {
         if bytes == 0 || kind & (COMMIT | RESERVE) == 0 {
             return Err(INVALID_PARAMETER);
@@ -186,7 +187,7 @@ pub extern "win64" fn virtual_alloc(at: u64, bytes: u64, kind: u32, protect: u32
         if at != 0 {
             let from = at & !(PAGE - 1);
             let end = at.checked_add(bytes).ok_or(INVALID_PARAMETER)?.next_multiple_of(PAGE);
-            let region = regions.iter_mut().find(|r| from >= r.at && end <= r.at + r.pages.len() as u64 * PAGE).ok_or(487u32)?;
+            let region = regions.iter_mut().find(|r| from >= r.at && end <= r.at + r.pages.len() as Word * PAGE).ok_or(487u32)?;
             if kind & COMMIT != 0 {
                 set_right(from, (end - from) / PAGE, right)?;
                 region.pages[((from - region.at) / PAGE) as usize..((end - region.at) / PAGE) as usize].fill(protect);
@@ -194,7 +195,7 @@ pub extern "win64" fn virtual_alloc(at: u64, bytes: u64, kind: u32, protect: u32
             return Ok(from);
         }
         let pages = bytes.div_ceil(PAGE);
-        let at = wolfos::map(pages, true).map_err(|_| NOT_ENOUGH_MEMORY)? as u64;
+        let at = wolfos::map(pages.into(), true).map_err(|_| NOT_ENOUGH_MEMORY)? as Word;
         if kind & COMMIT != 0 && right != 3 {
             set_right(at, pages, right)?;
         }
@@ -206,9 +207,9 @@ pub extern "win64" fn virtual_alloc(at: u64, bytes: u64, kind: u32, protect: u32
 
 /// `VirtualFree`: all of a region (0x8000), or pages of it that are zero when
 /// they are taken again (0x4000).
-pub extern "win64" fn virtual_free(at: u64, bytes: u64, kind: u32) -> u32 {
+pub extern "win64" fn virtual_free(at: Word, bytes: Word, kind: u32) -> u32 {
     let mut regions = REGIONS.get();
-    let found = regions.iter().position(|r| (r.at..r.at + r.pages.len() as u64 * PAGE).contains(&at));
+    let found = regions.iter().position(|r| (r.at..r.at + r.pages.len() as Word * PAGE).contains(&at));
     crate::io::answer((|| {
         let n = found.ok_or(487u32)?;
         if kind == 0x8000 {
@@ -219,7 +220,7 @@ pub extern "win64" fn virtual_free(at: u64, bytes: u64, kind: u32) -> u32 {
             return wolfos::unmap(region.at as *mut u8, region.pages.len() as u64).map_err(|_| INVALID_PARAMETER);
         }
         let region = &mut regions[n];
-        let whole = region.at + region.pages.len() as u64 * PAGE;
+        let whole = region.at + region.pages.len() as Word * PAGE;
         let from = at & !(PAGE - 1);
         let end = if bytes == 0 { whole } else { (at + bytes).next_multiple_of(PAGE).min(whole) };
         if kind != 0x4000 {
@@ -233,7 +234,7 @@ pub extern "win64" fn virtual_free(at: u64, bytes: u64, kind: u32) -> u32 {
     })())
 }
 
-pub extern "win64" fn virtual_protect(at: u64, bytes: u64, protect: u32, before: *mut u32) -> u32 {
+pub extern "win64" fn virtual_protect(at: Word, bytes: Word, protect: u32, before: *mut u32) -> u32 {
     crate::io::answer((|| {
         let right = right(protect)?;
         let from = at & !(PAGE - 1);
@@ -241,7 +242,7 @@ pub extern "win64" fn virtual_protect(at: u64, bytes: u64, protect: u32, before:
         let was = page(from).map_or(4, |(_, protect, _)| protect);
         set_right(from, (end - from) / PAGE, right)?;
         let mut regions = REGIONS.get();
-        if let Some(r) = regions.iter_mut().find(|r| from >= r.at && end <= r.at + r.pages.len() as u64 * PAGE) {
+        if let Some(r) = regions.iter_mut().find(|r| from >= r.at && end <= r.at + r.pages.len() as Word * PAGE) {
             let (from, end) = ((from - r.at) / PAGE, (end - r.at) / PAGE);
             r.pages[from as usize..end as usize].fill(protect);
         }
@@ -252,36 +253,49 @@ pub extern "win64" fn virtual_protect(at: u64, bytes: u64, protect: u32, before:
 }
 
 /// The region a page is in, its protection and how many after it are alike.
-fn page(at: u64) -> Option<(u64, u32, u64)> {
-    if let Some(region) = REGIONS.get().iter().find(|r| (r.at..r.at + r.pages.len() as u64 * PAGE).contains(&at)) {
+fn page(at: Word) -> Option<(Word, u32, Word)> {
+    if let Some(region) = REGIONS.get().iter().find(|r| (r.at..r.at + r.pages.len() as Word * PAGE).contains(&at)) {
         let n = ((at - region.at) / PAGE) as usize;
         let alike = region.pages[n..].iter().take_while(|&&p| p == region.pages[n]).count();
-        return Some((region.at, region.pages[n], alike as u64));
+        return Some((region.at, region.pages[n], alike as Word));
     }
     crate::load::page_at(at)
 }
 
-/// `VirtualQuery`: MEMORY_BASIC_INFORMATION.
-pub extern "win64" fn virtual_query(at: u64, to: *mut [u64; 6], room: u64) -> u64 {
+/// MEMORY_BASIC_INFORMATION
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct About {
+    from: Word,
+    base: Word,
+    was: Word,
+    bytes: Word,
+    state: u32,
+    protect: u32,
+    kind: Word,
+}
+/// `VirtualQuery`
+pub extern "win64" fn virtual_query(at: Word, to: *mut About, room: Word) -> Word {
+    const SIZE: Word = size_of::<About>() as Word;
     let from = at & !(PAGE - 1);
-    if room < 48 {
+    if room < SIZE {
         set_error(24);
         return 0;
     }
     let (base, protect, pages, state, kind) = match page(from) {
-        Some((base, 0, pages)) => (base, 0, pages, u64::from(RESERVE), 0x2_0000u64),
-        Some((base, protect, pages)) => (base, protect, pages, u64::from(COMMIT), 0x2_0000),
+        Some((base, 0, pages)) => (base, 0, pages, RESERVE, 0x2_0000),
+        Some((base, protect, pages)) => (base, protect, pages, COMMIT, 0x2_0000),
         None => match crate::thread::stack_at(from) {
-            Some((base, pages)) => (base, 4, pages, u64::from(COMMIT), 0x2_0000),
+            Some((base, pages)) => (base, 4, pages, COMMIT, 0x2_0000),
             None => (0, 1, 1, 0x1_0000, 0),
         },
     };
     // SAFETY: the program's.
-    unsafe { to.write([from, base, protect.into(), pages * PAGE, state | u64::from(protect) << 32, kind]) };
-    48
+    unsafe { to.write(About { from, base, was: protect.into(), bytes: pages * PAGE, state, protect, kind }) };
+    SIZE
 }
 
-pub extern "win64" fn flush_code(_process: u64, _at: u64, _bytes: u64) -> u32 {
+pub extern "win64" fn flush_code(_process: Word, _at: Word, _bytes: Word) -> u32 {
     // Pages are never written and run at once; going from one to the other
     // passes through the kernel, which is enough on this processor.
     1
@@ -290,7 +304,7 @@ pub extern "win64" fn flush_code(_process: u64, _at: u64, _bytes: u64) -> u32 {
 /// `GlobalMemoryStatusEx`: what a program may have here.
 pub extern "win64" fn status(to: *mut u64) -> u32 {
     const ALL: u64 = 32 << 20;
-    let used: u64 = REGIONS.get().iter().map(|r| r.pages.len() as u64 * PAGE).sum();
+    let used = REGIONS.get().iter().map(|r| r.pages.len() as u64 * u64::from(PAGE)).sum();
     let free = ALL.saturating_sub(used);
     let load = (used * 100 / ALL).min(100);
     // SAFETY: the program's: 64 bytes, of which it filled in the first word.
@@ -306,25 +320,24 @@ pub extern "win64" fn status(to: *mut u64) -> u32 {
 // Another process' memory is its own; a program may only ask for its own.
 
 /// How many bytes from `at` are there, up to `count`.
-fn there(at: u64, count: u64, to_write: bool) -> u64 {
+fn there(at: Word, count: Word, to_write: bool) -> Word {
     let mut done = 0;
     while done < count {
-        let mut about = [0u64; 6];
-        if virtual_query(at.wrapping_add(done), &raw mut about, 48) == 0 || about[4] as u32 != COMMIT {
+        let mut about = About::default();
+        if virtual_query(at.wrapping_add(done), &raw mut about, size_of::<About>() as Word) == 0 || about.state != COMMIT {
             break;
         }
         // Not PAGE_NOACCESS and PAGE_GUARD; to write READWRITE and its like
-        let protect = (about[4] >> 32) as u32;
-        if protect & 0x101 != 0 || to_write && protect & 0xcc == 0 {
+        if about.protect & 0x101 != 0 || to_write && about.protect & 0xcc == 0 {
             break;
         }
-        done = (about[0] + about[3]).saturating_sub(at);
+        done = (about.from + about.bytes).saturating_sub(at);
     }
     done.min(count)
 }
-fn copied(process: u64, from: u64, to: u64, count: u64, asked: u64, to_write: bool, done: *mut u64) -> u32 {
+fn copied(process: Word, from: Word, to: Word, count: Word, asked: Word, to_write: bool, done: *mut Word) -> u32 {
     crate::raw::maybe(done, 0);
-    if process != u64::MAX {
+    if process != Word::MAX {
         set_error(crate::files::error::ACCESS_DENIED);
         return 0;
     }
@@ -338,9 +351,9 @@ fn copied(process: u64, from: u64, to: u64, count: u64, asked: u64, to_write: bo
     crate::raw::maybe(done, count);
     1
 }
-pub extern "win64" fn read_process(process: u64, from: u64, to: u64, count: u64, done: *mut u64) -> u32 {
+pub extern "win64" fn read_process(process: Word, from: Word, to: Word, count: Word, done: *mut Word) -> u32 {
     copied(process, from, to, count, from, false, done)
 }
-pub extern "win64" fn write_process(process: u64, to: u64, from: u64, count: u64, done: *mut u64) -> u32 {
+pub extern "win64" fn write_process(process: Word, to: Word, from: Word, count: Word, done: *mut Word) -> u32 {
     copied(process, from, to, count, to, true, done)
 }

@@ -5,15 +5,23 @@ use alloc::{format, string::String, vec::Vec};
 
 /// Where the arguments come from.
 pub trait Arguments {
-    /// The next word; a floating point number is its bits.
+    /// The next word.
     fn next(&mut self) -> u64;
+    /// The next eight bytes, which are two words where a word has four. A
+    /// floating point number is its bits.
+    fn long(&mut self) -> u64 {
+        self.next()
+    }
     /// The next floating point number; `long` if it is a `long double`.
     fn real(&mut self, _long: bool) -> f64 {
-        f64::from_bits(self.next())
+        f64::from_bits(self.long())
     }
     /// The text at an address, up to its zero or `most` characters: as UTF-8.
     fn text(&mut self, at: u64, wide: bool, most: Option<usize>) -> Vec<u8>;
 }
+
+/// The bytes of an address, in the programs this is made for.
+const WORD: usize = size_of::<usize>();
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Style {
@@ -175,14 +183,14 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
             let (skip, size, is) = match rest {
                 [b'I', b'6', b'4', ..] => (3, 8, None),
                 [b'I', b'3', b'2', ..] => (3, 4, None),
-                [b'I', b'd' | b'i' | b'u' | b'x' | b'X' | b'o', ..] => (1, 8, None),
+                [b'I', b'd' | b'i' | b'u' | b'x' | b'X' | b'o', ..] => (1, WORD, None),
                 [b'h', b'h', ..] => (2, 1, Some(false)),
                 [b'h', ..] => (1, 2, Some(false)),
                 [b'l', b'l', ..] => (2, 8, Some(true)),
                 [b'l', ..] => (1, if style.unix { 8 } else { 4 }, Some(true)),
                 [b'w', ..] => (1, 4, Some(true)),
-                [b'z' | b't' | b'j', ..] => (1, 8, None),
-                [b'L', ..] => (1, 8, None),
+                [b'z' | b't', ..] => (1, WORD, None),
+                [b'j' | b'L', ..] => (1, 8, None),
                 _ => break,
             };
             (bytes, wide, long) = (size, is.or(wide), rest[0] == b'L');
@@ -193,7 +201,7 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
         match kind {
             b'%' => out.push(b'%'),
             b'd' | b'i' => {
-                let value = arguments.next() as i64;
+                let value = if bytes == 8 { arguments.long() } else { arguments.next() } as i64;
                 let value = match bytes {
                     1 => i64::from(value as i8),
                     2 => i64::from(value as i16),
@@ -204,8 +212,7 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
                 whole(&mut out, flags, width, precision, sign, integer(value.unsigned_abs(), 10, false));
             }
             b'u' | b'x' | b'X' | b'o' => {
-                let value = arguments.next();
-                let value = if bytes == 8 { value } else { value & ((1 << (bytes * 8)) - 1) };
+                let value = if bytes == 8 { arguments.long() } else { arguments.next() & ((1 << (bytes * 8)) - 1) };
                 let (base, large) = match kind {
                     b'u' => (10, false),
                     b'o' => (8, false),
@@ -220,7 +227,7 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
                 whole(&mut out, flags, width, precision, sign, integer(value, base, large));
             }
             b'p' if style.unix => number(&mut out, flags, width, "", &format!("{:#x}", arguments.next()), false),
-            b'p' => number(&mut out, flags, width, "", &format!("{:016X}", arguments.next()), false),
+            b'p' => number(&mut out, flags, width, "", &format!("{:01$X}", arguments.next(), 2 * WORD), false),
             b'c' | b'C' => {
                 let value = arguments.next();
                 let wide = wide.unwrap_or(style.wide != (kind == b'C'));
