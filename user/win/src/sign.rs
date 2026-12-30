@@ -4,6 +4,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec, vec::Vec};
 use core::mem;
 
+use crate::{Long, WORD, Word};
 use crate::files::error::INVALID_PARAMETER;
 use crate::gdi;
 use crate::global::Global;
@@ -21,29 +22,29 @@ const NOT_FOUND: u32 = 1814;
 // Resources.
 
 /// Those a program was told of: where they are, and their sizes.
-static FOUND: Global<BTreeMap<u64, u32>> = Global::new(BTreeMap::new());
+static FOUND: Global<BTreeMap<Word, u32>> = Global::new(BTreeMap::new());
 
-fn find(module: u64, kind: &Name, name: &Name, language: u16) -> Option<&'static [u8]> {
+fn find(module: Word, kind: &Name, name: &Name, language: u16) -> Option<&'static [u8]> {
     let module = if module == 0 { load::program() } else { module & !3 };
     let (image, tree) = load::resources(module)?;
     let (at, size) = resource::find(tree, kind, name, language)?;
     image.get(at..at.checked_add(size)?)
 }
-pub fn resource(module: u64, kind: &Name, name: &Name) -> Option<&'static [u8]> {
+pub fn resource(module: Word, kind: &Name, name: &Name) -> Option<&'static [u8]> {
     find(module, kind, name, 0x409)
 }
 /// A name that may be a number, or a text with one: `#12`.
-pub fn name(at: u64, wide: bool) -> Name {
+pub fn name(at: Word, wide: bool) -> Name {
     if at >> 16 == 0 {
         return Name::Number(at as u16);
     }
     let name = if wide { text::wide(at as *const u16) } else { text::narrow(at as *const u8) };
     name.strip_prefix('#').and_then(|n| n.parse().ok()).map_or(Name::Text(name), Name::Number)
 }
-fn find_as(module: u64, name: &Name, kind: &Name, language: u16) -> u64 {
+fn find_as(module: Word, name: &Name, kind: &Name, language: u16) -> Word {
     match find(module, kind, name, language) {
         Some(found) => {
-            let at = found.as_ptr() as u64;
+            let at = found.as_ptr() as Word;
             FOUND.get().insert(at, found.len() as u32);
             at
         }
@@ -53,36 +54,36 @@ fn find_as(module: u64, name: &Name, kind: &Name, language: u16) -> u64 {
         }
     }
 }
-pub extern "win64" fn find_a(module: u64, wanted: u64, kind: u64) -> u64 {
+pub extern "win64" fn find_a(module: Word, wanted: Word, kind: Word) -> Word {
     find_as(module, &name(wanted, false), &name(kind, false), 0x409)
 }
-pub extern "win64" fn find_w(module: u64, wanted: u64, kind: u64) -> u64 {
+pub extern "win64" fn find_w(module: Word, wanted: Word, kind: Word) -> Word {
     find_as(module, &name(wanted, true), &name(kind, true), 0x409)
 }
-pub extern "win64" fn find_ex_a(module: u64, kind: u64, wanted: u64, language: u16) -> u64 {
+pub extern "win64" fn find_ex_a(module: Word, kind: Word, wanted: Word, language: u16) -> Word {
     find_as(module, &name(wanted, false), &name(kind, false), language)
 }
-pub extern "win64" fn find_ex_w(module: u64, kind: u64, wanted: u64, language: u16) -> u64 {
+pub extern "win64" fn find_ex_w(module: Word, kind: Word, wanted: Word, language: u16) -> Word {
     find_as(module, &name(wanted, true), &name(kind, true), language)
 }
 /// It is there already, mapped with the module.
-pub extern "win64" fn load(_module: u64, found: u64) -> u64 {
+pub extern "win64" fn load(_module: Word, found: Word) -> Word {
     if FOUND.get().contains_key(&found) {
         return found;
     }
     set_error(NOT_FOUND);
     0
 }
-pub extern "win64" fn lock(loaded: u64) -> u64 {
+pub extern "win64" fn lock(loaded: Word) -> Word {
     loaded
 }
-pub extern "win64" fn free(_loaded: u64) -> u32 {
+pub extern "win64" fn free(_loaded: Word) -> u32 {
     0
 }
-pub extern "win64" fn size(_module: u64, found: u64) -> u32 {
+pub extern "win64" fn size(_module: Word, found: Word) -> u32 {
     FOUND.get().get(&found).copied().unwrap_or(0)
 }
-fn enum_names(module: u64, kind: u64, call: u64, with: i64, wide: bool) -> u32 {
+fn enum_names(module: Word, kind: Word, call: Word, with: Long, wide: bool) -> u32 {
     let handle = if module == 0 { load::program() } else { module };
     let names = load::resources(handle).map(|(_, tree)| resource::names(tree, &name(kind, wide))).unwrap_or_default();
     if names.is_empty() {
@@ -90,16 +91,16 @@ fn enum_names(module: u64, kind: u64, call: u64, with: i64, wide: bool) -> u32 {
         return 0;
     }
     // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(u64, u64, u64, i64) -> u32 = unsafe { mem::transmute(call) };
+    let call: extern "win64" fn(Word, Word, Word, Long) -> u32 = unsafe { mem::transmute(call) };
     for name in names {
         let answer = match name {
             Name::Text(text) if wide => {
                 let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
-                call(module, kind, units.as_ptr() as u64, with)
+                call(module, kind, units.as_ptr() as Word, with)
             }
             Name::Text(text) => {
                 let units: Vec<u8> = text.bytes().chain([0]).collect();
-                call(module, kind, units.as_ptr() as u64, with)
+                call(module, kind, units.as_ptr() as Word, with)
             }
             Name::Number(n) => call(module, kind, n.into(), with),
             Name::None => 1,
@@ -110,18 +111,18 @@ fn enum_names(module: u64, kind: u64, call: u64, with: i64, wide: bool) -> u32 {
     }
     1
 }
-pub extern "win64" fn enum_names_a(module: u64, kind: u64, call: u64, with: i64) -> u32 {
+pub extern "win64" fn enum_names_a(module: Word, kind: Word, call: Word, with: Long) -> u32 {
     enum_names(module, kind, call, with, false)
 }
-pub extern "win64" fn enum_names_w(module: u64, kind: u64, call: u64, with: i64) -> u32 {
+pub extern "win64" fn enum_names_w(module: Word, kind: Word, call: Word, with: Long) -> u32 {
     enum_names(module, kind, call, with, true)
 }
 
-pub fn string(module: u64, number: u32) -> Option<Vec<u16>> {
+pub fn string(module: Word, number: u32) -> Option<Vec<u16>> {
     let block = resource(module, &Name::Number(resource::STRING), &Name::Number((number as u16 >> 4) + 1))?;
     resource::string(block, number as u16).filter(|s| !s.is_empty())
 }
-pub extern "win64" fn string_w(module: u64, number: u32, to: *mut u16, room: i32) -> i32 {
+pub extern "win64" fn string_w(module: Word, number: u32, to: *mut u16, room: i32) -> i32 {
     // Without room the text itself is wanted, where it is.
     if room == 0 {
         let Some(block) = resource(module, &Name::Number(resource::STRING), &Name::Number((number as u16 >> 4) + 1)) else { return 0 };
@@ -129,7 +130,7 @@ pub extern "win64" fn string_w(module: u64, number: u32, to: *mut u16, room: i32
         for _ in 0..number % 16 {
             at = at.wrapping_add(1 + usize::from(get(at)));
         }
-        put(to.cast::<u64>(), at.wrapping_add(1) as u64);
+        put(to.cast::<Word>(), at.wrapping_add(1) as Word);
         return get(at).into();
     }
     match string(module, number) {
@@ -141,7 +142,7 @@ pub extern "win64" fn string_w(module: u64, number: u32, to: *mut u16, room: i32
         }
     }
 }
-pub extern "win64" fn string_a(module: u64, number: u32, to: *mut u8, room: i32) -> i32 {
+pub extern "win64" fn string_a(module: Word, number: u32, to: *mut u8, room: i32) -> i32 {
     match string(module, number) {
         Some(text) => give_text(alloc::string::String::from_utf16_lossy(&text).as_bytes(), to, room.max(0) as usize) as i32,
         None => {
@@ -161,30 +162,30 @@ pub struct Sign {
     hot: (i32, i32),
     icon: bool,
     /// The system's or a resource's: it stays when the program destroys it.
-    shared: Option<(u64, Name, i32, bool)>,
+    shared: Option<(Word, Name, i32, bool)>,
 }
 struct Signs {
-    all: BTreeMap<u64, Sign>,
-    next: u64,
-    cursor: u64,
+    all: BTreeMap<Word, Sign>,
+    next: Word,
+    cursor: Word,
     shown: i32,
 }
 static SIGNS: Global<Signs> = Global::new(Signs { all: BTreeMap::new(), next: 0x5_0000, cursor: 0, shown: 0 });
 /// The system's cursors have the numbers they are asked for by, from here on.
-const SYSTEM: u64 = 0x4_0000;
-pub const ARROW: u64 = SYSTEM + 32512;
-pub const BEAM: u64 = SYSTEM + 32513;
+const SYSTEM: Word = 0x4_0000;
+pub const ARROW: Word = SYSTEM + 32512;
+pub const BEAM: Word = SYSTEM + 32513;
 /// Its icons are after them.
-const ICONS: u64 = 0x1000;
+const ICONS: Word = 0x1000;
 
-fn add(sign: Sign) -> u64 {
+fn add(sign: Sign) -> Word {
     let mut signs = SIGNS.get();
     signs.next += 0x10;
     let handle = signs.next;
     signs.all.insert(handle, sign);
     handle
 }
-fn sign(handle: u64) -> Option<Sign> {
+fn sign(handle: Word) -> Option<Sign> {
     if let Some(sign) = SIGNS.get().all.get(&handle) {
         return Some(sign.clone());
     }
@@ -193,11 +194,11 @@ fn sign(handle: u64) -> Option<Sign> {
     SIGNS.get().all.insert(handle, made.clone());
     Some(made)
 }
-pub fn sign_size(handle: u64) -> (i32, i32) {
+pub fn sign_size(handle: Word) -> (i32, i32) {
     sign(handle).map_or((32, 32), |s| (s.picture.width, s.picture.height))
 }
 /// The system's icons: a filled shape with a mark in it.
-fn standard(number: u64) -> Option<Sign> {
+fn standard(number: Word) -> Option<Sign> {
     const SIDE: i32 = 32;
     let (colour, mark, triangle): (u32, &[(f32, f32, f32, f32)], bool) = match number {
         // Application, and the shield: a window.
@@ -240,7 +241,7 @@ fn standard(number: u64) -> Option<Sign> {
 }
 /// The desktop draws the pointer itself; these are for programs that draw or
 /// look into theirs.
-fn pointer(number: u64) -> Option<Sign> {
+fn pointer(number: Word) -> Option<Sign> {
     if !matches!(number, 32512..=32516 | 32631 | 32642..=32651) {
         return None;
     }
@@ -271,7 +272,7 @@ fn pointer(number: u64) -> Option<Sign> {
     let hot = if matches!(number, 32512 | 32649..=32651) { (0, 0) } else { (16, 16) };
     Some(Sign { picture: Rc::new(Picture { width: 32, height: 32, pixels }), inverts: Rc::default(), hot, icon: false, shared: Some((0, Name::Number(number as u16), 32, false)) })
 }
-pub fn standard_icon(number: u64) -> u64 {
+pub fn standard_icon(number: Word) -> Word {
     SYSTEM + ICONS + number
 }
 
@@ -332,11 +333,11 @@ fn sized(sign: Sign, width: i32, height: i32) -> Sign {
     Sign { picture: Rc::new(Picture { width, height, pixels }), inverts: Rc::new(inverts), hot, ..sign }
 }
 /// Out of a module; the same one again when it is asked for again.
-fn load_sign(module: u64, name: &Name, size: (i32, i32), icon: bool, shared: bool) -> u64 {
+fn load_sign(module: Word, name: &Name, size: (i32, i32), icon: bool, shared: bool) -> Word {
     if module == 0 {
         let Name::Number(number) = name else { return 0 };
         // OIC_* and OCR_* are asked for by these numbers too.
-        let handle = if icon { standard_icon((*number).into()) } else { SYSTEM + u64::from(*number) };
+        let handle = if icon { standard_icon((*number).into()) } else { SYSTEM + Word::from(*number) };
         return if sign(handle).is_some() { handle } else {
             set_error(NOT_FOUND);
             0
@@ -360,17 +361,17 @@ fn load_sign(module: u64, name: &Name, size: (i32, i32), icon: bool, shared: boo
     }
 }
 /// The icons a module has, by their names.
-pub fn icons(module: u64) -> Vec<Name> {
+pub fn icons(module: Word) -> Vec<Name> {
     crate::load::resources(module).map_or(Vec::new(), |(tree, _)| resource::names(tree, &Name::Number(resource::GROUP_ICON)))
 }
-pub fn own_icon(module: u64, name: &Name, side: i32) -> u64 {
+pub fn own_icon(module: Word, name: &Name, side: i32) -> Word {
     load_sign(module, name, (side, side), true, false)
 }
-pub fn picture(handle: u64) -> Option<Rc<Picture>> {
+pub fn picture(handle: Word) -> Option<Rc<Picture>> {
     sign(handle).map(|s| s.picture)
 }
 /// The highest byte of each pixel says how much of it is seen.
-pub fn from_picture(picture: Picture) -> u64 {
+pub fn from_picture(picture: Picture) -> Word {
     let hot = (picture.width / 2, picture.height / 2);
     add(Sign { picture: Rc::new(picture), inverts: Rc::default(), hot, icon: true, shared: None })
 }
@@ -378,25 +379,25 @@ pub fn picture_sized(picture: &Rc<Picture>, width: i32, height: i32) -> Picture 
     let whole = Sign { picture: picture.clone(), inverts: Rc::default(), hot: (0, 0), icon: true, shared: None };
     (*sized(whole, width, height).picture).clone()
 }
-pub fn load_icon(module: u64, name: &Name) -> u64 {
+pub fn load_icon(module: Word, name: &Name) -> Word {
     load_sign(module, name, (32, 32), true, true)
 }
-pub extern "win64" fn icon_a(module: u64, wanted: u64) -> u64 {
+pub extern "win64" fn icon_a(module: Word, wanted: Word) -> Word {
     load_icon(module, &name(wanted, false))
 }
-pub extern "win64" fn icon_w(module: u64, wanted: u64) -> u64 {
+pub extern "win64" fn icon_w(module: Word, wanted: Word) -> Word {
     load_icon(module, &name(wanted, true))
 }
-pub extern "win64" fn cursor_a(module: u64, wanted: u64) -> u64 {
+pub extern "win64" fn cursor_a(module: Word, wanted: Word) -> Word {
     load_sign(module, &name(wanted, false), (32, 32), false, true)
 }
-pub extern "win64" fn cursor_w(module: u64, wanted: u64) -> u64 {
+pub extern "win64" fn cursor_w(module: Word, wanted: Word) -> Word {
     load_sign(module, &name(wanted, true), (32, 32), false, true)
 }
 
 // Bitmaps, and LoadImage for all of them.
 
-pub fn load_bitmap(module: u64, name: &Name) -> u64 {
+pub fn load_bitmap(module: Word, name: &Name) -> Word {
     let made = resource(module, &Name::Number(resource::BITMAP), name).and_then(|from| new_bitmap(from, 0, (0, 0), false));
     made.unwrap_or_else(|| {
         set_error(NOT_FOUND);
@@ -404,7 +405,7 @@ pub fn load_bitmap(module: u64, name: &Name) -> u64 {
     })
 }
 /// From a header with its pixels after it.
-fn new_bitmap(from: &[u8], pixels: usize, size: (i32, i32), section: bool) -> Option<u64> {
+fn new_bitmap(from: &[u8], pixels: usize, size: (i32, i32), section: bool) -> Option<Word> {
     let layout = Layout::read(from, None)?;
     let at = if pixels != 0 { pixels } else { layout.pixels };
     if section && !layout.packed && (size.0 <= 0 || size.1 <= 0 || size == (layout.width, layout.height)) {
@@ -421,14 +422,14 @@ fn new_bitmap(from: &[u8], pixels: usize, size: (i32, i32), section: bool) -> Op
     } else { picture };
     if section { gdi::section_from(&picture) } else { Some(gdi::new_bitmap(picture, false)) }
 }
-pub extern "win64" fn bitmap_a(module: u64, wanted: u64) -> u64 {
+pub extern "win64" fn bitmap_a(module: Word, wanted: Word) -> Word {
     load_bitmap(module, &name(wanted, false))
 }
-pub extern "win64" fn bitmap_w(module: u64, wanted: u64) -> u64 {
+pub extern "win64" fn bitmap_w(module: Word, wanted: Word) -> Word {
     load_bitmap(module, &name(wanted, true))
 }
 /// LR_*: from a file 0x10, the usual size 0x40, shared 0x8000.
-fn image(module: u64, wanted: u64, wide: bool, kind: u32, width: i32, height: i32, flags: u32) -> u64 {
+fn image(module: Word, wanted: Word, wide: bool, kind: u32, width: i32, height: i32, flags: u32) -> Word {
     if kind > 2 {
         set_error(INVALID_PARAMETER);
         return 0;
@@ -480,14 +481,14 @@ fn icon_file(file: &[u8], size: (i32, i32), icon: bool) -> Option<Sign> {
     let hot = if icon { sign.hot } else { (half(best + 4)?.into(), half(best + 6)?.into()) };
     Some(Sign { hot, icon, ..sign })
 }
-pub extern "win64" fn image_a(module: u64, wanted: u64, kind: u32, width: i32, height: i32, flags: u32) -> u64 {
+pub extern "win64" fn image_a(module: Word, wanted: Word, kind: u32, width: i32, height: i32, flags: u32) -> Word {
     image(module, wanted, false, kind, width, height, flags)
 }
-pub extern "win64" fn image_w(module: u64, wanted: u64, kind: u32, width: i32, height: i32, flags: u32) -> u64 {
+pub extern "win64" fn image_w(module: Word, wanted: Word, kind: u32, width: i32, height: i32, flags: u32) -> Word {
     image(module, wanted, true, kind, width, height, flags)
 }
 /// LR_COPYDELETEORG 8
-pub extern "win64" fn copy_image(from: u64, kind: u32, width: i32, height: i32, flags: u32) -> u64 {
+pub extern "win64" fn copy_image(from: Word, kind: u32, width: i32, height: i32, flags: u32) -> Word {
     let made = if kind == 0 {
         let new = |picture: Picture, mono| if flags & 0x2000 != 0 { gdi::section_from(&picture).unwrap_or(0) } else { gdi::new_bitmap(picture, mono) };
         gdi::bitmap_copy(from).map(|(picture, mono)| {
@@ -513,11 +514,11 @@ pub extern "win64" fn copy_image(from: u64, kind: u32, width: i32, height: i32, 
     }
     made
 }
-pub extern "win64" fn copy_icon(from: u64) -> u64 {
+pub extern "win64" fn copy_icon(from: Word) -> Word {
     copy_image(from, 1, 0, 0, 0)
 }
 /// CreateIconFromResource(Ex)
-pub extern "win64" fn from_resource_ex(from: *const u8, size: u32, icon: u32, _version: u32, width: i32, height: i32, _flags: u32) -> u64 {
+pub extern "win64" fn from_resource_ex(from: *const u8, size: u32, icon: u32, _version: u32, width: i32, height: i32, _flags: u32) -> Word {
     match read_sign(bytes(from, size as usize), icon != 0) {
         Some(sign) => add(sized(sign, width, height)),
         None => {
@@ -526,7 +527,7 @@ pub extern "win64" fn from_resource_ex(from: *const u8, size: u32, icon: u32, _v
         }
     }
 }
-pub extern "win64" fn from_resource(from: *const u8, size: u32, icon: u32, version: u32) -> u64 {
+pub extern "win64" fn from_resource(from: *const u8, size: u32, icon: u32, version: u32) -> Word {
     from_resource_ex(from, size, icon, version, 0, 0, 0)
 }
 pub extern "win64" fn best_in_group(group: *const u8, icon: u32, width: i32, _height: i32, _flags: u32) -> i32 {
@@ -540,10 +541,10 @@ pub struct IconInfo {
     icon: u32,
     x: u32,
     y: u32,
-    mask: u64,
-    colours: u64,
+    mask: Word,
+    colours: Word,
 }
-pub extern "win64" fn icon_indirect(from: *const IconInfo) -> u64 {
+pub extern "win64" fn icon_indirect(from: *const IconInfo) -> Word {
     let info = get(from);
     let Some((mask, _)) = gdi::bitmap_copy(info.mask) else {
         set_error(INVALID_PARAMETER);
@@ -572,7 +573,7 @@ pub extern "win64" fn icon_indirect(from: *const IconInfo) -> u64 {
     let hot = if info.icon != 0 { (picture.width / 2, picture.height / 2) } else { (info.x as i32, info.y as i32) };
     add(Sign { picture: Rc::new(picture), inverts: Rc::new(inverts), hot, icon: info.icon != 0, shared: None })
 }
-pub extern "win64" fn icon_info(handle: u64, to: *mut IconInfo) -> u32 {
+pub extern "win64" fn icon_info(handle: Word, to: *mut IconInfo) -> u32 {
     let Some(s) = sign(handle) else {
         set_error(1402);
         return 0;
@@ -583,7 +584,7 @@ pub extern "win64" fn icon_info(handle: u64, to: *mut IconInfo) -> u32 {
     put(to, IconInfo { icon: s.icon.into(), x: s.hot.0 as u32, y: s.hot.1 as u32, mask, colours });
     1
 }
-pub extern "win64" fn destroy(handle: u64) -> u32 {
+pub extern "win64" fn destroy(handle: Word) -> u32 {
     let mut signs = SIGNS.get();
     if signs.all.get(&handle).is_some_and(|s| s.shared.is_none()) {
         signs.all.remove(&handle);
@@ -591,7 +592,7 @@ pub extern "win64" fn destroy(handle: u64) -> u32 {
     1
 }
 /// DI_*: the mask 1, the picture 2, the usual size 8.
-pub extern "win64" fn draw_ex(dc: u64, x: i32, y: i32, handle: u64, width: i32, height: i32, _step: u32, brush: u64, flags: u32) -> u32 {
+pub extern "win64" fn draw_ex(dc: Word, x: i32, y: i32, handle: Word, width: i32, height: i32, _step: u32, brush: Word, flags: u32) -> u32 {
     let Some(s) = sign(handle) else {
         set_error(1402);
         return 0;
@@ -603,17 +604,17 @@ pub extern "win64" fn draw_ex(dc: u64, x: i32, y: i32, handle: u64, width: i32, 
     }
     gdi::draw_sign(dc, place, &s.picture, &s.inverts).into()
 }
-pub extern "win64" fn draw(dc: u64, x: i32, y: i32, handle: u64) -> u32 {
+pub extern "win64" fn draw(dc: Word, x: i32, y: i32, handle: Word) -> u32 {
     draw_ex(dc, x, y, handle, 32, 32, 0, 0, 3)
 }
 
 // The pointer. WolfOS draws its own over every window; which one the program
 // chose is kept, as it may ask.
 
-pub extern "win64" fn set_cursor(cursor: u64) -> u64 {
+pub extern "win64" fn set_cursor(cursor: Word) -> Word {
     mem::replace(&mut SIGNS.get().cursor, cursor)
 }
-pub extern "win64" fn get_cursor() -> u64 {
+pub extern "win64" fn get_cursor() -> Word {
     SIGNS.get().cursor
 }
 pub extern "win64" fn show_cursor(on: u32) -> i32 {
@@ -629,10 +630,10 @@ pub extern "win64" fn cursor_info(to: *mut u8) -> u32 {
     };
     put(to.wrapping_add(4).cast(), u32::from(shown));
     put(to.wrapping_add(8).cast(), cursor);
-    crate::message::cursor_pos(to.wrapping_add(16).cast())
+    crate::message::cursor_pos(to.wrapping_add(8 + WORD).cast())
 }
 
-pub extern "win64" fn new_cursor(_instance: u64, x: i32, y: i32, width: i32, height: i32, mask: *const u8, colours: *const u8) -> u64 {
+pub extern "win64" fn new_cursor(_instance: Word, x: i32, y: i32, width: i32, height: i32, mask: *const u8, colours: *const u8) -> Word {
     if width <= 0 || height <= 0 || width > 256 || height > 256 {
         set_error(INVALID_PARAMETER);
         return 0;

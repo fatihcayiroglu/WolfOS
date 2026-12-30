@@ -17,6 +17,8 @@ use alloc::string::String;
 use wolfos::Args;
 
 mod ask;
+#[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
+mod catch;
 mod common;
 mod control;
 mod crt;
@@ -25,6 +27,7 @@ mod devices;
 mod dialog;
 mod dx;
 mod edit;
+#[cfg_attr(target_pointer_width = "32", path = "short/fault.rs")]
 mod fault;
 mod files;
 mod font;
@@ -34,6 +37,8 @@ mod io;
 mod kernel;
 mod library;
 mod load;
+#[cfg_attr(target_pointer_width = "32", path = "short/machine.rs")]
+mod machine;
 mod math;
 mod memory;
 mod menu;
@@ -63,6 +68,38 @@ mod time;
 mod user;
 mod version;
 mod window;
+#[cfg(target_pointer_width = "32")]
+#[path = "short/x86.rs"]
+mod x86;
+
+/// What Windows calls a word that holds an address: handles, messages' two
+/// parameters and what a window answers.
+#[cfg(target_pointer_width = "64")]
+pub type Word = u64;
+/// The same with a sign.
+#[cfg(target_pointer_width = "64")]
+pub type Long = i64;
+#[cfg(target_pointer_width = "32")]
+pub type Word = u32;
+#[cfg(target_pointer_width = "32")]
+pub type Long = i32;
+/// How many bytes one takes.
+pub const WORD: usize = size_of::<Word>();
+/// How far something is in a structure of Windows' in programs for x86-64, and in
+/// those for x86.
+pub const fn either<T: Copy>(long: T, short: T) -> T {
+    if WORD == 8 { long } else { short }
+}
+/// So many words of arguments that a function has and does not look at: in
+/// programs for x86 it is the function that takes them off the stack.
+#[repr(C)]
+pub struct Unread<const N: usize>([Word; N]);
+/// A 64-bit number out of the two words it is given in.
+pub const fn joined(low: u32, high: u32) -> u64 {
+    low as u64 | (high as u64) << 32
+}
+/// The processor the programs are made for.
+pub const MACHINE: u16 = if WORD == 8 { wolfos_winpe::pe::X64 } else { wolfos_winpe::pe::X86 };
 
 /// The program to run, from where its first thread takes it.
 static PROGRAM: global::Global<Option<String>> = global::Global::new(None);

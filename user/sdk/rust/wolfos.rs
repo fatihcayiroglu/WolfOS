@@ -12,6 +12,7 @@
 
 #![no_std]
 
+#[cfg(not(target_arch = "x86"))]
 use core::arch::asm;
 
 pub mod access;
@@ -23,6 +24,10 @@ pub use date::Date;
 pub extern crate alloc;
 
 mod heap;
+#[cfg(target_arch = "x86")]
+mod short;
+#[cfg(target_arch = "x86")]
+pub use short::{SHORT_CODE, attach, call, detach, map, map_at, taken, unmap};
 
 struct Mapped;
 
@@ -131,6 +136,7 @@ pub mod sys {
 }
 
 /// A system call: the result, or a negative errno.
+#[cfg(not(target_arch = "x86"))]
 #[inline(always)]
 pub fn call(number: u64, a: u64, b: u64, c: u64) -> i64 {
     let result: i64;
@@ -644,9 +650,11 @@ pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize,
 }
 
 /// Pages from MEM_MAP: never executable, freed when the program ends.
+#[cfg(not(target_arch = "x86"))]
 pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
     check(call(sys::MEM_MAP, pages, if writable { 3 } else { 1 }, 0)).map(|a| a as *mut u8)
 }
+#[cfg(not(target_arch = "x86"))]
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
     check(call(sys::MEM_UNMAP, at as u64, pages, 0)).map(|_| ())
 }
@@ -1041,6 +1049,7 @@ pub fn start(argc: usize, argv: *const *const u8, main: fn(Args) -> i32) -> ! {
 }
 
 /// `_start` for a program whose main is `fn(Args) -> i32`.
+#[cfg(not(target_arch = "x86"))]
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {

@@ -4,6 +4,7 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::Cell;
 
+use crate::Word;
 use crate::files::error::*;
 use crate::global::Global;
 use crate::object::{self, Kind, Object};
@@ -18,7 +19,7 @@ fn was_abandoned(object: &Object) -> bool {
     matches!(&object.kind, Kind::Mutex { abandoned, .. } if abandoned.replace(false))
 }
 
-pub extern "win64" fn wait_many(count: u32, handles: *const u64, all: u32, milliseconds: u32) -> u32 {
+pub extern "win64" fn wait_many(count: u32, handles: *const Word, all: u32, milliseconds: u32) -> u32 {
     let mut objects = Vec::new();
     for n in 0..count.min(64) as usize {
         // SAFETY: the program says that there are so many.
@@ -50,16 +51,16 @@ pub extern "win64" fn wait_many(count: u32, handles: *const u64, all: u32, milli
     answer.unwrap_or(TIMEOUT)
 }
 
-pub extern "win64" fn wait_one(handle: u64, milliseconds: u32) -> u32 {
+pub extern "win64" fn wait_one(handle: Word, milliseconds: u32) -> u32 {
     wait_many(1, &handle, 0, milliseconds)
 }
-pub extern "win64" fn wait_one_ex(handle: u64, milliseconds: u32, _alertable: u32) -> u32 {
+pub extern "win64" fn wait_one_ex(handle: Word, milliseconds: u32, _alertable: u32) -> u32 {
     wait_one(handle, milliseconds)
 }
-pub extern "win64" fn wait_many_ex(count: u32, handles: *const u64, all: u32, milliseconds: u32, _alertable: u32) -> u32 {
+pub extern "win64" fn wait_many_ex(count: u32, handles: *const Word, all: u32, milliseconds: u32, _alertable: u32) -> u32 {
     wait_many(count, handles, all, milliseconds)
 }
-pub extern "win64" fn signal_and_wait(signal: u64, wait: u64, milliseconds: u32, _alertable: u32) -> u32 {
+pub extern "win64" fn signal_and_wait(signal: Word, wait: Word, milliseconds: u32, _alertable: u32) -> u32 {
     let done = match object::get(signal).as_deref().map(|o| &o.kind) {
         Some(Kind::Event { .. }) => set_event(signal),
         Some(Kind::Mutex { .. }) => release_mutex(signal),
@@ -86,7 +87,7 @@ pub extern "win64" fn sleep_ex(milliseconds: u32, _alertable: u32) -> u32 {
 }
 
 /// Make an object with a name, or find the one that has it.
-pub fn make(kind: Kind, name: Option<alloc::string::String>, inherit: bool) -> u64 {
+pub fn make(kind: Kind, name: Option<alloc::string::String>, inherit: bool) -> Word {
     set_error(0);
     let name = name.filter(|name| !name.is_empty()).map(|name| name.to_lowercase());
     if let Some(there) = name.as_deref().and_then(object::by_name) {
@@ -101,7 +102,7 @@ pub fn make(kind: Kind, name: Option<alloc::string::String>, inherit: bool) -> u
 }
 
 /// The object with a name, of the kind `is` says.
-pub fn open(name: Option<alloc::string::String>, is: fn(&Kind) -> bool, inherit: bool) -> u64 {
+pub fn open(name: Option<alloc::string::String>, is: fn(&Kind) -> bool, inherit: bool) -> Word {
     match name.and_then(|name| object::by_name(&name)) {
         Some(there) if is(&there.kind) => object::add(there, inherit),
         Some(_) => {
@@ -123,7 +124,7 @@ pub fn mutex(mine: bool) -> Kind {
     Kind::Mutex { owner: Cell::new(owner), count: Cell::new(count), abandoned: Cell::new(false) }
 }
 
-fn with(handle: u64, f: impl FnOnce(&Rc<Object>) -> Option<u32>) -> u32 {
+fn with(handle: Word, f: impl FnOnce(&Rc<Object>) -> Option<u32>) -> u32 {
     let object = object::get(handle);
     let Some(answer) = object.as_ref().and_then(f) else {
         set_error(INVALID_HANDLE);
@@ -133,7 +134,7 @@ fn with(handle: u64, f: impl FnOnce(&Rc<Object>) -> Option<u32>) -> u32 {
     answer
 }
 
-fn event_to(handle: u64, to: bool) -> u32 {
+fn event_to(handle: Word, to: bool) -> u32 {
     with(handle, |o| match &o.kind {
         Kind::Event { set, .. } => {
             set.set(to);
@@ -142,13 +143,13 @@ fn event_to(handle: u64, to: bool) -> u32 {
         _ => None,
     })
 }
-pub extern "win64" fn set_event(handle: u64) -> u32 {
+pub extern "win64" fn set_event(handle: Word) -> u32 {
     event_to(handle, true)
 }
-pub extern "win64" fn reset_event(handle: u64) -> u32 {
+pub extern "win64" fn reset_event(handle: Word) -> u32 {
     event_to(handle, false)
 }
-pub extern "win64" fn release_mutex(handle: u64) -> u32 {
+pub extern "win64" fn release_mutex(handle: Word) -> u32 {
     let done = with(handle, |o| match &o.kind {
         Kind::Mutex { owner, count, .. } if owner.get() == thread::id() => {
             count.set(count.get() - 1);
@@ -166,7 +167,7 @@ pub extern "win64" fn release_mutex(handle: u64) -> u32 {
     }
     done
 }
-pub extern "win64" fn release_semaphore(handle: u64, by: i32, before: *mut i32) -> u32 {
+pub extern "win64" fn release_semaphore(handle: Word, by: i32, before: *mut i32) -> u32 {
     let done = with(handle, |o| match &o.kind {
         Kind::Semaphore { count, most } => Some(match count.get().checked_add(by).filter(|sum| by > 0 && sum <= most) {
             Some(sum) => {
@@ -188,12 +189,12 @@ pub extern "win64" fn release_semaphore(handle: u64, by: i32, before: *mut i32) 
     done
 }
 
-pub extern "win64" fn set_timer(handle: u64, due: *const i64, every: i32, _call: u64, _with: u64, _resume: u32) -> u32 {
+pub extern "win64" fn set_timer(handle: Word, due: *const i64, every: i32, _call: Word, _with: Word, _resume: u32) -> u32 {
     with(handle, |o| match &o.kind {
         Kind::Timer { at, every: often, set, .. } => {
             // SAFETY: the program's: less than 0 is from now on, in 100 ns.
             let due = unsafe { due.read_unaligned() };
-            let ticks = if due <= 0 { (-due) as u64 } else { (due as u64).saturating_sub(crate::time::file_time()) }.div_ceil(100_000);
+            let ticks = if due <= 0 { due.unsigned_abs() } else { (due as u64).saturating_sub(crate::time::file_time()) }.div_ceil(100_000);
             set.set(false);
             at.set(wolfos::ticks() + ticks);
             often.set(u64::from(every.max(0) as u32).div_ceil(10));
@@ -202,7 +203,7 @@ pub extern "win64" fn set_timer(handle: u64, due: *const i64, every: i32, _call:
         _ => None,
     })
 }
-pub extern "win64" fn cancel_timer(handle: u64) -> u32 {
+pub extern "win64" fn cancel_timer(handle: Word) -> u32 {
     with(handle, |o| match &o.kind {
         Kind::Timer { at, .. } => {
             at.set(thread::FOREVER);
@@ -220,18 +221,18 @@ pub fn thread_ended(id: u32) {
 /// Windows' CRITICAL_SECTION.
 #[repr(C)]
 pub struct Section {
-    debug: u64,
+    debug: Word,
     /// -1 when it is free.
     locks: i32,
     times: u32,
-    owner: u64,
-    waits: u64,
-    spin: u64,
+    owner: Word,
+    waits: Word,
+    spin: Word,
 }
 
 pub extern "win64" fn section_new(section: *mut Section) {
     // SAFETY: the program's memory for it.
-    unsafe { section.write(Section { debug: u64::MAX, locks: -1, times: 0, owner: 0, waits: 0, spin: 0 }) }
+    unsafe { section.write(Section { debug: Word::MAX, locks: -1, times: 0, owner: 0, waits: 0, spin: 0 }) }
 }
 pub extern "win64" fn section_new_spin(section: *mut Section, _spin: u32) -> u32 {
     section_new(section);
@@ -245,7 +246,7 @@ pub extern "win64" fn section_drop(section: *mut Section) {
     section_new(section);
 }
 pub extern "win64" fn section_try(section: *mut Section) -> u32 {
-    let me = u64::from(thread::id());
+    let me = Word::from(thread::id());
     // SAFETY: the program's, set up before.
     let s = unsafe { &mut *section };
     if s.owner != 0 && s.owner != me {
@@ -276,14 +277,14 @@ pub extern "win64" fn section_leave(section: *mut Section) {
 
 /// A slim lock is one word: 0 free, 1 taken by one, otherwise 16 for each who
 /// shares it.
-const ONE: u64 = 1;
-const SHARED: u64 = 16;
+const ONE: Word = 1;
+const SHARED: Word = 16;
 
-pub extern "win64" fn slim_new(lock: *mut u64) {
+pub extern "win64" fn slim_new(lock: *mut Word) {
     // SAFETY: the program's word.
     unsafe { lock.write(0) }
 }
-pub extern "win64" fn slim_try(lock: *mut u64) -> u8 {
+pub extern "win64" fn slim_try(lock: *mut Word) -> u8 {
     // SAFETY: as above.
     unsafe {
         let free = lock.read() == 0;
@@ -293,12 +294,12 @@ pub extern "win64" fn slim_try(lock: *mut u64) -> u8 {
         free.into()
     }
 }
-pub extern "win64" fn slim_take(lock: *mut u64) {
+pub extern "win64" fn slim_take(lock: *mut Word) {
     if slim_try(lock) == 0 {
         let _ = thread::wait(thread::FOREVER, || (slim_try(lock) != 0).then_some(()));
     }
 }
-pub extern "win64" fn slim_try_shared(lock: *mut u64) -> u8 {
+pub extern "win64" fn slim_try_shared(lock: *mut Word) -> u8 {
     // SAFETY: as above.
     unsafe {
         let may = lock.read() != ONE;
@@ -308,17 +309,17 @@ pub extern "win64" fn slim_try_shared(lock: *mut u64) -> u8 {
         may.into()
     }
 }
-pub extern "win64" fn slim_take_shared(lock: *mut u64) {
+pub extern "win64" fn slim_take_shared(lock: *mut Word) {
     if slim_try_shared(lock) == 0 {
         let _ = thread::wait(thread::FOREVER, || (slim_try_shared(lock) != 0).then_some(()));
     }
 }
-pub extern "win64" fn slim_give(lock: *mut u64) {
+pub extern "win64" fn slim_give(lock: *mut Word) {
     // SAFETY: as above.
     unsafe { lock.write(0) };
     thread::changed();
 }
-pub extern "win64" fn slim_give_shared(lock: *mut u64) {
+pub extern "win64" fn slim_give_shared(lock: *mut Word) {
     // SAFETY: as above.
     unsafe { lock.write(lock.read().saturating_sub(SHARED)) };
     thread::changed();
@@ -326,10 +327,10 @@ pub extern "win64" fn slim_give_shared(lock: *mut u64) {
 
 /// Who sleeps on an address, in the order they came: a condition variable, or a
 /// word somebody waits to change.
-static SLEEPERS: Global<Vec<(u64, u32)>> = Global::new(Vec::new());
+static SLEEPERS: Global<Vec<(Word, u32)>> = Global::new(Vec::new());
 
 /// Sleep on `at` until woken: whether that was so.
-fn sleep_on(at: u64, milliseconds: u32) -> bool {
+fn sleep_on(at: Word, milliseconds: u32) -> bool {
     let me = thread::id();
     // One left over from a thread that was ended counts for nothing.
     SLEEPERS.get().retain(|&(_, id)| id != me);
@@ -341,11 +342,11 @@ fn sleep_on(at: u64, milliseconds: u32) -> bool {
     }
     woken
 }
-pub extern "win64" fn wake_all(at: u64) {
+pub extern "win64" fn wake_all(at: Word) {
     SLEEPERS.get().retain(|&(on, _)| on != at);
     thread::changed();
 }
-pub extern "win64" fn wake_one(at: u64) {
+pub extern "win64" fn wake_one(at: Word) {
     let mut sleepers = SLEEPERS.get();
     if let Some(first) = sleepers.iter().position(|&(on, id)| on == at && !thread::ended(id)) {
         sleepers.remove(first);
@@ -353,13 +354,13 @@ pub extern "win64" fn wake_one(at: u64) {
     drop(sleepers);
     thread::changed();
 }
-pub extern "win64" fn condition_section(condition: u64, section: *mut Section, milliseconds: u32) -> u32 {
+pub extern "win64" fn condition_section(condition: Word, section: *mut Section, milliseconds: u32) -> u32 {
     section_leave(section);
     let woken = sleep_on(condition, milliseconds);
     section_enter(section);
     woken.into()
 }
-pub extern "win64" fn condition_slim(condition: u64, lock: *mut u64, milliseconds: u32, flags: u32) -> u32 {
+pub extern "win64" fn condition_slim(condition: Word, lock: *mut Word, milliseconds: u32, flags: u32) -> u32 {
     let shared = flags & 1 != 0;
     if shared { slim_give_shared(lock) } else { slim_give(lock) }
     let woken = sleep_on(condition, milliseconds);
@@ -367,17 +368,17 @@ pub extern "win64" fn condition_slim(condition: u64, lock: *mut u64, millisecond
     woken.into()
 }
 
-pub extern "win64" fn wait_on_address(at: *const u8, unlike: *const u8, bytes: u64, milliseconds: u32) -> u32 {
+pub extern "win64" fn wait_on_address(at: *const u8, unlike: *const u8, bytes: Word, milliseconds: u32) -> u32 {
     // SAFETY: as many bytes at both as the program says.
     let same = (0..bytes as usize).all(|n| unsafe { at.add(n).read_volatile() == unlike.add(n).read() });
-    if same { sleep_on(at as u64, milliseconds).into() } else { 1 }
+    if same { sleep_on(at as Word, milliseconds).into() } else { 1 }
 }
 
 /// `InitOnceExecuteOnce`: a word, 0 not yet, 1 someone is at it, otherwise what
 /// it made, with bit 1 set.
-type Once = extern "win64" fn(*mut u64, u64, *mut u64) -> u32;
+type Once = extern "win64" fn(*mut Word, Word, *mut Word) -> u32;
 
-pub extern "win64" fn once(word: *mut u64, make: Once, parameter: u64, context: *mut u64) -> u32 {
+pub extern "win64" fn once(word: *mut Word, make: Once, parameter: Word, context: *mut Word) -> u32 {
     let mine = thread::wait(thread::FOREVER, || {
         // SAFETY: the program's word.
         match unsafe { word.read() } {
@@ -405,7 +406,7 @@ pub extern "win64" fn once(word: *mut u64, make: Once, parameter: u64, context: 
     1
 }
 
-pub extern "win64" fn once_begin(word: *mut u64, flags: u32, pending: *mut u32, context: *mut u64) -> u32 {
+pub extern "win64" fn once_begin(word: *mut Word, flags: u32, pending: *mut u32, context: *mut Word) -> u32 {
     // INIT_ONCE_CHECK_ONLY; several at it at once is not offered.
     if flags & !1 != 0 {
         set_error(INVALID_PARAMETER);
@@ -434,7 +435,7 @@ pub extern "win64" fn once_begin(word: *mut u64, flags: u32, pending: *mut u32, 
     1
 }
 
-pub extern "win64" fn once_done(word: *mut u64, flags: u32, context: u64) -> u32 {
+pub extern "win64" fn once_done(word: *mut Word, flags: u32, context: Word) -> u32 {
     // SAFETY: the program's word. INIT_ONCE_INIT_FAILED: another may try.
     unsafe { word.write(if flags & 4 != 0 { 0 } else { context & !3 | 2 }) };
     thread::changed();

@@ -8,6 +8,7 @@ use core::ops::Deref;
 use super::chain::Chain;
 use super::context::Context;
 use super::device::{Device, InputLayout, Query, Resource, State, View};
+use crate::{Unread, Word};
 use crate::ole;
 use crate::raw::{bytes, get, maybe, put, room};
 use wolfos_wolfdx::shader::Shader;
@@ -126,7 +127,7 @@ pub struct Object {
 /// What a program keeps with an object: bytes, or an object of its own.
 enum Own {
     Bytes(Vec<u8>),
-    Object(u64),
+    Object(Word),
 }
 impl Drop for Own {
     fn drop(&mut self) {
@@ -174,12 +175,12 @@ fn free(object: *const Object) {
 }
 
 /// The object whose interface a program names.
-pub fn of(this: u64) -> &'static Object {
+pub fn of(this: Word) -> &'static Object {
     // SAFETY: the program says that it is an object of ours that it holds.
     unsafe { &*get((this as *const Face).cast::<*const Object>().wrapping_add(1)) }
 }
 /// The same where it may be none.
-pub fn maybe_of(this: u64) -> Option<&'static Object> {
+pub fn maybe_of(this: Word) -> Option<&'static Object> {
     (this != 0).then(|| of(this))
 }
 
@@ -191,16 +192,16 @@ impl Object {
         object.faces.iter().for_each(|f| f.of.set(object));
         object
     }
-    fn face(&self, n: usize) -> u64 {
-        (&raw const self.faces[n]) as u64
+    fn face(&self, n: usize) -> Word {
+        (&raw const self.faces[n]) as Word
     }
     /// Its address for the program, which holds it once more now.
-    pub fn given(&self) -> u64 {
+    pub fn given(&self) -> Word {
         self.take();
         self.face(0)
     }
     /// Give it where the program wants it; or, if it does not, forget it.
-    pub fn give(&self, to: *mut u64) -> u32 {
+    pub fn give(&self, to: *mut Word) -> u32 {
         if to.is_null() {
             free(self);
             return POINTER;
@@ -243,7 +244,7 @@ impl Object {
         self.parent.as_deref()
     }
     /// One interface of it, held once more; none if it has no such.
-    pub fn ask(&self, name: u128) -> Option<u64> {
+    pub fn ask(&self, name: u128) -> Option<Word> {
         let n = self.kind.interfaces(name)?;
         self.take();
         Some(self.face(n))
@@ -360,7 +361,7 @@ impl Kind {
 
 // The functions that all of them have.
 
-pub extern "win64" fn query_interface(this: u64, name: *const u128, to: *mut u64) -> u32 {
+pub extern "win64" fn query_interface(this: Word, name: *const u128, to: *mut Word) -> u32 {
     if to.is_null() {
         return POINTER;
     }
@@ -375,14 +376,14 @@ pub extern "win64" fn query_interface(this: u64, name: *const u128, to: *mut u64
         }
     }
 }
-pub extern "win64" fn add_ref(this: u64) -> u32 {
+pub extern "win64" fn add_ref(this: Word) -> u32 {
     of(this).take()
 }
-pub extern "win64" fn release(this: u64) -> u32 {
+pub extern "win64" fn release(this: Word) -> u32 {
     of(this).release()
 }
 /// ID3D11DeviceChild::GetDevice
-pub extern "win64" fn get_device(this: u64, to: *mut u64) {
+pub extern "win64" fn get_device(this: Word, to: *mut Word) {
     let mut at = of(this);
     while let Some(parent) = at.parent() {
         at = parent;
@@ -394,7 +395,7 @@ pub extern "win64" fn get_device(this: u64, to: *mut u64) {
     put(to, 0);
 }
 /// IDXGIDeviceSubObject::GetDevice
-pub extern "win64" fn get_device_as(this: u64, name: *const u128, to: *mut u64) -> u32 {
+pub extern "win64" fn get_device_as(this: Word, name: *const u128, to: *mut Word) -> u32 {
     let mut device = 0;
     get_device(this, &mut device);
     if device == 0 {
@@ -406,7 +407,7 @@ pub extern "win64" fn get_device_as(this: u64, name: *const u128, to: *mut u64) 
     answer
 }
 /// IDXGIObject::GetParent
-pub extern "win64" fn get_parent(this: u64, name: *const u128, to: *mut u64) -> u32 {
+pub extern "win64" fn get_parent(this: Word, name: *const u128, to: *mut Word) -> u32 {
     let object = of(this);
     let parent = if let Kind::Chain(chain) = &object.kind { Some(&*chain.factory) } else { object.parent() };
     put(to, 0);
@@ -418,7 +419,7 @@ pub extern "win64" fn get_parent(this: u64, name: *const u128, to: *mut u64) -> 
         _ => NO_INTERFACE,
     }
 }
-pub extern "win64" fn set_own(this: u64, name: *const u128, count: u32, from: *const u8) -> u32 {
+pub extern "win64" fn set_own(this: Word, name: *const u128, count: u32, from: *const u8) -> u32 {
     let mut own = of(this).own.borrow_mut();
     let name = get(name);
     own.retain(|o| o.0 != name);
@@ -427,7 +428,7 @@ pub extern "win64" fn set_own(this: u64, name: *const u128, count: u32, from: *c
     }
     OK
 }
-pub extern "win64" fn set_own_object(this: u64, name: *const u128, object: u64) -> u32 {
+pub extern "win64" fn set_own_object(this: Word, name: *const u128, object: Word) -> u32 {
     if object != 0 {
         ole::add_ref(object);
     }
@@ -446,7 +447,7 @@ pub extern "win64" fn set_own_object(this: u64, name: *const u128, object: u64) 
     drop(old);
     OK
 }
-pub extern "win64" fn get_own(this: u64, name: *const u128, count: *mut u32, to: *mut u8) -> u32 {
+pub extern "win64" fn get_own(this: Word, name: *const u128, count: *mut u32, to: *mut u8) -> u32 {
     let own = of(this).own.borrow();
     let name = get(name);
     let Some((_, found)) = own.iter().find(|o| o.0 == name) else {
@@ -478,6 +479,6 @@ pub extern "win64" fn get_own(this: u64, name: *const u128, count: *mut u32, to:
 }
 
 /// For functions that say that they cannot.
-pub extern "win64" fn not_there(_this: u64) -> u32 {
+pub extern "win64" fn not_there<const N: usize>(_: Unread<N>) -> u32 {
     NOT_THERE
 }

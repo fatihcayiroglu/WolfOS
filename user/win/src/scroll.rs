@@ -1,5 +1,6 @@
 //! Scroll bars (ADR-0518): those of windows, and as controls.
 
+use crate::{Long, Word};
 use crate::files::error::INVALID_PARAMETER;
 use crate::gdi;
 use crate::message::{self, send};
@@ -76,7 +77,7 @@ fn room(length: i32) -> (i32, i32) {
     (arrow, length - 2 * arrow)
 }
 
-pub fn draw(dc: u64, place: Place, down: bool, bar: &Bar, pressed: Option<Part>) {
+pub fn draw(dc: Word, place: Place, down: bool, bar: &Bar, pressed: Option<Part>) {
     let length = if down { place.height() } else { place.width() };
     let along = |from: i32, to: i32| if down { Place { top: place.top + from, bottom: place.top + to, ..place } } else { Place { left: place.left + from, right: place.left + to, ..place } };
     let (arrow, _) = room(length);
@@ -94,7 +95,7 @@ pub fn draw(dc: u64, place: Place, down: bool, bar: &Bar, pressed: Option<Part>)
     }
 }
 /// A small triangle: up, down, left, right.
-pub fn arrow(dc: u64, place: Place, way: u32, colour: u32) {
+pub fn arrow(dc: Word, place: Place, way: u32, colour: u32) {
     let (x, y) = ((place.left + place.right) / 2, (place.top + place.bottom) / 2);
     for n in 0..4 {
         let row = match way {
@@ -109,12 +110,12 @@ pub fn arrow(dc: u64, place: Place, way: u32, colour: u32) {
 
 /// Follow the pointer from where it was pressed. `read` and `draw` are the
 /// bar's; what happens is told to `to` as `what`.
-fn track(holder: u64, to: u64, what: u32, control: u64, length: i32, at: impl Fn(Point) -> (i32, bool), first: Point, read: impl Fn() -> Bar, write: impl Fn(Bar), draw: impl Fn(Option<Part>)) {
+fn track(holder: Word, to: Word, what: u32, control: Word, length: i32, at: impl Fn(Point) -> (i32, bool), first: Point, read: impl Fn() -> Bar, write: impl Fn(Bar), draw: impl Fn(Option<Part>)) {
     let bar = read();
     let (start, _) = at(first);
     let Some(part) = bar.part(length, start).filter(|_| bar.needed()) else { return };
     let tell = |code: u16, pos: i32| {
-        send(to, what, u64::from(code) | u64::from(pos as u16) << 16, control as i64);
+        send(to, what, Word::from(code) | Word::from(pos as u16) << 16, control as Long);
     };
     let grip = bar.thumb(length, bar.pos).map_or(0, |t| start - t.0);
     write(Bar { track: bar.pos, ..bar });
@@ -127,7 +128,7 @@ fn track(holder: u64, to: u64, what: u32, control: u64, length: i32, at: impl Fn
     };
     message::set_capture(holder);
     // Of our own, so that it cannot be one of the program's.
-    const AGAIN: u64 = 0xfff7_0001;
+    const AGAIN: Word = 0xfff7_0001;
     message::set_timer(holder, AGAIN, if part == Part::Thumb { 1000 } else { 350 }, 0);
     draw(Some(part));
     step(part);
@@ -182,7 +183,7 @@ fn track(holder: u64, to: u64, what: u32, control: u64, length: i32, at: impl Fn
 }
 
 /// The person pressed on a bar of a window's own.
-pub fn track_window(window: u64, down: bool, first: Point) {
+pub fn track_window(window: Word, down: bool, first: Point) {
     let Some(place) = window::edges(window).and_then(|e| e.bars[usize::from(down)]) else { return };
     let n = usize::from(down);
     let at = move |p: Point| {
@@ -206,10 +207,10 @@ pub fn track_window(window: u64, down: bool, first: Point) {
 // SetScrollInfo and the older ones.
 
 /// SB_CTL is a control: what it keeps; else one of a window's.
-fn bar(window: u64, which: u32) -> Option<Bar> {
+fn bar(window: Word, which: u32) -> Option<Bar> {
     if which == 2 { state::<Control, _>(window, |c| c.bar) } else { window::with(window, |w| w.scrolls.get(which as usize).copied())? }
 }
-fn set_bar(window: u64, which: u32, new: Bar, redraw: bool, hide: bool) {
+fn set_bar(window: Word, which: u32, new: Bar, redraw: bool, hide: bool) {
     if which == 2 {
         state::<Control, _>(window, |c| c.bar = new);
         if redraw {
@@ -236,7 +237,7 @@ fn set_bar(window: u64, which: u32, new: Bar, redraw: bool, hide: bool) {
         window::release_dc(window, dc);
     }
 }
-fn show(window: u64, which: u32, on: bool) {
+fn show(window: Word, which: u32, on: bool) {
     let bits = match which {
         0 => ws::HSCROLL,
         1 => ws::VSCROLL,
@@ -254,11 +255,11 @@ fn show(window: u64, which: u32, on: bool) {
         window::set_place(window, 0, 0, 0, 0, 0, window::NOMOVE | window::NOSIZE | window::NOZORDER | window::NOACTIVATE | window::FRAMECHANGED);
     }
 }
-pub extern "win64" fn show_scroll(window: u64, which: u32, on: u32) -> u32 {
+pub extern "win64" fn show_scroll(window: Word, which: u32, on: u32) -> u32 {
     show(window, which, on != 0);
     1
 }
-pub extern "win64" fn enable_scroll(window: u64, which: u32, off: u32) -> u32 {
+pub extern "win64" fn enable_scroll(window: Word, which: u32, off: u32) -> u32 {
     for n in if which == 3 { 0..2 } else { which..which + 1 } {
         if let Some(bar) = bar(window, n) {
             set_bar(window, n, Bar { off, ..bar }, true, false);
@@ -267,7 +268,7 @@ pub extern "win64" fn enable_scroll(window: u64, which: u32, off: u32) -> u32 {
     1
 }
 /// SCROLLINFO: size, mask, min, max, page, pos, track.
-pub fn info(window: u64, which: u32, from: *const i32, redraw: bool) -> i32 {
+pub fn info(window: Word, which: u32, from: *const i32, redraw: bool) -> i32 {
     let Some(old) = bar(window, which) else { return 0 };
     let mask = get(from.wrapping_add(1));
     let mut new = old;
@@ -290,10 +291,10 @@ pub fn info(window: u64, which: u32, from: *const i32, redraw: bool) -> i32 {
     set_bar(window, which, new, redraw, mask & 8 == 0 && mask & 3 != 0);
     new.pos
 }
-pub extern "win64" fn set_info(window: u64, which: u32, from: *const i32, redraw: u32) -> i32 {
+pub extern "win64" fn set_info(window: Word, which: u32, from: *const i32, redraw: u32) -> i32 {
     info(window, which, from, redraw != 0)
 }
-pub extern "win64" fn get_info(window: u64, which: u32, to: *mut i32) -> u32 {
+pub extern "win64" fn get_info(window: Word, which: u32, to: *mut i32) -> u32 {
     let Some(bar) = bar(window, which) else {
         thread::set_error(INVALID_PARAMETER);
         return 0;
@@ -314,19 +315,19 @@ pub extern "win64" fn get_info(window: u64, which: u32, to: *mut i32) -> u32 {
     }
     1
 }
-pub extern "win64" fn set_pos(window: u64, which: u32, pos: i32, redraw: u32) -> i32 {
+pub extern "win64" fn set_pos(window: Word, which: u32, pos: i32, redraw: u32) -> i32 {
     let old = bar(window, which).map_or(0, |b| b.pos);
     info(window, which, [28, 4, 0, 0, 0, pos, 0].as_ptr(), redraw != 0);
     old
 }
-pub extern "win64" fn get_pos(window: u64, which: u32) -> i32 {
+pub extern "win64" fn get_pos(window: Word, which: u32) -> i32 {
     bar(window, which).map_or(0, |b| b.pos)
 }
-pub extern "win64" fn set_range(window: u64, which: u32, min: i32, max: i32, redraw: u32) -> u32 {
+pub extern "win64" fn set_range(window: Word, which: u32, min: i32, max: i32, redraw: u32) -> u32 {
     info(window, which, [28, 1, min, max, 0, 0, 0].as_ptr(), redraw != 0);
     1
 }
-pub extern "win64" fn get_range(window: u64, which: u32, min: *mut i32, max: *mut i32) -> u32 {
+pub extern "win64" fn get_range(window: Word, which: u32, min: *mut i32, max: *mut i32) -> u32 {
     let Some(bar) = bar(window, which) else { return 0 };
     maybe(min, bar.min);
     maybe(max, bar.max);
@@ -338,7 +339,7 @@ struct Control {
     bar: Bar,
     pressed: Option<Part>,
 }
-pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
     let down = window::style(window) & 1 != 0;
     match what {
         wm::NCCREATE => {
@@ -390,7 +391,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 39 | 40 => 1,
                 _ => return window::default_w(window, what, w, l),
             };
-            send(window::get_parent(window), if down { wm::VSCROLL } else { wm::HSCROLL }, code, window as i64);
+            send(window::get_parent(window), if down { wm::VSCROLL } else { wm::HSCROLL }, code, window as Long);
             return 0;
         }
         wm::GETDLGCODE => return 1,
@@ -402,15 +403,15 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         // SBM_*
         0xe0 => return set_pos(window, 2, w as i32, l as u32).into(),
         0xe1 => return get_pos(window, 2).into(),
-        0xe2 | 0xe6 => return set_range(window, 2, w as i32, l as i32, u32::from(what == 0xe6)).into(),
-        0xe3 => return get_range(window, 2, w as *mut i32, l as *mut i32).into(),
+        0xe2 | 0xe6 => return set_range(window, 2, w as i32, l as i32, u32::from(what == 0xe6)) as Long,
+        0xe3 => return get_range(window, 2, w as *mut i32, l as *mut i32) as Long,
         0xe9 => return info(window, 2, l as *const i32, w != 0).into(),
-        0xea => return get_info(window, 2, l as *mut i32).into(),
+        0xea => return get_info(window, 2, l as *mut i32) as Long,
         _ => {}
     }
     window::default_w(window, what, w, l)
 }
 /// Where the wheel turned over a list: lines, positive down.
-pub fn wheel(w: u64) -> i32 {
+pub fn wheel(w: Word) -> i32 {
     -i32::from((w >> 16) as i16) * 3 / 120
 }

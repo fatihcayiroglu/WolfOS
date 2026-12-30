@@ -985,6 +985,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-win32"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "wolfos",
+ "wolfos-model",
+ "wolfos-winpe",
+ "wolfos-wolfdx",
+]
+
+[[package]]
 name = "wolfos-winpe"
 version = "0.1.0"
 

@@ -4,6 +4,7 @@
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use core::mem;
 
+use crate::{Long, Word, either};
 use crate::common::{self, Head, Look, head, notify, painted, tell, text_at, text_to, use_font};
 use crate::gdi;
 use crate::message::{self, focused, send, vk};
@@ -20,7 +21,7 @@ struct Title {
     width: i32,
     /// HDF_*: right 1, center 2, sorted down 0x200, sorted up 0x400.
     format: u32,
-    data: i64,
+    data: Long,
     image: i32,
 }
 #[derive(Default)]
@@ -28,14 +29,14 @@ struct Titles {
     all: Vec<Title>,
     /// The order they are shown in.
     order: Vec<usize>,
-    font: u64,
-    images: u64,
+    font: Word,
+    images: Word,
     /// The one that is pressed, or whose edge is moved from here.
     pressed: Option<usize>,
     moved: Option<(usize, i32, i32)>,
     from: i32,
 }
-fn with_titles<R>(window: u64, f: impl FnOnce(&mut Titles) -> R) -> Option<R> {
+fn with_titles<R>(window: Word, f: impl FnOnce(&mut Titles) -> R) -> Option<R> {
     state::<Titles, R>(window, f)
 }
 fn title_place(t: &Titles, n: usize, height: i32) -> Place {
@@ -50,28 +51,28 @@ fn read_title(from: *const u8, title: &mut Title, wide: bool) -> Option<usize> {
     let mask = word(0);
     if mask & 1 != 0 { title.width = (word(4) as i32).max(0) }
     if mask & 2 != 0 { title.text = text_at(get(from.wrapping_add(8).cast()), wide) }
-    if mask & 4 != 0 { title.format = word(28) }
-    if mask & 8 != 0 { title.data = get(from.wrapping_add(32).cast()) }
-    if mask & 0x20 != 0 { title.image = word(40) as i32 }
-    (mask & 0x80 != 0).then(|| word(44) as usize)
+    if mask & 4 != 0 { title.format = word(either(28, 20)) }
+    if mask & 8 != 0 { title.data = get(from.wrapping_add(either(32, 24)).cast()) }
+    if mask & 0x20 != 0 { title.image = word(either(40, 28)) as i32 }
+    (mask & 0x80 != 0).then(|| word(either(44, 32)) as usize)
 }
 fn give_title(to: *mut u8, title: &Title, order: usize, wide: bool) {
     let mask = get(to.cast::<u32>());
     if mask & 1 != 0 { put(to.wrapping_add(4).cast(), title.width) }
-    if mask & 2 != 0 { text_to(&title.text, get(to.wrapping_add(8).cast()), get(to.wrapping_add(24).cast::<i32>()).max(0) as usize, wide); }
-    if mask & 4 != 0 { put(to.wrapping_add(28).cast(), title.format) }
-    if mask & 8 != 0 { put(to.wrapping_add(32).cast(), title.data) }
-    if mask & 0x20 != 0 { put(to.wrapping_add(40).cast(), title.image) }
-    if mask & 0x80 != 0 { put(to.wrapping_add(44).cast(), order as i32) }
+    if mask & 2 != 0 { text_to(&title.text, get(to.wrapping_add(8).cast()), get(to.wrapping_add(either(24, 16)).cast::<i32>()).max(0) as usize, wide); }
+    if mask & 4 != 0 { put(to.wrapping_add(either(28, 20)).cast(), title.format) }
+    if mask & 8 != 0 { put(to.wrapping_add(either(32, 24)).cast(), title.data) }
+    if mask & 0x20 != 0 { put(to.wrapping_add(either(40, 28)).cast(), title.image) }
+    if mask & 0x80 != 0 { put(to.wrapping_add(either(44, 32)).cast(), order as i32) }
 }
-fn insert_title(window: u64, at: usize, title: Title, order: Option<usize>) -> i64 {
+fn insert_title(window: Word, at: usize, title: Title, order: Option<usize>) -> Long {
     let n = with_titles(window, |t| {
         let at = at.min(t.all.len());
         t.all.insert(at, title);
         t.order.iter_mut().filter(|k| **k >= at).for_each(|k| *k += 1);
         let place = order.unwrap_or(at).min(t.order.len());
         t.order.insert(place, at);
-        at as i64
+        at as Long
     }).unwrap_or(-1);
     window::invalidate(window, None, false);
     n
@@ -82,11 +83,11 @@ struct AboutTitle {
     head: Head,
     item: i32,
     button: i32,
-    about: *mut u64,
+    about: *mut Word,
 }
-fn tell_title(window: u64, code: i32, n: usize) -> i64 {
+fn tell_title(window: Word, code: i32, n: usize) -> Long {
     let Some(title) = with_titles(window, |t| t.all.get(n).cloned()).flatten() else { return 0 };
-    let mut about = [0u64; 9];
+    let mut about = [0 as Word; 9];
     let at = about.as_mut_ptr().cast::<u8>();
     put(at.cast::<u32>(), 1);
     put(at.wrapping_add(4).cast(), title.width);
@@ -94,7 +95,7 @@ fn tell_title(window: u64, code: i32, n: usize) -> i64 {
     let code = if common::wide_parent(window) { code - 20 } else { code };
     tell(window, &mut AboutTitle { head: head(window, code), item: n as i32, button: 0, about: about.as_mut_ptr() })
 }
-fn draw_titles(window: u64, dc: u64, all: Place) {
+fn draw_titles(window: Word, dc: Word, all: Place) {
     gdi::fill_colour(dc, all, 0xffffff);
     gdi::fill_colour(dc, Place { top: all.bottom - 1, ..all }, 0xe0e0e0);
     let Some((titles, font, images, pressed)) = with_titles(window, |t| {
@@ -124,14 +125,14 @@ fn draw_titles(window: u64, dc: u64, all: Place) {
     }
 }
 /// The title at a point, and whether it is its edge to the next.
-fn title_at(window: u64, x: i32) -> Option<(usize, bool)> {
+fn title_at(window: Word, x: i32) -> Option<(usize, bool)> {
     with_titles(window, |t| {
         let places: Vec<(usize, Place)> = t.order.iter().map(|&n| (n, title_place(t, n, 1))).collect();
         places.iter().rev().find(|(_, p)| (p.right - 4..p.right + 4).contains(&x)).map(|(n, _)| (*n, true))
             .or_else(|| places.iter().find(|(_, p)| (p.left..p.right).contains(&x)).map(|(n, _)| (*n, false)))
     }).flatten()
 }
-extern "win64" fn titles(window: u64, what: u32, w: u64, l: i64) -> i64 {
+extern "win64" fn titles(window: Word, what: u32, w: Word, l: Long) -> Long {
     match what {
         wm::NCCREATE => {
             window::with(window, |v| v.state = Some(Box::new(Titles::default())));
@@ -143,7 +144,7 @@ extern "win64" fn titles(window: u64, what: u32, w: u64, l: i64) -> i64 {
             window::invalidate(window, None, false);
             return 0;
         }
-        wm::GETFONT => return with_titles(window, |t| t.font as i64).unwrap_or(0),
+        wm::GETFONT => return with_titles(window, |t| t.font as Long).unwrap_or(0),
         wm::LBUTTONDOWN => {
             let x = unpair(l).0;
             match title_at(window, x) {
@@ -199,7 +200,7 @@ extern "win64" fn titles(window: u64, what: u32, w: u64, l: i64) -> i64 {
             window::invalidate(window, None, false);
             return 0;
         }
-        0x1200 => return with_titles(window, |t| t.all.len() as i64).unwrap_or(0),
+        0x1200 => return with_titles(window, |t| t.all.len() as Long).unwrap_or(0),
         0x1201 | 0x120a => {
             let mut title = Title { text: Vec::new(), width: 0, format: 0, data: 0, image: 0 };
             let order = read_title(l as *const u8, &mut title, what == 0x120a);
@@ -243,7 +244,7 @@ extern "win64" fn titles(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let (area, place) = (get(l as *const *mut Place), get((l as *const *mut i32).wrapping_add(1)));
             let tall = title_height(window);
             let whole = get(area);
-            [whole.left, whole.top, whole.width(), tall].into_iter().enumerate().for_each(|(n, v)| put(place.wrapping_add(4 + n), v));
+            [whole.left, whole.top, whole.width(), tall].into_iter().enumerate().for_each(|(n, v)| put(place.wrapping_add(either(4, 2) + n), v));
             put(area, Place { top: whole.top + tall, ..whole });
             return 1;
         }
@@ -252,7 +253,7 @@ extern "win64" fn titles(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let on = title_at(window, at.0);
             put((l as *mut u32).wrapping_add(2), on.map_or(1, |(_, edge)| if edge { 4 } else { 2 }));
             put((l as *mut i32).wrapping_add(3), on.map_or(-1, |(n, _)| n as i32));
-            return on.map_or(-1, |(n, _)| n as i64);
+            return on.map_or(-1, |(n, _)| n as Long);
         }
         0x1207 => {
             let height = window::client_size(window).1;
@@ -262,9 +263,9 @@ extern "win64" fn titles(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return place.is_some().into();
         }
-        0x1208 => return with_titles(window, |t| mem::replace(&mut t.images, l as u64) as i64).unwrap_or(0),
-        0x1209 => return with_titles(window, |t| t.images as i64).unwrap_or(0),
-        0x120f => return with_titles(window, |t| t.order.get(w as usize).map_or(-1, |&n| n as i64)).unwrap_or(-1),
+        0x1208 => return with_titles(window, |t| mem::replace(&mut t.images, l as Word) as Long).unwrap_or(0),
+        0x1209 => return with_titles(window, |t| t.images as Long).unwrap_or(0),
+        0x120f => return with_titles(window, |t| t.order.get(w as usize).map_or(-1, |&n| n as Long)).unwrap_or(-1),
         0x1211 | 0x1212 => {
             let at = l as *mut i32;
             let done = with_titles(window, |t| {
@@ -289,7 +290,7 @@ extern "win64" fn titles(window: u64, what: u32, w: u64, l: i64) -> i64 {
     }
     window::default_w(window, what, w, l)
 }
-fn title_height(window: u64) -> i32 {
+fn title_height(window: Word) -> i32 {
     common::line(with_titles(window, |t| t.font).unwrap_or(0)) + 8
 }
 
@@ -307,7 +308,7 @@ pub enum Text {
 struct Thing {
     texts: Vec<Text>,
     images: Vec<i32>,
-    data: i64,
+    data: Long,
     indent: i32,
 }
 const FOCUSED: u32 = 1;
@@ -318,10 +319,10 @@ struct Things {
     /// None of them where the program keeps them itself (LVS_OWNERDATA).
     all: Vec<Thing>,
     states: Vec<u32>,
-    titles: u64,
-    font: u64,
+    titles: Word,
+    font: Word,
     /// Large, small, and the pictures for states.
-    images: [u64; 3],
+    images: [Word; 3],
     ex: u32,
     /// Behind all, behind texts, and the texts'.
     colours: [u32; 3],
@@ -334,7 +335,7 @@ struct Things {
     wide: bool,
     still: bool,
     wide_column: i32,
-    edit: u64,
+    edit: Word,
     edited: usize,
 }
 const ICONS: u32 = 0;
@@ -346,16 +347,16 @@ const CHECKS: u32 = 4;
 const WHOLE_ROW: u32 = 0x20;
 const NO_COLOUR: u32 = u32::MAX;
 
-fn with<R>(window: u64, f: impl FnOnce(&mut Things) -> R) -> Option<R> {
+fn with<R>(window: Word, f: impl FnOnce(&mut Things) -> R) -> Option<R> {
     state::<Things, R>(window, f)
 }
-fn view(window: u64) -> u32 {
+fn view(window: Word) -> u32 {
     window::style(window) & 3
 }
-fn count(window: u64) -> usize {
+fn count(window: Word) -> usize {
     with(window, |t| t.states.len()).unwrap_or(0)
 }
-fn redraw(window: u64) {
+fn redraw(window: Word) {
     window::invalidate(window, None, false);
 }
 
@@ -369,14 +370,14 @@ struct Item {
     sub: i32,
     state: u32,
     state_mask: u32,
-    text: u64,
+    text: Word,
     room: i32,
     image: i32,
-    data: i64,
+    data: Long,
     indent: i32,
     group: i32,
     columns: u32,
-    more: [u64; 3],
+    more: [Word; 3],
 }
 const EMPTY: Item = Item { mask: 0, item: 0, sub: 0, state: 0, state_mask: 0, text: 0, room: 0, image: 0, data: 0, indent: 0, group: 0, columns: 0, more: [0; 3] };
 /// Programs of older days have shorter records: only what is asked for is read.
@@ -385,10 +386,10 @@ fn read_item(at: *const u8) -> Item {
     let mask = word(0);
     let mut item = Item { mask, item: word(4) as i32, sub: word(8) as i32, ..EMPTY };
     if mask & 8 != 0 { (item.state, item.state_mask) = (word(12), word(16)) }
-    if mask & 1 != 0 { (item.text, item.room) = (get(at.wrapping_add(24).cast()), word(32) as i32) }
-    if mask & 2 != 0 { item.image = word(36) as i32 }
-    if mask & 4 != 0 { item.data = get(at.wrapping_add(40).cast()) }
-    if mask & 0x10 != 0 { item.indent = word(48) as i32 }
+    if mask & 1 != 0 { (item.text, item.room) = (get(at.wrapping_add(either(24, 20)).cast()), word(either(32, 24)) as i32) }
+    if mask & 2 != 0 { item.image = word(either(36, 28)) as i32 }
+    if mask & 4 != 0 { item.data = get(at.wrapping_add(either(40, 32)).cast()) }
+    if mask & 0x10 != 0 { item.indent = word(either(48, 36)) as i32 }
     item
 }
 #[repr(C)]
@@ -397,17 +398,17 @@ struct AboutItem {
     item: Item,
 }
 /// LVN_GETDISPINFO: the program says what is in a thing.
-fn ask(window: u64, n: usize, sub: usize, mask: u32) -> (Vec<u16>, i32, u32) {
+fn ask(window: Word, n: usize, sub: usize, mask: u32) -> (Vec<u16>, i32, u32) {
     let wide = with(window, |t| t.wide) == Some(true);
     let data = with(window, |t| t.all.get(n).map_or(0, |t| t.data)).unwrap_or(0);
     let mut room = [0u16; 260];
-    let item = Item { mask, item: n as i32, sub: sub as i32, text: room.as_mut_ptr() as u64, room: 260, data, ..EMPTY };
+    let item = Item { mask, item: n as i32, sub: sub as i32, text: room.as_mut_ptr() as Word, room: 260, data, ..EMPTY };
     let mut about = AboutItem { head: head(window, if wide { -177 } else { -150 }), item };
     tell(window, &mut about);
     let text = if mask & 1 != 0 { text_at(about.item.text, wide) } else { Vec::new() };
     (text, about.item.image, about.item.state)
 }
-fn text_of(window: u64, n: usize, sub: usize) -> Vec<u16> {
+fn text_of(window: Word, n: usize, sub: usize) -> Vec<u16> {
     let kept = with(window, |t| if t.all.is_empty() { Text::Asked } else { t.all.get(n).and_then(|t| t.texts.get(sub).cloned()).unwrap_or_default() }).unwrap_or_default();
     match kept {
         Text::None => Vec::new(),
@@ -415,7 +416,7 @@ fn text_of(window: u64, n: usize, sub: usize) -> Vec<u16> {
         Text::Asked => ask(window, n, sub, 1).0,
     }
 }
-fn image_of(window: u64, n: usize, sub: usize) -> i32 {
+fn image_of(window: Word, n: usize, sub: usize) -> i32 {
     let kept = with(window, |t| if t.all.is_empty() { ASK_IMAGE } else { t.all.get(n).and_then(|t| t.images.get(sub).copied()).unwrap_or(-2) }).unwrap_or(-2);
     if kept == ASK_IMAGE { ask(window, n, sub, 2).1 } else { kept }
 }
@@ -469,7 +470,7 @@ impl Shape {
     }
 }
 /// Number, left and right of each column, in the order they are shown.
-fn columns(titles: u64) -> Vec<(usize, i32, i32)> {
+fn columns(titles: Word) -> Vec<(usize, i32, i32)> {
     with_titles(titles, |t| {
         let mut x = 0;
         t.order.iter().map(|&n| {
@@ -479,7 +480,7 @@ fn columns(titles: u64) -> Vec<(usize, i32, i32)> {
         }).collect()
     }).unwrap_or_default()
 }
-fn shape(window: u64) -> Shape {
+fn shape(window: Word) -> Shape {
     let view = view(window);
     let client = window::client_size(window);
     let Some((titles, font, images, spacing, count, first, left, wide)) = with(window, |t| (t.titles, t.font, t.images, t.spacing, t.states.len(), t.top, t.left, t.wide_column)) else {
@@ -499,7 +500,7 @@ fn shape(window: u64) -> Shape {
     };
     Shape { view, client, top: if has_titles { title_height(titles) } else { 0 }, cell, count, first, left, columns: columns(titles) }
 }
-fn image_size(list: u64) -> Point {
+fn image_size(list: Word) -> Point {
     let (mut x, mut y) = (0, 0);
     if list != 0 {
         common::list_size(list, &mut x, &mut y);
@@ -507,7 +508,7 @@ fn image_size(list: u64) -> Point {
     (x, y)
 }
 /// Where the titles are, and how far the bars go.
-fn lay_out(window: u64) {
+fn lay_out(window: Word) {
     let titles = with(window, |t| t.titles).unwrap_or(0);
     // Twice: a bar that comes or goes changes the room.
     for _ in 0..2 {
@@ -536,13 +537,13 @@ fn lay_out(window: u64) {
     redraw(window);
 }
 /// The width of a thing's text and picture where each stands for itself.
-fn own_width(window: u64, n: usize, sub: usize) -> i32 {
+fn own_width(window: Word, n: usize, sub: usize) -> i32 {
     let Some((font, small, states, all_images)) = with(window, |t| (t.font, t.images[1], t.images[2], t.ex & 2 != 0)) else { return 0 };
     let picture = if small != 0 && (sub == 0 || all_images) { image_size(small).0 + 3 } else { 0 };
     let state = if sub == 0 && states != 0 { image_size(states).0 + 2 } else { 0 };
     common::measure(font, &text_of(window, n, sub)).0 + picture + state + 12
 }
-fn show(window: u64, n: usize) {
+fn show(window: Word, n: usize) {
     let s = shape(window);
     if n >= s.count {
         return;
@@ -563,7 +564,7 @@ fn show(window: u64, n: usize) {
     lay_out(window);
 }
 /// Place of the box, the picture and the words in the first column.
-fn parts(window: u64, s: &Shape, n: usize) -> (Place, Place, Place) {
+fn parts(window: Word, s: &Shape, n: usize) -> (Place, Place, Place) {
     let whole = s.place(n);
     let Some((images, indent)) = with(window, |t| (t.images, t.all.get(n).map_or(0, |t| t.indent))) else { return (whole, whole, whole) };
     if s.view == ICONS {
@@ -581,7 +582,7 @@ fn parts(window: u64, s: &Shape, n: usize) -> (Place, Place, Place) {
     (boxed, picture, Place { left: picture.right + if small.0 > 0 { 1 } else { 0 }, right, ..whole })
 }
 /// The thing at a point; where in it (LVHT_*); and the column.
-fn hit(window: u64, at: Point) -> (Option<usize>, u32, usize) {
+fn hit(window: Word, at: Point) -> (Option<usize>, u32, usize) {
     let s = shape(window);
     // LVHT_NOWHERE
     if at.1 < s.top {
@@ -611,17 +612,17 @@ fn hit(window: u64, at: Point) -> (Option<usize>, u32, usize) {
 pub struct Custom {
     pub head: Head,
     pub stage: u32,
-    pub dc: u64,
+    pub dc: Word,
     pub place: Place,
-    pub item: u64,
+    pub item: Word,
     pub state: u32,
-    pub data: i64,
+    pub data: Long,
     pub text: u32,
     pub back: u32,
     pub sub: i32,
     pub more: [u32; 13],
 }
-fn draw(window: u64, dc: u64, all: Place) {
+fn draw(window: Word, dc: Word, all: Place) {
     let s = shape(window);
     let style = window::style(window);
     let Some((font, images, ex, colours)) = with(window, |t| (t.font, t.images, t.ex, t.colours)) else { return };
@@ -632,8 +633,8 @@ fn draw(window: u64, dc: u64, all: Place) {
     let keys = focused() == window;
     let shows = keys || style & 8 != 0;
     // CDDS_PREPAINT; CDRF_SKIPDEFAULT 4, NOTIFYITEMDRAW 0x20
-    let custom = |stage: u32, n: usize, state: u32, place: Place, data: i64| {
-        let mut c = Custom { head: head(window, -12), stage, dc, place, item: n as u64, state, data, text: colours[2], back: colours[1], sub: 0, more: [0; 13] };
+    let custom = |stage: u32, n: usize, state: u32, place: Place, data: Long| {
+        let mut c = Custom { head: head(window, -12), stage, dc, place, item: n as Word, state, data, text: colours[2], back: colours[1], sub: 0, more: [0; 13] };
         (tell(window, &mut c), c.text, c.back)
     };
     let answer = custom(1, 0, 0, all, 0).0;
@@ -646,8 +647,8 @@ fn draw(window: u64, dc: u64, all: Place) {
         let selected = state & SELECTED != 0 && shows;
         if style & 0x400 != 0 && s.view == COLUMNS {
             // LVS_OWNERDRAWFIXED
-            let mut item = user::DrawItem { kind: 102, id: control::id(window) as u32, item: n as u32, action: 1, state: u32::from(selected) | if state & FOCUSED != 0 && keys { 0x10 } else { 0 }, window, dc, place: whole, data: data as u64 };
-            send(window::get_ancestor(window, 1), wm::DRAWITEM, control::id(window), &raw mut item as i64);
+            let mut item = user::DrawItem { kind: 102, id: control::id(window) as u32, item: n as u32, action: 1, state: u32::from(selected) | if state & FOCUSED != 0 && keys { 0x10 } else { 0 }, window, dc, place: whole, data: data as Word };
+            send(window::get_ancestor(window, 1), wm::DRAWITEM, control::id(window), &raw mut item as Long);
             continue;
         }
         let (mut ink, mut back) = (colours[2], colours[1]);
@@ -722,11 +723,11 @@ fn draw(window: u64, dc: u64, all: Place) {
         }
     }
 }
-fn title_format(window: u64, sub: usize) -> u32 {
+fn title_format(window: Word, sub: usize) -> u32 {
     let titles = with(window, |t| t.titles).unwrap_or(0);
     with_titles(titles, |t| t.all.get(sub).map_or(0, |t| t.format)).unwrap_or(0)
 }
-fn draw_words(dc: u64, text: &[u16], place: Place, format: u32) {
+fn draw_words(dc: Word, text: &[u16], place: Place, format: u32) {
     let align = match format & 3 { 1 => 2, 2 => 1, _ => 0 };
     user::draw_text(dc, text, &mut Place { left: place.left + 4, right: place.right - 4, ..place }, 0x8824 | align);
 }
@@ -743,14 +744,14 @@ struct About {
     old: u32,
     changed: u32,
     at: Point,
-    data: i64,
+    data: Long,
     keys: u32,
 }
-fn about(window: u64, code: i32, n: Option<usize>) -> About {
+fn about(window: Word, code: i32, n: Option<usize>) -> About {
     let data = n.and_then(|n| with(window, |t| t.all.get(n).map(|t| t.data)).flatten()).unwrap_or(0);
     About { head: head(window, code), item: n.map_or(-1, |n| n as i32), sub: 0, new: 0, old: 0, changed: 0, at: (0, 0), data, keys: 0 }
 }
-fn set_state(window: u64, n: usize, new: u32, mask: u32) -> bool {
+fn set_state(window: Word, n: usize, new: u32, mask: u32) -> bool {
     let Some(old) = with(window, |t| t.states.get(n).copied()).flatten() else { return false };
     let to = old & !mask | new & mask;
     if to == old {
@@ -778,7 +779,7 @@ fn set_state(window: u64, n: usize, new: u32, mask: u32) -> bool {
     true
 }
 /// For one or, with -1, for all.
-fn set_states(window: u64, n: i64, new: u32, mask: u32) -> bool {
+fn set_states(window: Word, n: Long, new: u32, mask: u32) -> bool {
     if n >= 0 {
         return set_state(window, n as usize, new, mask);
     }
@@ -787,11 +788,11 @@ fn set_states(window: u64, n: i64, new: u32, mask: u32) -> bool {
     });
     true
 }
-fn has_focus(window: u64) -> Option<usize> {
+fn has_focus(window: Word) -> Option<usize> {
     with(window, |t| t.states.iter().position(|s| s & FOCUSED != 0)).flatten()
 }
 /// Choose as a click or a key does: alone, one more, or up to there.
-fn choose(window: u64, n: usize, more: bool, range: bool) {
+fn choose(window: Word, n: usize, more: bool, range: bool) {
     let single = window::style(window) & 4 != 0;
     let mark = with(window, |t| t.mark).flatten().unwrap_or(n);
     let states: Vec<bool> = with(window, |t| t.states.iter().map(|s| s & SELECTED != 0).collect()).unwrap_or_default();
@@ -819,7 +820,7 @@ fn choose(window: u64, n: usize, more: bool, range: bool) {
         with(window, |t| t.mark = Some(n));
     }
 }
-fn set_item(window: u64, item: &Item, wide: bool) -> bool {
+fn set_item(window: Word, item: &Item, wide: bool) -> bool {
     let n = item.item as usize;
     if item.item < 0 || n >= count(window) {
         return false;
@@ -827,7 +828,7 @@ fn set_item(window: u64, item: &Item, wide: bool) -> bool {
     if item.mask & 8 != 0 && item.sub == 0 {
         set_state(window, n, item.state, item.state_mask);
     }
-    let text = (item.mask & 1 != 0).then(|| if item.text == u64::MAX { Text::Asked } else { Text::Is(text_at(item.text, wide)) });
+    let text = (item.mask & 1 != 0).then(|| if item.text == Word::MAX { Text::Asked } else { Text::Is(text_at(item.text, wide)) });
     let sub = item.sub.max(0) as usize;
     with(window, |t| {
         let Some(thing) = t.all.get_mut(n) else { return };
@@ -849,14 +850,14 @@ fn set_item(window: u64, item: &Item, wide: bool) -> bool {
     window::invalidate(window, Some(Region::of(shape(window).place(n))), false);
     true
 }
-fn insert(window: u64, item: &Item, wide: bool) -> i64 {
+fn insert(window: Word, item: &Item, wide: bool) -> Long {
     let style = window::style(window);
     if style & 0x1000 != 0 || item.sub != 0 {
         return -1;
     }
     let mut n = (item.item.max(0) as usize).min(count(window));
     // LVS_SORTASCENDING, LVS_SORTDESCENDING
-    if style & 0x30 != 0 && item.mask & 1 != 0 && item.text != u64::MAX {
+    if style & 0x30 != 0 && item.mask & 1 != 0 && item.text != Word::MAX {
         let new = String::from_utf16_lossy(&text_at(item.text, wide)).to_lowercase();
         n = (0..count(window)).find(|&k| {
             let there = String::from_utf16_lossy(&text_of(window, k, 0)).to_lowercase();
@@ -881,14 +882,14 @@ fn insert(window: u64, item: &Item, wide: bool) -> i64 {
     if with(window, |t| t.still) != Some(true) {
         lay_out(window);
     }
-    n as i64
+    n as Long
 }
 /// Lists are as wide as their longest name.
-fn widen(window: u64, n: usize) {
+fn widen(window: Word, n: usize) {
     let own = own_width(window, n, 0);
     with(window, |t| t.wide_column = t.wide_column.max(own));
 }
-fn remove(window: u64, n: usize) -> bool {
+fn remove(window: Word, n: usize) -> bool {
     if n >= count(window) {
         return false;
     }
@@ -906,7 +907,7 @@ fn remove(window: u64, n: usize) -> bool {
     lay_out(window);
     true
 }
-fn remove_all(window: u64) {
+fn remove_all(window: Word) {
     // LVN_DELETEALLITEMS: true if the program needs no word for each.
     if count(window) > 0 && tell(window, &mut about(window, -104, None)) == 0 && window::style(window) & 0x1000 == 0 {
         (0..count(window)).for_each(|n| {
@@ -921,7 +922,7 @@ fn remove_all(window: u64) {
     lay_out(window);
 }
 /// LVNI_*: focused 1, chosen 2, cut 4, above 0x100, below 0x200, left 0x400, right 0x800
-fn next(window: u64, after: i64, flags: u32) -> i64 {
+fn next(window: Word, after: Long, flags: u32) -> Long {
     let s = shape(window);
     let fits = |state: u32| state & flags & 0xf == flags & 0xf;
     let by = match (s.view, flags & 0xf00) {
@@ -931,16 +932,16 @@ fn next(window: u64, after: i64, flags: u32) -> i64 {
         (COLUMNS, _) => return -1,
         (LIST, 0x100) => -1,
         (LIST, 0x200) => 1,
-        (LIST, 0x400) => -i64::from(s.rows()),
+        (LIST, 0x400) => -Long::from(s.rows()),
         (LIST, _) => s.rows().into(),
-        (_, 0x100) => -i64::from(s.across()),
+        (_, 0x100) => -Long::from(s.across()),
         (_, 0x200) => s.across().into(),
         (_, 0x400) => -1,
         _ => 1,
     };
     with(window, |t| {
         let mut n = after + by;
-        while (0..t.states.len() as i64).contains(&n) {
+        while (0..t.states.len() as Long).contains(&n) {
             if fits(t.states[n as usize]) {
                 return n;
             }
@@ -973,11 +974,11 @@ pub fn order_by<T: Clone>(mut order: Vec<T>, mut fits: impl FnMut(&T, &T) -> boo
     order
 }
 /// By what the program says of two things' data, or of their numbers.
-fn sort(window: u64, with_: u64, call: u64, by_number: bool) -> bool {
+fn sort(window: Word, with_: Word, call: Word, by_number: bool) -> bool {
     // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(i64, i64, u64) -> i32 = unsafe { mem::transmute(call) };
+    let call: extern "win64" fn(Long, Long, Word) -> i32 = unsafe { mem::transmute(call) };
     let Some(data) = with(window, |t| t.all.iter().map(|t| t.data).collect::<Vec<_>>()) else { return false };
-    let key = |n: usize| if by_number { n as i64 } else { data[n] };
+    let key = |n: usize| if by_number { n as Long } else { data[n] };
     let order = order_by((0..data.len()).collect(), |&a, &b| call(key(a), key(b), with_) <= 0);
     with(window, |t| {
         if t.all.len() != order.len() {
@@ -992,20 +993,20 @@ fn sort(window: u64, with_: u64, call: u64, by_number: bool) -> bool {
     true
 }
 /// LVFINDINFO: flags (data 1, text 2, beginning 8, round 0x20), text, data.
-fn find(window: u64, after: i64, at: *const u64, wide: bool) -> i64 {
+fn find(window: Word, after: Long, at: *const Word, wide: bool) -> Long {
     let flags = get(at.cast::<u32>());
-    let all = count(window) as i64;
+    let all = count(window) as Long;
     if window::style(window) & 0x1000 != 0 {
         // LVN_ODFINDITEM: the program looks itself.
-        let mut about = [0u64; 9];
+        let mut about = [0 as Word; 10];
         put(about.as_mut_ptr().cast(), head(window, if wide { -179 } else { -152 }));
         put(about.as_mut_ptr().wrapping_add(3).cast(), after as i32 + 1);
-        (0..5).for_each(|n| about[4 + n] = get(at.wrapping_add(n)));
+        (0..either(5, 6)).for_each(|n| about[4 + n] = get(at.wrapping_add(n)));
         return tell(window, &mut about);
     }
     let text = (flags & 1 == 0).then(|| String::from_utf16_lossy(&text_at(get(at.wrapping_add(1)), wide)).to_lowercase());
-    let data = get(at.wrapping_add(2)) as i64;
-    let fits = |n: &i64| match &text {
+    let data = get(at.wrapping_add(2)) as Long;
+    let fits = |n: &Long| match &text {
         None => with(window, |t| t.all[*n as usize].data == data) == Some(true),
         Some(text) => {
             let own = String::from_utf16_lossy(&text_of(window, *n as usize, 0)).to_lowercase();
@@ -1018,7 +1019,7 @@ fn find(window: u64, after: i64, at: *const u64, wide: bool) -> i64 {
 
 // The name of a thing, changed in its place.
 
-fn begin_edit(window: u64, n: usize) -> u64 {
+fn begin_edit(window: Word, n: usize) -> Word {
     if n >= count(window) {
         return 0;
     }
@@ -1052,14 +1053,14 @@ fn begin_edit(window: u64, n: usize) -> u64 {
     send(edit, 0xb1, 0, -1);
     edit
 }
-fn end_edit(window: u64, keep: bool) {
+fn end_edit(window: Word, keep: bool) {
     let Some((edit, n, wide)) = with(window, |t| (mem::replace(&mut t.edit, 0), t.edited, t.wide)) else { return };
     if edit == 0 {
         return;
     }
     let text = window::with(edit, |w| w.text.clone()).unwrap_or_default();
     let mut words: Vec<u8> = if wide { text.iter().chain([&0]).flat_map(|u| u.to_le_bytes()).collect() } else { String::from_utf16_lossy(&text).bytes().chain([0]).collect() };
-    let item = Item { mask: 1, item: n as i32, text: if keep { words.as_mut_ptr() as u64 } else { 0 }, room: words.len() as i32, ..EMPTY };
+    let item = Item { mask: 1, item: n as i32, text: if keep { words.as_mut_ptr() as Word } else { 0 }, room: words.len() as i32, ..EMPTY };
     // LVN_ENDLABELEDIT: the program says whether it is so.
     let fine = tell(window, &mut AboutItem { head: head(window, if wide { -176 } else { -106 }), item }) != 0;
     if keep && fine {
@@ -1072,7 +1073,7 @@ fn end_edit(window: u64, keep: bool) {
 
 // Keys and pointer.
 
-fn go(window: u64, to: usize) {
+fn go(window: Word, to: usize) {
     let (control, shift) = (message::key_state(vk::CONTROL.into()) < 0, message::key_state(vk::SHIFT.into()) < 0);
     if control && !shift {
         set_state(window, to, FOCUSED, FOCUSED);
@@ -1081,7 +1082,7 @@ fn go(window: u64, to: usize) {
     }
     show(window, to);
 }
-fn key(window: u64, code: u16) {
+fn key(window: Word, code: u16) {
     // LVN_KEYDOWN
     #[repr(C, packed(4))]
     struct Key(Head, u16, u32);
@@ -1091,7 +1092,7 @@ fn key(window: u64, code: u16) {
         return;
     }
     let at = has_focus(window);
-    let last = s.count as i64 - 1;
+    let last = s.count as Long - 1;
     let page = match s.view { COLUMNS => s.rows() - 1, LIST => s.rows() * (s.client.0 / s.cell.0).max(1), _ => (s.client.1 / s.cell.1).max(1) * s.across() }.max(1);
     let (up, left) = match s.view { COLUMNS => (1, 0), LIST => (1, s.rows()), _ => (s.across(), 1) };
     let by = match code {
@@ -1134,15 +1135,15 @@ fn key(window: u64, code: u16) {
         }
         _ => return,
     };
-    go(window, at.map_or(0, |n| (n as i64 + i64::from(by)).clamp(0, last) as usize));
+    go(window, at.map_or(0, |n| (n as Long + Long::from(by)).clamp(0, last) as usize));
 }
-fn turn_check(window: u64, n: usize) {
+fn turn_check(window: Word, n: usize) {
     let now = with(window, |t| t.states.get(n).map_or(0, |s| s >> 12 & 0xf)).unwrap_or(0);
     if now != 0 {
         set_state(window, n, if now == 1 { 0x2000 } else { 0x1000 }, 0xf000);
     }
 }
-fn letter(window: u64, unit: u16) {
+fn letter(window: Word, unit: u16) {
     if unit < 32 {
         return;
     }
@@ -1159,15 +1160,15 @@ fn letter(window: u64, unit: u16) {
     let first = text.chars().next().unwrap_or(' ');
     let again = text.chars().all(|c| c == first);
     let wanted: Vec<u16> = if again { String::from(first) } else { text }.encode_utf16().chain([0]).collect();
-    let from = has_focus(window).map_or(-1, |n| n as i64) - i64::from(!again);
-    let record = [0x2au64, wanted.as_ptr() as u64, 0, 0, 0];
+    let from = has_focus(window).map_or(-1, |n| n as Long) - Long::from(!again);
+    let record = [0x2a as Word, wanted.as_ptr() as Word, 0, 0, 0];
     let found = find(window, from, record.as_ptr(), true);
     if found >= 0 {
         choose(window, found as usize, false, false);
         show(window, found as usize);
     }
 }
-fn pressed(window: u64, what: u32, w: u64, l: i64) {
+fn pressed(window: Word, what: u32, w: Word, l: Long) {
     let at = unpair(l);
     end_edit(window, true);
     if focused() != window {
@@ -1212,7 +1213,7 @@ fn pressed(window: u64, what: u32, w: u64, l: i64) {
 }
 /// Until the button is let go: a thing that is moved begins a drag; on nothing
 /// a frame chooses what is in it.
-fn drag_or_click(window: u64, n: Option<usize>, from: Point, right: bool, only_then: bool) {
+fn drag_or_click(window: Word, n: Option<usize>, from: Point, right: bool, only_then: bool) {
     let before: Vec<u32> = with(window, |t| t.states.clone()).unwrap_or_default();
     let frames = n.is_none() && !right && window::style(window) & 4 == 0;
     message::set_capture(window);
@@ -1252,7 +1253,7 @@ fn drag_or_click(window: u64, n: Option<usize>, from: Point, right: bool, only_t
     }
 }
 
-fn set_font(window: u64, font: u64) {
+fn set_font(window: Word, font: Word) {
     let titles = with(window, |t| {
         t.font = font;
         t.titles
@@ -1266,12 +1267,12 @@ fn read_column(from: *const u8, title: &mut Title, wide: bool) -> Option<usize> 
     let mask = word(0);
     if mask & 1 != 0 { title.format = word(4) & 3 | title.format & 0x600 | (word(4) & 0x800) }
     if mask & 2 != 0 { title.width = (word(8) as i32).max(0) }
-    if mask & 4 != 0 { title.text = text_at(get(from.wrapping_add(16).cast()), wide) }
-    if mask & 8 != 0 { title.data = i64::from(word(28)) }
-    if mask & 0x10 != 0 { title.image = word(32) as i32 }
-    (mask & 0x20 != 0).then(|| word(36) as usize)
+    if mask & 4 != 0 { title.text = text_at(get(from.wrapping_add(either(16, 12)).cast()), wide) }
+    if mask & 8 != 0 { title.data = word(either(28, 20)) as Long }
+    if mask & 0x10 != 0 { title.image = word(either(32, 24)) as i32 }
+    (mask & 0x20 != 0).then(|| word(either(36, 28)) as usize)
 }
-pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn proc(window: Word, what: u32, w: Word, l: Long) -> Long {
     let titles_of = || with(window, |t| t.titles).unwrap_or(0);
     match what {
         wm::NCCREATE => {
@@ -1337,7 +1338,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             set_font(window, w);
             return 0;
         }
-        wm::GETFONT => return with(window, |t| t.font as i64).unwrap_or(0),
+        wm::GETFONT => return with(window, |t| t.font as Long).unwrap_or(0),
         wm::SETREDRAW => {
             with(window, |t| t.still = w == 0);
             if w != 0 {
@@ -1392,7 +1393,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         wm::COMMAND => {
             // The field lost the keys: what is in it counts.
-            if l != 0 && with(window, |t| t.edit as i64) == Some(l) && w >> 16 == 0x200 {
+            if l != 0 && with(window, |t| t.edit as Long) == Some(l) && w >> 16 == 0x200 {
                 end_edit(window, true);
             }
             return 0;
@@ -1400,11 +1401,11 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         wm::NOTIFY => {
             let about = get(l as *const Head);
             if about.from == titles_of() && about.from != 0 {
-                let n = get((l as *const i32).wrapping_add(6));
+                let n = get((l as *const i32).wrapping_add(either(6, 3)));
                 match about.code {
                     -301 | -321 | -307 | -327 => lay_out(window),
                     -305 | -325 => {
-                        send(window, 0x101e, n as u64, -1);
+                        send(window, 0x101e, n as Word, -1);
                     }
                     // LVN_COLUMNCLICK
                     -302 | -322 => {
@@ -1417,21 +1418,21 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 return 0;
             }
         }
-        0x1000 => return with(window, |t| t.colours[0].into()).unwrap_or(0),
+        0x1000 => return with(window, |t| t.colours[0] as Long).unwrap_or(0),
         0x1001 | 0x1024 | 0x1026 => {
             with(window, |t| t.colours[match what { 0x1001 => 0, 0x1026 => 1, _ => 2 }] = l as u32);
             redraw(window);
             return 1;
         }
-        0x1023 => return with(window, |t| t.colours[2].into()).unwrap_or(0),
-        0x1025 => return with(window, |t| t.colours[1].into()).unwrap_or(0),
-        0x1002 => return with(window, |t| t.images.get(w as usize).map_or(0, |i| *i as i64)).unwrap_or(0),
+        0x1023 => return with(window, |t| t.colours[2] as Long).unwrap_or(0),
+        0x1025 => return with(window, |t| t.colours[1] as Long).unwrap_or(0),
+        0x1002 => return with(window, |t| t.images.get(w as usize).map_or(0, |i| *i as Long)).unwrap_or(0),
         0x1003 => {
-            let old = with(window, |t| t.images.get_mut(w as usize).map_or(0, |i| mem::replace(i, l as u64))).unwrap_or(0);
+            let old = with(window, |t| t.images.get_mut(w as usize).map_or(0, |i| mem::replace(i, l as Word))).unwrap_or(0);
             lay_out(window);
-            return old as i64;
+            return old as Long;
         }
-        0x1004 => return count(window) as i64,
+        0x1004 => return count(window) as Long,
         0x1005 | 0x104b => {
             let item = read_item(l as *const u8);
             let (n, sub, to) = (item.item as usize, item.sub.max(0) as usize, l as *mut u8);
@@ -1439,11 +1440,11 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 return 0;
             }
             if item.mask & 1 != 0 { text_to(&text_of(window, n, sub), item.text, item.room.max(0) as usize, what == 0x104b); }
-            if item.mask & 2 != 0 { put(to.wrapping_add(36).cast(), image_of(window, n, sub)) }
+            if item.mask & 2 != 0 { put(to.wrapping_add(either(36, 28)).cast(), image_of(window, n, sub)) }
             let Some((data, state, indent)) = with(window, |t| (t.all.get(n).map_or(0, |t| t.data), t.states[n], t.all.get(n).map_or(0, |t| t.indent))) else { return 0 };
-            if item.mask & 4 != 0 { put(to.wrapping_add(40).cast(), data) }
+            if item.mask & 4 != 0 { put(to.wrapping_add(either(40, 32)).cast(), data) }
             if item.mask & 8 != 0 { put(to.wrapping_add(12).cast(), state & item.state_mask) }
-            if item.mask & 0x10 != 0 { put(to.wrapping_add(48).cast(), indent) }
+            if item.mask & 0x10 != 0 { put(to.wrapping_add(either(48, 36)).cast(), indent) }
             return 1;
         }
         0x1006 | 0x104c => return set_item(window, &read_item(l as *const u8), what == 0x104c).into(),
@@ -1453,8 +1454,8 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             remove_all(window);
             return 1;
         }
-        0x100c => return next(window, i64::from(w as i32), l as u32),
-        0x100d | 0x1053 => return find(window, i64::from(w as i32), l as *const u64, what == 0x1053),
+        0x100c => return next(window, Long::from(w as i32), l as u32),
+        0x100d | 0x1053 => return find(window, Long::from(w as i32), l as *const Word, what == 0x1053),
         0x100e => {
             let s = shape(window);
             if w as usize >= s.count {
@@ -1471,7 +1472,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             put(l as *mut Point, (place.left, place.top));
             return ((w as usize) < s.count).into();
         }
-        0x1011 | 0x1057 => return (common::measure(with(window, |t| t.font).unwrap_or(0), &text_at(l as u64, what == 0x1057)).0 + 12).into(),
+        0x1011 | 0x1057 => return (common::measure(with(window, |t| t.font).unwrap_or(0), &text_at(l as Word, what == 0x1057)).0 + 12).into(),
         0x1012 | 0x1039 => {
             // LVHITTESTINFO: point, flags, item, sub
             let to = l as *mut i32;
@@ -1482,7 +1483,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             if what == 0x1039 {
                 put(to.wrapping_add(4), sub as i32);
             }
-            return n.map_or(-1, |n| n as i64);
+            return n.map_or(-1, |n| n as Long);
         }
         0x1013 => {
             show(window, w as usize);
@@ -1501,8 +1502,8 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             redraw(window);
             return 1;
         }
-        0x1017 | 0x1076 => return begin_edit(window, w as usize) as i64,
-        0x1018 => return with(window, |t| t.edit as i64).unwrap_or(0),
+        0x1017 | 0x1076 => return begin_edit(window, w as usize) as Long,
+        0x1018 => return with(window, |t| t.edit as Long).unwrap_or(0),
         0x101b | 0x1061 | 0x101a | 0x1060 => {
             let (wide, inserts) = (matches!(what, 0x1061 | 0x1060), matches!(what, 0x101b | 0x1061));
             let titles = titles_of();
@@ -1524,9 +1525,9 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let mask = get(to.cast::<u32>());
             if mask & 1 != 0 { put(to.wrapping_add(4).cast(), title.format & 0x803) }
             if mask & 2 != 0 { put(to.wrapping_add(8).cast(), title.width) }
-            if mask & 4 != 0 { text_to(&title.text, get(to.wrapping_add(16).cast()), get(to.wrapping_add(24).cast::<i32>()).max(0) as usize, what == 0x105f); }
-            if mask & 8 != 0 { put(to.wrapping_add(28).cast(), title.data as i32) }
-            if mask & 0x10 != 0 { put(to.wrapping_add(32).cast(), title.image) }
+            if mask & 4 != 0 { text_to(&title.text, get(to.wrapping_add(either(16, 12)).cast()), get(to.wrapping_add(either(24, 16)).cast::<i32>()).max(0) as usize, what == 0x105f); }
+            if mask & 8 != 0 { put(to.wrapping_add(either(28, 20)).cast(), title.data as i32) }
+            if mask & 0x10 != 0 { put(to.wrapping_add(either(32, 24)).cast(), title.image) }
             return 1;
         }
         0x101c => {
@@ -1560,8 +1561,8 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             lay_out(window);
             return done.into();
         }
-        0x101f => return titles_of() as i64,
-        0x1027 => return match view(window) { COLUMNS | LIST => shape(window).seen().start as i64, _ => 0 },
+        0x101f => return titles_of() as Long,
+        0x1027 => return match view(window) { COLUMNS | LIST => shape(window).seen().start as Long, _ => 0 },
         0x1028 => {
             let s = shape(window);
             return match s.view { COLUMNS => s.rows(), LIST => s.rows() * (s.client.0 / s.cell.0).max(1), _ => s.count as i32 }.into();
@@ -1573,12 +1574,12 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         0x102b => {
             let item = l as *const u32;
-            return set_states(window, i64::from(w as i32), get(item.wrapping_add(3)), get(item.wrapping_add(4))).into();
+            return set_states(window, Long::from(w as i32), get(item.wrapping_add(3)), get(item.wrapping_add(4))).into();
         }
-        0x102c => return with(window, |t| t.states.get(w as usize).map_or(0, |s| (s & l as u32).into())).unwrap_or(0),
+        0x102c => return with(window, |t| t.states.get(w as usize).map_or(0, |s| (s & l as u32) as Long)).unwrap_or(0),
         0x102d | 0x1073 | 0x102e | 0x1074 => {
             let at = l as *const u8;
-            let (sub, text, room) = (get(at.wrapping_add(8).cast::<i32>()), get(at.wrapping_add(24).cast::<u64>()), get(at.wrapping_add(32).cast::<i32>()));
+            let (sub, text, room) = (get(at.wrapping_add(8).cast::<i32>()), get(at.wrapping_add(either(24, 20)).cast::<Word>()), get(at.wrapping_add(either(32, 24)).cast::<i32>()));
             let wide = matches!(what, 0x1073 | 0x1074);
             if matches!(what, 0x102e | 0x1074) {
                 return set_item(window, &Item { mask: 1, item: w as i32, sub, text, ..EMPTY }, wide).into();
@@ -1586,7 +1587,7 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             if w as usize >= count(window) {
                 return 0;
             }
-            return text_to(&text_of(window, w as usize, sub.max(0) as usize), text, room.max(0) as usize, wide) as i64;
+            return text_to(&text_of(window, w as usize, sub.max(0) as usize), text, room.max(0) as usize, wide) as Long;
         }
         0x102f => {
             // Only the program knows them; elsewhere it is a hint.
@@ -1602,8 +1603,8 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return 1;
         }
-        0x1030 | 0x1051 => return sort(window, w, l as u64, what == 0x1051).into(),
-        0x1032 => return with(window, |t| t.states.iter().filter(|s| **s & SELECTED != 0).count() as i64).unwrap_or(0),
+        0x1030 | 0x1051 => return sort(window, w, l as Word, what == 0x1051).into(),
+        0x1032 => return with(window, |t| t.states.iter().filter(|s| **s & SELECTED != 0).count() as Long).unwrap_or(0),
         0x1033 => {
             let cell = shape(window).cell;
             return pair(cell.0, cell.1);
@@ -1628,9 +1629,9 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 with(window, |t| t.images[2] = made);
             }
             lay_out(window);
-            return old.into();
+            return old as Long;
         }
-        0x1037 => return with(window, |t| t.ex.into()).unwrap_or(0),
+        0x1037 => return with(window, |t| t.ex as Long).unwrap_or(0),
         0x1038 => {
             let to = l as *mut Place;
             let asked = get(to);
@@ -1642,13 +1643,13 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         0x103a => return send(titles_of(), 0x1212, w, l),
         0x103b => return send(titles_of(), 0x1211, w, l),
-        0x1042 => return with(window, |t| t.mark.map_or(-1, |m| m as i64)).unwrap_or(-1),
-        0x1043 => return with(window, |t| mem::replace(&mut t.mark, usize::try_from(l as i32).ok()).map_or(-1, |m| m as i64)).unwrap_or(-1),
+        0x1042 => return with(window, |t| t.mark.map_or(-1, |m| m as Long)).unwrap_or(-1),
+        0x1043 => return with(window, |t| mem::replace(&mut t.mark, usize::try_from(l as i32).ok()).map_or(-1, |m| m as Long)).unwrap_or(-1),
         0x108e => {
             window::with(window, |v| v.style = v.style & !3 | (w as u32).min(3));
             return send(window, wm::STYLECHANGED, 0, 0) + 1;
         }
-        0x108f => return view(window).into(),
+        0x108f => return view(window) as Long,
         0x10b6 => {
             let s = shape(window);
             return (s.seen().contains(&(w as usize)) && s.place(w as usize).top < s.client.1).into();
@@ -1658,22 +1659,22 @@ pub extern "win64" fn proc(window: u64, what: u32, w: u64, l: i64) -> i64 {
     window::default_w(window, what, w, l)
 }
 /// One more line with a picture and its texts, for ourselves.
-pub fn add_row(window: u64, image: i32, texts: &[&str]) {
+pub fn add_row(window: Word, image: i32, texts: &[&str]) {
     with(window, |t| {
         t.all.push(Thing { texts: texts.iter().map(|t| Text::Is(t.encode_utf16().collect())).collect(), images: vec![image], ..Thing::default() });
         t.states.push(0);
     });
 }
-pub fn add_title(window: u64, text: &str, width: i32, right: bool) {
+pub fn add_title(window: Word, text: &str, width: i32, right: bool) {
     let titles = with(window, |t| t.titles).unwrap_or(0);
     insert_title(titles, usize::MAX, Title { text: text.encode_utf16().collect(), width, format: right.into(), data: 0, image: 0 }, None);
 }
 /// Only the lines that are chosen.
-pub fn chosen(window: u64) -> Vec<usize> {
+pub fn chosen(window: Word) -> Vec<usize> {
     with(window, |t| (0..t.states.len()).filter(|&n| t.states[n] & SELECTED != 0).collect()).unwrap_or_default()
 }
 /// An empty and a full box; trees have a picture for no box before them.
-pub fn check_pictures(none_first: bool) -> u64 {
+pub fn check_pictures(none_first: bool) -> Word {
     let list = common::list_create(16, 16, 0x20, 2, 0);
     for on in [None, Some(0), Some(1)].into_iter().skip(usize::from(!none_first)) {
         let dc = gdi::compatible_dc(0);

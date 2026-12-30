@@ -5,6 +5,7 @@
 use alloc::{string::String, vec::Vec};
 use core::mem;
 
+use crate::{WORD, Unread, Word};
 use crate::global::Global;
 use crate::message::{self, focused};
 use crate::raw::{bytes, get, give, length, maybe, put};
@@ -21,53 +22,53 @@ const NO_MEMORY: u32 = 0x8007_000e;
 struct State {
     begun: u32,
     /// Windows that take what is dropped, and their IDropTarget.
-    targets: Vec<(u64, u64)>,
+    targets: Vec<(Word, Word)>,
 }
 static STATE: Global<State> = Global::new(State { begun: 0, targets: Vec::new() });
 
 /// Call a function of an object by its number: `this` and up to five words.
 macro_rules! method {
     ($object:expr, $n:literal, ($($kind:ty),*) $(, $value:expr)*) => {{
-        let object: u64 = $object;
-        let at: u64 = get(get(object as *const u64).wrapping_add($n * 8) as *const u64);
+        let object: Word = $object;
+        let at: Word = get(get(object as *const Word).wrapping_add($n * 8) as *const Word);
         // SAFETY: the program says that this is an object of this interface.
-        let call: extern "win64" fn(u64 $(, $kind)*) -> u32 = unsafe { mem::transmute(at) };
+        let call: extern "win64" fn(Word $(, $kind)*) -> u32 = unsafe { mem::transmute(at) };
         call(object $(, $value)*)
     }};
 }
-pub fn add_ref(object: u64) {
+pub fn add_ref(object: Word) {
     method!(object, 1, ());
 }
-pub fn release(object: u64) {
+pub fn release(object: Word) {
     method!(object, 2, ());
 }
 
-pub extern "win64" fn begin(_zero: u64) -> u32 {
+pub extern "win64" fn begin(_zero: Word) -> u32 {
     let mut state = STATE.get();
     state.begun += 1;
     // S_FALSE for the second time
     (state.begun > 1).into()
 }
-pub extern "win64" fn begin_ex(zero: u64, _how: u32) -> u32 {
+pub extern "win64" fn begin_ex(zero: Word, _how: u32) -> u32 {
     begin(zero)
 }
 pub extern "win64" fn end() {
     let mut state = STATE.get();
     state.begun = state.begun.saturating_sub(1);
 }
-pub extern "win64" fn take(size: u64) -> u64 {
+pub extern "win64" fn take(size: Word) -> Word {
     memory::take(size as usize, 0)
 }
-pub extern "win64" fn give_back(at: u64) {
+pub extern "win64" fn give_back(at: Word) {
     memory::give(at);
 }
-pub extern "win64" fn resize(at: u64, size: u64) -> u64 {
+pub extern "win64" fn resize(at: Word, size: Word) -> Word {
     if at == 0 {
         return take(size);
     }
     memory::local_realloc(at, size, 2)
 }
-pub extern "win64" fn create(_class: u64, _outer: u64, _context: u32, _interface: u64, to: *mut u64) -> u32 {
+pub extern "win64" fn create(_class: Word, _outer: Word, _context: u32, _interface: Word, to: *mut Word) -> u32 {
     maybe(to, 0);
     NOT_REGISTERED
 }
@@ -89,7 +90,7 @@ fn guid(text: &str) -> Option<[u8; 16]> {
     out[4..6].copy_from_slice(&u16::from_str_radix(parts[1], 16).ok()?.to_le_bytes());
     out[6..8].copy_from_slice(&u16::from_str_radix(parts[2], 16).ok()?.to_le_bytes());
     out[8..10].copy_from_slice(&u16::from_str_radix(parts[3], 16).ok()?.to_be_bytes());
-    out[10..].copy_from_slice(&u64::from_str_radix(parts[4], 16).ok()?.to_be_bytes()[2..]);
+    out[10..].copy_from_slice(&Word::from_str_radix(parts[4], 16).ok()?.to_be_bytes()[2..]);
     Some(out)
 }
 fn guid_text(id: &[u8]) -> String {
@@ -114,7 +115,7 @@ pub extern "win64" fn guid_to_text(id: *const u8, to: *mut u16, room: i32) -> i3
     give(to, &guid_text(bytes(id, 16)).encode_utf16().collect::<Vec<_>>());
     39
 }
-pub extern "win64" fn guid_as_text(id: *const u8, to: *mut u64) -> u32 {
+pub extern "win64" fn guid_as_text(id: *const u8, to: *mut Word) -> u32 {
     let at = take(78);
     put(to, at);
     if at == 0 {
@@ -138,7 +139,7 @@ pub extern "win64" fn new_guid(to: *mut u8) -> u32 {
 
 const ALREADY: u32 = 0x8004_0101;
 const NOT_THERE: u32 = 0x8004_0100;
-pub extern "win64" fn accept(window: u64, target: u64) -> u32 {
+pub extern "win64" fn accept(window: Word, target: Word) -> u32 {
     if window::is_window(window) == 0 {
         return 0x8004_0102;
     }
@@ -152,7 +153,7 @@ pub extern "win64" fn accept(window: u64, target: u64) -> u32 {
     STATE.get().targets.push((window, target));
     0
 }
-pub extern "win64" fn accept_no_more(window: u64) -> u32 {
+pub extern "win64" fn accept_no_more(window: Word) -> u32 {
     let found = {
         let mut state = STATE.get();
         state.targets.iter().position(|t| t.0 == window).map(|n| state.targets.swap_remove(n).1)
@@ -163,7 +164,7 @@ pub extern "win64" fn accept_no_more(window: u64) -> u32 {
     })
 }
 /// The window under the pointer or one it is in that takes things.
-fn target_at(at: Point) -> u64 {
+fn target_at(at: Point) -> Word {
     let mut window = window::at_point(0, at, true);
     while window != 0 {
         if let Some(target) = STATE.get().targets.iter().find(|t| t.0 == window) {
@@ -183,8 +184,8 @@ fn keys() -> u32 {
 const DROP: u32 = 0x0004_0100;
 const CANCEL: u32 = 0x0004_0101;
 /// DoDragDrop: until the source says that it is dropped or not.
-pub extern "win64" fn drag(data: u64, source: u64, allowed: u32, done: *mut u32) -> u32 {
-    let (mut over, mut effect) = (0u64, 0u32);
+pub extern "win64" fn drag(data: Word, source: Word, allowed: u32, done: *mut u32) -> u32 {
+    let (mut over, mut effect) = (0 as Word, 0u32);
     let window = focused();
     message::set_capture(window);
     let mut answer = 0;
@@ -193,7 +194,7 @@ pub extern "win64" fn drag(data: u64, source: u64, allowed: u32, done: *mut u32)
         if !esc && !matches!(m.what, wm::MOUSEMOVE | wm::LBUTTONUP | 0x205 | wm::KEYDOWN | wm::KEYUP) && message::captured() == window {
             return true;
         }
-        let (keys, at) = (keys(), (m.at.0 as u32 as u64) | (m.at.1 as u32 as u64) << 32);
+        let (keys, at) = (keys(), crate::joined(m.at.0 as u32, m.at.1 as u32));
         answer = method!(source, 3, (u32, u32), esc.into(), keys);
         if message::captured() != window && answer == 0 {
             answer = CANCEL;
@@ -205,7 +206,7 @@ pub extern "win64" fn drag(data: u64, source: u64, allowed: u32, done: *mut u32)
             }
             (over, effect) = (now, allowed);
             if now != 0 {
-                method!(now, 3, (u64, u32, u64, *mut u32), data, keys, at, &raw mut effect);
+                method!(now, 3, (Word, u32, u64, *mut u32), data, keys, at, &raw mut effect);
             }
         } else if now != 0 && answer == 0 {
             effect = allowed;
@@ -222,7 +223,7 @@ pub extern "win64" fn drag(data: u64, source: u64, allowed: u32, done: *mut u32)
         }
         if answer == DROP && over != 0 && effect & 7 != 0 {
             effect = allowed;
-            method!(over, 6, (u64, u32, u64, *mut u32), data, keys, at, &raw mut effect);
+            method!(over, 6, (Word, u32, u64, *mut u32), data, keys, at, &raw mut effect);
         } else if over != 0 {
             method!(over, 5, ());
             effect = 0;
@@ -238,11 +239,11 @@ pub extern "win64" fn drag(data: u64, source: u64, allowed: u32, done: *mut u32)
 
 // Texts that know how long they are: four bytes before the first letter.
 
-pub extern "win64" fn text_of(from: *const u16, count: u32) -> u64 {
+pub extern "win64" fn text_of(from: *const u16, count: u32) -> Word {
     text_of_bytes(from.cast(), count.saturating_mul(2))
 }
 /// `SysAllocStringByteLen`: any bytes.
-pub extern "win64" fn text_of_bytes(from: *const u8, count: u32) -> u64 {
+pub extern "win64" fn text_of_bytes(from: *const u8, count: u32) -> Word {
     let size = count as usize;
     let at = memory::take(size + 10, 0);
     if at == 0 {
@@ -255,23 +256,23 @@ pub extern "win64" fn text_of_bytes(from: *const u8, count: u32) -> u64 {
         crate::raw::room(to, size).copy_from_slice(crate::raw::bytes(from, size));
     }
     put(to.wrapping_add(size).cast(), [0u8; 2]);
-    to as u64
+    to as Word
 }
-pub extern "win64" fn new_text(from: *const u16) -> u64 {
+pub extern "win64" fn new_text(from: *const u16) -> Word {
     if from.is_null() { 0 } else { text_of(from, length(from, u32::MAX as usize) as u32) }
 }
-pub extern "win64" fn free_text(at: u64) {
+pub extern "win64" fn free_text(at: Word) {
     if at != 0 {
         memory::give(at - 8);
     }
 }
-pub extern "win64" fn text_bytes(at: u64) -> u32 {
+pub extern "win64" fn text_bytes(at: Word) -> u32 {
     if at == 0 { 0 } else { get((at - 4) as *const u32) }
 }
-pub extern "win64" fn text_length(at: u64) -> u32 {
+pub extern "win64" fn text_length(at: Word) -> u32 {
     text_bytes(at) / 2
 }
-pub extern "win64" fn again(at: *mut u64, from: *const u16) -> i32 {
+pub extern "win64" fn again(at: *mut Word, from: *const u16) -> i32 {
     let new = new_text(from);
     if new == 0 && !from.is_null() {
         return 0;
@@ -280,11 +281,18 @@ pub extern "win64" fn again(at: *mut u64, from: *const u16) -> i32 {
     put(at, new);
     1
 }
-pub extern "win64" fn new_variant(at: *mut [u64; 3]) {
+/// VARIANT and PROPVARIANT: what kind of value, and it.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Variant {
+    kind: [u16; 4],
+    value: [Word; 2],
+}
+pub extern "win64" fn new_variant(at: *mut Variant) {
     put(at.cast::<u16>(), 0);
 }
-pub extern "win64" fn clear_variant(at: *mut [u64; 3]) -> u32 {
-    let value = at.wrapping_byte_add(8).cast::<u64>();
+pub extern "win64" fn clear_variant(at: *mut Variant) -> u32 {
+    let value = at.wrapping_byte_add(8).cast::<Word>();
     match get(at.cast::<u16>()) {
         // VT_BSTR, VT_DISPATCH, VT_UNKNOWN
         8 => free_text(get(value)),
@@ -300,36 +308,36 @@ pub extern "win64" fn clear_variant(at: *mut [u64; 3]) -> u32 {
 // Writing by several keys: WolfOS' own keyboard is one key for one letter, so
 // no window has a context for it.
 
-pub extern "win64" fn no_context(_window: u64) -> u64 {
+pub extern "win64" fn no_context<const N: usize>(_: Unread<N>) -> Word {
     0
 }
-pub extern "win64" fn not_done() -> u32 {
+pub extern "win64" fn not_done<const N: usize>(_: Unread<N>) -> u32 {
     0
 }
 /// ImmGetCompositionString: IMM_ERROR_GENERAL
-pub extern "win64" fn no_composition() -> i32 {
+pub extern "win64" fn no_composition<const N: usize>(_: Unread<N>) -> i32 {
     -2
 }
-pub extern "win64" fn default_keyboard_window(_window: u64) -> u64 {
+pub extern "win64" fn default_keyboard_window(_window: Word) -> Word {
     0
 }
 
 /// `VariantCopy`: what the old one owned goes, and what the new one owns is its
 /// own.
-pub extern "win64" fn copy_variant(to: *mut [u64; 3], from: *const [u64; 3]) -> u32 {
+pub extern "win64" fn copy_variant(to: *mut Variant, from: *const Variant) -> u32 {
     if to.cast_const() == from {
         return 0;
     }
     let mut new = get(from);
-    match new[0] as u16 {
-        8 if new[1] != 0 => {
-            new[1] = text_of_bytes(new[1] as *const u8, text_bytes(new[1]));
-            if new[1] == 0 {
+    match new.kind[0] {
+        8 if new.value[0] != 0 => {
+            new.value[0] = text_of_bytes(new.value[0] as *const u8, text_bytes(new.value[0]));
+            if new.value[0] == 0 {
                 return NO_MEMORY;
             }
         }
-        9 | 13 if new[1] != 0 => {
-            method!(new[1], 1, ());
+        9 | 13 if new.value[0] != 0 => {
+            method!(new.value[0], 1, ());
         }
         ..=25 | 0x4000..=0x5fff => {}
         _ => return 0x8002_0008,
@@ -341,14 +349,14 @@ pub extern "win64" fn copy_variant(to: *mut [u64; 3], from: *const [u64; 3]) -> 
     answer
 }
 /// PropVariantClear: the kinds that own something.
-pub extern "win64" fn clear_property(at: *mut [u64; 3]) -> u32 {
-    let value = get(at.wrapping_byte_add(8).cast::<u64>());
+pub extern "win64" fn clear_property(at: *mut Variant) -> u32 {
+    let value = get(at.wrapping_byte_add(8).cast::<Word>());
     match get(at.cast::<u16>()) {
         // VT_LPSTR, VT_LPWSTR, VT_CLSID; VT_BLOB with its size before it
         30 | 31 | 72 => memory::give(value),
-        65 => memory::give(get(at.wrapping_byte_add(16).cast::<u64>())),
+        65 => memory::give(get(at.wrapping_byte_add(8 + WORD).cast::<Word>())),
         _ => return clear_variant(at),
     }
-    put(at, [0; 3]);
+    put(at, Variant::default());
     0
 }

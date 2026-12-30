@@ -5,6 +5,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 use core::mem;
 
+use crate::{Long, WORD, Word, either};
 use crate::gdi;
 use crate::global::Global;
 use crate::message::{self, give_text, send};
@@ -21,24 +22,23 @@ use wolfos_winpe::resource::Name;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Head {
-    pub from: u64,
-    pub id: u64,
+    pub from: Word,
+    pub id: Word,
     pub code: i32,
-    pub zero: u32,
 }
-pub fn head(window: u64, code: i32) -> Head {
-    Head { from: window, id: crate::control::id(window), code, zero: 0 }
+pub fn head(window: Word, code: i32) -> Head {
+    Head { from: window, id: crate::control::id(window), code }
 }
 /// WM_NOTIFY with a record that begins with a `Head`.
-pub fn tell<T>(window: u64, record: &mut T) -> i64 {
+pub fn tell<T>(window: Word, record: &mut T) -> Long {
     let to = window::with(window, |w| if w.style & ws::CHILD != 0 { w.parent } else { w.owner }).unwrap_or(0);
-    if to == 0 { 0 } else { send(to, wm::NOTIFY, crate::control::id(window), &raw mut *record as i64) }
+    if to == 0 { 0 } else { send(to, wm::NOTIFY, crate::control::id(window), &raw mut *record as Long) }
 }
-pub fn notify(window: u64, code: i32) -> i64 {
+pub fn notify(window: Word, code: i32) -> Long {
     tell(window, &mut head(window, code))
 }
 /// Whether the parent takes texts as UTF-16.
-pub fn wide_parent(window: u64) -> bool {
+pub fn wide_parent(window: Word) -> bool {
     let Some((parent, proc_wide)) = ({
         let windows = window::all();
         windows.all.get(&window).map(|w| if w.parent != 0 { w.parent } else { w.owner }).and_then(|p| Some((p, windows.all.get(&p)?.proc.wide)))
@@ -51,17 +51,17 @@ pub fn wide_parent(window: u64) -> bool {
     }
 }
 /// A text a program gives by an address, in either kind.
-pub fn text_at(at: u64, wide: bool) -> Vec<u16> {
+pub fn text_at(at: Word, wide: bool) -> Vec<u16> {
     if at == 0 { Vec::new() } else if wide { units(at as *const u16) } else { narrow(at as *const u8).encode_utf16().collect() }
 }
-pub fn text_to(from: &[u16], to: u64, room: usize, wide: bool) -> usize {
+pub fn text_to(from: &[u16], to: Word, room: usize, wide: bool) -> usize {
     if wide {
         return give_text(from, to as *mut u16, room);
     }
     give_text(alloc::string::String::from_utf16_lossy(from).as_bytes(), to as *mut u8, room)
 }
 /// Draw a control in memory first, so that nobody sees it being drawn.
-pub fn painted(window: u64, given: u64, f: impl FnOnce(u64, Place)) -> i64 {
+pub fn painted(window: Word, given: Word, f: impl FnOnce(Word, Place)) -> Long {
     let (width, height) = window::client_size(window);
     let all = Place::new(0, 0, width, height);
     let mut paint = window::Paint::default();
@@ -79,19 +79,19 @@ pub fn painted(window: u64, given: u64, f: impl FnOnce(u64, Place)) -> i64 {
     }
     0
 }
-pub fn use_font(dc: u64, font: u64) {
+pub fn use_font(dc: Word, font: Word) {
     gdi::select_object(dc, if font != 0 { font } else { gdi::GUI_FONT });
     gdi::set_back_mode(dc, 1);
 }
 /// How large a text of one line is in a font.
-pub fn measure(font: u64, text: &[u16]) -> Point {
+pub fn measure(font: Word, text: &[u16]) -> Point {
     let dc = gdi::compatible_dc(0);
     use_font(dc, font);
     let size = gdi::extent(dc, text);
     gdi::delete_dc(dc);
     size
 }
-pub fn line(font: u64) -> i32 {
+pub fn line(font: Word) -> i32 {
     measure(font, &[0x57, 0x67]).1
 }
 
@@ -130,17 +130,17 @@ struct Pictures {
     marks: [usize; 15],
 }
 struct Lists {
-    all: BTreeMap<u64, Pictures>,
-    last: u64,
-    files: [u64; 2],
+    all: BTreeMap<Word, Pictures>,
+    last: Word,
+    files: [Word; 2],
 }
 static LISTS: Global<Lists> = Global::new(Lists { all: BTreeMap::new(), last: 0x494c_0000, files: [0; 2] });
 const NONE: u32 = u32::MAX;
 
-fn with_list<R>(list: u64, f: impl FnOnce(&mut Pictures) -> R) -> Option<R> {
+fn with_list<R>(list: Word, f: impl FnOnce(&mut Pictures) -> R) -> Option<R> {
     LISTS.get().all.get_mut(&list).map(f)
 }
-pub extern "win64" fn list_create(width: i32, height: i32, flags: u32, _first: i32, _grow: i32) -> u64 {
+pub extern "win64" fn list_create(width: i32, height: i32, flags: u32, _first: i32, _grow: i32) -> Word {
     if width <= 0 || height <= 0 || width > 1024 || height > 1024 {
         return 0;
     }
@@ -150,28 +150,28 @@ pub extern "win64" fn list_create(width: i32, height: i32, flags: u32, _first: i
     lists.all.insert(handle, Pictures { size: (width, height), all: Vec::new(), back: NONE, covers: flags & 0xfe == 0x20, marks: [0; 15] });
     handle
 }
-pub extern "win64" fn list_destroy(list: u64) -> u32 {
+pub extern "win64" fn list_destroy(list: Word) -> u32 {
     LISTS.get().all.remove(&list).is_some().into()
 }
-pub extern "win64" fn list_count(list: u64) -> i32 {
+pub extern "win64" fn list_count(list: Word) -> i32 {
     with_list(list, |l| l.all.len() as i32).unwrap_or(0)
 }
-pub extern "win64" fn list_size(list: u64, width: *mut i32, height: *mut i32) -> u32 {
+pub extern "win64" fn list_size(list: Word, width: *mut i32, height: *mut i32) -> u32 {
     let Some((w, h)) = with_list(list, |l| l.size) else { return 0 };
     maybe(width, w);
     maybe(height, h);
     1
 }
-pub extern "win64" fn list_set_size(list: u64, width: i32, height: i32) -> u32 {
+pub extern "win64" fn list_set_size(list: Word, width: i32, height: i32) -> u32 {
     with_list(list, |l| {
         l.size = (width, height);
         l.all.clear();
     }).is_some().into()
 }
-pub extern "win64" fn list_back(list: u64, to: u32) -> u32 {
+pub extern "win64" fn list_back(list: Word, to: u32) -> u32 {
     with_list(list, |l| mem::replace(&mut l.back, to)).unwrap_or(NONE)
 }
-pub extern "win64" fn list_get_back(list: u64) -> u32 {
+pub extern "win64" fn list_get_back(list: Word) -> u32 {
     with_list(list, |l| l.back).unwrap_or(NONE)
 }
 /// Cut a row of pictures apart; `seen` says how much of a pixel is.
@@ -188,14 +188,14 @@ fn cut(from: &Picture, size: Point, seen: impl Fn(i32, i32, u32) -> u32) -> Vec<
         Some(one)
     }).collect()
 }
-fn add(list: u64, new: Vec<Picture>) -> i32 {
+fn add(list: Word, new: Vec<Picture>) -> i32 {
     with_list(list, |l| {
         let first = l.all.len() as i32;
         l.all.extend(new);
         first
     }).unwrap_or(-1)
 }
-fn from_bitmap(list: u64, bitmap: u64, mask: u64) -> Option<Vec<Picture>> {
+fn from_bitmap(list: Word, bitmap: Word, mask: Word) -> Option<Vec<Picture>> {
     let (from, _) = gdi::bitmap_copy(bitmap)?;
     let (size, covers) = with_list(list, |l| (l.size, l.covers))?;
     let covers = covers && from.pixels.iter().any(|p| p >> 24 != 0);
@@ -207,21 +207,21 @@ fn from_bitmap(list: u64, bitmap: u64, mask: u64) -> Option<Vec<Picture>> {
         _ => 255,
     }))
 }
-pub extern "win64" fn list_add(list: u64, bitmap: u64, mask: u64) -> i32 {
+pub extern "win64" fn list_add(list: Word, bitmap: Word, mask: Word) -> i32 {
     from_bitmap(list, bitmap, mask).map_or(-1, |new| add(list, new))
 }
 /// One colour is not seen; CLR_DEFAULT takes the first pixel's.
-pub extern "win64" fn list_add_masked(list: u64, bitmap: u64, colour: u32) -> i32 {
+pub extern "win64" fn list_add_masked(list: Word, bitmap: Word, colour: u32) -> i32 {
     let (Some((from, _)), Some(size)) = (gdi::bitmap_copy(bitmap), with_list(list, |l| l.size)) else { return -1 };
     let see = if colour == 0xff00_0000 { from.pixels.first().map_or(0, |p| p & 0xff_ffff) } else { gdi::colour(colour) };
     add(list, cut(&from, size, |_, _, pixel| if pixel & 0xff_ffff == see { 0 } else { 255 }))
 }
-pub extern "win64" fn list_replace(list: u64, n: i32, bitmap: u64, mask: u64) -> u32 {
+pub extern "win64" fn list_replace(list: Word, n: i32, bitmap: Word, mask: Word) -> u32 {
     let Some(new) = from_bitmap(list, bitmap, mask).and_then(|new| new.into_iter().next()) else { return 0 };
     with_list(list, |l| l.all.get_mut(n as usize).map(|old| *old = new)).flatten().is_some().into()
 }
 /// ImageList_AddIcon is the same with -1.
-pub extern "win64" fn list_icon(list: u64, n: i32, icon: u64) -> i32 {
+pub extern "win64" fn list_icon(list: Word, n: i32, icon: Word) -> i32 {
     let (Some(size), Some(picture)) = (with_list(list, |l| l.size), sign::picture(icon)) else { return -1 };
     let picture = sign::picture_sized(&picture, size.0, size.1);
     if n < 0 {
@@ -229,7 +229,7 @@ pub extern "win64" fn list_icon(list: u64, n: i32, icon: u64) -> i32 {
     }
     with_list(list, |l| l.all.get_mut(n as usize).map(|old| *old = picture)).flatten().map_or(-1, |()| n)
 }
-pub extern "win64" fn list_remove(list: u64, n: i32) -> u32 {
+pub extern "win64" fn list_remove(list: Word, n: i32) -> u32 {
     with_list(list, |l| {
         if n < 0 {
             l.all.clear();
@@ -242,16 +242,16 @@ pub extern "win64" fn list_remove(list: u64, n: i32) -> u32 {
         there
     }).unwrap_or(false).into()
 }
-pub extern "win64" fn list_set_count(list: u64, count: u32) -> u32 {
+pub extern "win64" fn list_set_count(list: Word, count: u32) -> u32 {
     with_list(list, |l| {
         let size = l.size;
         l.all.resize_with((count as usize).min(4096), || Picture::new(size.0, size.1).unwrap_or(Picture { width: 0, height: 0, pixels: Vec::new() }));
     }).is_some().into()
 }
-pub extern "win64" fn list_get_icon(list: u64, n: i32, _flags: u32) -> u64 {
+pub extern "win64" fn list_get_icon(list: Word, n: i32, _flags: u32) -> Word {
     with_list(list, |l| l.all.get(n as usize).cloned()).flatten().map_or(0, sign::from_picture)
 }
-pub extern "win64" fn list_overlay(list: u64, n: i32, mark: i32) -> u32 {
+pub extern "win64" fn list_overlay(list: Word, n: i32, mark: i32) -> u32 {
     with_list(list, |l| l.marks.get_mut(mark as usize - 1).map(|m| *m = n as usize)).flatten().is_some().into()
 }
 /// How a picture is drawn: as it is, grey for what cannot be used, or mixed
@@ -262,7 +262,7 @@ pub enum Look {
     Grey,
     Chosen,
 }
-pub fn draw_from(list: u64, n: i32, dc: u64, at: Point, look: Look) -> bool {
+pub fn draw_from(list: Word, n: i32, dc: Word, at: Point, look: Look) -> bool {
     let Some(mut picture) = with_list(list, |l| l.all.get(n as usize).cloned()).flatten() else { return false };
     for pixel in &mut picture.pixels {
         let cover = *pixel >> 24;
@@ -278,7 +278,7 @@ pub fn draw_from(list: u64, n: i32, dc: u64, at: Point, look: Look) -> bool {
     gdi::draw_sign(dc, Place::sized(at.0, at.1, picture.width, picture.height), &picture, &[])
 }
 /// ILD_*: transparent 1, blended 2 and 4, a mark in the third byte's lower half.
-pub extern "win64" fn list_draw_ex(list: u64, n: i32, dc: u64, x: i32, y: i32, _width: i32, _height: i32, back: u32, _front: u32, style: u32) -> u32 {
+pub extern "win64" fn list_draw_ex(list: Word, n: i32, dc: Word, x: i32, y: i32, _width: i32, _height: i32, back: u32, _front: u32, style: u32) -> u32 {
     let Some((size, own)) = with_list(list, |l| (l.size, l.back)) else { return 0 };
     // CLR_DEFAULT is the list's own.
     let back = if back == 0xff00_0000 { own } else { back };
@@ -292,11 +292,11 @@ pub extern "win64" fn list_draw_ex(list: u64, n: i32, dc: u64, x: i32, y: i32, _
     }
     done.into()
 }
-pub extern "win64" fn list_draw(list: u64, n: i32, dc: u64, x: i32, y: i32, style: u32) -> u32 {
+pub extern "win64" fn list_draw(list: Word, n: i32, dc: Word, x: i32, y: i32, style: u32) -> u32 {
     list_draw_ex(list, n, dc, x, y, 0, 0, 0xff00_0000, 0, style)
 }
 /// ImageList_LoadImage: a bitmap or icon out of a module, `width` each.
-fn list_load(image: u64, width: i32, grow: i32, colour: u32, flags: u32) -> u64 {
+fn list_load(image: Word, width: i32, grow: i32, colour: u32, flags: u32) -> Word {
     if image == 0 {
         return 0;
     }
@@ -308,15 +308,15 @@ fn list_load(image: u64, width: i32, grow: i32, colour: u32, flags: u32) -> u64 
     gdi::delete_object(image);
     list
 }
-pub extern "win64" fn list_load_w(module: u64, name: u64, width: i32, grow: i32, colour: u32, kind: u32, flags: u32) -> u64 {
+pub extern "win64" fn list_load_w(module: Word, name: Word, width: i32, grow: i32, colour: u32, kind: u32, flags: u32) -> Word {
     list_load(if kind == 0 { user::image_w(module, name, 0, 0, 0, flags) } else { 0 }, width, grow, colour, flags)
 }
-pub extern "win64" fn list_load_a(module: u64, name: u64, width: i32, grow: i32, colour: u32, kind: u32, flags: u32) -> u64 {
+pub extern "win64" fn list_load_a(module: Word, name: Word, width: i32, grow: i32, colour: u32, kind: u32, flags: u32) -> Word {
     list_load(if kind == 0 { user::image_a(module, name, 0, 0, 0, flags) } else { 0 }, width, grow, colour, flags)
 }
 /// CreateMappedBitmap: a resource with the colours of the time put in place of
 /// the old greys, which are COLORMAP's or the usual four.
-pub extern "win64" fn mapped_bitmap(module: u64, name: u64, _flags: u32, map: *const u32, count: i32) -> u64 {
+pub extern "win64" fn mapped_bitmap(module: Word, name: Word, _flags: u32, map: *const u32, count: i32) -> Word {
     let bitmap = sign::load_bitmap(module, &Name::Number(name as u16));
     let Some((mut picture, _)) = gdi::bitmap_copy(bitmap) else { return 0 };
     gdi::delete_object(bitmap);
@@ -357,7 +357,7 @@ fn drawn_file(kind: u32, side: i32) -> Picture {
     }
     picture
 }
-pub fn file_list(small: bool) -> u64 {
+pub fn file_list(small: bool) -> Word {
     let known = LISTS.get().files[usize::from(small)];
     if known != 0 {
         return known;
@@ -368,7 +368,7 @@ pub fn file_list(small: bool) -> u64 {
     LISTS.get().files[usize::from(small)] = list;
     list
 }
-pub fn file_icon(kind: u32, small: bool) -> u64 {
+pub fn file_icon(kind: u32, small: bool) -> Word {
     sign::from_picture(drawn_file(kind, if small { 16 } else { 32 }))
 }
 
@@ -379,27 +379,27 @@ struct Part {
     text: Vec<u16>,
     /// SBT_*: no border 0x100, raised 0x200, drawn by the program 0x1000.
     look: u32,
-    data: i64,
-    icon: u64,
+    data: Long,
+    icon: Word,
 }
 struct Status {
     parts: Vec<Part>,
     simple: Option<Vec<u16>>,
-    font: u64,
+    font: Word,
     least: i32,
 }
 fn new_part(end: i32) -> Part {
     Part { end, text: Vec::new(), look: 0, data: 0, icon: 0 }
 }
-pub extern "win64" fn status_create_w(style: u32, text: *const u16, parent: u64, id: u32) -> u64 {
+pub extern "win64" fn status_create_w(style: u32, text: *const u16, parent: Word, id: u32) -> Word {
     let text = if text.is_null() { Vec::new() } else { units(text) };
     window::make(New { ex: 0, class: "msctls_statusbar32", text: &text, style: style | ws::CHILD, place: (0, 0, 0, 0), parent, menu: id.into(), instance: 0, with: 0 })
 }
-pub extern "win64" fn status_create_a(style: u32, text: *const u8, parent: u64, id: u32) -> u64 {
+pub extern "win64" fn status_create_a(style: u32, text: *const u8, parent: Word, id: u32) -> Word {
     let text: Vec<u16> = if text.is_null() { vec![0] } else { narrow(text).encode_utf16().chain([0]).collect() };
     status_create_w(style, text.as_ptr(), parent, id)
 }
-fn status_place(window: u64, n: usize) -> Option<Place> {
+fn status_place(window: Word, n: usize) -> Option<Place> {
     let (width, height) = window::client_size(window);
     state::<Status, _>(window, |s| {
         let left = if n == 0 { 0 } else { s.parts.get(n - 1)?.end };
@@ -407,7 +407,7 @@ fn status_place(window: u64, n: usize) -> Option<Place> {
         Some(Place::new(left, 2, if end < 0 { width } else { end - 2 }, height))
     })?
 }
-fn draw_status(window: u64, dc: u64, all: Place) {
+fn draw_status(window: Word, dc: Word, all: Place) {
     gdi::fill_colour(dc, all, 0xf0f0f0);
     gdi::fill_colour(dc, Place::new(0, 0, all.right, 1), 0xd7d7d7);
     let Some((font, simple, count)) = state::<Status, _>(window, |s| (s.font, s.simple.clone(), s.parts.len())) else { return };
@@ -424,8 +424,8 @@ fn draw_status(window: u64, dc: u64, all: Place) {
         }
         if look & 0x1000 != 0 {
             // DRAWITEMSTRUCT
-            let mut item = user::DrawItem { kind: 0, id: crate::control::id(window) as u32, item: n as u32, action: 1, state: 0, window, dc, place, data: data as u64 };
-            send(window::get_ancestor(window, 1), wm::DRAWITEM, crate::control::id(window), &raw mut item as i64);
+            let mut item = user::DrawItem { kind: 0, id: crate::control::id(window) as u32, item: n as u32, action: 1, state: 0, window, dc, place, data: data as Word };
+            send(window::get_ancestor(window, 1), wm::DRAWITEM, crate::control::id(window), &raw mut item as Long);
             continue;
         }
         let mut left = place.left + 4;
@@ -446,7 +446,7 @@ fn draw_status(window: u64, dc: u64, all: Place) {
     }
 }
 /// To the lower edge of the parent's client area.
-fn place_status(window: u64) {
+fn place_status(window: Word) {
     let (width, height) = window::client_size(window::get_ancestor(window, 1));
     let Some((font, least)) = state::<Status, _>(window, |s| (s.font, s.least)) else { return };
     let tall = (line(font) + 6).max(least + 4);
@@ -459,16 +459,16 @@ fn place_status(window: u64) {
 #[repr(C)]
 struct Click {
     head: Head,
-    item: i64,
-    data: i64,
+    item: Long,
+    data: Long,
     at: Point,
-    more: i64,
+    more: Long,
 }
-fn click(window: u64, code: i32, item: i64, data: i64, l: i64) -> i64 {
+fn click(window: Word, code: i32, item: Long, data: Long, l: Long) -> Long {
     tell(window, &mut Click { head: head(window, code), item, data, at: unpair(l), more: 0 })
 }
-extern "win64" fn status(window: u64, what: u32, w: u64, l: i64) -> i64 {
-    let with = |f: &mut dyn FnMut(&mut Status) -> i64| state::<Status, _>(window, |s| f(s)).unwrap_or(0);
+extern "win64" fn status(window: Word, what: u32, w: Word, l: Long) -> Long {
+    let with = |f: &mut dyn FnMut(&mut Status) -> Long| state::<Status, _>(window, |s| f(s)).unwrap_or(0);
     let again = || window::invalidate(window, None, false);
     match what {
         wm::NCCREATE => {
@@ -498,7 +498,7 @@ extern "win64" fn status(window: u64, what: u32, w: u64, l: i64) -> i64 {
             again();
             return 0;
         }
-        wm::GETFONT => return with(&mut |s| s.font as i64),
+        wm::GETFONT => return with(&mut |s| s.font as Long),
         wm::NCHITTEST if window::style(window) & 0x100 != 0 => {
             let place = window::place_of(window::get_ancestor(window, 2));
             let (x, y) = unpair(l);
@@ -521,7 +521,7 @@ extern "win64" fn status(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         wm::LBUTTONDOWN | wm::LBUTTONDBLCLK | 0x204 | 0x206 => {
             let at = unpair(l);
-            let count = with(&mut |s| s.parts.len() as i64);
+            let count = with(&mut |s| s.parts.len() as Long);
             let on = (0..count).find(|&n| status_place(window, n as usize).is_some_and(|p| p.holds(at.0, at.1))).unwrap_or(-2);
             // NM_CLICK, NM_DBLCLK, NM_RCLICK, NM_RDBLCLK
             let code = match what { wm::LBUTTONDOWN => -2, wm::LBUTTONDBLCLK => -3, 0x204 => -5, _ => -6 };
@@ -531,7 +531,7 @@ extern "win64" fn status(window: u64, what: u32, w: u64, l: i64) -> i64 {
         // SB_SETTEXT, _GETTEXT, _GETTEXTLENGTH in both kinds
         0x401 | 0x40b => {
             let (n, look) = ((w & 0xff) as usize, (w & 0xff00) as u32);
-            let text = if look & 0x1000 != 0 { Vec::new() } else { text_at(l as u64, what == 0x40b) };
+            let text = if look & 0x1000 != 0 { Vec::new() } else { text_at(l as Word, what == 0x40b) };
             let done = with(&mut |s| {
                 if n == 0xff {
                     s.simple = s.simple.as_ref().map(|_| text.clone());
@@ -554,9 +554,9 @@ extern "win64" fn status(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x402 | 0x40d | 0x403 | 0x40c => {
             let Some((text, look)) = state::<Status, _>(window, |s| s.parts.get(w as usize).map(|p| (p.text.clone(), p.look))).flatten() else { return 0 };
             if matches!(what, 0x402 | 0x40d) {
-                text_to(&text, l as u64, text.len() * 3 + 1, what == 0x40d);
+                text_to(&text, l as Word, text.len() * 3 + 1, what == 0x40d);
             }
-            return text.len() as i64 | i64::from(look) << 16;
+            return text.len() as Long | (look as Long) << 16;
         }
         0x404 => {
             let count = (w as usize).min(256);
@@ -571,7 +571,7 @@ extern "win64" fn status(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x406 => {
             return with(&mut |s| {
                 s.parts.iter().take(w as usize).enumerate().for_each(|(n, p)| put((l as *mut i32).wrapping_add(n), p.end));
-                s.parts.len() as i64
+                s.parts.len() as Long
             });
         }
         0x407 => {
@@ -608,17 +608,17 @@ extern "win64" fn status(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         0x40e => return with(&mut |s| s.simple.is_some().into()),
         0x40f => {
-            let n = if w == u64::MAX || w as i32 == -1 { 0 } else { w as usize };
+            let n = if w == Word::MAX || w as i32 == -1 { 0 } else { w as usize };
             with(&mut |s| {
                 if let Some(part) = s.parts.get_mut(n) {
-                    part.icon = l as u64;
+                    part.icon = l as Word;
                 }
                 1
             });
             again();
             return 1;
         }
-        0x414 => return with(&mut |s| s.parts.get(w as usize).map_or(0, |p| p.icon as i64)),
+        0x414 => return with(&mut |s| s.parts.get(w as usize).map_or(0, |p| p.icon as Long)),
         _ => {}
     }
     window::default_w(window, what, w, l)
@@ -637,9 +637,9 @@ struct Given {
     /// BTNS_*: separator 1, check 2, group 4, drop down 8, autosize 0x10, no
     /// prefix 0x20, show text 0x40, whole drop down 0x80.
     style: u8,
-    zeros: [u8; 6],
-    data: u64,
-    text: i64,
+    zeros: [u8; WORD - 2],
+    data: Word,
+    text: Long,
 }
 #[derive(Clone)]
 struct Tool {
@@ -652,29 +652,29 @@ struct Tool {
 #[derive(Default)]
 struct Tools {
     all: Vec<Tool>,
-    lists: [u64; 3],
+    lists: [Word; 3],
     /// Of its own from bitmaps, and how many pictures were added.
     own: bool,
     added: i32,
     picture: Point,
     button: Point,
-    font: u64,
+    font: Word,
     strings: Vec<Vec<u16>>,
     hot: Option<usize>,
     down: Option<usize>,
-    tips: u64,
+    tips: Word,
     ex: u32,
     indent: i32,
     padding: Point,
-    parent: u64,
+    parent: Word,
 }
 const FLAT: u32 = 0x800;
 const LIST: u32 = 0x1000;
-fn with_tools<R>(window: u64, f: impl FnOnce(&mut Tools) -> R) -> Option<R> {
+fn with_tools<R>(window: Word, f: impl FnOnce(&mut Tools) -> R) -> Option<R> {
     state::<Tools, R>(window, f)
 }
 /// Where each button is. Answers how large all are.
-fn arrange(window: u64) -> Point {
+fn arrange(window: Word) -> Point {
     let style = window::style(window);
     let width = window::client_size(window).0;
     let Some((font, texts)) = with_tools(window, |t| (t.font, t.all.iter().map(|b| b.words.clone()).collect::<Vec<_>>())) else { return (0, 0) };
@@ -718,7 +718,7 @@ fn arrange(window: u64) -> Point {
         (most, y + height)
     }).unwrap_or((0, 0))
 }
-fn place_tools(window: u64) {
+fn place_tools(window: Word) {
     let size = arrange(window);
     let style = window::style(window);
     if style & 4 != 0 {
@@ -737,19 +737,19 @@ fn place_tools(window: u64) {
     }
     window::invalidate(window, None, false);
 }
-fn top_of(window: u64) -> i32 {
+fn top_of(window: Word) -> i32 {
     if window::style(window) & 0x44 != 0 { 0 } else { 2 }
 }
-fn tool_at(window: u64, at: Point) -> Option<usize> {
+fn tool_at(window: Word, at: Point) -> Option<usize> {
     let top = top_of(window);
     with_tools(window, |t| t.all.iter().position(|b| b.given.state & 8 == 0 && b.given.style & 1 == 0 && b.place.holds(at.0, at.1 - top))).flatten()
 }
-fn by_command(window: u64, id: u64) -> Option<usize> {
+fn by_command(window: Word, id: Word) -> Option<usize> {
     with_tools(window, |t| t.all.iter().position(|b| b.given.command == id as i32)).flatten()
 }
 /// NMTBCUSTOMDRAW for programs that draw some of it themselves: answered only
 /// with what the whole bar is drawn like.
-fn draw_tools(window: u64, dc: u64, all: Place) {
+fn draw_tools(window: Word, dc: Word, all: Place) {
     let style = window::style(window);
     if style & 0x8000 == 0 || send(window::get_ancestor(window, 1), wm::ERASEBKGND, dc, 0) == 0 {
         gdi::fill_colour(dc, all, 0xf0f0f0);
@@ -812,14 +812,14 @@ struct AboutTool {
     item: i32,
     button: Given,
     count: i32,
-    text: u64,
+    text: Word,
     place: Place,
 }
-fn about_tool(window: u64, code: i32, n: usize) -> AboutTool {
-    let (given, place) = with_tools(window, |t| t.all.get(n).map(|b| (b.given, b.place))).flatten().unwrap_or((Given { picture: 0, command: 0, state: 0, style: 0, zeros: [0; 6], data: 0, text: 0 }, Place::new(0, 0, 0, 0)));
+fn about_tool(window: Word, code: i32, n: usize) -> AboutTool {
+    let (given, place) = with_tools(window, |t| t.all.get(n).map(|b| (b.given, b.place))).flatten().unwrap_or((Given { picture: 0, command: 0, state: 0, style: 0, zeros: [0; WORD - 2], data: 0, text: 0 }, Place::new(0, 0, 0, 0)));
     AboutTool { head: head(window, code), item: given.command, button: given, count: 0, text: 0, place }
 }
-fn set_state(window: u64, n: usize, change: impl FnOnce(u8) -> u8) {
+fn set_state(window: Word, n: usize, change: impl FnOnce(u8) -> u8) {
     let top = top_of(window);
     let place = with_tools(window, |t| {
         let tool = t.all.get_mut(n)?;
@@ -830,7 +830,7 @@ fn set_state(window: u64, n: usize, change: impl FnOnce(u8) -> u8) {
         window::invalidate(window, Some(wolfos_winpe::draw::Region::of(Place { top: p.top + top, bottom: p.bottom + top, ..p })), false);
     }
 }
-fn check(window: u64, n: usize, on: bool) {
+fn check(window: Word, n: usize, on: bool) {
     set_state(window, n, |s| if on { s | 1 } else { s & !1 });
     let Some(all) = with_tools(window, |t| t.all.iter().map(|b| b.given.style).collect::<Vec<_>>()) else { return };
     // A group is what is next to each other.
@@ -840,23 +840,23 @@ fn check(window: u64, n: usize, on: bool) {
         before.chain(after).collect::<Vec<_>>().into_iter().for_each(|k| set_state(window, k, |s| s & !1));
     }
 }
-fn set_hot(window: u64, to: Option<usize>) {
+fn set_hot(window: Word, to: Option<usize>) {
     let old = with_tools(window, |t| mem::replace(&mut t.hot, to)).flatten();
     if old != to {
         window::invalidate(window, None, false);
     }
 }
 /// Words by a number: a string of its own, or one of the program's memory.
-fn words_of(window: u64, text: i64, wide: bool) -> Vec<u16> {
+fn words_of(window: Word, text: Long, wide: bool) -> Vec<u16> {
     if text == -1 || text == 0 && with_tools(window, |t| t.strings.is_empty()) != Some(false) {
         return Vec::new();
     }
-    if text as u64 >> 16 == 0 {
+    if text as Word >> 16 == 0 {
         return with_tools(window, |t| t.strings.get(text as usize).cloned()).flatten().unwrap_or_default();
     }
-    text_at(text as u64, wide)
+    text_at(text as Word, wide)
 }
-fn insert_tools(window: u64, at: usize, count: usize, from: u64, wide: bool) {
+fn insert_tools(window: Word, at: usize, count: usize, from: Word, wide: bool) {
     for n in 0..count {
         let given = get((from as *const Given).wrapping_add(n));
         let words = if given.style & 1 != 0 { Vec::new() } else { words_of(window, given.text, wide) };
@@ -869,7 +869,7 @@ fn insert_tools(window: u64, at: usize, count: usize, from: u64, wide: bool) {
     window::invalidate(window, None, false);
 }
 /// Several texts, one after the other, or a resource whose first letter parts them.
-fn add_strings(window: u64, module: u64, from: u64, wide: bool) -> i64 {
+fn add_strings(window: Word, module: Word, from: Word, wide: bool) -> Long {
     let mut new: Vec<Vec<u16>> = Vec::new();
     if module != 0 {
         if let Some(text) = sign::string(module, from as u32).filter(|t| !t.is_empty()) {
@@ -884,17 +884,17 @@ fn add_strings(window: u64, module: u64, from: u64, wide: bool) -> i64 {
                 break;
             }
             new.push(one);
-            at += size as u64;
+            at += size as Word;
         }
     }
     with_tools(window, |t| {
         let first = t.strings.len();
         t.strings.extend(new);
-        first as i64
+        first as Long
     }).unwrap_or(-1)
 }
 /// TBADDBITMAP: a module (0: a bitmap by its handle; -1: Windows' own).
-fn add_bitmap(window: u64, count: i32, module: i64, id: u64) -> i64 {
+fn add_bitmap(window: Word, count: i32, module: Long, id: Word) -> Long {
     let Some((size, list, added)) = with_tools(window, |t| {
         if t.picture == (0, 0) {
             t.picture = (16, 15);
@@ -905,7 +905,7 @@ fn add_bitmap(window: u64, count: i32, module: i64, id: u64) -> i64 {
         // IDB_STD_* and IDB_VIEW_*: pictures of Windows, which are not here.
         return -1;
     }
-    let bitmap = if module == 0 { id } else { sign::load_bitmap(module as u64, &Name::Number(id as u16)) };
+    let bitmap = if module == 0 { id } else { sign::load_bitmap(module as Word, &Name::Number(id as u16)) };
     let list = if list != 0 { list } else {
         let list = list_create(size.0, size.1, 0x20, count, 4);
         with_tools(window, |t| (t.lists[0], t.own) = (list, true));
@@ -922,21 +922,21 @@ fn add_bitmap(window: u64, count: i32, module: i64, id: u64) -> i64 {
     first.into()
 }
 /// Run a button's list below it: the program shows a menu.
-fn dropped(window: u64, n: usize) -> i64 {
+fn dropped(window: Word, n: usize) -> Long {
     // TBN_DROPDOWN
     let mut about = about_tool(window, -710, n);
     tell(window, &mut about)
 }
-extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
-    let tool = |id: u64| by_command(window, id);
+extern "win64" fn tools(window: Word, what: u32, w: Word, l: Long) -> Long {
+    let tool = |id: Word| by_command(window, id);
     let given = |n: Option<usize>| n.and_then(|n| with_tools(window, |t| t.all.get(n).map(|b| b.given)).flatten());
-    let bit = |id: u64, bit: u8| i64::from(given(by_command(window, id)).is_some_and(|g| g.state & bit != 0));
+    let bit = |id: Word, bit: u8| Long::from(given(by_command(window, id)).is_some_and(|g| g.state & bit != 0));
     let set = |bit: u8, on: bool| {
         let n = by_command(window, w);
         if let Some(n) = n {
             set_state(window, n, |s| if on { s | bit } else { s & !bit });
         }
-        i64::from(n.is_some())
+        Long::from(n.is_some())
     };
     match what {
         wm::NCCREATE => {
@@ -956,7 +956,7 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
         }
         wm::SIZE => {
-            if window::style(window) & 4 == 0 && w != u64::MAX {
+            if window::style(window) & 4 == 0 && w != Word::MAX {
                 place_tools(window);
             } else {
                 arrange(window);
@@ -971,16 +971,15 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
             window::invalidate(window, None, false);
             return 0;
         }
-        wm::GETFONT => return with_tools(window, |t| t.font as i64).unwrap_or(0),
+        wm::GETFONT => return with_tools(window, |t| t.font as Long).unwrap_or(0),
         wm::MOUSEMOVE => {
             let at = unpair(l);
             let on = tool_at(window, at);
             set_hot(window, on);
-            let mut track = [24u32, 2, window as u32, (window >> 32) as u32, 0, 0];
-            message::track_mouse(track.as_mut_ptr());
+            message::track_mouse(&mut message::Track { size: size_of::<message::Track>() as u32, flags: 2, window, time: 0 });
             let tips = with_tools(window, |t| t.tips).unwrap_or(0);
             if tips != 0 {
-                let about = on.and_then(|n| with_tools(window, |t| t.all.get(n).map(|b| (b.given.command as u64, b.place))).flatten());
+                let about = on.and_then(|n| with_tools(window, |t| t.all.get(n).map(|b| (b.given.command as Word, b.place))).flatten());
                 over_tool(tips, window, about);
             }
             return 0;
@@ -1025,9 +1024,9 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
                     check(window, n, g.style & 4 != 0 || g.state & 1 == 0);
                 }
                 let to = with_tools(window, |t| t.parent).filter(|&p| p != 0).unwrap_or(window::get_ancestor(window, 1));
-                send(to, wm::COMMAND, g.command as u64 & 0xffff, window as i64);
+                send(to, wm::COMMAND, g.command as Word & 0xffff, window as Long);
                 if window::is_window(window) != 0 {
-                    click(window, -2, g.command.into(), g.data as i64, l);
+                    click(window, -2, g.command.into(), g.data as Long, l);
                 }
             }
             return 0;
@@ -1042,7 +1041,7 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
             let on = tool_at(window, unpair(l));
             let about = given(on);
             // NM_RCLICK; what nobody took becomes a menu's message
-            if click(window, -5, about.map_or(-1, |g| g.command.into()), about.map_or(0, |g| g.data as i64), l) != 0 {
+            if click(window, -5, about.map_or(-1, |g| g.command.into()), about.map_or(0, |g| g.data as Long), l) != 0 {
                 return 0;
             }
         }
@@ -1075,15 +1074,15 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         0x412 => return given(tool(w)).map_or(-1, |g| g.state.into()),
         0x413 => {
-            let (module, id) = (get(l as *const i64), get((l as *const u64).wrapping_add(1)));
+            let (module, id) = (get(l as *const Long), get((l as *const Word).wrapping_add(1)));
             return add_bitmap(window, w as i32, module, id);
         }
         0x414 | 0x444 | 0x415 | 0x443 => {
             let end = with_tools(window, |t| t.all.len()).unwrap_or(0);
             if matches!(what, 0x414 | 0x444) {
-                insert_tools(window, end, (w as usize).min(1000), l as u64, what == 0x444);
+                insert_tools(window, end, (w as usize).min(1000), l as Word, what == 0x444);
             } else {
-                insert_tools(window, (w as usize).min(end), 1, l as u64, what == 0x443);
+                insert_tools(window, (w as usize).min(end), 1, l as Word, what == 0x443);
             }
             return 1;
         }
@@ -1101,9 +1100,9 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return found.is_some().into();
         }
-        0x418 => return with_tools(window, |t| t.all.len() as i64).unwrap_or(0),
-        0x419 => return tool(w).map_or(-1, |n| n as i64),
-        0x41c | 0x44d => return add_strings(window, w, l as u64, what == 0x44d),
+        0x418 => return with_tools(window, |t| t.all.len() as Long).unwrap_or(0),
+        0x419 => return tool(w).map_or(-1, |n| n as Long),
+        0x41c | 0x44d => return add_strings(window, w, l as Word, what == 0x44d),
         0x41d | 0x433 => {
             let n = if what == 0x41d { Some(w as usize) } else { tool(w) };
             let place = n.and_then(|n| with_tools(window, |t| t.all.get(n).filter(|b| b.given.state & 8 == 0).map(|b| b.place)).flatten());
@@ -1125,16 +1124,16 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
             place_tools(window);
             return 0;
         }
-        0x423 => return with_tools(window, |t| t.tips as i64).unwrap_or(0),
+        0x423 => return with_tools(window, |t| t.tips as Long).unwrap_or(0),
         0x424 => {
             with_tools(window, |t| t.tips = w);
             return 0;
         }
-        0x425 => return with_tools(window, |t| mem::replace(&mut t.parent, w) as i64).unwrap_or(0),
+        0x425 => return with_tools(window, |t| mem::replace(&mut t.parent, w) as Long).unwrap_or(0),
         0x428 => {
             let mut rows: Vec<i32> = with_tools(window, |t| t.all.iter().map(|b| b.place.top).collect()).unwrap_or_default();
             rows.dedup();
-            return rows.len().max(1) as i64;
+            return rows.len().max(1) as Long;
         }
         0x42a => {
             with_tools(window, |t| t.all.get_mut(w as usize).map(|b| b.given.command = l as i32));
@@ -1156,7 +1155,7 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
         }
         0x430 | 0x434 | 0x436 => {
             let which = [0x430, 0x434, 0x436].iter().position(|m| *m == what).unwrap_or(0);
-            let size = with_list(l as u64, |i| i.size);
+            let size = with_list(l as Word, |i| i.size);
             let old = with_tools(window, |t| {
                 if which == 0 {
                     t.own = false;
@@ -1164,20 +1163,20 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
                         t.picture = size;
                     }
                 }
-                mem::replace(&mut t.lists[which], l as u64)
+                mem::replace(&mut t.lists[which], l as Word)
             }).unwrap_or(0);
             arrange(window);
             window::invalidate(window, None, false);
-            return old as i64;
+            return old as Long;
         }
-        0x431 | 0x435 | 0x437 => return with_tools(window, |t| t.lists[[0x431, 0x435, 0x437].iter().position(|m| *m == what).unwrap_or(0)] as i64).unwrap_or(0),
+        0x431 | 0x435 | 0x437 => return with_tools(window, |t| t.lists[[0x431, 0x435, 0x437].iter().position(|m| *m == what).unwrap_or(0)] as Long).unwrap_or(0),
         0x438 => {
             window::with(window, |v| v.style = l as u32);
             arrange(window);
             window::invalidate(window, None, false);
             return 0;
         }
-        0x439 => return window::style(window).into(),
+        0x439 => return window::style(window) as Long,
         0x43a => {
             arrange(window);
             return with_tools(window, |t| {
@@ -1202,21 +1201,21 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
                 if mask & 1 != 0 { put(at.wrapping_add(12).cast(), g.picture) }
                 if mask & 2 != 0 {
                     let words = with_tools(window, |t| t.all[n].words.clone()).unwrap_or_default();
-                    text_to(&words, get(at.wrapping_add(32).cast()), get(at.wrapping_add(40).cast::<i32>()).max(0) as usize, is_wide);
+                    text_to(&words, get(at.wrapping_add(either(32, 24)).cast()), get(at.wrapping_add(either(40, 28)).cast::<i32>()).max(0) as usize, is_wide);
                 }
                 if mask & 4 != 0 { put(at.wrapping_add(16), g.state) }
                 if mask & 8 != 0 { put(at.wrapping_add(17), g.style) }
-                if mask & 0x10 != 0 { put(at.wrapping_add(24).cast(), g.data) }
+                if mask & 0x10 != 0 { put(at.wrapping_add(either(24, 20)).cast(), g.data) }
                 if mask & 0x20 != 0 { put(at.wrapping_add(8).cast(), g.command) }
                 if mask & 0x40 != 0 { put(at.wrapping_add(18).cast(), with_tools(window, |t| t.all[n].place.width()).unwrap_or(0) as u16) }
-                return n as i64;
+                return n as Long;
             }
             if mask & 1 != 0 { g.picture = get(at.wrapping_add(12).cast()) }
             if mask & 4 != 0 { g.state = get(at.wrapping_add(16)) }
             if mask & 8 != 0 { g.style = get(at.wrapping_add(17)) }
-            if mask & 0x10 != 0 { g.data = get(at.wrapping_add(24).cast()) }
+            if mask & 0x10 != 0 { g.data = get(at.wrapping_add(either(24, 20)).cast()) }
             if mask & 0x20 != 0 { g.command = get(at.wrapping_add(8).cast()) }
-            let words = (mask & 2 != 0).then(|| text_at(get(at.wrapping_add(32).cast()), is_wide));
+            let words = (mask & 2 != 0).then(|| text_at(get(at.wrapping_add(either(32, 24)).cast()), is_wide));
             with_tools(window, |t| {
                 let tool = &mut t.all[n];
                 tool.given = g;
@@ -1227,15 +1226,15 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
             window::invalidate(window, None, false);
             return 1;
         }
-        0x445 => return tool_at(window, get(l as *const Point)).map_or(-1, |n| n as i64),
+        0x445 => return tool_at(window, get(l as *const Point)).map_or(-1, |n| n as Long),
         0x42d | 0x44b => {
             let Some(words) = tool(w).and_then(|n| with_tools(window, |t| t.all[n].words.clone())) else { return -1 };
             if l != 0 {
-                text_to(&words, l as u64, words.len() * 3 + 1, what == 0x44b);
+                text_to(&words, l as Word, words.len() * 3 + 1, what == 0x44b);
             }
-            return words.len() as i64;
+            return words.len() as Long;
         }
-        0x447 => return with_tools(window, |t| t.hot.map_or(-1, |n| n as i64)).unwrap_or(-1),
+        0x447 => return with_tools(window, |t| t.hot.map_or(-1, |n| n as Long)).unwrap_or(-1),
         0x448 => {
             set_hot(window, usize::try_from(w as i32).ok());
             return -1;
@@ -1252,9 +1251,9 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }).unwrap_or(0);
             arrange(window);
             window::invalidate(window, None, false);
-            return old.into();
+            return old as Long;
         }
-        0x455 => return with_tools(window, |t| t.ex.into()).unwrap_or(0),
+        0x455 => return with_tools(window, |t| t.ex as Long).unwrap_or(0),
         0x456 => return with_tools(window, |t| pair(t.padding.0, t.padding.1)).unwrap_or(0),
         0x457 => {
             let old = with_tools(window, |t| mem::replace(&mut t.padding, unpair(l))).unwrap_or((0, 0));
@@ -1274,7 +1273,7 @@ extern "win64" fn tools(window: u64, what: u32, w: u64, l: i64) -> i64 {
 }
 /// CreateToolbarEx
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn tools_create(parent: u64, style: u32, id: u32, count: i32, module: i64, bitmap: u64, buttons: u64, many: i32, width: i32, height: i32, pictures: i32, tall: i32, _size: u32) -> u64 {
+pub extern "win64" fn tools_create(parent: Word, style: u32, id: u32, count: i32, module: Long, bitmap: Word, buttons: Word, many: i32, width: i32, height: i32, pictures: i32, tall: i32, _size: u32) -> Word {
     let window = window::make(New { ex: 0, class: "ToolbarWindow32", text: &[], style: style | ws::CHILD, place: (0, 0, 100, 30), parent, menu: id.into(), instance: 0, with: 0 });
     if window == 0 {
         return 0;
@@ -1289,7 +1288,7 @@ pub extern "win64" fn tools_create(parent: u64, style: u32, id: u32, count: i32,
         add_bitmap(window, count, module, bitmap);
     }
     if many > 0 {
-        send(window, 0x444, many as u64, buttons as i64);
+        send(window, 0x444, many as Word, buttons as Long);
     }
     window
 }
@@ -1300,25 +1299,25 @@ struct Band {
     /// RBBS_*: break 1, hidden 8, no grip 0x100, chevron 0x200, fixed 2.
     style: u32,
     text: Vec<u16>,
-    child: u64,
+    child: Word,
     least: Point,
     width: i32,
     ideal: i32,
     id: u32,
-    data: i64,
+    data: Long,
     head: i32,
     place: Place,
 }
 struct Bands {
     all: Vec<Band>,
-    font: u64,
+    font: Word,
     height: i32,
 }
-fn with_bands<R>(window: u64, f: impl FnOnce(&mut Bands) -> R) -> Option<R> {
+fn with_bands<R>(window: Word, f: impl FnOnce(&mut Bands) -> R) -> Option<R> {
     state::<Bands, R>(window, f)
 }
 /// Rows of bands; each row's last one takes what is left.
-fn place_bands(window: u64) {
+fn place_bands(window: Word) {
     let width = window::client_size(window).0;
     let Some(font) = with_bands(window, |b| b.font) else { return };
     let texts: Vec<Vec<u16>> = with_bands(window, |b| b.all.iter().map(|v| v.text.clone()).collect()).unwrap_or_default();
@@ -1378,7 +1377,7 @@ fn place_bands(window: u64) {
         notify(window, -831);
     }
 }
-fn draw_bands(window: u64, dc: u64, all: Place) {
+fn draw_bands(window: Word, dc: Word, all: Place) {
     gdi::fill_colour(dc, all, 0xf0f0f0);
     let Some(font) = with_bands(window, |b| b.font) else { return };
     use_font(dc, font);
@@ -1403,15 +1402,15 @@ fn read_band(from: *const u8, band: &mut Band, wide: bool) {
     let size = word(0);
     let mask = word(4);
     if mask & 1 != 0 { band.style = word(8) }
-    if mask & 4 != 0 { band.text = text_at(get(from.wrapping_add(24).cast()), wide) }
-    if mask & 0x10 != 0 { band.child = get(from.wrapping_add(40).cast()) }
-    if mask & 0x20 != 0 { band.least = (word(48) as i32, word(52) as i32) }
-    if mask & 0x40 != 0 { band.width = word(56) as i32 }
-    if mask & 0x100 != 0 { band.id = word(72) }
-    if mask & 0x200 != 0 && size >= 92 { band.ideal = word(88) as i32 }
-    if mask & 0x400 != 0 && size >= 104 { band.data = get(from.wrapping_add(96).cast()) }
+    if mask & 4 != 0 { band.text = text_at(get(from.wrapping_add(either(24, 20)).cast()), wide) }
+    if mask & 0x10 != 0 { band.child = get(from.wrapping_add(either(40, 32)).cast()) }
+    if mask & 0x20 != 0 { band.least = (word(either(48, 36)) as i32, word(either(52, 40)) as i32) }
+    if mask & 0x40 != 0 { band.width = word(either(56, 44)) as i32 }
+    if mask & 0x100 != 0 { band.id = word(either(72, 52)) }
+    if mask & 0x200 != 0 && size >= either(92, 72) { band.ideal = word(either(88, 68)) as i32 }
+    if mask & 0x400 != 0 && size >= either(104, 76) { band.data = get(from.wrapping_add(either(96, 72)).cast()) }
 }
-extern "win64" fn bands(window: u64, what: u32, w: u64, l: i64) -> i64 {
+extern "win64" fn bands(window: Word, what: u32, w: Word, l: Long) -> Long {
     match what {
         wm::NCCREATE => {
             window::with(window, |v| v.state = Some(Box::new(Bands { all: Vec::new(), font: 0, height: 0 })));
@@ -1422,16 +1421,16 @@ extern "win64" fn bands(window: u64, what: u32, w: u64, l: i64) -> i64 {
             with_bands(window, |b| b.font = w);
             return 0;
         }
-        wm::GETFONT => return with_bands(window, |b| b.font as i64).unwrap_or(0),
+        wm::GETFONT => return with_bands(window, |b| b.font as Long).unwrap_or(0),
         // Without CCS_NORESIZE it knows itself how high it is, and without
         // CCS_NOPARENTALIGN how wide.
         wm::WINDOWPOSCHANGING if window::style(window) & 4 == 0 => {
             let at = l as *mut i32;
             if window::style(window) & 8 == 0 {
-                put(at.wrapping_add(6), window::client_size(window::get_ancestor(window, 1)).0);
+                put(at.wrapping_add(either(6, 4)), window::client_size(window::get_ancestor(window, 1)).0);
             }
             if let Some(tall) = with_bands(window, |b| b.height).filter(|&h| h > 0) {
-                put(at.wrapping_add(7), tall + 2);
+                put(at.wrapping_add(either(7, 5)), tall + 2);
             }
             return 0;
         }
@@ -1475,12 +1474,12 @@ extern "win64" fn bands(window: u64, what: u32, w: u64, l: i64) -> i64 {
             return with_bands(window, |b| {
                 let Some(band) = b.all.get(w as usize) else { return 0 };
                 if mask & 1 != 0 { put(at.wrapping_add(8).cast(), band.style) }
-                if mask & 0x10 != 0 { put(at.wrapping_add(40).cast(), band.child) }
-                if mask & 0x20 != 0 { put(at.wrapping_add(48).cast(), band.least) }
-                if mask & 0x40 != 0 { put(at.wrapping_add(56).cast(), band.width) }
-                if mask & 0x100 != 0 { put(at.wrapping_add(72).cast(), band.id) }
-                if mask & 0x200 != 0 { put(at.wrapping_add(88).cast(), band.ideal) }
-                if mask & 0x400 != 0 { put(at.wrapping_add(96).cast(), band.data) }
+                if mask & 0x10 != 0 { put(at.wrapping_add(either(40, 32)).cast(), band.child) }
+                if mask & 0x20 != 0 { put(at.wrapping_add(either(48, 36)).cast(), band.least) }
+                if mask & 0x40 != 0 { put(at.wrapping_add(either(56, 44)).cast(), band.width) }
+                if mask & 0x100 != 0 { put(at.wrapping_add(either(72, 52)).cast(), band.id) }
+                if mask & 0x200 != 0 { put(at.wrapping_add(either(88, 68)).cast(), band.ideal) }
+                if mask & 0x400 != 0 { put(at.wrapping_add(either(96, 72)).cast(), band.data) }
                 1
             }).unwrap_or(0);
         }
@@ -1493,7 +1492,7 @@ extern "win64" fn bands(window: u64, what: u32, w: u64, l: i64) -> i64 {
             // REBARINFO: only a list of pictures, which bands do not use here.
             return 0;
         }
-        0x404 => return i64::from(get(l as *const u32) != 0),
+        0x404 => return Long::from(get(l as *const u32) != 0),
         0x409 => {
             let place = with_bands(window, |b| b.all.get(w as usize).map(|b| b.place)).flatten();
             if let Some(place) = place {
@@ -1501,14 +1500,14 @@ extern "win64" fn bands(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             return place.is_some().into();
         }
-        0x40c => return with_bands(window, |b| b.all.len() as i64).unwrap_or(0),
+        0x40c => return with_bands(window, |b| b.all.len() as Long).unwrap_or(0),
         0x40d => {
             let mut rows: Vec<i32> = with_bands(window, |b| b.all.iter().map(|b| b.place.top).collect()).unwrap_or_default();
             rows.dedup();
-            return rows.len() as i64;
+            return rows.len() as Long;
         }
         0x40e => return with_bands(window, |b| b.all.get(w as usize).map_or(0, |b| b.place.height().into())).unwrap_or(0),
-        0x410 => return with_bands(window, |b| b.all.iter().position(|b| b.id == w as u32).map_or(-1, |n| n as i64)).unwrap_or(-1),
+        0x410 => return with_bands(window, |b| b.all.iter().position(|b| b.id == w as u32).map_or(-1, |n| n as Long)).unwrap_or(-1),
         0x41b => return with_bands(window, |b| b.height.into()).unwrap_or(0),
         0x423 => {
             with_bands(window, |b| b.all.get_mut(w as usize).map(|b| b.style = if l != 0 { b.style & !8 } else { b.style | 8 }));
@@ -1532,11 +1531,11 @@ struct Progress {
     at: i32,
     step: i32,
     /// PBST_*: usual 1, wrong 2, waits 3.
-    kind: i64,
+    kind: Long,
     colour: u32,
 }
-extern "win64" fn progress(window: u64, what: u32, w: u64, l: i64) -> i64 {
-    let change = |f: &mut dyn FnMut(&mut Progress) -> i64| {
+extern "win64" fn progress(window: Word, what: u32, w: Word, l: Long) -> Long {
+    let change = |f: &mut dyn FnMut(&mut Progress) -> Long| {
         let old = state::<Progress, _>(window, |p| f(p)).unwrap_or(0);
         window::invalidate(window, None, false);
         old
@@ -1577,8 +1576,8 @@ extern "win64" fn progress(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x404 => return change(&mut |p| mem::replace(&mut p.step, w as i32).into()),
         0x407 => return state::<Progress, _>(window, |p| if w != 0 { p.from } else { p.to }.into()).unwrap_or(0),
         0x408 => return state::<Progress, _>(window, |p| p.at.into()).unwrap_or(0),
-        0x409 => return change(&mut |p| gdi::colour(mem::replace(&mut p.colour, gdi::colour(l as u32))).into()),
-        0x410 => return change(&mut |p| mem::replace(&mut p.kind, w as i64)),
+        0x409 => return change(&mut |p| gdi::colour(mem::replace(&mut p.colour, gdi::colour(l as u32))) as Long),
+        0x410 => return change(&mut |p| mem::replace(&mut p.kind, w as Long)),
         0x411 => return state::<Progress, _>(window, |p| p.kind).unwrap_or(0),
         _ => {}
     }
@@ -1591,8 +1590,8 @@ extern "win64" fn progress(window: u64, what: u32, w: u64, l: i64) -> i64 {
 struct Tip {
     /// TTF_*: id is a window 1, center 2, subclass 0x10, track 0x20, absolute 0x80.
     flags: u32,
-    window: u64,
-    id: u64,
+    window: Word,
+    id: Word,
     place: Place,
     text: Text,
 }
@@ -1607,30 +1606,30 @@ struct Tips {
     all: Vec<Tip>,
     off: bool,
     /// The one the pointer is on, and the one that is seen.
-    on: Option<(u64, u64)>,
-    seen: Option<(u64, u64)>,
+    on: Option<(Word, Word)>,
+    seen: Option<(Word, Word)>,
     words: Vec<u16>,
     most: i32,
     at: Option<Point>,
-    font: u64,
+    font: Word,
 }
 /// The windows of this kind, which hear of the pointer's moves.
-static TIPS: Global<Vec<u64>> = Global::new(Vec::new());
-fn with_tips<R>(window: u64, f: impl FnOnce(&mut Tips) -> R) -> Option<R> {
+static TIPS: Global<Vec<Word>> = Global::new(Vec::new());
+fn with_tips<R>(window: Word, f: impl FnOnce(&mut Tips) -> R) -> Option<R> {
     state::<Tips, R>(window, f)
 }
 /// TOOLINFO: size, flags, window 8, id 16, place 24, module 40, text 48, data 56.
 fn read_tip(from: *const u8, wide: bool) -> Tip {
-    let word = |n: usize| get(from.wrapping_add(n).cast::<u64>());
-    let text = match word(48) {
-        u64::MAX => Text::Asked,
-        at if at >> 16 == 0 && at != 0 => Text::Is(sign::string(word(40), at as u32).unwrap_or_default()),
+    let word = |n: usize| get(from.wrapping_add(n).cast::<Word>());
+    let text = match word(either(48, 36)) {
+        Word::MAX => Text::Asked,
+        at if at >> 16 == 0 && at != 0 => Text::Is(sign::string(word(either(40, 32)), at as u32).unwrap_or_default()),
         at => Text::Is(text_at(at, wide)),
     };
-    Tip { flags: get(from.wrapping_add(4).cast()), window: word(8), id: word(16), place: get(from.wrapping_add(24).cast()), text }
+    Tip { flags: get(from.wrapping_add(4).cast()), window: word(8), id: word(either(16, 12)), place: get(from.wrapping_add(either(24, 16)).cast()), text }
 }
 /// NMTTDISPINFO: the text by address 24, room for 80 letters 32, module, flags, data.
-fn tip_words(window: u64, tip: &Tip) -> Vec<u16> {
+fn tip_words(window: Word, tip: &Tip) -> Vec<u16> {
     if let Text::Is(text) = &tip.text {
         return text.clone();
     }
@@ -1639,19 +1638,19 @@ fn tip_words(window: u64, tip: &Tip) -> Vec<u16> {
         let windows = window::all();
         windows.all.get(&tip.window).is_none_or(|w| w.proc.wide)
     };
-    let mut about = [0u64; 32];
-    let record = Head { from: window, id: tip.id, code: if wide { -530 } else { -520 }, zero: 0 };
+    let mut about = [0 as Word; 80];
+    let record = Head { from: window, id: tip.id, code: if wide { -530 } else { -520 } };
     let at = about.as_mut_ptr();
     put(at.cast(), record);
     let room = at.wrapping_add(4);
-    put(at.wrapping_add(3), room as u64);
-    let (module_at, flags_at) = if wide { (24, 200) } else { (14, 120) };
+    put(at.wrapping_add(3), room as Word);
+    let (module_at, flags_at) = if wide { either((24, 200), (44, 180)) } else { either((14, 120), (24, 100)) };
     put(at.cast::<u8>().wrapping_add(flags_at).cast::<u32>(), tip.flags);
-    send(tip.window, wm::NOTIFY, tip.id, at as i64);
+    send(tip.window, wm::NOTIFY, tip.id, at as Long);
     let (text, module) = (get(at.wrapping_add(3)), get(at.wrapping_add(module_at)));
     if text >> 16 == 0 && text != 0 { sign::string(module, text as u32).unwrap_or_default() } else { text_at(text, wide) }
 }
-fn hide_tip(window: u64) {
+fn hide_tip(window: Word) {
     let seen = with_tips(window, |t| t.seen.take()).flatten();
     if seen.is_some() {
         window::hide(window);
@@ -1659,7 +1658,7 @@ fn hide_tip(window: u64) {
         notify(window, -522);
     }
 }
-fn show_tip(window: u64, key: (u64, u64)) {
+fn show_tip(window: Word, key: (Word, Word)) {
     let Some(tip) = with_tips(window, |t| t.all.iter().find(|t| (t.window, t.id) == key).cloned()).flatten() else { return };
     let words = tip_words(window, &tip);
     if words.is_empty() {
@@ -1688,15 +1687,15 @@ fn show_tip(window: u64, key: (u64, u64)) {
     }
     with_tips(window, |t| t.seen = Some(key));
     // HWND_TOPMOST
-    window::set_place(window, u64::MAX, x, y, width, height, window::NOACTIVATE);
+    window::set_place(window, Word::MAX, x, y, width, height, window::NOACTIVATE);
     // TTN_SHOW
     notify(window, -521);
     window::show_window_as(window, 8);
     window::invalidate(window, None, false);
 }
-const WAIT: u64 = 1;
+const WAIT: Word = 1;
 /// The pointer is on a tool now, or on none.
-fn over(window: u64, key: Option<(u64, u64)>) {
+fn over(window: Word, key: Option<(Word, Word)>) {
     let Some((off, on)) = with_tips(window, |t| (t.off, mem::replace(&mut t.on, key))) else { return };
     if on == key || off {
         return;
@@ -1705,7 +1704,7 @@ fn over(window: u64, key: Option<(u64, u64)>) {
     if key.is_some() { message::set_timer(window, WAIT, 500, 0) } else { message::kill_timer(window, WAIT).into() };
 }
 /// The bar of buttons asks for its own; its tools need no entry.
-fn over_tool(tips: u64, window: u64, about: Option<(u64, Place)>) {
+fn over_tool(tips: Word, window: Word, about: Option<(Word, Place)>) {
     if let Some((id, place)) = about {
         with_tips(tips, |t| {
             if !t.all.iter().any(|t| (t.window, t.id) == (window, id)) {
@@ -1718,13 +1717,13 @@ fn over_tool(tips: u64, window: u64, about: Option<(u64, Place)>) {
 }
 /// Every move of the pointer comes by here, for tools whose windows are not to
 /// tell of them.
-pub fn pointer_moved(window: u64, what: u32, l: i64) {
+pub fn pointer_moved(window: Word, what: u32, l: Long) {
     let all = TIPS.get().clone();
     for tips in all {
         heard(tips, window, what, l, true);
     }
 }
-fn heard(tips: u64, window: u64, what: u32, l: i64, only_subclassed: bool) {
+fn heard(tips: Word, window: Word, what: u32, l: Long, only_subclassed: bool) {
     if matches!(what, wm::LBUTTONDOWN | 0x204 | 0x207 | wm::KEYDOWN) {
         hide_tip(tips);
         return;
@@ -1743,7 +1742,7 @@ fn heard(tips: u64, window: u64, what: u32, l: i64, only_subclassed: bool) {
         over(tips, on.filter(|_| what == wm::MOUSEMOVE));
     }
 }
-extern "win64" fn tips(window: u64, what: u32, w: u64, l: i64) -> i64 {
+extern "win64" fn tips(window: Word, what: u32, w: Word, l: Long) -> Long {
     let same = |a: &Tip, b: &Tip| (a.window, a.id) == (b.window, b.id);
     match what {
         wm::NCCREATE => {
@@ -1770,7 +1769,7 @@ extern "win64" fn tips(window: u64, what: u32, w: u64, l: i64) -> i64 {
             with_tips(window, |t| t.font = w);
             return 0;
         }
-        wm::GETFONT => return with_tips(window, |t| t.font as i64).unwrap_or(0),
+        wm::GETFONT => return with_tips(window, |t| t.font as Long).unwrap_or(0),
         wm::TIMER => {
             message::kill_timer(window, w);
             let on = with_tips(window, |t| t.on.filter(|_| t.seen.is_none())).flatten();
@@ -1831,10 +1830,10 @@ extern "win64" fn tips(window: u64, what: u32, w: u64, l: i64) -> i64 {
         0x40b | 0x438 => {
             let tip = read_tip(l as *const u8, what == 0x438);
             let Some(words) = with_tips(window, |t| t.all.iter().find(|t| same(t, &tip)).and_then(|t| if let Text::Is(text) = &t.text { Some(text.clone()) } else { None })).flatten() else { return 0 };
-            text_to(&words, get((l as *const u64).wrapping_add(6)), if w == 0 { 80 } else { w as usize }, what == 0x438);
+            text_to(&words, get((l as *const Word).wrapping_add(either(6, 9))), if w == 0 { 80 } else { w as usize }, what == 0x438);
             return 0;
         }
-        0x40d => return with_tips(window, |t| t.all.len() as i64).unwrap_or(0),
+        0x40d => return with_tips(window, |t| t.all.len() as Long).unwrap_or(0),
         0x411 => {
             let tip = read_tip(l as *const u8, true);
             if w != 0 { show_tip(window, (tip.window, tip.id)) } else { hide_tip(window) }

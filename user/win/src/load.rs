@@ -3,8 +3,10 @@
 
 use alloc::{string::String, vec::Vec};
 
+use crate::Word;
 use crate::global::Global;
-use crate::{files, library, thread};
+use crate::machine::peb as at;
+use crate::{WORD, files, library, thread};
 use wolfos::sys;
 use wolfos_winpe::pe::{self, Export, Image, Page, Wanted};
 
@@ -13,11 +15,11 @@ pub struct Module {
     pub name: String,
     /// Where it is, as Windows says it.
     pub path: String,
-    pub base: u64,
+    pub base: Word,
     pub image: Image,
     /// Its number among those with thread-local storage.
     storage: Option<(usize, Storage)>,
-    told: Vec<u64>,
+    told: Vec<Word>,
     users: u32,
     quiet: bool,
 }
@@ -25,7 +27,7 @@ pub struct Module {
 /// What each thread gets of an image's thread-local storage.
 #[derive(Clone, Copy)]
 pub struct Storage {
-    from: u64,
+    from: Word,
     filled: usize,
     zeros: usize,
 }
@@ -51,11 +53,11 @@ struct Loaded {
     /// The program runs: libraries that come now are told at once.
     runs: bool,
     modules: Vec<Module>,
-    peb: u64,
+    peb: Word,
     /// Where each function that is not there goes: its name.
     missing: Vec<String>,
     /// The pages of code for them.
-    stubs: Vec<u64>,
+    stubs: Vec<Word>,
 }
 
 static LOADED: Global<Loaded> = Global::new(Loaded { runs: false, modules: Vec::new(), peb: 0, missing: Vec::new(), stubs: Vec::new() });
@@ -63,7 +65,7 @@ static LOADED: Global<Loaded> = Global::new(Loaded { runs: false, modules: Vec::
 pub fn peb() -> *mut u8 {
     let mut loaded = LOADED.get();
     if loaded.peb == 0 {
-        loaded.peb = wolfos::map(1, true).map_or(0, |at| at as u64);
+        loaded.peb = wolfos::map(1, true).map_or(0, |at| at as Word);
     }
     loaded.peb as *mut u8
 }
@@ -75,15 +77,15 @@ unsafe extern "C" {
 
 /// Whether an address is in this program's own code: the linker puts its data
 /// after it, beginning with the relocations.
-pub fn own_code(at: u64) -> bool {
-    (_start as *const () as u64..(&raw const __wolfos_relocs) as u64).contains(&at)
+pub fn own_code(at: Word) -> bool {
+    (_start as *const () as Word..(&raw const __wolfos_relocs) as Word).contains(&at)
 }
 
 /// The image a page is in, its protection as Windows says it, and how many
 /// after it are alike.
-pub fn page_at(at: u64) -> Option<(u64, u32, u64)> {
+pub fn page_at(at: Word) -> Option<(Word, u32, Word)> {
     let loaded = LOADED.get();
-    let m = loaded.modules.iter().find(|m| (m.base..m.base + m.image.size as u64).contains(&at))?;
+    let m = loaded.modules.iter().find(|m| (m.base..m.base + m.image.size as Word).contains(&at))?;
     let (n, pages) = ((at - m.base) as usize / pe::PAGE, m.image.size / pe::PAGE);
     let kind = m.image.page(n);
     let alike = (n..pages).take_while(|&n| m.image.page(n) == kind).count();
@@ -92,7 +94,7 @@ pub fn page_at(at: u64) -> Option<(u64, u32, u64)> {
         Page::Write => 4,
         Page::Run => 0x20,
     };
-    Some((m.base, protect, alike as u64))
+    Some((m.base, protect, alike as Word))
 }
 
 /// The bytes of a module.
@@ -104,14 +106,14 @@ fn bytes(module: &Module) -> &'static [u8] {
 
 /// The image an address is in: its base, its bytes and its exception table.
 #[allow(clippy::type_complexity)]
-pub fn image_at(at: u64) -> Option<(u64, &'static [u8], Option<(usize, usize)>)> {
+pub fn image_at(at: Word) -> Option<(Word, &'static [u8], Option<(usize, usize)>)> {
     let loaded = LOADED.get();
-    let m = loaded.modules.iter().find(|m| (m.base..m.base + m.image.size as u64).contains(&at))?;
+    let m = loaded.modules.iter().find(|m| (m.base..m.base + m.image.size as Word).contains(&at))?;
     Some((m.base, bytes(m), m.image.directory(pe::EXCEPTION)))
 }
 
 /// A module's bytes, and of them its resources.
-pub fn resources(module: u64) -> Option<(&'static [u8], &'static [u8])> {
+pub fn resources(module: Word) -> Option<(&'static [u8], &'static [u8])> {
     let loaded = LOADED.get();
     let m = loaded.modules.iter().find(|m| m.base == module)?;
     let (at, size) = m.image.directory(pe::RESOURCE)?;
@@ -120,9 +122,9 @@ pub fn resources(module: u64) -> Option<(&'static [u8], &'static [u8])> {
 }
 
 /// An address as its file has it, if it is in an image: to find it there.
-pub fn place(at: u64) -> u64 {
+pub fn place(at: Word) -> Word {
     let loaded = LOADED.get();
-    loaded.modules.iter().find(|m| (m.base..m.base + m.image.size as u64).contains(&at)).map_or(at, |m| at - m.base + m.image.base)
+    loaded.modules.iter().find(|m| (m.base..m.base + m.image.size as Word).contains(&at)).map_or(at, |m| at - m.base + m.image.base as Word)
 }
 
 pub enum Problem {
@@ -138,7 +140,8 @@ impl core::fmt::Display for Problem {
             Self::Memory => write!(f, "there is not enough memory"),
             Self::File(name, why) => match why {
                 pe::Error::NotWindows => write!(f, "{name} is not a Windows program"),
-                pe::Error::Machine(0x14c) => write!(f, "{name} is made for 32-bit Windows, which does not run here yet"),
+                pe::Error::Machine(pe::X86) => write!(f, "{name} is made for 32-bit Windows: `win32` runs it"),
+                pe::Error::Machine(pe::X64) => write!(f, "{name} is made for 64-bit Windows: `win` runs it"),
                 pe::Error::Machine(machine) => write!(f, "{name} is made for another processor ({machine:#x})"),
                 pe::Error::Damaged(what) => write!(f, "{name} is damaged: {what}"),
                 pe::Error::Fixed => write!(f, "{name} can only run at an address that is not to be had"),
@@ -154,32 +157,33 @@ impl core::fmt::Display for Problem {
 fn describe(path: &str) {
     const PARAMETERS: usize = 0x200;
     let peb = peb();
-    let at = peb.wrapping_add(PARAMETERS);
+    let parameters = peb.wrapping_add(PARAMETERS);
     let command = crate::kernel::command_line_w();
     let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let path_bytes = path.len() * 2;
-    let text = |bytes: usize| (bytes as u64 - 2) | (bytes as u64) << 16;
+    let text = |bytes: usize| (bytes as u32 - 2) | (bytes as u32) << 16;
     let command_bytes = crate::text::units(command as *const u16).len() * 2 + 2;
-    for (offset, value) in [
-        (0, PARAMETERS as u64 | (PARAMETERS as u64) << 32),
-        // The pointers in it are ready to use.
-        (0x8, 1),
-        (0x20, crate::process::standard(0)),
-        (0x28, crate::process::standard(1)),
-        (0x30, crate::process::standard(2)),
-        (0x60, text(path_bytes)),
-        (0x68, path.leak().as_ptr() as u64),
-        (0x70, text(command_bytes)),
-        (0x78, command),
-        (0x80, crate::kernel::environment_w()),
-    ] {
+    // How large it is, twice, and that the pointers in it are ready to use; then
+    // how long the two texts are.
+    for (offset, value) in [(0, PARAMETERS as u32), (4, PARAMETERS as u32), (8, 1), (at::PATH, text(path_bytes)), (at::COMMAND, text(command_bytes))] {
         // SAFETY: in the page `peb` mapped.
-        unsafe { at.add(offset).cast::<u64>().write(value) };
+        unsafe { parameters.add(offset).cast::<u32>().write(value) };
+    }
+    for (offset, value) in [
+        (at::STANDARD, crate::process::standard(0)),
+        (at::STANDARD + WORD, crate::process::standard(1)),
+        (at::STANDARD + 2 * WORD, crate::process::standard(2)),
+        (at::PATH + WORD, path.leak().as_ptr() as Word),
+        (at::COMMAND + WORD, command),
+        (at::ENVIRONMENT, crate::kernel::environment_w()),
+    ] {
+        // SAFETY: as above.
+        unsafe { parameters.add(offset).cast::<Word>().write(value) };
     }
     // SAFETY: as above.
     unsafe {
-        peb.add(0x20).cast::<u64>().write(at as u64);
-        peb.add(0x30).cast::<u64>().write(crate::memory::HEAP);
+        peb.add(at::PARAMETERS).cast::<Word>().write(parameters as Word);
+        peb.add(at::HEAP).cast::<Word>().write(crate::memory::HEAP);
     }
 }
 
@@ -190,7 +194,7 @@ fn library_name(name: &str) -> String {
 }
 
 /// The address of what `wanted` is in a library by its handle.
-pub fn find(library: u64, wanted: Wanted<'_>) -> Option<u64> {
+pub fn find(library: Word, wanted: Wanted<'_>) -> Option<Word> {
     if let Some(own) = library::by_handle(library) {
         return own.find(wanted);
     }
@@ -198,7 +202,7 @@ pub fn find(library: u64, wanted: Wanted<'_>) -> Option<u64> {
         let loaded = LOADED.get();
         let module = loaded.modules.iter().find(|m| m.base == library)?;
         match pe::export(&module.image, bytes(module), wanted)? {
-            Export::At(at) => return Some(module.base + at as u64),
+            Export::At(at) => return Some(module.base + at as Word),
             Export::Elsewhere(place) => String::from(place),
         }
     };
@@ -211,7 +215,7 @@ pub fn find(library: u64, wanted: Wanted<'_>) -> Option<u64> {
 }
 
 /// A library that is loaded already, or our own: its handle.
-pub fn handle(name: &str) -> Option<u64> {
+pub fn handle(name: &str) -> Option<Word> {
     let name = library_name(name);
     let loaded = LOADED.get();
     loaded.modules.iter().find(|m| m.name == name).map(|m| m.base).or_else(|| library::by_name(&name))
@@ -225,12 +229,12 @@ pub fn program_name() -> String {
     let path = loaded.modules.iter().find(|m| m.base == base).map_or("", |m| &m.path);
     String::from(path.rsplit('\\').next().unwrap_or(path))
 }
-pub fn program() -> u64 {
+pub fn program() -> Word {
     LOADED.get().modules.iter().find(|m| !m.image.library).map_or(0, |m| m.base)
 }
 
 /// Where a module's file is.
-pub fn path(handle: u64) -> Option<String> {
+pub fn path(handle: Word) -> Option<String> {
     let handle = if handle == 0 { program() } else { handle };
     let loaded = LOADED.get();
     match loaded.modules.iter().find(|m| m.base == handle) {
@@ -240,13 +244,13 @@ pub fn path(handle: u64) -> Option<String> {
 }
 
 /// The module an address is in, our own libraries' functions left out.
-pub fn module_at(at: u64) -> Option<u64> {
+pub fn module_at(at: Word) -> Option<Word> {
     image_at(at).map(|(base, ..)| base)
 }
 
 /// Load a library and what it needs, once: its handle. A file is looked for in
 /// `beside`, or beside the program.
-pub fn load(name: &str, beside: Option<&str>) -> Result<u64, Problem> {
+pub fn load(name: &str, beside: Option<&str>) -> Result<Word, Problem> {
     let short = library_name(name);
     {
         let mut loaded = LOADED.get();
@@ -278,25 +282,25 @@ pub fn load(name: &str, beside: Option<&str>) -> Result<u64, Problem> {
 }
 
 /// Load the program: its base.
-pub fn load_program(path: &str) -> Result<u64, Problem> {
+pub fn load_program(path: &str) -> Result<Word, Problem> {
     let name = path.rsplit('\\').next().unwrap_or(path).to_ascii_lowercase();
     place_file(path, name)
 }
 
-fn place_file(path: &str, name: String) -> Result<u64, Problem> {
+fn place_file(path: &str, name: String) -> Result<Word, Problem> {
     let file = files::whole(path).ok_or_else(|| Problem::NotFound(String::from(path)))?;
     let wrong = |why| Problem::File(name.clone(), why);
-    let image = Image::parse(&file).map_err(wrong)?;
+    let image = Image::parse(&file, crate::MACHINE).map_err(wrong)?;
     let pages = image.size / pe::PAGE;
-    let at = wolfos::map(pages as u64, true).map_err(|_| Problem::Memory)?;
-    let base = at as u64;
+    let at = room(&image, pages as u64).map_err(|_| Problem::Memory)?;
+    let base = at as Word;
     // SAFETY: just mapped, and nobody else's yet.
     let memory = unsafe { core::slice::from_raw_parts_mut(at, image.size) };
     let undo = |why| {
         let _ = wolfos::unmap(at, pages as u64);
         why
     };
-    image.place(&file, memory, base).map_err(|why| undo(wrong(why)))?;
+    image.place(&file, memory, base.into()).map_err(|why| undo(wrong(why)))?;
     drop(file);
     let mut imports = Vec::new();
     pe::each_import(&image, memory, |import| {
@@ -308,7 +312,7 @@ fn place_file(path: &str, name: String) -> Result<u64, Problem> {
         Ok(())
     })
     .map_err(|why| undo(wrong(why)))?;
-    let tls = pe::tls(&image, memory, base).map_err(|why| undo(wrong(why)))?;
+    let tls = pe::tls(&image, memory, base.into()).map_err(|why| undo(wrong(why)))?;
     let library = image.library;
     // In the list before its libraries are: they may need it too.
     LOADED.get().modules.push(Module {
@@ -326,9 +330,9 @@ fn place_file(path: &str, name: String) -> Result<u64, Problem> {
         let storage = tls.map(|tls| {
             let index = LOADED.get().modules.iter().filter(|m| m.storage.is_some()).count();
             memory[tls.index..tls.index + 4].copy_from_slice(&(index as u32).to_le_bytes());
-            let words = memory.get(tls.told..).filter(|_| tls.told != 0).into_iter().flat_map(|m| m.chunks_exact(8));
-            let told = words.map(|w| u64::from_le_bytes(w.try_into().unwrap_or_default())).take_while(|&w| w != 0).collect();
-            (index, Storage { from: base + tls.from as u64, filled: tls.filled, zeros: tls.zeros }, told)
+            let words = memory.get(tls.told..).filter(|_| tls.told != 0).into_iter().flat_map(|m| m.chunks_exact(WORD));
+            let told = words.map(|w| Word::from_le_bytes(w.try_into().unwrap_or_default())).take_while(|&w| w != 0).collect();
+            (index, Storage { from: base + tls.from as Word, filled: tls.filled, zeros: tls.zeros }, told)
         });
         if storage.as_ref().is_some_and(|(index, ..)| *index >= thread::TLS_IMAGES) {
             return Err(Problem::Memory);
@@ -351,7 +355,7 @@ fn place_file(path: &str, name: String) -> Result<u64, Problem> {
     if !library {
         // The PEB says where the program is.
         // SAFETY: the page `peb` mapped.
-        unsafe { peb().add(0x10).cast::<u64>().write(base) };
+        unsafe { peb().add(at::BASE).cast::<Word>().write(base) };
         describe(path);
     }
     Ok(base)
@@ -359,7 +363,7 @@ fn place_file(path: &str, name: String) -> Result<u64, Problem> {
 
 /// Fill in where each import is.
 fn bind(imports: &[(String, Result<String, u16>, usize, bool)], memory: &mut [u8], folder: Option<&str>) -> Result<(), Problem> {
-    let mut last: Option<(&str, u64)> = None;
+    let mut last: Option<(&str, Word)> = None;
     for (library, what, slot, late) in imports {
         let from = match last {
             Some((name, handle)) if name == library => handle,
@@ -384,36 +388,64 @@ fn bind(imports: &[(String, Result<String, u16>, usize, bool)], memory: &mut [u8
             })
             .ok_or(Problem::Memory)?,
         };
-        memory[*slot..slot + 8].copy_from_slice(&at.to_le_bytes());
+        memory[*slot..slot + WORD].copy_from_slice(&at.to_le_bytes());
     }
     Ok(())
 }
 
-/// Bytes of one stub: `mov ecx, NUMBER; mov rax, not_there; jmp rax`.
+/// One stub: `mov ecx, NUMBER; mov rax, not_there; jmp rax`.
+#[cfg(target_pointer_width = "64")]
 const STUB: usize = 17;
+#[cfg(target_pointer_width = "64")]
+fn stub(number: u32) -> [u8; STUB] {
+    let mut stub = [0xb9, 0, 0, 0, 0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
+    stub[1..5].copy_from_slice(&number.to_le_bytes());
+    stub[7..15].copy_from_slice(&(not_there as *const () as Word).to_le_bytes());
+    stub
+}
+/// `push NUMBER; push 0; mov eax, not_there; jmp eax`: as if it had been called.
+#[cfg(target_pointer_width = "32")]
+const STUB: usize = 14;
+#[cfg(target_pointer_width = "32")]
+fn stub(number: u32) -> [u8; STUB] {
+    let mut stub = [0x68, 0, 0, 0, 0, 0x6a, 0, 0xb8, 0, 0, 0, 0, 0xff, 0xe0];
+    stub[1..5].copy_from_slice(&number.to_le_bytes());
+    stub[8..12].copy_from_slice(&(not_there as *const () as Word).to_le_bytes());
+    stub
+}
 
-fn missing(name: String) -> Option<u64> {
+/// Pages for an image.
+#[cfg(target_pointer_width = "64")]
+fn room(_image: &Image, pages: u64) -> Result<*mut u8, u64> {
+    wolfos::map(pages, true)
+}
+/// The same: many programs for x86 can only be where they say.
+#[cfg(target_pointer_width = "32")]
+fn room(image: &Image, pages: u64) -> Result<*mut u8, u64> {
+    let place = if image.is_fixed() { image.base as Word } else { 0 };
+    if place != 0 { wolfos::map_at(place as *mut u8, pages, true) } else { wolfos::map(pages, true) }
+}
+
+fn missing(name: String) -> Option<Word> {
     let mut loaded = LOADED.get();
     let per = pe::PAGE / STUB;
     if let Some(n) = loaded.missing.iter().position(|m| *m == name) {
-        return Some(loaded.stubs[n / per] + (n % per * STUB) as u64);
+        return Some(loaded.stubs[n / per] + (n % per * STUB) as Word);
     }
     let n = loaded.missing.len();
     if n % per == 0 {
         // A page of them at once: they only differ in the number.
         let page = wolfos::map(1, true).ok()?;
         for k in 0..per {
-            let mut stub = [0xb9, 0, 0, 0, 0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
-            stub[1..5].copy_from_slice(&((n + k) as u32).to_le_bytes());
-            stub[7..15].copy_from_slice(&(not_there as *const () as u64).to_le_bytes());
+            let stub = stub((n + k) as u32);
             // SAFETY: in the page just mapped.
             unsafe { page.add(k * STUB).copy_from_nonoverlapping(stub.as_ptr(), STUB) };
         }
         wolfos::check(wolfos::call(sys::MEM_PROTECT, page as u64, 1, 5)).ok()?;
-        loaded.stubs.push(page as u64);
+        loaded.stubs.push(page as Word);
     }
     loaded.missing.push(name);
-    Some(loaded.stubs[n / per] + (n % per * STUB) as u64)
+    Some(loaded.stubs[n / per] + (n % per * STUB) as Word)
 }
 
 extern "win64" fn not_there(number: u32) -> ! {
@@ -423,7 +455,7 @@ extern "win64" fn not_there(number: u32) -> ! {
 }
 
 /// Give every page what it is for. Whatever runs can no longer be written.
-fn protect(base: u64, pages: usize) -> Result<(), Problem> {
+fn protect(base: Word, pages: usize) -> Result<(), Problem> {
     let kinds: Vec<Page> = {
         let loaded = LOADED.get();
         let module = loaded.modules.iter().find(|m| m.base == base).ok_or(Problem::Memory)?;
@@ -438,8 +470,8 @@ fn protect(base: u64, pages: usize) -> Result<(), Problem> {
             Page::Write => 3,
             Page::Run => 5,
         };
-        let at = base + (from * pe::PAGE) as u64;
-        wolfos::check(wolfos::call(sys::MEM_PROTECT, at, count as u64, right)).map_err(|_| Problem::Memory)?;
+        let at = base + (from * pe::PAGE) as Word;
+        wolfos::check(wolfos::call(sys::MEM_PROTECT, at.into(), count as u64, right)).map_err(|_| Problem::Memory)?;
         from += count;
     }
     Ok(())
@@ -447,23 +479,23 @@ fn protect(base: u64, pages: usize) -> Result<(), Problem> {
 
 /// Call a module's functions that want to know: 1 the program begins or the
 /// library is loaded, 2 and 3 a thread begins and ends, 0 all is over.
-fn tell_of(base: u64, what: u32) {
+fn tell_of(base: Word, what: u32) {
     let (told, entry) = {
         let loaded = LOADED.get();
         let Some(module) = loaded.modules.iter().find(|m| m.base == base) else { return };
-        let entry = (module.image.library && module.image.entry != 0).then(|| base + module.image.entry as u64);
+        let entry = (module.image.library && module.image.entry != 0).then(|| base + module.image.entry as Word);
         (module.told.clone(), entry)
     };
     for at in told.into_iter().chain(entry) {
         // SAFETY: the image says that these are functions of this kind.
-        let tell: extern "win64" fn(u64, u32, u64) -> i32 = unsafe { core::mem::transmute(at) };
+        let tell: extern "win64" fn(Word, u32, Word) -> i32 = unsafe { core::mem::transmute(at) };
         tell(base, what, 0);
     }
 }
 
 /// Everything that is loaded is told; what was needed first comes first.
 pub fn tell_all(what: u32) {
-    let mut bases: Vec<u64> = LOADED.get().modules.iter().rev().filter(|m| !m.quiet || what < 2).map(|m| m.base).collect();
+    let mut bases: Vec<Word> = LOADED.get().modules.iter().rev().filter(|m| !m.quiet || what < 2).map(|m| m.base).collect();
     if what == 0 || what == 3 {
         bases.reverse();
     }
@@ -484,14 +516,14 @@ pub fn tell_thread(begins: bool) {
 }
 
 /// One use of a library more.
-pub fn used(handle: u64) {
+pub fn used(handle: Word) {
     if let Some(module) = LOADED.get().modules.iter_mut().find(|m| m.base == handle) {
         module.users += 1;
     }
 }
 
 /// One use of a library less; the last one takes it out of memory.
-pub fn free(handle: u64) -> bool {
+pub fn free(handle: Word) -> bool {
     let last = {
         let mut loaded = LOADED.get();
         match loaded.modules.iter_mut().find(|m| m.base == handle && m.image.library) {
@@ -515,27 +547,27 @@ pub fn free(handle: u64) -> bool {
 }
 
 /// Start the program that was loaded at `base`, on its own stack.
-pub fn run(base: u64) -> ! {
+pub fn run(base: Word) -> ! {
     let entry = {
         let loaded = LOADED.get();
-        loaded.modules.iter().find(|m| m.base == base).map_or(0, |m| m.base + m.image.entry as u64)
+        loaded.modules.iter().find(|m| m.base == base).map_or(0, |m| m.base + m.image.entry as Word)
     };
     LOADED.get().runs = true;
     crate::crt::begin();
     tell_all(1);
     // SAFETY: the entry of the image, checked to be inside it.
-    let start: extern "win64" fn(u64) -> u32 = unsafe { core::mem::transmute(entry) };
-    thread::end(start(peb() as u64))
+    let start: extern "win64" fn(Word) -> u32 = unsafe { core::mem::transmute(entry) };
+    thread::end(start(peb() as Word))
 }
 
 /// `DisableThreadLibraryCalls`: a library wants to hear nothing of threads.
-pub extern "win64" fn quiet(handle: u64) -> u32 {
+pub extern "win64" fn quiet(handle: Word) -> u32 {
     let mut loaded = LOADED.get();
     let module = loaded.modules.iter_mut().find(|m| m.base == handle);
     module.map(|m| m.quiet = true).is_some().into()
 }
 
 /// The stack the program asks for.
-pub fn stack(base: u64) -> u64 {
-    LOADED.get().modules.iter().find(|m| m.base == base).map_or(1 << 20, |m| m.image.stack)
+pub fn stack(base: Word) -> Word {
+    LOADED.get().modules.iter().find(|m| m.base == base).map_or(1 << 20, |m| m.image.stack as Word)
 }

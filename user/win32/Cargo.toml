@@ -1,0 +1,20 @@
+[package]
+name = "wolfos-win32"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfOS desktop program: runs 32-bit Windows programs (WolfBridge, ADR-0545)"
+
+# It is `win` for another processor mode: build.rs takes ../win/src.
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+wolfos = { path = "../sdk/rust" }
+libm = "0.2.16"
+wolfos-winpe = { path = "../winpe" }
+wolfos-wolfdx = { path = "../wolfdx" }
+wolfos-model = { path = "../../model" }

@@ -11,6 +11,7 @@ use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 use core::any::Any;
 use core::mem;
 
+use crate::{WORD, Long, Unread, Word};
 use crate::files::error::*;
 use crate::gdi::{self, Where};
 use crate::global::Global;
@@ -143,17 +144,17 @@ pub mod ws {
     pub const EX_STATICEDGE: u32 = 0x2_0000;
 }
 
-pub type Call = extern "win64" fn(u64, u32, u64, i64) -> i64;
+pub type Call = extern "win64" fn(Word, u32, Word, Long) -> Long;
 
 /// A window procedure, and whether its texts are UTF-16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proc {
-    pub at: u64,
+    pub at: Word,
     pub wide: bool,
 }
 impl Proc {
     pub fn own(call: Call) -> Self {
-        Self { at: call as usize as u64, wide: true }
+        Self { at: call as usize as Word, wide: true }
     }
 }
 
@@ -165,12 +166,12 @@ pub struct Class {
     pub proc: Proc,
     extra: Vec<u8>,
     window_extra: usize,
-    pub instance: u64,
-    pub icon: u64,
-    pub small_icon: u64,
-    pub cursor: u64,
-    pub background: u64,
-    pub menu: u64,
+    pub instance: Word,
+    pub icon: Word,
+    pub small_icon: Word,
+    pub cursor: Word,
+    pub background: Word,
+    pub menu: Word,
     menu_name: String,
 }
 
@@ -189,45 +190,45 @@ pub struct Window {
     pub style: u32,
     pub ex: u32,
     /// The menu of an outermost window, the number of a child.
-    pub menu: u64,
-    pub parent: u64,
-    pub owner: u64,
+    pub menu: Word,
+    pub parent: Word,
+    pub owner: Word,
     /// In its parent's client area, or on the screen.
     pub place: Place,
     /// Its client area in the window.
     pub client: Place,
     /// The topmost first.
-    pub children: Vec<u64>,
+    pub children: Vec<Word>,
     pub text: Vec<u16>,
-    pub data: i64,
+    pub data: Long,
     pub extra: Vec<u8>,
-    pub instance: u64,
+    pub instance: Word,
     pub thread: u32,
     /// What is to be painted, from the window's corner.
     update: Region,
     erase: bool,
     frame: bool,
     pub scrolls: [scroll::Bar; 2],
-    props: Vec<(String, u64)>,
+    props: Vec<(String, Word)>,
     shape: Option<Region>,
     shown: Option<Shown>,
     /// The window of the program in whose picture it is drawn, if it has none
     /// of its own.
-    over: u64,
-    own_dc: u64,
+    over: Word,
+    own_dc: Word,
     pub state: Option<Box<dyn Any>>,
-    pub icons: [u64; 2],
+    pub icons: [Word; 2],
     still: bool,
     before: Option<Place>,
     going: bool,
 }
 
 pub struct Windows {
-    pub all: BTreeMap<u64, Window>,
+    pub all: BTreeMap<Word, Window>,
     pub classes: Vec<Class>,
     /// Outermost windows, the topmost first.
-    pub top: Vec<u64>,
-    last: u64,
+    pub top: Vec<Word>,
+    last: Word,
     last_atom: u16,
     atoms: Vec<(String, u16)>,
     caret: Caret,
@@ -235,7 +236,7 @@ pub struct Windows {
 }
 #[derive(Clone, Copy, Default)]
 struct Caret {
-    window: u64,
+    window: Word,
     size: Point,
     at: Point,
     hidden: i32,
@@ -253,7 +254,7 @@ static WINDOWS: Global<Windows> = Global::new(Windows {
 });
 
 /// GetDesktopWindow: the screen, which is no window of the program's.
-pub const DESKTOP: u64 = 0x1_0000;
+pub const DESKTOP: Word = 0x1_0000;
 const NO_WINDOW: u32 = 1400;
 
 #[track_caller]
@@ -266,11 +267,11 @@ pub fn all() -> core::cell::RefMut<'static, Windows> {
     windows
 }
 #[track_caller]
-pub fn with<R>(window: u64, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
+pub fn with<R>(window: Word, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
     all().all.get_mut(&window).map(f)
 }
 /// As a program asks: the error says when there is none.
-fn asked<R>(window: u64, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
+fn asked<R>(window: Word, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
     let answer = with(window, f);
     if answer.is_none() {
         set_error(NO_WINDOW);
@@ -279,11 +280,11 @@ fn asked<R>(window: u64, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
 }
 /// What a control keeps.
 #[track_caller]
-pub fn state<T: 'static, R>(window: u64, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+pub fn state<T: 'static, R>(window: Word, f: impl FnOnce(&mut T) -> R) -> Option<R> {
     with(window, |w| w.state.as_mut()?.downcast_mut::<T>().map(f))?
 }
 #[track_caller]
-pub fn style(window: u64) -> u32 {
+pub fn style(window: Word) -> u32 {
     with(window, |w| w.style).unwrap_or(0)
 }
 
@@ -298,7 +299,7 @@ impl Windows {
         self.atoms.push((name.into(), self.last_atom));
         self.last_atom
     }
-    pub fn add_class(&mut self, name: &str, style: u32, proc: Proc, window_extra: usize, cursor: u64, background: u64) -> usize {
+    pub fn add_class(&mut self, name: &str, style: u32, proc: Proc, window_extra: usize, cursor: Word, background: Word) -> usize {
         let atom = self.atom(name);
         self.classes.push(Class {
             name: name.into(),
@@ -329,10 +330,10 @@ enum ClassName {
     Atom(u16),
     Text(String),
 }
-fn class_name(at: u64, is_wide: bool) -> ClassName {
+fn class_name(at: Word, is_wide: bool) -> ClassName {
     if at >> 16 == 0 { ClassName::Atom(at as u16) } else { ClassName::Text(name_at(at, is_wide)) }
 }
-pub fn name_at(at: u64, is_wide: bool) -> String {
+pub fn name_at(at: Word, is_wide: bool) -> String {
     if is_wide { wide(at as *const u16) } else { text::narrow(at as *const u8) }
 }
 pub extern "win64" fn register_message_w(name: *const u16) -> u32 {
@@ -350,13 +351,12 @@ pub extern "win64" fn format_name_w(format: u32, to: *mut u16, room: i32) -> i32
 fn register(at: *const u8, size_first: bool, is_wide: bool) -> u16 {
     // WNDCLASS, and WNDCLASSEX with its size before and an icon more.
     let at = if size_first { at.wrapping_add(4) } else { at };
-    let word = |n: usize| get(at.wrapping_add(n + if size_first { 4 } else { 8 } - 8).cast::<u64>());
     let style = get(at.cast::<u32>());
     // The numbers after the procedure.
-    let base = if size_first { 4 } else { 8 };
-    let proc = get(at.wrapping_add(base).cast::<u64>());
-    let extra = |n: usize| get(at.wrapping_add(base + 8 + 4 * n).cast::<i32>()).max(0) as usize;
-    let field = |n: usize| word(8 + 16 + 8 * n);
+    let base = if size_first { 4 } else { WORD };
+    let proc = get(at.wrapping_add(base).cast::<Word>());
+    let extra = |n: usize| get(at.wrapping_add(base + WORD + 4 * n).cast::<i32>()).max(0) as usize;
+    let field = |n: usize| get(at.wrapping_add(base + WORD + 8 + WORD * n).cast::<Word>());
     let name_at_ = field(5);
     let name = match class_name(name_at_, is_wide) {
         ClassName::Text(name) => name,
@@ -397,7 +397,7 @@ pub extern "win64" fn register_class_ex_a(from: *const u8) -> u16 {
 pub extern "win64" fn register_class_ex_w(from: *const u8) -> u16 {
     register(from, true, true)
 }
-fn unregister(name: ClassName, instance: u64) -> u32 {
+fn unregister(name: ClassName, instance: Word) -> u32 {
     let mut windows = all();
     let Some(n) = windows.class(&name).filter(|&n| windows.classes[n].instance != 0) else {
         set_error(1411);
@@ -413,13 +413,13 @@ fn unregister(name: ClassName, instance: u64) -> u32 {
     windows.classes[n].atom = 0;
     1
 }
-pub extern "win64" fn unregister_class_a(name: u64, instance: u64) -> u32 {
+pub extern "win64" fn unregister_class_a(name: Word, instance: Word) -> u32 {
     unregister(class_name(name, false), instance)
 }
-pub extern "win64" fn unregister_class_w(name: u64, instance: u64) -> u32 {
+pub extern "win64" fn unregister_class_w(name: Word, instance: Word) -> u32 {
     unregister(class_name(name, true), instance)
 }
-fn class_info(name: u64, to: *mut u8, size_first: bool, is_wide: bool) -> u32 {
+fn class_info(name: Word, to: *mut u8, size_first: bool, is_wide: bool) -> u32 {
     let windows = all();
     let Some(n) = windows.class(&class_name(name, is_wide)) else {
         set_error(1411);
@@ -428,51 +428,51 @@ fn class_info(name: u64, to: *mut u8, size_first: bool, is_wide: bool) -> u32 {
     let class = &windows.classes[n];
     let to = if size_first { to.wrapping_add(4) } else { to };
     put(to.cast(), class.style);
-    let base = if size_first { 4 } else { 8 };
+    let base = if size_first { 4 } else { WORD };
     put(to.wrapping_add(base).cast(), class.proc.at);
-    put(to.wrapping_add(base + 8).cast(), class.extra.len() as u32);
-    put(to.wrapping_add(base + 12).cast(), class.window_extra as u32);
+    put(to.wrapping_add(base + WORD).cast(), class.extra.len() as u32);
+    put(to.wrapping_add(base + WORD + 4).cast(), class.window_extra as u32);
     let menu = if class.menu >> 16 == 0 { class.menu } else { 0 };
     let words = [class.instance, class.icon, class.cursor, class.background, menu, name, class.small_icon];
-    words.iter().take(if size_first { 7 } else { 6 }).enumerate().for_each(|(n, &v)| put(to.wrapping_add(base + 16 + 8 * n).cast(), v));
+    words.iter().take(if size_first { 7 } else { 6 }).enumerate().for_each(|(n, &v)| put(to.wrapping_add(base + WORD + 8 + WORD * n).cast(), v));
     class.atom.into()
 }
-pub extern "win64" fn class_info_a(_instance: u64, name: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn class_info_a(_instance: Word, name: Word, to: *mut u8) -> u32 {
     class_info(name, to, false, false)
 }
-pub extern "win64" fn class_info_w(_instance: u64, name: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn class_info_w(_instance: Word, name: Word, to: *mut u8) -> u32 {
     class_info(name, to, false, true)
 }
-pub extern "win64" fn class_info_ex_a(_instance: u64, name: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn class_info_ex_a(_instance: Word, name: Word, to: *mut u8) -> u32 {
     class_info(name, to, true, false)
 }
-pub extern "win64" fn class_info_ex_w(_instance: u64, name: u64, to: *mut u8) -> u32 {
+pub extern "win64" fn class_info_ex_w(_instance: Word, name: Word, to: *mut u8) -> u32 {
     class_info(name, to, true, true)
 }
-fn class_text(window: u64) -> Option<String> {
+fn class_text(window: Word) -> Option<String> {
     let class = asked(window, |w| w.class)?;
     Some(all().classes[class].name.clone())
 }
-pub extern "win64" fn class_name_a(window: u64, to: *mut u8, room: i32) -> i32 {
+pub extern "win64" fn class_name_a(window: Word, to: *mut u8, room: i32) -> i32 {
     class_text(window).map_or(0, |name| message::give_text(name.as_bytes(), to, room.max(0) as usize) as i32)
 }
-pub extern "win64" fn class_name_w(window: u64, to: *mut u16, room: i32) -> i32 {
+pub extern "win64" fn class_name_w(window: Word, to: *mut u16, room: i32) -> i32 {
     class_text(window).map_or(0, |name| message::give_text(&name.encode_utf16().collect::<Vec<_>>(), to, room.max(0) as usize) as i32)
 }
-fn number(bytes: &[u8], at: i32, size: usize) -> Option<u64> {
+fn number(bytes: &[u8], at: i32, size: usize) -> Option<Word> {
     let from = bytes.get(usize::try_from(at).ok()?..)?.get(..size)?;
-    Some(from.iter().rev().fold(0, |all, &b| all << 8 | u64::from(b)))
+    Some(from.iter().rev().fold(0, |all, &b| all << 8 | Word::from(b)))
 }
-fn set_number(bytes: &mut [u8], at: i32, size: usize, value: u64) -> Option<u64> {
+fn set_number(bytes: &mut [u8], at: i32, size: usize, value: Word) -> Option<Word> {
     let old = number(bytes, at, size)?;
     bytes[at as usize..][..size].copy_from_slice(&value.to_le_bytes()[..size]);
     Some(old)
 }
-fn class_long(window: u64, at: i32, size: usize, to: Option<u64>) -> u64 {
+fn class_long(window: Word, at: i32, size: usize, to: Option<Word>) -> Word {
     let Some(class) = asked(window, |w| w.class) else { return 0 };
     let mut windows = all();
     let class = &mut windows.classes[class];
-    let swap = |place: &mut u64| match to {
+    let swap = |place: &mut Word| match to {
         Some(to) => mem::replace(place, to),
         None => *place,
     };
@@ -482,11 +482,11 @@ fn class_long(window: u64, at: i32, size: usize, to: Option<u64>) -> u64 {
         -12 => swap(&mut class.cursor),
         -14 => swap(&mut class.icon),
         -16 => class.instance,
-        -18 => class.window_extra as u64,
-        -20 => class.extra.len() as u64,
+        -18 => class.window_extra as Word,
+        -20 => class.extra.len() as Word,
         -24 => swap(&mut class.proc.at),
         -26 => {
-            let mut style = u64::from(class.style);
+            let mut style = Word::from(class.style);
             let old = swap(&mut style);
             class.style = style as u32;
             old
@@ -502,16 +502,16 @@ fn class_long(window: u64, at: i32, size: usize, to: Option<u64>) -> u64 {
         }),
     }
 }
-pub extern "win64" fn get_class_long(window: u64, at: i32) -> u32 {
+pub extern "win64" fn get_class_long(window: Word, at: i32) -> u32 {
     class_long(window, at, 4, None) as u32
 }
-pub extern "win64" fn get_class_long_ptr(window: u64, at: i32) -> u64 {
+pub extern "win64" fn get_class_long_ptr(window: Word, at: i32) -> Word {
     class_long(window, at, 8, None)
 }
-pub extern "win64" fn set_class_long(window: u64, at: i32, to: u32) -> u32 {
+pub extern "win64" fn set_class_long(window: Word, at: i32, to: u32) -> u32 {
     class_long(window, at, 4, Some(to.into())) as u32
 }
-pub extern "win64" fn set_class_long_ptr(window: u64, at: i32, to: u64) -> u64 {
+pub extern "win64" fn set_class_long_ptr(window: Word, at: i32, to: Word) -> Word {
     class_long(window, at, 8, Some(to))
 }
 
@@ -597,7 +597,7 @@ pub struct Edges {
     pub caption: Option<Place>,
 }
 /// In the window.
-pub fn edges(window: u64) -> Option<Edges> {
+pub fn edges(window: Word) -> Option<Edges> {
     with(window, |w| {
         let (desktop, drawn) = frames(w.style, w.ex, w.own());
         let inner = less(less(w.whole(), desktop), drawn);
@@ -617,11 +617,11 @@ pub fn edges(window: u64) -> Option<Edges> {
     })
 }
 impl Windows {
-    fn get(&self, window: u64) -> Option<&Window> {
+    fn get(&self, window: Word) -> Option<&Window> {
         self.all.get(&window)
     }
     /// Where a window's corner is on the screen.
-    fn corner(&self, window: u64) -> Point {
+    fn corner(&self, window: Word) -> Point {
         let (mut x, mut y) = (0, 0);
         let mut at = window;
         while let Some(w) = self.get(at) {
@@ -635,11 +635,11 @@ impl Windows {
         }
         (x, y)
     }
-    fn client_corner(&self, window: u64) -> Point {
+    fn client_corner(&self, window: Word) -> Point {
         let (x, y) = self.corner(window);
         self.get(window).map_or((0, 0), |w| (x + w.client.left, y + w.client.top))
     }
-    pub fn outermost(&self, window: u64) -> u64 {
+    pub fn outermost(&self, window: Word) -> Word {
         let mut at = window;
         while let Some(w) = self.get(at).filter(|w| w.parent != 0) {
             at = w.parent;
@@ -647,7 +647,7 @@ impl Windows {
         at
     }
     /// Whose picture it is in.
-    fn surface(&self, window: u64) -> u64 {
+    fn surface(&self, window: Word) -> Word {
         let mut at = self.outermost(window);
         while let Some(w) = self.get(at).filter(|w| w.over != 0) {
             at = self.outermost(w.over);
@@ -655,12 +655,12 @@ impl Windows {
         at
     }
     /// What is added to a place on the screen for one in the picture.
-    fn to_picture(&self, surface: u64) -> Point {
+    fn to_picture(&self, surface: Word) -> Point {
         self.get(surface).map_or((0, 0), |w| (-w.place.left - w.drawn().left, -w.place.top - w.drawn().top))
     }
     /// What is seen of a window: of all of it, or of its client area; in the
     /// picture's pixels.
-    fn visible(&self, window: u64, client: bool, without_children: bool) -> Region {
+    fn visible(&self, window: Word, client: bool, without_children: bool) -> Region {
         let surface = self.surface(window);
         let by = self.to_picture(surface);
         let Some(w) = self.get(window) else { return Region::none() };
@@ -700,7 +700,7 @@ impl Windows {
         }
         region
     }
-    fn without(&self, region: Region, window: u64, by: Point) -> Region {
+    fn without(&self, region: Region, window: Word, by: Point) -> Region {
         match self.get(window) {
             Some(w) if w.seen() && w.ex & ws::EX_TRANSPARENT == 0 => {
                 let (x, y) = self.corner(window);
@@ -713,7 +713,7 @@ impl Windows {
             _ => region,
         }
     }
-    fn dc_place(&self, window: u64, client: bool, without_children: bool) -> Option<Where> {
+    fn dc_place(&self, window: Word, client: bool, without_children: bool) -> Option<Where> {
         let w = self.get(window)?;
         let surface = self.surface(window);
         let by = self.to_picture(surface);
@@ -722,7 +722,7 @@ impl Windows {
         Some(Where { surface, origin: (x + by.0, y + by.1), visible: self.visible(window, client, children) })
     }
     /// This window and all in it, each before those in it.
-    fn tree(&self, window: u64) -> Vec<u64> {
+    fn tree(&self, window: Word) -> Vec<Word> {
         let mut all = vec![window];
         let mut at = 0;
         while at < all.len() {
@@ -734,13 +734,13 @@ impl Windows {
         all
     }
     /// This part of a picture has to be painted again, by all it belongs to.
-    fn expose(&mut self, surface: u64, area: &Region) {
+    fn expose(&mut self, surface: Word, area: &Region) {
         if area.is_empty() {
             return;
         }
         let by = self.to_picture(surface);
-        let outermost: Vec<u64> = self.top.iter().copied().filter(|&w| self.surface(w) == surface).collect();
-        let all: Vec<u64> = outermost.into_iter().flat_map(|w| self.tree(w)).collect();
+        let outermost: Vec<Word> = self.top.iter().copied().filter(|&w| self.surface(w) == surface).collect();
+        let all: Vec<Word> = outermost.into_iter().flat_map(|w| self.tree(w)).collect();
         for window in all {
             let (x, y) = self.corner(window);
             let part = self.visible(window, false, false).common(area);
@@ -758,22 +758,22 @@ impl Windows {
     }
 }
 
-pub fn client_to_screen(window: u64, at: Point) -> Point {
+pub fn client_to_screen(window: Word, at: Point) -> Point {
     let (x, y) = all().client_corner(window);
     (at.0 + x, at.1 + y)
 }
-pub fn screen_to_client(window: u64, at: Point) -> Point {
+pub fn screen_to_client(window: Word, at: Point) -> Point {
     let (x, y) = all().client_corner(window);
     (at.0 - x, at.1 - y)
 }
 /// On the screen.
-pub fn place_of(window: u64) -> Place {
+pub fn place_of(window: Word) -> Place {
     let windows = all();
     let (x, y) = windows.corner(window);
     windows.get(window).map_or(Place::default(), |w| w.whole().moved(x, y))
 }
 /// Width and height.
-pub fn client_size(window: u64) -> Point {
+pub fn client_size(window: Word) -> Point {
     with(window, |w| (w.client.width(), w.client.height())).unwrap_or((0, 0))
 }
 
@@ -786,7 +786,7 @@ const PIXELS: i32 = 1000;
 
 /// Send what changed to the desktop.
 pub fn show() {
-    let shown: Vec<u64> = {
+    let shown: Vec<Word> = {
         let mut windows = WINDOWS.get();
         windows.shown_at = wolfos::ticks();
         windows.top.iter().copied().filter(|w| windows.all[w].shown.is_some()).collect()
@@ -805,7 +805,7 @@ pub fn show_soon() {
         show();
     }
 }
-fn show_window(window: u64) {
+fn show_window(window: Word) {
     let mut windows = WINDOWS.get();
     // The caret is only on what is sent, not in the picture.
     let caret = windows.caret;
@@ -926,7 +926,7 @@ fn title(text: &[u16]) -> String {
 
 /// Give an outermost window what it is shown in: a window of the desktop's,
 /// or a part of one of the program's others.
-fn open(window: u64) -> bool {
+fn open(window: Word) -> bool {
     let (style, owner, size, text) = {
         let windows = all();
         let Some(w) = windows.get(window) else { return false };
@@ -938,7 +938,7 @@ fn open(window: u64) -> bool {
     };
     let other = {
         let windows = all();
-        let shown = |w: &u64| windows.get(windows.surface(*w)).is_some_and(|w| w.shown.is_some());
+        let shown = |w: &Word| windows.get(windows.surface(*w)).is_some_and(|w| w.shown.is_some());
         Some(owner).filter(|w| *w != 0 && shown(w)).or_else(|| Some(message::active()).filter(shown)).or_else(|| windows.top.iter().copied().find(|w| *w != window && shown(w)))
     };
     // Without a title it belongs to another window: a menu, a list, a hint.
@@ -978,15 +978,15 @@ fn open(window: u64) -> bool {
     }
 }
 /// The other way around.
-fn close(window: u64) {
+fn close(window: Word) {
     let shown = with(window, |w| (mem::take(&mut w.over), w.shown.take()));
     if let Some((_, Some(shown))) = shown {
         drop(shown);
         gdi::drop_surface(window);
         // What was drawn over it needs another place.
-        let orphans: Vec<u64> = {
+        let orphans: Vec<Word> = {
             let mut windows = all();
-            let list: Vec<u64> = windows.top.iter().copied().filter(|w| windows.all[w].over == window).collect();
+            let list: Vec<Word> = windows.top.iter().copied().filter(|w| windows.all[w].over == window).collect();
             list.iter().for_each(|w| windows.all.get_mut(w).expect("listed").over = 0);
             list
         };
@@ -998,7 +998,7 @@ fn close(window: u64) {
 }
 
 /// Events of all windows of the desktop's.
-pub fn events(mut each: impl FnMut(u64, u32, wolfos::Event)) {
+pub fn events(mut each: impl FnMut(Word, u32, wolfos::Event)) {
     let mut windows = WINDOWS.get();
     let windows = &mut *windows;
     for &window in &windows.top {
@@ -1010,14 +1010,14 @@ pub fn events(mut each: impl FnMut(u64, u32, wolfos::Event)) {
     }
 }
 /// The desktop's window that a window is seen in.
-pub fn shown_in(window: u64) -> u64 {
+pub fn shown_in(window: Word) -> Word {
     all().surface(window)
 }
 pub fn any_shown() -> bool {
     WINDOWS.get().all.values().any(|w| w.shown.is_some())
 }
 /// The person changed the size of the desktop's window.
-pub fn resized(window: u64, width: i32, height: i32) {
+pub fn resized(window: Word, width: i32, height: i32) {
     let place = with(window, |w| {
         let shown = w.shown.as_mut()?;
         shown.pixels.clear();
@@ -1032,7 +1032,7 @@ pub fn resized(window: u64, width: i32, height: i32) {
     }
 }
 /// A point of a desktop's window on the program's screen.
-pub fn from_picture(window: u64, at: Point) -> Point {
+pub fn from_picture(window: Word, at: Point) -> Point {
     let by = all().to_picture(window);
     (at.0 - by.0, at.1 - by.1)
 }
@@ -1043,17 +1043,17 @@ pub fn from_picture(window: u64, at: Point) -> Point {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Create {
-    pub with: u64,
-    pub instance: u64,
-    pub menu: u64,
-    pub parent: u64,
+    pub with: Word,
+    pub instance: Word,
+    pub menu: Word,
+    pub parent: Word,
     pub height: i32,
     pub width: i32,
     pub y: i32,
     pub x: i32,
     pub style: u32,
-    pub name: u64,
-    pub class: u64,
+    pub name: Word,
+    pub class: Word,
     pub ex: u32,
 }
 const DEFAULT: i32 = i32::MIN;
@@ -1064,13 +1064,13 @@ pub struct New<'a> {
     pub text: &'a [u16],
     pub style: u32,
     pub place: (i32, i32, i32, i32),
-    pub parent: u64,
-    pub menu: u64,
-    pub instance: u64,
-    pub with: u64,
+    pub parent: Word,
+    pub menu: Word,
+    pub instance: Word,
+    pub with: Word,
 }
 /// A window of one of our own classes or the program's.
-pub fn make(new: New<'_>) -> u64 {
+pub fn make(new: New<'_>) -> Word {
     let class = all().class(&ClassName::Text(new.class.into()));
     let Some(class) = class else {
         // ERROR_CANNOT_FIND_WND_CLASS
@@ -1079,9 +1079,9 @@ pub fn make(new: New<'_>) -> u64 {
     };
     let name: Vec<u16> = new.text.iter().copied().chain([0]).collect();
     let class_text: Vec<u16> = new.class.encode_utf16().chain([0]).collect();
-    make_with(class, new, name.as_ptr() as u64, class_text.as_ptr() as u64)
+    make_with(class, new, name.as_ptr() as Word, class_text.as_ptr() as Word)
 }
-fn make_with(class: usize, new: New<'_>, name: u64, class_at: u64) -> u64 {
+fn make_with(class: usize, new: New<'_>, name: Word, class_at: Word) -> Word {
     let (mut style, mut ex) = (new.style, new.ex);
     let child = style & (ws::CHILD | ws::POPUP) == ws::CHILD;
     if child && with(new.parent, |_| ()).is_none() {
@@ -1180,12 +1180,12 @@ fn make_with(class: usize, new: New<'_>, name: u64, class_at: u64) -> u64 {
         ex,
     };
     // HCBT_CREATEWND
-    let hooked = [&raw const create as u64, 0];
-    let stopped = message::hook(5, 3, window, hooked.as_ptr() as i64).unwrap_or(0) != 0;
-    let at = &raw const create as i64;
+    let hooked = [&raw const create as Word, 0];
+    let stopped = message::hook(5, 3, window, hooked.as_ptr() as Long).unwrap_or(0) != 0;
+    let at = &raw const create as Long;
     if !child || style & ws::THICKFRAME != 0 {
         let mut limits = limits();
-        send(window, wm::GETMINMAXINFO, 0, limits.as_mut_ptr() as i64);
+        send(window, wm::GETMINMAXINFO, 0, limits.as_mut_ptr() as Long);
     }
     if stopped || send(window, wm::NCCREATE, 0, at) == 0 {
         forget(window);
@@ -1211,7 +1211,7 @@ fn make_with(class: usize, new: New<'_>, name: u64, class_at: u64) -> u64 {
     }
     if with(window, |_| ()).is_some() { window } else { 0 }
 }
-fn class_menu(class: usize) -> u64 {
+fn class_menu(class: usize) -> Word {
     let (instance, menu, name) = {
         let windows = all();
         let class = &windows.classes[class];
@@ -1224,20 +1224,20 @@ fn class_menu(class: usize) -> u64 {
     }
 }
 /// WM_PARENTNOTIFY goes up to the outermost.
-pub fn tell_parent(window: u64, what: u32) {
+pub fn tell_parent(window: Word, what: u32) {
     let id = with(window, |w| w.menu & 0xffff).unwrap_or(0);
     let mut at = window;
     while let Some((parent, true)) = with(at, |w| (w.parent, w.child() && w.ex & ws::EX_NOPARENTNOTIFY == 0)) {
-        send(parent, wm::PARENTNOTIFY, u64::from(what) | id << 16, window as i64);
+        send(parent, wm::PARENTNOTIFY, Word::from(what) | id << 16, window as Long);
         at = parent;
     }
 }
 /// Two numbers of 16 bits as one parameter.
-pub const fn pair(x: i32, y: i32) -> i64 {
-    ((y as u32) << 16 | x as u32 & 0xffff) as i32 as i64
+pub const fn pair(x: i32, y: i32) -> Long {
+    ((y as u32) << 16 | x as u32 & 0xffff) as i32 as Long
 }
 /// And back, with their signs.
-pub const fn unpair(l: i64) -> Point {
+pub const fn unpair(l: Long) -> Point {
     (l as i16 as i32, (l >> 16) as i16 as i32)
 }
 fn limits() -> [Point; 5] {
@@ -1246,9 +1246,9 @@ fn limits() -> [Point; 5] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create(ex: u32, class: u64, name: u64, style: u32, place: (i32, i32, i32, i32), parent: u64, menu: u64, instance: u64, with: u64, is_wide: bool) -> u64 {
+fn create(ex: u32, class: Word, name: Word, style: u32, place: (i32, i32, i32, i32), parent: Word, menu: Word, instance: Word, with: Word, is_wide: bool) -> Word {
     // HWND_MESSAGE: one that is never shown.
-    let parent = if parent == (-3i64) as u64 { 0 } else { parent };
+    let parent = if parent == (-3i64) as Word { 0 } else { parent };
     let class_text = class_name(class, is_wide);
     let Some(n) = all().class(&class_text) else {
         set_error(1407);
@@ -1262,27 +1262,27 @@ fn create(ex: u32, class: u64, name: u64, style: u32, place: (i32, i32, i32, i32
     let class_own: Vec<u16> = known.encode_utf16().chain([0]).collect();
     let mut class_at = class;
     if !is_wide {
-        name_at = if name == 0 { 0 } else { own.as_ptr() as u64 };
+        name_at = if name == 0 { 0 } else { own.as_ptr() as Word };
         if class >> 16 != 0 {
-            class_at = class_own.as_ptr() as u64;
+            class_at = class_own.as_ptr() as Word;
         }
     }
     make_with(n, New { ex, class: &known, text: &text, style, place, parent, menu, instance, with }, name_at, class_at)
 }
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn create_a(
-    ex: u32, class: u64, name: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, instance: u64, with: u64,
-) -> u64 {
+    ex: u32, class: Word, name: Word, style: u32, x: i32, y: i32, width: i32, height: i32, parent: Word, menu: Word, instance: Word, with: Word,
+) -> Word {
     create(ex, class, name, style, (x, y, width, height), parent, menu, instance, with, false)
 }
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn create_w(
-    ex: u32, class: u64, name: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, instance: u64, with: u64,
-) -> u64 {
+    ex: u32, class: Word, name: Word, style: u32, x: i32, y: i32, width: i32, height: i32, parent: Word, menu: Word, instance: Word, with: Word,
+) -> Word {
     create(ex, class, name, style, (x, y, width, height), parent, menu, instance, with, true)
 }
 /// It is not there any more.
-fn forget(window: u64) {
+fn forget(window: Word) {
     close(window);
     message::forget(window);
     let (own_dc, menu) = {
@@ -1305,7 +1305,7 @@ fn forget(window: u64) {
         menu::destroy_menu(menu);
     }
 }
-pub fn destroy(window: u64) {
+pub fn destroy(window: Word) {
     if with(window, |w| mem::replace(&mut w.going, true)) != Some(false) {
         return;
     }
@@ -1318,12 +1318,12 @@ pub fn destroy(window: u64) {
     hide(window);
     if !own_child {
         // Windows that belong to this one go with it.
-        let owned: Vec<u64> = all().all.iter().filter(|(_, w)| w.owner == window).map(|(&id, _)| id).collect();
+        let owned: Vec<Word> = all().all.iter().filter(|(_, w)| w.owner == window).map(|(&id, _)| id).collect();
         owned.into_iter().for_each(destroy);
     }
     destroy_tree(window);
 }
-fn destroy_tree(window: u64) {
+fn destroy_tree(window: Word) {
     message::leave(window);
     send(window, wm::DESTROY, 0, 0);
     let children = with(window, |w| w.children.clone()).unwrap_or_default();
@@ -1334,7 +1334,7 @@ fn destroy_tree(window: u64) {
     send(window, wm::NCDESTROY, 0, 0);
     forget(window);
 }
-pub extern "win64" fn destroy_window(window: u64) -> u32 {
+pub extern "win64" fn destroy_window(window: Word) -> u32 {
     if asked(window, |w| w.thread == thread::id()) != Some(true) {
         return 0;
     }
@@ -1343,7 +1343,7 @@ pub extern "win64" fn destroy_window(window: u64) -> u32 {
 }
 /// A thread's windows go with it.
 pub fn thread_ended(id: u32) {
-    let left: Vec<u64> = WINDOWS.get().all.iter().filter(|(_, w)| w.thread == id && w.parent == 0).map(|(&w, _)| w).collect();
+    let left: Vec<Word> = WINDOWS.get().all.iter().filter(|(_, w)| w.thread == id && w.parent == 0).map(|(&w, _)| w).collect();
     left.into_iter().for_each(|window| {
         let inside = all().tree(window);
         inside.into_iter().rev().for_each(forget);
@@ -1368,8 +1368,8 @@ const NOCLIENTMOVE: u32 = 0x1000;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Position {
-    window: u64,
-    after: u64,
+    window: Word,
+    after: Word,
     x: i32,
     y: i32,
     width: i32,
@@ -1378,7 +1378,7 @@ struct Position {
 }
 
 /// Ask the program for the window's client area; whether it changed.
-fn renew_client(window: u64) -> bool {
+fn renew_client(window: Word) -> bool {
     let Some(place) = with(window, |w| w.place) else { return false };
     let mut asked = [place, place, place];
     // NCCALCSIZE_PARAMS: three places and the WINDOWPOS.
@@ -1386,7 +1386,7 @@ fn renew_client(window: u64) -> bool {
     struct Parameters([Place; 3], *const Position);
     let position = Position { window, x: place.left, y: place.top, width: place.width(), height: place.height(), ..Position::default() };
     let mut parameters = Parameters(asked, &raw const position);
-    send(window, wm::NCCALCSIZE, 1, &raw mut parameters as i64);
+    send(window, wm::NCCALCSIZE, 1, &raw mut parameters as Long);
     asked[0] = parameters.0[0];
     with(window, |w| {
         let client = asked[0].moved(-place.left, -place.top);
@@ -1395,7 +1395,7 @@ fn renew_client(window: u64) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn set_place(window: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> bool {
+pub fn set_place(window: Word, after: Word, x: i32, y: i32, width: i32, height: i32, flags: u32) -> bool {
     let Some(old) = asked(window, |w| w.place) else { return false };
     let mut position = Position { window, after, x, y, width: width.max(0), height: height.max(0), flags };
     if flags & NOMOVE != 0 {
@@ -1405,7 +1405,7 @@ pub fn set_place(window: u64, after: u64, x: i32, y: i32, width: i32, height: i3
         (position.width, position.height) = (old.width(), old.height());
     }
     if flags & NOSENDCHANGING == 0 {
-        send(window, wm::WINDOWPOSCHANGING, 0, &raw mut position as i64);
+        send(window, wm::WINDOWPOSCHANGING, 0, &raw mut position as Long);
     }
     let Position { after, x, y, width, height, mut flags, .. } = position;
     let new = Place::sized(
@@ -1481,17 +1481,17 @@ pub fn set_place(window: u64, after: u64, x: i32, y: i32, width: i32, height: i3
         flags |= NOSIZE;
     }
     let mut position = Position { window, after, x: new.left, y: new.top, width: new.width(), height: new.height(), flags };
-    send(window, wm::WINDOWPOSCHANGED, 0, &raw mut position as i64);
+    send(window, wm::WINDOWPOSCHANGED, 0, &raw mut position as Long);
     finish_place(window, flags)
 }
-fn finish_place(window: u64, flags: u32) -> bool {
+fn finish_place(window: Word, flags: u32) -> bool {
     if flags & (NOACTIVATE | HIDE) == 0 && style(window) & (ws::VISIBLE | ws::CHILD) == ws::VISIBLE {
         message::activate(window, 1);
     }
     true
 }
 /// The desktop's window and the picture take the size of the program's.
-fn fit_shown(window: u64) {
+fn fit_shown(window: Word) {
     let size = with(window, |w| {
         let drawn = w.drawn();
         let size = (drawn.width().clamp(64, 1024), drawn.height().clamp(48, 768));
@@ -1512,7 +1512,7 @@ fn fit_shown(window: u64) {
 }
 /// HWND_TOP 0, HWND_BOTTOM 1, HWND_TOPMOST -1, HWND_NOTOPMOST -2, or behind
 /// another. Whether the order changed.
-fn reorder(window: u64, after: u64) -> bool {
+fn reorder(window: Word, after: Word) -> bool {
     let mut windows = all();
     let Some(parent) = windows.get(window).map(|w| w.parent) else { return false };
     let list = match windows.all.get_mut(&parent) {
@@ -1521,7 +1521,7 @@ fn reorder(window: u64, after: u64) -> bool {
     };
     let before = list.clone();
     list.retain(|&w| w != window);
-    let at = match after as i64 {
+    let at = match after as Long {
         0 | -1 | -2 => 0,
         1 => list.len(),
         _ => list.iter().position(|&w| w == after).map_or(0, |n| n + 1),
@@ -1530,31 +1530,31 @@ fn reorder(window: u64, after: u64) -> bool {
     *list != before
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn set_window_pos(window: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> u32 {
+pub extern "win64" fn set_window_pos(window: Word, after: Word, x: i32, y: i32, width: i32, height: i32, flags: u32) -> u32 {
     set_place(window, after, x, y, width, height, flags).into()
 }
-pub extern "win64" fn move_window(window: u64, x: i32, y: i32, width: i32, height: i32, _repaint: u32) -> u32 {
+pub extern "win64" fn move_window(window: Word, x: i32, y: i32, width: i32, height: i32, _repaint: u32) -> u32 {
     set_place(window, 0, x, y, width, height, NOZORDER | NOACTIVATE).into()
 }
 /// Places to be set together; here one after the other at the end.
-static LATER: Global<Vec<(u64, Vec<[i64; 7]>)>> = Global::new(Vec::new());
-pub extern "win64" fn begin_defer(_count: i32) -> u64 {
+static LATER: Global<Vec<(Word, Vec<(Word, Word, [i32; 4], u32)>)>> = Global::new(Vec::new());
+pub extern "win64" fn begin_defer(_count: i32) -> Word {
     let mut later = LATER.get();
     let handle = later.last().map_or(0x100, |l| l.0) + 1;
     later.push((handle, Vec::new()));
     handle
 }
 #[allow(clippy::too_many_arguments)]
-pub extern "win64" fn defer_pos(handle: u64, window: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> u64 {
+pub extern "win64" fn defer_pos(handle: Word, window: Word, after: Word, x: i32, y: i32, width: i32, height: i32, flags: u32) -> Word {
     match LATER.get().iter_mut().find(|l| l.0 == handle) {
         Some((_, list)) => {
-            list.push([window as i64, after as i64, x.into(), y.into(), width.into(), height.into(), flags.into()]);
+            list.push((window, after, [x, y, width, height], flags));
             handle
         }
         None => 0,
     }
 }
-pub extern "win64" fn end_defer(handle: u64) -> u32 {
+pub extern "win64" fn end_defer(handle: Word) -> u32 {
     let list = {
         let mut later = LATER.get();
         match later.iter().position(|l| l.0 == handle) {
@@ -1562,18 +1562,18 @@ pub extern "win64" fn end_defer(handle: u64) -> u32 {
             None => return 0,
         }
     };
-    for [window, after, x, y, width, height, flags] in list {
-        set_place(window as u64, after as u64, x as i32, y as i32, width as i32, height as i32, flags as u32);
+    for (window, after, [x, y, width, height], flags) in list {
+        set_place(window, after, x, y, width, height, flags);
     }
     1
 }
-pub fn hide(window: u64) {
+pub fn hide(window: Word) {
     if style(window) & ws::VISIBLE != 0 {
         set_place(window, 0, 0, 0, 0, 0, HIDE | NOSIZE | NOMOVE | NOZORDER | NOACTIVATE);
     }
 }
 /// SW_*; whether it was seen before.
-pub fn show_window_as(window: u64, how: i32) -> bool {
+pub fn show_window_as(window: Word, how: i32) -> bool {
     let Some((was, child)) = asked(window, |w| (w.seen(), w.child())) else { return false };
     if how == 0 {
         if was {
@@ -1607,11 +1607,11 @@ pub fn show_window_as(window: u64, how: i32) -> bool {
     }
     was
 }
-pub extern "win64" fn show_window_call(window: u64, how: i32) -> u32 {
+pub extern "win64" fn show_window_call(window: Word, how: i32) -> u32 {
     show_window_as(window, how).into()
 }
-pub extern "win64" fn show_owned(window: u64, on: u32) -> u32 {
-    let owned: Vec<u64> = all().all.iter().filter(|(_, w)| w.owner == window).map(|(&id, _)| id).collect();
+pub extern "win64" fn show_owned(window: Word, on: u32) -> u32 {
+    let owned: Vec<Word> = all().all.iter().filter(|(_, w)| w.owner == window).map(|(&id, _)| id).collect();
     owned.into_iter().for_each(|w| {
         show_window_as(w, if on != 0 { 4 } else { 0 });
     });
@@ -1621,14 +1621,14 @@ pub extern "win64" fn show_owned(window: u64, on: u32) -> u32 {
 // Painting.
 
 /// Everything of it, with all that is in it.
-pub fn redraw_all(window: u64) {
+pub fn redraw_all(window: Word) {
     let mut windows = all();
     let surface = windows.surface(window);
     let area = windows.visible(window, false, false);
     windows.expose(surface, &area);
 }
 /// A part of the client area, or all of it.
-pub fn invalidate(window: u64, area: Option<Region>, erase: bool) {
+pub fn invalidate(window: Word, area: Option<Region>, erase: bool) {
     let mut windows = all();
     let Some(w) = windows.all.get_mut(&window) else { return };
     let all = Region::of(w.client);
@@ -1661,7 +1661,7 @@ pub fn invalidate(window: u64, area: Option<Region>, erase: bool) {
         }
     }
 }
-fn needs_painting(windows: &Windows, w: u64) -> bool {
+fn needs_painting(windows: &Windows, w: Word) -> bool {
     windows.get(w).is_some_and(|w| w.frame || !w.update.is_empty()) && {
         let mut at = w;
         while let Some(w) = windows.get(at) {
@@ -1674,20 +1674,20 @@ fn needs_painting(windows: &Windows, w: u64) -> bool {
     }
 }
 /// The next window of a thread that has something to paint.
-pub fn to_paint(thread: u32, only: u64) -> Option<u64> {
+pub fn to_paint(thread: u32, only: Word) -> Option<Word> {
     let windows = all();
-    let mine = |w: &u64| windows.all[w].thread == thread && needs_painting(&windows, *w);
+    let mine = |w: &Word| windows.all[w].thread == thread && needs_painting(&windows, *w);
     let tops = if only != 0 { vec![only] } else { windows.top.iter().rev().copied().collect() };
     tops.into_iter().filter(|w| windows.get(*w).is_some()).flat_map(|w| windows.tree(w)).find(mine)
 }
 /// Draw the frame if that has to be; whether the inside has to be painted.
-pub fn paint_frame(window: u64) -> bool {
+pub fn paint_frame(window: Word) -> bool {
     if with(window, |w| mem::take(&mut w.frame)) == Some(true) {
         send(window, wm::NCPAINT, 1, 0);
     }
     with(window, |w| !w.update.is_empty()).unwrap_or(false)
 }
-pub fn update(window: u64) {
+pub fn update(window: Word) {
     let list = all().tree(window);
     for window in list {
         if needs_painting(&all(), window) && paint_frame(window) {
@@ -1695,7 +1695,7 @@ pub fn update(window: u64) {
         }
     }
 }
-pub extern "win64" fn update_window(window: u64) -> u32 {
+pub extern "win64" fn update_window(window: Word) -> u32 {
     if asked(window, |_| ()).is_none() {
         return 0;
     }
@@ -1709,12 +1709,12 @@ pub extern "win64" fn update_window(window: u64) -> u32 {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Paint {
-    pub dc: u64,
+    pub dc: Word,
     pub erase: u32,
     pub place: Place,
     rest: [u32; 11],
 }
-pub extern "win64" fn begin_paint(window: u64, to: *mut Paint) -> u64 {
+pub extern "win64" fn begin_paint(window: Word, to: *mut Paint) -> Word {
     if asked(window, |_| ()).is_none() {
         return 0;
     }
@@ -1738,12 +1738,12 @@ pub extern "win64" fn begin_paint(window: u64, to: *mut Paint) -> u64 {
 fn at_empty(region: &Region) -> bool {
     region.is_empty()
 }
-pub extern "win64" fn end_paint(window: u64, paint: *const Paint) -> u32 {
+pub extern "win64" fn end_paint(window: Word, paint: *const Paint) -> u32 {
     release(window, get(paint).dc);
     show_soon();
     1
 }
-fn own_dc(window: u64) -> u64 {
+fn own_dc(window: Word) -> Word {
     let Some((class, dc)) = with(window, |w| (w.class, w.own_dc)) else { return 0 };
     // CS_OWNDC
     if all().classes[class].style & 0x20 == 0 {
@@ -1756,7 +1756,7 @@ fn own_dc(window: u64) -> u64 {
     with(window, |w| w.own_dc = dc);
     dc
 }
-fn release(window: u64, dc: u64) -> bool {
+fn release(window: Word, dc: Word) -> bool {
     if with(window, |w| w.own_dc) == Some(dc) && dc != 0 {
         let at = all().dc_place(window, true, false);
         gdi::place_dc(dc, at);
@@ -1764,11 +1764,11 @@ fn release(window: u64, dc: u64) -> bool {
     }
     gdi::end_dc(dc)
 }
-pub extern "win64" fn get_dc(window: u64) -> u64 {
+pub extern "win64" fn get_dc(window: Word) -> Word {
     get_dc_ex(window, 0, 0)
 }
 /// DCX_WINDOW 1, CLIPCHILDREN 8, EXCLUDERGN 0x40, INTERSECTRGN 0x80
-pub extern "win64" fn get_dc_ex(window: u64, region: u64, flags: u32) -> u64 {
+pub extern "win64" fn get_dc_ex(window: Word, region: Word, flags: u32) -> Word {
     if window == 0 || window == DESKTOP {
         return gdi::window_dc(0, None);
     }
@@ -1794,16 +1794,16 @@ pub extern "win64" fn get_dc_ex(window: u64, region: u64, flags: u32) -> u64 {
     }
     gdi::window_dc(window, at)
 }
-pub extern "win64" fn get_window_dc(window: u64) -> u64 {
+pub extern "win64" fn get_window_dc(window: Word) -> Word {
     get_dc_ex(window, 0, 1)
 }
-pub extern "win64" fn release_dc(window: u64, dc: u64) -> u32 {
+pub extern "win64" fn release_dc(window: Word, dc: Word) -> u32 {
     release(window, dc).into()
 }
-pub extern "win64" fn window_from_dc(dc: u64) -> u64 {
+pub extern "win64" fn window_from_dc(dc: Word) -> Word {
     gdi::dc_window(dc).unwrap_or(0)
 }
-pub extern "win64" fn invalidate_rect(window: u64, place: *const Place, erase: u32) -> u32 {
+pub extern "win64" fn invalidate_rect(window: Word, place: *const Place, erase: u32) -> u32 {
     if window == 0 {
         let tops = all().top.clone();
         tops.into_iter().for_each(redraw_all);
@@ -1815,11 +1815,11 @@ pub extern "win64" fn invalidate_rect(window: u64, place: *const Place, erase: u
     invalidate(window, (!place.is_null()).then(|| Region::of(get(place))), erase != 0);
     1
 }
-pub extern "win64" fn invalidate_region(window: u64, region: u64, erase: u32) -> u32 {
+pub extern "win64" fn invalidate_region(window: Word, region: Word, erase: u32) -> u32 {
     invalidate(window, if region == 0 { None } else { gdi::region_copy(region) }, erase != 0);
     1
 }
-fn validate(window: u64, area: Option<Region>) {
+fn validate(window: Word, area: Option<Region>) {
     with(window, |w| match area {
         Some(area) => w.update = w.update.less(&area.moved(w.client.left, w.client.top)),
         None => {
@@ -1828,15 +1828,15 @@ fn validate(window: u64, area: Option<Region>) {
         }
     });
 }
-pub extern "win64" fn validate_rect(window: u64, place: *const Place) -> u32 {
+pub extern "win64" fn validate_rect(window: Word, place: *const Place) -> u32 {
     validate(window, (!place.is_null()).then(|| Region::of(get(place))));
     asked(window, |_| ()).is_some().into()
 }
-pub extern "win64" fn validate_region(window: u64, region: u64) -> u32 {
+pub extern "win64" fn validate_region(window: Word, region: Word) -> u32 {
     validate(window, if region == 0 { None } else { gdi::region_copy(region) });
     1
 }
-pub extern "win64" fn redraw_window(window: u64, place: *const Place, region: u64, flags: u32) -> u32 {
+pub extern "win64" fn redraw_window(window: Word, place: *const Place, region: Word, flags: u32) -> u32 {
     let window = if window == 0 { all().top.first().copied().unwrap_or(0) } else { window };
     if asked(window, |_| ()).is_none() {
         return 0;
@@ -1866,7 +1866,7 @@ pub extern "win64" fn redraw_window(window: u64, place: *const Place, region: u6
     }
     1
 }
-pub extern "win64" fn get_update_rect(window: u64, to: *mut Place, erase: u32) -> u32 {
+pub extern "win64" fn get_update_rect(window: Word, to: *mut Place, erase: u32) -> u32 {
     let Some((place, any)) = with(window, |w| (w.update.bounds().moved(-w.client.left, -w.client.top), !w.update.is_empty())) else { return 0 };
     maybe(to, if any { place } else { Place::default() });
     if any && erase != 0 {
@@ -1874,7 +1874,7 @@ pub extern "win64" fn get_update_rect(window: u64, to: *mut Place, erase: u32) -
     }
     any.into()
 }
-pub extern "win64" fn get_update_region(window: u64, region: u64, erase: u32) -> u32 {
+pub extern "win64" fn get_update_region(window: Word, region: Word, erase: u32) -> u32 {
     let Some(update) = with(window, |w| w.update.moved(-w.client.left, -w.client.top)) else { return 0 };
     let any = match update.places.len() {
         0 => 1,
@@ -1887,7 +1887,7 @@ pub extern "win64" fn get_update_region(window: u64, region: u64, erase: u32) ->
     }
     any
 }
-fn erase_now(window: u64) {
+fn erase_now(window: Word) {
     if with(window, |w| mem::take(&mut w.erase)) != Some(true) {
         return;
     }
@@ -1902,7 +1902,7 @@ fn erase_now(window: u64) {
 /// Move what the client area shows. SW_SCROLLCHILDREN 1, INVALIDATE 2, ERASE 4
 #[allow(clippy::too_many_arguments)]
 pub extern "win64" fn scroll_window_ex(
-    window: u64, x: i32, y: i32, part: *const Place, clip: *const Place, region: u64, to: *mut Place, flags: u32,
+    window: Word, x: i32, y: i32, part: *const Place, clip: *const Place, region: Word, to: *mut Place, flags: u32,
 ) -> u32 {
     let Some(at) = all().dc_place(window, true, false) else { return 0 };
     let (width, height) = client_size(window);
@@ -1936,11 +1936,11 @@ pub extern "win64" fn scroll_window_ex(
     }
     shape
 }
-pub extern "win64" fn scroll_window(window: u64, x: i32, y: i32, part: *const Place, clip: *const Place) -> u32 {
+pub extern "win64" fn scroll_window(window: Word, x: i32, y: i32, part: *const Place, clip: *const Place) -> u32 {
     let children = if part.is_null() { 1 } else { 0 };
     (scroll_window_ex(window, x, y, part, clip, 0, core::ptr::null_mut(), children | 2 | 4) != 0).into()
 }
-pub extern "win64" fn scroll_dc(dc: u64, x: i32, y: i32, part: *const Place, clip: *const Place, region: u64, to: *mut Place) -> u32 {
+pub extern "win64" fn scroll_dc(dc: Word, x: i32, y: i32, part: *const Place, clip: *const Place, region: Word, to: *mut Place) -> u32 {
     let mut whole = Place::default();
     gdi::clip_box(dc, &mut whole);
     let from = if part.is_null() { whole } else { get(part) };
@@ -1961,7 +1961,7 @@ pub extern "win64" fn scroll_dc(dc: u64, x: i32, y: i32, part: *const Place, cli
 pub extern "win64" fn caret_time() -> u32 {
     530
 }
-pub extern "win64" fn create_caret(window: u64, _bitmap: u64, width: i32, height: i32) -> u32 {
+pub extern "win64" fn create_caret(window: Word, _bitmap: Word, width: i32, height: i32) -> u32 {
     if asked(window, |_| ()).is_none() {
         return 0;
     }
@@ -1982,7 +1982,7 @@ pub extern "win64" fn get_caret(to: *mut Point) -> u32 {
     put(to, all().caret.at);
     1
 }
-pub extern "win64" fn show_caret(window: u64) -> u32 {
+pub extern "win64" fn show_caret(window: Word) -> u32 {
     let mut windows = all();
     let caret = &mut windows.caret;
     let mine = caret.window != 0 && (window == 0 || window == caret.window);
@@ -1991,7 +1991,7 @@ pub extern "win64" fn show_caret(window: u64) -> u32 {
     }
     mine.into()
 }
-pub extern "win64" fn hide_caret(window: u64) -> u32 {
+pub extern "win64" fn hide_caret(window: Word) -> u32 {
     let mut windows = all();
     let caret = &mut windows.caret;
     let mine = caret.window != 0 && (window == 0 || window == caret.window);
@@ -2003,13 +2003,13 @@ pub extern "win64" fn hide_caret(window: u64) -> u32 {
 
 // Asking about windows, and changing them.
 
-pub extern "win64" fn is_window(window: u64) -> u32 {
+pub extern "win64" fn is_window(window: Word) -> u32 {
     with(window, |_| ()).is_some().into()
 }
-pub extern "win64" fn is_window_wide(window: u64) -> u32 {
+pub extern "win64" fn is_window_wide(window: Word) -> u32 {
     asked(window, |w| w.proc.wide).unwrap_or(false).into()
 }
-pub extern "win64" fn is_visible(window: u64) -> u32 {
+pub extern "win64" fn is_visible(window: Word) -> u32 {
     let windows = all();
     let mut at = window;
     let mut any = false;
@@ -2022,10 +2022,10 @@ pub extern "win64" fn is_visible(window: u64) -> u32 {
     }
     any.into()
 }
-pub extern "win64" fn is_enabled(window: u64) -> u32 {
+pub extern "win64" fn is_enabled(window: Word) -> u32 {
     asked(window, |w| w.style & ws::DISABLED == 0).unwrap_or(false).into()
 }
-pub extern "win64" fn is_child(parent: u64, window: u64) -> u32 {
+pub extern "win64" fn is_child(parent: Word, window: Word) -> u32 {
     let windows = all();
     let mut at = windows.get(window).map_or(0, |w| w.parent);
     while at != 0 && at != parent {
@@ -2033,13 +2033,13 @@ pub extern "win64" fn is_child(parent: u64, window: u64) -> u32 {
     }
     (at != 0).into()
 }
-pub extern "win64" fn is_minimized(window: u64) -> u32 {
+pub extern "win64" fn is_minimized(window: Word) -> u32 {
     (style(window) & ws::MINIMIZE != 0).into()
 }
-pub extern "win64" fn is_maximized(window: u64) -> u32 {
+pub extern "win64" fn is_maximized(window: Word) -> u32 {
     (style(window) & ws::MAXIMIZE != 0).into()
 }
-pub extern "win64" fn enable_window(window: u64, on: u32) -> u32 {
+pub extern "win64" fn enable_window(window: Word, on: u32) -> u32 {
     let Some(was) = asked(window, |w| {
         let was = w.style & ws::DISABLED != 0;
         w.style = if on != 0 { w.style & !ws::DISABLED } else { w.style | ws::DISABLED };
@@ -2049,11 +2049,11 @@ pub extern "win64" fn enable_window(window: u64, on: u32) -> u32 {
         if on == 0 {
             message::disabled(window);
         }
-        send(window, wm::ENABLE, u64::from(on != 0), 0);
+        send(window, wm::ENABLE, Word::from(on != 0), 0);
     }
     was.into()
 }
-pub extern "win64" fn get_window_rect(window: u64, to: *mut Place) -> u32 {
+pub extern "win64" fn get_window_rect(window: Word, to: *mut Place) -> u32 {
     if window == DESKTOP {
         put(to, Place::new(0, 0, gdi::SCREEN.0, gdi::SCREEN.1));
         return 1;
@@ -2064,7 +2064,7 @@ pub extern "win64" fn get_window_rect(window: u64, to: *mut Place) -> u32 {
     put(to, place_of(window));
     1
 }
-pub extern "win64" fn get_client_rect(window: u64, to: *mut Place) -> u32 {
+pub extern "win64" fn get_client_rect(window: Word, to: *mut Place) -> u32 {
     if window == DESKTOP {
         return get_window_rect(window, to);
     }
@@ -2075,21 +2075,21 @@ pub extern "win64" fn get_client_rect(window: u64, to: *mut Place) -> u32 {
     put(to, Place::new(0, 0, width, height));
     1
 }
-pub extern "win64" fn client_to_screen_call(window: u64, at: *mut Point) -> u32 {
+pub extern "win64" fn client_to_screen_call(window: Word, at: *mut Point) -> u32 {
     if asked(window, |_| ()).is_none() {
         return 0;
     }
     put(at, client_to_screen(window, get(at)));
     1
 }
-pub extern "win64" fn screen_to_client_call(window: u64, at: *mut Point) -> u32 {
+pub extern "win64" fn screen_to_client_call(window: Word, at: *mut Point) -> u32 {
     if asked(window, |_| ()).is_none() {
         return 0;
     }
     put(at, screen_to_client(window, get(at)));
     1
 }
-pub extern "win64" fn map_points(from: u64, to: u64, points: *mut Point, count: u32) -> i32 {
+pub extern "win64" fn map_points(from: Word, to: Word, points: *mut Point, count: u32) -> i32 {
     let (a, b) = (client_to_screen(from, (0, 0)), client_to_screen(to, (0, 0)));
     let by = (a.0 - b.0, a.1 - b.1);
     for at in (0..count as usize).map(|n| points.wrapping_add(n)) {
@@ -2117,14 +2117,14 @@ pub extern "win64" fn adjust_rect(place: *mut Place, style: u32, menu: u32) -> u
 pub extern "win64" fn adjust_rect_ex(place: *mut Place, style: u32, menu: u32, ex: u32) -> u32 {
     adjust(place, style, menu != 0, ex)
 }
-pub extern "win64" fn get_placement(window: u64, to: *mut u32) -> u32 {
+pub extern "win64" fn get_placement(window: Word, to: *mut u32) -> u32 {
     let Some((style, place, before)) = asked(window, |w| (w.style, w.place, w.before)) else { return 0 };
     let show = if style & ws::MAXIMIZE != 0 { 3 } else { u32::from(style & ws::VISIBLE != 0) };
     [44, 0, show, u32::MAX, u32::MAX, u32::MAX, u32::MAX].into_iter().enumerate().for_each(|(n, v)| put(to.wrapping_add(n), v));
     put(to.wrapping_add(7).cast(), before.unwrap_or(place));
     1
 }
-pub extern "win64" fn set_placement(window: u64, from: *const u32) -> u32 {
+pub extern "win64" fn set_placement(window: Word, from: *const u32) -> u32 {
     let place = get(from.wrapping_add(7).cast::<Place>());
     if !set_place(window, 0, place.left, place.top, place.width(), place.height(), NOZORDER | NOACTIVATE) {
         return 0;
@@ -2133,11 +2133,11 @@ pub extern "win64" fn set_placement(window: u64, from: *const u32) -> u32 {
     1
 }
 
-pub extern "win64" fn get_parent(window: u64) -> u64 {
+pub extern "win64" fn get_parent(window: Word) -> Word {
     asked(window, |w| if w.parent != 0 { w.parent } else if w.style & ws::POPUP != 0 { w.owner } else { 0 }).unwrap_or(0)
 }
 /// GA_PARENT 1, GA_ROOT 2, GA_ROOTOWNER 3
-pub extern "win64" fn get_ancestor(window: u64, which: u32) -> u64 {
+pub extern "win64" fn get_ancestor(window: Word, which: u32) -> Word {
     match which {
         1 => with(window, |w| if w.parent == 0 { DESKTOP } else { w.parent }).unwrap_or(0),
         2 => all().outermost(window),
@@ -2151,7 +2151,7 @@ pub extern "win64" fn get_ancestor(window: u64, which: u32) -> u64 {
         _ => 0,
     }
 }
-pub extern "win64" fn set_parent(window: u64, parent: u64) -> u64 {
+pub extern "win64" fn set_parent(window: Word, parent: Word) -> Word {
     let Some(old) = asked(window, |w| w.parent) else { return 0 };
     let seen = show_window_as(window, 0);
     {
@@ -2176,7 +2176,7 @@ pub extern "win64" fn set_parent(window: u64, parent: u64) -> u64 {
     if old == 0 { DESKTOP } else { old }
 }
 /// GW_*
-pub extern "win64" fn get_window(window: u64, which: u32) -> u64 {
+pub extern "win64" fn get_window(window: Word, which: u32) -> Word {
     let windows = all();
     let Some(w) = windows.get(window) else { return 0 };
     let siblings = windows.get(w.parent).map_or(&windows.top, |p| &p.children);
@@ -2192,14 +2192,14 @@ pub extern "win64" fn get_window(window: u64, which: u32) -> u64 {
         _ => None,
     }.unwrap_or(0)
 }
-pub extern "win64" fn get_top_window(window: u64) -> u64 {
+pub extern "win64" fn get_top_window(window: Word) -> Word {
     let windows = all();
     windows.get(window).map_or(windows.top.first(), |w| w.children.first()).copied().unwrap_or(0)
 }
-pub extern "win64" fn desktop_window() -> u64 {
+pub extern "win64" fn desktop_window() -> Word {
     DESKTOP
 }
-fn find(parent: u64, after: u64, class: Option<ClassName>, name: Option<String>) -> u64 {
+fn find(parent: Word, after: Word, class: Option<ClassName>, name: Option<String>) -> Word {
     let windows = all();
     let list = windows.get(parent).map_or(&windows.top, |w| &w.children);
     let from = list.iter().position(|&w| w == after).map_or(0, |n| n + 1);
@@ -2209,48 +2209,48 @@ fn find(parent: u64, after: u64, class: Option<ClassName>, name: Option<String>)
     });
     found.copied().unwrap_or(0)
 }
-pub extern "win64" fn find_window_a(class: u64, name: *const u8) -> u64 {
+pub extern "win64" fn find_window_a(class: Word, name: *const u8) -> Word {
     find(0, 0, (class != 0).then(|| class_name(class, false)), text::maybe_narrow(name))
 }
-pub extern "win64" fn find_window_w(class: u64, name: *const u16) -> u64 {
+pub extern "win64" fn find_window_w(class: Word, name: *const u16) -> Word {
     find(0, 0, (class != 0).then(|| class_name(class, true)), text::maybe_wide(name))
 }
-pub extern "win64" fn find_window_ex_w(parent: u64, after: u64, class: u64, name: *const u16) -> u64 {
+pub extern "win64" fn find_window_ex_w(parent: Word, after: Word, class: Word, name: *const u16) -> Word {
     find(parent, after, (class != 0).then(|| class_name(class, true)), text::maybe_wide(name))
 }
-fn enumerate(list: Vec<u64>, call: u64, with_: i64) -> u32 {
+fn enumerate(list: Vec<Word>, call: Word, with_: Long) -> u32 {
     // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(u64, i64) -> u32 = unsafe { mem::transmute(call) };
+    let call: extern "win64" fn(Word, Long) -> u32 = unsafe { mem::transmute(call) };
     list.into_iter().filter(|&w| with(w, |_| ()).is_some()).all(|w| call(w, with_) != 0).into()
 }
-pub extern "win64" fn enum_windows(call: u64, with: i64) -> u32 {
+pub extern "win64" fn enum_windows(call: Word, with: Long) -> u32 {
     let list = all().top.clone();
     enumerate(list, call, with)
 }
-pub extern "win64" fn enum_thread_windows(thread: u32, call: u64, with: i64) -> u32 {
+pub extern "win64" fn enum_thread_windows(thread: u32, call: Word, with: Long) -> u32 {
     let list = {
         let windows = all();
         windows.top.iter().copied().filter(|w| windows.all[w].thread == thread).collect()
     };
     enumerate(list, call, with)
 }
-pub extern "win64" fn enum_children(parent: u64, call: u64, with: i64) -> u32 {
+pub extern "win64" fn enum_children(parent: Word, call: Word, with: Long) -> u32 {
     let list = {
         let windows = all();
         if windows.get(parent).is_none() { windows.top.clone() } else { windows.tree(parent)[1..].to_vec() }
     };
     enumerate(list, call, with)
 }
-pub extern "win64" fn window_thread(window: u64, process: *mut u32) -> u32 {
+pub extern "win64" fn window_thread(window: Word, process: *mut u32) -> u32 {
     let Some(thread) = asked(window, |w| w.thread) else { return 0 };
     maybe(process, crate::kernel::process_id());
     thread
 }
 /// The window at a point of the screen; one that takes no input is none.
-pub fn at_point(surface: u64, at: Point, only_enabled: bool) -> u64 {
+pub fn at_point(surface: Word, at: Point, only_enabled: bool) -> Word {
     let windows = all();
     let takes = |w: &Window| w.seen() && !(only_enabled && w.style & ws::DISABLED != 0) && w.ex & ws::EX_TRANSPARENT == 0;
-    let holds = |id: u64| {
+    let holds = |id: Word| {
         let w = &windows.all[&id];
         let (x, y) = windows.corner(id);
         let inside = (at.0 - x, at.1 - y);
@@ -2272,11 +2272,11 @@ pub fn at_point(surface: u64, at: Point, only_enabled: bool) -> u64 {
     }
     found
 }
-pub extern "win64" fn window_from_point(at: u64) -> u64 {
+pub extern "win64" fn window_from_point(at: u64) -> Word {
     at_point(0, (at as i32, (at >> 32) as i32), true)
 }
 /// CWP_SKIPINVISIBLE 1, SKIPDISABLED 2, SKIPTRANSPARENT 4
-pub extern "win64" fn child_from_point_ex(parent: u64, at: u64, skip: u32) -> u64 {
+pub extern "win64" fn child_from_point_ex(parent: Word, at: u64, skip: u32) -> Word {
     let (x, y) = (at as i32, (at >> 32) as i32);
     let windows = all();
     let Some(w) = windows.get(parent) else { return 0 };
@@ -2289,13 +2289,13 @@ pub extern "win64" fn child_from_point_ex(parent: u64, at: u64, skip: u32) -> u6
     });
     found.unwrap_or(parent)
 }
-pub extern "win64" fn child_from_point(parent: u64, at: u64) -> u64 {
+pub extern "win64" fn child_from_point(parent: Word, at: u64) -> Word {
     child_from_point_ex(parent, at, 0)
 }
 
 // GetWindowLong and its like.
 
-fn long(window: u64, at: i32, size: usize, to: Option<u64>, is_wide: bool) -> u64 {
+fn long(window: Word, at: i32, size: usize, to: Option<Word>, is_wide: bool) -> Word {
     if at == -4 {
         let Some(old) = asked(window, |w| w.proc) else { return 0 };
         if let Some(to) = to {
@@ -2310,7 +2310,7 @@ fn long(window: u64, at: i32, size: usize, to: Option<u64>, is_wide: bool) -> u6
         pair[0] = asked(window, |w| if at == -16 { w.style } else { w.ex }).unwrap_or(0);
         let Some(to) = to else { return pair[0].into() };
         pair[1] = to as u32;
-        send(window, wm::STYLECHANGING, at as i64 as u64, pair.as_mut_ptr() as i64);
+        send(window, wm::STYLECHANGING, at as Long as Word, pair.as_mut_ptr() as Long);
         with(window, |w| {
             if at == -16 {
                 // Whether it is seen is not changed this way.
@@ -2319,10 +2319,10 @@ fn long(window: u64, at: i32, size: usize, to: Option<u64>, is_wide: bool) -> u6
                 w.ex = pair[1];
             }
         });
-        send(window, wm::STYLECHANGED, at as i64 as u64, pair.as_ptr() as i64);
+        send(window, wm::STYLECHANGED, at as Long as Word, pair.as_ptr() as Long);
         return pair[0].into();
     }
-    let swap = |place: &mut u64| match to {
+    let swap = |place: &mut Word| match to {
         Some(to) => mem::replace(place, to),
         None => *place,
     };
@@ -2333,9 +2333,9 @@ fn long(window: u64, at: i32, size: usize, to: Option<u64>, is_wide: bool) -> u6
         }
         -12 => swap(&mut w.menu),
         -21 => {
-            let mut data = w.data as u64;
+            let mut data = w.data as Word;
             let old = swap(&mut data);
-            w.data = if size == 4 { i64::from(data as i32) } else { data as i64 };
+            w.data = if size == 4 { Long::from(data as i32) } else { data as Long };
             old
         }
         _ => match to {
@@ -2347,50 +2347,50 @@ fn long(window: u64, at: i32, size: usize, to: Option<u64>, is_wide: bool) -> u6
         }),
     }).unwrap_or(0)
 }
-pub extern "win64" fn get_long_a(window: u64, at: i32) -> u32 {
+pub extern "win64" fn get_long_a(window: Word, at: i32) -> u32 {
     long(window, at, 4, None, false) as u32
 }
-pub extern "win64" fn get_long_w(window: u64, at: i32) -> u32 {
+pub extern "win64" fn get_long_w(window: Word, at: i32) -> u32 {
     long(window, at, 4, None, true) as u32
 }
-pub extern "win64" fn set_long_a(window: u64, at: i32, to: u32) -> u32 {
+pub extern "win64" fn set_long_a(window: Word, at: i32, to: u32) -> u32 {
     long(window, at, 4, Some(to.into()), false) as u32
 }
-pub extern "win64" fn set_long_w(window: u64, at: i32, to: u32) -> u32 {
+pub extern "win64" fn set_long_w(window: Word, at: i32, to: u32) -> u32 {
     long(window, at, 4, Some(to.into()), true) as u32
 }
-pub extern "win64" fn get_long_ptr_a(window: u64, at: i32) -> u64 {
+pub extern "win64" fn get_long_ptr_a(window: Word, at: i32) -> Word {
     long(window, at, 8, None, false)
 }
-pub extern "win64" fn get_long_ptr_w(window: u64, at: i32) -> u64 {
+pub extern "win64" fn get_long_ptr_w(window: Word, at: i32) -> Word {
     long(window, at, 8, None, true)
 }
-pub extern "win64" fn set_long_ptr_a(window: u64, at: i32, to: u64) -> u64 {
+pub extern "win64" fn set_long_ptr_a(window: Word, at: i32, to: Word) -> Word {
     long(window, at, 8, Some(to), false)
 }
-pub extern "win64" fn set_long_ptr_w(window: u64, at: i32, to: u64) -> u64 {
+pub extern "win64" fn set_long_ptr_w(window: Word, at: i32, to: Word) -> Word {
     long(window, at, 8, Some(to), true)
 }
 
-pub extern "win64" fn set_text_a(window: u64, text: *const u8) -> u32 {
-    message::send_a(window, wm::SETTEXT, 0, text as i64) as u32
+pub extern "win64" fn set_text_a(window: Word, text: *const u8) -> u32 {
+    message::send_a(window, wm::SETTEXT, 0, text as Long) as u32
 }
-pub extern "win64" fn set_text_w(window: u64, text: *const u16) -> u32 {
-    send(window, wm::SETTEXT, 0, text as i64) as u32
+pub extern "win64" fn set_text_w(window: Word, text: *const u16) -> u32 {
+    send(window, wm::SETTEXT, 0, text as Long) as u32
 }
-pub extern "win64" fn get_text_a(window: u64, to: *mut u8, room: i32) -> i32 {
-    message::send_a(window, wm::GETTEXT, room.max(0) as u64, to as i64) as i32
+pub extern "win64" fn get_text_a(window: Word, to: *mut u8, room: i32) -> i32 {
+    message::send_a(window, wm::GETTEXT, room.max(0) as Word, to as Long) as i32
 }
-pub extern "win64" fn get_text_w(window: u64, to: *mut u16, room: i32) -> i32 {
-    send(window, wm::GETTEXT, room.max(0) as u64, to as i64) as i32
+pub extern "win64" fn get_text_w(window: Word, to: *mut u16, room: i32) -> i32 {
+    send(window, wm::GETTEXT, room.max(0) as Word, to as Long) as i32
 }
-pub extern "win64" fn text_length_a(window: u64) -> i32 {
+pub extern "win64" fn text_length_a(window: Word) -> i32 {
     message::send_a(window, wm::GETTEXTLENGTH, 0, 0) as i32
 }
-pub extern "win64" fn text_length_w(window: u64) -> i32 {
+pub extern "win64" fn text_length_w(window: Word) -> i32 {
     send(window, wm::GETTEXTLENGTH, 0, 0) as i32
 }
-fn text_changed(window: u64) {
+fn text_changed(window: Word) {
     with(window, |w| {
         let title = title(&w.text);
         if let Some(shown) = w.shown.as_mut().filter(|s| s.title != title) {
@@ -2399,13 +2399,13 @@ fn text_changed(window: u64) {
         }
     });
 }
-fn prop_name(at: u64, is_wide: bool) -> String {
+fn prop_name(at: Word, is_wide: bool) -> String {
     match class_name(at, is_wide) {
         ClassName::Text(text) => text,
         ClassName::Atom(atom) => alloc::format!("#{atom}"),
     }
 }
-fn prop(window: u64, name: String, to: Option<Option<u64>>) -> u64 {
+fn prop(window: Word, name: String, to: Option<Option<Word>>) -> Word {
     asked(window, |w| {
         let at = w.props.iter().position(|(known, _)| known.eq_ignore_ascii_case(&name));
         match (to, at) {
@@ -2423,25 +2423,25 @@ fn prop(window: u64, name: String, to: Option<Option<u64>>) -> u64 {
         }
     }).unwrap_or(0)
 }
-pub extern "win64" fn get_prop_a(window: u64, name: u64) -> u64 {
+pub extern "win64" fn get_prop_a(window: Word, name: Word) -> Word {
     prop(window, prop_name(name, false), None)
 }
-pub extern "win64" fn get_prop_w(window: u64, name: u64) -> u64 {
+pub extern "win64" fn get_prop_w(window: Word, name: Word) -> Word {
     prop(window, prop_name(name, true), None)
 }
-pub extern "win64" fn set_prop_a(window: u64, name: u64, to: u64) -> u32 {
+pub extern "win64" fn set_prop_a(window: Word, name: Word, to: Word) -> u32 {
     prop(window, prop_name(name, false), Some(Some(to))) as u32
 }
-pub extern "win64" fn set_prop_w(window: u64, name: u64, to: u64) -> u32 {
+pub extern "win64" fn set_prop_w(window: Word, name: Word, to: Word) -> u32 {
     prop(window, prop_name(name, true), Some(Some(to))) as u32
 }
-pub extern "win64" fn remove_prop_a(window: u64, name: u64) -> u64 {
+pub extern "win64" fn remove_prop_a(window: Word, name: Word) -> Word {
     prop(window, prop_name(name, false), Some(None))
 }
-pub extern "win64" fn remove_prop_w(window: u64, name: u64) -> u64 {
+pub extern "win64" fn remove_prop_w(window: Word, name: Word) -> Word {
     prop(window, prop_name(name, true), Some(None))
 }
-pub extern "win64" fn set_window_region(window: u64, region: u64, redraw: u32) -> u32 {
+pub extern "win64" fn set_window_region(window: Word, region: Word, redraw: u32) -> u32 {
     let shape = if region == 0 { None } else { gdi::region_copy(region) };
     if asked(window, |w| w.shape = shape).is_none() {
         return 0;
@@ -2452,7 +2452,7 @@ pub extern "win64" fn set_window_region(window: u64, region: u64, redraw: u32) -
     }
     1
 }
-pub extern "win64" fn get_window_region(window: u64, region: u64) -> u32 {
+pub extern "win64" fn get_window_region(window: Word, region: Word) -> u32 {
     match with(window, |w| w.shape.clone()).flatten() {
         Some(shape) => {
             let simple = shape.places.len() <= 1;
@@ -2466,7 +2466,7 @@ pub extern "win64" fn get_window_region(window: u64, region: u64) -> u32 {
 // What a window does of itself.
 
 /// Where on the window a point of the screen is: HT*.
-fn hit(window: u64, at: Point) -> i64 {
+fn hit(window: Word, at: Point) -> Long {
     let place = place_of(window);
     let inside = (at.0 - place.left, at.1 - place.top);
     let Some((client, whole)) = with(window, |w| (w.client, w.whole())) else { return 0 };
@@ -2490,7 +2490,7 @@ fn hit(window: u64, at: Point) -> i64 {
         18
     }
 }
-fn paint_edges(window: u64) {
+fn paint_edges(window: Word) {
     let Some(edges) = edges(window) else { return };
     let dc = get_window_dc(window);
     let Some((style, ex, own, whole, drawn, menu, bars)) = with(window, |w| (w.style, w.ex, w.own(), w.whole(), w.drawn(), w.menu, w.scrolls)) else { return };
@@ -2545,36 +2545,36 @@ fn paint_edges(window: u64) {
     }
     release(window, dc);
 }
-pub fn redraw_frame(window: u64) {
+pub fn redraw_frame(window: Word) {
     if is_visible(window) != 0 {
         with(window, |w| w.frame = true);
     }
 }
-pub extern "win64" fn draw_menu_bar(window: u64) -> u32 {
+pub extern "win64" fn draw_menu_bar(window: Word) -> u32 {
     set_place(window, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED);
     redraw_frame(window);
     1
 }
-pub extern "win64" fn get_menu(window: u64) -> u64 {
+pub extern "win64" fn get_menu(window: Word) -> Word {
     asked(window, |w| if w.child() { 0 } else { w.menu }).unwrap_or(0)
 }
-pub extern "win64" fn set_menu(window: u64, menu: u64) -> u32 {
+pub extern "win64" fn set_menu(window: Word, menu: Word) -> u32 {
     if asked(window, |w| w.menu = menu).is_none() {
         return 0;
     }
     draw_menu_bar(window)
 }
 /// The default brush of a control's parent.
-fn control_colour(dc: u64, kind: u32) -> i64 {
+fn control_colour(dc: Word, kind: u32) -> Long {
     let field = matches!(kind, wm::CTLCOLOREDIT | wm::CTLCOLORLISTBOX);
     gdi::set_text_colour(dc, gdi::SYSTEM[if field { 8 } else { 18 }]);
     gdi::set_back_colour(dc, gdi::SYSTEM[if field { 5 } else { 15 }]);
-    gdi::system_brush(if field { 5 } else { 15 }) as i64
+    gdi::system_brush(if field { 5 } else { 15 }) as Long
 }
-pub extern "win64" fn default_a(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn default_a(window: Word, what: u32, w: Word, l: Long) -> Long {
     message::call_as(Proc::own(default_w), false, window, what, w, l)
 }
-pub extern "win64" fn default_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
+pub extern "win64" fn default_w(window: Word, what: u32, w: Word, l: Long) -> Long {
     match what {
         wm::NCCREATE => {
             let create = get(l as *const Create);
@@ -2637,8 +2637,8 @@ pub extern "win64" fn default_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             1
         }
-        wm::GETTEXT => with(window, |v| message::give_text(&v.text, l as *mut u16, w as usize)).unwrap_or(0) as i64,
-        wm::GETTEXTLENGTH => with(window, |w| w.text.len()).unwrap_or(0) as i64,
+        wm::GETTEXT => with(window, |v| message::give_text(&v.text, l as *mut u16, w as usize)).unwrap_or(0) as Long,
+        wm::GETTEXTLENGTH => with(window, |w| w.text.len()).unwrap_or(0) as Long,
         wm::CLOSE => {
             destroy(window);
             0
@@ -2694,7 +2694,7 @@ pub extern "win64" fn default_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
             // Not smaller or larger than the program wants it to be.
             if p.flags & NOSIZE == 0 && style(window) & (ws::THICKFRAME | ws::CHILD) == ws::THICKFRAME {
                 let mut limits = limits();
-                send(window, wm::GETMINMAXINFO, 0, limits.as_mut_ptr() as i64);
+                send(window, wm::GETMINMAXINFO, 0, limits.as_mut_ptr() as Long);
                 p.width = p.width.min(limits[4].0).max(limits[3].0);
                 p.height = p.height.min(limits[4].1).max(limits[3].1);
                 put(position, p);
@@ -2740,7 +2740,7 @@ pub extern "win64" fn default_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
             message::menu_key(false);
             if w != 0x20 && w != 13 {
                 let outermost = all().outermost(window);
-                send(outermost, wm::SYSCOMMAND, 0xf100, w as i64);
+                send(outermost, wm::SYSCOMMAND, 0xf100, w as Long);
             }
             0
         }
@@ -2760,8 +2760,8 @@ pub extern "win64" fn default_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
             }
             0
         }
-        wm::SETICON => with(window, |v| mem::replace(&mut v.icons[usize::from(w & 1 != 0)], l as u64)).unwrap_or(0) as i64,
-        wm::GETICON => with(window, |v| v.icons[usize::from(w & 1 != 0)]).unwrap_or(0) as i64,
+        wm::SETICON => with(window, |v| mem::replace(&mut v.icons[usize::from(w & 1 != 0)], l as Word)).unwrap_or(0) as Long,
+        wm::GETICON => with(window, |v| v.icons[usize::from(w & 1 != 0)]).unwrap_or(0) as Long,
         // DrawText's own height of items, for lists drawn by the program.
         _ => 0,
     }
@@ -2770,7 +2770,7 @@ pub extern "win64" fn default_w(window: u64, what: u32, w: u64, l: i64) -> i64 {
 /// What is told to the screen reader: every part that is seen, by what kind of
 /// control it is.
 pub fn describe() {
-    static TOLD: Global<BTreeMap<u64, u64>> = Global::new(BTreeMap::new());
+    static TOLD: Global<BTreeMap<Word, u64>> = Global::new(BTreeMap::new());
     use wolfos::access::{Access, CHECKED, DISABLED, Role};
     // A few times a second is soon enough to be told.
     static NEXT: Global<u64> = Global::new(0);
@@ -2823,14 +2823,14 @@ pub fn describe() {
     }
 }
 /// Until the program's function answers 0.
-pub extern "win64" fn each_prop_w(window: u64, call: u64, with_: i64) -> i32 {
+pub extern "win64" fn each_prop_w(window: Word, call: Word, with_: Long) -> i32 {
     let Some(props) = asked(window, |w| w.props.clone()).filter(|_| call != 0) else { return -1 };
     // SAFETY: the program said that this is a function of this kind.
-    let call: extern "win64" fn(u64, u64, u64, i64) -> i32 = unsafe { core::mem::transmute(call) };
+    let call: extern "win64" fn(Word, Word, Word, Long) -> i32 = unsafe { core::mem::transmute(call) };
     let mut last = -1;
     for (name, value) in props {
         let text: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        let at = name.strip_prefix('#').and_then(|n| n.parse::<u16>().ok()).map_or(text.as_ptr() as u64, u64::from);
+        let at = name.strip_prefix('#').and_then(|n| n.parse::<u16>().ok()).map_or(text.as_ptr() as Word, Word::from);
         last = call(window, at, value, with_);
         if last == 0 {
             break;
@@ -2840,7 +2840,7 @@ pub extern "win64" fn each_prop_w(window: u64, call: u64, with_: i64) -> i32 {
 }
 /// Windows whose pixels say how much of what is behind shows: WolfOS' windows
 /// are whole.
-pub extern "win64" fn update_layered() -> u32 {
+pub extern "win64" fn update_layered<const N: usize>(_: Unread<N>) -> u32 {
     crate::thread::set_error(crate::files::error::NOT_SUPPORTED);
     0
 }
