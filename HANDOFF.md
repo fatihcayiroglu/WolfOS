@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (13) — programlar için pano (0553)
+
+- Dal `pe32` `2152fbf`: 0553. Program panoyu yalnızca kişi kendi penceresinde yapıştırınca okur, yalnızca kişi orada bir şey yapınca
+  yazar (`model/src/clipboard.rs`; sistem çağrıları 101 CLIP_SET, 102 CLIP_GET). C ve Rust SDK, WolfBridge, WolfBrowser (sayfada
+  fareyle seçme) ve WolfTerminal (çıktıda fareyle seçme, Ctrl+C) kullanır.
+- Bu dalın getirdiği ve main'den kalan ana makine sınaması uyarıları dar cfg'lerle giderildi.
+- Geçenler: model 991, terminal_window 142, sayfa 41, C SDK, tarayıcı sınaması. Koşan: tam Windows sınaması.
+  `make test` ve kapı bu head'de henüz koşmadı.
+- Sırada: kapı, PR (0545, 0547–0553), tam P0 ve uyarı denetimi, merge, main P0.
+- Sonraki paket: aygıt yöneticisi penceresi, Bluetooth ayar sayfası, Wi-Fi/WPA3.
+- Boş: ADR 0554, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (12) — main yeşil, WolfBrowser sekme ve çerez (0552)
 
 - main `730b22e`'nin kendi P0'ı `52708565038` tamamen yeşil: yeni PR açılabilir.
