@@ -7,6 +7,7 @@ the normal ISO with a WolfFS disk.
 - The launcher finds a program by a part of its name and starts it.
 - WolfTerminal's older lines come back by Shift+Home and the wheel, a letter
   typed leads back to the newest, and `clear` leaves none (ADR-0550).
+- `calc -` answers the lines typed for it, until Ctrl-D (ADR-0551).
 - With the filter for greys nothing on the screen has a colour, and without it
   the picture is the one before.
 - Letters smoothed by stripes have coloured edges, others none.
@@ -173,6 +174,20 @@ def older(guest):
     guest.press("shift", "home")
     same(guest, empty, "after clear: there are older lines")
     print("PASS: older lines came back by the keys and the wheel, and clear left none")
+
+
+def typed(guest):
+    """The end tells what the last line was answered."""
+    for lines, code in ((("7/0", "6-2"), 0), (("6-2", "7/0"), 1)):
+        begun = guest.mark()
+        command(guest, "run calc -")
+        guest.wait("WOLFOS_APP_SPAWN name=calc ", begun)
+        for line in lines:
+            command(guest, line)
+        guest.press("ctrl", "d")
+        ended(guest, "calc", code, begun)
+    run_line(guest, "clear", "clear")
+    print("PASS: a program answered the lines typed for it until Ctrl-D")
 
 
 def looks(guest):
@@ -368,6 +383,7 @@ def run(iso, work):
         panel(guest, buttons(guest))
         launcher(guest)
         older(guest)
+        typed(guest)
         looks(guest)
         run_line(guest, "install plot", "install")
         programs(guest)

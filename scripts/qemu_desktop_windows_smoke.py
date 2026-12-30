@@ -40,7 +40,7 @@ RUNS = [
     ("win solid", 0, []),
     ("win play", 0, []),
     # Each part has a child, and one waits for Ctrl-C, which ends it.
-    ("win typed", terminal_keys.END, [*[0] * 8, 0xC000013A - 2**32, 0, 0, 0]),
+    ("win typed", terminal_keys.END, [*[0] * 8, 0xC000013A, 0, 0, 0]),
     ("win yasm --version", 0, []),
     ("win ninja", 0, [0, 0, 0, 0]),
     ("win hello", 36, []),

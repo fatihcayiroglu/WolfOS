@@ -6,7 +6,8 @@
 //!     calc sqrt 2             the same, of a formula
 //!     calc 0xff & 0x3c        the same, of whole numbers
 //!     calc 5 km in mi         one unit in another
-//!     calc -                  answers every line typed, until Ctrl-D
+//!     calc -                  answers every line typed, until Ctrl-D, and ends
+//!                             as for the last
 //!     calc scientific         the window for formulas; so do programmer and
 //!                             units, and
 //!     calc graph sin x; x/2   graphs of up to three formulas
@@ -863,13 +864,13 @@ fn main(args: wolfos::Args) -> i32 {
         return window(0, "");
     }
     if args.len() == 2 && args.get(1) == Some("-") {
-        let mut line = [0; 1024];
+        let (mut line, mut last) = ([0; 1024], 0);
         while let Some(sum) = wolfos::terminal::line(&mut line) {
             if !sum.trim().is_empty() {
-                print(sum);
+                last = print(sum);
             }
         }
-        return 0;
+        return last;
     }
     let mode = MODES.iter().position(|(.., name, _)| Some(*name) == args.get(1));
     let mut sum = Sum::new();

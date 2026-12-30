@@ -31,10 +31,11 @@ for Linux, macOS or Windows (ADR-0515, ADR-0541, ADR-0544).
 - **WolfBridge** has a console: lines, letters or keys (`ReadConsoleInput`), modes,
   the cursor, colours, sequences where a program asks for them, `_getch`, Ctrl-C by
   handlers and by C's `signal`.
-- `calc -` answers each line that is typed.
+- `calc -` answers each line that is typed, and ends as for the last.
 
 ## Evidence
 
+- `make desktop-comfort-smoke`: lines for `calc -`, until Ctrl-D.
 - Host tests of the model: lines, wide letters and marks, the end, modes, a Ctrl-C
   that is not heard, who may read. Of the desktop: a program in the foreground, the
   shell that hears none of it, the size, colours that do not stay.
