@@ -85,6 +85,7 @@ struct AboutTitle {
     button: i32,
     about: *mut Word,
 }
+as_large!(AboutTitle: 24, 40);
 fn tell_title(window: Word, code: i32, n: usize) -> Long {
     let Some(title) = with_titles(window, |t| t.all.get(n).cloned()).flatten() else { return 0 };
     let mut about = [0 as Word; 9];
@@ -379,6 +380,7 @@ struct Item {
     columns: u32,
     more: [Word; 3],
 }
+as_large!(Item: 60, 88);
 const EMPTY: Item = Item { mask: 0, item: 0, sub: 0, state: 0, state_mask: 0, text: 0, room: 0, image: 0, data: 0, indent: 0, group: 0, columns: 0, more: [0; 3] };
 /// Programs of older days have shorter records: only what is asked for is read.
 fn read_item(at: *const u8) -> Item {
@@ -397,6 +399,7 @@ struct AboutItem {
     head: Head,
     item: Item,
 }
+as_large!(AboutItem: 72, 112);
 /// LVN_GETDISPINFO: the program says what is in a thing.
 fn ask(window: Word, n: usize, sub: usize, mask: u32) -> (Vec<u16>, i32, u32) {
     let wide = with(window, |t| t.wide) == Some(true);
@@ -620,8 +623,9 @@ pub struct Custom {
     pub text: u32,
     pub back: u32,
     pub sub: i32,
-    pub more: [u32; 13],
+    pub more: [u32; 11],
 }
+as_large!(Custom: 104, 136);
 fn draw(window: Word, dc: Word, all: Place) {
     let s = shape(window);
     let style = window::style(window);
@@ -634,7 +638,7 @@ fn draw(window: Word, dc: Word, all: Place) {
     let shows = keys || style & 8 != 0;
     // CDDS_PREPAINT; CDRF_SKIPDEFAULT 4, NOTIFYITEMDRAW 0x20
     let custom = |stage: u32, n: usize, state: u32, place: Place, data: Long| {
-        let mut c = Custom { head: head(window, -12), stage, dc, place, item: n as Word, state, data, text: colours[2], back: colours[1], sub: 0, more: [0; 13] };
+        let mut c = Custom { head: head(window, -12), stage, dc, place, item: n as Word, state, data, text: colours[2], back: colours[1], sub: 0, more: [0; 11] };
         (tell(window, &mut c), c.text, c.back)
     };
     let answer = custom(1, 0, 0, all, 0).0;
@@ -747,6 +751,7 @@ struct About {
     data: Long,
     keys: u32,
 }
+as_large!(About: 48, 72);
 fn about(window: Word, code: i32, n: Option<usize>) -> About {
     let data = n.and_then(|n| with(window, |t| t.all.get(n).map(|t| t.data)).flatten()).unwrap_or(0);
     About { head: head(window, code), item: n.map_or(-1, |n| n as i32), sub: 0, new: 0, old: 0, changed: 0, at: (0, 0), data, keys: 0 }

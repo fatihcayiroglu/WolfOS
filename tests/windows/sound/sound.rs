@@ -45,7 +45,8 @@ impl Header {
 const SIZE: u32 = size_of::<Header>() as u32;
 const DONE: u32 = 1;
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn Beep(hertz: u32, milliseconds: u32) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
@@ -57,7 +58,8 @@ unsafe extern "system" {
     fn WaitForSingleObject(handle: Handle, patience: u32) -> u32;
     fn WriteFile(file: Handle, from: *const u8, count: u32, written: *mut u32, overlapped: usize) -> i32;
 }
-#[link(name = "winmm", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "winmm", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "winmm", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn PlaySoundW(name: *const u16, module: Handle, flags: u32) -> i32;
     fn timeBeginPeriod(milliseconds: u32) -> u32;

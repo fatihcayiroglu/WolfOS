@@ -2,20 +2,21 @@
 // object says when it begins and ends, and the whole order has to be right. It
 // ends with how many checks failed. Built by Clang, which gives a function the
 // same tables as Microsoft's compiler with /d2FH4-.
+using size_t = decltype(sizeof 0);
 extern "C" {
-__declspec(noreturn) __declspec(dllimport) void ExitProcess(unsigned);
-__declspec(dllimport) void *GetStdHandle(unsigned);
-__declspec(dllimport) int WriteFile(void *, const void *, unsigned, unsigned *, void *);
-__declspec(dllimport) void *CreateThread(void *, unsigned long long, unsigned (*)(void *), void *, unsigned, unsigned *);
-__declspec(dllimport) unsigned WaitForSingleObject(void *, unsigned);
-__declspec(dllimport) void RaiseException(unsigned, unsigned, unsigned, const unsigned long long *);
+__declspec(noreturn) __declspec(dllimport) void __stdcall ExitProcess(unsigned);
+__declspec(dllimport) void *__stdcall GetStdHandle(unsigned);
+__declspec(dllimport) int __stdcall WriteFile(void *, const void *, unsigned, unsigned *, void *);
+__declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned(__stdcall *)(void *), void *, unsigned, unsigned *);
+__declspec(dllimport) unsigned __stdcall WaitForSingleObject(void *, unsigned);
+__declspec(dllimport) void __stdcall RaiseException(unsigned, unsigned, unsigned, const size_t *);
 __declspec(dllimport) int __uncaught_exceptions();
 int _fltused = 0;
 }
 // What descriptions of types point to: here nobody asks them for more.
 extern "C" const void *const type_info_table[2] __asm__("??_7type_info@@6B@") = {};
 void operator delete(void *) noexcept {}
-void operator delete(void *, unsigned long long) noexcept {}
+void operator delete(void *, size_t) noexcept {}
 
 static char said[256];
 static unsigned length, failed;
@@ -244,7 +245,7 @@ static unsigned threads(void *) {
     return wrong;
 }
 static volatile long together;
-static unsigned thread(void *) {
+static unsigned __stdcall thread(void *) {
     if (threads(nullptr)) failed++;
     __atomic_fetch_add(&together, 1, __ATOMIC_SEQ_CST);
     return 0;

@@ -15,7 +15,7 @@ use crate::Word;
 use crate::files::{self, error::*};
 use crate::global::Global;
 use crate::object::{self, Kind, Object};
-use crate::{io, load, message, thread, window};
+use crate::{either, io, load, message, thread, window};
 use wolfos::sys;
 
 /// Bytes on their way from one program to another, in memory both have.
@@ -222,7 +222,7 @@ pub fn begin(command: String) {
         ("OS", "Windows_NT"),
         ("PATH", "C:\\bin;C:\\"),
         ("PATHEXT", ".COM;.EXE"),
-        ("PROCESSOR_ARCHITECTURE", "AMD64"),
+        ("PROCESSOR_ARCHITECTURE", either("AMD64", "x86")),
         ("SystemDrive", "C:"),
         ("SystemRoot", "C:\\Windows"),
         ("TEMP", "C:\\tmp"),
@@ -243,7 +243,7 @@ pub fn begin(command: String) {
 pub fn begin_child(region: u64, part: usize) -> Option<String> {
     // The starter lets us in as soon as it knows our number.
     let at = (0..500).find_map(|_| {
-        wolfos::shm_attach(region, true).ok().or_else(|| {
+        wolfos::attach(region, REGION_PAGES, true).ok().or_else(|| {
             wolfos::sleep(1);
             None
         })
@@ -344,9 +344,7 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
     if !files::info(&folder)?.folder {
         return Err(267);
     }
-    if !is_program(&program) {
-        return Err(BAD_EXE);
-    }
+    let runner = runner(&program).ok_or(BAD_EXE)?;
     let mut environment = String::new();
     for (name, value) in start.environment.unwrap_or_else(self::environment) {
         environment += &alloc::format!("{name}={value}\0");
@@ -394,7 +392,7 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
     }
     let words = [alloc::format!("{region}"), alloc::format!("{part}")];
     let until = wolfos::ticks() + 3000;
-    let started = thread::wait(until, || match wolfos::Child::start("win", &["--child", &words[0], &words[1]]) {
+    let started = thread::wait(until, || match wolfos::Child::start(runner, &["--child", &words[0], &words[1]]) {
         // No room for a process now: another program may end.
         Err(11 | 12) => None,
         done => Some(done),
@@ -419,8 +417,17 @@ pub fn start(start: Start<'_>) -> Result<Rc<Child>, u32> {
     Ok(child)
 }
 
-fn is_program(path: &str) -> bool {
-    files::open(path, files::How::There, false).is_ok_and(|(data, _)| data.bytes.borrow().starts_with(b"MZ"))
+/// Which of WolfOS's programs runs a program: there is one for each width.
+/// What is wrong with a file that is neither, that one says.
+fn runner(path: &str) -> Option<&'static str> {
+    let (data, _) = files::open(path, files::How::There, false).ok()?;
+    let bytes = data.bytes.borrow();
+    if !bytes.starts_with(b"MZ") {
+        return None;
+    }
+    let header = bytes.get(0x3c..0x40).map(|at| u32::from_le_bytes([at[0], at[1], at[2], at[3]]) as usize);
+    let machine = header.and_then(|at| bytes.get(at.checked_add(4)?..at.checked_add(6)?));
+    Some(if machine == Some(&wolfos_winpe::pe::X86.to_le_bytes()[..]) { "win32" } else { "win" })
 }
 
 fn region() -> Result<(u64, *mut u8), u32> {
@@ -428,7 +435,7 @@ fn region() -> Result<(u64, *mut u8), u32> {
         return Ok(region);
     }
     let id = wolfos::shm_create(REGION_PAGES).map_err(|_| NOT_ENOUGH_MEMORY)?;
-    let at = wolfos::shm_attach(id, true).map_err(|_| NOT_ENOUGH_MEMORY)?;
+    let at = wolfos::attach(id, REGION_PAGES, true).map_err(|_| NOT_ENOUGH_MEMORY)?;
     FAMILY.get().region = Some((id, at));
     Ok((id, at))
 }

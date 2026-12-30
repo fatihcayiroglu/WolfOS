@@ -229,6 +229,7 @@ pub struct Section {
     waits: Word,
     spin: Word,
 }
+as_large!(Section: 24, 40);
 
 pub extern "win64" fn section_new(section: *mut Section) {
     // SAFETY: the program's memory for it.

@@ -354,6 +354,7 @@ pub struct Started {
     pid: u32,
     thread_id: u32,
 }
+as_large!(Started: 16, 24);
 fn create_process(asked: Asked, attributes: [*const u32; 2], inherit: u32, flags: u32, info: *const u8, to: *mut Started) -> u32 {
     // CREATE_SUSPENDED: nobody could let its thread go, or change it before.
     if flags & 4 != 0 {
@@ -947,6 +948,15 @@ pub extern "win64" fn is_wow(_process: Word, to: *mut u32) -> u32 {
     // SAFETY: the program's.
     unsafe { to.write(either(0, 1)) };
     1
+}
+/// `GetNativeSystemInfo`: the machine as programs of 64 bits see it.
+pub extern "win64" fn whole_system_info(to: *mut u8) {
+    system_info(to);
+    // SAFETY: as there.
+    unsafe {
+        to.cast::<u16>().write_unaligned(9);
+        to.add(either(36, 24)).cast::<u32>().write_unaligned(8664);
+    }
 }
 pub extern "win64" fn system_info(to: *mut u8) {
     let count = process::processors();

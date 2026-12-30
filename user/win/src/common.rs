@@ -26,6 +26,7 @@ pub struct Head {
     pub id: Word,
     pub code: i32,
 }
+as_large!(Head: 12, 24);
 pub fn head(window: Word, code: i32) -> Head {
     Head { from: window, id: crate::control::id(window), code }
 }
@@ -464,6 +465,7 @@ struct Click {
     at: Point,
     more: Long,
 }
+as_large!(Click: 32, 56);
 fn click(window: Word, code: i32, item: Long, data: Long, l: Long) -> Long {
     tell(window, &mut Click { head: head(window, code), item, data, at: unpair(l), more: 0 })
 }
@@ -641,6 +643,7 @@ struct Given {
     data: Word,
     text: Long,
 }
+as_large!(Given: 20, 32);
 #[derive(Clone)]
 struct Tool {
     given: Given,
@@ -815,6 +818,7 @@ struct AboutTool {
     text: Word,
     place: Place,
 }
+as_large!(AboutTool: 60, 96);
 fn about_tool(window: Word, code: i32, n: usize) -> AboutTool {
     let (given, place) = with_tools(window, |t| t.all.get(n).map(|b| (b.given, b.place))).flatten().unwrap_or((Given { picture: 0, command: 0, state: 0, style: 0, zeros: [0; WORD - 2], data: 0, text: 0 }, Place::new(0, 0, 0, 0)));
     AboutTool { head: head(window, code), item: given.command, button: given, count: 0, text: 0, place }

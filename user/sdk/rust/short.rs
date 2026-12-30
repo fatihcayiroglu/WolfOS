@@ -13,9 +13,9 @@ const LOW: usize = 0x40_0000 / PAGE;
 const PAGES: usize = 0x400_0000 / PAGE;
 const PAGE: usize = 4096;
 
-/// The descriptors of Ring 3's two kinds of code.
-pub const LONG_CODE: u16 = 0x2b;
-pub const SHORT_CODE: u16 = 0x33;
+/// Ring 3's two kinds of code, as the kernel has them.
+pub const LONG_CODE: u16 = 0x33;
+pub const SHORT_CODE: u16 = 0x3b;
 
 global_asm!(
     // The kernel takes calls in 64-bit registers: over to such code, and back.

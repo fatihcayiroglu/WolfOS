@@ -467,7 +467,7 @@ pub fn leave(frame: Word, record: *mut Record, context: *mut Context) {
             return;
         }
         let Some(here) = link(at, &stack) else { break };
-        crate::cxx::leave(at, &get(record));
+        crate::cxx::leave(at + 1, &get(record));
         // SAFETY: as in `dispatch`.
         let tell: Asks = unsafe { core::mem::transmute(here.handler) };
         let mut told = 0;

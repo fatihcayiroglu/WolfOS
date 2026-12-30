@@ -61,7 +61,7 @@ use crate::{
 /// The programs that may have pages of their heap executable, never writable
 /// at the same time, and say where they are to be: they load Windows' and
 /// Linux' programs (ADR-0515, ADR-0541).
-const LOADERS: [&str; 3] = ["win", "linux", "mac"];
+const LOADERS: [&str; 4] = ["win", "win32", "linux", "mac"];
 
 /// Whether this is such a program as it came with the kernel; a file is not
 /// for being called the same.
@@ -69,8 +69,14 @@ fn is_loader(name: &str, file: &[u8]) -> bool {
     LOADERS.contains(&name) && image(name) == Some(file)
 }
 
+/// Whose folder in `data` a program has as its own: its own name's, only that
+/// the kernel's `win32` has the drive of `win`, whose programs start each other.
+fn folder_of(name: ProcName, loader: bool) -> ProcName {
+    if loader && name.as_str() == "win32" { ProcName::new("win") } else { name }
+}
+
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 38] = [
+pub static PROGRAMS: [(&str, &str); 39] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -107,12 +113,13 @@ pub static PROGRAMS: [(&str, &str); 38] = [
     ("camera", "shows what a USB camera sees: camera [WxH] (Rust)"),
     ("media", "plays sounds: media FILE|FOLDER, with WAV, FLAC or MP3 (Rust)"),
     ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
+    ("win32", "runs a program of 32-bit Windows, as win does: win32 PROGRAM.exe [WORDS] (Rust)"),
     ("linux", "runs a Linux program: linux PROGRAM [WORDS] (Rust)"),
     ("mac", "runs a program for macOS: mac PROGRAM [WORDS] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 38] = [
+static IMAGES: [&[u8]; 39] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -149,6 +156,7 @@ static IMAGES: [&[u8]; 38] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win32.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-mac.elf")),
 ];
@@ -188,8 +196,10 @@ const MAX_SLEEP: u64 = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub pid: u64,
-    /// The program, whose own folder it may write in (ADR-0345).
+    /// The program.
     pub name: ProcName,
+    /// Whose folder is its own, in which it may write (ADR-0345): `folder_of`.
+    pub folder: ProcName,
     pub number: u64,
     /// RDI, RSI, RDX.
     pub args: [u64; 3],
@@ -1783,7 +1793,7 @@ fn user_frame(t: &Table, index: usize, frame: &UserSyscallFrame) -> bool {
     let valid = code_fits(t.user_cs, hardware.cs, loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
-        && user_syscall_abi::desktop_rflags(hardware.rflags)
+        && user_syscall_abi::program_rflags(hardware.rflags, loader)
         && hardware.rflags & 0x200 != 0;
     if !valid { log_bad_frame("ap-trap", frame); }
     valid
@@ -2280,12 +2290,12 @@ impl user_heap::Frames for HeapFrames {
 struct Spaces<'a>(&'a mut [Option<Proc>; MAX]);
 
 impl shared_memory::Spaces for Spaces<'_> {
-    fn heap(&mut self, pid: u64) -> Option<&mut user_heap::Heap> {
+    fn heap(&mut self, pid: u64, address: u64) -> Option<&mut user_heap::Heap> {
         self.0
             .iter_mut()
             .flatten()
             .find(|p| p.info.pid == pid && p.owner.is_some() && !matches!(p.info.state, State::Ended(_)))
-            .map(|p| &mut p.heap)
+            .map(|p| if p.loader && user_heap::Low::holds(address) { p.low.heap() } else { &mut p.heap })
     }
 }
 
@@ -2297,7 +2307,8 @@ fn recount(slots: &mut [Option<Proc>; MAX]) {
 }
 
 /// Serve `pid`'s waiting shared-memory call (ADR-0357): SHM_CREATE(count),
-/// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot) or
+/// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot[, address in the low
+/// window of a program that loads others]) or
 /// SHM_DETACH(address). No process is running while the desktop serves
 /// calls, so a changed window is seen from its process's next slice on:
 /// that CR3 load drops its translations (with PCID, `memory_call` marks
@@ -2342,6 +2353,13 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
         shared_memory::SYS_SHM_ATTACH | shared_memory::SYS_SHM_DETACH => match t.slots[index].as_mut() {
             Some(proc) if number == shared_memory::SYS_SHM_ATTACH && c == 0 => {
                 t.regions.attach(frames, &mut proc.heap, pid, a, b)
+            }
+            Some(proc) if number == shared_memory::SYS_SHM_ATTACH && proc.loader => {
+                proc.low.heap().count_beside(proc.heap.mapped());
+                t.regions.attach_by(frames, pid, a, b, |frames, shared| proc.low.attach_at(frames, c, shared, b))
+            }
+            Some(proc) if b == 0 && c == 0 && proc.loader && user_heap::Low::holds(a) => {
+                t.regions.detach(frames, proc.low.heap(), pid, a).map(|_| 0)
             }
             Some(proc) if b == 0 && c == 0 => t.regions.detach(frames, &mut proc.heap, pid, a).map(|_| 0),
             _ => Err(shared_memory::Fail::Invalid),
@@ -2654,7 +2672,7 @@ fn running(frame: &UserSyscallFrame) -> Option<&'static mut Proc> {
         && code_fits(t.user_cs, hardware.cs, proc.loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
-        && user_syscall_abi::desktop_rflags(hardware.rflags)
+        && user_syscall_abi::program_rflags(hardware.rflags, proc.loader)
         && hardware.rflags & 0x200 != 0;
     if !valid { log_bad_frame("bsp-trap", frame); }
     valid.then_some(proc)
@@ -2719,6 +2737,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             let request = Request {
                 pid: proc.info.pid,
                 name: proc.info.name,
+                folder: folder_of(proc.info.name, proc.loader),
                 number,
                 args: [arg0, arg1, registers.rdx],
                 since: ticks(),
@@ -2832,7 +2851,9 @@ pub extern "C" fn wolfos_app_irq0_dispatch(raw: *mut UserSyscallFrame) -> *mut U
     if frame.hardware.cs & 3 == 3 && RUNNING.load(Ordering::Acquire) {
         // This is the CPU's real asynchronous interrupt frame, not an
         // INT80 frame. Never return to CPL3 with a transient RF set.
-        let Some(flags) = user_syscall_abi::desktop_irq_rflags(frame.hardware.rflags) else {
+        let t = table();
+        let loader = t.slots[t.current].as_ref().is_some_and(|proc| proc.loader);
+        let Some(flags) = user_syscall_abi::program_irq_rflags(frame.hardware.rflags, loader) else {
             log_bad_frame("bsp-irq-flags", frame);
             leave(Leave::Exit(Exit::BadFrame))
         };

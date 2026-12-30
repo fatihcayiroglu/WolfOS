@@ -638,7 +638,7 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     // Normalize it before either the direct IRET or the BSP's saved-frame
     // validation. An otherwise invalid frame must go back for refusal.
     let irq_valid = if matches!(entry, ENTRY_TIMER | ENTRY_RECALL) {
-        if let Some(flags) = crate::user_syscall_abi::desktop_irq_rflags(frame.hardware.rflags) {
+        if let Some(flags) = crate::user_syscall_abi::program_irq_rflags(frame.hardware.rflags, mailbox.loader.load(Ordering::Relaxed)) {
             frame.hardware.rflags = flags;
             frame.hardware.ss == mailbox.user_ss.load(Ordering::Relaxed)
                 && (!is_short || mailbox.loader.load(Ordering::Relaxed))

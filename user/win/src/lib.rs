@@ -16,6 +16,14 @@ extern crate alloc;
 use alloc::string::String;
 use wolfos::Args;
 
+/// A structure of Windows' is as many bytes as in its own headers, in programs for
+/// x86 and in those for x86-64: one byte more and theirs would be damaged.
+macro_rules! as_large {
+    ($what:ty: $short:expr, $long:expr) => {
+        const _: () = assert!(core::mem::size_of::<$what>() == $crate::either($long, $short));
+    };
+}
+
 mod ask;
 #[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
 mod catch;
@@ -139,7 +147,7 @@ fn main(args: Args) -> i32 {
             }
         }
     } else if args.len() < 2 {
-        println!("usage: win PROGRAM.exe [WORDS]   (programs are in data/win, which is C:)");
+        println!("usage: {} PROGRAM.exe [WORDS]   (programs are in data/win, which is C:)", either("win", "win32"));
         return 2;
     } else {
         // Only a name is one in `data/win`; a path is WolfOS's own.

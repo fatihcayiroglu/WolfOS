@@ -36,7 +36,8 @@ struct Class {
     name: *const u16,
     small: usize,
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn ExitProcess(status: u32) -> !;
     fn GetModuleHandleW(name: *const u16) -> Handle;
@@ -44,7 +45,8 @@ unsafe extern "system" {
     fn GetTickCount() -> u32;
     fn WriteFile(file: Handle, from: *const u8, count: u32, written: *mut u32, overlapped: usize) -> i32;
 }
-#[link(name = "user32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "user32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn AdjustWindowRectEx(place: *mut [i32; 4], style: u32, menu: i32, ex: u32) -> i32;
     fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: usize, instance: usize, with: usize) -> Handle;
@@ -59,11 +61,13 @@ unsafe extern "system" {
     fn SetWindowPos(window: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn ShowWindow(window: Handle, how: i32) -> i32;
 }
-#[link(name = "gdi32", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "gdi32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "gdi32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetPixel(dc: Handle, x: i32, y: i32) -> u32;
 }
-#[link(name = "d3d11", kind = "raw-dylib")]
+#[cfg_attr(target_arch = "x86", link(name = "d3d11", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "d3d11", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn D3D11CreateDevice(adapter: Com, kind: u32, software: Handle, flags: u32, levels: *const u32, count: u32, version: u32, to: *mut Com, level: *mut u32, context: *mut Com) -> u32;
 }

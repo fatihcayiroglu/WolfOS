@@ -606,6 +606,7 @@ pub struct DrawItem {
     pub place: Place,
     pub data: Word,
 }
+as_large!(DrawItem: 48, 64);
 fn item_state(selected: bool, gray: bool, focus: bool) -> u32 {
     u32::from(selected) | u32::from(gray) << 2 | u32::from(focus) << 4
 }
@@ -620,6 +621,7 @@ struct Measure {
     height: u32,
     data: Word,
 }
+as_large!(Measure: 24, 32);
 /// COMPAREITEMSTRUCT
 #[repr(C)]
 struct Compare {
@@ -632,6 +634,7 @@ struct Compare {
     second_data: Word,
     language: u32,
 }
+as_large!(Compare: 32, 56);
 
 // Lists.
 

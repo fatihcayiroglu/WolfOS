@@ -237,6 +237,21 @@ pub fn desktop_rflags(flags: u64) -> bool {
     valid_user_rflags(flags & !(IF | DF))
 }
 
+/// The flag programs of other systems turn over to see whether the processor
+/// has CPUID, and leave as it is then. It does nothing.
+#[cfg(any(test, wolfos_desktop))]
+const ID: u64 = 1 << 21;
+/// The same two of a program that may be of another system, `foreign` (ADR-0545):
+/// WolfOS's own have no reason to change that flag, and may not.
+#[cfg(any(test, wolfos_desktop))]
+pub fn program_rflags(flags: u64, foreign: bool) -> bool {
+    desktop_rflags(if foreign { flags & !ID } else { flags })
+}
+#[cfg(any(test, wolfos_desktop))]
+pub fn program_irq_rflags(flags: u64, foreign: bool) -> Option<u64> {
+    desktop_irq_rflags(if foreign { flags & !ID } else { flags }).map(|rest| rest | flags & ID)
+}
+
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -429,6 +444,21 @@ mod tests {
             0x1_0000_0002, u64::MAX
         ] {
             assert!(!valid_user_rflags(flags), "unsafe trap flags {flags:#x}");
+        }
+    }
+
+    #[test]
+    fn only_a_program_of_another_system_may_look_for_cpuid() {
+        assert!(program_rflags(0x20_0202, true) && !program_rflags(0x20_0202, false));
+        assert_eq!(program_irq_rflags(0x21_0246, true), Some(0x20_0246));
+        assert_eq!(program_irq_rflags(0x21_0246, false), None);
+        for foreign in [false, true] {
+            assert_eq!(program_irq_rflags(0x1_0602, foreign), Some(0x602));
+            // Single steps, I/O privilege, nested tasks, alignment, and no interrupts.
+            for flags in [0, 0x2, 0x302, 0x1202, 0x4202, 0x2_0202, 0x4_0202, 0x24_0202, 0x20_0002, u64::MAX] {
+                assert_eq!(program_irq_rflags(flags, foreign), None, "{flags:#x}");
+            }
+            assert!(!program_rflags(0x24_0202, foreign) && !program_rflags(0x302, foreign));
         }
     }
 

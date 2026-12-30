@@ -30,7 +30,7 @@ static STATE: Global<State> = Global::new(State { begun: 0, targets: Vec::new() 
 macro_rules! method {
     ($object:expr, $n:literal, ($($kind:ty),*) $(, $value:expr)*) => {{
         let object: Word = $object;
-        let at: Word = get(get(object as *const Word).wrapping_add($n * 8) as *const Word);
+        let at: Word = get(get(object as *const Word).wrapping_add($n * WORD as Word) as *const Word);
         // SAFETY: the program says that this is an object of this interface.
         let call: extern "win64" fn(Word $(, $kind)*) -> u32 = unsafe { mem::transmute(at) };
         call(object $(, $value)*)
@@ -288,6 +288,7 @@ pub struct Variant {
     kind: [u16; 4],
     value: [Word; 2],
 }
+as_large!(Variant: 16, 24);
 pub extern "win64" fn new_variant(at: *mut Variant) {
     put(at.cast::<u16>(), 0);
 }
