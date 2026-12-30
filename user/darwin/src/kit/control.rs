@@ -177,7 +177,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: &[] },
     Own { name: "NSImageView", parent: "NSControl", keeps: keeping::<Picture>(), does: does! {
         "image" picture; "setImage:" set_picture; "drawRect:" picture_draw; "intrinsicContentSize" picture_size; "setImageScaling:" super::ignored; "setImageAlignment:" super::ignored;
-        "setImageFrameStyle:" super::ignored; "setEditable:" super::ignored;
+        "setImageFrameStyle:" super::ignored; "setEditable:" super::ignored; "setAnimates:" super::ignored; "animates" super::no;
     }, class_does: does! { "imageViewWithImage:" picture_new; } },
     Own { name: "NSArrayController", parent: "NSObject", keeps: keeping::<Several>(), does: does! {
         "initWithContent:" several_init; "content" several_all; "setContent:" several_set; "arrangedObjects" several_all; "addObject:" several_add; "addObjects:" several_add_all;
@@ -256,11 +256,15 @@ extern "C" fn set_goes_on(object: Id, _: Sel, on: bool) {
 extern "C" fn cell(object: Id, _: Sel) -> Id {
     let kept = of(object);
     if kept.cell.get().is_null() {
-        let new = objc::create(objc::class("NSCell"), 0);
-        self::kept::<Cellular>(new).0.set(object as usize);
-        kept.cell.set(objc::autorelease(new));
+        kept.cell.set(cell_for(object));
     }
     kept.cell.get()
+}
+/// A cell of which everything is asked of `object`.
+pub fn cell_for(object: Id) -> Id {
+    let new = objc::create(objc::class("NSCell"), 0);
+    kept::<Cellular>(new).0.set(object as usize);
+    objc::autorelease(new)
 }
 extern "C" fn cell_control(object: Id, _: Sel) -> Id {
     kept::<Cellular>(object).0.get() as Id
@@ -981,7 +985,7 @@ extern "C" fn choice_init_pulls(object: Id, _: Sel, frame: Rect, pulls: bool) ->
 }
 extern "C" fn choice_end(object: Id, name: Sel) {
     choice_unbind(object, name, null_mut());
-    objc::plain_dealloc(object, name);
+    view::end(object, name);
 }
 extern "C" fn choice_pulls(object: Id, _: Sel) -> bool {
     choice(object).pulls.get()
@@ -1323,7 +1327,7 @@ extern "C" fn well_init(object: Id, _: Sel, frame: Rect) -> Id {
 }
 extern "C" fn well_end(object: Id, name: Sel) {
     super::panels::forget_well(object);
-    objc::plain_dealloc(object, name);
+    view::end(object, name);
 }
 extern "C" fn well_colour(object: Id, _: Sel) -> Id {
     kept::<Well>(object).colour.get()

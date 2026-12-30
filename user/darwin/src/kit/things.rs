@@ -6,12 +6,12 @@ use core::{
     ptr::null_mut,
 };
 
-use super::{Main, look};
+use super::{Main, bitmap, look};
 use crate::{
     fonts::{self, Look},
-    found::{Held, one_for_all, table, text},
+    found::{Held, list, one_for_all, table, text},
     graph::{self, colour_of, new_colour},
-    objc::{self, Id, Own, Sel, does, keeping, keeps, kept},
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
 };
 use wolfos_cocoa::{
     paint::Colour,
@@ -32,6 +32,8 @@ keeps!(Font);
 struct Image {
     size: Cell<Size>,
     picture: Held,
+    /// The same picture in several sizes.
+    forms: Held,
 }
 keeps!(Image);
 #[derive(Default)]
@@ -66,7 +68,7 @@ pub const CLASSES: &[Own] = &[
         "grayColor" plain::<0x808080>; "lightGrayColor" plain::<0xaaaaaa>; "darkGrayColor" plain::<0x555555>; "clearColor" clear;
         "controlColor" plain::<{ look::FACE }>; "windowBackgroundColor" plain::<{ look::GROUND }>; "controlBackgroundColor" plain::<{ look::PAPER }>; "textBackgroundColor" plain::<{ look::PAPER }>;
         "controlTextColor" plain::<{ look::INK }>; "textColor" plain::<{ look::INK }>; "labelColor" plain::<{ look::INK }>; "secondaryLabelColor" plain::<{ look::FAINT }>;
-        "disabledControlTextColor" plain::<{ look::OFF }>; "selectedControlColor" plain::<{ look::CHOSEN }>; "selectedTextBackgroundColor" plain::<{ look::CHOSEN }>;
+        "controlAlternatingRowBackgroundColors" stripes; "alternatingContentBackgroundColors" stripes; "disabledControlTextColor" plain::<{ look::OFF }>; "selectedControlColor" plain::<{ look::CHOSEN }>; "selectedTextBackgroundColor" plain::<{ look::CHOSEN }>;
         "selectedTextColor" plain::<{ look::INK }>; "gridColor" plain::<{ look::EDGE }>; "separatorColor" plain::<{ look::EDGE }>; "controlAccentColor" plain::<{ look::ACCENT }>;
         "alternateSelectedControlColor" plain::<{ look::ACCENT }>; "alternateSelectedControlTextColor" plain::<{ look::PAPER }>; "keyboardFocusIndicatorColor" plain::<{ look::ACCENT }>;
         "selectedMenuItemColor" plain::<{ look::ACCENT }>; "selectedMenuItemTextColor" plain::<{ look::PAPER }>; "placeholderTextColor" plain::<{ look::OFF }>;
@@ -85,7 +87,7 @@ pub const CLASSES: &[Own] = &[
         "fontWithName:size:" font_named; "systemFontSize" size_normal; "smallSystemFontSize" size_small; "labelFontSize" size_label; "systemFontSizeForControlSize:" size_for;
     } },
     Own { name: "NSImage", parent: "NSObject", keeps: keeping::<Image>(), does: does! {
-        "initWithSize:" image_init; "initWithCGImage:size:" image_from; "size" image_size; "setSize:" image_set_size; "setTemplate:" super::ignored; "drawInRect:" image_draw;
+        "initWithSize:" image_init; "init" image_init_plain; "initWithCGImage:size:" image_from; "addRepresentation:" image_add; "addRepresentations:" image_add_all; "removeRepresentation:" image_remove; "representations" image_forms; "size" image_size; "setSize:" image_set_size; "setTemplate:" super::ignored; "drawInRect:" image_draw;
         "drawInRect:fromRect:operation:fraction:" image_draw; "isValid" image_is_valid;
     }, class_does: does! { "imageNamed:" crate::found::none; } },
     Own { name: "NSGraphicsContext", parent: "NSObject", keeps: keeping::<Drawn>(), does: does! {
@@ -152,6 +154,9 @@ extern "C" fn blended(object: Id, _: Sel, by: f64, other: Id) -> Id {
 }
 extern "C" fn same_colour(object: Id, _: Sel, other: Id) -> bool {
     objc::is_kind(other, objc::class("NSColor")) && colour_of(object) == colour_of(other)
+}
+extern "C" fn stripes(_: Id, _: Sel) -> Id {
+    list::make(&[look::PAPER, look::STRIPE].map(|one| graph::new_colour(Colour::of(one))))
 }
 extern "C" fn space(_: Id, _: Sel) -> Id {
     one_for_all!("NSColorSpace")
@@ -421,19 +426,54 @@ extern "C" fn image_from(object: Id, _: Sel, picture: Id, size: Size) -> Id {
     kept.size.set(if size == Size::default() { Size { width: from.width as f64, height: from.height as f64 } } else { size });
     object
 }
-extern "C" fn image_size(object: Id, _: Sel) -> Size {
-    kept::<Image>(object).size.get()
+extern "C" fn image_init_plain(object: Id, _: Sel) -> Id {
+    object
+}
+extern "C" fn image_size(object: Id, name: Sel) -> Size {
+    let kept = kept::<Image>(object);
+    let size = kept.size.get();
+    if size == Size::default() { list::items(kept.forms.get()).first().map_or(size, |&one| bitmap::size(one, name)) } else { size }
+}
+extern "C" fn image_forms(object: Id, _: Sel) -> Id {
+    let forms = kept::<Image>(object).forms.get();
+    if forms.is_null() { list::make(&[]) } else { forms }
+}
+fn set_forms(object: Id, all: &[Id]) {
+    kept::<Image>(object).forms.set(list::make(all));
+}
+extern "C" fn image_add(object: Id, name: Sel, new: Id) {
+    let mut all = list::items(image_forms(object, name));
+    all.push(new);
+    set_forms(object, &all);
+}
+extern "C" fn image_add_all(object: Id, name: Sel, new: Id) {
+    let mut all = list::items(image_forms(object, name));
+    all.extend(list::items(new));
+    set_forms(object, &all);
+}
+extern "C" fn image_remove(object: Id, name: Sel, old: Id) {
+    let all: Vec<Id> = list::items(image_forms(object, name)).into_iter().filter(|&one| one != old).collect();
+    set_forms(object, &all);
 }
 extern "C" fn image_set_size(object: Id, _: Sel, size: Size) {
     kept::<Image>(object).size.set(size);
 }
 extern "C" fn image_is_valid(object: Id, _: Sel) -> bool {
-    !kept::<Image>(object).picture.get().is_null()
+    let kept = kept::<Image>(object);
+    !kept.picture.get().is_null() || !list::items(kept.forms.get()).is_empty()
 }
 pub extern "C" fn image_draw(object: Id, _: Sel, into: Rect) {
     let picture = kept::<Image>(object).picture.get();
     if !picture.is_null() {
         with_context(|context| graph::of(context).picture(&graph::picture_of(picture), into, false));
+        return;
+    }
+    // The smallest one that has as much to show, or else the largest.
+    let mut forms = list::items(kept::<Image>(object).forms.get());
+    forms.sort_by_key(|&one| send!(one, "pixelsWide"; i64));
+    let best = forms.iter().find(|&&one| send!(one, "pixelsWide"; i64) as f64 >= into.size.width).or(forms.last());
+    if let Some(&best) = best {
+        send!(best, "drawInRect:", into; bool);
     }
 }
 

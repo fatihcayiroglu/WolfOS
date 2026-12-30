@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod path;
+pub mod places;
 pub mod shape;
 pub mod keys;
 pub mod paint;

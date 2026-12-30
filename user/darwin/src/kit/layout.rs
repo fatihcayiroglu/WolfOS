@@ -293,7 +293,7 @@ pub extern "C" fn fitting(object: Id, _: Sel) -> Size {
 /// Whether constraints have a say in it.
 pub fn has_ties(view: Id) -> bool {
     let kept = of(view);
-    kept.tied.get() || !kept.ties.borrow().is_empty() || children_of(view).into_iter().any(has_ties)
+    kept.tied.get() || !kept.ties.borrow().is_empty() || (!kept.apart.get() && children_of(view).into_iter().any(has_ties))
 }
 
 /// Each view has four numbers: left and top from those of the first, downwards,
@@ -382,6 +382,25 @@ impl Plan {
             }
         }
     }
+    fn place(&self) {
+        let whole = |n| libm::round(self.solver.value(n));
+        for &one in &self.order {
+            let (Some(&n), parent) = (self.known.get(&(one as usize)), of(one).parent.get()) else { continue };
+            let Some(&outer) = self.known.get(&(parent as usize)) else { continue };
+            let edge = |n: u32, size: u32| libm::round(self.solver.value(n) + self.solver.value(size));
+            let (left, top) = (whole(n) - whole(outer), whole(n + 1) - whole(outer + 1));
+            let size = Size { width: (edge(n, n + 2) - whole(n)).max(0.), height: (edge(n + 1, n + 3) - whole(n + 1)).max(0.) };
+            let room = view::bounds_of(parent);
+            let y = if flipped(parent) { room.at.y + top } else { room.top() - top - size.height };
+            let to = Rect::new(room.at.x + left, y, size.width, size.height);
+            if to != of(one).frame.get() {
+                send!(one, "setFrame:", to; ());
+            }
+        }
+        for &one in &self.order {
+            send!(one, "layout"; ());
+        }
+    }
     /// What an attribute is: parts of numbers, and a sum with them.
     fn what(&mut self, one: Id, which: i64) -> Option<(Vec<(u32, f64)>, f64)> {
         let n = self.of(one)?;
@@ -416,8 +435,10 @@ impl Plan {
                 }
             }
         }
-        for child in children_of(one) {
-            self.go(child);
+        if !of(one).apart.get() {
+            for child in children_of(one) {
+                self.go(child);
+            }
         }
     }
     fn tie(&mut self, tie: Id) {
@@ -467,21 +488,20 @@ pub fn lay_out(first: Id, least: Size) -> Option<Size> {
     if new != size {
         return Some(new);
     }
-    for &one in &plan.order {
-        let (Some(&n), parent) = (plan.known.get(&(one as usize)), of(one).parent.get()) else { continue };
-        let Some(&outer) = plan.known.get(&(parent as usize)) else { continue };
-        let edge = |n: u32, size: u32| libm::round(plan.solver.value(n) + plan.solver.value(size));
-        let (left, top) = (whole(n) - whole(outer), whole(n + 1) - whole(outer + 1));
-        let size = Size { width: (edge(n, n + 2) - whole(n)).max(0.), height: (edge(n + 1, n + 3) - whole(n + 1)).max(0.) };
-        let room = view::bounds_of(parent);
-        let y = if flipped(parent) { room.at.y + top } else { room.top() - top - size.height };
-        let to = Rect::new(room.at.x + left, y, size.width, size.height);
-        if to != of(one).frame.get() {
-            send!(one, "setFrame:", to; ());
-        }
-    }
-    for &one in &plan.order {
-        send!(one, "layout"; ());
-    }
+    plan.place();
     None
+}
+/// Put what is in a view where it goes, whose size is not to change for it.
+pub fn settle(first: Id) {
+    if !has_ties(first) {
+        return;
+    }
+    let size = of(first).frame.get().size;
+    let mut plan = Plan::new(first);
+    plan.go(first);
+    for (part, size) in [(2, size.width), (3, size.height)] {
+        plan.should.push(([(part, 1.)].to_vec(), -size, Is::Equal, 999));
+    }
+    plan.finish();
+    plan.place();
 }

@@ -325,7 +325,7 @@ extern "C" fn end(object: Id, name: Sel) {
     if !kept.storage.get().is_null() {
         belong(kept, null_mut());
     }
-    objc::plain_dealloc(object, name);
+    view::end(object, name);
 }
 
 /// The storage does what its parent does, and the view then looks at it again.

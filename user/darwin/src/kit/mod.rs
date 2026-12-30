@@ -2,6 +2,7 @@
 //! WolfOS's own looks (ADR-0560).
 
 pub mod app;
+pub mod bitmap;
 pub mod date;
 pub mod control;
 pub mod event;
@@ -10,6 +11,7 @@ pub mod holders;
 pub mod layout;
 pub mod menu;
 pub mod panels;
+pub mod table;
 pub mod text;
 pub mod things;
 pub mod view;
@@ -51,6 +53,7 @@ pub mod look {
     pub const ACCENT: u32 = 0x1f6fd0;
     pub const CHOSEN: u32 = 0xb9d6f8;
     pub const BAR: u32 = 0xe2e7ee;
+    pub const STRIPE: u32 = 0xf4f6f9;
 }
 
 pub extern "C" fn ignored(_: Id, _: Sel, _: usize) {}
@@ -66,7 +69,7 @@ pub extern "C" fn nil(_: Id, _: Sel) -> Id {
 
 pub const CLASSES: &[&[Own]] = &[
     things::CLASSES, event::CLASSES, view::CLASSES, layout::CLASSES, window::CLASSES, menu::CLASSES, app::CLASSES, control::CLASSES, field::CLASSES, text::CLASSES, holders::CLASSES,
-    date::CLASSES, panels::CLASSES,
+    date::CLASSES, panels::CLASSES, table::CLASSES, bitmap::CLASSES,
 ];
 
 /// Names of notes, whose value is their name.
@@ -77,7 +80,8 @@ const NAMED: &[&str] = &[
     "NSApplicationDidResignActiveNotification", "NSApplicationWillTerminateNotification", "NSApplicationDidChangeScreenParametersNotification", "NSViewFrameDidChangeNotification",
     "NSViewBoundsDidChangeNotification", "NSControlTextDidChangeNotification", "NSControlTextDidBeginEditingNotification", "NSControlTextDidEndEditingNotification", "NSTextDidChangeNotification",
     "NSTextDidBeginEditingNotification", "NSTextDidEndEditingNotification", "NSTextViewDidChangeSelectionNotification", "NSComboBoxSelectionDidChangeNotification",
-    "NSComboBoxSelectionIsChangingNotification", "NSComboBoxWillPopUpNotification", "NSComboBoxWillDismissNotification", "NSModalPanelRunLoopMode", "NSPasteboardTypeString",
+    "NSComboBoxSelectionIsChangingNotification", "NSComboBoxWillPopUpNotification", "NSComboBoxWillDismissNotification", "NSModalPanelRunLoopMode", "NSPasteboardTypeString", "NSTableViewSelectionDidChangeNotification",
+    "NSTableViewSelectionIsChangingNotification", "NSTableViewColumnDidMoveNotification", "NSTableViewColumnDidResizeNotification",
 ];
 
 pub fn find_name(name: &str) -> Option<*const ()> {

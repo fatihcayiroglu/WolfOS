@@ -44,6 +44,11 @@ keeps!(Gradient);
 #[derive(Default)]
 struct Picture(RefCell<Rc<Canvas>>);
 keeps!(Picture);
+pub fn new_picture(canvas: Canvas) -> Id {
+    let new = objc::create(objc::class("CGImage"), 0);
+    *kept::<Picture>(new).0.borrow_mut() = Rc::new(canvas);
+    objc::autorelease(new)
+}
 pub fn picture_of(object: Id) -> Rc<Canvas> {
     kept::<Picture>(object).0.borrow().clone()
 }

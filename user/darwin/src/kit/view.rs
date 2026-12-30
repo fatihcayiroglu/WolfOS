@@ -28,6 +28,8 @@ pub struct View {
     pub mask: Cell<usize>,
     /// It goes where constraints say, and not where its frame was set to.
     pub tied: Cell<bool>,
+    /// A row of a table: what is in it is laid out by itself.
+    pub apart: Cell<bool>,
     pub ties: RefCell<Vec<Id>>,
     pub areas: RefCell<Vec<Id>>,
     pub hug: Cell<[f32; 2]>,
@@ -51,6 +53,7 @@ impl Default for View {
             hidden: Cell::new(false),
             mask: Cell::new(0),
             tied: Cell::new(false),
+            apart: Cell::new(false),
             ties: RefCell::default(),
             areas: RefCell::default(),
             hug: Cell::new([250.; 2]),
@@ -111,7 +114,7 @@ pub const CLASSES: &[Own] = &[
         "performKeyEquivalent:" key_equivalent; "setPostsFrameChangedNotifications:" set_says_frame; "setPostsBoundsChangedNotifications:" set_says_bounds;
         "nextKeyView" next_key; "setNextKeyView:" set_next_key; "nextValidKeyView" next_key; "canBecomeKeyView" can_be_key; "scrollRectToVisible:" scroll_to; "scrollPoint:" scroll_point;
         "enclosingScrollView" scroller; "setWantsLayer:" super::ignored; "wantsLayer" super::no; "layer" super::nil; "setWantsBestResolutionOpenGLSurface:" super::ignored;
-        "layout" crate::block::nothing; "setFocusRingType:" super::ignored; "focusRingType" no_ring;
+        "layout" crate::block::nothing; "setFocusRingType:" super::ignored; "registerForDraggedTypes:" super::ignored; "unregisterDraggedTypes" crate::block::nothing; "focusRingType" no_ring;
         "addConstraint:" layout::add; "addConstraints:" layout::add_all; "removeConstraint:" layout::remove; "removeConstraints:" layout::remove_all; "constraints" layout::all;
         "translatesAutoresizingMaskIntoConstraints" layout::is_free; "setTranslatesAutoresizingMaskIntoConstraints:" layout::set_free; "intrinsicContentSize" layout::no_size;
         "invalidateIntrinsicContentSize" layout::changed; "setNeedsLayout:" layout::set_needs; "needsLayout" super::no; "layoutSubtreeIfNeeded" layout::now; "fittingSize" layout::fitting;
@@ -152,7 +155,7 @@ extern "C" fn attempt(object: Id, _: Sel, name: Sel, with: Id) -> bool {
     }
     false
 }
-extern "C" fn command(object: Id, _: Sel, name: Sel) {
+pub extern "C" fn command(object: Id, _: Sel, name: Sel) {
     if objc::responds(object, name) {
         perform(object, name, name, null_mut(), null_mut());
     } else {
@@ -227,7 +230,8 @@ extern "C" fn init(object: Id, _: Sel, frame: Rect) -> Id {
     of(object).frame.set(frame);
     object
 }
-extern "C" fn end(object: Id, name: Sel) {
+/// Every view that has more to do at its end does this last.
+pub extern "C" fn end(object: Id, name: Sel) {
     let kept = of(object);
     super::app::forget_view(object);
     for child in kept.children.take() {
