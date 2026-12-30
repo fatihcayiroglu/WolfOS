@@ -19,6 +19,8 @@ class SoakTest(unittest.TestCase):
         self.assertIn("KiB of the disk are missing after rounds (round, how many): [(4, 6)]",
                       steady([*rounds(9, 9, 9), *rounds(9, disk=64)], [5.0] * 4))
 
+        self.assertIn("[(2, 6), (3, 6)]", steady([(9, 70), *rounds(9, 9, disk=64)], [5.0] * 3))
+
     def test_the_end_may_not_be_much_slower(self):
         self.assertIsNone(steady(rounds(*[9] * 12), [5.0] * 10 + [60.0, 6.0]))
         self.assertIn("40.0 s at the end", steady(rounds(*[9] * 12), [5.0] * 9 + [40.0] * 3))

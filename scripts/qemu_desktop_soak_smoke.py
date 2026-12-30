@@ -31,6 +31,8 @@ BAD = ("WOLFOS_PANIC", "WOLFOS_EXCEPTION_UNEXPECTED", "WOLFOS_APP_BAD_FRAME", "W
 # Programs that end by themselves, and how.
 ENDING = [("hello", 0), ("heap", 0), ("reader docs/readme.txt", 0), ("note again and again", 0), ("cinfo", 0), ("simd", 0),
           ("family", 0), ("calc 5 km in mi", 0), ("ls docs", 0), ("rinfo", 0), ("disktest 64 3", 0), ("today", 0), ("fault", None)]
+# What they leave in data/, and the folders there.
+MADE = {"disktest": ("disktest", "disktest/large", "disktest/small-1", "disktest/small-2", "disktest/small-3"), "note": ("note", "note/note.txt")}
 # Programs with a window, which Alt+F4 closes.
 SHOWING = ["paint", "gallery", "cube", "plot", "calc"]
 
@@ -40,8 +42,10 @@ def steady(free: list[tuple[int, int]], took: list[float]) -> str | None:
     if len(free) < 3:
         return f"only {len(free)} rounds"
     for part, what in enumerate(("frames", "KiB of the disk")):
-        settled = free[1][part]
-        if lost := [(n + 1, settled - now[part]) for n, now in enumerate(free[2:], 2) if now[part] < settled]:
+        # The disk has nothing that is made once: the first round counts.
+        since = 1 - part
+        settled = free[since][part]
+        if lost := [(n + 1, settled - now[part]) for n, now in enumerate(free) if n > since and now[part] < settled]:
             return f"{what} are missing after rounds (round, how many): {lost}"
     usual = sorted(took[:5])[len(took[:5]) // 2]
     last = sorted(took[-3:])[1]
@@ -51,6 +55,7 @@ def steady(free: list[tuple[int, int]], took: list[float]) -> str | None:
 class Work:
     def __init__(self, desktop: Desktop, order: random.Random):
         self.desktop, self.order, self.programs = desktop, order, 0
+        self.made: set[str] = set()
 
     def keys(self, *held: str) -> None:
         self.desktop.qmp.execute("send-key", keys=[{"type": "qcode", "data": key} for key in held])
@@ -71,6 +76,7 @@ class Work:
     def ending(self) -> None:
         line, status = self.order.choice(ENDING)
         self.end(line.split()[0], self.desktop.start(line, allow=False), status)
+        self.made.update(MADE.get(line.split()[0], ()))
 
     def showing(self) -> None:
         name = self.order.choice(SHOWING)
@@ -111,8 +117,10 @@ class Work:
         self.order.shuffle(parts)
         for part in parts:
             part()
-        for folder in ("data/disktest", "data/note", "data/today"):
-            self.command(f"rm {folder}")
+        # `rm` takes no folder with something in it: the files first.
+        for path in sorted(self.made, reverse=True):
+            self.command(f"rm data/{path}")
+        self.made.clear()
         begun = self.desktop.enter("mem", "WOLFOS_DESKTOP_MEMORY free_frames=")
         self.desktop.wait("\r\n", self.desktop.output.index(b"free_frames=", begun))
         frames, disk = MEMORY.findall(self.desktop.output[begun:].decode(errors="replace").replace("\r", ""))[0]
