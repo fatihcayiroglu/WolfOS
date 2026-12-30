@@ -259,6 +259,26 @@ fn discover_inner(
                     summary.device_scopes, summary.host_address_width,
                     u8::from(summary.interrupt_remapping_supported)
                 ));
+                // Where the firmware keeps memory for devices' own DMA, and
+                // for which devices: what a report from a real machine needs
+                // to say whether a device can be given to a unit (ADR-0603).
+                if let Ok(regions) = crate::acpi_tables::dmar_reserved(&table) {
+                    for (index, region) in regions.enumerate().take(MAX_RESERVED_REPORTS) {
+                        let mut devices = region.scopes().flatten();
+                        let first = devices.next();
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_ACPI_DMAR_RESERVED index={index} segment={} base={:#x} end={:#x} scopes={} first={:02x}:{:02x}.{} path_length={}\n",
+                            region.segment,
+                            region.base,
+                            region.end,
+                            usize::from(first.is_some()) + devices.count(),
+                            first.map_or(0, |scope| scope.start_bus),
+                            first.map_or(0, |scope| scope.path[0].device),
+                            first.map_or(0, |scope| scope.path[0].function),
+                            first.map_or(0, |scope| scope.path_length),
+                        ));
+                    }
+                }
                 let units = match dmar_units(&table) {
                     Ok(units) => units,
                     Err(error) => {
@@ -1299,6 +1319,9 @@ fn probe_host_bridge_ecam(hhdm: u64, memmap: &[&Entry], summary: &McfgSummary) -
 }
 
 #[cfg(not(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")))]
+/// The firmware's reserved DMA regions told of in the log, at most.
+const MAX_RESERVED_REPORTS: usize = 16;
+
 pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
     discover_inner(info, hhdm, memmap)
 }

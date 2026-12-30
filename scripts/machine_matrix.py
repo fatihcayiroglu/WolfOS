@@ -22,6 +22,7 @@ import os
 import re
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,24 @@ class Machine:
     maker: str = "QEMU"
     pointer: str = "ps2"
     attached: set[str] = field(default_factory=set)
+    # Firmware tables added to QEMU's, by signature: their bodies.
+    tables: dict[str, bytes] = field(default_factory=dict)
+    iommu_detail: str | None = None
+
+
+def laptop_dmar() -> bytes:
+    """The body of a DMAR shaped like an Intel laptop's (ADR-0603): one unit
+    for the graphics device, one for everything else, and memory the
+    firmware reserves for the USB controller and for graphics. No unit is
+    behind it: WolfOS must refuse it before touching anything."""
+    def endpoint(device: int, function: int) -> bytes:
+        return bytes([1, 8, 0, 0, 0, 0, device, function])
+    graphics_unit = struct.pack("<HHBBHQ", 0, 24, 0, 0, 0, 0xfed90000) + endpoint(2, 0)
+    other_unit = struct.pack("<HHBBHQ", 0, 16, 1, 0, 0, 0xfed91000)
+    usb_memory = struct.pack("<HHHHQQ", 1, 32, 0, 0, 0x3c000000, 0x3c01ffff) + endpoint(0x14, 0)
+    graphics_memory = struct.pack("<HHHHQQ", 1, 32, 0, 0, 0x3d800000, 0x3fffffff) + endpoint(2, 0)
+    # Host address width 39 (38 + 1), interrupt remapping, then the structures.
+    return bytes([38, 1]) + bytes(10) + graphics_unit + other_unit + usb_memory + graphics_memory
 
 
 MACHINES = [
@@ -94,6 +113,11 @@ MACHINES = [
          "-device", "usb-mouse"],
         True, "usb", "usable", pointer="usb", attached={"xhci"},
     ),
+    Machine(
+        "pc-laptop-dmar-uefi", "An Intel laptop's DMAR: two VT-d units, memory reserved for USB and graphics",
+        ["-M", "q35", "-vga", "std", "-smp", "4"],
+        True, "ps2", "not_supported", tables={"DMAR": laptop_dmar()}, iommu_detail="several_vtd_units",
+    ),
 ]
 
 
@@ -130,6 +154,10 @@ def run(iso: Path, machine: Machine, work: Path) -> dict:
         shutil.copyfile(OVMF_VARS, variables)
         firmware = ["-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
                     "-drive", f"if=pflash,format=raw,file={variables}"]
+    for signature, body in machine.tables.items():
+        data = work / f"{signature}.bin"
+        data.write_bytes(body)
+        firmware += ["-acpitable", f"sig={signature},rev=1,oem_id=WOLFTS,data={data}"]
     host, guest = connected_loopback()
     command = ["qemu-system-x86_64", "-m", "1024M", *machine.args, *firmware,
                "-cdrom", str(iso), "-boot", "d", "-display", "none", "-serial", "stdio",
@@ -180,9 +208,17 @@ def run(iso: Path, machine: Machine, work: Path) -> dict:
                attached=sorted(set(re.findall(r"(?m)^WOLFOS_DEVICE_ATTACHED name=(\w+) ", "\n".join(lines)))))
     wanted = {"firmware": "uefi" if machine.uefi else "bios", "keyboard": machine.keyboard,
               "pointer": machine.pointer, "iommu": machine.iommu, "maker": machine.maker}
+    if machine.iommu_detail:
+        wanted["iommu_detail"] = machine.iommu_detail
     wrong = {key: (row[key], value) for key, value in wanted.items() if row[key] != value}
     if wrong:
         raise ValueError(f"{machine.name}: {wrong}")
+    if machine.iommu != "usable" and (row["attached"] or "WOLFOS_DEVICES_NOT_USED reason=" not in "\n".join(lines)):
+        raise ValueError(f"{machine.name}: a controller was used without a usable unit")
+    if "DMAR" in machine.tables:
+        reserved = [line for line in lines if line.startswith("WOLFOS_ACPI_DMAR_RESERVED ")]
+        if [line.split(" first=")[1].split()[0] for line in reserved] != ["00:14.0", "00:02.0"]:
+            raise ValueError(f"{machine.name}: the reserved regions were not told of: {reserved}")
     if not machine.attached <= set(row["attached"]):
         raise ValueError(f"{machine.name}: attached {row['attached']}, wanted {sorted(machine.attached)}")
     if machine.keyboard == "none":
