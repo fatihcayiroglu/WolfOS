@@ -45,9 +45,9 @@ def used(desktop, pid: int) -> tuple[int, ...]:
     return tuple(map(int, USE.match(bytes(desktop.output), begins).groups()))
 
 
-def rest(desktop, person: Person, words: str) -> tuple[int, float, int, int]:
+def rest(desktop, person: Person, words: str) -> tuple[int, float, int, int, int]:
     """Open one and leave it alone: ticks to open, ticks of a hundred and calls a second
-    while it waits, and frames."""
+    while it waits, frames, and how many more those became meanwhile."""
     at = len(desktop.output)
     desktop.deadline = time.monotonic() + 120
     desktop.enter(f"run {words} &", "WOLFOS_APP_SPAWN name=")
@@ -71,15 +71,15 @@ def rest(desktop, person: Person, words: str) -> tuple[int, float, int, int]:
     time.sleep(1)
     person.press("alt", "f4")
     finish(desktop, at, words.split()[0], shell, 0)
-    return opened, 100 * (then[1] - now[1]) / span, TICKS * (then[2] - now[2]) // span, then[3]
+    return opened, 100 * (then[1] - now[1]) / span, TICKS * (then[2] - now[2]) // span, then[3], then[3] - now[3]
 
 
-def judge(words: str, cost: tuple[int, float, int, int]) -> str | None:
+def judge(words: str, cost: tuple[int, float, int, int, int]) -> str | None:
     """Why that is too much."""
     _, open_most, idle_most, calls_most, memory_most = PROGRAMS[words]
-    opened, idle, calls, frames = cost
+    opened, idle, calls, frames, more = cost
     for what, is_, most in (("ticks to open", opened, open_most), ("% while it waits", idle, idle_most),
-                            ("calls a second while it waits", calls, calls_most), ("MiB", frames / 256, memory_most)):
+                            ("calls a second while it waits", calls, calls_most), ("MiB", frames / 256, memory_most), ("more frames after a while", more, 0)):
         if is_ > most:
             return f"{words}: {is_:.1f} {what}, at most {most}"
     return None
@@ -111,7 +111,7 @@ def run(iso: Path, folders: dict[str, list[Path]]) -> None:
             wrong = []
             for words in PROGRAMS:
                 cost = rest(desktop, person, words)
-                print(f"{words}: opened with {cost[0]} ticks, waits with {cost[1]:.1f}% and {cost[2]} calls a second, {cost[3] / 256:.1f} MiB", flush=True)
+                print(f"{words}: opened with {cost[0]} ticks, waits with {cost[1]:.1f}% and {cost[2]} calls a second, {cost[3] / 256:.1f} MiB and {cost[4]} frames", flush=True)
                 if problem := judge(words, cost):
                     wrong.append(problem)
             desktop.deadline = time.monotonic() + 30

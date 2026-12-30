@@ -64,6 +64,13 @@ def calculate(desktop, start: str, name: str) -> None:
         # Above the line, where the caret blinks.
         results = (0, 24, 640, 430)
         still("the empty window", lambda: window.part(results), lambda _: True)
+        # It draws much for its first letter. A slow machine takes longer for that than a
+        # key is held before it repeats, and Qt then repeats it, though it is up again.
+        with window.changes("the first letter", (0, 430, 640, 480)):
+            window.press("1")
+        still("the first letter at rest", lambda: window.part(results), lambda _: True)
+        window.press("ctrl", "a")
+        window.press("backspace")
         with window.changes("the result", results):
             for letter in SUM:
                 window.press(*(["shift", "equal"] if letter == "+" else ["dot"] if letter == "." else [letter]))
