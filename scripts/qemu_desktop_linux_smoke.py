@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Linux programs run on the desktop (WolfLinux, ADR-0541 to
-ADR-0543).
+ADR-0543, ADR-0558).
 
 `check` asks for what Linux programs rely on: once with the C library in it, and
 once with the GNU C library beside it, which its own loader finds and places.
@@ -12,7 +12,7 @@ reformats a file, all as they were published. A program that breaks its memory
 ends alone, and another WolfOS program that is called linux may not do what
 linux may. Keys are
 typed for `typed`, which asks for what Linux' terminal does with them, and at a
-shell, whose programs Ctrl-C ends. On one processor and on two.
+shell, whose programs Ctrl-C ends. Two programs have windows (linux_windows.py). On one processor and on two.
 """
 from __future__ import annotations
 
@@ -25,13 +25,14 @@ import sys
 import tempfile
 import time
 
-from linux_programs import LOADER, OWN, POEM, PUBLISHED
+from linux_programs import LOADER, OWN, PACKAGED, POEM, PUBLISHED
+import linux_windows
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 import terminal_keys
 from wolffs_image import Volume
 
 SOURCE = Path(__file__).resolve().parent.parent / "tests/linux"
-PROGRAMS = ["check", "dcheck", "family", "dfamily", "net", "dnet", "typed", "into", "crash", *OWN, *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "dcheck", "family", "dfamily", "net", "dnet", "typed", "into", "crash", "window", *OWN, *(name for name, *_ in [*PUBLISHED, *PACKAGED] if "/" not in name)]
 BUILT = b"Built inside WolfOS by GNU as and ld\n"
 RECORD = {"name": "kurt", "count": [1, 2.5, None], "own": {"yes": True}}
 # What is run and how it ends.
@@ -50,6 +51,8 @@ RUNS = [
     ("linux sh build.sh", 0),
     ("linux typed", terminal_keys.END),
     ("linux sh", terminal_keys.SHELL_END),
+    ("linux window", linux_windows.END),
+    ("linux simple-shm", 0),
     ("linux crash", 139),
     ("linux check", 42),
     # As from WolfFiles: its first bytes say what runs it.
@@ -57,7 +60,8 @@ RUNS = [
     ("linux nobody", 1),
     ("apps/linux.elf", 22),
 ]
-TYPED = {"linux typed": terminal_keys.type_in, "mac typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell}
+TYPED = {"linux typed": terminal_keys.type_in, "mac typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell,
+         "linux window": linux_windows.use_window, "linux simple-shm": linux_windows.use_published}
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=(?:linux|mac) pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
 CHILD = re.compile(r"^WOLFOS_APP_CHILD pid=(\d+) parent=\d+$", re.M)
 SPAWN = re.compile(r"^WOLFOS_APP_SPAWN name=\S+ pid=(\d+) ", re.M)
