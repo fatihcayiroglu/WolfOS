@@ -35,7 +35,8 @@ use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::{Ease, POINTERS};
 use wolfos_model::file_seal::Kind;
 use wolfos_model::questions::{self, Question};
-use wolfos_model::vault::Purpose;
+use wolfos_model::tpm_seal::{SEALED, Sealed};
+use wolfos_model::vault::{Part, Purpose, Record};
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
 use wolfos_model::screen_keys;
@@ -577,6 +578,22 @@ fn people_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut d
     });
 }
 
+/// Whether the TPM also asks how the machine started (ADR-0539).
+pub fn asks_for_this_start(vault: &Record, volume: &mut dyn Volume) -> bool {
+    let mut kept = [0; SEALED];
+    let len = if vault.chip { volume.read(vault.file(*b"tpm").as_str(), &mut kept).unwrap_or(0) } else { 0 };
+    Sealed::read(&kept[..len]).is_some_and(|sealed| sealed.bound())
+}
+
+/// What WolfSettings asks of the passphrase, as `vault` with these words does
+/// it.
+#[inline(never)]
+pub fn vault_reply(wanted: &[u8], facts: Facts, volume: &mut dyn Volume) -> Reply {
+    let mut reply = Reply::new();
+    vault_command(wanted, facts, &mut reply, volume);
+    reply
+}
+
 /// `vault`: whether there is a passphrase, and what it guards (ADR-0524).
 #[inline(never)]
 fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dyn Volume) {
@@ -585,10 +602,19 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dy
     let there = setup.vault.is_some();
     match wanted {
         b"" => {}
-        b"set tpm" if !facts.tpm => return reply.put(b"this machine has no TPM WolfOS can use\r\n"),
-        b"set" | b"set tpm" => {
-            let chip = wanted == b"set tpm";
-            reply.action = Action::Ask(if there { Purpose::Replace(chip) } else { Purpose::Set(chip) });
+        b"set tpm" | b"set start" if !facts.tpm => return reply.put(b"this machine has no TPM WolfOS can use\r\n"),
+        b"set start" if let Err(why) = volume.start_is_measured() => {
+            reply.put(b"vault set start: ");
+            reply.put(why);
+            return reply.put(b"\r\n");
+        }
+        b"set" | b"set tpm" | b"set start" => {
+            let part = match wanted {
+                b"set" => Part::Nowhere,
+                b"set tpm" => Part::Tpm,
+                _ => Part::TpmForThisStart,
+            };
+            reply.action = Action::Ask(if there { Purpose::Replace(part) } else { Purpose::Set(part) });
             return;
         }
         b"remove" if there && volume.sealing() != Kind::Open => {
@@ -608,7 +634,7 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dy
         }
         b"files" | b"files on" | b"files off" if there => return files_command(wanted, vault_spare(facts), reply, volume),
         b"remove" | b"recovery" | b"files" | b"files on" | b"files off" => {}
-        _ => return reply.put(b"vault set [tpm] | recovery | remove, vault lock auto | manual,\r\nvault files [on | off]\r\n"),
+        _ => return reply.put(b"vault set [tpm | start] | recovery | remove, vault lock auto | manual,\r\nvault files [on | off]\r\n"),
     }
     let Some(vault) = &setup.vault else {
         return reply.put(b"no passphrase: the desktop does not lock and nothing is kept secret\r\nfrom who has the disk. `vault set` chooses one\r\n");
@@ -616,6 +642,11 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dy
     reply.line(format_args!("passphrase: set; trying one takes {} MiB, {} times over", vault.cost.blocks / 1024, vault.cost.passes));
     if vault.chip {
         reply.put(b"a part of its key is in this machine's TPM: without that, or once it is\r\ncleared, only a recovery key opens, and the TPM stops who tries many passphrases\r\n");
+        reply.put(if asks_for_this_start(vault, volume) {
+            b"it opens only when the machine started as it did then: after new firmware or\r\n`disk trust` open with the recovery key and give `vault set start` again\r\n"
+        } else {
+            b"`vault set start` also asks that the machine starts as it did now\r\n"
+        });
     } else if facts.tpm {
         reply.put(b"`vault set tpm` keeps a part of its key in this machine's TPM\r\n");
     }
@@ -1557,6 +1588,11 @@ pub trait Volume {
     }
     /// Give `each` the names in the trash, and where they were if that is known.
     fn trashed(&mut self, _each: &mut dyn FnMut(&str, Option<&str>)) {}
+    /// Whether what the TPM knows of this start stands for all that ran
+    /// before this kernel, or why not (ADR-0539).
+    fn start_is_measured(&mut self) -> Result<(), &'static [u8]> {
+        Err(b"no_disk")
+    }
     /// Begin to delete for good what is in the trash.
     fn empty_trash(&mut self) -> Result<(), &'static [u8]> {
         Err(b"no_trash")
@@ -4047,16 +4083,30 @@ mod tests {
         };
         assert_eq!(run("lock", Setup::PLAIN).0, Action::None);
         assert_eq!(run("lock", set).0, Action::Lock);
-        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set(false)));
+        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set(Part::Nowhere)));
         assert_eq!(run("vault set tpm", Setup::PLAIN).0, Action::None);
-        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace(false)));
+        assert!(run("vault set start", Setup::PLAIN).1.contains("no TPM WolfOS can use"));
+        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace(Part::Nowhere)));
+        // How the machine started must be known for that one.
+        for (measured, setup, action, told) in [
+            (false, Setup::PLAIN, Action::None, "vault set start: it started through a BIOS"),
+            (true, Setup::PLAIN, Action::Ask(Purpose::Set(Part::TpmForThisStart)), ""),
+            (true, set, Action::Ask(Purpose::Replace(Part::TpmForThisStart)), ""),
+        ] {
+            let (mut reply, mut mem) = (Reply::new(), Mem::seeded());
+            if !measured {
+                mem.write("not-measured", b"").unwrap();
+            }
+            vault_command(b"set start", Facts { setup, tpm: true, ..facts() }, &mut reply, &mut mem);
+            assert!(reply.action == action && text(&reply).contains(told));
+        }
         assert_eq!(run("vault remove", set).0, Action::Ask(Purpose::Remove));
         assert_eq!(run("vault remove", Setup::PLAIN).0, Action::None);
         assert_eq!((run("vault recovery", set).0, run("vault recovery", Setup::PLAIN).0), (Action::Ask(Purpose::Spare), Action::None));
         assert_eq!(run("vault lock manual", set).0, Action::Setup(Setup { patient: true, ..set }));
         assert_eq!(run("vault lock auto", Setup { patient: true, ..set }).0, Action::Setup(set));
         // One typed behind the command is not taken: it would stay on the screen.
-        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm] | recovery | remove"));
+        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm | start] | recovery | remove"));
         assert!(run("vault", Setup::PLAIN).1.contains("no passphrase"));
         assert!(run("vault", set).1.contains("19 MiB, 3 times over"));
         assert_eq!(run("hibernate", set).0, Action::Hibernate);
@@ -4637,6 +4687,9 @@ mod tests {
     }
 
     impl Volume for Mem {
+        fn start_is_measured(&mut self) -> Result<(), &'static [u8]> {
+            if self.kind("not-measured").is_some() { Err(b"it started through a BIOS") } else { Ok(()) }
+        }
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
             if !path.is_empty() && self.get(path) != Some(&None) {
                 return Err(b"not_found");

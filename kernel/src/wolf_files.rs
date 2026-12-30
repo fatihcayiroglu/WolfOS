@@ -884,8 +884,41 @@ impl<'a> Files<'a> {
     /// Whether WolfOS was started from this disk, which has the identifier
     /// `started`, by a WolfStart that does not ask who signed a kernel.
     #[cfg(any(test, protected_desktop))]
-    #[inline(never)]
     pub fn starts_unsigned_from(&mut self, started: Option<[u8; 16]>) -> Result<(), &'static str> {
+        match self.started_from(started)? {
+            (_, false) => Ok(()),
+            (_, true) => Err("only_signed_kernels_start_here"),
+        }
+    }
+
+    /// Whether what a TPM knows of this start stands for all that ran before
+    /// this kernel (ADR-0539), or why not.
+    #[cfg(any(test, target_os = "none"))]
+    fn measured_from(&mut self, started: Option<[u8; 16]>, uefi: bool) -> Result<(), &'static str> {
+        match self.started_from(started)? {
+            _ if !uefi => Err("this machine started through a BIOS, which does not measure enough"),
+            (state, _) if !state.sealed() => Err("the disk was installed before this was possible"),
+            (_, false) => Err("this disk starts kernels that nobody signed"),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn start_is_measured(&mut self) -> Result<(), &'static str> {
+        self.measured_from(crate::start_medium::disk(), crate::start_medium::by_uefi())
+    }
+
+    /// A host has no firmware to ask.
+    #[cfg(all(test, not(target_os = "none")))]
+    pub fn start_is_measured(&mut self) -> Result<(), &'static str> {
+        self.measured_from(None, false)
+    }
+
+    /// The disk this kernel was `started` from, if that is the one in use,
+    /// and whether its WolfStart asks who signed a kernel.
+    #[cfg(any(test, target_os = "none"))]
+    #[inline(never)]
+    fn started_from(&mut self, started: Option<[u8; 16]>) -> Result<(system_disk::State, bool), &'static str> {
         const NOT: &str = "wolfos_did_not_start_from_this_disk";
         let Store::System(disk, _) = &mut self.disk else { return Err(NOT) };
         let slot = self.medium.as_ref().and_then(|medium| medium.slot).ok_or(NOT)?;
@@ -896,11 +929,7 @@ impl<'a> Files<'a> {
         if started.is_none_or(|id| block[56..72] != id) || state.active != slot {
             return Err(NOT);
         }
-        match system_disk::asks_who_signed(&mut Whole(*disk), &state) {
-            Ok(false) => Ok(()),
-            Ok(true) => Err("only_signed_kernels_start_here"),
-            Err(_) => Err("disk_not_read"),
-        }
+        system_disk::asks_who_signed(&mut Whole(*disk), &state).map(|asks| (state, asks)).map_err(|_| "disk_not_read")
     }
 
     /// The volume's disk and the blocks of it that neither its files nor the
@@ -4706,10 +4735,12 @@ mod tests {
             start[528] = keys;
             start.leak()
         };
+        // A bootloader that takes the digest of its configuration.
+        let uefi: &'static [u8] = [&b"MZ++CONFIG_B2SUM_SIGNATURE++"[..], &[b'0'; 128]].concat().leak();
         // Keys of this test: 0 takes any kernel, others none but "signed" ones.
         let accepts: Accepts = |keys, _, _, signature| keys[16] == 0 || signature[20] == keys[16];
         let files_of = |kernel: &'static [u8]| system_disk::Files {
-            kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ", fonts: b"fonts", start: start(0), signature: b"",
+            kernel, bios_sys: b"sys", bios_stages: stages, uefi, fonts: b"fonts", start: start(0), signature: b"",
         };
         let medium = |kernel: &'static [u8], slot| Medium {
             files: Some(files_of(kernel)),
@@ -4751,6 +4782,8 @@ mod tests {
         const NOT: Result<(), &str> = Err("wolfos_did_not_start_from_this_disk");
         assert_eq!(files.starts_unsigned_from(Some(id)), Ok(()));
         assert_eq!((files.starts_unsigned_from(None), files.starts_unsigned_from(Some([1; 16])), started().starts_unsigned_from(Some(id))), (NOT, NOT, NOT));
+        // Nor does a measurement of this start mean much: any kernel starts.
+        assert_eq!(files.measured_from(Some(id), true), Err("this disk starts kernels that nobody signed"));
         // From a newer medium.
         let mut files = started();
         files.set_medium(medium(b"\x7fELF two", None));
@@ -4795,6 +4828,10 @@ mod tests {
         // hibernated machine, which nobody signs.
         assert_eq!(with(medium(b"", Some(Slot::A))).starts_unsigned_from(Some(id)), Err("only_signed_kernels_start_here"));
         assert_eq!(with(medium(b"", Some(Slot::B))).starts_unsigned_from(Some(id)), NOT);
+        // And what was measured on the way here tells who started it.
+        let measured = |slot, started, uefi| with(medium(b"", Some(slot))).measured_from(started, uefi);
+        assert_eq!((measured(Slot::A, Some(id), true), measured(Slot::A, None, true), measured(Slot::B, Some(id), true)), (Ok(()), NOT, NOT));
+        assert!(measured(Slot::A, Some(id), false).unwrap_err().contains("BIOS"));
         assert_eq!(with(medium(b"\x7fELF four", None)).update_system(), Err(SystemError::NotSigned));
         assert_eq!(with(keyed(b"\x7fELF four", 8, 1)).update_system(), Err(SystemError::NotSigned));
         assert_eq!(with(keyed(b"\x7fELF four", 7, 1)).update_system().unwrap().active, Slot::B);

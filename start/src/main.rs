@@ -98,7 +98,7 @@ fn start() -> Result<core::convert::Infallible, Stop> {
     let keys = Keys::parse(&sector).ok_or("ITS KEYS ARE DAMAGED")?;
     let file = REQUESTS.module("SLOTS.BIN").ok_or("BOOT/SLOTS.BIN IS MISSING")?;
     let records = file.data();
-    let loaded = |kernel, fonts| Some(Loaded { kernel: REQUESTS.module(kernel)?, fonts: REQUESTS.module(fonts) });
+    let loaded = |kernel, fonts| Some(Loaded { kernel: REQUESTS.module(kernel)?, fonts: REQUESTS.module(fonts).filter(|file| !file.data().starts_with(system_disk::NOTHING)) });
     let check = Check {
         keys: &keys,
         records,

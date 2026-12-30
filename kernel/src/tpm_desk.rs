@@ -57,9 +57,11 @@ pub fn there() -> bool {
 }
 
 /// Begin: have `secret` sealed for `password`.
-pub fn seal(password: &[u8; SECRET], secret: &[u8; SECRET]) {
+/// With `start`, for a machine that started as it did now.
+pub fn seal(password: &[u8; SECRET], secret: &[u8; SECRET], start: bool) {
     // SAFETY: as above.
-    unsafe { (*(&raw mut CHIP)).talk.seal(password, secret) };
+    let talk = unsafe { &mut (*(&raw mut CHIP)).talk };
+    if start { talk.bind(password, secret) } else { talk.seal(password, secret) }
 }
 
 /// Begin: ask for what is in `sealed`.
@@ -105,6 +107,8 @@ pub fn step() -> Option<Result<Outcome, &'static str>> {
         Refused::Password => WRONG,
         Refused::Guard => "the TPM takes no more tries for some minutes",
         Refused::Stranger => "this TPM does not know the passphrase's key: it was cleared, or it is another",
+        Refused::Changed => "the machine did not start as it did when this passphrase was set",
+        Refused::Unmeasured => "the firmware does not tell the TPM what it starts",
         Refused::Owned => "the TPM has an owner with a password",
         Refused::Broken(command, code) => {
             serial::write_fmt(format_args!("WOLFOS_TPM_ERROR command={command:#x} code={code:#x}\n"));

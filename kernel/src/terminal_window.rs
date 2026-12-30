@@ -756,7 +756,8 @@ pub mod desk {
     use super::question_text;
     use super::wolf_editor::{self, Editor, Reach};
     use super::wolf_files::{self, Files, Pick};
-    use super::wolf_settings::{self, Change, NetNow, Settings};
+    use super::wolf_settings::{self, Change, Guard, NetNow, Settings};
+    use wolfos_model::file_seal::Kind as Seals;
     use wolfos_model::net_policy::{self, Name, Policy};
     use wolfos_model::overview::{self, Grid};
     use wolfos_model::power_sensors::Flow;
@@ -1937,7 +1938,7 @@ pub mod desk {
             Ok((read.files, read.bytes, read.bad))
         }
         #[cfg(any(test, wolfos_desktop))]
-        fn sealing(&mut self) -> wolfos_model::file_seal::Kind {
+        fn sealing(&mut self) -> Seals {
             self.0.seal_kind()
         }
         #[cfg(any(test, wolfos_desktop))]
@@ -1990,6 +1991,9 @@ pub mod desk {
         fn rollback_system(&mut self) -> Result<Installed, &'static [u8]> {
             self.owner_only()?;
             self.0.rollback_system().map(installed).map_err(wolf_files::system_error_name)
+        }
+        fn start_is_measured(&mut self) -> Result<(), &'static [u8]> {
+            self.0.start_is_measured().map_err(str::as_bytes)
         }
         fn trust_medium(&mut self) -> Result<Installed, &'static [u8]> {
             self.owner_only()?;
@@ -4126,6 +4130,39 @@ pub mod desk {
             Ok(Outcome { repaint: self.compose(screen)?, ran, action })
         }
 
+        /// What a row about the passphrase does: as `vault` in WolfTerminal,
+        /// with what that says as a notice.
+        #[inline(never)]
+        fn guard(&mut self, guard: Guard) -> Result<(), DeskError> {
+            let there = self.setup.vault;
+            let chip = there.is_some_and(|vault| vault.chip);
+            let words: &[u8] = match guard {
+                Guard::Passphrase if there.is_some_and(|vault| super::desktop_shell::asks_for_this_start(&vault, &mut ShellVolume(&mut *self.files, &mut self.spare))) => b"set start",
+                Guard::Passphrase if chip => b"set tpm",
+                Guard::Passphrase => b"set",
+                _ if there.is_none() => return self.notify(b"First choose a passphrase"),
+                Guard::Recovery => b"recovery",
+                Guard::Chip if chip => b"set",
+                Guard::Chip => b"set tpm",
+                Guard::Files => match super::desktop_shell::Volume::sealing(&mut ShellVolume(&mut *self.files, &mut self.spare)) {
+                    Seals::Open | Seals::Turning { opening: true, .. } => b"files on",
+                    _ => b"files off",
+                },
+                Guard::Locks if self.setup.patient => b"lock auto",
+                Guard::Locks => b"lock manual",
+            };
+            let facts = self.complete(self.facts);
+            let reply = super::desktop_shell::vault_reply(words, facts, &mut ShellVolume(&mut *self.files, &mut self.spare));
+            match reply.action {
+                Action::Ask(purpose) => return self.ask(purpose, there),
+                Action::Setup(setup) => return self.change_setup(setup),
+                #[cfg(any(test, wolfos_desktop))]
+                Action::Seal(on) => self.helper.seal = Some(on),
+                _ => {}
+            }
+            self.notify(reply.as_bytes())
+        }
+
         /// Do what WolfSettings asked for.
         #[inline(never)]
         fn settings_change(&mut self, change: Change) -> Result<(), DeskError> {
@@ -4195,6 +4232,7 @@ pub mod desk {
                 }
                 Change::Power(step) => self.change_setup(Setup { power: self.setup.power.step(step), ..self.setup })?,
                 Change::Bright(step) => self.brighten(step)?,
+                Change::Vault(guard) => self.guard(guard)?,
                 Change::Lid(step) => self.change_setup(Setup { lid: self.setup.lid.step(step), ..self.setup })?,
                 Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
                 Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
@@ -4464,6 +4502,9 @@ pub mod desk {
             {
                 self.checking |= self.files.copy_went();
                 self.checking |= self.files.step_seal() == wolf_files::Step::Went;
+                if core::mem::discriminant(&self.files.seal_kind()) != core::mem::discriminant(&self.settings.files) {
+                    self.show_settings()?;
+                }
             }
             let leaves = self.left()?;
             if !progress && event.is_none() && !entered && leaves.is_none() {
@@ -4669,7 +4710,7 @@ pub mod desk {
             } else if !self.files.people.several() {
                 self.left_alone()?;
             } else if self.setup.vault.is_none() {
-                self.ask(Purpose::Set(false), None)?;
+                self.ask(Purpose::Set(vault::Part::Nowhere), None)?;
             } else {
                 self.lock()?;
             }
@@ -4886,7 +4927,7 @@ pub mod desk {
             match event {
                 vault::Event::Left if self.comes_back() => self.helper.back = Some(false),
                 // From the beginning: nobody comes in without one.
-                vault::Event::Left if door => return self.ask(Purpose::Set(false), None),
+                vault::Event::Left if door => return self.ask(Purpose::Set(vault::Part::Nowhere), None),
                 vault::Event::Left => self.unlock()?,
                 vault::Event::Changed => self.desktop.damage_all(),
                 vault::Event::None => {}
@@ -8869,6 +8910,8 @@ pub mod desk {
             self.settings.net = self.network_now();
             self.settings.device = self.facts.device.decision;
             self.settings.panel = self.facts.panel.map(|now| now.level);
+            self.settings.files = super::desktop_shell::Volume::sealing(&mut ShellVolume(&mut *self.files, &mut self.spare));
+            self.settings.tpm = self.facts.tpm;
             let window = &mut *self.settings_window;
             self.settings.sound = self.speaker.borrow().heard;
             self.settings.text(names, self.speed, self.audio, self.setup, screens, &mut |bytes| window.term.feed(bytes));
@@ -13355,7 +13398,7 @@ pub mod desk {
             };
             say(&mut desk, b"vault set", &mut b.screen);
             press(&mut desk, ENTER_KEY, &mut b.screen);
-            assert!(desk.asks_for() == Some(Purpose::Set(false)) && !desk.locked());
+            assert!(desk.asks_for() == Some(Purpose::Set(vault::Part::Nowhere)) && !desk.locked());
             press(&mut desk, ESCAPE, &mut b.screen);
             assert!(desk.asks_for().is_none() && stored(&mut desk).is_none());
             say(&mut desk, b"vault set", &mut b.screen);
@@ -13470,11 +13513,11 @@ pub mod desk {
             desk.files.add_person("ada").unwrap();
             assert_eq!(desk.files.come(1), Ok(1));
             desk.start(facts(), &mut b.screen).unwrap();
-            assert!(desk.asks_for() == Some(Purpose::Set(false)) && desk.at_door() && desk.setup.vault.is_none());
+            assert!(desk.asks_for() == Some(Purpose::Set(vault::Part::Nowhere)) && desk.at_door() && desk.setup.vault.is_none());
             // There is no way in without one.
             say(&mut desk, b"a long one", &mut b.screen);
             press(&mut desk, ESCAPE, &mut b.screen);
-            assert!(desk.asks_for() == Some(Purpose::Set(false)) && desk.next().is_none());
+            assert!(desk.asks_for() == Some(Purpose::Set(vault::Part::Nowhere)) && desk.next().is_none());
             press(&mut desk, ESCAPE, &mut b.screen);
             assert_eq!(desk.next(), Some(0));
             desk.helper.next = None;
@@ -13510,6 +13553,52 @@ pub mod desk {
             fn name(&self, _parent: u16, name: &mut [u8; 32], _seal: bool) {
                 name.iter_mut().for_each(|byte| *byte ^= 0xa5);
             }
+        }
+
+        #[test]
+        fn the_settings_show_and_change_what_the_passphrase_guards() {
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            let shown = |desk: &mut Desk<'_>| {
+                desk.show_settings().unwrap();
+                let mut all = Vec::new();
+                desk.settings.all((b"US", b"US"), 1, desk.audio, Setup { words: Language::English, ..desk.setup }, desk.infos(), &mut |part: &[u8]| all.extend_from_slice(part));
+                let all = String::from_utf8(all).unwrap();
+                all.lines().skip(47).map(|line| line.trim_end().rsplit("  ").next().unwrap().trim().to_string()).collect::<Vec<_>>()
+            };
+            assert_eq!(shown(&mut desk), ["None", "None", "No TPM", "Not sealed", "Off"]);
+            for guard in [Guard::Recovery, Guard::Chip, Guard::Files, Guard::Locks] {
+                desk.settings_change(Change::Vault(guard)).unwrap();
+                assert!(desk.asks_for().is_none() && desk.to_seal().is_none() && desk.setup.vault.is_none() && !desk.setup.patient);
+            }
+            desk.settings_change(Change::Vault(Guard::Passphrase)).unwrap();
+            assert_eq!(desk.asks_for(), Some(Purpose::Set(vault::Part::Nowhere)));
+            desk.helper.asking = None;
+            desk.setup.vault = Some(record(1));
+            assert_eq!(shown(&mut desk), ["Set", "None", "No TPM", "Not sealed", "On"]);
+            desk.settings_change(Change::Vault(Guard::Locks)).unwrap();
+            assert!(desk.setup.patient && shown(&mut desk)[4] == "Off");
+            // Neither without a TPM nor without a disk.
+            for guard in [Guard::Chip, Guard::Files] {
+                desk.settings_change(Change::Vault(guard)).unwrap();
+                assert!(desk.asks_for().is_none() && desk.to_seal().is_none());
+            }
+            desk.facts.tpm = true;
+            assert_eq!(shown(&mut desk)[2], "No");
+            for (guard, purpose) in [(Guard::Chip, Purpose::Replace(vault::Part::Tpm)), (Guard::Recovery, Purpose::Spare), (Guard::Passphrase, Purpose::Replace(vault::Part::Nowhere))] {
+                desk.settings_change(Change::Vault(guard)).unwrap();
+                assert_eq!(desk.asks_for(), Some(purpose));
+                desk.helper.asking = None;
+            }
+            // Sealed files are opened again, and a part in the TPM stays there
+            // with another passphrase.
+            desk.files.give_keys(&Turned, false, false);
+            desk.setup.vault = Some(Record { chip: true, spare: true, ..record(1) });
+            assert_eq!(shown(&mut desk), ["Set", "There is one", "A part of it", "Being sealed", "Off"]);
+            desk.settings_change(Change::Vault(Guard::Files)).unwrap();
+            assert_eq!(desk.to_seal(), Some(false));
+            desk.settings_change(Change::Vault(Guard::Passphrase)).unwrap();
+            assert_eq!(desk.asks_for(), Some(Purpose::Replace(vault::Part::Tpm)));
         }
 
         #[test]
