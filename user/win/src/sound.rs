@@ -1,6 +1,7 @@
 //! `winmm.dll` (ADR-0521): sound out and in, sound files, and timers, on
 //! WolfAudio. A thread of our own mixes what the program plays into one stream
-//! and calls the program back; that stream waits at most 42 ms ahead.
+//! and calls the program back; that stream waits at most 42 ms ahead. `wasapi`
+//! and `dsound` play and record through the same (ADR-0555).
 
 use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 
@@ -66,6 +67,10 @@ enum Call {
     Timer { id: u32, flags: u32, to: Word, with: Word },
 }
 impl Call {
+    /// Set this event of the program's, if there is one.
+    fn set(event: Word) -> Self {
+        Self::Wave { tell: Tell { how: if event == 0 { 0 } else { 5 }, to: event, with: 0 }, what: 0, handle: 0, header: 0 }
+    }
     fn run(self) {
         match self {
             Self::Wave { tell, what, handle, header } => match tell.how {
@@ -112,9 +117,45 @@ struct Piece {
     heard: Option<u64>,
 }
 
-struct Out {
+/// Where the samples come from.
+pub enum Source {
+    /// The program's own buffers, one after the other.
+    Pieces,
+    /// What it handed over, by `Voice::hand`.
+    Stream(VecDeque<u8>),
+    /// A piece of memory it writes into while it is played.
+    Ring(Ring),
+}
+pub struct Ring {
+    pub at: Word,
+    pub size: usize,
+    /// The byte that comes next.
+    pub next: usize,
+    pub playing: bool,
+    pub again: bool,
+    /// All was taken, and the last of it is still to be heard.
+    pub ending: bool,
+    /// It has only begun.
+    pub fresh: bool,
+    /// Events that are set once the byte there was taken.
+    pub marks: Vec<(usize, Word)>,
+    /// Those that are set when it stops.
+    pub at_end: Vec<Word>,
+}
+
+impl Ring {
+    pub fn new(at: Word, size: usize) -> Self {
+        Self { at, size, next: 0, playing: false, again: false, ending: false, fresh: false, marks: Vec::new(), at_end: Vec::new() }
+    }
+    pub fn is_heard(&self) -> bool {
+        self.playing || self.ending
+    }
+}
+
+/// One sound, or one program's stream of it.
+pub struct Out {
     id: Word,
-    format: Format,
+    pub format: Format,
     bend: Bend,
     tell: Tell,
     pieces: VecDeque<Piece>,
@@ -136,6 +177,14 @@ struct Out {
     last: u64,
     /// The samples, if this is a sound of our own.
     own: Option<Vec<u8>>,
+    pub source: Source,
+    /// Set 100 times a second while it plays, and events that are due.
+    pub beat: Word,
+    /// How much was mixed when it was set last.
+    beaten: u64,
+    due: Vec<Word>,
+    /// The device went away under it.
+    pub gone: bool,
 }
 impl Out {
     fn new(id: Word, format: Format, tell: Tell) -> Self {
@@ -156,6 +205,94 @@ impl Out {
             taken: 0,
             last: 0,
             own: None,
+            source: Source::Pieces,
+            beat: 0,
+            beaten: 0,
+            due: Vec::new(),
+            gone: false,
+        }
+    }
+    /// Nothing comes of it now.
+    fn is_quiet(&self) -> bool {
+        match &self.source {
+            Source::Pieces => self.pieces.is_empty(),
+            Source::Stream(_) => self.paused,
+            Source::Ring(ring) => self.paused || !ring.is_heard(),
+        }
+    }
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+    /// Go on at another rate.
+    pub fn change_rate(&mut self, rate: u32) {
+        self.format.rate = rate;
+        self.bend = Bend::new(rate, RATE);
+    }
+    /// Frames of the program's that are brought over and not mixed yet.
+    pub fn ahead(&self) -> u64 {
+        (self.ready.len() as u64 * u64::from(self.format.rate)).div_ceil(RATE.into())
+    }
+    /// Frames that were handed over and not mixed yet.
+    pub fn waiting(&self) -> u64 {
+        let Source::Stream(waits) = &self.source else { return 0 };
+        (waits.len() / self.format.frame()) as u64 + self.ahead()
+    }
+    pub fn hand(&mut self, samples: &[u8]) {
+        if let Source::Stream(waits) = &mut self.source {
+            waits.extend(samples);
+        }
+    }
+    /// Forget what is ahead; from here on it is as new, or of another rate.
+    pub fn begin_again(&mut self, rate: u32) {
+        self.format.rate = rate;
+        self.bend = Bend::new(rate, RATE);
+        self.ready.clear();
+        (self.made, self.mixed, self.taken, self.last) = (0, 0, 0, 0);
+        if let Source::Stream(waits) = &mut self.source {
+            waits.clear();
+        }
+    }
+    pub fn set_volume(&mut self, left: u32, right: u32) {
+        self.volume = left.min(0xffff) | right.min(0xffff) << 16;
+    }
+    /// The same as `prepare` for what is no row of pieces: no more is taken than
+    /// is needed now, as the program may still change what comes after.
+    fn fetch(&mut self, count: usize) {
+        let frame = self.format.frame();
+        let mut out = Vec::new();
+        while self.ready.len() < count {
+            let wanted = ((count - self.ready.len()) as u64 * u64::from(self.format.rate)).div_ceil(RATE.into()) as usize * frame;
+            out.clear();
+            let some = match &mut self.source {
+                Source::Pieces => return,
+                Source::Stream(waits) => {
+                    let some = wanted.min(waits.len() - waits.len() % frame);
+                    let part: Vec<u8> = waits.drain(..some).collect();
+                    sound::play(&self.format, &mut self.bend, &part, &mut out);
+                    some
+                }
+                Source::Ring(ring) if ring.playing => {
+                    let some = wanted.min(ring.size - ring.next);
+                    sound::play(&self.format, &mut self.bend, bytes((ring.at as *const u8).wrapping_add(ring.next), some), &mut out);
+                    let taken = ring.next..ring.next + some;
+                    self.due.extend(ring.marks.iter().filter(|(at, _)| taken.contains(at)).map(|(_, event)| *event));
+                    ring.next += some;
+                    if ring.next == ring.size {
+                        ring.next = 0;
+                        if !ring.again {
+                            (ring.playing, ring.ending) = (false, true);
+                        }
+                    }
+                    some
+                }
+                Source::Ring(_) => 0,
+            };
+            if some == 0 {
+                return;
+            }
+            self.ready.extend(out.as_chunks::<4>().0.iter().map(|f| [i16::from_le_bytes([f[0], f[1]]), i16::from_le_bytes([f[2], f[3]])]));
+            self.made += out.len() as u64 / 4;
+            self.taken += (some / frame) as u64;
         }
     }
     /// Bring over more until `count` frames are ready, or there is no more.
@@ -209,7 +346,10 @@ impl Out {
         if self.paused {
             return 0;
         }
-        self.prepare(into.len());
+        match self.source {
+            Source::Pieces => self.prepare(into.len()),
+            _ => self.fetch(into.len()),
+        }
         let count = self.ready.len().min(into.len());
         let volume = [self.volume & 0xffff, self.volume >> 16].map(i64::from);
         for (to, from) in into.iter_mut().zip(self.ready.drain(..count)) {
@@ -257,7 +397,20 @@ impl Out {
     }
 }
 
-struct In {
+/// What a program takes of the microphone when it likes to.
+#[derive(Default)]
+pub struct Kept {
+    pub samples: VecDeque<u8>,
+    /// Bytes there is room for.
+    pub most: usize,
+    /// Set when there is something new.
+    pub event: Word,
+    /// Something had no room.
+    pub lost: bool,
+    /// The microphone went away.
+    pub gone: bool,
+}
+pub struct In {
     id: Word,
     format: Format,
     bend: Bend,
@@ -267,8 +420,13 @@ struct In {
     filled: usize,
     running: bool,
     given: u64,
+    pub kept: Option<Kept>,
 }
 impl In {
+    fn new(id: Word, format: Format, tell: Tell) -> Self {
+        let bend = Bend::new(RATE, format.rate);
+        Self { id, format, bend, tell, empty: VecDeque::new(), filled: 0, running: false, given: 0, kept: None }
+    }
     fn full(&mut self, calls: &mut VecDeque<Call>) {
         if let Some(header) = self.empty.pop_front() {
             put((header as *mut u32).wrapping_byte_add(core::mem::offset_of!(Header, recorded)), self.filled as u32);
@@ -283,6 +441,14 @@ impl In {
         let mut out = Vec::new();
         sound::record(&self.format, &mut self.bend, pcm, &mut out);
         let frame = self.format.frame();
+        if let Some(kept) = &mut self.kept {
+            let some = out.len().min(kept.most.saturating_sub(kept.samples.len()));
+            kept.samples.extend(&out[..some]);
+            kept.lost |= some < out.len();
+            self.given += (out.len() / frame) as u64;
+            calls.push_back(Call::set(kept.event));
+            return;
+        }
         let mut left = &out[..];
         while !left.is_empty() && let Some(&header) = self.empty.front() {
             let to: Header = get(header as *const Header);
@@ -321,6 +487,8 @@ struct State {
     written: u64,
     /// Bytes that were heard, at this tick.
     heard: (u64, u64),
+    /// The tick at which programs were last told that time goes by.
+    beaten: u64,
     /// Mixed, but WolfAudio had no room.
     rest: Vec<u8>,
     microphone: Option<u64>,
@@ -340,6 +508,7 @@ static STATE: Global<State> = Global::new(State {
     device: None,
     written: 0,
     heard: (0, 0),
+    beaten: 0,
     rest: Vec::new(),
     microphone: None,
     playing: None,
@@ -393,7 +562,12 @@ impl State {
         }
         self.outs.retain(|o| o.own.is_none());
         for out in &mut self.outs {
-            out.reset(&mut self.calls);
+            if matches!(out.source, Source::Pieces) {
+                out.reset(&mut self.calls);
+            } else {
+                (out.gone, out.paused) = (true, true);
+                self.calls.push_back(Call::set(out.beat));
+            }
         }
     }
     /// Give the device what is mixed; is there room for more?
@@ -412,6 +586,19 @@ impl State {
     fn play(&mut self) {
         let Some(device) = self.device else { return };
         let Ok(mut waits) = audio::queued(device) else { return self.lost() };
+        // Where a ring is played has to go on as time does, not leap by all that
+        // is brought ahead: if nothing sounds yet, that much silence is before it.
+        let mut begins = false;
+        for out in self.outs.iter_mut().filter(|o| !o.paused) {
+            if let Source::Ring(ring) = &mut out.source {
+                begins |= core::mem::take(&mut ring.fresh);
+            }
+        }
+        if begins && waits == 0 && self.rest.is_empty() {
+            self.rest = vec![0; AHEAD as usize - 4 * BLOCK];
+            self.written += self.rest.len() as u64;
+            waits += self.rest.len() as u64;
+        }
         loop {
             match self.give(device) {
                 Err(_) => return self.lost(),
@@ -430,15 +617,28 @@ impl State {
             self.rest = pcm;
         }
         let (given, heard) = self.played();
+        let now = wolfos::ticks();
+        let beats = core::mem::replace(&mut self.beaten, now) != now;
         for out in &mut self.outs {
+            self.calls.extend(out.due.drain(..).map(Call::set));
+            // Who hands over a little each time is asked again at once until as
+            // much waits ahead as may.
+            if !out.paused && (beats || out.beaten != out.mixed && out.waiting() == 0) {
+                out.beaten = out.mixed;
+                self.calls.push_back(Call::set(out.beat));
+            }
+            if let Source::Ring(ring) = &mut out.source && ring.ending && out.ready.is_empty() && heard >= out.last {
+                ring.ending = false;
+                self.calls.extend(ring.at_end.iter().map(|&event| Call::set(event)));
+            }
             // A program gets its buffer back while there is still time to fill
             // it again.
             out.finished(if out.own.is_none() { given } else { heard }, &mut self.calls);
         }
         self.outs.retain(|o| o.own.is_none() || !o.pieces.is_empty());
-        if self.outs.is_empty() && self.rest.is_empty() && audio::queued(device).is_ok_and(|waits| waits == 0) {
-            let _ = audio::close(device);
-            self.device = None;
+        let idle = self.outs.iter().all(|o| !matches!(o.source, Source::Pieces) && o.is_quiet());
+        if idle && self.rest.is_empty() && heard >= self.written && audio::queued(device).is_ok_and(|waits| waits == 0) {
+            self.close(device);
         }
     }
     fn record(&mut self) {
@@ -458,6 +658,10 @@ impl State {
                     self.microphone = None;
                     for one in &mut self.ins {
                         one.running = false;
+                        if let Some(kept) = &mut one.kept {
+                            kept.gone = true;
+                            self.calls.push_back(Call::set(kept.event));
+                        }
                         while !one.empty.is_empty() {
                             one.full(&mut self.calls);
                         }
@@ -495,12 +699,15 @@ impl State {
     }
     /// If nothing else sounds, what waits ahead is not heard any more.
     fn hush(&mut self) {
-        if let Some(device) = self.device && self.outs.iter().all(|o| o.pieces.is_empty()) {
-            let _ = audio::close(device);
-            self.device = None;
-            for out in &mut self.outs {
-                out.last = 0;
-            }
+        if let Some(device) = self.device && self.outs.iter().all(Out::is_quiet) {
+            self.close(device);
+        }
+    }
+    fn close(&mut self, device: u64) {
+        let _ = audio::close(device);
+        self.device = None;
+        for out in &mut self.outs {
+            out.last = 0;
         }
     }
 }
@@ -550,13 +757,110 @@ fn wake() -> bool {
 }
 
 /// A WAVEFORMATEX, which plain samples may have without its last member.
-fn format(at: *const u8) -> Option<Format> {
+pub fn format(at: *const u8) -> Option<Format> {
     if at.is_null() {
         return None;
     }
     let size = if get(at.cast::<u16>()) == 0xfffe { 40 } else { 16 };
     Format::read(bytes(at, size))
 }
+
+// For the other ways to play and record that Windows has: `wasapi`, `dsound`.
+
+/// A new sound, which is quiet until `play`.
+pub fn voice(format: Format, source: Source) -> Word {
+    let mut state = STATE.get();
+    let id = 0x5700_0000 | Word::from(state.id());
+    let mut out = Out::new(id, format, Tell { how: 0, to: 0, with: 0 });
+    (out.source, out.paused) = (source, true);
+    state.outs.push(out);
+    id
+}
+/// Do something with one of those, which is there until `silence`.
+pub fn on<R>(voice: Word, f: impl FnOnce(&mut Out) -> R) -> R {
+    let mut state = STATE.get();
+    f(state.out(voice).expect("a voice of ours"))
+}
+/// Let it be heard, or say why it can not be (as winmm does).
+pub fn play(voice: Word) -> Result<(), u32> {
+    {
+        let mut state = STATE.get();
+        state.open()?;
+        state.out(voice).expect("a voice of ours").paused = false;
+    }
+    wake().then_some(()).ok_or(7)
+}
+/// There is something new for it to play.
+pub fn more() {
+    wake();
+}
+/// Be quiet at once, as far as nothing else sounds.
+pub fn pause(voice: Word) {
+    let mut state = STATE.get();
+    if let Some(out) = state.out(voice) {
+        out.paused = true;
+    }
+    state.hush();
+}
+/// How many of its frames were heard.
+pub fn heard(voice: Word) -> u64 {
+    let mut state = STATE.get();
+    let (_, heard) = state.played();
+    state.out(voice).map_or(0, |out| out.position(heard))
+}
+pub fn silence(voice: Word) {
+    let mut state = STATE.get();
+    state.outs.retain(|o| o.id != voice);
+    state.hush();
+}
+
+/// Ask the person for the microphone, unless they said yes before.
+pub fn may_listen() -> bool {
+    if admitted(audio::MIC_ALLOWED) {
+        return true;
+    }
+    wolfos::println!("{} wants the microphone: answer the question, or type mic allow {}", crate::load::program_name(), wolfos::pid());
+    thread::answer(wolfos::ask::MICROPHONE, 60_000)
+}
+pub fn ear(format: Format, most: usize) -> Word {
+    let mut state = STATE.get();
+    let id = 0x5700_0000 | Word::from(state.id());
+    let mut one = In::new(id, format, Tell { how: 0, to: 0, with: 0 });
+    one.kept = Some(Kept { most, ..Kept::default() });
+    state.ins.push(one);
+    id
+}
+/// Do something with what one of those kept, and how many frames came by.
+pub fn on_ear<R>(ear: Word, f: impl FnOnce(&mut Kept, u64) -> R) -> R {
+    let mut state = STATE.get();
+    let one = state.input(ear).expect("an ear of ours");
+    let given = one.given;
+    f(one.kept.as_mut().expect("it keeps"), given)
+}
+pub fn listen(ear: Word) -> Result<(), u32> {
+    match in_start(ear) {
+        FINE => Ok(()),
+        why => Err(why),
+    }
+}
+pub fn listen_no_more(ear: Word, forget: bool) {
+    in_end(ear, forget);
+    if forget {
+        on_ear(ear, |kept, _| (kept.samples.clear(), kept.lost = false));
+    }
+}
+pub fn deafen(ear: Word) {
+    let mut state = STATE.get();
+    state.ins.retain(|i| i.id != ear);
+    state.deaf();
+}
+pub fn can_play() -> bool {
+    admitted(audio::OUTPUT)
+}
+pub fn can_listen() -> bool {
+    admitted(audio::INPUT)
+}
+
 fn admitted(bit: u64) -> bool {
     audio::status().is_ok_and(|s| s & bit != 0)
 }
@@ -857,16 +1161,13 @@ pub extern "win64" fn in_open(to: *mut Word, device: u32, how: *const u8, call: 
     if to.is_null() {
         return BAD_PARAMETER;
     }
-    if !admitted(audio::MIC_ALLOWED) {
-        wolfos::println!("{} wants the microphone: answer the question, or type mic allow {}", crate::load::program_name(), wolfos::pid());
-        if !thread::answer(wolfos::ask::MICROPHONE, 60_000) {
-            return NOT_ENABLED;
-        }
+    if !may_listen() {
+        return NOT_ENABLED;
     }
     let handle = {
         let mut state = STATE.get();
         let handle = 0x5700_0000 | Word::from(state.id());
-        state.ins.push(In { id: handle, format, bend: Bend::new(RATE, format.rate), tell, empty: VecDeque::new(), filled: 0, running: false, given: 0 });
+        state.ins.push(In::new(handle, format, tell));
         handle
     };
     put(to, handle);

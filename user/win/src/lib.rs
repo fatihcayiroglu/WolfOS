@@ -27,6 +27,7 @@ macro_rules! as_large {
 mod ask;
 #[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
 mod catch;
+mod com;
 mod common;
 mod console;
 mod control;
@@ -34,6 +35,7 @@ mod crt;
 mod cxx;
 mod devices;
 mod dialog;
+mod dsound;
 mod dx;
 mod edit;
 #[cfg_attr(target_pointer_width = "32", path = "short/fault.rs")]
@@ -76,6 +78,7 @@ mod thread;
 mod time;
 mod user;
 mod version;
+mod wasapi;
 mod window;
 #[cfg(target_pointer_width = "32")]
 #[path = "short/x86.rs"]

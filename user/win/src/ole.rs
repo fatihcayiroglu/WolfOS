@@ -1,6 +1,7 @@
 //! OLE32, OLEAUT32 and IMM32 as far as programs need them that only pass by:
 //! memory, numbers, texts, and dragging between their own windows. There are
-//! no classes to make objects of, and it is said so (ADR-0518).
+//! no classes to make objects of but those of sound (ADR-0555), and it is said
+//! so (ADR-0518).
 
 use alloc::{string::String, vec::Vec};
 use core::mem;
@@ -11,10 +12,10 @@ use crate::message::{self, focused};
 use crate::raw::{bytes, get, give, length, maybe, put};
 use crate::text::wide;
 use crate::window::{self, wm};
-use crate::{kernel, memory};
+use crate::{com, dsound, kernel, memory, wasapi};
 use wolfos_winpe::draw::Point;
 
-const NOT_REGISTERED: u32 = 0x8004_0154;
+use com::NO_CLASS as NOT_REGISTERED;
 const BAD_CLASS_TEXT: u32 = 0x8004_01f3;
 const INVALID: u32 = 0x8007_0057;
 const NO_MEMORY: u32 = 0x8007_000e;
@@ -68,9 +69,18 @@ pub extern "win64" fn resize(at: Word, size: Word) -> Word {
     }
     memory::local_realloc(at, size, 2)
 }
-pub extern "win64" fn create(_class: Word, _outer: Word, _context: u32, _interface: Word, to: *mut Word) -> u32 {
+pub extern "win64" fn create(class: *const u128, outer: Word, _context: u32, interface: *const u128, to: *mut Word) -> u32 {
     maybe(to, 0);
-    NOT_REGISTERED
+    if class.is_null() || interface.is_null() || to.is_null() {
+        return com::POINTER;
+    }
+    let make = match get(class) {
+        wasapi::DEVICES => wasapi::devices,
+        dsound::CLASS | dsound::CLASS_8 => dsound::of_class,
+        _ => return NOT_REGISTERED,
+    };
+    // CLASS_E_NOAGGREGATION
+    if outer != 0 { 0x8004_0110 } else { make(interface, to) }
 }
 pub extern "win64" fn class_of_name(_name: *const u16, to: *mut [u32; 4]) -> u32 {
     put(to, [0; 4]);

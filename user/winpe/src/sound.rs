@@ -151,6 +151,22 @@ pub fn record(format: &Format, bend: &mut Bend, from: &[u8], out: &mut Vec<u8>) 
     }
 }
 
+/// What is left of 0xffff where a sound is so many hundredths of a decibel below
+/// its full height: nothing at 100 dB.
+pub fn quieter(hundredths: u32) -> u32 {
+    // By 1, 2, 4 … hundredths.
+    const STEPS: [f64; 14] = [
+        9.988493699365e-01, 9.977000638226e-01, 9.954054173515e-01, 9.908319448928e-01, 9.817479430200e-01,
+        9.638290236240e-01, 9.289663867799e-01, 8.629785477670e-01, 7.447319739060e-01, 5.546257129579e-01,
+        3.076096814741e-01, 9.462371613658e-02, 8.953647655496e-03, 8.016780633877e-05,
+    ];
+    if hundredths >= 10_000 {
+        return 0;
+    }
+    let left = STEPS.iter().enumerate().filter(|(n, _)| hundredths >> n & 1 != 0).fold(65535.0, |left, (_, step)| left * step);
+    (left + 0.5) as u32
+}
+
 /// One tone, 16-bit and on one channel at [`RATE`], that begins and ends softly;
 /// with `fades` it dies away.
 pub fn tone(hertz: u32, milliseconds: u32, loud: i32, fades: bool, out: &mut Vec<u8>) {
@@ -174,6 +190,14 @@ pub fn tone(hertz: u32, milliseconds: u32, loud: i32, fades: bool, out: &mut Vec
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn decibels_are_parts_of_the_whole() {
+        for (hundredths, left) in [(0, 65535), (1, 65460), (600, 32845), (2000, 6554), (4000, 655), (9999, 1), (10_000, 0), (u32::MAX, 0)] {
+            assert_eq!(quieter(hundredths), left, "{hundredths}");
+        }
+        assert!((1..10_000).all(|n| quieter(n) <= quieter(n - 1)));
+    }
 
     fn head(kind: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
         let frame = channels * bits / 8;

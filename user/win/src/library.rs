@@ -7,7 +7,7 @@ use crate::Word;
 use crate::catch;
 #[cfg(target_pointer_width = "32")]
 use crate::x86::MACHINE;
-use crate::{ask, common, console, control, crt, cxx, devices, dialog, dx, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, sound, stdio, stream, sync, text, time, user, version, window};
+use crate::{ask, common, console, control, crt, cxx, devices, dialog, dsound, dx, fault, gdi, io, kernel, load, math, memory, menu, message, nt, ole, pages, profile, registry, scroll, shell, shlwapi, sign, socket, sound, stdio, stream, sync, text, time, user, version, wasapi, window};
 use wolfos_winpe::pe::Wanted;
 
 type Function = (&'static str, *const ());
@@ -24,7 +24,7 @@ pub struct Own {
     functions: fn() -> &'static [Function],
 }
 
-static ALL: [Own; 24] = [
+static ALL: [Own; 26] = [
     Own {
         name: "kernel32.dll",
         also: &["kernelbase.dll", "api-ms-win-core-", "ext-ms-win-core-"],
@@ -48,6 +48,24 @@ static ALL: [Own; 24] = [
     Own { name: "oleaut32.dll", also: &[], numbers: &[(2, "SysAllocString"), (3, "SysReAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"), (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")], functions: || &AUTOMATION.0 },
     Own { name: "version.dll", also: &["api-ms-win-core-version-"], numbers: &[], functions: || &VERSION.0 },
     Own { name: "winmm.dll", also: &["winmmbase.dll", "api-ms-win-mm-"], numbers: &[(2, "PlaySoundA")], functions: || &MEDIA.0 },
+    Own { name: "avrt.dll", also: &["api-ms-win-core-avrt-"], numbers: &[], functions: || &TASKS.0 },
+    Own {
+        name: "dsound.dll",
+        also: &[],
+        numbers: &[
+            (1, "DirectSoundCreate"),
+            (2, "DirectSoundEnumerateA"),
+            (3, "DirectSoundEnumerateW"),
+            (6, "DirectSoundCaptureCreate"),
+            (7, "DirectSoundCaptureEnumerateA"),
+            (8, "DirectSoundCaptureEnumerateW"),
+            (9, "GetDeviceID"),
+            (10, "DirectSoundFullDuplexCreate"),
+            (11, "DirectSoundCreate8"),
+            (12, "DirectSoundCaptureCreate8"),
+        ],
+        functions: || &SOUNDS.0,
+    },
     Own { name: "setupapi.dll", also: &["cfgmgr32.dll"], numbers: &[], functions: || &DEVICES.0 },
     Own { name: "d3d11.dll", also: &[], numbers: &[], functions: || &DRAWING.0 },
     Own { name: "dxgi.dll", also: &[], numbers: &[], functions: || &SHOWING.0 },
@@ -2031,6 +2049,24 @@ static MEDIA: Table<70> = Table([
     ("waveOutSetVolume", sound::out_set_volume as *const ()),
     ("waveOutUnprepareHeader", sound::out_unprepare as *const ()),
     ("waveOutWrite", sound::out_write as *const ()),
+]);
+static TASKS: Table<4> = Table([
+    ("AvRevertMmThreadCharacteristics", wasapi::not_a_task as *const ()),
+    ("AvSetMmThreadCharacteristicsA", wasapi::no_task as *const ()),
+    ("AvSetMmThreadCharacteristicsW", wasapi::no_task as *const ()),
+    ("AvSetMmThreadPriority", wasapi::not_a_task_either as *const ()),
+]);
+static SOUNDS: Table<10> = Table([
+    ("DirectSoundCaptureCreate", dsound::no_recorder as *const ()),
+    ("DirectSoundCaptureCreate8", dsound::no_recorder as *const ()),
+    ("DirectSoundCaptureEnumerateA", dsound::no_recorders as *const ()),
+    ("DirectSoundCaptureEnumerateW", dsound::no_recorders as *const ()),
+    ("DirectSoundCreate", dsound::create as *const ()),
+    ("DirectSoundCreate8", dsound::create as *const ()),
+    ("DirectSoundEnumerateA", dsound::enumerate_a as *const ()),
+    ("DirectSoundEnumerateW", dsound::enumerate_w as *const ()),
+    ("DirectSoundFullDuplexCreate", dsound::no_both::<10> as *const ()),
+    ("GetDeviceID", dsound::device_id as *const ()),
 ]);
 static SOCKETS: Table<56> = Table([
     ("FreeAddrInfoW", socket::forget as *const ()),
