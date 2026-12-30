@@ -48,7 +48,7 @@ const LOOP_ENDS: u32 = 8;
 const QUEUED: u32 = 16;
 /// Change a header's flags.
 fn mark(header: Word, off: u32, on: u32) {
-    let flags = (header as *mut u32).wrapping_byte_add(24);
+    let flags = (header as *mut u32).wrapping_byte_add(core::mem::offset_of!(Header, flags));
     put(flags, get(flags) & !off | on);
 }
 
@@ -271,7 +271,7 @@ struct In {
 impl In {
     fn full(&mut self, calls: &mut VecDeque<Call>) {
         if let Some(header) = self.empty.pop_front() {
-            put((header as *mut u32).wrapping_byte_add(12), self.filled as u32);
+            put((header as *mut u32).wrapping_byte_add(core::mem::offset_of!(Header, recorded)), self.filled as u32);
             mark(header, QUEUED, DONE);
             self.filled = 0;
             // WIM_DATA
@@ -625,7 +625,7 @@ pub extern "win64" fn out_close(handle: Word) -> u32 {
 }
 /// What is said of a header whether it is for playing or recording.
 fn header_of(header: Word, size: u32) -> Result<Header, u32> {
-    if header == 0 || size < 48 { Err(BAD_PARAMETER) } else { Ok(get(header as *const Header)) }
+    if header == 0 || (size as usize) < size_of::<Header>() { Err(BAD_PARAMETER) } else { Ok(get(header as *const Header)) }
 }
 fn prepare(known: bool, header: Word, size: u32) -> u32 {
     if !known {
@@ -919,7 +919,7 @@ pub extern "win64" fn in_add(handle: Word, header: Word, size: u32) -> u32 {
         Ok(h) if (h.size as usize) < one.format.frame() => return BAD_PARAMETER,
         Ok(_) => mark(header, DONE, QUEUED),
     }
-    put((header as *mut u32).wrapping_byte_add(12), 0);
+    put((header as *mut u32).wrapping_byte_add(core::mem::offset_of!(Header, recorded)), 0);
     one.empty.push_back(header);
     FINE
 }

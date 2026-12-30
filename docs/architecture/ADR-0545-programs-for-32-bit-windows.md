@@ -29,8 +29,10 @@ exceptions go another way.
   The flags for single steps, I/O, alignment and interrupts are refused as before.
 - Shared memory can be put where such a program says, inside the low window, so that
   a program can start others and give them their words and handles.
-- `win` starts `win32` for a child whose file is for x86, and `win32` starts `win`.
-  Both have the same folder, `data/win`, as `C:`.
+- `win` starts `win32` for a program that is for x86, and `win32` starts `win`: for
+  what the person asked for, and waits for it, and for a program's children. Both
+  have the same folder, `data/win`, as `C:`. So a `.exe` in WolfFiles, or given to
+  `open`, is run by `win`, whichever kind it is.
 - How large Windows' structures are is checked when the library is built, for both
   kinds of programs. One had been four bytes too long and damaged a caller.
 
@@ -49,8 +51,7 @@ exceptions go another way.
 
 ## Limits
 
-- `win` does not go on with a PE32 file it is given; it says that `win32` does, and
-  the other way round.
+- `win` waiting for `win32` is one more process of the eight there can be.
 - x86 only up to what `win` can do (ADR-0515 to ADR-0538). There is no 16-bit code, no
   `int 0x2e`, and no segment but `fs` that a program could set up.
 - A program sees one processor architecture, x86. `IsWow64Process` says that it runs
