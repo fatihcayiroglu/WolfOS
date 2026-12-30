@@ -1720,6 +1720,8 @@ fn bluetooth(ask: BluetoothAsk, out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -
                 }
                 if devices.known().next().is_none() {
                     out(format_args!("no device is paired: bluetooth find"));
+                } else if !crate::bond_keys::keeps() {
+                    out(format_args!("known until the restart: with a passphrase, vault set, they are kept"));
                 }
                 if devices.is_looking() {
                     out(format_args!("looking for devices"));
@@ -2879,6 +2881,11 @@ struct Begun {
 fn come(files: &mut Files<'static>, person: usize) {
     let come = files.come(person);
     crate::file_keys::forget(files);
+    // Whose passphrase was just right goes on with their devices too.
+    #[cfg(protected_desktop)]
+    if !files.let_in {
+        crate::bond_keys::forget();
+    }
     let (now, of) = (files.people.now(), files.people.count());
     if of > 1 {
         serial::write_fmt(format_args!("WOLFOS_DESKTOP_PERSON place={now} of={of}\n"));

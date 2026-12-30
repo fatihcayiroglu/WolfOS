@@ -398,6 +398,8 @@ struct Link {
     state: State,
     handle: u16,
     peer: Address,
+    /// The lasting address it was connected to from.
+    ours: Option<[u8; 6]>,
     answers: [Outgoing; 8],
     queued: usize,
     /// How much of the first of them has gone out.
@@ -424,7 +426,7 @@ struct Link {
 
 impl Link {
     const FREE: Self = Self {
-        state: State::Free, handle: 0, peer: Address { bytes: [0; 6], random: false },
+        state: State::Free, handle: 0, peer: Address { bytes: [0; 6], random: false }, ours: None,
         answers: [Outgoing::EMPTY; 8], queued: 0, gone: 0, sent: 0, asked: Asked::Nothing,
         message: [0; 4 + MTU], have: 0, mtu: DEFAULT_MTU, services: [0; SERVICES_MAX],
         ranges: [(0, 0); SERVICES_MAX], service_count: 0, value: [0; MTU], value_len: 0, secure: false,
@@ -461,7 +463,7 @@ pub struct Host {
     own: [u8; 6],
     /// The one devices that were paired know us by, and which is set now.
     lasting: Option<[u8; 6]>,
-    uses_lasting: bool,
+    on_air: [u8; 6],
     pub controller: Controller,
     commands: [Packet; COMMANDS],
     ordered: usize,
@@ -499,7 +501,7 @@ impl Host {
         setup: Some(0),
         own: [0; 6],
         lasting: None,
-        uses_lasting: false,
+        on_air: [0; 6],
         controller: Controller { address: [0; 6], hci_version: 0, manufacturer: 0, acl_length: 0, acl_packets: 0 },
         commands: [Packet::EMPTY; COMMANDS],
         ordered: 0,
@@ -526,6 +528,7 @@ impl Host {
         if self.own[..5].iter().all(|&b| b == self.own[0]) {
             self.own[0] ^= 0x5a;
         }
+        self.on_air = self.own;
         self.order(RESET, &[]);
     }
 
@@ -534,7 +537,6 @@ impl Host {
     pub fn known_as(&mut self, mut address: [u8; 6]) {
         address[5] |= 0xc0;
         self.lasting = Some(address);
-        self.uses_lasting = false;
     }
 
     pub fn found(&self) -> &[Found] {
@@ -640,7 +642,7 @@ impl Host {
         self.free_to_scan()?;
         self.count = 0;
         self.overlooked = 0;
-        self.come_from(false);
+        self.come_from(self.own);
         if core::mem::take(&mut self.watchful) {
             self.order(LE_SCAN_PARAMETERS, &[&SCAN_ACTIVE]);
         }
@@ -654,7 +656,7 @@ impl Host {
     /// nothing. It ends like a scan.
     pub fn watch(&mut self) -> Result<(), Error> {
         self.free_to_scan()?;
-        self.come_from(false);
+        self.come_from(self.own);
         if !core::mem::replace(&mut self.watchful, true) {
             self.order(LE_SCAN_PARAMETERS, &[&SCAN_QUIET]);
         }
@@ -677,11 +679,9 @@ impl Host {
 
     /// The address used on air: the lasting one towards a device to be
     /// connected to, if there is one.
-    fn come_from(&mut self, lasting: bool) {
-        let Some(known) = self.lasting else { return };
-        if self.uses_lasting != lasting {
-            self.uses_lasting = lasting;
-            let address = if lasting { known } else { self.own };
+    fn come_from(&mut self, address: [u8; 6]) {
+        if self.on_air != address {
+            self.on_air = address;
             self.order(LE_SET_RANDOM_ADDRESS, &[&address]);
         }
     }
@@ -703,8 +703,8 @@ impl Host {
             return Err(Error::Busy);
         }
         self.at = self.links.iter().position(|link| link.state == State::Free).ok_or(Error::Busy)?;
-        *self.link_mut() = Link { state: State::Connecting, peer: to, ..Link::FREE };
-        self.come_from(true);
+        *self.link_mut() = Link { state: State::Connecting, peer: to, ours: self.lasting, ..Link::FREE };
+        self.come_from(self.lasting.unwrap_or(self.own));
         self.order(LE_CONNECT, &[
             // Listen 30 of every 60 ms for this one address.
             &0x60u16.to_le_bytes(), &0x30u16.to_le_bytes(), &[0, to.random.into()], &to.bytes, &[1],
@@ -764,7 +764,7 @@ impl Host {
     /// Pair with the connected device, one at a time. `passkey` is random.
     pub fn pair(&mut self, passkey: u32) -> Result<(), Error> {
         self.free_to_ask()?;
-        if self.is_pairing() || self.link().secure || !self.quiet() || self.lasting.is_none() {
+        if self.is_pairing() || self.link().secure || !self.quiet() || self.link().ours.is_none() {
             return Err(Error::Busy);
         }
         self.bonding = Bonding::Key { link: self.at, passkey };
@@ -1228,7 +1228,7 @@ impl Host {
         let key: [u8; 64] = key.try_into().map_err(|_| Error::Malformed)?;
         let Bonding::Key { link, passkey } = self.bonding else { return Ok(None) };
         self.at = link;
-        let (0, Some(own)) = (status, self.lasting) else { return Ok(self.cannot_pair()) };
+        let (0, Some(own)) = (status, self.link().ours) else { return Ok(self.cannot_pair()) };
         let us = Address { bytes: own, random: true };
         self.bonding = Bonding::On { link, pairing: Pairing::new(us, self.peer(), key, passkey) };
         self.send_pairing();

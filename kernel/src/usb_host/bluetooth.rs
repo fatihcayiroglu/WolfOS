@@ -509,6 +509,11 @@ pub(crate) fn ask_devices<T>(work: impl FnOnce(&mut Devices) -> T) -> Option<T> 
     with(|host| host.radioing().map(|_| work(&mut host.radio.devices))).flatten()
 }
 
+/// The same whether an adapter is there or not: who is known.
+pub(crate) fn ask_known<T>(work: impl FnOnce(&mut Devices) -> T) -> Option<T> {
+    with(|host| work(&mut host.radio.devices))
+}
+
 /// What is to be typed on the device that is being paired.
 pub(crate) fn passkey() -> Option<(u32, bt::Name)> {
     with(|host| host.radio.passkey.map(|(passkey, name, _)| (passkey, name))).flatten()

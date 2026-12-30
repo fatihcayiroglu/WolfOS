@@ -24,6 +24,7 @@ pub mod embedded_controller;
 pub mod energy;
 pub mod device_profile;
 pub mod bluetooth_devices;
+pub mod bond_seal;
 pub mod gatt_input;
 pub mod packed;
 pub mod pairing;
