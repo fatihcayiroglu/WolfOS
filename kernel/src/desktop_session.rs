@@ -482,6 +482,9 @@ impl app_files::Store for DeskFiles<'_, '_> {
     fn changed(&mut self, path: &str) -> Option<u64> {
         self.0.entry_date(path)
     }
+    fn volume_room(&mut self) -> Option<(u64, u64)> {
+        self.0.files().room_kib()
+    }
     fn ready(&mut self, who: u64, path: &str) -> bool {
         self.0.ready(who, path)
     }
@@ -556,6 +559,9 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     }
     fn size(&mut self, pid: u64, handle: u64, width: u32, height: u32) -> Result<(), win_calls::Refused> {
         self.0.program_size(pid, handle, width, height).map_err(refused)
+    }
+    fn most(&self) -> (u32, u32) {
+        self.0.program_most()
     }
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
         Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))

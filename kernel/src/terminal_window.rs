@@ -898,8 +898,8 @@ pub mod desk {
     /// reader, the keyboard on the screen, an outline, the task view and a
     /// program's question.
     const WINDOWS: usize = 2 * APPS.len() + 9 + SNAP_IDS.len();
-    /// A program window's largest content, and its frame's.
-    pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
+    /// The pixels each program window has at least.
+    pub const PROGRAM_PIXELS: usize = (app_windows::SURE_W * app_windows::SURE_H) as usize;
     /// A program window's pixels as a WolfGPU surface: the whole buffer,
     /// whatever size and detail the window shows.
     const fn surface(pixels: usize) -> wolfgpu::Kind {
@@ -7996,15 +7996,27 @@ pub mod desk {
             [finest, 300, 200, 100].into_iter().find(|&percent| percent <= finest && fits(percent)).unwrap_or(100)
         }
 
+        /// A program window's size on screen `on` if it asks for `width` x `height`:
+        /// within the work area, and as there is memory for its pixels.
+        fn program_fit(&self, on: u8, width: u32, height: u32) -> (u32, u32) {
+            let (_, _, work_w, work_h) = self.work(on);
+            let (fit_w, fit_h) = window_frame::inner_resizable(work_w, work_h);
+            let (w, h) = (width.min(fit_w).min(app_windows::MAX_W), height.min(fit_h).min(app_windows::MAX_H));
+            if (w * h) as usize <= self.program_depth.len() { (w, h) } else { (w.min(app_windows::SURE_W), h.min(app_windows::SURE_H)) }
+        }
+
+        /// The largest window a program can have on the main screen (ADR-0563).
+        pub fn program_most(&self) -> (u32, u32) {
+            self.program_fit(self.main, app_windows::MAX_W, app_windows::MAX_H)
+        }
+
         /// Give a program window `width` x `height` units, kept within its
         /// limits and the work area of screen `on`; it is cleared, its frame redrawn, and
         /// the program told the size it now has. It has the pixels the
         /// screens show it with, and is told of that too.
         fn program_resize(&mut self, slot: usize, on: u8, width: u32, height: u32) -> Result<(), DeskError> {
             let app = PROGRAM_IDS[slot];
-            let (_, _, work_w, work_h) = self.work(on);
-            let (fit_w, fit_h) = window_frame::inner_resizable(work_w, work_h);
-            let (w, h) = (width.min(fit_w), height.min(fit_h));
+            let (w, h) = self.program_fit(on, width, height);
             let Some((w, h)) = self.windows.set_size(slot, w, h) else {
                 return Ok(());
             };
@@ -8043,11 +8055,13 @@ pub mod desk {
             self.unsnap(PROGRAM_IDS[slot]);
             // Whatever the last window in this slot was, this one starts
             // at its own size with its own title and a fresh keymap state.
-            let (fw, fh) = window_frame::outer_resizable(width, height);
+            // One there is no room for begins as large as any can be, and is told so.
+            let (w, h) = if (width * height) as usize <= self.program_depth.len() { (width, height) } else { (app_windows::MIN_W, app_windows::MIN_H) };
+            let (fw, fh) = window_frame::outer_resizable(w, h);
             let made = self
                 .desktop
                 .resize_painted(app + FRAME, fw, fh)
-                .and_then(|()| self.desktop.resize_detailed(app, (width, height), 100, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
+                .and_then(|()| self.desktop.resize_detailed(app, (w, h), 100, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
             if made.is_err() {
                 self.release_surface(slot, pid);
                 self.windows.destroy(slot);
@@ -11138,6 +11152,35 @@ pub mod desk {
         }
 
         #[test]
+        fn a_programs_window_fills_the_screen_if_there_is_memory_for_it() {
+            let mut b = bufs();
+            // Without it, what is always there: more is asked for than fits.
+            let mut desk = open!(1920, 1080, b).unwrap();
+            assert_eq!(desk.program_most(), (1024, 768));
+            let window = desk.program_create(6, 1920, 1080, b"Large").unwrap();
+            assert_eq!(desk.windows.size(0), Some((1024, 768)));
+            let told: Vec<_> = core::iter::from_fn(|| desk.program_event(6, window).unwrap()).collect();
+            assert!(told.iter().any(|event| event.bytes[..8] == app_windows::Event::resize(1024, 768).bytes[..8]), "{told:?}");
+            desk.program_size(6, window, 1000, 1080).unwrap();
+            assert_eq!(desk.windows.size(0), Some((1000, 768)));
+            // Room for all the pixels of one that fills the work area.
+            let mut b = bufs();
+            for pixels in &mut b.programs {
+                pixels.resize(4 * PROGRAM_PIXELS, 0);
+            }
+            b.program_depth.resize(4 * PROGRAM_PIXELS, 0);
+            let mut desk = open!(1920, 1080, b).unwrap();
+            let (width, height) = desk.program_most();
+            assert!(width > 1900 && width < 1920 && height > 980 && height < 1080, "{width}x{height}");
+            let window = desk.program_create(6, 1920, 1080, b"Large").unwrap();
+            assert_eq!(desk.windows.size(0), Some((width, height)));
+            desk.program_size(6, window, 1920, 100).unwrap();
+            assert_eq!(desk.windows.size(0), Some((width, 100)));
+            assert_eq!(desk.program_size(6, window, 1921, 100), Err(ProgramError::Window(app_windows::Fail::Size)));
+            desk.compose(&mut b.screen).unwrap();
+        }
+
+        #[test]
         fn the_interface_scale_changes_the_canvas_and_keeps_every_window_in_reach() {
             let mut b = bufs();
             let mut desk = open!(1280, 720, b).unwrap();
@@ -11166,10 +11209,10 @@ pub mod desk {
             run(&mut desk, b"screens text 100\r", &mut b.screen);
             // Maximised, the terminal fills whatever canvas there is.
             desk.toggle_maximize(TERMINAL_ID).unwrap();
-            // So does a program's window, up to its own limit.
+            // So does a program's window, as far as there is memory for it.
             let window = desk.program_create(6, 100, 80, b"One").unwrap();
             desk.toggle_maximize(PROGRAM_IDS[0]).unwrap();
-            assert_eq!(desk.windows.size(0), Some((app_windows::MAX_W, app_windows::MAX_H)));
+            assert_eq!(desk.windows.size(0), Some((app_windows::SURE_W, app_windows::SURE_H)));
             desk.focus_app(TERMINAL_ID).unwrap();
             assert_eq!(desk.grid(), (319, 100));
             desk.compose(&mut b.screen).unwrap();

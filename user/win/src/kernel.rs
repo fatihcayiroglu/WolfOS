@@ -821,6 +821,36 @@ pub extern "win64" fn long_path_w(path: *const u16, to: *mut u16, room: u32) -> 
     }
     give_wide(&files::spelled(&full), to, room as usize)
 }
+/// Bytes of the disk a path is on: all, and free.
+fn room(path: Option<String>) -> Result<(u64, u64), u32> {
+    files::info(&path.map_or_else(files::current, |path| files::full(&path)))?;
+    wolfos::volume_room().map(|(all, free)| (all * 1024, free * 1024)).map_err(files::told)
+}
+/// Where the program wants to know.
+fn tell<T>(to: *mut T, value: T) {
+    if !to.is_null() {
+        // SAFETY: the program's.
+        unsafe { to.write_unaligned(value) }
+    }
+}
+/// `GetDiskFreeSpaceExW`
+pub extern "win64" fn room_ex_w(path: *const u16, mine: *mut u64, all: *mut u64, free: *mut u64) -> u32 {
+    answer(room(maybe_wide(path)).map(|(most, left)| {
+        tell(mine, left);
+        tell(all, most);
+        tell(free, left);
+    }))
+}
+/// `GetDiskFreeSpaceW`: in clusters of eight sectors of 512 bytes.
+pub extern "win64" fn room_w(path: *const u16, sectors: *mut u32, bytes: *mut u32, free: *mut u32, all: *mut u32) -> u32 {
+    let clusters = |bytes: u64| u32::try_from(bytes / 4096).unwrap_or(u32::MAX);
+    answer(room(maybe_wide(path)).map(|(most, left)| {
+        tell(sectors, 8);
+        tell(bytes, 512);
+        tell(free, clusters(left));
+        tell(all, clusters(most));
+    }))
+}
 /// 3 a disk; 1 there is none.
 fn drive(path: Option<String>) -> u32 {
     let full = path.map_or_else(files::current, |path| files::full(&path));

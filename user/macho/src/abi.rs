@@ -295,6 +295,43 @@ pub fn stat(linux: &[u8; STAT]) -> [u8; STAT] {
     out
 }
 
+pub const STATFS: usize = 2168;
+/// Linux' `statfs` as Darwin's with long file numbers: `at` is where the volume is.
+pub fn statfs(linux: &[u8; 120], at: &[u8]) -> [u8; STATFS] {
+    let long = |at: usize| u64::from_le_bytes(linux[at..at + 8].try_into().unwrap_or([0; 8]));
+    let mut out = [0; STATFS];
+    let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, &(long(8) as u32).to_le_bytes());
+    put(4, &(long(8) as u32).to_le_bytes());
+    // Blocks: all, free, free for this one; files, and room for how many.
+    for n in 0..5 {
+        put(8 + n * 8, &long(16 + n * 8).to_le_bytes());
+    }
+    put(48, &long(56).to_le_bytes());
+    // MNT_LOCAL, and MNT_RDONLY for what is only read.
+    put(64, &(0x1000 | (long(80) as u32 & 1)).to_le_bytes());
+    put(72, b"wolffs");
+    let at = &at[..at.len().min(1023)];
+    put(88, at);
+    put(1112, b"wolffs");
+    out
+}
+pub const STATVFS: usize = 64;
+/// The same as Darwin's `statvfs`, whose numbers of blocks have 32 bits.
+pub fn statvfs(linux: &[u8; 120]) -> [u8; STATVFS] {
+    let long = |at: usize| u64::from_le_bytes(linux[at..at + 8].try_into().unwrap_or([0; 8]));
+    let mut out = [0; STATVFS];
+    let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    for (to, from) in [(0, 8), (8, 72), (40, 56), (56, 64)] {
+        put(to, &long(from).to_le_bytes());
+    }
+    for (to, from) in [(16, 16), (20, 24), (24, 32), (28, 40), (32, 48), (36, 48)] {
+        put(to, &u32::try_from(long(from)).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    put(48, &(long(80) & 1).to_le_bytes());
+    out
+}
+
 /// The classes of the first 128 characters, as `<ctype.h>` has them: letter,
 /// control, digit, visible, small, mark, white, large, hexadecimal, blank.
 pub fn class(c: u8) -> u32 {

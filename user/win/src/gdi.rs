@@ -7,7 +7,10 @@
 //! can be asked what it is like, but drawing with it is refused.
 
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
-use core::mem;
+use core::{
+    mem,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 use crate::{Long, Unread, Word, either};
 use crate::font::{self, Look};
@@ -17,7 +20,18 @@ use crate::{memory, text};
 use wolfos_winpe::dib::{self, Layout};
 use wolfos_winpe::draw::{self, Brush, COPY_PATTERN, COPY_SOURCE, Painter, Picture, Pixels, Place, Point, Region};
 
-pub const SCREEN: (i32, i32) = (1024, 768);
+/// The whole screen, as programs see it: the largest window there can be.
+pub fn screen() -> (i32, i32) {
+    static SIZE: AtomicU32 = AtomicU32::new(0);
+    let mut size = SIZE.load(Relaxed);
+    if size == 0 {
+        // It stays so: programs ask at their start.
+        let (width, height) = wolfos::Window::most();
+        size = width << 16 | height;
+        SIZE.store(size, Relaxed);
+    }
+    ((size >> 16) as i32, (size & 0xffff) as i32)
+}
 
 /// A colour as programs write it, 0x00BBGGRR, and the other way around.
 pub fn colour(from: u32) -> u32 {
@@ -854,10 +868,10 @@ pub extern "win64" fn device_caps(hdc: Word, what: i32) -> i32 {
         // Version, a raster display, its size in millimetres and pixels.
         0 => 0x4000,
         2 => 1,
-        4 => SCREEN.0 * 254 / 960,
-        6 => SCREEN.1 * 254 / 960,
-        8 | 118 => SCREEN.0,
-        10 | 117 => SCREEN.1,
+        4 => screen().0 * 254 / 960,
+        6 => screen().1 * 254 / 960,
+        8 | 118 => screen().0,
+        10 | 117 => screen().1,
         12 => 32,
         14 => 1,
         // Pens, brushes and colours: any.
@@ -1219,7 +1233,7 @@ fn free_part(hdc: Word) -> Option<(Region, Map)> {
     let mut gdi = GDI.get();
     let dc = gdi.dc(hdc)?.clone();
     if dc.target == Target::Screen {
-        return Some((Region::of(Place::new(0, 0, SCREEN.0, SCREEN.1)), dc.map));
+        return Some((Region::of(Place::new(0, 0, screen().0, screen().1)), dc.map));
     }
     Some((gdi.free(&dc).moved(-dc.origin.0, -dc.origin.1), dc.map))
 }

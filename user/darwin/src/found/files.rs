@@ -34,7 +34,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSFileManager", parent: "NSObject", keeps: None, does: does! {
         "fileExistsAtPath:" exists; "fileExistsAtPath:isDirectory:" exists_as; "isReadableFileAtPath:" can::<4>; "isWritableFileAtPath:" can::<2>; "isExecutableFileAtPath:" can::<1>; "contentsOfDirectoryAtPath:error:" inside;
         "contentsAtPath:" contents; "createFileAtPath:contents:attributes:" create; "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" create_folder; "removeItemAtPath:error:" remove;
-        "moveItemAtPath:toPath:error:" rename; "copyItemAtPath:toPath:error:" copy; "currentDirectoryPath" here; "attributesOfItemAtPath:error:" facts; "homeDirectoryForCurrentUser" home; "displayNameAtPath:" shown;
+        "moveItemAtPath:toPath:error:" rename; "copyItemAtPath:toPath:error:" copy; "currentDirectoryPath" here; "attributesOfItemAtPath:error:" facts; "attributesOfFileSystemForPath:error:" volume_facts; "homeDirectoryForCurrentUser" home; "displayNameAtPath:" shown;
         "stringWithFileSystemRepresentation:length:" from_bytes; "URLsForDirectory:inDomains:" places;
     }, class_does: does! { "defaultManager" manager; } },
     Own { name: "NSSortDescriptor", parent: "NSObject", keeps: keeping::<Order>(), does: does! {
@@ -321,6 +321,17 @@ extern "C" fn facts(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
         (text::make("NSFilePosixPermissions"), number::whole((mode & 0o7777).into())),
         (text::make("NSFileModificationDate"), dates::make(time as f64 - dates::FROM)),
     ])
+}
+extern "C" fn volume_facts(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
+    let mut path = text::shown(path).into_bytes();
+    path.push(0);
+    match crate::file::volume_room(path.as_ptr()) {
+        Ok((all, free)) => table::make(&[(text::make("NSFileSystemSize"), number::unsigned(all)), (text::make("NSFileSystemFreeSize"), number::unsigned(free))]),
+        Err(_) => {
+            failed(error, 260);
+            null_mut()
+        }
+    }
 }
 extern "C" fn home(_: Id, _: Sel) -> Id {
     make(&text::home())

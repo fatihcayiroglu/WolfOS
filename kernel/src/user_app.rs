@@ -184,7 +184,7 @@ unsafe impl Sync for Images {}
 static IMAGES: Images = Images {
     room: UnsafeCell::new([0; PLACES[PACKED.len()]]),
     states: [const { AtomicU8::new(Images::PACKED) }; PACKED.len()],
-    models: UnsafeCell::new(packed::Models::NONE),
+    models: UnsafeCell::new(packed::Models::all(0)),
     in_use: AtomicBool::new(false),
 };
 impl Images {
@@ -2795,7 +2795,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
         | app_files::SYS_SEEK | app_files::SYS_LIST
-        | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO | app_files::SYS_SYNC
+        | app_files::SYS_REMOVE..=app_files::SYS_FILE_INFO | app_files::SYS_SYNC | app_files::SYS_VOLUME_ROOM
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_NOTICE
         | win_calls::SYS_WIN_ACCESS
         | win_calls::SYS_CLIP_SET..=win_calls::SYS_CLIP_GET
@@ -2805,6 +2805,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE
         | wolfos_model::audio_service::SYS_AUDIO_STATUS..=wolfos_model::audio_service::SYS_AUDIO_CLOSE
         | win_calls::SYS_WIN_TITLE..=win_calls::SYS_WIN_SIZE
+        | win_calls::SYS_WIN_MOST
         | wolfos_model::random_service::SYS_RANDOM
         | wolfos_model::font_service::SYS_FONTS
         | wolfos_model::questions::SYS_ASK

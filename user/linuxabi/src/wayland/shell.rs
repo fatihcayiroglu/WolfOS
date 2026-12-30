@@ -3,7 +3,7 @@
 use alloc::{string::String, vec::Vec};
 
 use super::{
-    Desk, Done, NO_REQUEST, Object, SCREEN, Server,
+    Desk, Done, NO_REQUEST, Object, Server,
     picture::{Picture, Place, near},
     place,
     surface::{Role, Surface},
@@ -289,7 +289,7 @@ impl<D: Desk> Server<D> {
                 let states: &[u32] = if top.active { &[4] } else { &[] };
                 let (object, version) = (top.object, top.version);
                 if version >= 4 {
-                    self.send(Message::new(object, 2).signed(SCREEN.0).signed(SCREEN.1));
+                    self.send(Message::new(object, 2).signed(self.screen.0).signed(self.screen.1));
                 }
                 self.send(Message::new(object, 0).signed(width).signed(height).numbers(states));
             }
@@ -301,7 +301,7 @@ impl<D: Desk> Server<D> {
                     let Some(Role::Toplevel(top)) = self.surfaces.get(&top).map(|s| &s.role) else { return None };
                     Some(Place::new(0, 0, top.size.0, top.size.1).moved(-(x + base.left), -(y + base.top)))
                 });
-                let place = positioner.place(&room.unwrap_or(Place::new(0, 0, SCREEN.0, SCREEN.1)));
+                let place = positioner.place(&room.unwrap_or(Place::new(0, 0, self.screen.0, self.screen.1)));
                 if let Some(Role::Popup(popup)) = self.surfaces.get_mut(&id).map(|s| &mut s.role) {
                     popup.place = place;
                 }
@@ -342,7 +342,7 @@ impl<D: Desk> Server<D> {
             return Err((surface.xdg.unwrap_or(1), 3, "a picture before the program was told its size"));
         }
         let place = self.window_of(id);
-        let wanted = (place.width().clamp(SMALLEST.0, SCREEN.0), place.height().clamp(SMALLEST.1, SCREEN.1));
+        let wanted = (place.width().clamp(SMALLEST.0, self.screen.0), place.height().clamp(SMALLEST.1, self.screen.1));
         let grabs = matches!(&surface.role, Role::Popup(popup) if popup.grabs);
         if grabs && self.root(id).is_some_and(|top| self.focus.is_some_and(|focus| self.root(focus) == Some(top))) {
             self.focus_on(Some(id));
@@ -392,7 +392,7 @@ impl<D: Desk> Server<D> {
             top.tried = None;
             return;
         }
-        let size = (size.0.clamp(1, SCREEN.0), size.1.clamp(1, SCREEN.1));
+        let size = (size.0.clamp(1, self.screen.0), size.1.clamp(1, self.screen.1));
         top.asked = Some(0);
         if self.sized(id, size).is_err() {
             // It can't be shown: as if it were closed.

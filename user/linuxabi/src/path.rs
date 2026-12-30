@@ -2,6 +2,8 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use crate::proc;
+
 /// The longest path, with its zero.
 pub const MOST: usize = 4096;
 /// The longest name WolfOS has room for.
@@ -44,6 +46,9 @@ pub enum Place {
     Devices,
     /// `/proc/self/exe`
     Program,
+    /// The other files of `/proc`, and its folders with what is in them.
+    Told(proc::Told),
+    Proc(Vec<(String, bool)>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,7 +84,7 @@ pub fn place(full: &str) -> Option<Place> {
         };
     }
     if let Some(name) = under("proc") {
-        return (name == "self/exe").then_some(Place::Program);
+        return if name == proc::PROGRAM { Some(Place::Program) } else { proc::file(name).map(Place::Told).or_else(|| proc::folder(name).map(Place::Proc)) };
     }
     if let Some(rest) = under("wolfos") {
         return Some(Place::Whole(rest.into()));
@@ -131,6 +136,8 @@ mod tests {
         assert_eq!(place("/dev/sda"), None);
         assert_eq!(place("/proc/self/exe"), Some(Place::Program));
         assert_eq!(place("/proc/1/mem"), None);
+        assert_eq!(place("/proc/self/maps"), Some(Place::Told(proc::Told::Regions)));
+        assert!(matches!(place("/proc"), Some(Place::Proc(all)) if all.contains(&("self".into(), true))));
         assert_eq!(place("/wolfos/documents/a.txt"), Some(Place::Whole("documents/a.txt".into())));
         assert_eq!(from_native("data/linux/bin/rg", "data/linux/"), "/bin/rg");
         assert_eq!(from_native("/documents/a", "data/linux/"), "/wolfos/documents/a");

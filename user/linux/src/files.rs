@@ -26,8 +26,10 @@ use wolfos::{File, NewFile};
 use wolfos_linuxabi::{
     errno::*,
     family::{Board, file as hash},
+    notes::{self, There},
     path::{self, Device, Place},
-    record::{self, About},
+    proc::Told,
+    record::{self, About, Volume},
 };
 
 /// A file up to this size is read whole when it is opened: WolfOS has few open
@@ -470,6 +472,7 @@ pub enum What {
     File(Rc<Body>),
     Folder,
     Device(Device),
+    Told(Told),
 }
 
 /// Where a path is on the volume, without a `/` at its end.
@@ -478,7 +481,7 @@ fn native(full: &str) -> Result<String, u64> {
         Place::Own(rest) => format!("{}{rest}", kind::own()),
         Place::Whole(rest) => rest,
         Place::Program => native(&program())?,
-        Place::Device(_) | Place::Devices => return Err(EACCES),
+        Place::Device(_) | Place::Devices | Place::Told(_) | Place::Proc(_) => return Err(EACCES),
     };
     if path::split(full).1.len() > path::NAME { Err(ENAMETOOLONG) } else { Ok(found.trim_end_matches('/').into()) }
 }
@@ -512,11 +515,36 @@ fn look(native: &str) -> Result<wolfos::Info, u64> {
     wolfos::file_info(native)
 }
 
+/// Where a path is; who the person is said is told if the volume doesn't have it.
+fn place(full: &str) -> Option<Place> {
+    match full {
+        "/etc/passwd" | "/etc/group" if native(full).is_ok_and(|native| look(&native).is_err()) => {
+            Some(Place::Told(if full == "/etc/group" { Told::Groups } else { Told::People }))
+        }
+        _ => path::place(full),
+    }
+}
+
+/// What volume a path is on.
+pub fn volume(full: &str) -> Result<Volume, u64> {
+    about(full)?;
+    let memory = |kind| Volume { kind, ..Volume::default() };
+    Ok(match path::place(full) {
+        Some(Place::Told(_) | Place::Proc(_) | Place::Program) => memory(Volume::PROC),
+        Some(Place::Device(_) | Place::Devices) => Volume { writes: true, ..memory(Volume::MEMORY) },
+        place => {
+            let (all, free) = wolfos::volume_room()?;
+            Volume { kind: Volume::WOLFFS, all, free, writes: matches!(place, Some(Place::Own(_))) }
+        }
+    })
+}
+
 pub fn about(full: &str) -> Result<About, u64> {
     let number = path::number(full);
-    let info = match path::place(full).ok_or(ENOENT)? {
+    let info = match place(full).ok_or(ENOENT)? {
         Place::Device(_) => return Ok(About { number, mode: record::DEVICE | 0o666, ..About::default() }),
-        Place::Devices => wolfos::Info { size: 0, folder: true, own: false, date: 0 },
+        Place::Told(_) => wolfos::Info { size: 0, folder: false, own: false, date: 0 },
+        Place::Devices | Place::Proc(_) => wolfos::Info { size: 0, folder: true, own: false, date: 0 },
         _ => {
             let native = native(full).map_err(|errno| if errno == EACCES { ENOENT } else { errno })?;
             match opened(&native) {
@@ -549,9 +577,10 @@ pub struct How {
 }
 
 pub fn open(full: &str, how: How) -> Result<What, u64> {
-    match path::place(full) {
+    match if how.writes || how.makes { path::place(full) } else { place(full) } {
         Some(Place::Device(device)) => return Ok(What::Device(device)),
-        Some(Place::Devices) => return if how.writes { Err(EISDIR) } else { Ok(What::Folder) },
+        Some(Place::Told(told)) => return if how.writes || how.empties { Err(EACCES) } else { Ok(What::Told(told)) },
+        Some(Place::Devices | Place::Proc(_)) => return if how.writes { Err(EISDIR) } else { Ok(What::Folder) },
         // Nothing can be made there.
         None => return Err(if how.makes { EACCES } else { ENOENT }),
         _ => {}
@@ -730,9 +759,13 @@ pub fn from_native(path: &str) -> String {
 /// What is in a folder: name, and whether it is a folder.
 pub fn entries(full: &str) -> Result<Vec<(String, bool)>, u64> {
     let mut all = Vec::new();
-    if full == "/dev" {
-        all.extend(path::DEVICES.iter().map(|(name, _)| (String::from(*name), false)));
-        return Ok(all);
+    match path::place(full) {
+        Some(Place::Devices) => {
+            all.extend(path::DEVICES.iter().map(|(name, _)| (String::from(*name), false)));
+            return Ok(all);
+        }
+        Some(Place::Proc(there)) => return Ok(there),
+        _ => {}
     }
     let native = native(full)?;
     let folder = if native.is_empty() { "/" } else { &native };
@@ -742,4 +775,28 @@ pub fn entries(full: &str) -> Result<Vec<(String, bool)>, u64> {
         Err(errno) => return Err(errno),
     }
     Ok(all)
+}
+
+/// How many files of a folder are looked at closely at a time.
+const CLOSELY: usize = 64;
+
+/// What is at a path now, for who watches it, and what was there `before`. In a large
+/// folder some files are looked at closely each time, in `turn`, and all by and by.
+pub fn there(full: &str, before: &There, turn: usize) -> There {
+    // What it is on the volume: what this process has not saved others don't see either.
+    let mark = |full: &str| {
+        let native = native(full).ok()?;
+        wolfos::file_info(&native).ok().map(|info| (info.size, info.date))
+    };
+    if !is_folder(full) {
+        return mark(full).map_or(There::Nothing, There::File);
+    }
+    let Ok(all) = entries(full) else { return There::Nothing };
+    let old = |name: &str| if let There::Folder(old) = before { old.get(name).and_then(|entry| entry.mark) } else { None };
+    let groups = all.len().div_ceil(CLOSELY).max(1);
+    let entries = all.into_iter().enumerate().map(|(n, (name, folder))| {
+        let mark = if !folder && n % groups == turn % groups { mark(&path::full(full, &name)) } else { old(&name) };
+        (name, notes::Entry { folder, mark })
+    });
+    There::Folder(entries.collect())
 }

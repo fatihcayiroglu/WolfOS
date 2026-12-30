@@ -57,7 +57,7 @@ const OWN: &str = "data/win/";
 /// mapping, and WolfOS makes none larger.
 pub const MOST: usize = 16 * 1024 * 1024;
 
-fn told(errno: u64) -> u32 {
+pub fn told(errno: u64) -> u32 {
     match errno {
         2 => FILE_NOT_FOUND,
         11 | 16 => SHARING_VIOLATION,

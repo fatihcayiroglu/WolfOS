@@ -54,6 +54,10 @@ impl Desk for Screen {
     type Window = Window;
     type Reader = Reader;
 
+    fn screen(&self) -> (i32, i32) {
+        let (width, height) = Window::most();
+        (width as i32, height as i32)
+    }
     fn size_of(&self, file: &Rc<Open>) -> u64 {
         if let Kind::File(body) = &file.kind { body.size() } else { 0 }
     }

@@ -139,6 +139,7 @@ impl Linux {
         let (from, to) = (crate::memory::FROM, crate::memory::TO);
         self.let_go(from, to - from)?;
         self.twice.clear();
+        self.words = words.to_vec();
         self.space.unmap(from, to - from)?;
         self.brk = (from, from);
         let base = self.place(&main)?;

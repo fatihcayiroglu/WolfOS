@@ -56,6 +56,11 @@ pub const SYS_FILE_INFO: u64 = 80;
 /// (ADR-0482). CLOSE saves a file so that a reader finds the old or the new
 /// one whatever happens; only SYNC says that the new one stays.
 pub const SYS_SYNC: u64 = 88;
+/// VOLUME_ROOM (105: `ROOM_ALL` or `ROOM_FREE`, 0, 0): KiB of the volume programs
+/// write on; -EIO if it can't be read (ADR-0563).
+pub const SYS_VOLUME_ROOM: u64 = 105;
+pub const ROOM_ALL: u64 = 0;
+pub const ROOM_FREE: u64 = 1;
 pub const INFO_BYTES: usize = 16;
 /// With this in the length, a third u64 follows: when it was last written,
 /// in seconds since 1970, or 0 if that is not known (ADR-0516).
@@ -207,6 +212,8 @@ pub trait Store {
     fn changed(&mut self, _path: &str) -> Option<u64> {
         None
     }
+    /// KiB of the volume programs write on: all, and free.
+    fn volume_room(&mut self) -> Option<(u64, u64)>;
     /// Whether `read_file` of `path` would not wait for the disk (ADR-0481).
     /// If not, it is on its way: ask again as `who`.
     fn ready(&mut self, _who: u64, _path: &str) -> bool {
@@ -578,6 +585,12 @@ impl<const N: usize, const W: usize, const C: usize> AppFiles<N, W, C> {
                 self.change(pid, program, number, args, memory, store).err().unwrap_or(0)
             }
             SYS_FILE_INFO => Self::info(own, program, args, memory, store),
+            SYS_VOLUME_ROOM => match (args, store.volume_room()) {
+                ([ROOM_ALL, 0, 0], Some((all, _))) => all,
+                ([ROOM_FREE, 0, 0], Some((_, free))) => free,
+                ([ROOM_ALL | ROOM_FREE, 0, 0], None) => EIO,
+                _ => EINVAL,
+            },
             SYS_WRITE => self.write(pid, args, memory, store, scratch),
             SYS_SEEK => self.seek(pid, args),
             SYS_LIST => Self::list(own, args, memory, store),
@@ -1147,6 +1160,18 @@ mod tests {
         assert!(![SYS_REMOVE, SYS_RENAME, SYS_MAKE_FOLDER, SYS_FILE_INFO].contains(&SYS_SYNC));
     }
 
+    #[test]
+    fn a_program_is_told_how_much_room_there_is() {
+        assert_eq!(SYS_VOLUME_ROOM, c_sdk_number("SYS_VOLUME_ROOM") as u64);
+        let ask = |store: &mut Files, args| Small::new().call(5, "note", SYS_VOLUME_ROOM, args, &mut page_with(""), store, &mut [0; 64]);
+        let mut there = Files::seeded();
+        assert_eq!((ask(&mut there, [0; 3]), ask(&mut there, [1, 0, 0])), (4096, 1000));
+        for args in [[2, 0, 0], [0, 1, 0], [1, 0, 1]] {
+            assert_eq!(ask(&mut there, args), EINVAL);
+        }
+        assert_eq!(ask(&mut Files::default(), [0; 3]), EIO);
+    }
+
     /// A program's memory: one page at 0x40_0000; only its second half is
     /// writable.
     struct Page([u8; 4096]);
@@ -1195,6 +1220,9 @@ mod tests {
     impl Store for Files {
         fn changed(&mut self, path: &str) -> Option<u64> {
             path.starts_with("data/note/").then_some(1_800_000_000)
+        }
+        fn volume_room(&mut self) -> Option<(u64, u64)> {
+            (!self.files.is_empty()).then_some((4096, 1000))
         }
         fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail> {
             match path {
@@ -1304,6 +1332,7 @@ mod tests {
         fn remove(&mut self, path: &str) -> Result<(), Fail> { self.0.remove(path) }
         fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> { self.0.rename(from, to) }
         fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> { self.0.info(path) }
+        fn volume_room(&mut self) -> Option<(u64, u64)> { self.0.volume_room() }
         fn ready(&mut self, who: u64, path: &str) -> bool {
             self.1.push(format!("{who} reads {path}"));
             false
@@ -1882,6 +1911,7 @@ mod tests {
         fn remove(&mut self, path: &str) -> Result<(), Fail> { self.files.remove(path) }
         fn rename(&mut self, from: &str, to: &str) -> Result<(), Fail> { self.files.rename(from, to) }
         fn info(&mut self, path: &str) -> Result<(u64, bool), Fail> { self.files.info(path) }
+        fn volume_room(&mut self) -> Option<(u64, u64)> { self.files.volume_room() }
         fn room(&mut self, _: u64, _: usize) -> bool { self.room }
         fn parts(&mut self, _: Option<&str>) -> Option<&mut dyn Parts> { Some(self) }
     }

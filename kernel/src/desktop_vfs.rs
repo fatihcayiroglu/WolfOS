@@ -171,6 +171,10 @@ impl Store for MountedStore<'_> {
         self.primary.rename(from, to)
     }
 
+    fn volume_room(&mut self) -> Option<(u64, u64)> {
+        self.primary.volume_room()
+    }
+
     fn changed(&mut self, path: &str) -> Option<u64> {
         if self.system(path) { None } else { self.primary.changed(path) }
     }
@@ -214,6 +218,7 @@ mod tests {
     }
 
     impl Store for Primary {
+        fn volume_room(&mut self) -> Option<(u64, u64)> { None }
         fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail> {
             let b = self.files.get(path).ok_or(Fail::NotFound)?;
             out.get_mut(..b.len()).ok_or(Fail::TooLarge)?.copy_from_slice(b);
