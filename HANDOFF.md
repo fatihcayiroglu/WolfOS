@@ -10,9 +10,12 @@
 - 0548: ECM, NCM, RNDIS. Model `model/src/usb_net.rs`, çekirdek `usb_host/network.rs`, yönlendirme `net_route.rs`.
   `make desktop-usb-network-smoke` dört bölümüyle geçti. Fiziksel aygıt denenmedi. Diğer USB sınamaları koşuyor.
 - Windows (1/2 işlemci × 32/64 bit), Linux, macOS sınamaları `c8efcce`e kadar geçti. `pe32` üzerinde tam `make test` ve P0 koşmadı.
+- Diğer USB sınamaları (usb, camera, bluetooth, usb-sound, touchpad, protected-desktop) 0548 ile geçti.
+- 0549 kalıcı Bluetooth: `model/src/bond_seal.rs`, `kernel/src/bond_keys.rs`; anahtar parolanın özel yarısından gelir. Yeniden başlatma
+  sınaması geçti (`qemu_desktop_bluetooth_smoke.py` son bölümü).
 - Deneme kolaylığı: `scripts/usbredir_network_device.py` yazılım telefonu ve adaptörüdür, çerçeveleri UDP ile QEMU'nun ağına gider.
 - Sırada: 705 merge, pe32'nin yerel kapısı, yeni PR; sonra donanım, uygulama ve güvenlik kalemleri.
-- Boş: ADR 0549, sistem çağrısı 98.
+- Boş: ADR 0550, sistem çağrısı 98.
 
 ## Güncelleme 2026-12-30 (8) — 32 bitlik Windows, PR 705'te kurulum hatası
 
