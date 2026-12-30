@@ -437,7 +437,12 @@ impl<D: Desk> Server<D> {
                 self.send(Message::new(new, 0).number(2));
             }
             (Object::Frame, 0) => self.gone(id),
-            (Object::Frame, 1) => self.send(Message::new(id, 0).number(2)),
+            // One that draws its own is let: told otherwise, GTK asks for ever. The
+            // desktop's frame is there all the same.
+            (Object::Frame, 1) => {
+                let wanted = words.number().map_err(short)?;
+                self.send(Message::new(id, 0).number(wanted.min(2)))
+            }
             (Object::DataManager, 0) => self.add(words.number().map_err(short)?, Object::DataSource(Vec::new()), version)?,
             (Object::DataManager, 1) => self.add(words.number().map_err(short)?, Object::DataDevice, version)?,
             (Object::DataSource(mut kinds), 0) => {
