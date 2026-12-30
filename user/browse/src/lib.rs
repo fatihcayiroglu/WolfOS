@@ -3,15 +3,21 @@
 //!     browse [--ca FILE] [ADDRESS|FILE]
 //!
 //! It shows pages of the web: text, links, tables, pictures and forms, over
-//! TLS as `get` speaks it. It runs no scripts, keeps no cookies and tells
-//! servers nothing about the person but what they send. Bookmarks and saved
-//! files are in `data/browse`; what was visited is kept nowhere.
+//! TLS as `get` speaks it. It runs no scripts and tells servers nothing about
+//! the person but what they send. A site's cookies go back to that site alone
+//! and are forgotten with the window (ADR-0552). Bookmarks and saved files are in
+//! `data/browse`; what was visited is kept nowhere.
 //!
 //! Ctrl+L or F6 writes an address, Alt+Left and Alt+Right go back and on,
 //! F5 loads again, Escape stops. Tab goes through links and fields, Enter
 //! follows. Ctrl+F finds, F3 finds the next. Ctrl+D keeps a bookmark. Ctrl
-//! with +, - and 0 makes the page larger, smaller and as it was, and Ctrl+W
-//! leaves. `--ca` names another authority for servers, as for `get`.
+//! with +, - and 0 makes the page larger, smaller and as it was.
+//!
+//! Ctrl+T opens a tab, Ctrl+W closes it, and the window with the last; Ctrl+Tab
+//! or Ctrl+Page goes on to the next, with Shift or Page Up back, Ctrl with 1 to 9
+//! to one. A link opens behind with Ctrl or the middle button. Ctrl+Shift+T
+//! brings a closed one back, and Ctrl+Shift+Delete forgets all cookies.
+//! `--ca` names another authority for servers, as for `get`.
 #![no_std]
 
 extern crate alloc;
@@ -28,8 +34,10 @@ pub mod navigation;
 mod paint;
 #[path = "../../apps/picture.rs"]
 mod picture;
+#[path = "../../wolfbrowser/tabs.rs"]
+pub mod tabs;
 
-use wolfos::access::{Access, Role, CHECKED, DISABLED, LIVE};
+use wolfos::access::{Access, Role, CHECKED, DISABLED, LIVE, SELECTED};
 use alloc::{collections::{BTreeMap, VecDeque}, format, rc::Rc, string::String, vec::Vec};
 use wolfos::look::{Look, Theme};
 use wolfos::{ask, net, Event, Gfx, NewFile, Window, EV_BUTTON, EV_CLOSE, EV_KEY, EV_LOOK, EV_POINTER, EV_RESIZE, EV_SCALE, EV_WHEEL};
@@ -41,24 +49,31 @@ use wolfos_page::html::{Document, Id};
 use wolfos_page::layout::{self, Around, Layout, Show, Turned};
 use wolfos_page::style::{styles, Base, Style};
 use wolfos_page::{data, text};
+use wolfos_web::cookies::{same_site, Asked};
 use wolfos_web::http::{clean, Address};
 use wolfos_web::tls::Trust;
 
-use load::{Net, Waits, STOPPED};
+use load::{For, Net, Waits, STOPPED};
 use navigation::TabNavigation;
 use paint::{Hand, Measure, Painted, Place, Shrunk, Strip};
 use picture::Picture;
+use tabs::Tabs;
 
 const SIZE: (u32, u32) = (640, 440);
 /// A letter's width in what is around the page.
 const LETTER: i32 = 6;
-const TOP: i32 = 28;
+/// The tabs, and below them the bar with the address.
+const TABS: i32 = 20;
+const TOP: i32 = TABS + 28;
+/// A tab's width, if there is room, and that of the button for a new one.
+const TAB: i32 = 150;
+const NEW: i32 = 22;
 const BOTTOM: i32 = 16;
 /// The bar at the right that says which part of the page is seen.
 const SIDE: i32 = 8;
 const BUTTON: i32 = 24;
 /// The reload button, which stops while something comes.
-const RELOAD: (i16, i16, i16, i16) = (54, 4, 78, 24);
+const RELOAD: (i16, i16, i16, i16) = (54, TABS as i16 + 4, 78, TABS as i16 + 24);
 const ADDRESS: i32 = 84;
 
 const MOST_PAGE: usize = 4 << 20;
@@ -71,6 +86,12 @@ const BOOKMARKS: &str = "bookmarks";
 const MOST_BOOKMARKS: usize = 200;
 const ZOOMS: [i32; 11] = [50, 67, 80, 90, 100, 110, 125, 150, 200, 300, 400];
 const START: &str = "start:";
+/// On that page alone: have all cookies forgotten.
+const FORGET: &str = "start:forget";
+/// What the pages of tabs that are not shown may weigh together. One that is over
+/// it is brought again when it is looked at.
+const MOST_BEHIND: usize = 9 << 20;
+const MOST_CLOSED: usize = 10;
 const EAGAIN: u64 = 11;
 
 static mut LIST: Gfx = Gfx::new();
@@ -90,7 +111,11 @@ const TURKISH: &[(&str, &str)] = &[
     ("The page did not come", "Sayfa gelmedi"), ("Bookmarks", "Yer imleri"),
     ("Write an address above, or press Ctrl+L.", "Yukarıya bir adres yazın ya da Ctrl+L'ye basın."),
     ("No bookmarks yet. Ctrl+D keeps the page that is shown.", "Henüz yer imi yok. Ctrl+D gösterilen sayfayı ekler."),
-    ("WolfBrowser runs no scripts and keeps no cookies. What you visit is kept nowhere.", "WolfBrowser betik çalıştırmaz ve çerez saklamaz. Gezdikleriniz hiçbir yere yazılmaz."),
+    ("WolfBrowser runs no scripts. What you visit is kept nowhere.", "WolfBrowser betik çalıştırmaz. Gezdikleriniz hiçbir yere yazılmaz."),
+    ("Cookies", "Çerezler"), ("No site has kept cookies.", "Hiçbir site çerez bırakmadı."),
+    ("These sites have kept cookies, which only they get back, until this window is closed:", "Bu siteler çerez bıraktı; çerezler yalnızca onlara gider ve bu pencere kapanınca silinir:"),
+    ("Forget them now", "Şimdi sil"), ("cookies forgotten", "çerezler silindi"), ("New tab", "Yeni sekme"), ("Close tab", "Sekmeyi kapat"), ("Tab", "Sekme"),
+    ("opened in a tab behind", "arkada bir sekmede açıldı"), ("there are too many tabs", "çok fazla sekme var"), ("no tab was closed", "kapatılmış sekme yok"),
     ("Pages that need scripts may be empty.", "Betik gerektiren sayfalar boş görünebilir."),
     ("the server did not prove its name", "sunucu adını kanıtlayamadı"), ("the answer is not HTTP", "yanıt HTTP değil"),
     ("the answer was cut off", "yanıt yarıda kesildi"), ("the address is not one", "adres geçersiz"),
@@ -215,6 +240,20 @@ enum On {
 }
 const BAR: [On; 6] = [On::Back, On::Forward, On::Reload, On::Address, On::Star, On::Home];
 
+/// A tab that is not shown.
+#[derive(Default)]
+struct Behind {
+    title: String,
+    /// None once it was given back, or if it never came.
+    page: Option<Page>,
+    /// Asked for once it is looked at.
+    wanted: Option<(String, Asked)>,
+    address: String,
+    history: Option<TabNavigation>,
+    left_at: VecDeque<(String, i32)>,
+    scroll: (i32, i32),
+}
+
 /// Only closing the window ends it.
 struct Closed;
 
@@ -225,6 +264,10 @@ struct Browser {
     look: Look,
     zoom: i32,
     keys: u8,
+    /// The shown tab's own are below.
+    tabs: Tabs<Behind>,
+    /// The addresses of closed tabs, the last at the end.
+    closed: Vec<String>,
     page: Page,
     tab: TabNavigation,
     /// What is shown or was asked for, if that did not come.
@@ -332,6 +375,11 @@ impl Page {
             }
         }
         self.stops = stops;
+    }
+
+    /// About how many bytes it takes.
+    fn weight(&self) -> usize {
+        self.document.len() * 400 + self.layout.pieces.len() * 100 + self.sheets.iter().map(String::len).sum::<usize>() + self.pictures.bytes
     }
 
     /// Whether a person writes in a part of the page.
@@ -456,7 +504,7 @@ impl Browser {
     }
 
     /// The page at `to`. What is no page is kept as a file.
-    fn bring(&mut self, to: &From, form: Option<&str>) -> Result<Came, &'static str> {
+    fn bring(&mut self, to: &From, form: Option<&str>, asked: Asked) -> Result<Came, &'static str> {
         let (from, kind, bytes, over, status) = match to {
             From::Here => return Ok(Came::Page(Page::new(From::Here, &self.start_page()))),
             From::File(path) => {
@@ -469,7 +517,7 @@ impl Browser {
             }
             From::Web(address) => {
                 self.allowed()?;
-                let (address, mut answer) = self.net.ask(address, form)?;
+                let (address, mut answer) = self.net.ask(address, form, For::Page(asked))?;
                 let kind = String::from(answer.header("content-type").unwrap_or(""));
                 let plain = kind.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
                 let attached = answer.header("content-disposition").is_some_and(|told| told.trim_start().get(..10).is_some_and(|start| start.eq_ignore_ascii_case("attachment")));
@@ -545,7 +593,7 @@ impl Browser {
                 }
                 Err(from) => from,
             };
-            match self.part(&from, MOST_SHEET) {
+            match self.part(&page.from, &from, MOST_SHEET) {
                 Ok(bytes) => page.sheets.push(text::decode(&bytes, Some("text/css; charset=utf-8"))),
                 Err(STOPPED) => {
                     lost += 1;
@@ -559,14 +607,15 @@ impl Browser {
         }
     }
 
-    /// Something a page needs.
-    fn part(&mut self, from: &From, most: usize) -> Result<Vec<u8>, &'static str> {
+    /// Something the page at `of` needs.
+    fn part(&mut self, of: &From, from: &From, most: usize) -> Result<Vec<u8>, &'static str> {
         match from {
             From::Here => Err("failed"),
             From::File(path) => load::file(path, most),
             From::Web(address) => {
                 self.allowed()?;
-                let (_, mut answer) = self.net.ask(address, None)?;
+                let what = if let From::Web(page) = of { For::Part(page) } else { For::Page(Asked::Link) };
+                let (_, mut answer) = self.net.ask(address, None, what)?;
                 if answer.status != 200 {
                     return Err("failed");
                 }
@@ -586,7 +635,7 @@ impl Browser {
         let room = MOST_PICTURES.saturating_sub(self.page.pictures.bytes).min(MOST_PICTURE);
         let bytes = match data::read(&name) {
             Some((_, bytes)) => Ok(bytes),
-            None => From::parse(&name).ok_or("the address is not one").and_then(|from| self.part(&from, room)),
+            None => From::parse(&name).ok_or("the address is not one").and_then(|from| { let of = self.page.from.clone(); self.part(&of, &from, room) }),
         };
         self.net.waits.end();
         if bytes == Err(STOPPED) {
@@ -610,10 +659,10 @@ impl Browser {
 
     /// Go to an address as it was typed or kept.
     fn go(&mut self, to: &str) {
-        self.visit(to, None, None);
+        self.visit(to, None, None, Asked::Own);
     }
 
-    fn visit(&mut self, to: &str, form: Option<&str>, step: Option<bool>) {
+    fn visit(&mut self, to: &str, form: Option<&str>, step: Option<bool>, asked: Asked) {
         let ticket = match step {
             None => self.tab.begin(to),
             Some(false) => self.tab.back(),
@@ -621,7 +670,7 @@ impl Browser {
         };
         let Ok(ticket) = ticket else { return self.say("this address leads nowhere here") };
         let target = String::from(self.tab.target(ticket).unwrap_or(to));
-        let done = self.open(&target, form, false);
+        let done = self.open(&target, form, false, asked);
         let _ = self.tab.finish(ticket, done);
     }
 
@@ -635,7 +684,7 @@ impl Browser {
     }
 
     /// Show what is at `target`; whether it came.
-    fn open(&mut self, target: &str, form: Option<&str>, again: bool) -> bool {
+    fn open(&mut self, target: &str, form: Option<&str>, again: bool, asked: Asked) -> bool {
         let (whole, name) = target.split_once('#').map_or((target, ""), |(whole, name)| (whole, name));
         let Some(to) = From::parse(whole) else {
             self.say("this address leads nowhere here");
@@ -652,7 +701,7 @@ impl Browser {
         self.say("looking");
         self.net.waits.begin();
         let _ = self.draw();
-        let came = self.bring(&to, form);
+        let came = self.bring(&to, form, asked);
         let done = match came {
             Ok(Came::Page(mut page)) => {
                 self.sheets(&mut page);
@@ -698,11 +747,16 @@ impl Browser {
         if self.page.from != From::Here {
             (self.address, self.field) = (self.page.from.text(), Field::new(&self.page.from.text()));
         }
+        self.name();
+        self.dress();
+        println!("browse: shown, {} by {}", self.page.layout.width, self.page.layout.height);
+    }
+
+    /// Call the window as the page.
+    fn name(&self) {
         let title = self.page.document.title();
         let title = if title.is_empty() { String::from("WolfBrowser") } else { format!("{} - WolfBrowser", short(&title, 18)) };
         let _ = self.net.waits.window.title(&title);
-        self.dress();
-        println!("browse: shown, {} by {}", self.page.layout.width, self.page.layout.height);
     }
 
     /// Go to the part of the page called `name`.
@@ -725,7 +779,16 @@ impl Browser {
             }
             html += "</ul>";
         }
-        html += &format!("<hr><p>{} {}", self.own("WolfBrowser runs no scripts and keeps no cookies. What you visit is kept nowhere."), self.own("Pages that need scripts may be empty."));
+        html += &format!("<h2>{}</h2>", self.own("Cookies"));
+        let jar = self.net.jar.borrow();
+        let sites = jar.sites();
+        if sites.is_empty() {
+            html += &format!("<p>{}", self.own("No site has kept cookies."));
+        } else {
+            html += &format!("<p>{} <b>{}</b><p><a href=\"{FORGET}\">{}</a>", self.own("These sites have kept cookies, which only they get back, until this window is closed:"),
+                escaped(&sites.join(", ")), self.own("Forget them now"));
+        }
+        html += &format!("<hr><p>{} {}", self.own("WolfBrowser runs no scripts. What you visit is kept nowhere."), self.own("Pages that need scripts may be empty."));
         html
     }
 
@@ -760,8 +823,16 @@ impl Browser {
 
     // What the person does.
 
-    /// Use a link or a field.
-    fn press(&mut self, id: Id) {
+    /// Whether the page shown leads to one of its own site.
+    fn leads(&self, to: &From, form: bool) -> Asked {
+        match (&self.page.from, to) {
+            (From::Web(from), From::Web(to)) if !same_site(from, to) => if form { Asked::Form } else { Asked::Link },
+            _ => Asked::Own,
+        }
+    }
+
+    /// Use a link or a field; a link `behind` in another tab.
+    fn press(&mut self, id: Id, behind: bool) {
         match (self.page.control(id), self.page.document.name(id)) {
             (Some(Kind::Button(Press::Send)), _) => self.send(id),
             (Some(Kind::Button(Press::Reset)), _) => {
@@ -787,27 +858,170 @@ impl Browser {
             }
             (None, _) => {
                 let href = String::from(self.page.document.attribute(id, "href").unwrap_or(""));
-                self.follow(&href, None);
+                let beside = self.page.document.attribute(id, "target").is_some_and(|target| target.eq_ignore_ascii_case("_blank"));
+                let words = self.page.document.words(id);
+                self.follow(&href, &words, behind, beside);
             }
         }
         self.stale = true;
     }
 
-    fn follow(&mut self, to: &str, form: Option<&str>) {
+    /// Go where a link leads, or have another tab go there, called `words` until
+    /// it was looked at.
+    fn follow(&mut self, to: &str, words: &str, behind: bool, beside: bool) {
+        if self.page.from == From::Here && to == FORGET {
+            return self.forget();
+        }
         let (whole, name) = to.split_once('#').map_or((to, None), |(whole, name)| (whole, Some(name)));
         let next = if whole.trim().is_empty() && to.contains('#') { Some(self.page.from.clone()) } else { self.page.base.join(whole) };
         match next {
             Some(next) => {
+                let asked = self.leads(&next, false);
                 let mut target = next.text();
                 if let Some(name) = name {
                     target += "#";
                     target += &clean(name);
                 }
-                // The browser's own page has names too.
-                self.visit(&target, form, None);
+                if !behind && !beside {
+                    // The browser's own page has names too.
+                    return self.visit(&target, None, None, asked);
+                }
+                let title = if words.trim().is_empty() { &target } else { words.trim() };
+                match self.tabs.add(Behind { title: title.into(), address: target.clone(), wanted: Some((target, asked)), ..Behind::default() }) {
+                    None => self.say("there are too many tabs"),
+                    Some(n) if beside && !behind => self.turn_to(n),
+                    Some(_) => self.say("opened in a tab behind"),
+                }
             }
             None => self.say(if to.trim_start().get(..11).is_some_and(|start| start.eq_ignore_ascii_case("javascript:")) { "scripts are not run" } else { "this address leads nowhere here" }),
         }
+    }
+
+    fn forget(&mut self) {
+        self.net.jar.borrow_mut().forget();
+        if self.page.from == From::Here && self.address == START {
+            self.open(START, None, true, Asked::Own);
+        }
+        println!("browse: cookies forgotten");
+        self.say("cookies forgotten");
+    }
+
+    // Tabs.
+
+    fn title(&self) -> String {
+        let title = self.page.document.title();
+        if !title.is_empty() { title } else if self.address == START { self.own("Start page").into() } else { self.address.clone() }
+    }
+
+    /// Put what is shown away as the tab it is.
+    fn put_away(&mut self) {
+        let title = self.title();
+        self.page.layout = Layout::default();
+        self.page.styles = Vec::new();
+        self.page.stops = Vec::new();
+        let came = !self.address.is_empty();
+        let page = core::mem::replace(&mut self.page, Page::empty());
+        *self.tabs.now() = Behind {
+            title,
+            page: came.then_some(page),
+            wanted: None,
+            address: core::mem::take(&mut self.address),
+            history: TabNavigation::new().ok().map(|new| core::mem::replace(&mut self.tab, new)),
+            left_at: core::mem::take(&mut self.left_at),
+            scroll: core::mem::take(&mut self.scroll),
+        };
+    }
+
+    /// Show the tab that is now the shown one.
+    fn take_out(&mut self) {
+        let tab = core::mem::take(self.tabs.now());
+        if let Some(history) = tab.history {
+            self.tab = history;
+        }
+        self.left_at = tab.left_at;
+        (self.address, self.field) = (tab.address.clone(), Field::new(&tab.address));
+        self.on = On::Page(None);
+        (self.over, self.found, self.held) = (None, None, false);
+        self.shrunk.clear();
+        self.stale = true;
+        match (tab.page, tab.wanted) {
+            (Some(page), _) => {
+                self.page = page;
+                self.dress();
+                self.scroll_to(tab.scroll);
+                self.name();
+                self.say("ready");
+            }
+            (None, Some((target, asked))) => self.visit(&target, None, None, asked),
+            // It was given back: once more, where it was left.
+            (None, None) => {
+                self.left_at.retain(|(page, _)| *page != tab.address);
+                self.left_at.push_back((tab.address.clone(), tab.scroll.1));
+                let target = tab.address;
+                self.open(&target, None, true, Asked::Own);
+            }
+        }
+        let shown = self.tabs.at();
+        println!("browse: tab {} of {}", shown + 1, self.tabs.len());
+        // All together may be too much.
+        let given = |tab: &Behind| tab.page.as_ref().map_or(0, Page::weight);
+        self.tabs.make_room(MOST_BEHIND, given, |tab| tab.page.as_ref().is_some_and(|page| page.filled.is_written()), |tab| tab.page = None);
+    }
+
+    fn turn_to(&mut self, n: usize) {
+        if n != self.tabs.at() && n < self.tabs.len() {
+            self.put_away();
+            self.tabs.show(n);
+            self.take_out();
+        }
+    }
+
+    /// A tab of the person's own, and the address to write.
+    fn new_tab(&mut self, address: &str) {
+        let tab = Behind { address: address.into(), wanted: Some((address.into(), Asked::Own)), ..Behind::default() };
+        match self.tabs.add(tab) {
+            Some(n) => {
+                self.turn_to(n);
+                if address == START {
+                    self.focus(On::Address);
+                }
+            }
+            None => self.say("there are too many tabs"),
+        }
+    }
+
+    /// Close a tab, and the window with the last.
+    fn close(&mut self, n: usize) -> Result<(), Closed> {
+        let shown = n == self.tabs.at();
+        if shown {
+            self.put_away();
+        }
+        let Some(gone) = self.tabs.close(n) else { return Err(Closed) };
+        if gone.address != START && !gone.address.is_empty() {
+            self.closed.push(gone.address);
+            if self.closed.len() > MOST_CLOSED {
+                self.closed.remove(0);
+            }
+        }
+        // Its page goes before another comes.
+        drop(gone.page);
+        if shown {
+            self.take_out();
+        }
+        self.stale = true;
+        Ok(())
+    }
+
+    /// The width of each tab, and where the button for a new one is.
+    fn tab_width(&self) -> i32 {
+        ((self.size.0 - NEW - 2) / self.tabs.len() as i32).clamp(1, TAB)
+    }
+
+    /// The tab at `x`, and whether it is where that is closed.
+    fn tab_at(&self, x: i32) -> Option<(usize, bool)> {
+        let wide = self.tab_width();
+        let n = usize::try_from(x / wide).ok().filter(|n| x >= 0 && *n < self.tabs.len())?;
+        Some((n, wide >= 40 && x % wide >= wide - 16))
     }
 
     fn send(&mut self, by: Id) {
@@ -816,7 +1030,10 @@ impl Browser {
         let secret = |from: &From| !matches!(from, From::Web(address) if !address.secure);
         match to {
             Some(to) if secret(&self.page.from) && !secret(&to) => self.say("the form would be readable on the way"),
-            Some(to) => self.visit(&to.text(), sent.body.as_deref(), None),
+            Some(to) => {
+                let asked = self.leads(&to, sent.body.is_some());
+                self.visit(&to.text(), sent.body.as_deref(), None, asked);
+            }
             None => self.say("this address leads nowhere here"),
         }
     }
@@ -866,11 +1083,11 @@ impl Browser {
 
     fn act(&mut self, on: On) {
         match on {
-            On::Back => self.visit("", None, Some(false)),
-            On::Forward => self.visit("", None, Some(true)),
+            On::Back => self.visit("", None, Some(false), Asked::Own),
+            On::Forward => self.visit("", None, Some(true), Asked::Own),
             On::Reload => {
                 let address = self.address.clone();
-                self.open(&address, None, true);
+                self.open(&address, None, true, Asked::Own);
             }
             On::Star => self.star(),
             On::Home => self.go(START),
@@ -881,7 +1098,7 @@ impl Browser {
                 }
             }
             On::Find => self.find_next(),
-            On::Page(Some(id)) => self.press(id),
+            On::Page(Some(id)) => self.press(id, self.keys & 1 != 0),
             On::Page(None) => {}
         }
     }
@@ -968,6 +1185,19 @@ impl Browser {
         let row = 40 * 100 / self.zoom.max(1);
         let sheet = (self.room().1 - 24).max(24);
         match event.code {
+            0x17 if control && shift => {
+                return match self.closed.pop() {
+                    Some(address) => self.new_tab(&address),
+                    None => self.say("no tab was closed"),
+                };
+            }
+            0x17 if control => return self.new_tab(START),
+            0x2b if control => return self.turn_to(self.tabs.beside(shift)),
+            0x4b | 0x4e if control => return self.turn_to(self.tabs.beside(event.code == 0x4b)),
+            0x4c if control && shift => return self.forget(),
+            // The ninth is the last, however many there are.
+            0x26 if control => return self.turn_to(self.tabs.len() - 1),
+            0x1e..=0x25 if control => return self.turn_to(usize::from(event.code) - 0x1e),
             0x0f if control => return self.focus(On::Address),
             0x3f => return self.focus(On::Address),
             0x15 if control => return self.act(On::Reload),
@@ -992,7 +1222,7 @@ impl Browser {
                 self.field = Field::new(&self.address);
                 return self.focus(On::Page(None));
             }
-            _ if control => return,
+            _ if control && !matches!(event.code, 0x28 | 0x58) => return,
             _ => {}
         }
         // Enter: a line sends its form, more lines take it.
@@ -1020,7 +1250,7 @@ impl Browser {
                     self.stale = true;
                     return;
                 }
-                (Some(_), 0x2c) => return self.press(id),
+                (Some(_), 0x2c) => return self.press(id, false),
                 _ => {}
             }
         }
@@ -1116,6 +1346,13 @@ impl Browser {
                 self.held = event.down && x >= self.size.0 - SIDE && (TOP..self.size.1 - BOTTOM).contains(&y);
                 if self.held {
                     self.slide(y);
+                } else if event.down && y < TABS {
+                    match self.tab_at(x) {
+                        Some((n, true)) => return self.close(n),
+                        Some((n, false)) => self.turn_to(n),
+                        None if x < self.tab_width() * self.tabs.len() as i32 + NEW => self.new_tab(START),
+                        None => {}
+                    }
                 } else if event.down && y < TOP {
                     let on = BAR.into_iter().find(|on| { let (left, wide) = Self::bar(*on, self.size.0); (left..left + wide).contains(&x) });
                     if let Some(on) = on {
@@ -1130,12 +1367,22 @@ impl Browser {
                     let stop = self.stop_at(x, y);
                     self.focus(On::Page(stop));
                     if let Some(id) = stop {
-                        self.press(id);
+                        self.press(id, self.keys & 1 != 0);
                     }
                 }
             }
-            // Ctrl+W and Ctrl+Q leave.
-            EV_KEY if event.down && self.keys & 1 != 0 && matches!(event.code, 0x1a | 0x14) => return Err(Closed),
+            // The middle button: a link behind, or a tab closed.
+            EV_BUTTON if event.code == 2 && event.down => {
+                if y < TABS {
+                    if let Some((n, _)) = self.tab_at(x) {
+                        return self.close(n);
+                    }
+                } else if let Some(id) = self.stop_at(x, y).filter(|id| self.page.control(*id).is_none()) {
+                    self.press(id, true);
+                }
+            }
+            EV_KEY if event.down && self.keys & 1 != 0 && event.code == 0x1a => return self.close(self.tabs.at()),
+            EV_KEY if event.down && self.keys & 1 != 0 && event.code == 0x14 => return Err(Closed),
             EV_KEY => self.key(event),
             _ => {}
         }
@@ -1182,18 +1429,43 @@ impl Browser {
         let loading = self.net.waits.loading.get();
         list.reset().rect(0, 0, w as u16, TOP as u16, colours.ground);
         access.reset();
+        // The tabs, and a button for another.
+        let wide = self.tab_width();
+        for n in 0..self.tabs.len() {
+            let shown = n == self.tabs.at();
+            let own = if shown { Some(self.title()) } else { None };
+            let title = own.as_deref().or_else(|| self.tabs.get(n).map(|tab| &*tab.title)).unwrap_or("");
+            let left = n as i32 * wide;
+            let strong = self.look.theme == Theme::Strong;
+            list.rect(left as i16 + 1, 2, (wide - 2).max(1) as u16, TABS as u16 - 2, if shown { colours.field } else if strong { colours.ground } else { colours.button });
+            if shown {
+                list.rect(left as i16 + 1, 2, (wide - 2).max(1) as u16, 2, colours.accent);
+            }
+            let ends = if wide >= 40 { 16 } else { 0 };
+            list.text(left as i16 + 6, 8, if shown { colours.text } else { colours.dim }, 1, cut(title, wide - ends - 10));
+            if ends != 0 {
+                list.text((left + wide - 13) as i16, 8, colours.dim, 1, "x");
+            }
+            if let Some(part) = access.add(Role::Item, self.own("Tab"), short(title, 90), (left, 2, wide, TABS - 2)) {
+                access.state(part, if shown { SELECTED } else { 0 });
+            }
+        }
+        let left = wide * self.tabs.len() as i32;
+        list.rect(left as i16 + 1, 2, NEW as u16 - 2, TABS as u16 - 2, if self.look.theme == Theme::Strong { colours.ground } else { colours.button });
+        list.text((left + (NEW - LETTER) / 2) as i16, 8, colours.text, 1, "+");
+        access.add(Role::Button, self.own("New tab"), "", (left, 2, NEW, TABS - 2));
         let mut on_part = None;
         let mut label = |list: &mut Gfx, on: On, sign: &str, name: &str, off: bool| {
             let (x, wide) = Self::bar(on, w);
-            list.rect(x as i16, 4, wide as u16, 20, if self.look.theme == Theme::Strong { colours.ground } else { colours.button });
-            list.text((x + (wide - width(sign)) / 2) as i16, 10, if off { colours.dim } else { colours.text }, 1, sign);
-            let part = access.add(Role::Button, name, "", (x, 4, wide, 20));
+            list.rect(x as i16, TABS as i16 + 4, wide as u16, 20, if self.look.theme == Theme::Strong { colours.ground } else { colours.button });
+            list.text((x + (wide - width(sign)) / 2) as i16, TABS as i16 + 10, if off { colours.dim } else { colours.text }, 1, sign);
+            let part = access.add(Role::Button, name, "", (x, TABS + 4, wide, 20));
             if let Some(part) = part {
                 access.state(part, if off { DISABLED } else { 0 });
             }
             if self.on == on {
                 on_part = part;
-                frame(list, (x - 1, 3, wide + 2, 22), colours.accent);
+                frame(list, (x - 1, TABS + 3, wide + 2, 22), colours.accent);
             }
         };
         label(list, On::Back, "<", self.own("Back"), !self.tab.can_back());
@@ -1202,8 +1474,8 @@ impl Browser {
         // The address, or what is written there.
         let writes = self.on == On::Address;
         let (x, wide) = Self::bar(On::Address, w);
-        list.rect(x as i16, 4, wide as u16, 20, colours.field);
-        frame(list, (x, 4, wide, 20), if writes { colours.accent } else { colours.dim });
+        list.rect(x as i16, TABS as i16 + 4, wide as u16, 20, colours.field);
+        frame(list, (x, TABS + 4, wide, 20), if writes { colours.accent } else { colours.dim });
         let text = if writes { self.field.text() } else { &self.address };
         let room = (wide - 10) / LETTER;
         let at = text.get(..self.field.at()).map_or(0, |before| before.chars().count() as i32);
@@ -1211,27 +1483,27 @@ impl Browser {
         let from = text.char_indices().nth(skip as usize).map_or(text.len(), |(at, _)| at);
         let seen = cut(&text[from..], room * LETTER);
         if writes && self.field.all {
-            list.rect(x as i16 + 5, 8, width(seen) as u16, 12, colours.accent);
+            list.rect(x as i16 + 5, TABS as i16 + 8, width(seen) as u16, 12, colours.accent);
         }
-        list.text(x as i16 + 5, 10, if writes && self.field.all { colours.on_accent } else { colours.text }, 1, seen);
+        list.text(x as i16 + 5, TABS as i16 + 10, if writes && self.field.all { colours.on_accent } else { colours.text }, 1, seen);
         if writes && !self.field.all {
-            list.rect((x + 5 + (at - skip) * LETTER) as i16, 8, 1, 12, colours.text);
+            list.rect((x + 5 + (at - skip) * LETTER) as i16, TABS as i16 + 8, 1, 12, colours.text);
         }
-        if let Some(part) = access.add(Role::Edit, self.own("Address"), short(text, 200), (x, 4, wide, 20)) {
+        if let Some(part) = access.add(Role::Edit, self.own("Address"), short(text, 200), (x, TABS + 4, wide, 20)) {
             access.cursor(part, at.min(200) as usize);
             on_part = if writes { Some(part) } else { on_part };
         }
         for (on, sign, name, state) in [(On::Star, if self.is_kept() { "*" } else { "+" }, "Bookmark", self.is_kept()), (On::Home, "=", "Start page", false)] {
             let (x, wide) = Self::bar(on, w);
-            list.rect(x as i16, 4, wide as u16, 20, if state { colours.accent } else if self.look.theme == Theme::Strong { colours.ground } else { colours.button });
-            list.text((x + (wide - LETTER) / 2) as i16, 10, if state { colours.on_accent } else { colours.text }, 1, sign);
-            let part = access.add(Role::Button, self.own(name), "", (x, 4, wide, 20));
+            list.rect(x as i16, TABS as i16 + 4, wide as u16, 20, if state { colours.accent } else if self.look.theme == Theme::Strong { colours.ground } else { colours.button });
+            list.text((x + (wide - LETTER) / 2) as i16, TABS as i16 + 10, if state { colours.on_accent } else { colours.text }, 1, sign);
+            let part = access.add(Role::Button, self.own(name), "", (x, TABS + 4, wide, 20));
             if let Some(part) = part {
                 access.state(part, if state { CHECKED } else { 0 });
             }
             if self.on == on {
                 on_part = part;
-                frame(list, (x - 1, 3, wide + 2, 22), colours.text);
+                frame(list, (x - 1, TABS + 3, wide + 2, 22), colours.text);
             }
         }
         // Which part of the page is seen.
@@ -1400,8 +1672,8 @@ fn main(args: wolfos::Args) -> i32 {
         None => START.into(),
     };
     let mut browser = Browser {
-        net: Net { waits: Rc::new(Waits::new(window, RELOAD)), config }, size: (SIZE.0 as i32, SIZE.1 as i32), percent: 100, look: Look::default(), zoom: 100, keys: 0,
-        page: Page::empty(), tab, address: String::new(), bookmarks: bookmarks(), left_at: VecDeque::new(), scroll: (0, 0), on: On::Page(None), field: Field::default(),
+        net: Net { waits: Rc::new(Waits::new(window, RELOAD)), config, jar: Default::default() }, size: (SIZE.0 as i32, SIZE.1 as i32), percent: 100, look: Look::default(), zoom: 100, keys: 0,
+        tabs: Tabs::new(Behind::default()), closed: Vec::new(), page: Page::empty(), tab, address: String::new(), bookmarks: bookmarks(), left_at: VecDeque::new(), scroll: (0, 0), on: On::Page(None), field: Field::default(),
         find: None, found: None, over: None, said: String::new(), strip: None, shrunk: Shrunk::default(), held: false, stale: true, stale_page: false,
     };
     let _ = browser.run(&first);

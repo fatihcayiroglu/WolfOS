@@ -433,9 +433,10 @@ fn a_form_is_sent_as_a_body() {
         tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
         String::from_utf8(request).unwrap()
     });
-    let mut answer = Answer::ask(Link::Plain(Tcp::to(port)), &Address::parse("http://a.test/f").unwrap(), Some("q=a+b")).unwrap();
+    let mut answer = Answer::ask(Link::Plain(Tcp::to(port)), &Address::parse("http://a.test/f").unwrap(), Some("q=a+b"), Some("id=1; b=2")).unwrap();
     assert_eq!(body(&mut answer).unwrap(), b"ok");
     let request = server.join().unwrap();
     assert!(request.starts_with("POST /f HTTP/1.1\r\nHost: a.test\r\n"), "{request}");
+    assert!(request.contains("\r\nCookie: id=1; b=2\r\n"), "{request}");
     assert!(request.contains("\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 5\r\n"), "{request}");
 }

@@ -80,6 +80,11 @@ pub enum Value {
 pub struct Filled(BTreeMap<Id, Value>);
 
 impl Filled {
+    /// Whether a person did anything with a form.
+    pub fn is_written(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     pub fn words(&self, document: &Document, id: Id) -> String {
         match self.0.get(&id) {
             Some(Value::Words(words)) => words.clone(),

@@ -6,6 +6,7 @@ use core::cell::{Cell, RefCell};
 use wolfos::net::{self, State, Stream};
 use wolfos::{Event, File, NewFile, Window, EV_BUTTON, EV_CLOSE, EV_KEY};
 use wolfos_web::ClientConfig;
+use wolfos_web::cookies::{same_site, Asked, Jar};
 use wolfos_web::http::{Address, Answer, Error, Link};
 use wolfos_web::tls::{Secure, Wire};
 
@@ -129,16 +130,40 @@ fn wire(number: u64) -> &'static str {
     short(Error::Wire(number))
 }
 
+/// What is asked for.
+#[derive(Clone, Copy)]
+pub enum For<'a> {
+    /// A page to look at.
+    Page(Asked),
+    /// Something the page at this address needs. Of another site it is asked for
+    /// without cookies, and leaves none.
+    Part(&'a Address),
+}
+
+impl For<'_> {
+    /// How cookies go with a request for `address`, which began at `first`.
+    fn cookies(self, first: &Address, address: &Address) -> Option<Asked> {
+        match self {
+            // Another site leads here.
+            For::Page(Asked::Own) if !same_site(first, address) => Some(Asked::Link),
+            For::Page(asked) => Some(asked),
+            For::Part(page) => same_site(page, address).then_some(Asked::Own),
+        }
+    }
+}
+
 pub struct Net {
     pub waits: Rc<Waits>,
     pub config: Arc<ClientConfig>,
+    /// All tabs' cookies, until the window closes.
+    pub jar: RefCell<Jar>,
 }
 
 impl Net {
     /// Ask for `address`, or send it a form. Where it moved to is followed,
     /// but never to where it can be read on the way.
-    pub fn ask(&self, address: &Address, form: Option<&str>) -> Result<(Address, Answer<Pipe>), &'static str> {
-        let (mut address, mut form) = (address.clone(), form);
+    pub fn ask(&self, address: &Address, form: Option<&str>, mut what: For<'_>) -> Result<(Address, Answer<Pipe>), &'static str> {
+        let (first, mut address, mut form) = (address, address.clone(), form);
         for _ in 0..=MOVES {
             let pipe = Pipe::open(&address.host, address.port, &self.waits).map_err(wire)?;
             let link = if address.secure {
@@ -146,13 +171,22 @@ impl Net {
             } else {
                 Link::Plain(pipe)
             };
-            let answer = Answer::ask(link, &address, form).map_err(short)?;
+            let (asked, now) = (what.cookies(first, &address), wolfos::time().unwrap_or(0));
+            let cookies = asked.and_then(|asked| self.jar.borrow().give(&address, asked, now));
+            let answer = Answer::ask(link, &address, form, cookies.as_deref()).map_err(short)?;
+            if asked.is_some() {
+                let mut jar = self.jar.borrow_mut();
+                answer.headers("set-cookie").for_each(|told| jar.take(told, &address, now));
+            }
             if !matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok((address, answer));
             }
             // What was sent once is not sent on to others.
             if answer.status < 307 {
                 form = None;
+                if let For::Page(Asked::Form) = what {
+                    what = For::Page(Asked::Link);
+                }
             }
             let next = answer.header("location").map(wolfos_web::http::clean).and_then(|to| address.follow(&to));
             let next = next.ok_or("moved to where this will not follow")?;

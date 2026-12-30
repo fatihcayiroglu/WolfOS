@@ -34,8 +34,8 @@ def openssl(*args, root: Path):
     subprocess.run(["openssl", *args], cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
-def certificates(root: Path):
-    """An authority, and certificates it vouches for."""
+def certificates(root: Path, also: str | None = None):
+    """An authority, and certificates it vouches for; `else` is for the host `also`."""
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
             "-subj", "/CN=WolfOS test authority", "-keyout", "ca.key", "-out", "ca.pem", root=root)
     past = ["-not_before", "20200101000000Z", "-not_after", "20210101000000Z"]
@@ -44,6 +44,7 @@ def certificates(root: Path):
         ("rsa", "IP:10.0.2.2", ["rsa:2048"], []),
         ("other", "DNS:wolfos.test", ["ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"], []),
         ("over", "IP:10.0.2.2", ["ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"], past),
+        *([("else", f"IP:{also}", ["ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"], [])] if also else []),
     ):
         (root / f"{name}.ext").write_text(f"subjectAltName={who}\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
         openssl("req", "-newkey", *key, "-nodes", "-subj", f"/CN={name}", "-keyout", f"{name}.key",
