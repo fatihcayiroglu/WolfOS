@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""The normal ISO, written as is to a USB stick, starts the desktop and
+leaves every disk as it found it (ADR-0600).
+
+The machine has a USB stick holding a byte-for-byte copy of the ISO, which
+is how a live USB is made (`dd` or any image writer), and two disks that
+belong to another operating system: one on SATA, one on NVMe, each with a
+GPT and an NTFS boot sector at its first partition. The firmware starts the
+stick; the desktop must come up, the terminal must answer `layout us`, and
+`poweroff` must switch the machine off. Afterwards the stick and both disks
+must hash as before: a live start writes nowhere, not even to itself.
+
+Machines: BIOS (SeaBIOS) and UEFI (OVMF) on q35 without a remapping unit,
+where WolfOS uses no disk controller at all, and UEFI with a VT-d unit,
+where the desktop does drive the NVMe controller and the USB host the
+stick is on. This is
+QEMU, not a physical machine: real firmware, sticks and disks are not
+tested here.
+"""
+from __future__ import annotations
+
+import hashlib
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from qemu_desktop_session_smoke import Qmp, wait_for
+from qemu_wolfdisplay_dual_head_smoke import connected_loopback
+
+OVMF_CODE = Path("/usr/share/OVMF/OVMF_CODE_4M.fd")
+OVMF_VARS = Path("/usr/share/OVMF/OVMF_VARS_4M.fd")
+DISK_BYTES = 80 << 20
+SECTOR = 512
+VTD = ["-device", "intel-iommu,aw-bits=48,intremap=on,caching-mode=on"]
+MACHINES = {
+    "bios": ([], False),
+    "uefi": ([], True),
+    "uefi-vtd": (VTD, True),
+}
+
+
+def foreign_disk(seed: int) -> bytes:
+    """A disk another system uses: a protective MBR, a GPT header and one
+    partition entry, an NTFS boot sector at 1 MiB, and data after it."""
+    rng = random.Random(seed)
+    disk = bytearray(rng.randbytes(DISK_BYTES))
+    disk[0:SECTOR] = bytes(SECTOR)
+    # Protective MBR: one 0xEE partition over the disk.
+    disk[446:462] = bytes([0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF]) + struct.pack("<II", 1, DISK_BYTES // SECTOR - 1)
+    disk[510:512] = b"\x55\xaa"
+    header = bytearray(SECTOR)
+    header[0:8] = b"EFI PART"
+    header[8:12] = struct.pack("<I", 0x00010000)
+    disk[SECTOR:2 * SECTOR] = header
+    ntfs = bytearray(rng.randbytes(SECTOR))
+    ntfs[0:11] = b"\xebR\x90NTFS    "
+    ntfs[510:512] = b"\x55\xaa"
+    disk[1 << 20:(1 << 20) + SECTOR] = ntfs
+    return bytes(disk)
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def keys(text: str) -> tuple[str, ...]:
+    symbols = {" ": "spc"}
+    return tuple(symbols.get(c, c) for c in text) + ("ret",)
+
+
+def boot(iso: Path, machine: str, work: Path) -> str:
+    extra, uefi = MACHINES[machine]
+    stick, sata, nvme = work / "stick.img", work / "sata.img", work / "nvme.img"
+    shutil.copyfile(iso, stick)
+    sata.write_bytes(foreign_disk(1))
+    nvme.write_bytes(foreign_disk(2))
+    before = {path.name: digest(path) for path in (stick, sata, nvme)}
+    firmware = []
+    if uefi:
+        variables = work / "vars.fd"
+        shutil.copyfile(OVMF_VARS, variables)
+        firmware = ["-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+                    "-drive", f"if=pflash,format=raw,file={variables}"]
+    host, guest = connected_loopback()
+    command = [
+        "qemu-system-x86_64", "-M", "q35", "-m", "1024M", "-smp", "2", "-vga", "std",
+        "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-nic", "none",
+        *firmware, *extra,
+        "-drive", f"if=none,id=stick,format=raw,file={stick}",
+        "-device", "qemu-xhci,id=usb", "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=0",
+        "-drive", f"if=none,id=sata,format=raw,file={sata}", "-device", "ide-hd,drive=sata,bus=ide.0",
+        "-drive", f"if=none,id=nvme,format=raw,file={nvme}", "-device", "nvme,drive=nvme,serial=foreign",
+        "-chardev", f"socket,id=wolfqmp,fd={guest.fileno()}", "-mon", "chardev=wolfqmp,mode=control",
+    ]
+    out = bytearray()
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, pass_fds=(guest.fileno(),))
+    guest.close()
+    try:
+        deadline = time.monotonic() + 240
+        qmp = Qmp(host, deadline)
+        wait_for(proc, out, b"focus=terminal\r\n", deadline)
+        start = len(out)
+        qmp.keys(*keys("layout us"))
+        wait_for(proc, out, b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n", deadline, start)
+        qmp.keys(*keys("poweroff"))
+        wait_for(proc, out, b"WOLFOS_ACPI_POWEROFF ", deadline, start)
+        proc.wait(timeout=max(1, deadline - time.monotonic()))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+        host.close()
+    serial = out.decode(errors="replace")
+    after = {path.name: digest(path) for path in (stick, sata, nvme)}
+    changed = [name for name in before if before[name] != after[name]]
+    if changed:
+        raise ValueError(f"{machine}: {', '.join(changed)} changed")
+    if "WOLFOS_PANIC" in serial or "WOLFOS_DESKTOP_UNAVAILABLE" in serial:
+        raise ValueError(f"{machine}: the desktop failed")
+    if proc.returncode != 0:
+        raise ValueError(f"{machine}: QEMU exited with {proc.returncode}")
+    attached = set(re.findall(r"(?m)^WOLFOS_DEVICE_ATTACHED name=(\w+) ", serial))
+    if extra:
+        # With the unit the desktop drives the NVMe disk and the USB host
+        # the stick is on (a second disk, the SATA one, is left alone).
+        if not {"nvme", "xhci"} <= attached:
+            raise ValueError(f"{machine}: controllers attached {sorted(attached)}")
+    elif attached or "WOLFOS_DEVICES_NOT_USED" not in serial:
+        raise ValueError(f"{machine}: a controller was used without a remapping unit")
+    return serial
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: live_usb_smoke.py wolfos-normal.iso [MACHINE...]")
+        return 2
+    iso = Path(sys.argv[1]).resolve()
+    chosen = sys.argv[2:] or list(MACHINES)
+    if any(MACHINES[m][1] for m in chosen) and not OVMF_CODE.is_file():
+        print(f"FAIL: OVMF missing at {OVMF_CODE}")
+        return 2
+    for machine in chosen:
+        with tempfile.TemporaryDirectory(prefix="wolfos-live-usb-") as work:
+            try:
+                serial = boot(iso, machine, Path(work))
+            except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
+                print(f"FAIL: {error}")
+                return 1
+        driven = ", ".join(sorted(set(re.findall(r"(?m)^WOLFOS_DEVICE_ATTACHED name=(\w+) ", serial)))) or "none"
+        print(f"PASS ({machine}, QEMU): the live USB started the desktop and powered off; "
+              f"the stick and both foreign disks are unchanged (controllers driven: {driven})", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
