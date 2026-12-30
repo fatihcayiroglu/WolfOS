@@ -10,6 +10,10 @@
 //!   message (ADR-0351), whose sender the kernel stamps: the receiver
 //!   knows the id came from the owner. An id carries a generation, so an
 //!   id of a region that is gone never reaches a later one.
+//! - The owner may let its family use a region (ADR-0542): each program that
+//!   is started, from then on, by one that may use it may use it too, and it
+//!   lives as long as any of them, also without its owner. That is how
+//!   programs that are one program for the person share what they have.
 //! - Taking a grant back detaches the region from that process at once.
 //!   When the owner ends, no one may attach the region again; its frames
 //!   go back when the last process using it detaches or ends, never
@@ -29,7 +33,9 @@ pub use user_heap::{Frames, Heap, PROT_READ, PROT_WRITE};
 
 /// `SHM_CREATE(count)`: the id of a new region of `count` pages.
 pub const SYS_SHM_CREATE: u64 = 43;
-/// `SHM_GRANT(region, pid, prot)`: 0; prot 0 takes the grant back.
+/// `SHM_GRANT(region, pid, prot)`: 0; prot 0 takes the grant back. Process 0
+/// is all that are started from now on by one that may use the region; taking
+/// that back lets no more of them in.
 pub const SYS_SHM_GRANT: u64 = 44;
 /// `SHM_ATTACH(region, prot)`: the address the region is attached at.
 pub const SYS_SHM_ATTACH: u64 = 45;
@@ -44,13 +50,13 @@ pub const fn is_shared_call(number: u64) -> bool {
 /// Regions that can exist at once.
 pub const REGIONS: usize = 8;
 /// The largest region, in pages.
-pub const MAX_PAGES: usize = 16;
+pub const MAX_PAGES: usize = 64;
 /// Pages all regions may hold together.
-pub const TOTAL_PAGES: usize = 64;
+pub const TOTAL_PAGES: usize = 160;
 /// Regions one process may own.
 pub const PER_OWNER: usize = 2;
 /// Processes, besides the owner, one region may be granted to.
-pub const GRANTS: usize = 4;
+pub const GRANTS: usize = 7;
 /// Processes one region may be attached to at once: the owner and its
 /// grantees.
 const ATTACHED: usize = GRANTS + 1;
@@ -71,6 +77,9 @@ pub enum Fail {
 struct Grant {
     pid: u64,
     prot: u64,
+    /// It came with the start of `pid`, which was there then: only such a
+    /// grant outlives the owner, so none is for a process that never ends.
+    family: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +93,9 @@ struct Region {
     owner: u64,
     /// False once the owner ended: no new grant or attach.
     owner_alive: bool,
+    /// What a program started by one that has it may do with it, 0 for
+    /// nothing: then the region outlives its owner while anyone has it.
+    family: u64,
     generation: u64,
     frames: [u64; MAX_PAGES],
     count: usize,
@@ -101,7 +113,7 @@ impl Region {
         if pid == self.owner {
             return if self.owner_alive { PROT_READ | PROT_WRITE } else { 0 };
         }
-        if !self.owner_alive {
+        if !self.owner_alive && self.family == 0 {
             return 0;
         }
         self.grants.iter().find(|g| g.pid == pid).map_or(0, |g| g.prot)
@@ -163,6 +175,7 @@ impl Regions {
         self.slots[slot] = Some(Region {
             owner,
             owner_alive: true,
+            family: 0,
             generation: self.generation,
             frames: taken,
             count,
@@ -192,8 +205,12 @@ impl Regions {
         if region.owner != caller || !region.owner_alive {
             return Err(Fail::Denied);
         }
-        if pid == caller || pid == 0 {
+        if pid == caller {
             return Err(Fail::Invalid);
+        }
+        if pid == 0 {
+            region.family = prot;
+            return Ok(());
         }
         let before = region.allowed(pid);
         let at = region.grants.iter().position(|g| g.pid == pid);
@@ -203,7 +220,7 @@ impl Regions {
             (None, 0) => {}
             (None, _) => {
                 let free = region.grants.iter().position(|g| g.pid == 0).ok_or(Fail::NoMemory)?;
-                region.grants[free] = Grant { pid, prot };
+                region.grants[free] = Grant { pid, prot, family: false };
             }
         }
         if before & !prot != 0 {
@@ -267,6 +284,17 @@ impl Regions {
         Ok(self.reclaim(frames, slot))
     }
 
+    /// `parent` started `child`: it may use what its parent's family may. With
+    /// no room for its grant it can't, and finds that out when it tries.
+    pub fn started(&mut self, parent: u64, child: u64) {
+        for region in self.slots.iter_mut().flatten() {
+            let prot = region.family & region.allowed(parent);
+            if prot != 0 && let Some(free) = region.grants.iter_mut().find(|g| g.pid == 0) {
+                *free = Grant { pid: child, prot, family: true };
+            }
+        }
+    }
+
     /// Process `pid` ended, its window already let go: its attachments and
     /// grants are dropped, the regions it owned take no new users, and
     /// every region no one can reach any more gives its frames back. How
@@ -283,17 +311,19 @@ impl Regions {
             }
             if region.owner == pid {
                 region.owner_alive = false;
-                region.grants = [Grant::default(); GRANTS];
+                let family = region.family != 0;
+                region.grants.iter_mut().filter(|g| !(family && g.family)).for_each(|g| *g = Grant::default());
             }
             freed += self.reclaim(frames, slot);
         }
         freed
     }
 
-    /// Free region `slot` if its owner ended and nothing has it attached.
+    /// Free region `slot` if its owner ended and nothing has it attached, or
+    /// may attach it yet.
     fn reclaim(&mut self, frames: &mut dyn Frames, slot: usize) -> usize {
         match self.slots[slot] {
-            Some(r) if !r.owner_alive && r.attached.iter().all(|a| a.pid == 0) => {
+            Some(r) if !r.owner_alive && r.attached.iter().all(|a| a.pid == 0) && r.grants.iter().all(|g| g.pid == 0) => {
                 r.frames().iter().for_each(|&f| frames.free(f));
                 self.slots[slot] = None;
                 r.count
@@ -475,18 +505,65 @@ mod tests {
     }
 
     #[test]
+    fn a_familys_region_goes_with_the_last_of_them() {
+        let mut m = Memory { limit: 100, ..Memory::default() };
+        let mut procs = Procs::new();
+        let mut regions = Regions::new();
+        let id = regions.create(&mut m, 1, 2).unwrap();
+        let other = regions.create(&mut m, 1, 1).unwrap();
+        // Started before: not of the family. Nor is what a stranger starts.
+        regions.started(1, 2);
+        regions.grant(&mut m, &mut procs, 1, id, 0, RW).unwrap();
+        regions.started(2, 3);
+        let mut two = procs.take(2);
+        assert_eq!(regions.attach(&mut m, &mut two, 2, id, RW), Err(Fail::Denied));
+        procs.put(2, two);
+        // A child and a child's child, of the one region only.
+        regions.started(1, 3);
+        regions.started(3, 4);
+        let mut four = procs.take(4);
+        assert_eq!(regions.attach(&mut m, &mut four, 4, other, RW), Err(Fail::Denied));
+        // The owner is gone: they still have it, and one may still come in.
+        assert_eq!(regions.ended(&mut m, 1), 1);
+        assert_eq!(regions.pages(), 2);
+        let at = regions.attach(&mut m, &mut four, 4, id, RW).unwrap();
+        assert_eq!(regions.ended(&mut m, 3), 0);
+        assert_eq!(regions.detach(&mut m, &mut four, 4, at), Ok(0), "it may come back");
+        assert_eq!(four.release(&mut m), 2);
+        assert_eq!(regions.ended(&mut m, 4), 2);
+        assert!(m.live.is_empty());
+        procs.put(4, four);
+        // A grant for a process that never was does not keep it.
+        let id = regions.create(&mut m, 1, 2).unwrap();
+        regions.grant(&mut m, &mut procs, 1, id, 0, PROT_READ).unwrap();
+        regions.grant(&mut m, &mut procs, 1, id, 99, RW).unwrap();
+        assert_eq!(regions.ended(&mut m, 1), 2);
+        // What a family may is what it is told, and no more after it is taken back.
+        let id = regions.create(&mut m, 2, 1).unwrap();
+        regions.grant(&mut m, &mut procs, 2, id, 0, PROT_READ).unwrap();
+        regions.started(2, 3);
+        regions.grant(&mut m, &mut procs, 2, id, 0, 0).unwrap();
+        regions.started(2, 4);
+        let (mut three, mut four) = (procs.take(3), procs.take(4));
+        assert_eq!(regions.attach(&mut m, &mut three, 3, id, RW), Err(Fail::Denied));
+        assert!(regions.attach(&mut m, &mut three, 3, id, PROT_READ).is_ok());
+        assert_eq!(regions.attach(&mut m, &mut four, 4, id, PROT_READ), Err(Fail::Denied));
+    }
+
+    #[test]
     fn quotas_and_running_out_leave_nothing_behind() {
         let mut m = Memory { limit: 1000, ..Memory::default() };
         let mut regions = Regions::new();
         assert_eq!(regions.create(&mut m, 1, 0), Err(Fail::Invalid));
         assert_eq!(regions.create(&mut m, 1, MAX_PAGES as u64 + 1), Err(Fail::Invalid));
-        regions.create(&mut m, 1, 16).unwrap();
-        regions.create(&mut m, 1, 16).unwrap();
+        const PART: u64 = TOTAL_PAGES as u64 / 4;
+        regions.create(&mut m, 1, PART).unwrap();
+        regions.create(&mut m, 1, PART).unwrap();
         assert_eq!(regions.create(&mut m, 1, 1), Err(Fail::NoMemory), "two a process");
-        regions.create(&mut m, 2, 16).unwrap();
-        regions.create(&mut m, 3, 16).unwrap();
-        assert_eq!(regions.create(&mut m, 4, 1), Err(Fail::NoMemory), "64 pages in all");
-        assert_eq!(regions.ended(&mut m, 1) + regions.ended(&mut m, 2) + regions.ended(&mut m, 3), 64);
+        regions.create(&mut m, 2, PART).unwrap();
+        regions.create(&mut m, 3, PART).unwrap();
+        assert_eq!(regions.create(&mut m, 4, 1), Err(Fail::NoMemory), "no more in all");
+        assert_eq!(regions.ended(&mut m, 1) + regions.ended(&mut m, 2) + regions.ended(&mut m, 3), TOTAL_PAGES);
         assert!(m.live.is_empty());
         // The fifth frame fails: the four taken go back.
         let mut m = Memory { limit: 4, ..Memory::default() };
@@ -496,11 +573,12 @@ mod tests {
         let mut m = Memory { limit: 100, ..Memory::default() };
         let mut procs = Procs::new();
         let id = regions.create(&mut m, 1, 1).unwrap();
-        for pid in 2..=5 {
+        let last = GRANTS as u64 + 1;
+        for pid in 2..=last {
             regions.grant(&mut m, &mut procs, 1, id, pid, PROT_READ).unwrap();
         }
-        assert_eq!(regions.grant(&mut m, &mut procs, 1, id, 6, PROT_READ), Err(Fail::NoMemory));
-        regions.grant(&mut m, &mut procs, 1, id, 5, 0).unwrap();
-        regions.grant(&mut m, &mut procs, 1, id, 6, PROT_READ).unwrap();
+        assert_eq!(regions.grant(&mut m, &mut procs, 1, id, last + 1, PROT_READ), Err(Fail::NoMemory));
+        regions.grant(&mut m, &mut procs, 1, id, last, 0).unwrap();
+        regions.grant(&mut m, &mut procs, 1, id, last + 1, PROT_READ).unwrap();
     }
 }

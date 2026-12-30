@@ -13,7 +13,10 @@ impl Files<'_> {
     /// now on; with `""` all of them. Nothing of whoever was here before is
     /// left in the window.
     fn enter(&mut self, path: &str) -> Result<(), Error> {
+        self.stop_sealing();
         self.volume.as_mut().ok_or(Error::NotFormatted)?.enter(path)?;
+        self.sealed = None;
+        self.forget_rows();
         self.home();
         self.view.fill(0);
         self.origins.fill(0);
@@ -55,6 +58,10 @@ impl Files<'_> {
     /// `person` is here from now on, or the owner if their folder is gone.
     /// Who that is.
     pub fn come(&mut self, person: usize) -> Result<usize, Error> {
+        if self.let_in && person == self.people.now() {
+            return Ok(person);
+        }
+        self.let_in = false;
         self.enter("")?;
         let last = self.read_people();
         let mut path = [0; PATH];
@@ -69,6 +76,7 @@ impl Files<'_> {
             self.people.come(OWNER);
             return Err(why);
         }
+        self.lock_files();
         kept.map(|()| person)
     }
 

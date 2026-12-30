@@ -29,11 +29,16 @@ path = "kernel/src/recovery_data.rs"
 name = "wolfpkg-tests"
 path = "kernel/src/wolfpkg.rs"
 
+[[bin]]
+name = "file-cipher-tests"
+path = "kernel/src/file_cipher.rs"
+
 [workspace]
-members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "user/wlan", "user/winpe", "user/wolfdx", "user/win"]
+members = ["image", "model", "start", "user/sdk/rust", "user/web", "user/get", "user/store", "user/page", "user/browse", "user/wlan", "user/winpe", "user/linuxabi", "user/wolfdx", "user/win", "user/linux"]
 
 [dependencies]
-# AES-128 and its CMAC for pairing with Bluetooth devices (ADR-0484), in the
+# AES-128 and its CMAC for pairing with Bluetooth devices (ADR-0484), and
+# AES-256 for a person's files on the disk (ADR-0534), in the
 # constant-time form without vector code: see .cargo/config.toml.
 aes = { version = "=0.9.1", default-features = false }
 cmac = { version = "=0.8.0", default-features = false }

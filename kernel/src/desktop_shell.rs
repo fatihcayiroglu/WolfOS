@@ -33,7 +33,10 @@ use wolfos_model::device_profile::{Profile, Seen};
 use wolfos_model::{panel_light, power_policy};
 use wolfos_model::power_sensors::{Fan, Flow, Readings};
 use wolfos_model::ease::{Ease, POINTERS};
-use wolfos_model::vault::Purpose;
+use wolfos_model::file_seal::Kind;
+use wolfos_model::questions::{self, Question};
+use wolfos_model::tpm_seal::{SEALED, Sealed};
+use wolfos_model::vault::{Part, Purpose, Record};
 use wolfos_model::file_kinds::shown_by;
 use wolfos_model::lens::{Look, ZOOMS};
 use wolfos_model::screen_keys;
@@ -55,10 +58,10 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"layouts", b"scale auto", b"screens", b"resolution", b"font",
-    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
+    b"access", b"access theme ", b"access contrast ", b"access sticky ", b"access pointer ", b"access magnify ", b"access reader ", b"access keys ", b"access slow ", b"access bounce ", b"access filter ", b"access alerts ", b"access motion ", b"access edges ", b"access voice ", b"access speed ", b"access volume ", b"access tree", b"halt", b"poweroff", b"reboot", b"sleep", b"hibernate", b"lock", b"vault", b"vault set", b"vault set tpm", b"vault recovery", b"vault remove", b"vault lock ", b"vault files", b"vault files on", b"vault files off", b"people", b"people add ", b"people remove ", b"people name ", b"signout",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo", b"trash", b"trash back ", b"trash empty",
     b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"disk check", b"disk sync", b"disk eject", b"disk install", b"disk update", b"disk rollback", b"disk trust", b"date", b"date zone ", b"smp", b"taskset", b"gpu", b"device", b"device auto",
-    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
+    b"pkg list", b"pkg info", b"pkg install", b"pkg remove", b"pkg publishers", b"pkg trust", b"pkg distrust", b"mic allow", b"mic deny", b"camera allow", b"camera deny", b"language ",
     b"screenshot", b"sound", b"devices", b"devices errors", b"devices stop ", b"devices reset ", b"sensors", b"power", b"power saver", b"power balanced", b"power performance", b"power lid ", b"energy", b"brightness", b"brightness up", b"brightness down", b"brightness auto", b"bluetooth", b"bluetooth find", b"bluetooth pair ", b"bluetooth forget ", b"net", b"net allow", b"net deny", b"net serve", b"net on", b"net off", b"net apps", b"net app", b"net rules", b"net rule",
     b"open ", b"settings", b"files", b"monitor", b"editor",
 ];
@@ -213,6 +216,8 @@ pub enum Action {
     /// Lock the desktop, or ask for a passphrase for this (ADR-0524).
     Lock,
     Ask(Purpose),
+    /// Seal the files on the disk, or open them for good (ADR-0534).
+    Seal(bool),
     /// End what runs and have the next person in (ADR-0531).
     SignOut,
     /// Open `Shell::edit_path` in WolfEditor.
@@ -573,19 +578,47 @@ fn people_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut d
     });
 }
 
+/// Whether the TPM also asks how the machine started (ADR-0539).
+pub fn asks_for_this_start(vault: &Record, volume: &mut dyn Volume) -> bool {
+    let mut kept = [0; SEALED];
+    let len = if vault.chip { volume.read(vault.file(*b"tpm").as_str(), &mut kept).unwrap_or(0) } else { 0 };
+    Sealed::read(&kept[..len]).is_some_and(|sealed| sealed.bound())
+}
+
+/// What WolfSettings asks of the passphrase, as `vault` with these words does
+/// it.
+#[inline(never)]
+pub fn vault_reply(wanted: &[u8], facts: Facts, volume: &mut dyn Volume) -> Reply {
+    let mut reply = Reply::new();
+    vault_command(wanted, facts, &mut reply, volume);
+    reply
+}
+
 /// `vault`: whether there is a passphrase, and what it guards (ADR-0524).
 #[inline(never)]
-fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
+fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply, volume: &mut dyn Volume) {
     reply.ran = Some("vault");
     let mut setup = facts.setup;
     let there = setup.vault.is_some();
     match wanted {
         b"" => {}
-        b"set tpm" if !facts.tpm => return reply.put(b"this machine has no TPM WolfOS can use\r\n"),
-        b"set" | b"set tpm" => {
-            let chip = wanted == b"set tpm";
-            reply.action = Action::Ask(if there { Purpose::Replace(chip) } else { Purpose::Set(chip) });
+        b"set tpm" | b"set start" if !facts.tpm => return reply.put(b"this machine has no TPM WolfOS can use\r\n"),
+        b"set start" if let Err(why) = volume.start_is_measured() => {
+            reply.put(b"vault set start: ");
+            reply.put(why);
+            return reply.put(b"\r\n");
+        }
+        b"set" | b"set tpm" | b"set start" => {
+            let part = match wanted {
+                b"set" => Part::Nowhere,
+                b"set tpm" => Part::Tpm,
+                _ => Part::TpmForThisStart,
+            };
+            reply.action = Action::Ask(if there { Purpose::Replace(part) } else { Purpose::Set(part) });
             return;
+        }
+        b"remove" if there && volume.sealing() != Kind::Open => {
+            return reply.put(b"it stays: only it opens your files. `vault files off` opens them for good\r\n");
         }
         b"remove" if there => {
             reply.action = Action::Ask(Purpose::Remove);
@@ -599,8 +632,9 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
             setup.patient = wanted == b"lock manual";
             reply.action = Action::Setup(setup);
         }
-        b"remove" | b"recovery" => {}
-        _ => return reply.put(b"vault set [tpm] | recovery | remove, vault lock auto | manual\r\n"),
+        b"files" | b"files on" | b"files off" if there => return files_command(wanted, vault_spare(facts), reply, volume),
+        b"remove" | b"recovery" | b"files" | b"files on" | b"files off" => {}
+        _ => return reply.put(b"vault set [tpm | start] | recovery | remove, vault lock auto | manual,\r\nvault files [on | off]\r\n"),
     }
     let Some(vault) = &setup.vault else {
         return reply.put(b"no passphrase: the desktop does not lock and nothing is kept secret\r\nfrom who has the disk. `vault set` chooses one\r\n");
@@ -608,6 +642,11 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     reply.line(format_args!("passphrase: set; trying one takes {} MiB, {} times over", vault.cost.blocks / 1024, vault.cost.passes));
     if vault.chip {
         reply.put(b"a part of its key is in this machine's TPM: without that, or once it is\r\ncleared, only a recovery key opens, and the TPM stops who tries many passphrases\r\n");
+        reply.put(if asks_for_this_start(vault, volume) {
+            b"it opens only when the machine started as it did then: after new firmware or\r\n`disk trust` open with the recovery key and give `vault set start` again\r\n"
+        } else {
+            b"`vault set start` also asks that the machine starts as it did now\r\n"
+        });
     } else if facts.tpm {
         reply.put(b"`vault set tpm` keeps a part of its key in this machine's TPM\r\n");
     }
@@ -621,7 +660,49 @@ fn vault_command(wanted: &[u8], facts: Facts, reply: &mut Reply) {
     } else {
         b"locks: when the screen goes dark, before sleep, and on Wolf+L or `lock`\r\n"
     });
-    reply.put(b"hibernation: only the passphrase opens it\r\nthe files on the disk are not encrypted\r\n");
+    reply.put(b"hibernation: only the passphrase opens it\r\n");
+    say_sealing(volume.sealing(), reply);
+}
+
+fn vault_spare(facts: Facts) -> bool {
+    facts.setup.vault.is_some_and(|vault| vault.spare)
+}
+
+/// `vault files`: whether the files on the disk are sealed (ADR-0534).
+#[inline(never)]
+fn files_command(wanted: &[u8], spare: bool, reply: &mut Reply, volume: &mut dyn Volume) {
+    let now = volume.sealing();
+    let begun = match (wanted, now) {
+        (b"files on" | b"files off", Kind::Locked) => return reply.put(b"they are sealed: `lock` and your passphrase open them first\r\n"),
+        (b"files on", _) if !volume.storage().persistent => return reply.put(b"there is no disk: these files are only in memory\r\n"),
+        (b"files on", Kind::Open | Kind::Turning { opening: true, .. }) => true,
+        (b"files off", Kind::Sealed | Kind::Erasing(_) | Kind::Turning { opening: false, .. }) => false,
+        _ => return say_sealing(now, reply),
+    };
+    reply.action = Action::Seal(begun);
+    if begun {
+        reply.put(b"your files are being sealed, their names too; go on with your work.\r\n`vault files` says how far it is\r\n");
+        if !spare {
+            reply.put(b"Without the passphrase nobody ever reads them again: `vault recovery`\r\nmakes a key for a sheet of paper\r\n");
+        }
+    } else {
+        reply.put(b"your files are being opened: then whoever has the disk reads them\r\n");
+    }
+}
+
+fn say_sealing(now: Kind, reply: &mut Reply) {
+    match now {
+        Kind::Open => reply.put(b"files: whoever has the disk reads them; `vault files on` seals them\r\n"),
+        Kind::Locked => reply.put(b"files: sealed, and locked: `lock` and your passphrase open them\r\n"),
+        Kind::Sealed => reply.put(b"files: sealed; whoever has the disk sees only sizes and dates\r\n"),
+        Kind::Turning { opening, turned, left } => {
+            reply.line(format_args!("files: being {}, {turned} so far", if opening { "opened" } else { "sealed" }));
+            if left != 0 {
+                reply.line(format_args!("{left} could not be: they are damaged, or there is no room"));
+            }
+        }
+        Kind::Erasing(done) => reply.line(format_args!("files: sealed; what lay there before is being erased, {done} %")),
+    }
 }
 
 /// `power`: how the machine treats power (ADR-0487); `power saver` and the
@@ -1074,6 +1155,10 @@ pub enum PackageOp<'a> {
     Info(&'a str),
     Install { path: &'a str, unverified: bool },
     Remove(&'a str),
+    /// Whose packages the person trusts, and changes of that (ADR-0536).
+    Publishers,
+    Trust(&'a str),
+    Distrust(&'a str),
 }
 
 /// What the user wants of Bluetooth. Devices are counted from 1, as they are
@@ -1204,6 +1289,23 @@ pub trait Processes {
     /// Change one live program's own volume, under the master volume.
     fn set_sound(&mut self, _pid: u64, _change: SoundChange) -> Result<(), &'static str> {
         Err("no processes on this desktop")
+    }
+    /// What a program asks of the person (ADR-0536) without them: it is
+    /// allowed already (0), or cannot be (an errno). None if they decide.
+    fn may(&mut self, _pid: u64, _program: &str, _kind: questions::Kind) -> Option<i64> {
+        Some(questions::EPERM)
+    }
+    /// What the person is to know of the package at `path`, or of the one of
+    /// that name that is installed; an errno if there is nothing to ask.
+    fn package_told(&mut self, _kind: questions::Kind, _path: &str, _volume: &mut dyn Volume) -> Result<questions::Package, i64> {
+        Err(questions::EPERM)
+    }
+    /// The person was asked.
+    fn asked(&mut self, _question: &Question) {}
+    /// The person answered: do what they allowed. `path` is where the package
+    /// is. 0 or an errno, for the program.
+    fn answered(&mut self, _question: &Question, _yes: bool, _path: &str, _volume: &mut dyn Volume) -> i64 {
+        questions::EPERM
     }
     /// Run a package command on `volume`; what it did goes to `out`.
     fn package(&mut self, _op: PackageOp, _volume: &mut dyn Volume, _out: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
@@ -1486,6 +1588,11 @@ pub trait Volume {
     }
     /// Give `each` the names in the trash, and where they were if that is known.
     fn trashed(&mut self, _each: &mut dyn FnMut(&str, Option<&str>)) {}
+    /// Whether what the TPM knows of this start stands for all that ran
+    /// before this kernel, or why not (ADR-0539).
+    fn start_is_measured(&mut self) -> Result<(), &'static [u8]> {
+        Err(b"no_disk")
+    }
     /// Begin to delete for good what is in the trash.
     fn empty_trash(&mut self) -> Result<(), &'static [u8]> {
         Err(b"no_trash")
@@ -1500,6 +1607,10 @@ pub trait Volume {
     /// Change who uses it.
     fn change_people(&mut self, _change: PeopleChange, _name: &str) -> Result<(), &'static [u8]> {
         Err(b"no_disk")
+    }
+    /// How the files of whoever is here are kept (ADR-0534).
+    fn sealing(&mut self) -> Kind {
+        Kind::Open
     }
     /// Where the files live (ADR-0342).
     fn storage(&mut self) -> Storage {
@@ -2336,10 +2447,13 @@ impl Shell {
                         .as_ref()
                         .map(|p| PackageOp::Install { path: p.as_str(), unverified: second.is_some() }),
                     (Some(b"remove"), Some(name), None, None) => core::str::from_utf8(name).ok().map(PackageOp::Remove),
+                    (Some(b"publishers"), None, None, None) => Some(PackageOp::Publishers),
+                    (Some(b"trust"), Some(_), None, None) => resolved.as_ref().map(|p| PackageOp::Trust(p.as_str())),
+                    (Some(b"distrust"), Some(name), None, None) => core::str::from_utf8(name).ok().map(PackageOp::Distrust),
                     _ => None,
                 };
                 let Some(op) = op else {
-                    reply.put(b"pkg list | info FILE | install FILE [--unverified] | remove NAME\r\n");
+                    reply.put(b"pkg list | info FILE | install FILE [--unverified] | remove NAME\r\npkg publishers | trust FILE | distrust NAME\r\n");
                     return true;
                 };
                 if let Err(why) = procs.package(op, volume, &mut |bytes| reply.put(bytes)) {
@@ -2975,7 +3089,7 @@ impl Shell {
         let file = match first {
             b"cat" | b"edit" | b"cp" | b"open" | b"editor" => words.next(),
             b"run" => words.next().filter(|name| name.ends_with(b".elf")),
-            b"pkg" => words.next().filter(|&verb| verb == b"info" || verb == b"install").and_then(|_| words.next()),
+            b"pkg" => words.next().filter(|&verb| matches!(verb, b"info" | b"install" | b"trust")).and_then(|_| words.next()),
             _ => None,
         };
         let Some(path) = file.and_then(|file| self.resolve(unquote(file).0)) else { return true };
@@ -3597,7 +3711,7 @@ impl Shell {
                     reply.ran = Some("vault");
                     return reply.put(b"it stays: this machine is not yours alone, see `people`\r\n");
                 }
-                return vault_command(trim(rest), facts, reply);
+                return vault_command(trim(rest), facts, reply, volume);
             }
             if let Some(rest) = copy[..n].strip_prefix(b"people")
                 && rest.first().is_none_or(|&b| b == b' ')
@@ -3969,16 +4083,30 @@ mod tests {
         };
         assert_eq!(run("lock", Setup::PLAIN).0, Action::None);
         assert_eq!(run("lock", set).0, Action::Lock);
-        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set(false)));
+        assert_eq!(run("vault set", Setup::PLAIN).0, Action::Ask(Purpose::Set(Part::Nowhere)));
         assert_eq!(run("vault set tpm", Setup::PLAIN).0, Action::None);
-        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace(false)));
+        assert!(run("vault set start", Setup::PLAIN).1.contains("no TPM WolfOS can use"));
+        assert_eq!(run("vault set", set).0, Action::Ask(Purpose::Replace(Part::Nowhere)));
+        // How the machine started must be known for that one.
+        for (measured, setup, action, told) in [
+            (false, Setup::PLAIN, Action::None, "vault set start: it started through a BIOS"),
+            (true, Setup::PLAIN, Action::Ask(Purpose::Set(Part::TpmForThisStart)), ""),
+            (true, set, Action::Ask(Purpose::Replace(Part::TpmForThisStart)), ""),
+        ] {
+            let (mut reply, mut mem) = (Reply::new(), Mem::seeded());
+            if !measured {
+                mem.write("not-measured", b"").unwrap();
+            }
+            vault_command(b"set start", Facts { setup, tpm: true, ..facts() }, &mut reply, &mut mem);
+            assert!(reply.action == action && text(&reply).contains(told));
+        }
         assert_eq!(run("vault remove", set).0, Action::Ask(Purpose::Remove));
         assert_eq!(run("vault remove", Setup::PLAIN).0, Action::None);
         assert_eq!((run("vault recovery", set).0, run("vault recovery", Setup::PLAIN).0), (Action::Ask(Purpose::Spare), Action::None));
         assert_eq!(run("vault lock manual", set).0, Action::Setup(Setup { patient: true, ..set }));
         assert_eq!(run("vault lock auto", Setup { patient: true, ..set }).0, Action::Setup(set));
         // One typed behind the command is not taken: it would stay on the screen.
-        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm] | recovery | remove"));
+        assert!(run("vault set secret", Setup::PLAIN).1.contains("vault set [tpm | start] | recovery | remove"));
         assert!(run("vault", Setup::PLAIN).1.contains("no passphrase"));
         assert!(run("vault", set).1.contains("19 MiB, 3 times over"));
         assert_eq!(run("hibernate", set).0, Action::Hibernate);
@@ -4559,6 +4687,9 @@ mod tests {
     }
 
     impl Volume for Mem {
+        fn start_is_measured(&mut self) -> Result<(), &'static [u8]> {
+            if self.kind("not-measured").is_some() { Err(b"it started through a BIOS") } else { Ok(()) }
+        }
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
             if !path.is_empty() && self.get(path) != Some(&None) {
                 return Err(b"not_found");
@@ -5862,7 +5993,10 @@ mod tests {
         assert_eq!(cmd("pkg install ../a.wpkg --unverified").0, "Install { path: \"a.wpkg\", unverified: true }\r\n");
         assert_eq!(cmd("pkg remove plot").0, "Remove(\"plot\")\r\n");
         assert_eq!(cmd("pkg remove busy").0, "pkg: not installed\r\n");
-        let usage = "pkg list | info FILE | install FILE [--unverified] | remove NAME\r\n";
+        let usage = "pkg list | info FILE | install FILE [--unverified] | remove NAME\r\npkg publishers | trust FILE | distrust NAME\r\n";
+        assert_eq!(cmd("pkg trust ../ada.key").0, "Trust(\"ada.key\")\r\n");
+        assert_eq!(cmd("pkg distrust ada").0, "Distrust(\"ada\")\r\n");
+        assert_eq!(cmd("pkg publishers").0, "Publishers\r\n");
         for wrong in ["pkg", "pkg list x", "pkg install", "pkg install a.wpkg --force", "pkg remove", "pkg erase x"] {
             assert_eq!(cmd(wrong), (usage.into(), Some("pkg")), "{wrong}");
         }

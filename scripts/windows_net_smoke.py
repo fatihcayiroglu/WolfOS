@@ -82,13 +82,13 @@ class Backwards:
             self.letters.sendto(data[::-1], who)
 
 
-def install(desktop: Desktop, where: str, size: int):
-    """Fetch the program, and put it where Windows programs are."""
+def install(desktop: Desktop, where: str, size: int, to: str = "data/win/net.exe", by: str = "cp"):
+    """Fetch the program, and put it where Windows programs are, or others."""
     pid = desktop.start(f"fetch {where}")
     desktop.wait(f"WOLFOS_APP_SAVED pid={pid} path=data/fetch/last bytes={size}\r\n")
     desktop.ended("fetch", pid)
-    desktop.enter("mkdir data/win", "WOLFOS_DESKTOP_COMMAND name=mkdir")
-    desktop.enter("cp data/fetch/last data/win/net.exe", "WOLFOS_DESKTOP_COMMAND name=cp")
+    desktop.enter(f"mkdir {to.rpartition('/')[0]}", "WOLFOS_DESKTOP_COMMAND name=mkdir")
+    desktop.enter(f"{by} data/fetch/last {to}", f"WOLFOS_DESKTOP_COMMAND name={by}")
 
 
 def call(port: int, data: bytes) -> bytes:

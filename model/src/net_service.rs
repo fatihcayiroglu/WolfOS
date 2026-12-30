@@ -253,6 +253,23 @@ impl<const SLOTS: usize> Service<SLOTS> {
         if self.permissions.image_verified(pid) { self.begin(pid) } else { Ok(()) }
     }
 
+    /// The process runs an installed package that may be allowed the network
+    /// (ADR-0536): from now on it is as one the kernel approves.
+    pub fn vouch(&mut self, pid: u64) -> Result<(), PermissionError> {
+        for permission in [Permission::Network, Permission::Serve, Permission::ServeAll] {
+            self.permissions.vouch(pid, permission)?;
+        }
+        self.begin(pid)
+    }
+
+    /// What is decided about the network, or about being called, without the
+    /// person: whether the program may. None if it is theirs to say.
+    pub fn decided(&self, pid: u64, serve: bool) -> Option<bool> {
+        if self.permissions.allows(pid, if serve { Permission::Serve } else { Permission::Network }) { return Some(true) }
+        if self.access(pid) == Access::Block || !self.permissions.grantable(pid, Permission::Network) { return Some(false) }
+        None
+    }
+
     /// Give a program what the user decided it has from its start.
     fn begin(&mut self, pid: u64) -> Result<(), PermissionError> {
         match self.access(pid) {
@@ -286,7 +303,7 @@ impl<const SLOTS: usize> Service<SLOTS> {
         let before = core::mem::replace(&mut self.policy, *policy);
         for (pid, name) in self.names.into_iter().flatten() {
             let app = name.as_str();
-            if before.access(app) == policy.access(app) || !self.permissions.image_verified(pid) { continue }
+            if before.access(app) == policy.access(app) || !self.permissions.grantable(pid, Permission::Network) { continue }
             // Neither can fail: the program is enrolled and verified.
             let _ = self.allow(pid, false, backend);
             let _ = self.begin(pid);
@@ -654,7 +671,19 @@ mod tests {
         // An image the kernel does not know cannot be allowed.
         s.enroll(9, "ask", ELF, None).unwrap();
         assert_eq!(s.allow(9, true, &mut net), Err(PermissionError::UnverifiedImage));
+        assert_eq!((s.decided(9, false), s.decided(9, true)), (Some(false), Some(false)));
         assert_eq!(s.enroll(10, "ask", b"other", Some(ELF)), Err(PermissionError::ImageMismatch));
+        // One of an installed package can, once that is known.
+        s.enroll(11, "plot", ELF, None).unwrap();
+        s.vouch(11).unwrap();
+        assert_eq!((s.decided(11, false), s.decided(11, true)), (None, None));
+        s.allow(11, true, &mut net).unwrap();
+        assert_eq!((s.decided(11, false), s.decided(11, true)), (Some(true), None));
+        s.serve(11, false).unwrap();
+        assert_eq!(s.decided(11, true), Some(true));
+        // What the person decided for its name holds for it as well.
+        s.decide(&Policy::parse("app plot block\n").unwrap(), &mut net);
+        assert_eq!((s.decided(11, false), s.decided(11, true)), (Some(false), Some(false)));
         assert_eq!(s.call(0, SYS_NET_STATUS, [0; 3], &mut net, &mut m), no(Error::Denied));
     }
 

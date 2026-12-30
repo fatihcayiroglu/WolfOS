@@ -855,10 +855,9 @@ pub extern "win64" fn in_open(to: *mut u64, device: u32, how: *const u8, call: u
     if to.is_null() {
         return BAD_PARAMETER;
     }
-    let may = || admitted(audio::MIC_ALLOWED).then_some(());
-    if may().is_none() {
-        wolfos::println!("{} wants the microphone: type mic allow {}", crate::load::program_name(), wolfos::pid());
-        if thread::wait(thread::after(60_000), may).is_none() {
+    if !admitted(audio::MIC_ALLOWED) {
+        wolfos::println!("{} wants the microphone: answer the question, or type mic allow {}", crate::load::program_name(), wolfos::pid());
+        if !thread::answer(wolfos::ask::MICROPHONE, 60_000) {
             return NOT_ENABLED;
         }
     }

@@ -73,8 +73,8 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 40 | MEM_MAP | count 1 to 1024, prot | the first address of fresh zeroed pages; -ENOMEM past 2048 pages (ADR-0438) |
 | 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
 | 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
-| 43 | SHM_CREATE | count 1 to 16 | a region id, owned by this program (ADR-0357) |
-| 44 | SHM_GRANT | region, pid, prot | 0; only the owner; PROT_READ, PROT_READ \| PROT_WRITE, or 0 to take it back (detaching it at once) |
+| 43 | SHM_CREATE | count 1 to 64 | a region id, owned by this program (ADR-0357) |
+| 44 | SHM_GRANT | region, pid, prot | 0; only the owner; PROT_READ, PROT_READ \| PROT_WRITE, or 0 to take it back (detaching it at once). pid 0: every program started from now on by one that may use it, too, and it stays while one of them has it (ADR-0542) |
 | 45 | SHM_ATTACH | region, prot | the address it is attached at in the heap window; -EACCES beyond the grant |
 | 46 | SHM_DETACH | address | 0 |
 | 50 | PORT_CREATE | name, length 0 to 16 | a port only this program receives on; length 0: unlisted |

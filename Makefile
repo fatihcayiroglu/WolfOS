@@ -6,6 +6,9 @@ OUT := out
 # Raised when a kernel mends something an attacker could use: an installed
 # disk that confirmed it starts no kernel with a lower one (ADR-0459).
 SECURITY_VERSION ?= 1
+# Host tests hold whole volumes (16384 entries, ADR-0535) on their stacks; the
+# kernel keeps its own in static memory.
+export RUST_MIN_STACK := 67108864
 TARGET := x86_64-unknown-none
 # Limine v10.8.5 (v10.x-binary). The commit pins the content; the second
 # address is the project's GitHub mirror.
@@ -494,6 +497,10 @@ desktop-session-smoke:
 	# A 4 MiB file and more than 128 entries on a disk (ADR-0440).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_storage_smoke.py
 	python3 scripts/qemu_desktop_storage_smoke.py $(OUT)/wolfos-normal.iso
+	# Twelve thousand files in a folder (ADR-0535).
+	python3 scripts/qemu_desktop_many_files_smoke.py $(OUT)/wolfos-normal.iso
+	# What programs ask, and packages of whom the person trusts (ADR-0536).
+	python3 scripts/qemu_desktop_questions_smoke.py $(OUT)/wolfos-normal.iso
 	# Input methods and layouts, read back from the disk (ADR-0452).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_writing_smoke.py
 	python3 scripts/qemu_desktop_writing_smoke.py $(OUT)/wolfos-normal.iso
@@ -504,6 +511,8 @@ desktop-session-smoke:
 	python3 scripts/qemu_desktop_photos_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_media_smoke.py $(OUT)/wolfos-normal.iso
 	python3 scripts/qemu_desktop_people_smoke.py $(OUT)/wolfos-normal.iso
+	# Files only their person can read, and the power cut meanwhile (ADR-0534).
+	python3 scripts/qemu_desktop_seal_smoke.py $(OUT)/wolfos-normal.iso
 	# The calculator's kinds (ADR-0527).
 	python3 scripts/qemu_desktop_calc_smoke.py $(OUT)/wolfos-normal.iso
 	# Commands, the magnifier, the screen reader and the keyboard (ADR-0460).
@@ -570,6 +579,16 @@ desktop-windows-smoke: windows-programs
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_windows_smoke.py
 	python3 scripts/qemu_desktop_windows_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/windows
 
+# Linux programs on the desktop: our own, published ones, and a shell, make and
+# linker of this machine (ADR-0541 to ADR-0543).
+.PHONY: desktop-linux-smoke linux-programs
+linux-programs:
+	python3 scripts/linux_programs.py $(OUT)/linux
+desktop-linux-smoke: linux-programs
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_linux_smoke.py
+	python3 scripts/qemu_desktop_linux_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux
+
 # A USB camera's pictures and microphone on the desktop (ADR-0486).
 .PHONY: desktop-camera-smoke
 desktop-camera-smoke:
@@ -604,6 +623,13 @@ desktop-hibernate-smoke:
 	$(MAKE) iso FLAVOR=normal
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_hibernate_smoke.py
 	python3 scripts/qemu_desktop_hibernate_smoke.py $(OUT)/wolfos-normal.iso
+
+# A passphrase that asks how the machine started, under UEFI with a TPM and
+# a key made for the run (ADR-0539).
+.PHONY: measured-start-smoke
+measured-start-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/measured_start_smoke.py --iso-root $(OUT)/iso-root-normal
 
 # What is left when the kernel stops itself or is reset (ADR-0526).
 .PHONY: desktop-stop-smoke
@@ -1190,14 +1216,19 @@ protected-desktop-smoke: windows-programs
 	# A Windows program plays and records (ADR-0521).
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_windows_sound_smoke.py
 	python3 scripts/windows_sound_smoke.py $(OUT)/wolfos-protected-desktop.iso $(OUT)/windows
+	# WolfStore gets packages by HTTPS (ADR-0537).
+	python3 scripts/store_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
+	# WolfBrowser shows pages, sends forms and saves files (ADR-0538).
+	python3 scripts/browser_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
 
 .PHONY: e1000e-desktop-smoke
-e1000e-desktop-smoke: windows-programs
+e1000e-desktop-smoke: windows-programs linux-programs
 	$(MAKE) iso FLAVOR=e1000e-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_e1000e_desktop_smoke.py
 	python3 scripts/e1000e_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
 	python3 scripts/https_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
 	python3 scripts/windows_net_smoke.py $(OUT)/wolfos-e1000e-desktop.iso $(OUT)/windows
+	python3 scripts/linux_net_smoke.py $(OUT)/wolfos-e1000e-desktop.iso $(OUT)/linux
 
 .PHONY: e1000e-smoke
 e1000e-smoke:
@@ -1662,12 +1693,14 @@ test:
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
-	cargo test -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-page -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx -p wolfos-linuxabi --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfpkg.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin wolfpkg-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin file-cipher-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/line_input.rs -o $(OUT)/line_input_tests
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests

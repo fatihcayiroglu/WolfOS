@@ -868,6 +868,16 @@ name = "wolfos"
 version = "0.1.0"
 
 [[package]]
+name = "wolfos-browse"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-model",
+ "wolfos-page",
+ "wolfos-web",
+]
+
+[[package]]
 name = "wolfos-get"
 version = "0.1.0"
 dependencies = [
@@ -900,7 +910,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-linux"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-linuxabi",
+]
+
+[[package]]
+name = "wolfos-linuxabi"
+version = "0.1.0"
+
+[[package]]
 name = "wolfos-model"
+version = "0.1.0"
+
+[[package]]
+name = "wolfos-page"
 version = "0.1.0"
 
 [[package]]
@@ -910,6 +936,14 @@ dependencies = [
  "limine",
  "wolfos-image",
  "wolfos-model",
+]
+
+[[package]]
+name = "wolfos-store"
+version = "0.1.0"
+dependencies = [
+ "wolfos",
+ "wolfos-web",
 ]
 
 [[package]]

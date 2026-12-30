@@ -1,0 +1,10 @@
+[package]
+name = "wolfos-linuxabi"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "WolfLinux without the machine: ELF files, a program's memory, first stack, signals and records (ADR-0541)"
+
+[lib]
+doctest = false

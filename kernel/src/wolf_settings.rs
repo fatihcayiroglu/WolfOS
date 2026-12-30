@@ -18,6 +18,7 @@ use wolfos_model::desk_words as words;
 use wolfos_model::civil_time::{parse_zone, zone_text};
 use wolfos_model::screen_modes::{self, Info, SCREENS};
 use wolfos_model::screen_setup::Setup;
+use wolfos_model::file_seal::Kind;
 
 /// HID usages the settings read.
 const RIGHT: u16 = 0x4f;
@@ -110,6 +111,20 @@ pub enum Row {
     /// How it treats power, and what its lid does (ADR-0487).
     Power,
     Lid,
+    /// What the passphrase guards (ADR-0524, ADR-0534): whether there is one,
+    /// a recovery key, a part in the TPM, sealed files, and whether the
+    /// desktop locks itself. WolfTerminal's `vault` says more.
+    Vault(Guard),
+}
+
+/// The rows about the passphrase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guard {
+    Passphrase,
+    Recovery,
+    Chip,
+    Files,
+    Locks,
 }
 
 /// The programs that use the network.
@@ -133,13 +148,14 @@ pub enum NetNow {
     Connected,
 }
 
-const ROWS: [Row; 47] = [
+const ROWS: [Row; 52] = [
     Row::Layout, Row::Speed, Row::Volume, Row::Mute, Row::Scale, Row::Screen, Row::Second, Row::Other,
     Row::SecondScale, Row::Turn(0), Row::Turn(1), Row::Place, Row::Primary, Row::Apart, Row::Keep, Row::Quiet, Row::Words, Row::Letters, Row::Edges,
     Row::Colours, Row::Contrast, Row::Filter, Row::Sticky, Row::Slow, Row::Bounce, Row::Pointer, Row::Ink, Row::Motion, Row::Alert, Row::Magnifier, Row::Look,
     Row::Reader, Row::Voice, Row::Rate, Row::Loud, Row::Keys, Row::Board,
     Row::Network, Row::App(0), Row::App(1), Row::App(2), Row::App(3), Row::Rules,
     Row::Device, Row::Bright, Row::Power, Row::Lid,
+    Row::Vault(Guard::Passphrase), Row::Vault(Guard::Recovery), Row::Vault(Guard::Chip), Row::Vault(Guard::Files), Row::Vault(Guard::Locks),
 ];
 
 /// The settings that are also in the panel with the notices (ADR-0499).
@@ -198,6 +214,8 @@ pub enum Change {
     Ease(Ease),
     /// The next size this screen offers (+1) or the one before (-1).
     Screen(usize, i8),
+    /// Something about the passphrase; most of it asks for that.
+    Vault(Guard),
 }
 
 /// The file the desktop keeps its settings in, at the volume's root.
@@ -349,11 +367,14 @@ pub struct Settings {
     pub device: Decision,
     /// How bright the machine's own screen is, where that can be set.
     pub panel: Option<u8>,
+    /// How the person's files are, and whether there is a TPM.
+    pub files: Kind,
+    pub tpm: bool,
 }
 
 impl Settings {
     pub const fn new() -> Self {
-        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None }
+        Self { row: 0, first: 0, sound: false, net: Net { off: false, state: NetNow::NoDevice, apps: [Access::Ask; NET_APPS.len()], rules: 0 }, device: Decision { profile: Profile::Unknown, source: wolfos_model::device_profile::Source::Fallback }, panel: None, files: Kind::Open, tpm: false }
     }
 
     pub const fn selected(&self) -> Row {
@@ -411,6 +432,7 @@ impl Settings {
             Row::Colours => Change::Ease(Ease { light: !ease.light, ..ease }),
             Row::Power => Change::Power(step as i8),
             Row::Lid => Change::Lid(step as i8),
+            Row::Vault(guard) => Change::Vault(guard),
             Row::Bright => Change::Bright(step as i8),
             Row::Contrast => Change::Ease(Ease { contrast: !ease.contrast, ..ease }),
             Row::Sticky => Change::Ease(Ease { sticky: !ease.sticky, ..ease }),
@@ -732,6 +754,29 @@ impl Settings {
                 out(b"Lid closed       ");
                 out(setup.lid.name().as_bytes());
             }
+            Row::Vault(guard) => {
+                let vault = setup.vault.as_ref();
+                let yes = |is: bool, one: &'static [u8]| if is { one } else { b"None" };
+                let (name, value): (&[u8], &[u8]) = match guard {
+                    Guard::Passphrase => (b"Passphrase       ", yes(vault.is_some(), b"Set")),
+                    Guard::Recovery => (b"Recovery key     ", yes(vault.is_some_and(|vault| vault.spare), b"There is one")),
+                    Guard::Chip => (b"Key in the TPM   ", match vault {
+                        Some(vault) if vault.chip => b"A part of it",
+                        _ if self.tpm => b"No",
+                        _ => b"No TPM",
+                    }),
+                    Guard::Files => (b"My files         ", match self.files {
+                        Kind::Open => b"Not sealed",
+                        Kind::Locked => b"Locked",
+                        Kind::Sealed | Kind::Erasing(_) => b"Sealed",
+                        Kind::Turning { opening: false, .. } => b"Being sealed",
+                        Kind::Turning { opening: true, .. } => b"Being opened",
+                    }),
+                    Guard::Locks => (b"Locks by itself  ", if vault.is_some() && !setup.patient { b"On" } else { b"Off" }),
+                };
+                out(name);
+                out(value);
+            }
             Row::Screen | Row::Second => {
                 let second = *row == Row::Second;
                 out(if second { b"Second screen    " } else { b"Screen size      " });
@@ -801,8 +846,8 @@ mod tests {
         assert_eq!((s.selected(), s.key(RIGHT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Other, Change::Other(1)));
         // The last row is where Down ends.
         for _ in above(Row::Other)..ROWS.len() { s.key(DOWN, true, 1, Controls::new(), Ease::PLAIN); }
-        assert_eq!((s.selected(), s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Lid, Change::Lid(-1)));
-        for _ in above(Row::Second) + 1..above(Row::Lid) { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
+        assert_eq!((s.selected(), s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN)), (Row::Vault(Guard::Locks), Change::Vault(Guard::Locks)));
+        for _ in above(Row::Second) + 1..above(Row::Vault(Guard::Locks)) { s.key(UP, true, 1, Controls::new(), Ease::PLAIN); }
         s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
         // Releases and other keys do nothing.
         assert_eq!(s.key(UP, false, 1, Controls::new(), Ease::PLAIN), Change::None);
@@ -941,7 +986,7 @@ mod audio_tests {
             assert_eq!((text.matches("\x1b[7m> ").count(), text.lines().count()), (1, lines), "{text}");
         }
         s.key(END, true, 1, Controls::new(), Ease::PLAIN);
-        assert!(shown(&s).contains(&format!("\r\n   ↑ {rest} more\r\n")) && !shown(&s).contains('↓') && s.selected() == Row::Lid);
+        assert!(shown(&s).contains(&format!("\r\n   ↑ {rest} more\r\n")) && !shown(&s).contains('↓') && s.selected() == Row::Vault(Guard::Locks));
         assert!(shown(&s).contains("no admitted device"));
         s.sound = true;
         assert!(shown(&s).contains("Audio: WolfAudio\r\n"));
@@ -1065,6 +1110,10 @@ mod audio_tests {
         s.net.off = true;
         assert!(shown(&s).contains("Network          Off\r\n"));
         s.key(END, true, 1, Controls::new(), Ease::PLAIN);
+        for guard in [Guard::Locks, Guard::Files, Guard::Chip, Guard::Recovery, Guard::Passphrase] {
+            assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), Change::Vault(guard));
+            s.key(UP, true, 1, Controls::new(), Ease::PLAIN);
+        }
         for want in [Change::Lid(-1), Change::Power(-1), Change::Bright(-1), Change::Device(-1), Change::None, Change::App(3, -1), Change::App(2, -1), Change::App(1, -1), Change::App(0, -1), Change::Network] {
             assert_eq!(s.key(LEFT, true, 1, Controls::new(), Ease::PLAIN), want);
             s.key(UP, true, 1, Controls::new(), Ease::PLAIN);

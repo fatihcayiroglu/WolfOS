@@ -116,7 +116,7 @@ impl Files<'_> {
 
     /// Move `path` to the trash, a folder with all that is in it.
     pub fn trash(&mut self, path: &str) -> Result<(), Error> {
-        if self.archive_path(path) {
+        if self.archive_path(path) || is_key(path) {
             return Err(Error::ReadOnly);
         }
         if within(path, TRASH) {
@@ -306,7 +306,7 @@ impl Files<'_> {
         if self.dir != 0 && !self.volume.as_ref().is_some_and(|volume| volume.entries().any(|entry| entry.id() == Some(self.dir))) {
             (self.dir, self.selected, self.viewing) = (0, 0, None);
         }
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
     }
 
     fn step_erase(&mut self, path: &Held) -> Result<Step, Error> {

@@ -601,11 +601,12 @@ fn permitted(serve: bool) -> Result<(), u32> {
     }
     let name = crate::load::program_name();
     if serve {
-        wolfos::println!("{name} wants to be called over the network: type net serve {}", wolfos::pid());
+        wolfos::println!("{name} wants to be called over the network: answer the question, or type net serve {}", wolfos::pid());
     } else {
-        wolfos::println!("{name} wants the network: type net allow {}", wolfos::pid());
+        wolfos::println!("{name} wants the network: answer the question, or type net allow {}", wolfos::pid());
     }
-    thread::wait(thread::after(60_000), may).ok_or(ACCESS)
+    let kind = if serve { wolfos::ask::SERVE } else { wolfos::ask::NETWORK };
+    thread::answer(kind, 60_000).then_some(()).ok_or(ACCESS)
 }
 
 // Beginning and errors.

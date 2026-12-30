@@ -58,10 +58,13 @@ pub mod disk_pattern;
 pub mod argon2id;
 pub mod blake2b;
 pub mod boot_slots;
+pub mod file_seal;
 pub mod framebuffer_text;
 pub mod sha256;
 pub mod handoff;
 pub mod gpt;
+/// WolfStart's way to write a sector of an NVMe or a SATA disk (ADR-0540).
+pub mod start_disk;
 pub mod system_disk;
 
 // Display selection: policy, EDID parsing, verified mode catalogs,
@@ -96,6 +99,7 @@ pub mod unicode_text;
 pub mod motion;
 pub mod mp3;
 pub mod notices;
+pub mod questions;
 pub mod overview;
 pub mod snap;
 pub mod spaces;

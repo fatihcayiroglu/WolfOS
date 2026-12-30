@@ -7,11 +7,11 @@ use curve25519_dalek::MontgomeryPoint;
 use wolfos_model::argon2id::{Argon2id, Block, Memory, WORDS};
 use wolfos_model::recovery_key::{self, Spare};
 use wolfos_model::tpm_seal::{Outcome, SEALED, Sealed};
-use wolfos_model::vault::{self, KEY, LONGEST, Purpose, Record, SALT, Verdict};
+use wolfos_model::vault::{self, FileName, KEY, LONGEST, Purpose, Record, SALT, Verdict};
 
 use crate::desktop_session::random;
 use crate::terminal_window::desk::{Desk, DeskError};
-use crate::{pmm, serial, tpm_desk, user_app};
+use crate::{file_keys, pmm, serial, tpm_desk, user_app};
 
 const FRAME: u64 = 4096;
 /// Blocks in a run of frames that lie together: 1 MiB, which is found where
@@ -100,6 +100,7 @@ static mut PRIVATE: [u8; KEY] = [0; KEY];
 /// Do a little of what the desk wants tried. Boot CPU only, between two events.
 #[inline(never)]
 pub fn step(desk: &mut Desk<'_>, hhdm: u64) -> Result<(), DeskError> {
+    file_keys::step(desk)?;
     // SAFETY: boot CPU only; nothing below comes back here.
     let trying = unsafe { &mut *(&raw mut TRYING) };
     let Some(made) = trying.made else {
@@ -163,8 +164,19 @@ fn conclude(desk: &mut Desk<'_>, made: Record, private: Result<[u8; KEY], &'stat
                 // SAFETY: as above.
                 unsafe { *(&raw mut PRIVATE) = private };
             }
+            let made = Record { public, ..made };
+            let known = desk.passphrase().filter(|known| known.public == public);
+            if desk.asks_for() == Some(Purpose::Unlock) && desk.volume_files().files_locked() && let Some(known) = known {
+                file_keys::open(desk.volume_files(), &known, &private);
+                desk.let_in();
+            }
             vault::wipe(&mut private);
-            Record { public, ..made }
+            // The files' key is there for a new passphrase before that is the
+            // one.
+            if is_new(desk) && let Err(why) = file_keys::rewrap(desk.volume_files(), &made) {
+                return desk.not_tried(why);
+            }
+            made
         }
         // Nobody's key.
         Err(tpm_desk::WRONG) => made,
@@ -197,6 +209,9 @@ fn settle(desk: &mut Desk<'_>, made: Record) -> Result<(), DeskError> {
         }
     }
     if let (Verdict::Keep(_) | Verdict::Remove, Some(before)) = (tried, before) {
+        if let Verdict::Keep(record) = &tried {
+            desk.volume_files().drop_other_keys(record);
+        }
         for (_, name) in [(before.chip, part_name(&before)), (before.spare, spare_name(&before))].iter().filter(|(there, _)| *there) {
             if let Err(why) = desk.volume_files().remove(name.as_str()) {
                 serial::write_fmt(format_args!("WOLFOS_VAULT_ERROR reason=old_part_not_removed why={why:?}\n"));
@@ -210,24 +225,12 @@ fn settle(desk: &mut Desk<'_>, made: Record) -> Result<(), DeskError> {
 
 /// The file with what the TPM sealed for `record`: another passphrase has
 /// another one, so that either is whole whenever the power goes.
-fn part_name(record: &Record) -> Name {
-    name(record, *b"vault-00000000.tpm")
+fn part_name(record: &Record) -> FileName {
+    record.file(*b"tpm")
 }
 /// The file with the private key of `record`, for the recovery key.
-fn spare_name(record: &Record) -> Name {
-    name(record, *b"vault-00000000.key")
-}
-fn name(record: &Record, mut name: [u8; 18]) -> Name {
-    for (pair, byte) in name[6..14].as_chunks_mut::<2>().0.iter_mut().zip(record.salt) {
-        *pair = [byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[usize::from(digit)]);
-    }
-    Name(name)
-}
-struct Name([u8; 18]);
-impl Name {
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).unwrap_or("")
-    }
+fn spare_name(record: &Record) -> FileName {
+    record.file(*b"key")
 }
 
 /// Make a recovery key that gives `private` back, in place of the one there
@@ -262,7 +265,12 @@ fn by_spare(desk: &mut Desk<'_>, made: &Record, spare: &Spare) -> Result<[u8; KE
 fn ask_chip(desk: &mut Desk<'_>, made: &Record, phrase: &[u8; KEY], part: &mut [u8; KEY]) -> Result<(), &'static str> {
     let mut password = vault::chip_password(phrase).ok_or("the passphrase cannot be used")?;
     let begun = if is_new(desk) {
-        if random(part) { Ok(tpm_desk::seal(&password, part)) } else { Err("this machine has no random numbers") }
+        let start = desk.to_try().is_some_and(|work| work.start);
+        if start && let Err(why) = desk.volume_files().start_is_measured() {
+            vault::wipe(&mut password);
+            return Err(why);
+        }
+        if random(part) { Ok(tpm_desk::seal(&password, part, start)) } else { Err("this machine has no random numbers") }
     } else {
         let mut bytes = [0; SEALED];
         let len = desk.volume_files().read_file(part_name(made).as_str(), &mut bytes);
@@ -323,7 +331,6 @@ fn begin(trying: &mut Trying, hhdm: u64, wanted: &vault::Work<'_>) -> Result<(),
 
 /// A key made for one time: its public half, and the secret it shares with
 /// who knows the passphrase of `record`. Its private half is gone after this.
-#[cfg(protected_desktop)]
 pub fn share(record: &Record) -> Result<([u8; KEY], [u8; KEY]), &'static str> {
     let mut once = [0; KEY];
     if !random(&mut once) {
@@ -341,7 +348,12 @@ pub fn share(record: &Record) -> Result<([u8; KEY], [u8; KEY]), &'static str> {
 pub fn shared(once: [u8; KEY]) -> [u8; KEY] {
     // SAFETY: boot CPU only; no reference is held.
     let private = unsafe { &mut *(&raw mut PRIVATE) };
-    let shared = MontgomeryPoint(once).mul_clamped(*private).to_bytes();
+    let shared = shared_with(once, private);
     vault::wipe(private);
     shared
+}
+
+/// The same, with a private half that is at hand.
+pub fn shared_with(once: [u8; KEY], private: &[u8; KEY]) -> [u8; KEY] {
+    MontgomeryPoint(once).mul_clamped(*private).to_bytes()
 }

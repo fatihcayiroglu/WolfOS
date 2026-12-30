@@ -36,6 +36,7 @@ fn desktop_apps() {
     rust_apps(&path);
     web_app(&path);
     windows_app(&path);
+    linux_app(&path);
 }
 
 /// `ring`'s assembly for x86-64 ELF: its build script assembles none for a
@@ -65,17 +66,22 @@ fn ring_objects(path: &std::path::Path, cargo: &str) -> Vec<PathBuf> {
     }).collect()
 }
 
-/// `get`, the desktop's program that speaks HTTPS (ADR-0462). rustls and
-/// ring are ordinary crates, so Cargo builds them, for a target of ours:
+/// `get`, `store` and `browse`, the desktop's programs that speak HTTPS
+/// (ADR-0462, ADR-0537, ADR-0538). rustls and ring are ordinary crates, so Cargo builds them, for a target of ours:
 /// `x86_64-unknown-none` has no vector registers, which ring needs and the
 /// kernel keeps for each program (ADR-0369). The library is built once for
 /// all flavors, in a folder of its own, and linked like every program.
 fn web_app(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/web/src");
     println!("cargo:rerun-if-changed=user/web/Cargo.toml");
-    let library = cargo_app("get");
     let objects = ring_objects(path, &env::var("CARGO").expect("Cargo names itself"));
-    link_library(path, "get", &library, &objects);
+    // The browser's own parts, and the letters and pictures it shows.
+    for part in ["user/page/src", "user/page/Cargo.toml", "user/wolfbrowser/navigation.rs", "user/win/src/font.rs", "user/win/src/global.rs"] {
+        println!("cargo:rerun-if-changed={part}");
+    }
+    for name in ["get", "store", "browse"] {
+        link_library(path, name, &cargo_app(name), &objects);
+    }
 }
 
 /// `win`, the desktop's program that runs Windows programs (ADR-0515): built
@@ -89,6 +95,12 @@ fn windows_app(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=model/src/font.rs");
     println!("cargo:rerun-if-changed=model/src/fit.rs");
     link_library(path, "win", &cargo_app("win"), &[]);
+}
+
+/// `linux`, the desktop's program that runs Linux programs (ADR-0541).
+fn linux_app(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed=user/linuxabi");
+    link_library(path, "linux", &cargo_app("linux"), &[]);
 }
 
 /// Build the crate in `user/NAME` as a static library for our own target.
@@ -181,6 +193,7 @@ fn rust_apps(path: &std::path::Path) {
     for shared in ["bmp", "calculator", "deflate", "flac", "formula", "integers", "jpeg", "jpeg_writer", "mp3", "picture_edit", "picture_view", "png", "png_writer", "real", "sound_file", "units", "yuv"].map(|name| format!("model/src/{name}.rs")) {
         println!("cargo:rerun-if-changed={shared}");
     }
+    println!("cargo:rerun-if-changed=user/apps/picture.rs");
     for name in ["rinfo", "peek", "cube", "gallery", "ask", "serve", "family", "calc", "view", "camera", "media"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");

@@ -63,6 +63,9 @@
 //! `VolumeOf<1024>` (ADR-0440). Kernels from ADR-0220 on read at most 128
 //! entries, so the first commit past them seals the volume with `LONG`.
 //!
+//! A directory past 1024 entries is written in pages, only those that changed
+//! (ADR-0535, `pages`); older kernels refuse such a volume.
+//!
 //! A change edits the directory in memory and keeps the slots it changed,
 //! to put them back if the change fails (ADR-0440): no working copy.
 //!
@@ -73,11 +76,25 @@
 //!
 //! `parts` reads and writes files a part at a time (ADR-0532).
 //!
+//! An entry may be sealed, its name and its contents, for the person whose
+//! number it carries (ADR-0534): `seal` has the rest. While there is one the
+//! volume says `SEALED`, which kernels that don't know it refuse.
+//!
 //! Not yet: concurrent access. No allocation, no unsafe.
 
 #[cfg(any(test, wolfos_desktop))]
 #[path = "wolffs_parts.rs"]
 mod parts;
+#[cfg(any(test, wolfos_desktop))]
+#[path = "wolffs_seal.rs"]
+pub mod seal;
+#[cfg(any(test, wolfos_desktop))]
+pub use seal::Seal;
+#[path = "wolffs_pages.rs"]
+mod pages;
+use pages::{Index, MAX_PAGES, Page};
+#[cfg(any(test, wolfos_desktop, feature = "nvme-boot-volume-smoke"))]
+pub use pages::MOST_FILES;
 
 
 pub const MAGIC: [u8; 8] = *b"WOLFFS01";
@@ -136,10 +153,11 @@ pub trait Disk {
 
 #[cfg(any(test, wolfos_desktop))]
 pub use wolfos_model::write_behind::{Progress, Spans};
-/// Blocks and flushes a transaction writes beside a file's own: the largest
-/// directory, the superblock and a flush after each.
+/// Blocks and flushes a transaction writes beside a file's own: the longest
+/// directory in one piece or its first pages, two superblocks and a flush after
+/// each.
 #[cfg(any(test, wolfos_desktop))]
-const COMMIT_ROOM: usize = 131;
+const COMMIT_ROOM: usize = 144;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IoError;
@@ -195,6 +213,10 @@ pub enum Error {
     /// The user let go of the disk (ADR-0482).
     #[cfg(any(test, wolfos_desktop))]
     Ejected,
+    /// It is sealed, and not for whoever is here, or its keys were not given
+    /// yet (ADR-0534).
+    #[cfg(any(test, wolfos_desktop))]
+    Locked,
     /// Something of many changes is under way (ADR-0489).
     // WolfFiles alone reports it, and some host tests build this file without
     // WolfFiles (tests/file_io_host.rs); the kernel's builds are still told.
@@ -236,14 +258,27 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// so a directory spread over several blocks has one checksum.
 fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        crc = crc >> 8 ^ CRC32[usize::from(crc as u8 ^ byte)];
     }
     crc
 }
+
+/// What each value of the lowest byte does to the state.
+static CRC32: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut value = 0;
+    while value < table.len() {
+        let mut crc = value as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = crc >> 1 ^ 0xedb8_8320 & (crc & 1).wrapping_neg();
+            bit += 1;
+        }
+        table[value] = crc;
+        value += 1;
+    }
+    table
+};
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]))
@@ -274,6 +309,9 @@ pub struct Entry {
     dir: bool,
     /// When it was last written, in seconds since `DATES_FROM`; 0 if unknown.
     date: u32,
+    /// Whose it is, if its name and contents are sealed: the number of the
+    /// folder that is their root, and one (ADR-0534). 0 if it is not.
+    tag: u16,
     /// An extent record (ADR-0210): no name, `parent` holds the index of
     /// the file it continues, and `runs` the next of its runs.
     record: bool,
@@ -293,7 +331,16 @@ impl Entry {
         record: false,
         runs: [(0, 0); RUNS_PER_RECORD],
         date: 0,
+        tag: 0,
     };
+
+    /// The kind and the tag share two bytes.
+    fn kind_of(raw: &[u8]) -> u8 {
+        raw[62] & 3
+    }
+    fn tag_of(raw: &[u8]) -> u16 {
+        u16::from(raw[63]) << 6 | u16::from(raw[62] >> 2)
+    }
 
     pub fn name(&self) -> &str {
         core::str::from_utf8(&self.name[..usize::from(self.name_len)]).unwrap_or("")
@@ -330,6 +377,13 @@ impl Entry {
         self.dir.then_some(self.first as u16)
     }
 
+    /// How much of a block the checksum covers, where `left` bytes of the file
+    /// begin with it: of a sealed one all, for only all of it can be opened.
+    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
+    fn checked(&self, left: u64, block_size: usize) -> usize {
+        if self.tag != 0 { block_size } else { left.min(block_size as u64) as usize }
+    }
+
     fn file(&self) -> bool {
         self.used() && !self.dir
     }
@@ -352,16 +406,21 @@ impl Entry {
         out[48..56].copy_from_slice(&(self.count | u64::from(self.date) << 32).to_le_bytes());
         out[56..60].copy_from_slice(&self.crc.to_le_bytes());
         out[60..62].copy_from_slice(&self.parent.to_le_bytes());
-        out[62] = u8::from(self.dir);
+        out[62] = u8::from(self.dir) | (self.tag << 2) as u8;
+        out[63] = (self.tag >> 6) as u8;
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        // Byte 62 is the kind, 0 file, 1 directory or 2 extent record;
-        // byte 63 is reserved.
-        if bytes[62] > 2 || bytes[63] != 0 {
+        // The kind is 0 file, 1 directory or 2 extent record.
+        let (kind, tag) = (Self::kind_of(bytes), Self::tag_of(bytes));
+        if kind > 2 || (tag != 0 && (kind == 2 || !cfg!(any(test, wolfos_desktop)))) {
             return Err(Error::Corrupt);
         }
-        if bytes[62] == 2 {
+        if tag != 0 {
+            // Nothing can be said of a sealed name.
+            return Ok(Self::parse(bytes));
+        }
+        if kind == 2 {
             // Owner index, then three runs; a zero run is all zero and only
             // zero runs follow it, and the first run is never zero.
             if bytes[2..8].iter().chain(&bytes[56..62]).any(|&b| b != 0) {
@@ -396,7 +455,8 @@ impl Entry {
     /// only for bytes it has already accepted, where it gives the same
     /// entry (ADR-0219).
     fn parse(bytes: &[u8]) -> Self {
-        if bytes[62] == 2 {
+        let tag = Self::tag_of(bytes);
+        if Self::kind_of(bytes) == 2 {
             let mut runs = [(0u64, 0u64); RUNS_PER_RECORD];
             for (at, run) in runs.iter_mut().enumerate() {
                 *run = (u64_at(bytes, 8 + at * 16), u64_at(bytes, 16 + at * 16));
@@ -411,19 +471,20 @@ impl Entry {
         let mut name = [0u8; NAME_BYTES];
         name.copy_from_slice(&bytes[..NAME_BYTES]);
         let name_len = name.iter().position(|&b| b == 0).unwrap_or(NAME_BYTES);
-        if name_len == 0 {
+        if name_len == 0 && tag == 0 {
             return Self::EMPTY;
         }
         Self {
             name,
-            name_len: name_len as u8,
+            name_len: if tag == 0 { name_len as u8 } else { NAME_BYTES as u8 },
+            tag,
             size: u64_at(bytes, 32),
             first: u64_at(bytes, 40),
             count: u64::from(u32_at(bytes, 48)),
             date: u32_at(bytes, 52),
             crc: u32_at(bytes, 56),
             parent: u16::from_le_bytes([bytes[60], bytes[61]]),
-            dir: bytes[62] == 1,
+            dir: Self::kind_of(bytes) == 1,
             ..Self::EMPTY
         }
     }
@@ -433,12 +494,13 @@ impl Entry {
 /// encoded entries, each decoded when it is read (ADR-0219). An entry
 /// takes `ENTRY_BYTES` here, where a decoded `Entry` takes about twice
 /// that, so a mounted volume is half the size it would be as an array of
-/// `Entry`.
+/// `Entry`. Beside them stands how many slots there are up to the last
+/// occupied one: what is looked for is not looked for behind that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Table<const FILES: usize>([[u8; ENTRY_BYTES]; FILES]);
+struct Table<const FILES: usize>([[u8; ENTRY_BYTES]; FILES], usize);
 
 impl<const FILES: usize> Table<FILES> {
-    const EMPTY: Self = Self([[0; ENTRY_BYTES]; FILES]);
+    const EMPTY: Self = Self([[0; ENTRY_BYTES]; FILES], 0);
 
     /// Every slot holds bytes that `Entry::decode` accepted at mount or
     /// that `Entry::encode` wrote from an entry a change made, and those
@@ -449,8 +511,29 @@ impl<const FILES: usize> Table<FILES> {
         Entry::parse(&self.0[index])
     }
 
+    /// The slots up to the last occupied one.
+    fn raw(&self) -> &[[u8; ENTRY_BYTES]] {
+        self.0.get(..self.1).unwrap_or(&self.0)
+    }
+
+    /// Set the bytes of a slot.
+    #[cfg(any(test, wolffs_writer))]
+    fn put(&mut self, index: usize, raw: &[u8; ENTRY_BYTES]) {
+        self.0[index] = *raw;
+        if occupied(raw) {
+            self.1 = self.1.max(index + 1);
+        } else if index + 1 == self.1 {
+            self.measure();
+        }
+    }
+
+    /// Find the last occupied slot, of those up to where it was at most.
+    fn measure(&mut self) {
+        self.1 = self.raw().iter().rposition(occupied).map_or(0, |last| last + 1);
+    }
+
     fn iter(&self) -> impl DoubleEndedIterator<Item = Entry> + ExactSizeIterator + Clone + '_ {
-        self.0.iter().map(|raw| Entry::parse(raw))
+        self.raw().iter().map(|raw| Entry::parse(raw))
     }
 
     /// Every slot decoded, for tests that edit entries by field.
@@ -490,7 +573,9 @@ impl<const FILES: usize> Slots for Table<FILES> {
         Table::get(self, index)
     }
     fn set(&mut self, index: usize, entry: &Entry) {
-        entry.encode(&mut self.0[index]);
+        let mut raw = [0; ENTRY_BYTES];
+        entry.encode(&mut raw);
+        self.put(index, &raw);
     }
     fn slots(&self) -> usize {
         FILES
@@ -516,11 +601,12 @@ impl Before {
     }
 
     /// Put every slot back.
-    fn restore<const FILES: usize>(&mut self, entries: &mut Table<FILES>) {
+    fn restore<const FILES: usize>(&mut self, volume: &mut VolumeOf<FILES>) {
         for (index, raw) in self.slots[..self.len].iter().rev() {
-            entries.0[*index] = *raw;
+            volume.put_raw(*index, raw);
         }
         self.len = 0;
+        volume.changed = [0; MAX_PAGES / 64];
     }
 
     /// Blocks those slots named: still committed until the change is.
@@ -536,19 +622,21 @@ impl Before {
 /// The mounted directory, with each slot a change sets kept first.
 #[cfg(any(test, wolffs_writer))]
 struct Edit<'e, const FILES: usize> {
-    entries: &'e mut Table<FILES>,
+    volume: &'e mut VolumeOf<FILES>,
     before: &'e mut Before,
 }
 
 #[cfg(any(test, wolffs_writer))]
 impl<const FILES: usize> Slots for Edit<'_, FILES> {
     fn get(&self, index: usize) -> Entry {
-        self.entries.get(index)
+        self.volume.entries.get(index)
     }
     fn set(&mut self, index: usize, entry: &Entry) {
-        self.before.slots[self.before.len] = (index, self.entries.0[index]);
+        self.before.slots[self.before.len] = (index, self.volume.entries.0[index]);
         self.before.len += 1;
-        self.entries.set(index, entry);
+        let mut raw = [0; ENTRY_BYTES];
+        entry.encode(&mut raw);
+        self.volume.put_raw(index, &raw);
     }
     fn slots(&self) -> usize {
         FILES
@@ -558,6 +646,11 @@ impl<const FILES: usize> Slots for Edit<'_, FILES> {
 /// Where a file's contents and the directory that names it go.
 #[cfg(any(test, wolffs_writer))]
 struct Placed {
+    /// Its slot, and whose it is.
+    #[cfg(any(test, wolfos_desktop))]
+    index: usize,
+    #[cfg(any(test, wolfos_desktop))]
+    tag: u16,
     runs: [(u64, u64); MAX_RUNS],
     taken: usize,
     /// First block and count.
@@ -600,8 +693,12 @@ const fn narrow_directory_blocks(block_size: usize) -> u64 {
 
 /// Directory blocks that reach the last used entry; at least one.
 fn directory_blocks<const FILES: usize>(entries: &Table<FILES>, block_size: usize) -> u64 {
-    let reach = entries.0.iter().rposition(|raw| occupied(raw)).map_or(1, |last| last + 1);
-    blocks_for((reach * ENTRY_BYTES) as u64, block_size).max(1)
+    blocks_for((reach(entries) * ENTRY_BYTES) as u64, block_size)
+}
+
+/// Slots up to the last used one; at least one.
+fn reach<const FILES: usize>(entries: &Table<FILES>) -> usize {
+    entries.1.max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +729,12 @@ struct Super {
     clean: bool,
     /// An entry has a date (ADR-0516).
     dated: bool,
+    /// An entry is sealed (ADR-0534).
+    sealed: bool,
+    /// The slot is a seal against kernels that know no pages (ADR-0535).
+    many: bool,
+    /// The directory is in pages, and `directory` the list of them.
+    paged: bool,
 }
 
 /// A look at every file against its checksum, some blocks at a time.
@@ -684,6 +787,13 @@ const CLEAN: u32 = 1 << 28;
 /// The bit that seals a volume with dates against kernels that know none
 /// (ADR-0516). It stays while an entry has one.
 const DATED: u32 = 1 << 27;
+/// The same for kernels that know no sealed entries (ADR-0534).
+const SEALED: u32 = if cfg!(any(test, wolfos_desktop)) { 1 << 26 } else { 0 };
+
+/// A seal against kernels that know no pages, and the mark of a directory in
+/// pages (ADR-0535).
+const MANY: u32 = 1 << 25;
+const PAGED: u32 = 1 << 24;
 
 impl Super {
     #[cfg(any(test, wolffs_writer))]
@@ -697,7 +807,10 @@ impl Super {
             | if self.wide { WIDE } else { 0 }
             | if self.long { LONG } else { 0 }
             | if self.clean { CLEAN } else { 0 }
-            | if self.dated { DATED } else { 0 };
+            | if self.dated { DATED } else { 0 }
+            | if self.sealed { SEALED } else { 0 }
+            | if self.many { MANY } else { 0 }
+            | if self.paged { PAGED } else { 0 };
         out[20..24].copy_from_slice(&extra.to_le_bytes());
         out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
         out[32..40].copy_from_slice(&self.directory.to_le_bytes());
@@ -727,7 +840,7 @@ impl Super {
             block_size: u32_at(bytes, 16),
             blocks: u64_at(bytes, 24),
             directory: u64_at(bytes, 32),
-            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN | DATED)) + 1,
+            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN | DATED | SEALED | MANY | PAGED)) + 1,
             directory_crc: u32_at(bytes, 40),
             files: u32_at(bytes, 44),
             tree: u32_at(bytes, 20) & TREE != 0,
@@ -735,11 +848,21 @@ impl Super {
             long: u32_at(bytes, 20) & LONG != 0,
             clean: u32_at(bytes, 20) & CLEAN != 0,
             dated: u32_at(bytes, 20) & DATED != 0,
+            sealed: u32_at(bytes, 20) & SEALED != 0,
+            many: u32_at(bytes, 20) & MANY != 0,
+            paged: u32_at(bytes, 20) & PAGED != 0,
+        };
+        let most = match found.paged {
+            true if files <= pages::LONG_FILES => return None,
+            // Nor is the state before the first page the newest.
+            false if found.many && files <= pages::LONG_FILES => return None,
+            true => pages::list_blocks(files / pages::PAGE_FILES, block_size),
+            false => blocks_of_entries(files.min(pages::LONG_FILES), block_size),
         };
         let fits = found.block_size as usize == block_size
             && found.blocks >= SLOTS + 1
             && found.blocks <= blocks
-            && found.directory_blocks <= blocks_of_entries(files, block_size)
+            && found.directory_blocks <= most
             && found.directory >= SLOTS
             && found
                 .directory
@@ -781,6 +904,16 @@ pub struct VolumeOf<const FILES: usize> {
     #[cfg(any(test, wolffs_writer))]
     files: u32,
     entries: Table<FILES>,
+    index: Index<FILES>,
+    /// The committed directory is in these.
+    paged: bool,
+    pages: [Page; MAX_PAGES],
+    /// The pages a change has touched, a bit each.
+    #[cfg(any(test, wolffs_writer))]
+    changed: [u64; MAX_PAGES / 64],
+    /// The committed superblock carries `MANY`.
+    #[cfg(any(test, wolffs_writer))]
+    many: bool,
     root: Root,
     /// The committed superblock carries `TREE`.
     #[cfg(any(test, wolffs_writer))]
@@ -794,6 +927,9 @@ pub struct VolumeOf<const FILES: usize> {
     /// The committed superblock carries `DATED`.
     #[cfg(any(test, wolffs_writer))]
     dated: bool,
+    /// The committed superblock carries `SEALED`.
+    #[cfg(any(test, wolffs_writer))]
+    sealed: bool,
     /// The date of what is written from now on; 0 for none.
     #[cfg(any(test, wolffs_writer))]
     date: u32,
@@ -822,33 +958,23 @@ fn needs_tree<const FILES: usize>(entries: &Table<FILES>) -> bool {
 /// `Entry::occupied`; the directory's used count is taken from the bytes
 /// so it describes exactly what is written.
 fn occupied(raw: &[u8; ENTRY_BYTES]) -> bool {
-    raw[0] != 0 || raw[62] == 2
+    raw[0] != 0 || raw[62] != 0 || raw[63] != 0
 }
 
 /// The runs of the file at `index`, in order: its own, then those of its
 /// extent records in the order the records stand (ADR-0210).
-fn runs_of<const FILES: usize>(entries: &Table<FILES>, index: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
+fn runs_of<const FILES: usize>(entries: &Table<FILES>, index: usize, block_size: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
     let file = entries.get(index);
+    // One that is in one piece has none, and need not be looked for.
+    let records = if file.count == blocks_for(file.size, block_size) { &[][..] } else { entries.raw() };
     core::iter::once((file.first, file.count))
         .filter(|run| run.1 != 0)
         .chain(
-            entries
+            records
                 .iter()
-                .filter(move |r| r.record && usize::from(r.parent) == index)
-                .flat_map(|r| r.runs.into_iter().filter(|run| run.1 != 0)),
-        )
-}
-
-/// Every run of blocks a file holds, records included.
-fn all_runs<const FILES: usize>(entries: &Table<FILES>) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
-    entries
-        .iter()
-        .filter(|e| e.file() && e.count != 0)
-        .map(|e| (e.first, e.count))
-        .chain(
-            entries
-                .iter()
-                .filter(|e| e.record)
+                .filter(|raw| Entry::kind_of(*raw) == 2)
+                .map(|raw| Entry::parse(raw))
+                .filter(move |r| usize::from(r.parent) == index)
                 .flat_map(|r| r.runs.into_iter().filter(|run| run.1 != 0)),
         )
 }
@@ -888,26 +1014,47 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.0 + b.1 && b.0 < a.0 + a.1
 }
 
-/// The index of the entry called `name` in directory `parent`.
-fn lookup<const FILES: usize>(entries: &Table<FILES>, parent: u16, name: &str) -> Option<usize> {
+/// The index of the entry called `name` in directory `parent`, for whoever is
+/// in `root`.
+fn lookup<const FILES: usize>(entries: &Table<FILES>, root: Root, parent: u16, name: &str) -> Option<usize> {
+    let sealed = root.sealed_name(parent, name);
     let parent = parent.to_le_bytes();
     // Told from the bytes: decoding each entry to compare its name would
     // take most of the time a change does.
-    entries.0.iter().position(|raw| {
-        raw[62] != 2
+    entries.raw().iter().position(|raw| {
+        Entry::kind_of(raw) != 2
             && raw[60..62] == parent
-            && raw.starts_with(name.as_bytes())
-            && raw[name.len()..NAME_BYTES].first().is_none_or(|&end| end == 0)
+            && if Entry::tag_of(raw) != 0 {
+                root.is_called(raw, name, sealed.as_ref())
+            } else {
+                raw.starts_with(name.as_bytes()) && raw[name.len()..NAME_BYTES].first().is_none_or(|&end| end == 0)
+            }
     })
 }
 
 /// The index of directory `id`.
 fn directory_index<const FILES: usize>(entries: &Table<FILES>, id: u16) -> Option<usize> {
-    entries.0.iter().position(|raw| raw[62] == 1 && u64_at(raw, 40) == u64::from(id))
+    entries.raw().iter().position(|raw| Entry::kind_of(raw) == 1 && u64_at(raw, 40) == u64::from(id))
+}
+
+/// The lowest id no directory has. At most `FILES - 1` are taken, so one is
+/// always free.
+#[cfg(any(test, wolffs_writer))]
+#[inline(never)]
+fn free_id<const FILES: usize>(entries: &Table<FILES>) -> Option<u16> {
+    let mut taken = [0u64; pages::MOST_FILES / 64 + 1];
+    for raw in entries.raw().iter().filter(|raw| Entry::kind_of(*raw) == 1) {
+        let id = u64_at(raw, 40) as usize;
+        if let Some(word) = taken.get_mut(id / 64) {
+            *word |= 1 << (id % 64);
+        }
+    }
+    (1..=pages::MOST_FILES).find(|id| taken[id / 64] & 1 << (id % 64) == 0).map(|id| id as u16)
 }
 
 /// How many names the path of `entries[index]` holds, or `None` for a
 /// parent that is missing, a cycle, or a path deeper than `MAX_DEPTH`.
+#[cfg(any(test, wolffs_writer))]
 fn depth<const FILES: usize>(entries: &Table<FILES>, index: usize) -> Option<usize> {
     let mut names = 1;
     let mut parent = entries.get(index).parent;
@@ -939,10 +1086,22 @@ fn levels<const FILES: usize>(entries: &Table<FILES>, index: usize) -> usize {
 
 /// The directory paths begin in, and how many names lead to it: the root of
 /// the volume, or that of the person who uses it (ADR-0531).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 struct Root {
     id: u16,
     depth: u8,
+    #[cfg(any(test, wolfos_desktop))]
+    seal: Seal,
+}
+
+#[cfg(not(any(test, wolfos_desktop)))]
+impl Root {
+    fn sealed_name(&self, _parent: u16, _name: &str) -> Option<[u8; NAME_BYTES]> {
+        None
+    }
+    fn is_called(&self, _raw: &[u8; ENTRY_BYTES], _name: &str, _sealed: Option<&[u8; NAME_BYTES]>) -> bool {
+        false
+    }
 }
 
 /// The parent of what is not below the root in use: no directory's id.
@@ -962,7 +1121,7 @@ fn resolve<'p, const FILES: usize>(entries: &Table<FILES>, root: Root, path: &'p
     let (directories, last) = path.rsplit_once('/').unwrap_or(("", path));
     let mut parent = root.id;
     for name in directories.split('/').filter(|_| !directories.is_empty()) {
-        let index = lookup(entries, parent, name).ok_or(Error::NotFound)?;
+        let index = lookup(entries, root, parent, name).ok_or(Error::NotFound)?;
         parent = entries.get(index).id().ok_or(Error::NotADirectory)?;
     }
     Ok((parent, last))
@@ -1015,6 +1174,9 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         long: false,
         clean: false,
         dated: false,
+        sealed: false,
+        many: false,
+        paged: false,
     }
     .encode(scratch);
     dev.write(0, scratch)?;
@@ -1119,6 +1281,13 @@ impl<const FILES: usize> VolumeOf<FILES> {
             #[cfg(any(test, wolffs_writer))]
             files: sb.files,
             entries: Table::EMPTY,
+            index: Index::EMPTY,
+            paged: sb.paged,
+            pages: [Page::NONE; MAX_PAGES],
+            #[cfg(any(test, wolffs_writer))]
+            changed: [0; MAX_PAGES / 64],
+            #[cfg(any(test, wolffs_writer))]
+            many: sb.many,
             root: Root::default(),
             #[cfg(any(test, wolffs_writer))]
             tree: sb.tree,
@@ -1129,6 +1298,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
             #[cfg(any(test, wolffs_writer))]
             dated: sb.dated,
             #[cfg(any(test, wolffs_writer))]
+            sealed: sb.sealed,
+            #[cfg(any(test, wolffs_writer))]
             date: 0,
             #[cfg(any(test, wolfos_desktop))]
             clean: sb.clean,
@@ -1138,17 +1309,24 @@ impl<const FILES: usize> VolumeOf<FILES> {
             #[cfg(any(test, wolffs_writer))]
             previous,
         });
-        let mut files = 0u32;
-        let mut crc = !0u32;
-        let per = per_block(size);
-        for (block, chunk) in volume
-            .entries
-            .0
-            .chunks_mut(per)
-            .take(sb.directory_blocks as usize)
-            .enumerate()
-        {
-            dev.read(sb.directory + block as u64, scratch)?;
+        let files = if sb.paged { volume.read_pages(dev, scratch, sb.directory_crc)? } else { volume.read_whole(dev, scratch, sb.directory_crc)? };
+        // A volume with a directory or an extent record must say so where an
+        // older kernel will refuse it. `TREE` without one is a seal (see
+        // `commit`), and so are `DATED` and `SEALED`.
+        let undated = sb.dated || volume.entries.iter().all(|e| e.date == 0);
+        let open = sb.sealed || volume.entries.iter().all(|e| e.tag == 0);
+        if files != sb.files || !undated || !open || (needs_tree(&volume.entries) && !sb.tree) || !volume.consistent() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Read a directory in one piece; the used entries are returned.
+    fn read_whole(&mut self, dev: &mut impl Disk, scratch: &mut [u8], sum: u32) -> Result<u32, Error> {
+        let (mut files, mut crc) = (0, !0);
+        self.entries.1 = FILES;
+        for (block, chunk) in self.entries.0.chunks_mut(per_block(self.block_size)).take(self.directory_blocks as usize).enumerate() {
+            dev.read(self.directory + block as u64, scratch)?;
             crc = crc32_update(crc, scratch);
             for (index, raw) in chunk.iter_mut().enumerate() {
                 raw.copy_from_slice(&scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES]);
@@ -1156,82 +1334,14 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 files += u32::from(Entry::decode(raw)?.occupied());
             }
         }
+        self.entries.measure();
         // The checksum covers every block before any entry is trusted, and
         // a directory longer than its last used entry is not one a commit
         // writes.
-        if !crc != sb.directory_crc || directory_blocks(&volume.entries, size) != sb.directory_blocks {
+        if !crc != sum || directory_blocks(&self.entries, self.block_size) != self.directory_blocks {
             return Err(Error::Corrupt);
         }
-        // A volume with a directory or an extent record must say so where an
-        // older kernel will refuse it. `TREE` without one is a seal (see
-        // `commit`), and so is `DATED`.
-        let undated = sb.dated || volume.entries.iter().all(|e| e.date == 0);
-        if files != sb.files || !undated || (needs_tree(&volume.entries) && !sb.tree) || !volume.consistent() {
-            return Err(Error::Corrupt);
-        }
-        Ok(())
-    }
-
-    /// Every run inside the data area, a file's runs adding up to its size
-    /// and its extent records full but for the last, and no block used
-    /// twice; every directory empty of contents with an id of its own;
-    /// every parent an existing directory, no deeper than `MAX_DEPTH`, and
-    /// names unique within each directory.
-    fn consistent(&self) -> bool {
-        let used = &self.entries;
-        let directory = self.directory..self.directory + self.directory_blocks;
-        for (i, a) in used.iter().enumerate().filter(|(_, e)| e.used()) {
-            if depth(&self.entries, i).is_none() {
-                return false;
-            }
-            let fits = if a.dir {
-                a.size == 0 && a.count == 0 && a.crc == 0 && (1..=u64::from(u16::MAX)).contains(&a.first)
-            } else if a.count == 0 {
-                a.size == 0 && a.first == 0
-            } else {
-                let records = used.iter().filter(|r| r.record && usize::from(r.parent) == i);
-                // Every record but the file's last is full (ADR-0210).
-                let (mut count, mut full) = (0, true);
-                for record in records {
-                    if !full {
-                        return false;
-                    }
-                    count += 1;
-                    full = record.runs[RUNS_PER_RECORD - 1].1 != 0;
-                }
-                count <= MAX_RECORDS
-                    && runs_of(&self.entries, i)
-                        .try_fold(0u64, |total, run| total.checked_add(run.1))
-                        .is_some_and(|total| total == blocks_for(a.size, self.block_size))
-            };
-            if !fits {
-                return false;
-            }
-            for b in used.iter().skip(i + 1).filter(|e| e.used()) {
-                let same_id = a.dir && b.dir && a.first == b.first;
-                if same_id || (a.parent == b.parent && a.name() == b.name()) {
-                    return false;
-                }
-            }
-        }
-        // A record continues a file with contents: not a directory, an
-        // empty file, a free slot or another record.
-        if used.iter().filter(|r| r.record).any(|r| {
-            let owner = usize::from(r.parent);
-            owner >= FILES || !used.get(owner).file() || used.get(owner).count == 0
-        }) {
-            return false;
-        }
-        // Every run inside the data area, and no block used twice.
-        for (i, a) in all_runs(&self.entries).enumerate() {
-            let inside = a.0 >= SLOTS
-                && a.0.checked_add(a.1).is_some_and(|end| end <= self.blocks)
-                && !overlaps(a, (directory.start, directory.end - directory.start));
-            if !inside || all_runs(&self.entries).skip(i + 1).any(|b| overlaps(a, b)) {
-                return false;
-            }
-        }
-        true
+        Ok(files)
     }
 
     pub fn generation(&self) -> u64 {
@@ -1240,7 +1350,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
 
     /// Every file, in whichever directory it is.
     pub fn files(&self) -> impl Iterator<Item = Entry> + '_ {
-        self.entries.iter().filter(|e| e.file())
+        self.entries.iter().filter(|e| e.file()).map(|e| self.opened(e))
+    }
+
+    #[cfg(not(any(test, wolfos_desktop)))]
+    fn opened(&self, entry: Entry) -> Entry {
+        entry
     }
 
     /// Extent records in the directory (ADR-0210): one for every
@@ -1259,8 +1374,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let mut root = Root::default();
         if !path.is_empty() {
             let (parent, name) = resolve(&self.entries, root, path)?;
-            let index = lookup(&self.entries, parent, name).ok_or(Error::NotFound)?;
-            root = Root { id: self.entries.get(index).id().ok_or(Error::NotADirectory)?, depth: path.split('/').count() as u8 };
+            let index = lookup(&self.entries, root, parent, name).ok_or(Error::NotFound)?;
+            root = Root { id: self.entries.get(index).id().ok_or(Error::NotADirectory)?, depth: path.split('/').count() as u8, ..root };
         }
         self.root = root;
         Ok(())
@@ -1269,12 +1384,16 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// An entry of the table as whoever is in `root` sees it: in it, below it
     /// or outside. A directory below keeps its id, so its children do too.
     pub fn seen(&self, entry: Entry) -> Entry {
-        let parent = match entry.parent {
+        Entry { parent: self.seen_in(entry.parent), ..self.opened(entry) }
+    }
+
+    /// The directory with this id, as `seen` says it.
+    fn seen_in(&self, parent: u16) -> u16 {
+        match parent {
             parent if parent == self.root.id => 0,
             0 => OUTSIDE,
             parent => parent,
-        };
-        Entry { parent, ..entry }
+        }
     }
 
     /// Every file and directory, wherever it is.
@@ -1287,13 +1406,13 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// root.
     #[cfg(any(test, wolffs_writer))]
     pub fn children(&self, parent: u16) -> impl Iterator<Item = Entry> + '_ {
-        self.entries().filter(move |e| e.parent == parent)
+        self.entries.iter().filter(move |e| e.used() && self.seen_in(e.parent) == parent).map(|e| self.seen(e))
     }
 
     /// `children`, each with the slot it stands in.
     #[cfg(any(test, wolfos_desktop))]
     pub fn children_at(&self, parent: u16) -> impl Iterator<Item = (usize, Entry)> + '_ {
-        self.entries.iter().enumerate().filter(|(_, e)| e.used()).map(|(slot, e)| (slot, self.seen(e))).filter(move |(_, e)| e.parent == parent)
+        self.entries.iter().enumerate().filter(move |(_, e)| e.used() && self.seen_in(e.parent) == parent).map(|(slot, e)| (slot, self.seen(e)))
     }
 
     /// The file or directory in `slot`.
@@ -1305,7 +1424,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// The file or directory at `path`, names joined by '/'.
     pub fn find(&self, path: &str) -> Option<Entry> {
         let (parent, name) = resolve(&self.entries, self.root, path).ok()?;
-        lookup(&self.entries, parent, name).map(|index| self.seen(self.entries.get(index)))
+        lookup(&self.entries, self.root, parent, name).map(|index| self.seen(self.entries.get(index)))
     }
 
     /// `entry`'s path from the root, written into `out`, which
@@ -1334,8 +1453,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// Blocks not used by the committed state.
     #[cfg(any(test, wolffs_writer))]
     pub fn free_blocks(&self) -> u64 {
-        let used: u64 = all_runs(&self.entries).map(|run| run.1).sum();
-        self.blocks - SLOTS - self.directory_blocks - used
+        let own: u64 = self.own_runs().map(|run| run.1).sum();
+        self.blocks - SLOTS - own - self.held_by_files()
     }
 
     /// Read a whole file into `out`; its length is returned.
@@ -1353,14 +1472,25 @@ impl<const FILES: usize> VolumeOf<FILES> {
             return Err(Error::Geometry);
         }
         let (parent, last) = resolve(&self.entries, self.root, name)?;
-        let entry = self.entries.get(lookup(&self.entries, parent, last).ok_or(Error::NotFound)?);
+        let entry = self.entries.get(lookup(&self.entries, self.root, parent, last).ok_or(Error::NotFound)?);
         if entry.dir {
             return Err(Error::IsADirectory);
         }
         let size = usize::try_from(entry.size).map_err(|_| Error::BufferTooSmall)?;
         let out = out.get_mut(..size).ok_or(Error::BufferTooSmall)?;
-        let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
-        let blocks = runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count);
+        let index = lookup(&self.entries, self.root, parent, last).ok_or(Error::NotFound)?;
+        let blocks = runs_of(&self.entries, index, self.block_size).flat_map(|(first, count)| first..first + count);
+        #[cfg(any(test, wolfos_desktop))]
+        if let Some(cipher) = self.root.opens(entry.tag)? {
+            let mut crc = !0u32;
+            for (chunk, lba) in out.chunks_mut(self.block_size).zip(blocks) {
+                dev.read(lba, scratch)?;
+                crc = crc32_update(crc, scratch);
+                cipher.block(lba, scratch, false);
+                chunk.copy_from_slice(&scratch[..chunk.len()]);
+            }
+            return if !crc == entry.crc { Ok(size) } else { Err(Error::Corrupt) };
+        }
         for (chunk, lba) in out.chunks_mut(self.block_size).zip(blocks) {
             dev.read(lba, scratch)?;
             chunk.copy_from_slice(&scratch[..chunk.len()]);
@@ -1375,10 +1505,10 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// for `dev` (ADR-0481); see `Disk::ready`. True if there is no such file.
     #[cfg(any(test, wolfos_desktop))]
     pub fn ready(&self, dev: &mut impl Disk, who: u64, name: &str, copies: bool) -> bool {
-        let found = resolve(&self.entries, self.root, name).ok().and_then(|(parent, last)| lookup(&self.entries, parent, last));
+        let found = resolve(&self.entries, self.root, name).ok().and_then(|(parent, last)| lookup(&self.entries, self.root, parent, last));
         let Some(index) = found.filter(|&index| self.entries.get(index).file()) else { return true };
         let room = if copies { self.room(self.entries.get(index).size) } else { 0 };
-        dev.ready(who, room, &|each| runs_of(&self.entries, index).for_each(|(first, count)| each(first, count)))
+        dev.ready(who, room, &|each| runs_of(&self.entries, index, self.block_size).for_each(|(first, count)| each(first, count)))
     }
 
     /// What writing a file of `bytes` takes, in blocks and flushes.
@@ -1403,14 +1533,14 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if self.stale { return Err(Error::Remount); }
         if scratch.len() != self.block_size { return Err(Error::Geometry); }
         let (parent, last) = resolve(&self.entries, self.root, name)?;
-        let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
+        let index = lookup(&self.entries, self.root, parent, last).ok_or(Error::NotFound)?;
         let entry = self.entries.get(index);
         if entry.dir { return Err(Error::IsADirectory); }
         if entry.size > limit { return Err(Error::BufferTooSmall); }
         if self.file_crc(dev, scratch, index)? != entry.crc { return Err(Error::Corrupt); }
         let mut crc = !0u32;
         let mut at = 0u64;
-        for lba in runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count) {
+        for lba in runs_of(&self.entries, index, self.block_size).flat_map(|(first, count)| first..first + count) {
             dev.read(lba, scratch)?;
             let take = (entry.size - at).min(self.block_size as u64) as usize;
             if take == 0 { return Err(Error::Corrupt); }
@@ -1440,7 +1570,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if self.stale { return Err(Error::Remount); }
         if scratch.len() != self.block_size { return Err(Error::Geometry); }
         let (parent, last) = resolve(&self.entries, self.root, name)?;
-        let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
+        let index = lookup(&self.entries, self.root, parent, last).ok_or(Error::NotFound)?;
         let entry = self.entries.get(index);
         if entry.dir { return Err(Error::IsADirectory); }
         let bs = self.block_size as u64;
@@ -1452,7 +1582,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let mut left = length;
         let mut at = offset;
         let mut crc = !0u32;
-        for (first, count) in runs_of(&self.entries, index) {
+        for (first, count) in runs_of(&self.entries, index, self.block_size) {
             if skip >= count {
                 skip -= count;
                 continue;
@@ -1485,7 +1615,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if self.stale { return Err(Error::Remount); }
         if scratch.len() != self.block_size { return Err(Error::Geometry); }
         let (parent, last) = resolve(&self.entries, self.root, name)?;
-        let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
+        let index = lookup(&self.entries, self.root, parent, last).ok_or(Error::NotFound)?;
         let entry = self.entries.get(index);
         if entry.dir { return Err(Error::IsADirectory); }
         Ok((entry, self.file_crc(dev, scratch, index)?))
@@ -1547,7 +1677,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if index != check.index || check.entry != Some(entry) {
             (check.index, check.entry, check.at, check.crc) = (index, Some(entry), 0, !0);
         }
-        let blocks = || runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count).skip(check.at).take(CHECK_BLOCKS);
+        let blocks = || runs_of(&self.entries, index, self.block_size).flat_map(|(first, count)| first..first + count).skip(check.at).take(CHECK_BLOCKS);
         if !dev.ready(BY_CHECK, 0, &|each| blocks().for_each(|lba| each(lba, 1))) {
             return Ok(Step::Waits);
         }
@@ -1558,7 +1688,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 break;
             }
             let left = entry.size.saturating_sub(at as u64 * self.block_size as u64);
-            crc = crc32_update(crc, &scratch[..left.min(self.block_size as u64) as usize]);
+            crc = crc32_update(crc, &scratch[..entry.checked(left, self.block_size)]);
             at += 1;
         }
         if why.is_none() && at as u64 != blocks_for(entry.size, self.block_size) {
@@ -1585,12 +1715,13 @@ impl<const FILES: usize> VolumeOf<FILES> {
     #[cfg(any(test, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
     fn file_crc(&self, dev: &mut impl Disk, scratch: &mut [u8], index: usize) -> Result<u32, Error> {
         let mut crc = !0u32;
-        let mut left = self.entries.get(index).size;
-        for block in runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count) {
+        let entry = self.entries.get(index);
+        let mut left = entry.size;
+        for block in runs_of(&self.entries, index, self.block_size).flat_map(|(first, count)| first..first + count) {
             dev.read(block, scratch)?;
             let take = left.min(self.block_size as u64) as usize;
             if take == 0 { return Err(Error::Corrupt); }
-            crc = crc32_update(crc, &scratch[..take]);
+            crc = crc32_update(crc, &scratch[..entry.checked(left, self.block_size)]);
             left -= take as u64;
         }
         if left != 0 { return Err(Error::Corrupt); }
@@ -1607,13 +1738,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
         core::iter::empty()
     }
 
-    /// Every run in use or kept from use: the committed directory, every
-    /// file's, those of slots a change has set since, what is held, and
+    /// Every run in use or kept from use but those of files: the committed
+    /// directory's, those of slots a change has set since, what is held, and
     /// `avoid`.
     #[cfg(any(test, wolffs_writer))]
     fn taken<'t>(&'t self, avoid: &'t [(u64, u64)], before: &'t Before) -> impl Iterator<Item = (u64, u64)> + 't {
-        core::iter::once((self.directory, self.directory_blocks))
-            .chain(all_runs(&self.entries))
+        self.own_runs()
             .chain(before.runs())
             .chain(self.held_runs())
             .chain(avoid.iter().copied().filter(|run| run.1 != 0))
@@ -1621,26 +1751,26 @@ impl<const FILES: usize> VolumeOf<FILES> {
 
     /// The first run of blocks at or after `from` that neither this state nor
     /// `other`, another of the same volume, uses.
-    #[cfg(any(test, protected_desktop))]
+    #[cfg(any(test, wolfos_desktop))]
     pub fn next_free(&self, other: Option<&Self>, from: u64) -> Option<(u64, u64)> {
         let nothing = Before::new();
-        let taken = || self.taken(&[], &nothing).chain(other.into_iter().flat_map(|other| {
-            core::iter::once((other.directory, other.directory_blocks)).chain(all_runs(&other.entries))
-        }));
-        let mut first = from.max(SLOTS);
-        while let Some((start, length)) = taken().find(|&run| overlaps(run, (first, 1))) {
-            first = start + length;
+        let mut from = from;
+        loop {
+            let (first, count) = self.gap(from, || self.taken(&[], &nothing))?;
+            let Some(other) = other else { return Some((first, count)) };
+            let (also, length) = other.gap(first, || other.own_runs())?;
+            if also < first + count {
+                return Some((also, length.min(first + count - also)));
+            }
+            from = also;
         }
-        let end = taken().map(|run| run.0).filter(|&start| start > first).min().unwrap_or(self.blocks).min(self.blocks);
-        (first < end).then(|| (first, end - first))
     }
 
     /// Whether `[first, first + count)` is free in the committed state.
     #[cfg(test)]
     fn run_free(&self, first: u64, count: u64) -> bool {
-        first >= SLOTS
-            && first + count <= self.blocks
-            && self.taken(&[], &Before::new()).all(|run| !overlaps(run, (first, count)))
+        self.gap(first, || self.taken(&[], &Before::new()).collect::<std::vec::Vec<_>>().into_iter())
+            .is_some_and(|(free, length)| free == first && length >= count)
     }
 
     /// The lowest free run of `count` blocks, clear of every run in `avoid`.
@@ -1651,34 +1781,26 @@ impl<const FILES: usize> VolumeOf<FILES> {
 
     #[cfg(any(test, wolffs_writer))]
     fn allocate_beside(&self, count: u64, avoid: &[(u64, u64)], before: &Before) -> Option<u64> {
-        let mut first = SLOTS;
-        while first + count <= self.blocks {
-            // No run that starts before the end of one in the way is free.
-            match self.taken(avoid, before).find(|&run| overlaps(run, (first, count))) {
-                None => return Some(first),
-                Some((start, length)) => first = start + length,
+        let mut from = SLOTS;
+        loop {
+            let (first, length) = self.gap(from, || self.taken(avoid, before))?;
+            if length >= count {
+                return Some(first);
             }
+            from = first + length;
         }
-        None
     }
 
     /// The longest free run clear of `avoid`, the lowest of equals.
     #[cfg(any(test, wolffs_writer))]
     fn longest_free(&self, avoid: &[(u64, u64)]) -> Option<(u64, u64)> {
         let nothing = Before::new();
-        let mut best: Option<(u64, u64)> = None;
-        let mut first = SLOTS;
-        while first < self.blocks {
-            if let Some((start, length)) = self.taken(avoid, &nothing).find(|&run| overlaps(run, (first, 1))) {
-                first = start + length;
-                continue;
-            }
-            let next = self.taken(avoid, &nothing).map(|run| run.0).filter(|&start| start > first).min();
-            let length = next.unwrap_or(self.blocks).min(self.blocks) - first;
+        let (mut best, mut from) = (None, SLOTS);
+        while let Some((first, length)) = self.gap(from, || self.taken(avoid, &nothing)) {
             if best.is_none_or(|(_, longest)| length > longest) {
                 best = Some((first, length));
             }
-            first += length;
+            from = first + length;
         }
         best
     }
@@ -1756,14 +1878,21 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let tree = needs_tree(&self.entries);
         let narrow = narrow_directory_blocks(self.block_size);
         let middle = blocks_of_entries(MIDDLE_FILES, self.block_size);
-        let long = !self.long && self.directory_blocks <= middle && count > middle;
-        let narrow_reads_committed = !self.wide && !self.long && self.directory_blocks <= narrow;
+        // Nor do those from before ADR-0535 know pages; `MANY` tells them all.
+        let paged = self.wants_pages();
+        let many = paged && !self.paged && !self.many;
+        let span = if paged { middle + 1 } else { count };
+        let long = !self.long && !self.paged && self.directory_blocks <= middle && span > middle;
+        let narrow_reads_committed = !self.wide && !self.long && !self.paged && self.directory_blocks <= narrow;
         let older_reads_committed = !self.tree && narrow_reads_committed;
-        let older_reads_new = !tree && count <= narrow && (count == 1 || self.directory_blocks > 1);
-        let wide = narrow_reads_committed && count > narrow;
+        let older_reads_new = !tree && span <= narrow && (count == 1 || self.directory_blocks > 1);
+        let wide = narrow_reads_committed && span > narrow;
         // Every kernel before ADR-0516 refuses `DATED`, whatever else is set.
         let dated = self.entries.iter().any(|e| e.date != 0);
-        if (older_reads_committed && !older_reads_new && !self.dated) || wide || long || (dated && !self.dated) {
+        // And every one before ADR-0534 `SEALED`.
+        let sealed = self.entries.iter().any(|e| e.tag != 0);
+        let refused = self.dated || self.sealed || self.many || self.paged;
+        if (older_reads_committed && !older_reads_new && !refused) || wide || long || many || (dated && !self.dated) || (sealed && !self.sealed) {
             if self.generation == u64::MAX - 1 {
                 return Err(Error::GenerationExhausted);
             }
@@ -1780,6 +1909,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 long,
                 clean: false,
                 dated: dated || self.dated,
+                sealed: sealed || self.sealed,
+                many: many || self.many,
+                paged: self.paged,
             }
             .encode(scratch);
             let other = 1 - self.slot;
@@ -1793,10 +1925,17 @@ impl<const FILES: usize> VolumeOf<FILES> {
             self.wide = wide;
             self.long = long;
             self.dated |= dated;
+            self.sealed |= sealed;
+            self.many |= many;
         }
         let generation = self.generation + 1;
-        let (directory_crc, files) =
-            self.encode_directory(scratch, count, &mut |index, bytes| dev.write(block + index, bytes))?;
+        let mut pages = self.pages;
+        let (block, count, directory_crc, files) = if paged {
+            self.write_pages(dev, scratch, block, &mut pages)?
+        } else {
+            let (crc, files) = self.encode_directory(scratch, count, &mut |index, bytes| dev.write(block + index, bytes))?;
+            (block, count, crc, files)
+        };
         // The data and the directory must be on the medium before any
         // superblock names them.
         dev.flush()?;
@@ -1814,6 +1953,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
             long: false,
             clean,
             dated,
+            sealed,
+            many: false,
+            paged,
         }
         .encode(scratch);
         if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
@@ -1830,6 +1972,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.wide = false;
         self.long = false;
         self.dated = dated;
+        self.sealed = sealed;
+        (self.many, self.paged, self.pages) = (false, paged, pages);
+        self.changed = [0; MAX_PAGES / 64];
         #[cfg(any(test, wolfos_desktop))]
         {
             self.clean = clean;
@@ -1853,6 +1998,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if done.is_err() {
             self.entries = committed;
         }
+        self.index_runs();
         done
     }
 
@@ -1949,21 +2095,21 @@ impl<const FILES: usize> VolumeOf<FILES> {
             let (block, count) = match place {
                 Some(place) => place,
                 None => {
-                    let count = directory_blocks(&self.entries, self.block_size);
+                    let count = self.directory_needs();
                     (self.allocate_beside(count, &[], &before).ok_or(Error::NoSpace)?, count)
                 }
             };
             self.commit(dev, scratch, block, count, clean)
         });
         if done.is_err() {
-            before.restore(&mut self.entries);
+            before.restore(self);
         }
         done
     }
 
     #[cfg(any(test, wolffs_writer))]
     fn edit<'e>(&'e mut self, before: &'e mut Before) -> Edit<'e, FILES> {
-        Edit { entries: &mut self.entries, before }
+        Edit { volume: self, before }
     }
 
     /// Put `file`, new or in place of what is at `path`, into the directory
@@ -1980,12 +2126,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if self.generation == u64::MAX {
             return Err(Error::GenerationExhausted);
         }
-        let index = match lookup(&self.entries, parent, name) {
+        let index = match lookup(&self.entries, self.root, parent, name) {
             Some(index) if self.entries.get(index).dir => return Err(Error::IsADirectory),
             Some(index) => index,
             None => self.entries.free_slot()?,
         };
-        let file = Entry { size, crc, date: self.date_now(), ..named(name, parent) };
+        let file = Entry { size, crc, date: self.date_now(), ..self.new_entry(name, parent)? };
         let count = blocks_for(size, self.block_size);
         let mut runs = [(0u64, 0u64); MAX_RUNS];
         let mut taken = self.place(count, (0, 0), &mut runs)?;
@@ -1993,24 +2139,45 @@ impl<const FILES: usize> VolumeOf<FILES> {
         // so `allocate_beside` keeps clear of them.
         clear_records(&mut self.edit(before), index);
         put_file(&mut self.edit(before), index, file, &runs[..taken])?;
-        let mut directory_count = directory_blocks(&self.entries, self.block_size);
+        let mut directory_count = self.directory_needs();
         let mut directory = self.allocate_beside(directory_count, &[], before);
         if directory.is_none() && taken != 0 {
             // The runs took the room the directory needed: keep a run for it
             // first, then place the file around it. With fewer records the
             // directory may need less of that run, never more.
-            before.restore(&mut self.entries);
+            before.restore(self);
             let keep = self.allocate(directory_count, &[]).ok_or(Error::NoSpace)?;
             taken = self.place(count, (keep, directory_count), &mut runs)?;
             clear_records(&mut self.edit(before), index);
             put_file(&mut self.edit(before), index, file, &runs[..taken])?;
-            let needed = directory_blocks(&self.entries, self.block_size);
+            let needed = self.directory_needs();
             if needed <= directory_count {
                 directory = Some(keep);
                 directory_count = needed;
             }
         }
-        Ok(Placed { runs, taken, directory: (directory.ok_or(Error::NoSpace)?, directory_count) })
+        Ok(Placed {
+            #[cfg(any(test, wolfos_desktop))]
+            index,
+            #[cfg(any(test, wolfos_desktop))]
+            tag: file.tag,
+            runs, taken, directory: (directory.ok_or(Error::NoSpace)?, directory_count),
+        })
+    }
+
+    #[cfg(any(test, wolfos_desktop))]
+    fn new_entry(&self, name: &str, parent: u16) -> Result<Entry, Error> {
+        seal::new_entry(&self.entries, self.root, name, parent)
+    }
+    #[cfg(all(wolffs_writer, not(any(test, wolfos_desktop))))]
+    fn new_entry(&self, name: &str, parent: u16) -> Result<Entry, Error> {
+        Ok(named(name, parent))
+    }
+
+    /// The checksum of what was written of a file that `place_file` placed.
+    #[cfg(any(test, wolfos_desktop))]
+    fn set_crc(&mut self, index: usize, crc: u32) {
+        self.entries.0[index][56..60].copy_from_slice(&crc.to_le_bytes());
     }
 
     /// What is written from now on gets this date, in seconds since 1970;
@@ -2038,10 +2205,23 @@ impl<const FILES: usize> VolumeOf<FILES> {
     ) -> Result<(), Error> {
         self.change(dev, scratch, |volume, before, dev, scratch| {
             let placed = volume.place_file(before, path, data.len() as u64, crc32(data))?;
+            #[cfg(any(test, wolfos_desktop))]
+            let cipher = volume.root.opens(placed.tag)?;
+            #[cfg(any(test, wolfos_desktop))]
+            let mut crc = !0;
             for (chunk, lba) in data.chunks(volume.block_size).zip(placed.blocks()) {
                 scratch.fill(0);
                 scratch[..chunk.len()].copy_from_slice(chunk);
+                #[cfg(any(test, wolfos_desktop))]
+                if let Some(cipher) = cipher {
+                    cipher.block(lba, scratch, true);
+                    crc = crc32_update(crc, scratch);
+                }
                 dev.write(lba, scratch)?;
+            }
+            #[cfg(any(test, wolfos_desktop))]
+            if cipher.is_some() {
+                volume.set_crc(placed.index, !crc);
             }
             Ok(Some(placed.directory))
         })
@@ -2063,19 +2243,35 @@ impl<const FILES: usize> VolumeOf<FILES> {
             let placed = volume.place_file(before, to, source.size, source.crc)?;
             // The source's slot is not one this change set.
             let (parent, name) = resolve(&volume.entries, volume.root, from)?;
-            let index = lookup(&volume.entries, parent, name).ok_or(Error::NotFound)?;
-            let old = runs_of(&volume.entries, index).flat_map(|(first, count)| first..first + count);
-            let (mut crc, mut left) = (!0u32, source.size);
+            let index = lookup(&volume.entries, volume.root, parent, name).ok_or(Error::NotFound)?;
+            let old = runs_of(&volume.entries, index, volume.block_size).flat_map(|(first, count)| first..first + count);
+            let (opens, seals) = (volume.root.opens(source.tag)?, volume.root.opens(placed.tag)?);
+            // What is as it was has the checksum it had.
+            let turned = opens.is_some() || seals.is_some();
+            let (mut crc, mut sealed, mut left) = (!0u32, !0u32, source.size);
             for (old, new) in old.zip(placed.blocks()) {
                 dev.read(old, scratch)?;
+                crc = crc32_update(crc, &scratch[..source.checked(left, volume.block_size)]);
+                if let Some(cipher) = opens {
+                    cipher.block(old, scratch, false);
+                }
                 let take = left.min(volume.block_size as u64) as usize;
-                crc = crc32_update(crc, &scratch[..take]);
                 scratch[take..].fill(0);
+                if let Some(cipher) = seals {
+                    cipher.block(new, scratch, true);
+                }
+                if turned {
+                    // As `write` would have it.
+                    sealed = crc32_update(sealed, &scratch[..if seals.is_some() { volume.block_size } else { take }]);
+                }
                 dev.write(new, scratch)?;
                 left -= take as u64;
             }
             if left != 0 || !crc != source.crc {
                 return Err(Error::Corrupt);
+            }
+            if turned {
+                volume.set_crc(placed.index, !sealed);
             }
             Ok(Some(placed.directory))
         })
@@ -2089,15 +2285,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
     pub fn mkdir(&mut self, dev: &mut impl Disk, scratch: &mut [u8], path: &str) -> Result<(), Error> {
         self.change(dev, scratch, |volume, before, _, _| {
             let (parent, name) = resolve(&volume.entries, volume.root, path)?;
-            if lookup(&volume.entries, parent, name).is_some() {
+            if lookup(&volume.entries, volume.root, parent, name).is_some() {
                 return Err(Error::AlreadyExists);
             }
             let index = volume.entries.free_slot()?;
-            // At most FILES - 1 ids are taken, so one is always free.
-            let id = (1..=u16::MAX)
-                .find(|&id| directory_index(&volume.entries, id).is_none())
-                .ok_or(Error::DirectoryFull)?;
-            let directory = Entry { first: u64::from(id), dir: true, date: volume.date_now(), ..named(name, parent) };
+            let id = free_id(&volume.entries).ok_or(Error::DirectoryFull)?;
+            let directory = Entry { first: u64::from(id), dir: true, date: volume.date_now(), ..volume.new_entry(name, parent)? };
             volume.edit(before).set(index, &directory);
             Ok(None)
         })
@@ -2108,7 +2301,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     pub fn remove(&mut self, dev: &mut impl Disk, scratch: &mut [u8], path: &str) -> Result<(), Error> {
         self.change(dev, scratch, |volume, before, _, _| {
             let (parent, name) = resolve(&volume.entries, volume.root, path)?;
-            let index = lookup(&volume.entries, parent, name).ok_or(Error::NotFound)?;
+            let index = lookup(&volume.entries, volume.root, parent, name).ok_or(Error::NotFound)?;
             if let Some(id) = volume.entries.get(index).id()
                 && volume.children(id).next().is_some()
             {
@@ -2145,10 +2338,23 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.change(dev, scratch, |volume, before, _, _| volume.move_entry(before, from, to).map(|()| None))
     }
 
+    /// How `entry` is called once it is `name` in `parent`. A folder is
+    /// sealed as what is made there; contents stay as they are.
+    #[cfg(any(test, wolfos_desktop))]
+    fn moved_entry(&self, entry: &Entry, name: &str, parent: u16) -> Result<Entry, Error> {
+        // Another person's name can't be read, and so not written elsewhere.
+        self.root.opens(entry.tag)?;
+        if entry.dir { self.new_entry(name, parent) } else { seal::entry_for(&self.entries, self.root, entry.tag, name, parent) }
+    }
+    #[cfg(all(wolffs_writer, not(any(test, wolfos_desktop))))]
+    fn moved_entry(&self, _entry: &Entry, name: &str, parent: u16) -> Result<Entry, Error> {
+        self.new_entry(name, parent)
+    }
+
     #[cfg(any(test, wolffs_writer))]
     fn move_entry(&mut self, before: &mut Before, from: &str, to: &str) -> Result<(), Error> {
         let (from_parent, from_name) = resolve(&self.entries, self.root, from)?;
-        let source = lookup(&self.entries, from_parent, from_name).ok_or(Error::NotFound)?;
+        let source = lookup(&self.entries, self.root, from_parent, from_name).ok_or(Error::NotFound)?;
         let (parent, name) = resolve(&self.entries, self.root, to)?;
         let moving = self.entries.get(source).id();
         if let Some(id) = moving {
@@ -2160,7 +2366,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 above = self.entries.get(directory_index(&self.entries, above).ok_or(Error::Corrupt)?).parent;
             }
         }
-        if let Some(target) = lookup(&self.entries, parent, name) {
+        if let Some(target) = lookup(&self.entries, self.root, parent, name) {
             match (moving, self.entries.get(target).id()) {
                 (None, Some(_)) => return Err(Error::IsADirectory),
                 (Some(_), None) => return Err(Error::NotADirectory),
@@ -2182,12 +2388,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if above + levels(&self.entries, source) > MAX_DEPTH {
             return Err(Error::TooDeep);
         }
-        let moved = named(name, parent);
-        let mut entry = self.entries.get(source);
-        entry.name = moved.name;
-        entry.name_len = moved.name_len;
-        entry.parent = parent;
-        self.edit(before).set(source, &entry);
+        let entry = self.entries.get(source);
+        let moved = self.moved_entry(&entry, name, parent)?;
+        self.edit(before).set(source, &Entry { name: moved.name, name_len: moved.name_len, tag: moved.tag, parent, ..entry });
         Ok(())
     }
 }
@@ -2204,18 +2407,18 @@ mod tests {
         size: usize,
         /// Writes that may still complete; the next one is torn and every
         /// later one fails.
-        writes_left: Option<usize>,
+        pub(super) writes_left: Option<usize>,
         tear: Tear,
-        writes: Vec<u64>,
-        fail_read: Option<u64>,
+        pub(super) writes: Vec<u64>,
+        pub(super) fail_read: Option<u64>,
         /// Writes since the last flush, with each block's earlier contents:
         /// any of them may be lost at a power cut.
-        pending: Vec<(u64, Vec<u8>)>,
+        pub(super) pending: Vec<(u64, Vec<u8>)>,
         flushes: usize,
     }
 
     impl Mem {
-        fn new(blocks: u64, size: usize) -> Self {
+        pub(super) fn new(blocks: u64, size: usize) -> Self {
             Self {
                 bytes: vec![0; blocks as usize * size],
                 size,
@@ -2303,7 +2506,7 @@ mod tests {
 
         /// Every disk the power cut may have left: each subset of the
         /// unflushed writes lost.
-        fn outcomes(&self) -> Vec<Self> {
+        pub(super) fn outcomes(&self) -> Vec<Self> {
             let lbas: Vec<u64> = self.pending.iter().map(|(lba, _)| *lba).collect();
             assert!(
                 lbas.iter().enumerate().all(|(i, a)| !lbas[i + 1..].contains(a)),
@@ -2341,6 +2544,11 @@ mod tests {
         format(&mut dev, &mut scratch).unwrap();
         let volume = Volume::mount(&mut dev, &mut scratch).unwrap();
         (dev, volume, scratch)
+    }
+
+    #[test]
+    fn the_checksum_is_the_one_everybody_uses() {
+        assert_eq!((crc32(b"123456789"), crc32(b"")), (0xcbf4_3926, 0));
     }
 
     #[test]
@@ -3886,7 +4094,7 @@ mod tests {
         let volume = Volume::mount(&mut probe, &mut scratch).unwrap();
         let at = |path: &str| {
             let (parent, name) = resolve(&volume.entries, volume.root, path).unwrap();
-            lookup(&volume.entries, parent, name).unwrap()
+            lookup(&volume.entries, volume.root, parent, name).unwrap()
         };
         let (docs, old, plan, top) = (at("docs"), at("docs/old"), at("docs/plan"), at("top"));
         let edits: [&dyn Fn(&mut [Entry; MAX_FILES]); 11] = [
@@ -3997,7 +4205,7 @@ mod tests {
 
     fn runs_at(volume: &Volume, path: &str) -> Vec<(u64, u64)> {
         let (parent, name) = resolve(&volume.entries, volume.root, path).unwrap();
-        runs_of(&volume.entries, lookup(&volume.entries, parent, name).unwrap()).collect()
+        runs_of(&volume.entries, lookup(&volume.entries, volume.root, parent, name).unwrap(), volume.block_size).collect()
     }
 
     fn records(volume: &Volume) -> usize {
@@ -4263,7 +4471,7 @@ mod tests {
         let (dev, volume, _, _) = split(64);
         let big = {
             let (parent, name) = resolve(&volume.entries, volume.root, "big").unwrap();
-            lookup(&volume.entries, parent, name).unwrap()
+            lookup(&volume.entries, volume.root, parent, name).unwrap()
         };
         let first = volume.entries.iter().position(|e| e.record).unwrap();
         let other = volume.entries.iter().position(|e| e.file() && e.name() == "f00").unwrap();
@@ -4275,7 +4483,7 @@ mod tests {
             edit(&mut entries);
             let entries = Table::encoded(&entries);
             let count = directory_blocks(&entries, BS);
-            let mut avoid: Vec<(u64, u64)> = all_runs(&entries).collect();
+            let mut avoid: Vec<(u64, u64)> = entries.iter().flat_map(|e| if e.file() { [(e.first, e.count), (0, 0), (0, 0)] } else { e.runs }).filter(|run| run.1 != 0).collect();
             avoid.push(free);
             let block = volume.allocate(count, &avoid).unwrap();
             volume.commit_table(dev, &mut scratch, &entries, block, count).unwrap();
@@ -4705,8 +4913,8 @@ mod tests {
 
     #[test]
     fn the_directory_in_memory_is_its_bytes_on_disk() {
-        assert_eq!(core::mem::size_of::<Table<MAX_FILES>>(), MAX_FILES * ENTRY_BYTES);
-        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * ENTRY_BYTES + 72 + core::mem::size_of::<[parts::Hold; parts::HOLDS]>());
+        assert_eq!(core::mem::size_of::<Table<MAX_FILES>>(), MAX_FILES * ENTRY_BYTES + size_of::<usize>());
+        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * (ENTRY_BYTES + 6) + MAX_PAGES * 16 + 128 + core::mem::size_of::<Seal>() + core::mem::size_of::<[parts::Hold; parts::HOLDS]>());
     }
 
     /// The generation a kernel from ADR-0209 to ADR-0219 would mount: it

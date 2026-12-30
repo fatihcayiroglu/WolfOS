@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, UnixTime};
 use rustls::{ServerConfig, ServerConnection, StreamOwned, SupportedProtocolVersion, version};
-use wolfos_web::http::{Address, Answer, Error, Link};
+use wolfos_web::http::{Address, Answer, Error, Link, clean};
 use wolfos_web::tls::{self, Secure, Trust, Wire};
 
 const DAY: Duration = Duration::from_secs(86400);
@@ -413,4 +413,29 @@ fn addresses_are_taken_apart_and_followed() {
         assert_eq!(here.follow(to), None, "{to}");
     }
     assert!(Address::parse("http://a.test").unwrap().follow("http://b.test").is_some());
+    // Where a person asks to go is another matter.
+    assert_eq!(here.join("http://b.test/n").map(|address| address.to_string()).as_deref(), Some("http://b.test/n"));
+    assert_eq!(here.join("javascript:alert(1)"), None);
+    assert_eq!(clean(" /a b/ş\n?q=\"%41\" "), "/a%20b/%C5%9F?q=%22%41%22");
+}
+
+#[test]
+fn a_form_is_sent_as_a_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\nq=a+b") && tcp.read(&mut byte).unwrap() == 1 {
+            request.push(byte[0]);
+        }
+        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let mut answer = Answer::ask(Link::Plain(Tcp::to(port)), &Address::parse("http://a.test/f").unwrap(), Some("q=a+b")).unwrap();
+    assert_eq!(body(&mut answer).unwrap(), b"ok");
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /f HTTP/1.1\r\nHost: a.test\r\n"), "{request}");
+    assert!(request.contains("\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 5\r\n"), "{request}");
 }

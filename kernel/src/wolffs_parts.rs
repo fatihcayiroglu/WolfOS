@@ -8,8 +8,8 @@
 //! the blocks of a draft are simply free.
 
 use super::{
-    BY_CHECK, Before, CHECK_BLOCKS, Disk, Error, MAX_RUNS, Step, VolumeOf, blocks_for, clear_records, crc32_update, directory_blocks,
-    lookup, named, overlaps, put_file, resolve, runs_of,
+    BY_CHECK, Before, CHECK_BLOCKS, Disk, Error, MAX_RUNS, Step, VolumeOf, blocks_for, clear_records, crc32_update,
+    overlaps, put_file, resolve, runs_of, seal,
 };
 use super::Entry;
 use super::Slots as _;
@@ -37,13 +37,21 @@ pub(super) struct Hold {
     /// `None` for a draft. For a file, the checksum it has to have and how many
     /// blocks were checked.
     file: Option<(u32, u64)>,
+    /// Whose it is, if its contents are sealed (ADR-0534). The checksum is of
+    /// what lies on the disk then.
+    tag: u16,
 }
 
 impl Hold {
-    pub(super) const EMPTY: Self = Self { id: 0, runs: [(0, 0); MAX_RUNS], size: 0, crc: !0, file: None };
+    pub(super) const EMPTY: Self = Self { id: 0, runs: [(0, 0); MAX_RUNS], size: 0, crc: !0, file: None, tag: 0 };
 
     pub(super) fn runs(&self) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
         self.runs.iter().copied().filter(|run| run.1 != 0)
+    }
+
+    /// How much of a block the checksum covers, where `left` bytes begin.
+    fn checked(&self, left: u64, block_size: usize) -> usize {
+        Entry { tag: self.tag, ..Entry::EMPTY }.checked(left, block_size)
     }
 
     fn blocks(&self) -> u64 {
@@ -66,6 +74,14 @@ impl Hold {
     }
 }
 
+/// The runs of a file, in order.
+pub(super) struct Runs([(u64, u64); MAX_RUNS], usize);
+impl Runs {
+    pub(super) fn as_slice(&self) -> &[(u64, u64)] {
+        &self.0[..self.1]
+    }
+}
+
 impl<const FILES: usize> VolumeOf<FILES> {
     fn held(&self, id: u64) -> Result<usize, Error> {
         // A volume mounted again knows none of the old ones.
@@ -85,13 +101,20 @@ impl<const FILES: usize> VolumeOf<FILES> {
             return Err(Error::Remount);
         }
         let (parent, name) = resolve(&self.entries, self.root, path)?;
-        let index = lookup(&self.entries, parent, name).ok_or(Error::NotFound)?;
+        let index = self.slot_of(parent, name).ok_or(Error::NotFound)?;
         let entry = self.entries.get(index);
         if entry.dir {
             return Err(Error::IsADirectory);
         }
-        let mut hold = Hold { id, size: entry.size, file: Some((entry.crc, 0)), ..Hold::EMPTY };
-        for (place, run) in hold.runs.iter_mut().zip(runs_of(&self.entries, index)) {
+        self.root.opens(entry.tag)?;
+        self.hold_at(id, index)
+    }
+
+    /// Hold the file in `slot`.
+    pub(super) fn hold_at(&mut self, id: u64, index: usize) -> Result<u64, Error> {
+        let entry = self.entries.get(index);
+        let mut hold = Hold { id, size: entry.size, file: Some((entry.crc, 0)), tag: entry.tag, ..Hold::EMPTY };
+        for (place, run) in hold.runs.iter_mut().zip(runs_of(&self.entries, index, self.block_size)) {
             *place = run;
         }
         if hold.blocks() != blocks_for(entry.size, self.block_size) {
@@ -119,7 +142,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         for lba in hold.lbas(read, count) {
             dev.read(lba, scratch)?;
             let left = hold.size - done * self.block_size as u64;
-            crc = crc32_update(crc, &scratch[..left.min(self.block_size as u64) as usize]);
+            crc = crc32_update(crc, &scratch[..hold.checked(left, self.block_size)]);
             done += 1;
         }
         (self.holds[at].crc, self.holds[at].file) = (crc, Some((expected, done)));
@@ -141,9 +164,13 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let hold = &self.holds[self.held(id)?];
         let take = hold.size.saturating_sub(offset).min(out.len() as u64) as usize;
         let mut skip = (offset % self.block_size as u64) as usize;
+        let cipher = self.root.opens(hold.tag)?;
         let mut done = 0;
         for lba in hold.lbas(offset / self.block_size as u64, blocks_for((skip + take) as u64, self.block_size)) {
             dev.read(lba, scratch)?;
+            if let Some(cipher) = cipher {
+                cipher.block(lba, scratch, false);
+            }
             let part = (self.block_size - skip).min(take - done);
             out[done..done + part].copy_from_slice(&scratch[skip..skip + part]);
             (done, skip) = (done + part, 0);
@@ -153,13 +180,26 @@ impl<const FILES: usize> VolumeOf<FILES> {
 
     /// Begin a new file as `id`.
     pub fn draft(&mut self, id: u64) -> Result<(), Error> {
+        self.draft_as(id, self.root.new_tag())
+    }
+
+    /// Begin one whose contents get this tag.
+    pub(super) fn draft_as(&mut self, id: u64, tag: u16) -> Result<(), Error> {
         if self.stale {
             return Err(Error::Remount);
         }
         if self.previous {
             return Err(Error::ReadOnly);
         }
-        self.hold_new(Hold { id, ..Hold::EMPTY })
+        self.hold_new(Hold { id, tag, ..Hold::EMPTY })
+    }
+
+    /// The checksum of the draft `id` and where it lies.
+    pub(super) fn drafted(&mut self, id: u64) -> Result<(u32, Runs), Error> {
+        let at = self.held(id)?;
+        self.trim(at, blocks_for(self.holds[at].size, self.block_size));
+        let hold = self.holds[at];
+        Ok((!hold.crc, Runs(hold.runs, hold.runs().count())))
     }
 
     /// Add `data` to a draft. All but the last are whole blocks. If it fails
@@ -172,17 +212,23 @@ impl<const FILES: usize> VolumeOf<FILES> {
             return Err(Error::Geometry);
         }
         let grown = size + data.len() as u64;
+        let cipher = self.root.opens(self.holds[at].tag)?;
         self.grow(at, blocks_for(grown, self.block_size))?;
         let hold = &mut self.holds[at];
+        let mut crc = hold.crc;
         let first = size / self.block_size as u64;
         for (chunk, lba) in data.chunks(self.block_size).zip(hold.lbas(first, data.len().div_ceil(self.block_size) as u64)) {
             scratch.fill(0);
             scratch[..chunk.len()].copy_from_slice(chunk);
+            if let Some(cipher) = cipher {
+                cipher.block(lba, scratch, true);
+                crc = crc32_update(crc, scratch);
+            }
             dev.write(lba, scratch)?;
         }
         // So that they leave the queue: nothing names them yet.
         dev.flush()?;
-        (hold.size, hold.crc) = (grown, crc32_update(hold.crc, data));
+        (hold.size, hold.crc) = (grown, if cipher.is_some() { crc } else { crc32_update(crc, data) });
         Ok(())
     }
 
@@ -222,7 +268,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             have += run;
         }
         // One entry more, and records for the pieces.
-        let directory = directory_blocks(&self.entries, self.block_size) + 1;
+        let directory = self.directory_margin();
         if self.allocate(directory, &[]).is_none() {
             self.trim(at, need);
             if self.allocate(directory, &[]).is_none() {
@@ -259,18 +305,19 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if self.holds[at].file.is_some() {
             return Err(Error::Geometry);
         }
-        self.trim(at, blocks_for(self.holds[at].size, self.block_size));
+        let (tag, size) = (self.holds[at].tag, self.holds[at].size);
         self.change(dev, scratch, |volume, before, _, _| {
-            let hold = volume.holds[at];
+            let (crc, runs) = volume.drafted(id)?;
             let (parent, name) = resolve(&volume.entries, volume.root, path)?;
-            let index = match lookup(&volume.entries, parent, name) {
+            let index = match volume.slot_of(parent, name) {
                 Some(index) if volume.entries.get(index).dir => return Err(Error::IsADirectory),
                 Some(index) => index,
                 None => volume.entries.free_slot()?,
             };
-            let file = Entry { size: hold.size, crc: !hold.crc, date: volume.date_now(), ..named(name, parent) };
+            let entry = seal::entry_for(&volume.entries, volume.root, tag, name, parent)?;
+            let file = Entry { size, crc, date: volume.date_now(), ..entry };
             clear_records(&mut volume.edit(before), index);
-            put_file(&mut volume.edit(before), index, file, &hold.runs[..hold.runs().count()])?;
+            put_file(&mut volume.edit(before), index, file, runs.as_slice())?;
             Ok(None)
         })?;
         self.let_go(id);
@@ -290,17 +337,25 @@ impl<const FILES: usize> VolumeOf<FILES> {
         }
         let count = (blocks - at).min(CHECK_BLOCKS as u64);
         let source = self.holds[from];
+        let (opens, seals) = (self.root.opens(source.tag)?, self.root.opens(self.holds[to].tag)?);
         // One more for the flush.
         if !dev.ready(who, count as usize + 1, &|each| source.part(at, count).for_each(|(first, count)| each(first, count))) {
             return Ok(Step::Waits);
         }
         self.grow(to, at + count)?;
-        let (mut crc, mut done) = (source.crc, at * self.block_size as u64);
+        let (mut crc, mut made, mut done) = (source.crc, self.holds[to].crc, at * self.block_size as u64);
         for (old, new) in source.lbas(at, count).zip(self.holds[to].lbas(at, count)) {
             dev.read(old, scratch)?;
+            crc = crc32_update(crc, &scratch[..source.checked(size - done, self.block_size)]);
+            if let Some(cipher) = opens {
+                cipher.block(old, scratch, false);
+            }
             let take = (size - done).min(self.block_size as u64) as usize;
-            crc = crc32_update(crc, &scratch[..take]);
             scratch[take..].fill(0);
+            if let Some(cipher) = seals {
+                cipher.block(new, scratch, true);
+            }
+            made = crc32_update(made, &scratch[..self.holds[to].checked(size - done, self.block_size)]);
             dev.write(new, scratch)?;
             done += take as u64;
         }
@@ -308,7 +363,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             dev.flush()?;
         }
         (self.holds[from].crc, self.holds[from].file) = (crc, Some((expected, at + count)));
-        (self.holds[to].crc, self.holds[to].size) = (crc, done);
+        (self.holds[to].crc, self.holds[to].size) = (made, done);
         Ok(Step::Went)
     }
 

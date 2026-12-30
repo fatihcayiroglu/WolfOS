@@ -23,6 +23,14 @@
 //! changes only when a kernel comes or goes or WolfStart is replaced. It has
 //! two copies too, and one directory sector says which is meant.
 //!
+//! A disk of an installation today is sealed (ADR-0539): its Limine for UEFI
+//! carries the digest of its configuration, and with that of WolfStart, so
+//! who measures the one file that the firmware starts knows all that runs
+//! until a kernel's signature is checked. Nothing of that changes with an
+//! update: both slots are always named, and a slot without a file has a few
+//! words in its place. Only another WolfStart changes it. That Limine finds
+//! its configuration beside itself, so one directory sector changes both.
+//!
 //! A disk from before WolfStart names its kernels in the configuration
 //! itself, the one to start first. It starts as it did, and the next update
 //! gives it WolfStart.
@@ -66,6 +74,12 @@ const EFI_BOOT: u32 = 6;
 /// one in use is `limine.conf`, the other `limine.old`.
 const CONFIGS: [u32; 2] = [8, 10];
 const CONFIG_BYTES: usize = 2 * SECTOR;
+/// On a sealed disk, the same two for UEFI.
+const UEFI_CONFIGS: [u32; 2] = [20, 22];
+/// And what is there of a file that is not: both kernels, then both fonts.
+const NOTHINGS: u32 = 16;
+/// It starts with this, and is a sector long.
+pub const NOTHING: &[u8] = b"WolfOS: there is no file here\n";
 
 /// A file's place: its first cluster and the most clusters it may have.
 #[derive(Clone, Copy)]
@@ -75,7 +89,11 @@ struct Place {
 }
 
 const BIOS_SYS: Place = Place { cluster: 128, most: 1024 };
-const UEFI: Place = Place { cluster: 1152, most: 2048 };
+/// On a sealed disk, its two copies: Limine with the digest of the
+/// configuration of the same number.
+const UEFIS: [Place; 2] = [Place { cluster: 1152, most: 1024 }, Place { cluster: 2176, most: 1024 }];
+/// What stands in Limine before the digest, 128 letters.
+const DIGEST_MARK: &[u8] = b"++CONFIG_B2SUM_SIGNATURE++";
 const BIOS_STAGES: Place = Place { cluster: 3200, most: 128 };
 const SLOTS: [Place; 2] = [Place { cluster: 4096, most: 32_768 }, Place { cluster: 36_864, most: 32_768 }];
 /// The fonts beside each kernel. A slot need not have any: disks installed
@@ -190,6 +208,21 @@ pub struct State {
     /// The copy of the configuration in use.
     config: usize,
     start: Option<Start>,
+    uefi: Option<Uefi>,
+}
+
+/// The start through UEFI of a sealed disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Uefi {
+    /// The copy in use, of Limine and of its configuration.
+    copy: usize,
+    /// The size of each Limine; 0 if there is none.
+    sizes: [u32; 2],
+    /// Where the digest lies in it.
+    mark: u32,
+    /// The BIOS still starts through the WolfStart from before: the power
+    /// went between the two.
+    ahead: bool,
 }
 
 /// WolfStart on a disk, and what it goes by.
@@ -210,6 +243,12 @@ impl State {
     /// How the kernel in `slot` stands with WolfStart; `None` without it.
     pub fn standing(&self, slot: Slot) -> Option<SlotState> {
         self.start.map(|start| start.record.slot(slot).state)
+    }
+
+    /// Whether what the firmware measures of this disk stands for all that
+    /// runs before the kernel.
+    pub fn sealed(&self) -> bool {
+        self.uefi.is_some()
     }
 
     /// The record decides which starts.
@@ -245,7 +284,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
     let fits = |file: &[u8], place: Place| !file.is_empty() && file.len() <= place.most as usize * SECTOR;
     if !fits(files.kernel, Place { most: KERNEL_OWN, ..SLOTS[0] }) || !files.kernel.starts_with(b"\x7fELF")
         || !fits(files.bios_sys, BIOS_SYS)
-        || !fits(files.uefi, UEFI) || !files.uefi.starts_with(b"MZ")
+        || !fits(files.uefi, UEFIS[0]) || !files.uefi.starts_with(b"MZ")
         || !fits(files.bios_stages, BIOS_STAGES) || files.bios_stages.len() <= SECTOR
         || files.bios_stages[510..SECTOR] != [0x55, 0xaa]
         || files.fonts.len() > FONT_BYTES
@@ -254,6 +293,8 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
     {
         return Err(Error::Files);
     }
+    let mark = files.uefi.windows(DIGEST_MARK.len()).position(|at| at == DIGEST_MARK).map(|at| at + DIGEST_MARK.len());
+    let mark = mark.filter(|at| at + 2 * DIGEST <= files.uefi.len()).ok_or(Error::Files)? as u32;
     let record = Record::install(manifest(files));
     let state = State {
         active: Slot::A,
@@ -266,18 +307,19 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
             place: 0,
             sizes: [files.start.len() as u32, 0],
             digest: digest(files.start),
-            listed: [true, false],
+            listed: [true; 2],
             record,
             copy: 0,
         }),
+        uefi: Some(Uefi { copy: 0, sizes: [files.uefi.len() as u32, 0], mark, ahead: false }),
     };
     let mut records = [0; RECORD_FILE];
     records[..RECORD_BYTES].copy_from_slice(&boot_slots::encode(&record));
     records[2 * SECTOR..2 * SECTOR + files.signature.len()].copy_from_slice(files.signature);
-    let lengths = [files.bios_sys.len(), files.uefi.len(), files.bios_stages.len()].map(|n| n as u32);
+    let lengths = [files.bios_sys.len(), files.bios_stages.len()].map(|n| n as u32);
     let volume = Volume { state, lengths };
     let mut sector = [0; SECTOR];
-    for at in (0..CLUSTERS_AT).chain((ROOT..CONFIGS[1]).map(at)) {
+    for at in (0..CLUSTERS_AT).chain((ROOT..UEFI_CONFIGS[1]).filter(|cluster| !holds(RECORD, *cluster)).map(at)) {
         volume.sector(at, &mut sector);
         put(dev, ESP.first + u64::from(at), &sector)?;
     }
@@ -286,12 +328,12 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
     write_file(dev, SLOTS[0], files.kernel)?;
     write_fonts(dev, Slot::A, files.fonts)?;
     write_file(dev, BIOS_SYS, files.bios_sys)?;
-    write_file(dev, UEFI, files.uefi)?;
+    write_limine(dev, &state, 0, files.uefi)?;
     write_file(dev, BIOS_STAGES, files.bios_stages)?;
     write_blocks(dev, BIOS.first, &files.bios_stages[SECTOR..])?;
     dev.flush()?;
     // Read it all again, from the medium as far as a disk lets one.
-    for at in (0..CLUSTERS_AT).chain((ROOT..CONFIGS[1]).map(at)) {
+    for at in (0..CLUSTERS_AT).chain((ROOT..UEFI_CONFIGS[1]).filter(|cluster| !holds(RECORD, *cluster)).map(at)) {
         volume.sector(at, &mut sector);
         same(dev, ESP.first + u64::from(at), &sector)?;
     }
@@ -300,7 +342,7 @@ pub fn prepare(dev: &mut impl BlockDevice, files: &Files<'_>) -> Result<System, 
     check_file(dev, SLOTS[0], files.kernel)?;
     check_fonts(dev, Slot::A, files.fonts)?;
     check_file(dev, BIOS_SYS, files.bios_sys)?;
-    check_file(dev, UEFI, files.uefi)?;
+    check_limine(dev, &state, 0, files.uefi)?;
     check_file(dev, BIOS_STAGES, files.bios_stages)?;
     check_blocks(dev, BIOS.first, &files.bios_stages[SECTOR..])?;
     Ok(System { data: Extent { first: DATA_FIRST, last: data_last(blocks) } })
@@ -397,49 +439,51 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
     let mut sector = [0; SECTOR];
     let (mut sizes, mut fonts, mut starts) = ([0; 2], [0; 2], [0; 2]);
     let mut kept = false;
+    let mut named = 0;
+    let uefi = uefi_state(dev)?;
     dev.read(cluster(BOOT), &mut sector)?;
     for entry in sector.chunks_exact(32) {
+        // What stands for a file is none.
+        let nothing = uefi.is_some() && (NOTHINGS..NOTHINGS + 4).contains(&first_of(entry));
+        let size = if nothing { 0 } else { u32_at(entry, 28) };
         if let Some(which) = START_NAMES.iter().position(|name| entry[..11] == **name) {
-            starts[which] = u32_at(entry, 28);
+            starts[which] = size;
         }
-        kept |= entry[..11] == *RECORD_NAME && u32_at(entry, 28) as usize == RECORD_FILE;
+        kept |= entry[..11] == *RECORD_NAME && size as usize == RECORD_FILE;
         if let Some(slot) = [Slot::A, Slot::B].into_iter().find(|slot| entry[..11] == *slot_name(*slot)) {
-            sizes[slot.index()] = u32_at(entry, 28);
+            sizes[slot.index()] = size;
+            named += 1;
         }
         if let Some(slot) = [Slot::A, Slot::B].into_iter().find(|slot| entry[..11] == *fonts_name(*slot)) {
-            fonts[slot.index()] = u32_at(entry, 28);
+            fonts[slot.index()] = size;
+            named += 1;
         }
     }
-    dev.read(cluster(LIMINE), &mut sector)?;
-    let (first, length) = sector
-        .chunks_exact(32)
-        .find(|entry| entry[..11] == *CONFIG_NAME && entry[11] == 0x20)
-        .map(|entry| (u32::from(u16_at(entry, 20)) << 16 | u32::from(u16_at(entry, 26)), u32_at(entry, 28) as usize))
-        .ok_or(Error::Changed)?;
-    let config = CONFIGS.iter().position(|at| *at == first).ok_or(Error::Changed)?;
-    if length != CONFIG_BYTES {
+    if uefi.is_some() && named != 4 {
         return Err(Error::Changed);
     }
-    let mut text = [0; CONFIG_BYTES];
-    let (low, high) = text.split_at_mut(SECTOR);
-    dev.read(cluster(first), low)?;
-    dev.read(cluster(first + 1), high)?;
-    for active in [Slot::A, Slot::B] {
-        for previous in [false, true] {
-            let mut state = State { active, previous, sizes, fonts, digests: [[0; DIGEST]; 2], config, start: None };
-            // The digests are where they would be, if this is the text.
-            let shape = Config::new(&state);
-            let mut whole = true;
-            for slot in [active, active.other()].into_iter().take(1 + usize::from(previous)) {
-                let from = shape.digests[slot.index()];
-                match unhex(&text[from..from + 2 * DIGEST]) {
-                    Some(digest) => state.digests[slot.index()] = digest,
-                    None => whole = false,
+    dev.read(cluster(LIMINE), &mut sector)?;
+    let config = config_in(&sector, CONFIGS)?;
+    let text = config_text(dev, CONFIGS[config])?;
+    let blank = State { active: Slot::A, previous: false, sizes, fonts, digests: [[0; DIGEST]; 2], config, start: None, uefi };
+    if uefi.is_none() {
+        for active in [Slot::A, Slot::B] {
+            for previous in [false, true] {
+                let mut state = State { active, previous, ..blank };
+                // The digests are where they would be, if this is the text.
+                let shape = Config::new(&state);
+                let mut whole = true;
+                for slot in [active, active.other()].into_iter().take(1 + usize::from(previous)) {
+                    let from = shape.digests[slot.index()];
+                    match unhex(&text[from..from + 2 * DIGEST]) {
+                        Some(digest) => state.digests[slot.index()] = digest,
+                        None => whole = false,
+                    }
+                    whole &= sizes[slot.index()] != 0 && sizes[slot.index()] as usize <= KERNEL_HELD;
                 }
-                whole &= sizes[slot.index()] != 0 && sizes[slot.index()] as usize <= KERNEL_HELD;
-            }
-            if whole && Config::new(&state).text == text {
-                return Ok(state);
+                if whole && Config::new(&state).text == text {
+                    return Ok(state);
+                }
             }
         }
     }
@@ -447,23 +491,165 @@ pub fn state(dev: &mut impl BlockDevice) -> Result<State, Error> {
         return Err(Error::Changed);
     }
     let (record, copy) = read_record(dev)?;
+    let start = Start { place: 0, sizes: starts, digest: [0; DIGEST], listed: [true; 2], record, copy };
+    let through_bios = started_by(&State { start: Some(start), ..blank }, &text).ok_or(Error::Changed)?;
+    let mut state = State { start: Some(through_bios), ..blank };
+    if let Some(uefi) = &mut state.uefi {
+        // What UEFI starts is changed first.
+        let text = config_text(dev, UEFI_CONFIGS[uefi.copy])?;
+        let through_uefi = started_by(&State { start: Some(start), ..blank }, &text).ok_or(Error::Changed)?;
+        uefi.ahead = through_uefi != through_bios;
+        state.start = Some(through_uefi);
+    }
+    state.follow();
+    Ok(state)
+}
+
+/// The WolfStart that `text` starts, if it is a configuration WolfOS writes
+/// for the files of `state`.
+fn started_by(state: &State, text: &[u8; CONFIG_BYTES]) -> Option<Start> {
     for place in 0..STARTS.len() {
         for listed in [[true, true], [true, false], [false, true]] {
-            let mut start = Start { place, sizes: starts, digest: [0; DIGEST], listed, record, copy };
-            let mut state =
-                State { active: Slot::A, previous: false, sizes, fonts, digests: [[0; DIGEST]; 2], config, start: Some(start) };
-            let from = Config::new(&state).start;
+            if state.sealed() && listed != [true; 2] {
+                continue;
+            }
+            let mut start = Start { place, listed, ..state.start? };
+            let from = Config::new(&State { start: Some(start), ..*state }).start;
             let Some(digest) = unhex(&text[from..from + 2 * DIGEST]) else { continue };
             start.digest = digest;
-            state.start = Some(start);
-            let held = |slot: Slot| !listed[slot.index()] || (1..=KERNEL_HELD).contains(&(sizes[slot.index()] as usize));
-            if starts[place] != 0 && held(Slot::A) && held(Slot::B) && Config::new(&state).text == text {
-                state.follow();
-                return Ok(state);
+            let held = |slot: Slot| {
+                let size = state.sizes[slot.index()] as usize;
+                !listed[slot.index()] || size <= KERNEL_HELD && (size != 0 || state.sealed())
+            };
+            if start.sizes[place] != 0 && held(Slot::A) && held(Slot::B) && Config::new(&State { start: Some(start), ..*state }).text == *text {
+                return Some(start);
             }
         }
     }
-    Err(Error::Changed)
+    None
+}
+
+/// The first cluster of a directory's entry.
+fn first_of(entry: &[u8]) -> u32 {
+    u32::from(u16_at(entry, 20)) << 16 | u32::from(u16_at(entry, 26))
+}
+
+/// Which of the two copies a directory calls `limine.conf`.
+fn config_in(directory: &Sector, copies: [u32; 2]) -> Result<usize, Error> {
+    let entry = directory.chunks_exact(32).find(|entry| entry[..11] == *CONFIG_NAME && entry[11] == 0x20).ok_or(Error::Changed)?;
+    if u32_at(entry, 28) as usize != CONFIG_BYTES {
+        return Err(Error::Changed);
+    }
+    copies.iter().position(|at| *at == first_of(entry)).ok_or(Error::Changed)
+}
+
+fn config_text(dev: &mut impl BlockDevice, first: u32) -> Result<[u8; CONFIG_BYTES], Error> {
+    let mut text = [0; CONFIG_BYTES];
+    let (low, high) = text.split_at_mut(SECTOR);
+    dev.read(cluster(first), low)?;
+    dev.read(cluster(first + 1), high)?;
+    Ok(text)
+}
+
+/// The start through UEFI, if the disk is a sealed one.
+fn uefi_state(dev: &mut impl BlockDevice) -> Result<Option<Uefi>, Error> {
+    let mut sector = [0; SECTOR];
+    dev.read(cluster(EFI_BOOT), &mut sector)?;
+    let mut sizes = [0; 2];
+    let mut used = None;
+    for entry in sector.chunks_exact(32) {
+        let name = UEFI_NAMES.iter().position(|name| entry[..11] == **name);
+        let (Some(name), Some(copy)) = (name, UEFIS.iter().position(|place| place.cluster == first_of(entry))) else { continue };
+        sizes[copy] = u32_at(entry, 28);
+        if name == 0 {
+            used = Some(copy);
+        }
+    }
+    let Ok(copy) = config_in(&sector, UEFI_CONFIGS) else {
+        // Without a configuration beside it, it is one from before.
+        let named = sector.chunks_exact(32).any(|entry| entry[..11] == *CONFIG_NAME);
+        return if named { Err(Error::Changed) } else { Ok(None) };
+    };
+    if used != Some(copy) || sizes.iter().any(|size| *size > UEFIS[0].most * SECTOR as u32) {
+        return Err(Error::Changed);
+    }
+    let mark = find_mark(dev, UEFIS[copy], sizes[copy])?.ok_or(Error::Changed)?;
+    Ok(Some(Uefi { copy, sizes, mark, ahead: false }))
+}
+
+/// Where the digest lies in the Limine at `place`.
+fn find_mark(dev: &mut impl BlockDevice, place: Place, size: u32) -> Result<Option<u32>, Error> {
+    let mut two = [0; 2 * SECTOR];
+    for at in 0..size.div_ceil(SECTOR as u32) {
+        two.copy_within(SECTOR.., 0);
+        dev.read(cluster(place.cluster + at), &mut two[SECTOR..])?;
+        if let Some(found) = two.windows(DIGEST_MARK.len()).position(|at| at == DIGEST_MARK) {
+            let mark = (at * SECTOR as u32 + (found + DIGEST_MARK.len()) as u32).checked_sub(SECTOR as u32);
+            return Ok(mark.filter(|mark| mark + 2 * DIGEST as u32 <= size));
+        }
+    }
+    Ok(None)
+}
+
+/// Sector `at` of the Limine of copy `copy`: that of `state`'s configuration.
+fn limine_sector(state: &State, at: u32, sector: &mut Sector) {
+    let Some(uefi) = state.uefi else { return };
+    let letters = hex(&digest(&Config::new(state).text));
+    let from = at as usize * SECTOR;
+    for (at, letter) in (uefi.mark as usize..).zip(letters) {
+        if let Some(byte) = at.checked_sub(from).and_then(|at| sector.get_mut(at)) {
+            *byte = letter;
+        }
+    }
+}
+
+fn write_limine(dev: &mut impl BlockDevice, state: &State, copy: usize, bytes: &[u8]) -> Result<(), Error> {
+    for (at, mut sector) in (0..).zip(blocks_of(bytes)) {
+        limine_sector(state, at, &mut sector);
+        put(dev, cluster(UEFIS[copy].cluster + at), &sector)?;
+    }
+    Ok(())
+}
+
+fn check_limine(dev: &mut impl BlockDevice, state: &State, copy: usize, bytes: &[u8]) -> Result<(), Error> {
+    for (at, mut sector) in (0..).zip(blocks_of(bytes)) {
+        limine_sector(state, at, &mut sector);
+        same(dev, cluster(UEFIS[copy].cluster + at), &sector)?;
+    }
+    Ok(())
+}
+
+/// The start through UEFI follows `state`'s configuration from now on: both
+/// files are written to the copies not in use, then one directory sector
+/// names them.
+fn switch_uefi(dev: &mut impl BlockDevice, state: &mut State) -> Result<(), Error> {
+    let Some(now) = state.uefi else { return Ok(()) };
+    let (from, to) = (now.copy, 1 - now.copy);
+    let size = now.sizes[from];
+    let mut next = State { uefi: Some(Uefi { sizes: [size; 2], ..now }), ..*state };
+    let mut sector = [0; SECTOR];
+    put_chain(dev, UEFIS[to], |cluster| chained(cluster, UEFIS[to], size))?;
+    for at in 0..size.div_ceil(SECTOR as u32) {
+        dev.read(cluster(UEFIS[from].cluster + at), &mut sector)?;
+        limine_sector(&next, at, &mut sector);
+        put(dev, cluster(UEFIS[to].cluster + at), &sector)?;
+    }
+    next.uefi = Some(Uefi { copy: to, sizes: [size; 2], ..now });
+    let text = Config::new(&next).text;
+    write_blocks(dev, cluster(UEFI_CONFIGS[to]), &text)?;
+    dev.flush()?;
+    check_blocks(dev, cluster(UEFI_CONFIGS[to]), &text)?;
+    for at in 0..size.div_ceil(SECTOR as u32) {
+        dev.read(cluster(UEFIS[from].cluster + at), &mut sector)?;
+        limine_sector(&next, at, &mut sector);
+        same(dev, cluster(UEFIS[to].cluster + at), &sector)?;
+    }
+    Volume { state: next, lengths: [0; 2] }.sector(at(EFI_BOOT), &mut sector);
+    put(dev, cluster(EFI_BOOT), &sector)?;
+    dev.flush()?;
+    same(dev, cluster(EFI_BOOT), &sector)?;
+    *state = next;
+    Ok(())
 }
 
 /// Put the kernel of `new`, its fonts and its signature in the slot that does
@@ -508,7 +694,7 @@ pub fn update(dev: &mut impl BlockDevice, new: &Files<'_>) -> Result<State, Erro
             Some(Manifest { version: 0, digest: sha256_of(dev, &state, state.active)? })
         }
     };
-    if state.start.map_or(state.previous, |start| start.listed[target.index()]) {
+    if !state.sealed() && state.start.map_or(state.previous, |start| start.listed[target.index()]) {
         if let Some(start) = &mut state.start {
             start.listed[target.index()] = false;
         }
@@ -543,7 +729,7 @@ pub fn update(dev: &mut impl BlockDevice, new: &Files<'_>) -> Result<State, Erro
         });
         // The record's chain shares its sector with the directories' own.
         let mut sector = [0; SECTOR];
-        let volume = Volume { state, lengths: [0; 3] };
+        let volume = Volume { state, lengths: [0; 2] };
         for fat in 0..FATS {
             volume.sector(RESERVED + fat * FAT_SECTORS, &mut sector);
             put(dev, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS), &sector)?;
@@ -559,10 +745,12 @@ pub fn update(dev: &mut impl BlockDevice, new: &Files<'_>) -> Result<State, Erro
         put(dev, at, &signature)?;
         dev.flush()?;
         same(dev, at, &signature)?;
-        if let Some(start) = &mut state.start {
-            start.listed[target.index()] = true;
+        if !state.sealed() {
+            if let Some(start) = &mut state.start {
+                start.listed[target.index()] = true;
+            }
+            switch(dev, &mut state)?;
         }
-        switch(dev, &mut state)?;
         if let Some(start) = state.start {
             save_record(dev, &mut state, &boot_slots::stage(&start.record, image)?)?;
         }
@@ -614,8 +802,13 @@ pub fn renew(dev: &mut impl BlockDevice, new: &[u8]) -> Result<State, Error> {
         return Err(Error::Files);
     }
     let digest = digest(new);
+    let ahead = state.uefi.is_some_and(|uefi| uefi.ahead);
+    if ahead {
+        // First what was cut short, so that nothing starts from `place`.
+        switch(dev, &mut state)?;
+    }
     if start.digest == digest {
-        return Err(Error::Same);
+        return if ahead { Ok(state) } else { Err(Error::Same) };
     }
     let place = 1 - start.place;
     start.sizes[place] = 0;
@@ -626,6 +819,7 @@ pub fn renew(dev: &mut impl BlockDevice, new: &[u8]) -> Result<State, Error> {
     state.start = Some(start);
     write_directory(dev, &state)?;
     state.start = Some(Start { place, digest, ..start });
+    switch_uefi(dev, &mut state)?;
     switch(dev, &mut state)?;
     Ok(state)
 }
@@ -854,14 +1048,14 @@ pub fn manifest(files: &Files<'_>) -> Manifest {
 /// Write `state`'s configuration to the copy not in use, check it, then
 /// change the one directory sector that names the copy.
 fn switch(dev: &mut impl BlockDevice, state: &mut State) -> Result<(), Error> {
-    let mut lengths = [0; 3];
+    let mut lengths = [0; 2];
     let mut sector = [0; SECTOR];
     dev.read(cluster(LIMINE), &mut sector)?;
     for entry in sector.chunks_exact(32) {
         if entry[..11] == *BIOS_SYS_NAME {
             lengths[0] = u32_at(entry, 28);
         } else if entry[..11] == *BIOS_STAGES_NAME {
-            lengths[2] = u32_at(entry, 28);
+            lengths[1] = u32_at(entry, 28);
         }
     }
     let next = State { config: 1 - state.config, ..*state };
@@ -881,13 +1075,16 @@ fn switch(dev: &mut impl BlockDevice, state: &mut State) -> Result<(), Error> {
     dev.flush()?;
     same(dev, cluster(LIMINE), &sector)?;
     *state = next;
+    if let Some(uefi) = &mut state.uefi {
+        uefi.ahead = false;
+    }
     Ok(())
 }
 
 /// The directory that names the kernels.
 fn write_directory(dev: &mut impl BlockDevice, state: &State) -> Result<(), Error> {
     let mut sector = [0; SECTOR];
-    Volume { state: *state, lengths: [0; 3] }.sector(at(BOOT), &mut sector);
+    Volume { state: *state, lengths: [0; 2] }.sector(at(BOOT), &mut sector);
     put(dev, cluster(BOOT), &sector)?;
     dev.flush()?;
     same(dev, cluster(BOOT), &sector)
@@ -990,6 +1187,15 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from(u32_at(bytes, at)) | u64::from(u32_at(bytes, at + 4)) << 32
 }
 
+fn hex(digest: &[u8; DIGEST]) -> [u8; 2 * DIGEST] {
+    let digit = |value: u8| b"0123456789abcdef"[usize::from(value)];
+    let mut out = [0; 2 * DIGEST];
+    for (pair, byte) in out.chunks_exact_mut(2).zip(digest) {
+        (pair[0], pair[1]) = (digit(byte >> 4), digit(byte & 15));
+    }
+    out
+}
+
 fn unhex(text: &[u8]) -> Option<[u8; DIGEST]> {
     let mut out = [0; DIGEST];
     for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
@@ -1018,6 +1224,9 @@ impl Config {
         let mut config = Self { text: [b'\n'; CONFIG_BYTES], length: 0, digests: [0; 2], start: 0 };
         if let Some(start) = &state.start {
             config.put(b"# Written by WolfOS; WolfStart picks the kernel.\ntimeout: 3\n");
+            if state.sealed() {
+                config.put(b"editor_enabled: no\n");
+            }
             config.start(b"WolfOS", b"start", state, start);
             if start.listed == [true; 2] {
                 config.start(b"WolfOS (previous version)", b"previous", state, start);
@@ -1069,17 +1278,14 @@ impl Config {
     }
 
     fn hex(&mut self, digest: &[u8; DIGEST]) {
-        for byte in digest {
-            let digit = |value: u8| b"0123456789abcdef"[usize::from(value)];
-            self.put(&[digit(byte >> 4), digit(byte & 15)]);
-        }
+        self.put(&hex(digest));
         self.put(b"\n");
     }
 
     /// Without a digest: fonts that got damaged keep nothing from starting,
     /// and whatever reads them trusts none of it.
     fn fonts(&mut self, state: &State, slot: Slot) {
-        if state.fonts[slot.index()] != 0 {
+        if state.fonts[slot.index()] != 0 || state.sealed() {
             self.put(b"    module_path: boot():/boot/");
             self.put(&fonts_name(slot)[..8]);
             self.put(b".TTC\n");
@@ -1096,6 +1302,8 @@ const CONFIG_NAME: &[u8; 11] = b"LIMINE~1CON";
 const BIOS_SYS_NAME: &[u8; 11] = b"LIMINE~1SYS";
 const BIOS_STAGES_NAME: &[u8; 11] = b"LIMINE~1BIN";
 
+/// Limine for UEFI, the one in use and the other.
+const UEFI_NAMES: [&[u8; 11]; 2] = [b"BOOTX64 EFI", b"BOOTX64 OLD"];
 const START_NAMES: [&[u8; 11]; 2] = [b"START-A    ", b"START-B    "];
 const RECORD_NAME: &[u8; 11] = b"SLOTS   BIN";
 
@@ -1151,8 +1359,8 @@ fn fat_sector(from: u32, out: &mut Sector, entry: impl Fn(u32) -> u32) {
 /// The FAT32 volume of a state.
 struct Volume {
     state: State,
-    /// `limine-bios.sys`, `BOOTX64.EFI` and the BIOS stages.
-    lengths: [u32; 3],
+    /// `limine-bios.sys` and the BIOS stages.
+    lengths: [u32; 2],
 }
 
 impl Volume {
@@ -1173,14 +1381,18 @@ impl Volume {
     }
 
     fn entry(&self, cluster: u32) -> u32 {
+        const NOTHINGS_END: u32 = NOTHINGS + 4;
+        const UEFI_CONFIGS_END: u32 = UEFI_CONFIGS[1] + 2;
         let start = self.state.start.map_or([0; 2], |start| start.sizes);
+        let uefi = self.state.uefi.map_or([0; 2], |uefi| uefi.sizes);
         let files = [
             (RECORD, if self.state.start.is_some() { RECORD_FILE as u32 } else { 0 }),
             (STARTS[0], start[0]),
             (STARTS[1], start[1]),
             (BIOS_SYS, self.lengths[0]),
-            (UEFI, self.lengths[1]),
-            (BIOS_STAGES, self.lengths[2]),
+            (UEFIS[0], uefi[0]),
+            (UEFIS[1], uefi[1]),
+            (BIOS_STAGES, self.lengths[1]),
             (SLOTS[0], self.state.sizes[0]),
             (SLOTS[1], self.state.sizes[1]),
         ];
@@ -1193,6 +1405,10 @@ impl Volume {
         match cluster {
             0 => 0x0fff_fff8,
             1 | ROOT..=EFI_BOOT => END,
+            NOTHINGS..UEFI_CONFIGS_END if !self.state.sealed() => 0,
+            NOTHINGS..NOTHINGS_END => END,
+            _ if UEFI_CONFIGS.contains(&cluster) => cluster + 1,
+            _ if UEFI_CONFIGS.contains(&(cluster - 1)) => END,
             _ if CONFIGS.contains(&cluster) => cluster + 1,
             _ if CONFIGS.contains(&(cluster - 1)) => END,
             _ => fonts(Slot::A).or_else(|| fonts(Slot::B)).unwrap_or_else(|| {
@@ -1205,6 +1421,7 @@ impl Volume {
     }
 
     fn directory(&self, cluster: u32, out: &mut Sector) {
+        const UEFI_CONFIGS_START: u32 = UEFI_CONFIGS[0];
         const FOLDER: u8 = 0x10;
         const FILE: u8 = 0x20;
         let mut list = Directory { out, used: 0 };
@@ -1225,10 +1442,14 @@ impl Volume {
                     let size = self.state.sizes[slot.index()];
                     if size != 0 {
                         list.add(slot_name(slot), FILE, SLOTS[slot.index()].cluster, size);
+                    } else if self.state.sealed() {
+                        list.add(slot_name(slot), FILE, NOTHINGS + slot.index() as u32, SECTOR as u32);
                     }
                     let size = self.state.fonts[slot.index()];
                     if size != 0 {
                         list.add(fonts_name(slot), FILE, FONTS[slot.index()].cluster, size);
+                    } else if self.state.sealed() {
+                        list.add(fonts_name(slot), FILE, NOTHINGS + 2 + slot.index() as u32, SECTOR as u32);
                     }
                 }
                 if let Some(start) = &self.state.start {
@@ -1247,7 +1468,7 @@ impl Volume {
                 list.long("limine-bios.sys", BIOS_SYS_NAME);
                 list.add(BIOS_SYS_NAME, FILE, BIOS_SYS.cluster, self.lengths[0]);
                 list.long("limine-bios-hdd.bin", BIOS_STAGES_NAME);
-                list.add(BIOS_STAGES_NAME, FILE, BIOS_STAGES.cluster, self.lengths[2]);
+                list.add(BIOS_STAGES_NAME, FILE, BIOS_STAGES.cluster, self.lengths[1]);
             }
             EFI => {
                 links(0);
@@ -1255,11 +1476,17 @@ impl Volume {
             }
             EFI_BOOT => {
                 links(EFI);
-                list.add(b"BOOTX64 EFI", FILE, UEFI.cluster, self.lengths[1]);
+                let Some(uefi) = self.state.uefi else { return };
+                list.long("limine.conf", CONFIG_NAME);
+                list.add(CONFIG_NAME, FILE, UEFI_CONFIGS[uefi.copy], CONFIG_BYTES as u32);
+                for (name, copy) in UEFI_NAMES.iter().zip([uefi.copy, 1 - uefi.copy]).filter(|(_, copy)| uefi.sizes[*copy] != 0) {
+                    list.add(name, FILE, UEFIS[copy].cluster, uefi.sizes[copy]);
+                }
             }
+            NOTHINGS..UEFI_CONFIGS_START if self.state.sealed() => out[..NOTHING.len()].copy_from_slice(NOTHING),
             _ => {
-                let copy = CONFIGS[self.state.config];
-                if let Some(half) = cluster.checked_sub(copy).filter(|half| *half < 2) {
+                let copies = [Some(CONFIGS[self.state.config]), self.state.uefi.map(|uefi| UEFI_CONFIGS[uefi.copy])];
+                if let Some(half) = copies.into_iter().flatten().find_map(|copy| cluster.checked_sub(copy).filter(|half| *half < 2)) {
                     let from = half as usize * SECTOR;
                     out.copy_from_slice(&Config::new(&self.state).text[from..from + SECTOR]);
                 }
@@ -1437,11 +1664,16 @@ mod tests {
         signature: Vec<u8>,
     }
 
+    const MARK_AT: usize = 9 * SECTOR + 10;
+
     impl Medium {
         fn new() -> Self {
             let mut bios_stages = file(b"\xeb\x3c", 22_000, 3);
             bios_stages[510..512].copy_from_slice(&[0x55, 0xaa]);
-            Self { kernel: kernel(1), bios_sys: file(b"", 250_001, 2), bios_stages, uefi: file(b"MZ", 300_000, 4), fonts: fonts(&kernel(1)), start: start(1), signature: Vec::new() }
+            // The digest lies across the end of a sector.
+            let mut uefi = file(b"MZ", 20_000, 4);
+            uefi[MARK_AT - DIGEST_MARK.len()..][..DIGEST_MARK.len()].copy_from_slice(DIGEST_MARK);
+            Self { kernel: kernel(1), bios_sys: file(b"", 250_001, 2), bios_stages, uefi, fonts: fonts(&kernel(1)), start: start(1), signature: Vec::new() }
         }
         fn files(&self) -> Files<'_> {
             Files { kernel: &self.kernel, bios_sys: &self.bios_sys, bios_stages: &self.bios_stages, uefi: &self.uefi, fonts: &self.fonts, start: &self.start, signature: &self.signature }
@@ -1478,11 +1710,25 @@ mod tests {
     fn installed_before(medium: &Medium) -> Disk {
         let mut disk = installed(medium);
         let mut state = state(&mut disk).unwrap();
-        state.start = None;
+        (state.start, state.uefi) = (None, None);
         state.digests[0] = digest(&medium.kernel);
         write_directory(&mut disk, &state).unwrap();
         switch(&mut disk, &mut state).unwrap();
         put_file(&mut disk, STARTS[0], b"").unwrap();
+        // Limine for UEFI as it came, and no configuration beside it.
+        write_file(&mut disk, UEFIS[0], &medium.uefi).unwrap();
+        let mut sector = [0; SECTOR];
+        for fat in 0..FATS {
+            Volume { state, lengths: [0; 2] }.sector(RESERVED + fat * FAT_SECTORS, &mut sector);
+            put(&mut disk, ESP.first + u64::from(RESERVED + fat * FAT_SECTORS), &sector).unwrap();
+        }
+        let mut list = Directory { out: &mut sector, used: 0 };
+        list.out.fill(0);
+        list.add(b".          ", 0x10, EFI_BOOT, 0);
+        list.add(b"..         ", 0x10, EFI, 0);
+        list.add(UEFI_NAMES[0], 0x20, UEFIS[0].cluster, medium.uefi.len() as u32);
+        put(&mut disk, cluster(EFI_BOOT), &sector).unwrap();
+        disk.flush().unwrap();
         disk
     }
 
@@ -1591,16 +1837,30 @@ mod tests {
     }
 
     /// The kernels that start, in the order they are offered: slot, bytes,
-    /// and whether they match their digest.
+    /// and whether they match their digest. The same through a BIOS and UEFI.
     fn offered(disk: &mut Disk) -> Vec<(String, Vec<u8>, bool)> {
         let mut sector = [0; SECTOR];
         disk.read(0, &mut sector).unwrap();
         assert_eq!(sector[510..], [0x55, 0xaa]);
         let mut reader = Reader::open(disk);
-        let config = String::from_utf8(reader.file("boot/limine/limine.conf").unwrap()).unwrap();
+        let offered = offered_by(&mut reader, "boot/limine/limine.conf");
+        if let Some(config) = reader.file("EFI/BOOT/limine.conf") {
+            assert_eq!(enrolled(&mut reader), digest(&config).map(|byte| format!("{byte:02x}")).concat());
+            assert!(offered_by(&mut reader, "EFI/BOOT/limine.conf") == offered);
+        }
+        offered
+    }
+
+    /// The digest that the Limine for UEFI has.
+    fn enrolled(reader: &mut Reader) -> String {
+        String::from_utf8(reader.file("EFI/BOOT/BOOTX64.EFI").unwrap()[MARK_AT..MARK_AT + 128].to_vec()).unwrap()
+    }
+
+    fn offered_by(reader: &mut Reader, config: &str) -> Vec<(String, Vec<u8>, bool)> {
+        let config = String::from_utf8(reader.file(config).unwrap()).unwrap();
         let field = |name: &str| config.lines().filter_map(|line| line.trim().strip_prefix(name)).map(String::from).collect::<Vec<_>>();
         if config.contains("cmdline: start\n") {
-            return offered_by_start(&mut reader, &field("kernel_path: boot():/"), &field("module_path: boot():/"));
+            return offered_by_start(reader, &field("kernel_path: boot():/"), &field("module_path: boot():/"));
         }
         let slots = field("cmdline: slot=");
         let titles = config.lines().filter(|line| line.starts_with('/')).count();
@@ -1642,7 +1902,8 @@ mod tests {
             let name = slot.name().to_uppercase();
             let bytes = loaded[format!("boot/WOLFOS-{name}").as_str()].clone();
             let whole = sha256(&bytes) == held.manifest.digest;
-            if let (true, Some(found)) = (whole, loaded.get(format!("boot/WOLFFN-{name}.TTC").as_str())) {
+            let brought = loaded.get(format!("boot/WOLFFN-{name}.TTC").as_str()).filter(|found| !found.starts_with(NOTHING));
+            if let (true, Some(found)) = (whole, brought) {
                 assert!(*found == fonts(&bytes), "the fonts that came with it");
             }
             Some((slot.name().into(), bytes, whole))
@@ -1656,7 +1917,13 @@ mod tests {
         assert!(disk.cache.is_empty(), "all of it is on the medium");
         assert_eq!(offered(&mut disk), [("a".into(), medium.kernel.clone(), true)]);
         let mut reader = Reader::open(&mut disk);
-        assert_eq!(reader.file("EFI/BOOT/BOOTX64.EFI").unwrap(), medium.uefi);
+        let mut limine = reader.file("EFI/BOOT/BOOTX64.EFI").unwrap();
+        limine[MARK_AT..MARK_AT + 128].copy_from_slice(&medium.uefi[MARK_AT..MARK_AT + 128]);
+        assert!(limine == medium.uefi);
+        for name in ["boot/WOLFOS-B", "boot/WOLFFN-B.TTC"] {
+            let nothing = reader.file(name).unwrap();
+            assert!(nothing.starts_with(NOTHING) && nothing.len() == SECTOR, "{name}");
+        }
         assert_eq!(reader.file("boot/limine/limine-bios.sys").unwrap(), medium.bios_sys);
         assert_eq!(reader.file("boot/limine/limine-bios-hdd.bin").unwrap(), medium.bios_stages);
         assert_eq!(reader.list(2)[0], ("WOLFOS".into(), 8, 0, 0));
@@ -1704,6 +1971,7 @@ mod tests {
             Files { bios_sys: b"", ..files },
             Files { bios_stages: &files.bios_stages[..512], ..files },
             Files { bios_stages: files.uefi, ..files },
+            Files { uefi: b"MZ, but no place for a digest", ..files },
             Files { start: b"", ..files },
             Files { start: b"not ELF", ..files },
             Files { signature: b"WSIM", ..files },
@@ -1945,11 +2213,57 @@ mod tests {
         }
     }
 
+    /// What the firmware measures stays the same with every kernel, and follows
+    /// a new WolfStart also when the power went in the middle.
+    #[test]
+    fn a_sealed_disk_starts_the_same_way_after_an_update() {
+        let mut disk = installed(&Medium::new());
+        assert!(state(&mut disk).unwrap().sealed());
+        let measured = |disk: &mut Disk| Reader::open(disk).file("EFI/BOOT/BOOTX64.EFI").unwrap();
+        let first = measured(&mut disk);
+        let names = |disk: &mut Disk| Reader::open(disk).list(EFI_BOOT).into_iter().map(|entry| entry.0).collect::<Vec<_>>();
+        assert_eq!(names(&mut disk), ["", "", "limine.conf", "BOOTX64.EFI"]);
+        for version in [2, 3] {
+            update_to(&mut disk, version).unwrap();
+            assert!(measured(&mut disk) == first);
+            let slot = state(&mut disk).unwrap().active;
+            rollback(&mut disk).unwrap();
+            rollback(&mut disk).unwrap();
+            confirm(&mut disk, slot).unwrap();
+            assert!(measured(&mut disk) == first);
+        }
+        // Cut before the last write: UEFI starts the new one, a BIOS the old.
+        let mut whole = disk.clone();
+        whole.writes = 0;
+        renew(&mut whole, &start(2)).unwrap();
+        assert!(measured(&mut whole) != first);
+        disk.left = Some(whole.writes - 1);
+        assert_eq!(renew(&mut disk, &start(2)), Err(Error::Io));
+        let mut disk = disk.after_cut(0);
+        let half = state(&mut disk).unwrap();
+        assert!(half.uefi.unwrap().ahead && offered(&mut disk).len() == 2);
+        assert!(measured(&mut disk) == measured(&mut whole));
+        for version in [2, 3] {
+            let mut disk = disk.clone();
+            let after = renew(&mut disk, &start(version)).unwrap();
+            assert_eq!((state(&mut disk), after.uefi.unwrap().ahead), (Ok(after), false));
+            let mut reader = Reader::open(&mut disk);
+            assert!(reader.file("EFI/BOOT/limine.conf") == reader.file("boot/limine/limine.conf"));
+            assert_eq!(offered(&mut disk).len(), 2);
+            assert_eq!(renew(&mut disk, &start(version)), Err(Error::Same));
+        }
+        // A Limine that takes no digest is not put on a disk.
+        let mut other = Medium::new();
+        other.uefi[MARK_AT - 1] = b'?';
+        assert_eq!(prepare(&mut Disk::new(MIN_BLOCKS), &other.files()), Err(Error::Files));
+        assert!(!state(&mut installed_before(&Medium::new())).unwrap().sealed());
+    }
+
     #[test]
     fn start_up_files_someone_changed_are_left_alone() {
         let medium = Medium::new();
         let whole = installed(&medium);
-        for (cluster_, at, byte) in [(CONFIGS[0], 70, b'9'), (LIMINE, 0x60 + 26, 9), (BOOT, 0x60, b'X'), (RECORD.cluster, 5, 1)] {
+        for (cluster_, at, byte) in [(CONFIGS[0], 90, b'9'), (UEFI_CONFIGS[0], 90, b'9'), (EFI_BOOT, 0x80 + 26, 9), (UEFIS[0].cluster + 9, 0, b'x'), (LIMINE, 0x60 + 26, 9), (BOOT, 0x60, b'X'), (RECORD.cluster, 5, 1)] {
             let mut disk = whole.clone();
             disk.medium.get_mut(&cluster(cluster_)).unwrap()[at] = byte;
             assert_eq!(state(&mut disk), Err(Error::Changed), "cluster {cluster_}");
@@ -1970,6 +2284,11 @@ mod tests {
     fn a_disk_without_fonts_starts_and_gets_them_with_an_update() {
         let medium = Medium { fonts: Vec::new(), ..Medium::new() };
         let mut disk = installed(&medium);
+        assert_eq!(offered(&mut disk).len(), 1);
+        let after = update_to(&mut disk, 2).unwrap();
+        assert_eq!((after.fonts, offered(&mut disk).len()), ([0, fonts(&kernel(2)).len() as u32], 2));
+        // One from before, where the configuration changes with the files.
+        let mut disk = installed_before(&medium);
         let config = |disk: &mut Disk| String::from_utf8(Reader::open(disk).file("boot/limine/limine.conf").unwrap()).unwrap();
         assert!(!config(&mut disk).contains("WOLFFN"));
         assert_eq!(offered(&mut disk).len(), 1);

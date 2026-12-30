@@ -11,6 +11,8 @@
 
 pub const SYS_TRAPS: u64 = 38;
 pub const SYS_TRAP_RETURN: u64 = 39;
+/// `FS_BASE(address)`: where the running code's FS begins (ADR-0541).
+pub const SYS_FS_BASE: u64 = 97;
 
 /// `TRAPS(entry, record, gs)`: bit 0 of the entry asks for the clock too.
 pub const CLOCK: u64 = 1;

@@ -31,6 +31,13 @@ pub const WINDOW_PAGES: usize = TABLES * ENTRIES;
 /// Where the window starts in the image's 1 GiB: page directory entry 8.
 pub const WINDOW_INDEX: usize = 8;
 pub const WINDOW_OFFSET: u64 = (WINDOW_INDEX as u64) << 21;
+/// Where the low window starts (ADR-0541): 4 MiB, where programs for Linux are
+/// linked that can run nowhere else. Nothing is ever below it.
+pub const LOW_INDEX: usize = 2;
+pub const LOW: u64 = (LOW_INDEX as u64) << 21;
+/// What one entry of a root table spans: the low window is in the first, and
+/// no program's image ever is.
+const SPAN: u64 = 1 << 39;
 /// Pages a process may have mapped at once (32 MiB).
 pub const QUOTA: usize = 8192;
 /// The most one call maps (16 MiB).
@@ -42,7 +49,8 @@ const WRITE: u64 = 2;
 const USER: u64 = 4;
 const NX: u64 = 1 << 63;
 
-/// `MEM_MAP(count, prot)`: the first address of `count` fresh pages.
+/// `MEM_MAP(count, prot, at)`: the first address of `count` fresh pages; `at`
+/// is 0, or where in its low window a program that loads others wants them.
 pub const SYS_MEM_MAP: u64 = 40;
 /// `MEM_UNMAP(addr, count)`: 0.
 pub const SYS_MEM_UNMAP: u64 = 41;
@@ -124,6 +132,10 @@ pub struct Heap {
     borrowed: Bits,
     /// How many, borrowed ones too.
     mapped: usize,
+    /// How many pages the process has in its other window: they count too.
+    beside: usize,
+    /// The window's first entry in the directory.
+    index: usize,
 }
 
 impl Heap {
@@ -137,7 +149,17 @@ impl Heap {
             used: Bits::NONE,
             borrowed: Bits::NONE,
             mapped: 0,
+            beside: 0,
+            index: WINDOW_INDEX,
         }
+    }
+
+    /// How many pages are mapped, and how many the other window has.
+    pub fn mapped(&self) -> usize {
+        self.mapped
+    }
+    pub fn count_beside(&mut self, beside: usize) {
+        self.beside = beside;
     }
 
     /// Frames this heap holds: its pages, its tables and their records.
@@ -171,6 +193,35 @@ impl Heap {
         Ok(self.base + first as u64 * PAGE)
     }
 
+    /// Map `count` fresh zeroed pages at `addr` in the window, none of which
+    /// may be mapped: `addr`. For the programs that load others and keep apart
+    /// themselves what should be (ADR-0541): no page is left free around them.
+    fn map_at(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<u64, Fail> {
+        let leaf = leaf_flags(prot)?;
+        let offset = addr.checked_sub(self.base).filter(|offset| offset % PAGE == 0).ok_or(Fail::Invalid)?;
+        let (first, count) = ((offset / PAGE) as usize, usize::try_from(count).map_err(|_| Fail::Invalid)?);
+        if count == 0 || count > MAX_MAP || first >= WINDOW_PAGES || count > WINDOW_PAGES - first {
+            return Err(Fail::Invalid);
+        }
+        if (first..first + count).any(|at| self.used.has(at)) {
+            return Err(Fail::Invalid);
+        }
+        if self.mapped + self.beside + count > QUOTA {
+            return Err(Fail::NoMemory);
+        }
+        for i in first / ENTRIES..=(first + count - 1) / ENTRIES {
+            self.add_table(frames, i)?;
+        }
+        for at in first..first + count {
+            let Some(frame) = frames.allocate() else {
+                self.unmap_pages(frames, first, at - first);
+                return Err(Fail::NoMemory);
+            };
+            self.put(frames, at, frame, leaf);
+        }
+        Ok(addr)
+    }
+
     /// Window page `at` is `frame` from now on.
     fn put(&mut self, frames: &mut dyn Frames, at: usize, frame: u64, leaf: u64) {
         let table = self.tables[at / ENTRIES];
@@ -184,7 +235,7 @@ impl Heap {
     /// (or the window's edge), within the quota, with the tables it needs
     /// in place.
     fn room(&mut self, frames: &mut dyn Frames, count: usize) -> Result<usize, Fail> {
-        if self.mapped + count > QUOTA {
+        if self.mapped + self.beside + count > QUOTA {
             return Err(Fail::NoMemory);
         }
         let mut first = 0;
@@ -210,7 +261,7 @@ impl Heap {
         if self.tables[i].frame != 0 {
             return Ok(());
         }
-        if frames.read(self.directory, WINDOW_INDEX + i) != 0 {
+        if frames.read(self.directory, self.index + i) != 0 {
             return Err(Fail::Busy);
         }
         let record = frames.allocate().ok_or(Fail::NoMemory)?;
@@ -218,7 +269,7 @@ impl Heap {
             frames.free(record);
             return Err(Fail::NoMemory);
         };
-        frames.write(self.directory, WINDOW_INDEX + i, frame | PRESENT | WRITE | USER);
+        frames.write(self.directory, self.index + i, frame | PRESENT | WRITE | USER);
         self.tables[i] = Table { frame, record };
         Ok(())
     }
@@ -271,7 +322,7 @@ impl Heap {
         let freed = self.held() - self.borrowed.count();
         self.unmap_pages(frames, 0, WINDOW_PAGES);
         for (i, table) in self.tables.iter_mut().enumerate().filter(|(_, t)| t.frame != 0) {
-            frames.write(self.directory, WINDOW_INDEX + i, 0);
+            frames.write(self.directory, self.index + i, 0);
             frames.free(table.frame);
             frames.free(table.record);
             *table = Table { frame: 0, record: 0 };
@@ -315,6 +366,79 @@ impl Heap {
             self.borrowed.set(at, false);
             self.mapped -= 1;
         }
+    }
+}
+
+/// The low window of a program that loads others (ADR-0541), with the two
+/// tables between it and the process's root, which are made with its first
+/// page. All its pages are where the program said.
+pub struct Low {
+    root: u64,
+    /// The frame of the table the first root entry names; 0 until there is one.
+    upper: u64,
+    heap: Heap,
+}
+
+impl Low {
+    pub const fn new(root: u64) -> Self {
+        let mut heap = Heap::new(0, 0);
+        heap.base = LOW;
+        heap.index = LOW_INDEX;
+        Self { root, upper: 0, heap }
+    }
+
+    /// Whether an address is this window's to answer for.
+    pub const fn holds(addr: u64) -> bool {
+        addr < SPAN
+    }
+
+    pub fn heap(&mut self) -> &mut Heap {
+        &mut self.heap
+    }
+
+    pub fn map_at(&mut self, frames: &mut dyn Frames, addr: u64, count: u64, prot: u64) -> Result<u64, Fail> {
+        if self.upper == 0 {
+            if frames.read(self.root, 0) != 0 {
+                return Err(Fail::Busy);
+            }
+            let upper = frames.allocate().ok_or(Fail::NoMemory)?;
+            let Some(directory) = frames.allocate() else {
+                frames.free(upper);
+                return Err(Fail::NoMemory);
+            };
+            frames.write(upper, 0, directory | PRESENT | WRITE | USER);
+            frames.write(self.root, 0, upper | PRESENT | WRITE | USER);
+            self.upper = upper;
+            self.heap.directory = directory;
+        }
+        self.heap.map_at(frames, addr, count, prot)
+    }
+
+    /// Frames this window holds, its tables too.
+    pub fn held(&self) -> usize {
+        self.heap.held() + if self.upper == 0 { 0 } else { 2 }
+    }
+
+    /// Whether `frame` is one of the two tables above the window's own.
+    pub fn is_table(&self, frame: u64) -> bool {
+        self.upper != 0 && (frame == self.upper || frame == self.heap.directory)
+    }
+
+    pub fn record_of(&self, entry: u64) -> Option<(u64, usize)> {
+        self.heap.record_of(entry)
+    }
+
+    /// As [`Heap::release`], with the two tables.
+    pub fn release(&mut self, frames: &mut dyn Frames) -> usize {
+        let mut freed = self.heap.release(frames);
+        if self.upper != 0 {
+            frames.write(self.root, 0, 0);
+            frames.free(self.heap.directory);
+            frames.free(self.upper);
+            (self.upper, self.heap.directory) = (0, 0);
+            freed += 2;
+        }
+        freed
     }
 }
 
@@ -426,6 +550,48 @@ mod tests {
             assert_eq!(heap.protect(&mut m, a, 1, prot, false), Err(Fail::Invalid));
         }
         assert_eq!(heap.mapped, 2);
+    }
+
+    #[test]
+    fn a_loader_says_where_its_low_pages_are() {
+        const ROOT: u64 = 0x7000;
+        let mut m = memory(100);
+        let mut low = Low::new(ROOT);
+        assert_eq!((low.held(), low.is_table(0)), (0, false));
+        assert!(Low::holds(LOW) && !Low::holds(BASE));
+        // Over the end of a page table, and right behind other pages.
+        let at = LOW + 510 * PAGE;
+        assert_eq!(low.map_at(&mut m, at, 4, PROT_READ | PROT_WRITE), Ok(at));
+        assert_eq!(low.map_at(&mut m, at + 4 * PAGE, 1, PROT_READ), Ok(at + 4 * PAGE));
+        // Two tables above two, two records and five pages.
+        assert_eq!((low.held(), m.live.len()), (11, 11));
+        // The processor's way there, from the root on.
+        let upper = m.read(ROOT, 0);
+        let directory = m.read(frame_of(upper), 0);
+        assert_eq!([upper & !ADDRESS, directory & !ADDRESS], [PRESENT | WRITE | USER; 2]);
+        assert!(low.is_table(frame_of(upper)) && low.is_table(frame_of(directory)));
+        let table = frame_of(m.read(frame_of(directory), 3));
+        assert_eq!(m.read(table, 1) & !ADDRESS, PRESENT | USER | WRITE | NX);
+        assert_eq!(m.read(table, 2) & !ADDRESS, PRESENT | USER | NX);
+        assert_eq!(low.record_of(table + 8).map(|(record, n)| m.read(record, n)), Some(frame_of(m.read(table, 1))));
+        // Not where a page is, not outside, not between pages, never executable.
+        let end = LOW + WINDOW_PAGES as u64 * PAGE;
+        for (at, count, prot) in [(at + 3 * PAGE, 1, 1), (at - PAGE, 2, 1), (LOW + 8, 1, 1), (LOW - PAGE, 1, 1), (PAGE, 1, 1), (end, 1, 1), (end - PAGE, 2, 1),
+            (LOW, 0, 1), (SPAN - PAGE, 1, 1), (LOW, u64::MAX, 1), (LOW, 1, 5), (LOW, 1, 7)] {
+            assert_eq!(low.map_at(&mut m, at, count, prot), Err(Fail::Invalid), "{at:x} {count} {prot}");
+        }
+        assert_eq!(low.map_at(&mut m, LOW, 95, 1), Err(Fail::NoMemory), "no frames left");
+        // What the other window has counts.
+        low.heap().count_beside(QUOTA - 5);
+        assert_eq!(low.map_at(&mut m, LOW, 1, 1), Err(Fail::NoMemory));
+        assert_eq!(low.heap().mapped(), 5);
+        let held = low.held();
+        assert_eq!(low.release(&mut m), held);
+        assert!(m.live.is_empty() && m.read(ROOT, 0) == 0 && low.held() == 0);
+        // Without the frames for its tables nothing is left behind.
+        let mut m = memory(1);
+        assert_eq!(low.map_at(&mut m, LOW, 1, 1), Err(Fail::NoMemory));
+        assert!(m.live.is_empty() && m.read(ROOT, 0) == 0);
     }
 
     #[test]

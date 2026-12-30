@@ -21,12 +21,16 @@ const LAST_MARK: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
 static mut MAP: [Span; SPANS] = [Span { first: 0, end: 0, kind: 0 }; SPANS];
 
 /// Memory from the map, reached through the higher-half direct map.
-struct Memory {
+pub struct Memory {
     hhdm: u64,
 }
 
 impl Memory {
-    fn at(&self, physical: u64) -> *mut u8 {
+    pub fn get() -> Result<Self, &'static str> {
+        REQUESTS.hhdm().map(|hhdm| Self { hhdm }).ok_or("LIMINE GAVE NO MEMORY")
+    }
+
+    pub fn at(&self, physical: u64) -> *mut u8 {
         ptr::with_exposed_provenance_mut((self.hhdm + physical) as usize)
     }
 
@@ -35,7 +39,27 @@ impl Memory {
         pointer.expose_provenance() as u64 - self.hhdm
     }
 
-    fn clear(&self, physical: u64, bytes: u64) {
+    /// The entry `index` of the page table at `table`.
+    pub fn entry(&self, table: u64, index: u64) -> *mut u64 {
+        self.at(table & ADDRESS_BITS).cast::<u64>().wrapping_add(index as usize)
+    }
+
+    /// The table in use for the upper 512 GiB, where Limine, WolfStart and
+    /// the kernel have a gigabyte each at most.
+    pub fn top(&self) -> Result<u64, &'static str> {
+        let (root, control): (u64, u64);
+        // SAFETY: reading control registers at CPL0.
+        unsafe {
+            asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags));
+            asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
+        }
+        // SAFETY: the live table, through the direct map.
+        let top = unsafe { self.entry(root, 511).read() };
+        // Five levels are never asked for.
+        if control & 1 << 12 != 0 || top & PRESENT == 0 { Err(UNKNOWN) } else { Ok(top) }
+    }
+
+    pub fn clear(&self, physical: u64, bytes: u64) {
         // SAFETY: memory just taken from the usable part of the map, which
         // the direct map covers and nobody else uses.
         unsafe { self.at(physical).write_bytes(0, bytes as usize) };
@@ -87,7 +111,7 @@ fn address<T>(pointer: *const T) -> u64 {
 /// if it cannot.
 pub fn give(kernel: &'static File, fonts: Option<&'static File>, line: &CStr) -> Result<Infallible, &'static str> {
     const LITTLE: &str = "THERE IS NOT ENOUGH MEMORY";
-    let memory = Memory { hhdm: REQUESTS.hhdm().ok_or("LIMINE GAVE NO MEMORY")? };
+    let memory = Memory::get()?;
     let file = kernel.data();
     let image = Image::parse(file).map_err(|_| "ITS KERNEL IS NO WOLFOS KERNEL")?;
     // SAFETY: one CPU, and this runs once.
@@ -192,33 +216,20 @@ fn fill(words: &mut [u64], answer: impl Fn([u64; 2]) -> Option<*mut u64>) -> Res
     Ok(())
 }
 
-const PRESENT: u64 = 1;
-const WRITABLE: u64 = 1 << 1;
-const NO_EXECUTE: u64 = 1 << 63;
+const UNKNOWN: &str = "LIMINE'S PAGE TABLES ARE NOT AS EXPECTED";
+pub const PRESENT: u64 = 1;
+pub const WRITABLE: u64 = 1 << 1;
+pub const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_BITS: u64 = 0x000f_ffff_ffff_f000;
 
 /// Add the kernel's pages, which lie from `place` on, to the page tables in
 /// use. `own` has room for the new tables.
 fn map_kernel(memory: &Memory, image: &Image, place: u64, own: u64) -> Result<(), &'static str> {
-    const UNKNOWN: &str = "LIMINE'S PAGE TABLES ARE NOT AS EXPECTED";
-    let (root, control): (u64, u64);
-    // SAFETY: reading control registers at CPL0.
-    unsafe {
-        asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags));
-        asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
-    }
-    // Five levels are never asked for.
-    if control & 1 << 12 != 0 {
-        return Err(UNKNOWN);
-    }
-    let entry = |table: u64, index: u64| memory.at(table & ADDRESS_BITS).cast::<u64>().wrapping_add(index as usize);
+    let top = memory.top()?;
+    let entry = |table, index| memory.entry(table, index);
     // SAFETY: the live tables, through the direct map. Only entries that are
     // not present are written, and nothing uses their addresses yet.
     unsafe {
-        let top = entry(root, 511).read();
-        if top & PRESENT == 0 {
-            return Err(UNKNOWN);
-        }
         // The gigabyte at `KERNEL_BASE`; WolfStart has the next one.
         const { assert!(KERNEL_BASE >> 30 & 511 == 510 && START_BASE >> 30 & 511 == 511) };
         let gigabyte = entry(top, 510);

@@ -26,6 +26,8 @@ static size_t audio_len, audio_at;
 static i64 audio_queued = 3;
 static int audio_calls, sleeps;
 static u64 named[4];
+static u64 asked[2], asks;
+static char asked_name[33];
 
 static u8 described[ACCESS_BYTES];
 static u64 described_len;
@@ -119,9 +121,26 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         memcpy(described, (const void *)b, c);
         described_len = c;
         return 0;
+    case SYS_ASK:
+        /* The third answer is the last. */
+        asked[0] = a, asked[1] = c;
+        memcpy(asked_name, (const void *)b, c);
+        return ++asks < 3 ? -EAGAIN : a == ASK_REMOVE ? -EACCES : 0;
     default:
         return -ENOSYS;
     }
+}
+
+/* A question waits for its answer and gives it on (ADR-0536). */
+static void a_question_waits_for_the_person(void) {
+    assert(wolf_ask(ASK_INSTALL, "plot.wpkg") == -EAGAIN);
+    assert(asked[0] == ASK_INSTALL && asked[1] == 9 && !strcmp(asked_name, "plot.wpkg"));
+    assert(wolf_ask_wait(ASK_INSTALL, "plot.wpkg", 1) == 0 && asks == 3);
+    asks = 0;
+    assert(wolf_ask_wait(ASK_REMOVE, "plot", 1) == -EACCES && asks == 3 && asked[1] == 4);
+    asks = 0;
+    assert(wolf_ask_wait(ASK_NETWORK, "", 1) == 0 && asked[1] == 0);
+    sleeps = 0;
 }
 
 /* The parts of a window and the keyboard's way through them (ADR-0460): the
@@ -199,6 +218,7 @@ static void count(const char *name, int folder, void *ctx) {
 
 int main(void) {
     a_window_is_described();
+    a_question_waits_for_the_person();
     a_look_is_told();
     /* Small blocks share an arena; freed ones are reused. */
     char *a = malloc(10), *b = malloc(100);

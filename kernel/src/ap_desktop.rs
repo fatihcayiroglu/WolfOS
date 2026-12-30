@@ -45,6 +45,7 @@ use crate::{
     ipi_layout, lapic_layout, lapic_mmio, lapic_probe, pmm,
     smp::MAX_BOOT_CPUS,
     tlb_shootdown::{Round, ShootdownBarrier},
+    user_app::{Bases, set_bases},
     user_syscall_abi::UserSyscallFrame,
 };
 
@@ -160,6 +161,7 @@ struct Mailbox {
     lapic_id: AtomicU32,
     root: AtomicU64,
     /// The program's GS base (ADR-0514).
+    fs: AtomicU64,
     gs: AtomicU64,
     /// The CR3 the AP read after loading the ordered root, then after
     /// loading the boot root again.
@@ -212,6 +214,7 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         slices: AtomicU64::new(0),
         lapic_id: AtomicU32::new(u32::MAX),
         root: AtomicU64::new(0),
+        fs: AtomicU64::new(0),
         gs: AtomicU64::new(0),
         cr3: AtomicU64::new(0),
         kind: AtomicU8::new(0),
@@ -508,8 +511,8 @@ fn slice(mailbox: &Mailbox) {
     let frame = unsafe { (*mailbox.frame.get()).assume_init() };
     // SAFETY: as the frame: the BSP wrote it before ORDERED.
     crate::fpu_state::restore(unsafe { &*mailbox.fpu.get() });
-    let gs = mailbox.gs.load(Ordering::Relaxed);
-    crate::user_app::set_gs(0, gs);
+    let bases = Bases { fs: mailbox.fs.load(Ordering::Relaxed), gs: mailbox.gs.load(Ordering::Relaxed) };
+    set_bases(Bases::NONE, bases);
     mailbox.busy.store(true, Ordering::Relaxed);
     write(INITIAL_COUNT, 0);
     write(LVT_TIMER, u32::from(TIMER_VECTOR));
@@ -517,7 +520,7 @@ fn slice(mailbox: &Mailbox) {
     // SAFETY: the frame passed the BSP's checks; every way back loads the
     // boot root and resumes here through wolfos_app_resume.
     unsafe { crate::user_app::enter(&frame, mailbox.resume.get()) };
-    crate::user_app::set_gs(gs, 0);
+    set_bases(bases, Bases::NONE);
     // The kernel is soft-float: the registers are still the program's.
     // SAFETY: the AP owns the area until it says done.
     crate::fpu_state::save(unsafe { &mut *mailbox.fpu.get() });
@@ -798,7 +801,7 @@ pub fn state(cpu: usize) -> u8 {
 
 /// Order a slice of the process with `root` and registers `frame` on `cpu`.
 /// The mailbox must be idle.
-pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area, gs: u64) -> bool {
+pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area, bases: Bases) -> bool {
     let Some(m) = mailbox(cpu) else { return false };
     if m.state.load(Ordering::Acquire) != IDLE {
         return false;
@@ -809,7 +812,8 @@ pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_s
         *m.fpu.get() = *fpu;
     }
     m.root.store(root, Ordering::Relaxed);
-    m.gs.store(gs, Ordering::Relaxed);
+    m.fs.store(bases.fs, Ordering::Relaxed);
+    m.gs.store(bases.gs, Ordering::Relaxed);
     m.kind.store(0, Ordering::Relaxed);
     publish(m, ORDERED);
     true

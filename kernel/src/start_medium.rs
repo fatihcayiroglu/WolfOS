@@ -7,7 +7,7 @@
 
 use limine::file::File;
 use limine::module::InternalModule;
-use limine::request::{ExecutableFileRequest, ModulesRequest};
+use limine::request::{ExecutableFileRequest, FirmwareTypeRequest, ModulesRequest};
 use wolfos_image::{Keys, Measurement};
 use wolfos_model::boot_slots::Manifest;
 use wolfos_model::system_disk::{Files, SIGNATURE, Slot};
@@ -27,6 +27,10 @@ static MODULES_REQUEST: ModulesRequest = ModulesRequest::new_rev1(&[
     &InternalModule::new(c"/boot/wolfos-kernel.sig", c"", 0),
 ]);
 
+#[used]
+#[unsafe(link_section = ".requests")]
+static FIRMWARE_TYPE_REQUEST: FirmwareTypeRequest = FirmwareTypeRequest::new();
+
 /// The fonts, if the medium has any (ADR-0449): the CD's own file, or on an
 /// installed disk the one its configuration names beside this kernel.
 pub fn fonts() -> Option<&'static [u8]> {
@@ -43,8 +47,12 @@ pub fn kernel() -> Option<&'static [u8]> {
     EXECUTABLE_FILE_REQUEST.response().map(|response| response.executable_file().data())
 }
 
+/// Whether UEFI started the machine, and not a BIOS.
+pub fn by_uefi() -> bool {
+    FIRMWARE_TYPE_REQUEST.response().is_some_and(|response| matches!(response.firmware_type, 1 | 2))
+}
+
 /// The identifier of the disk it was read from, if that has one.
-#[cfg(protected_desktop)]
 pub fn disk() -> Option<[u8; 16]> {
     // The protocol has it behind five words of 8 bytes and six of 4. The
     // crate's `File` leaves out one of the six, which nobody uses, and does

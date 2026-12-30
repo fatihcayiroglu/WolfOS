@@ -33,7 +33,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm 7zip
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm ovmf 7zip
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
@@ -420,6 +420,8 @@ jobs:
       # Of the normal ISO, but in this job: the other is the longer one.
       - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)
         run: make desktop-hibernate-smoke
+      - name: A passphrase opens only when the machine started as it did, under OVMF with swtpm; kernel updates go on (QEMU)
+        run: make measured-start-smoke
       - name: After the kernel had to stop, the screen says why, the machine starts again and the last log is in a file (QEMU)
         run: make desktop-stop-smoke
       - name: Preserve ISO on failure
@@ -479,6 +481,8 @@ jobs:
         run: make desktop-fault-smoke
       - name: Windows programs on the desktop, on one processor and on two; Ninja builds a program with YASM that runs too
         run: make desktop-windows-smoke
+      - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
+        run: make desktop-linux-smoke
       - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
         run: make desktop-camera-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten

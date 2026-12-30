@@ -110,6 +110,15 @@ impl File {
         unsafe { core::slice::from_raw_parts(self.address, self.size as usize) }
     }
 
+    /// The identifier of the disk it came from, if that has one.
+    pub fn disk(&self) -> Option<[u8; 16]> {
+        let mut id = [0; 16];
+        for (bytes, word) in id.as_chunks_mut::<4>().0.iter_mut().zip(&self.origin[6..]) {
+            *bytes = word.to_le_bytes();
+        }
+        (id != [0; 16]).then_some(id)
+    }
+
     /// The same file with another command line.
     pub fn with_line(self, line: *const c_char) -> Self {
         Self { line, ..self }

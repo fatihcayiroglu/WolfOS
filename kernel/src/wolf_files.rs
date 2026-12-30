@@ -22,6 +22,11 @@ mod tabs;
 #[cfg(any(test, wolfos_desktop))]
 #[path = "wolf_files_people.rs"]
 mod whose;
+#[cfg(any(test, wolfos_desktop))]
+#[path = "wolf_files_seal.rs"]
+mod sealing;
+#[cfg(any(test, wolfos_desktop))]
+use wolffs::{Seal, seal::Turning};
 pub use trash_folder::TRASH;
 use marks::{Marks, Slots};
 pub use marks::Pick;
@@ -32,6 +37,14 @@ pub use wolffs::Disk;
 pub use wolffs::Error;
 use wolffs::{Entry, IoError, NAME_BYTES, Progress};
 pub use wolffs::{Step, Verified};
+#[cfg(any(test, wolfos_desktop))]
+use sealing::is_key;
+#[cfg(not(any(test, wolfos_desktop)))]
+const fn is_key(_path: &str) -> bool {
+    false
+}
+use core::cell::{Ref, RefCell};
+use core::mem::MaybeUninit;
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
@@ -49,7 +62,7 @@ pub const BLOCK: usize = 512;
 pub const RAM_BLOCKS: usize = 8192;
 pub const RAM_BYTES: usize = BLOCK * RAM_BLOCKS;
 /// The most files, folders and extent records the volume holds (ADR-0440).
-pub const MAX_ENTRIES: usize = 1024;
+pub const MAX_ENTRIES: usize = wolffs::MOST_FILES;
 type Volume = wolffs::VolumeOf<MAX_ENTRIES>;
 /// The most rows of the boot archive one listing shows.
 const ARCHIVE_ROWS: usize = 128;
@@ -385,9 +398,12 @@ impl Prompt {
 /// Who asks for a file with `Files::ready`: a program by its pid, and these.
 pub const BY_FILES: u64 = u64::MAX;
 pub const BY_SHELL: u64 = u64::MAX - 1;
+/// The work of sealing files, which nobody waits for (ADR-0534).
+#[cfg(any(test, wolfos_desktop))]
+const BY_SEALING: u64 = u64::MAX - 3;
 
 /// A path held between WolfFS calls.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Held {
     bytes: [u8; PATH_BYTES],
     len: usize,
@@ -511,13 +527,77 @@ pub enum Note {
     Reading,
 }
 
-/// The folder whose files get dates (ADR-0516): Windows programs need them,
+/// The folders whose files get dates (ADR-0516): Windows' and Linux' programs need them,
 /// and a volume with dates is refused by WolfOS from before it, to which a
 /// person may want to go back.
-const DATED: &str = "data/win/";
+const DATED: [&str; 2] = ["data/win/", "data/linux/"];
 
 fn dated(clock: fn() -> Option<u64>, path: &str) -> Option<u64> {
-    path.starts_with(DATED).then(clock).flatten()
+    DATED.iter().any(|folder| path.starts_with(folder)).then(clock).flatten()
+}
+
+/// Each field of `Files` with no disk yet, given to macro `$put`.
+macro_rules! closed {
+    ($put:ident) => {
+        $put! {
+            clock: || None,
+            disk: Store::Ram(RamDisk { bytes: &mut [] }),
+            scratch: [0; BLOCK],
+            volume: None,
+            next: None,
+            error: Some(Error::NotFormatted),
+            words: Language::English,
+            dir: 0,
+            medium: None,
+            archive: None,
+            archive_dir: ArchiveDir::Primary,
+            selected: 0,
+            view: [0; VIEW_BYTES],
+            viewing: None,
+            top: 0,
+            grid: (50, 16),
+            confirm: None,
+            first: 0,
+            carried: None,
+            marks: Marks::NEW,
+            tabs: Tabs::NEW,
+            col: 0,
+            shift: false,
+            ctrl: false,
+            cut: None,
+            copying: false,
+            cut_archive: false,
+            note: Note::None,
+            prompt: None,
+            copied: None,
+            search: None,
+            by_size: false,
+            rows: RefCell::new((None, Rows::new())),
+            other_rows: RefCell::new(Rows::new()),
+            edit: None,
+            waits: None,
+            mark: None,
+            check: None,
+            undo: None,
+            last: None,
+            work: None,
+            origins: [0; ORIGINS_BYTES],
+            #[cfg(any(test, wolfos_desktop))]
+            people: People::new(),
+            #[cfg(any(test, wolfos_desktop))]
+            sealed: None,
+            #[cfg(any(test, wolfos_desktop))]
+            sealing: None,
+            #[cfg(any(test, wolfos_desktop))]
+            let_in: false,
+            #[cfg(any(test, wolfos_desktop))]
+            holds: 0,
+            #[cfg(any(test, wolfos_desktop))]
+            copy: None,
+            #[cfg(any(test, wolfos_desktop))]
+            copy_went: false,
+        }
+    };
 }
 
 pub struct Files<'a> {
@@ -573,6 +653,10 @@ pub struct Files<'a> {
     search: Option<Prompt>,
     /// Files by size, largest first, instead of by name.
     by_size: bool,
+    /// The rows that are shown, and what they are the rows of (ADR-0535).
+    rows: RefCell<(Option<Shown>, Rows)>,
+    /// Those of a folder somebody else asks for.
+    other_rows: RefCell<Rows>,
     /// The file WolfEditor should open.
     edit: Option<Held>,
     /// The key that waits for the disk, and the file it is about.
@@ -591,6 +675,16 @@ pub struct Files<'a> {
     /// Who uses the machine, and whose files these are (ADR-0531).
     #[cfg(any(test, wolfos_desktop))]
     pub people: People,
+    /// Whether whoever is here has sealed files, and the keys were given
+    /// (ADR-0534).
+    #[cfg(any(test, wolfos_desktop))]
+    sealed: Option<bool>,
+    #[cfg(any(test, wolfos_desktop))]
+    sealing: Option<sealing::Sealing>,
+    /// Whoever is here typed their passphrase, and the desktop begins again
+    /// for them, with their files.
+    #[cfg(any(test, wolfos_desktop))]
+    pub let_in: bool,
     /// The number of the last file held (ADR-0532): none is used twice.
     #[cfg(any(test, wolfos_desktop))]
     holds: u64,
@@ -695,67 +789,38 @@ impl<'a> Files<'a> {
         files
     }
 
-    /// WolfFiles with no disk yet, built at compile time: it is tens of
-    /// KiB, so the kernel keeps it in a static and starts it there with
-    /// [`start_in_place`](Self::start_in_place), never passing it through
-    /// the stack.
-    pub const fn closed() -> Self {
-        Self {
-            clock: || None,
-            disk: Store::Ram(RamDisk { bytes: &mut [] }),
-            scratch: [0; BLOCK],
-            volume: None,
-            next: None,
-            error: Some(Error::NotFormatted),
-            words: Language::English,
-            dir: 0,
-            medium: None,
-            archive: None,
-            archive_dir: ArchiveDir::Primary,
-            selected: 0,
-            view: [0; VIEW_BYTES],
-            viewing: None,
-            top: 0,
-            grid: (50, 16),
-            confirm: None,
-            first: 0,
-            carried: None,
-            marks: Marks::NEW,
-            tabs: Tabs::NEW,
-            col: 0,
-            shift: false,
-            ctrl: false,
-            cut: None,
-            copying: false,
-            cut_archive: false,
-            note: Note::None,
-            prompt: None,
-            copied: None,
-            search: None,
-            by_size: false,
-            edit: None,
-            waits: None,
-            mark: None,
-            check: None,
-            undo: None,
-            last: None,
-            work: None,
-            origins: [0; ORIGINS_BYTES],
-            #[cfg(any(test, wolfos_desktop))]
-            people: People::new(),
-            #[cfg(any(test, wolfos_desktop))]
-            holds: 0,
-            #[cfg(any(test, wolfos_desktop))]
-            copy: None,
-            #[cfg(any(test, wolfos_desktop))]
-            copy_went: false,
+    /// WolfFiles with no disk yet, built in place: its tables are MiB of
+    /// zeros, which are neither for the stack nor for the kernel's file. Start
+    /// it with [`start_in_place`](Self::start_in_place).
+    #[cfg_attr(test, allow(dead_code, reason = "only the desktop session has a static of it"))]
+    pub fn closed_at(place: &mut MaybeUninit<Self>) -> &mut Self {
+        let at = place.as_mut_ptr();
+        macro_rules! write {
+            ($($(#[$when:meta])* $field:ident: $value:expr,)*) => {
+                // SAFETY: `at` is room for all of it that only this refers
+                // to, and no value is dropped by writing.
+                $($(#[$when])* unsafe { (&raw mut (*at).$field).write($value) };)*
+            };
         }
+        closed!(write);
+        // SAFETY: every field was just written: `closed` makes a whole one
+        // of the same list.
+        unsafe { &mut *at }
+    }
+
+    #[cfg(test)]
+    pub fn closed() -> Self {
+        macro_rules! whole {
+            ($($(#[$when:meta])* $field:ident: $value:expr,)*) => { Self { $($(#[$when])* $field: $value,)* } };
+        }
+        closed!(whole)
     }
 
     /// [`start`](Self::start), in place: whatever was shown is dropped.
     pub fn start_in_place(&mut self, bytes: &'a mut [u8]) {
         self.disk = Store::Ram(RamDisk::new(bytes));
         self.volume = None;
+        self.forget_rows();
         self.archive = None;
         self.error = None;
         self.home();
@@ -819,8 +884,41 @@ impl<'a> Files<'a> {
     /// Whether WolfOS was started from this disk, which has the identifier
     /// `started`, by a WolfStart that does not ask who signed a kernel.
     #[cfg(any(test, protected_desktop))]
-    #[inline(never)]
     pub fn starts_unsigned_from(&mut self, started: Option<[u8; 16]>) -> Result<(), &'static str> {
+        match self.started_from(started)? {
+            (_, false) => Ok(()),
+            (_, true) => Err("only_signed_kernels_start_here"),
+        }
+    }
+
+    /// Whether what a TPM knows of this start stands for all that ran before
+    /// this kernel (ADR-0539), or why not.
+    #[cfg(any(test, target_os = "none"))]
+    fn measured_from(&mut self, started: Option<[u8; 16]>, uefi: bool) -> Result<(), &'static str> {
+        match self.started_from(started)? {
+            _ if !uefi => Err("this machine started through a BIOS, which does not measure enough"),
+            (state, _) if !state.sealed() => Err("the disk was installed before this was possible"),
+            (_, false) => Err("this disk starts kernels that nobody signed"),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn start_is_measured(&mut self) -> Result<(), &'static str> {
+        self.measured_from(crate::start_medium::disk(), crate::start_medium::by_uefi())
+    }
+
+    /// A host has no firmware to ask.
+    #[cfg(all(test, not(target_os = "none")))]
+    pub fn start_is_measured(&mut self) -> Result<(), &'static str> {
+        self.measured_from(None, false)
+    }
+
+    /// The disk this kernel was `started` from, if that is the one in use,
+    /// and whether its WolfStart asks who signed a kernel.
+    #[cfg(any(test, target_os = "none"))]
+    #[inline(never)]
+    fn started_from(&mut self, started: Option<[u8; 16]>) -> Result<(system_disk::State, bool), &'static str> {
         const NOT: &str = "wolfos_did_not_start_from_this_disk";
         let Store::System(disk, _) = &mut self.disk else { return Err(NOT) };
         let slot = self.medium.as_ref().and_then(|medium| medium.slot).ok_or(NOT)?;
@@ -831,11 +929,7 @@ impl<'a> Files<'a> {
         if started.is_none_or(|id| block[56..72] != id) || state.active != slot {
             return Err(NOT);
         }
-        match system_disk::asks_who_signed(&mut Whole(*disk), &state) {
-            Ok(false) => Ok(()),
-            Ok(true) => Err("only_signed_kernels_start_here"),
-            Err(_) => Err("disk_not_read"),
-        }
+        system_disk::asks_who_signed(&mut Whole(*disk), &state).map(|asks| (state, asks)).map_err(|_| "disk_not_read")
     }
 
     /// The volume's disk and the blocks of it that neither its files nor the
@@ -1005,10 +1099,15 @@ impl<'a> Files<'a> {
 
     /// Use `store`, whose volume is mounted as `next`.
     fn switch(&mut self, store: Store<'a>) {
+        #[cfg(any(test, wolfos_desktop))]
+        self.stop_sealing();
         self.disk = store;
         self.check = None;
+        self.forget_rows();
         core::mem::swap(&mut self.volume, &mut self.next);
         self.next = None;
+        #[cfg(any(test, wolfos_desktop))]
+        self.lock_files();
         self.error = None;
         self.home();
         self.cut = None;
@@ -1078,7 +1177,7 @@ impl<'a> Files<'a> {
         }
         self.confirm = None;
         self.viewing = None;
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
     }
 
     /// The file to show, after `Event::Show`.
@@ -1231,7 +1330,11 @@ impl<'a> Files<'a> {
 
     /// Write a whole file for WolfEditor, in one WolfFS transaction.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
-        if self.archive_path(path) { return Err(Error::ReadOnly); }
+        if self.archive_path(path) || is_key(path) { return Err(Error::ReadOnly); }
+        self.write_whole(path, data)
+    }
+
+    fn write_whole(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.date_changes(dated(self.clock, path));
         volume.write(&mut self.disk, &mut self.scratch, path, data)
@@ -1241,7 +1344,7 @@ impl<'a> Files<'a> {
     /// checked, written in one transaction, whatever its size. Folders and
     /// names already taken are refused.
     pub fn copy_file(&mut self, from: &str, to: &str) -> Result<(), Error> {
-        if self.archive_path(to) { return Err(Error::ReadOnly); }
+        if self.archive_path(to) || is_key(to) { return Err(Error::ReadOnly); }
         if self.archive_path(from) {
             if self.exists(to) { return Err(Error::AlreadyExists); }
             let bytes = (self.archive.ok_or(Error::NotFound)?.read)(from)?;
@@ -1285,6 +1388,11 @@ impl<'a> Files<'a> {
         }
         self.close();
         self.settle()?;
+        #[cfg(any(test, wolfos_desktop))]
+        {
+            self.stop_sealing();
+            self.sealed = None;
+        }
         (self.check, self.volume, self.error) = (None, None, Some(Error::Ejected));
         self.home();
         Ok(())
@@ -1421,7 +1529,8 @@ impl<'a> Files<'a> {
         } else {
             volume.find(path).ok_or(Error::NotFound)?.id().ok_or(Error::NotADirectory)?
         };
-        let mut rows = Rows::new();
+        let mut rows = self.other_rows.try_borrow_mut().map_err(|_| Error::Busy)?;
+        rows.len = 0;
         for (slot, _) in volume.children_at(dir) {
             rows.push(slot);
         }
@@ -1442,7 +1551,7 @@ impl<'a> Files<'a> {
 
     /// Delete the file or empty folder `path`, in one transaction.
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {
-        if self.archive_path(path) { return Err(Error::ReadOnly); }
+        if self.archive_path(path) || is_key(path) { return Err(Error::ReadOnly); }
         let (slot, id) = (self.slot_of(path), self.entry(path).and_then(|entry| entry.id()));
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.remove(&mut self.disk, &mut self.scratch, path)?;
@@ -1453,7 +1562,7 @@ impl<'a> Files<'a> {
 
     /// Move or rename `from` to `to`, in one transaction.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
-        if self.archive_path(from) || self.archive_path(to) { return Err(Error::ReadOnly); }
+        if self.archive_path(from) || self.archive_path(to) || is_key(from) || is_key(to) { return Err(Error::ReadOnly); }
         let slots = [self.slot_of(from), self.slot_of(to)];
         // An empty folder there is replaced; to its own name nothing goes.
         let id = self.entry(to).and_then(|entry| entry.id()).filter(|_| slots[0] != slots[1]);
@@ -1551,7 +1660,7 @@ impl<'a> Files<'a> {
             if self.confirm.take().is_some() {
                 self.note = Note::None;
             }
-            let last = self.listing().len.saturating_sub(1);
+            let last = self.rows_len().saturating_sub(1);
             self.selected = self.selected.saturating_add_signed(lines as isize).min(last);
             self.follow();
         }
@@ -1565,13 +1674,13 @@ impl<'a> Files<'a> {
     }
 
     fn follow(&mut self) {
-        self.first = self.first_row(self.grid.1, self.listing().len);
+        self.first = self.first_row(self.grid.1, self.rows_len());
     }
 
     /// The entry in the window's row `row`.
     fn at_row(&self, row: i32) -> Option<usize> {
         let row = usize::try_from(row).ok()?.checked_sub(2 + self.above()).filter(|&row| row < self.grid.1.saturating_sub(3 + self.above()))?;
-        let len = self.listing().len;
+        let len = self.rows_len();
         Some(self.first_row(self.grid.1, len) + row).filter(|&at| at < len)
     }
 
@@ -1598,7 +1707,7 @@ impl<'a> Files<'a> {
         }
         // A question was about what was chosen until now.
         (self.confirm, self.waits) = (None, None);
-        self.first = self.first_row(self.grid.1, self.listing().len);
+        self.first = self.first_row(self.grid.1, self.rows_len());
         let carries = self.pick(at, pick);
         self.selected = at;
         self.note = Note::None;
@@ -1619,7 +1728,7 @@ impl<'a> Files<'a> {
             let mut path = [0; PATH_BYTES];
             return Some(Held::of(self.path(&mut path).rsplit_once('/').map_or("", |split| split.0)));
         }
-        let entry = self.row(usize::from(*self.listing().as_slice().get(self.at_row(row)?)?))?;
+        let entry = self.row(usize::from(self.row_at(self.at_row(row)?)?))?;
         let BrowserEntry::Primary(entry) = entry else { return None };
         let mut path = [0; PATH_BYTES];
         let path = self.volume.as_ref()?.path(&entry, &mut path)?;
@@ -1672,7 +1781,7 @@ impl<'a> Files<'a> {
         if self.cut.is_some_and(|cut| cut.as_str() == path.as_str()) {
             self.cut = None;
         }
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
         self.follow();
         self.note = Note::Moved;
         Event::Committed
@@ -1781,7 +1890,7 @@ impl<'a> Files<'a> {
                 };
                 match done {
                     Ok(true) => {
-                        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+                        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
                         if self.cut.is_some_and(|cut| cut.as_str() == target.as_str()) {
                             self.cut = None;
                         }
@@ -1806,7 +1915,7 @@ impl<'a> Files<'a> {
         if let Err(error) = self.put_back(name) {
             return self.refused(error);
         }
-        self.selected = self.selected.min(self.listing().len.saturating_sub(1));
+        self.selected = self.selected.min(self.rows_len().saturating_sub(1));
         if let Some(to) = self.last && self.here(to.name()).is_some_and(|here| here.as_str() == to.as_str()) {
             self.select(|entry| entry.name() == to.name());
         }
@@ -1893,10 +2002,41 @@ impl<'a> Files<'a> {
     }
 
     /// The rows of the shown directory, in order. Virtual mounts do not
-    /// consume a primary directory slot or impersonate entries on disk.
-    fn listing(&self) -> Rows {
-        let mut rows = Rows::new();
-        let Some(volume) = &self.volume else { return rows };
+    /// consume a primary directory slot or impersonate entries on disk. They
+    /// are found anew only if they may be others.
+    fn listing(&self) -> Ref<'_, Rows> {
+        let now = Some(Shown {
+            generation: self.volume.as_ref().map(|volume| volume.generation()),
+            dir: self.dir,
+            by_size: self.by_size,
+            archive: self.archive_mounted().then_some(self.archive_dir),
+            search: self.search.as_ref().map(|search| Held::of(search.as_str())),
+        });
+        if self.rows.borrow().0 != now {
+            let mut rows = self.rows.borrow_mut();
+            rows.1.len = 0;
+            self.find_rows(&mut rows.1);
+            rows.0 = now;
+        }
+        Ref::map(self.rows.borrow(), |rows| &rows.1)
+    }
+
+    fn rows_len(&self) -> usize {
+        self.listing().len
+    }
+
+    /// What the list has at `at`, as `row` takes it.
+    fn row_at(&self, at: usize) -> Option<u16> {
+        self.listing().as_slice().get(at).copied()
+    }
+
+    /// The rows may be others though the volume says it did not change.
+    fn forget_rows(&mut self) {
+        self.rows.get_mut().0 = None;
+    }
+
+    fn find_rows(&self, rows: &mut Rows) {
+        let Some(volume) = &self.volume else { return };
         let wanted = self.search.as_ref().map(Prompt::as_str);
         let matches = |name: &str| wanted.is_none_or(|w| unicode_text::contains(name, w));
         if self.archive_dir == ArchiveDir::Primary {
@@ -1919,7 +2059,7 @@ impl<'a> Files<'a> {
                 rows.push(MAX_ENTRIES);
             }
         } else if self.archive_mounted() {
-            let Some(archive) = self.archive else { return rows };
+            let Some(archive) = self.archive else { return };
             let (mut at, mut refused) = (0, false);
             let result = (archive.list)(self.archive_dir.path(), &mut |name, _, _| {
                 if at >= ARCHIVE_ROWS || !wolffs::valid_name(name) {
@@ -1929,10 +2069,12 @@ impl<'a> Files<'a> {
                 }
                 at += 1;
             });
-            if result.is_err() || refused { return Rows::new(); }
+            if result.is_err() || refused {
+                rows.len = 0;
+                return;
+            }
         }
         rows.sort(|row| self.row(row), self.by_size, self.dir);
-        rows
     }
 
     /// What a row of `listing` stands for: a slot of the volume, or past
@@ -1956,14 +2098,13 @@ impl<'a> Files<'a> {
 
     /// Select the first row `is` holds for, or the first of all.
     fn select(&mut self, is: impl Fn(&BrowserEntry) -> bool) {
-        let rows = self.listing();
-        self.selected = rows.as_slice().iter()
-            .position(|&row| self.row(usize::from(row)).is_some_and(|e| is(&e)))
-            .unwrap_or(0);
+        let at = self.listing().as_slice().iter()
+            .position(|&row| self.row(usize::from(row)).is_some_and(|e| is(&e)));
+        self.selected = at.unwrap_or(0);
     }
 
     fn selected_entry(&self) -> Option<BrowserEntry> {
-        self.row(usize::from(*self.listing().as_slice().get(self.selected)?))
+        self.row(usize::from(self.row_at(self.selected)?))
     }
 
     /// The shown directory or file; a boot directory has no WolfFS ID.
@@ -2073,7 +2214,7 @@ impl<'a> Files<'a> {
     }
 
     fn press(&mut self, usage: u16) -> Event {
-        let count = self.listing().len;
+        let count = self.rows_len();
         // Any other key than a second Delete, or E, takes back the question.
         if usage != DELETE && usage != KEY_E && usage < FIRST_MODIFIER && self.confirm.take().is_some() {
             self.note = Note::None;
@@ -2614,8 +2755,17 @@ fn join(folder: &str, name: &str) -> Option<Held> {
     Some(Held::of(core::str::from_utf8(&out[..n]).ok()?))
 }
 
-/// The rows of a listing: numbers, not entries, so a full volume's fit on
-/// the stack (ADR-0440).
+/// What decides which rows a folder has.
+#[derive(PartialEq)]
+struct Shown {
+    generation: Option<u64>,
+    dir: u16,
+    by_size: bool,
+    archive: Option<ArchiveDir>,
+    search: Option<Held>,
+}
+
+/// The rows of a listing: numbers, not entries.
 struct Rows {
     row: [u16; MAX_ENTRIES + ARCHIVE_ROWS],
     len: usize,
@@ -2654,6 +2804,8 @@ pub const fn error_name(error: Error) -> &'static [u8] {
         Error::Geometry => b"geometry",
         Error::NotFormatted => b"not_formatted",
         Error::Ejected => b"ejected",
+        #[cfg(any(test, wolfos_desktop))]
+        Error::Locked => b"locked",
         Error::Busy => b"busy",
         Error::Corrupt => b"corrupt",
         Error::NotFound => b"not_found",
@@ -4583,10 +4735,12 @@ mod tests {
             start[528] = keys;
             start.leak()
         };
+        // A bootloader that takes the digest of its configuration.
+        let uefi: &'static [u8] = [&b"MZ++CONFIG_B2SUM_SIGNATURE++"[..], &[b'0'; 128]].concat().leak();
         // Keys of this test: 0 takes any kernel, others none but "signed" ones.
         let accepts: Accepts = |keys, _, _, signature| keys[16] == 0 || signature[20] == keys[16];
         let files_of = |kernel: &'static [u8]| system_disk::Files {
-            kernel, bios_sys: b"sys", bios_stages: stages, uefi: b"MZ", fonts: b"fonts", start: start(0), signature: b"",
+            kernel, bios_sys: b"sys", bios_stages: stages, uefi, fonts: b"fonts", start: start(0), signature: b"",
         };
         let medium = |kernel: &'static [u8], slot| Medium {
             files: Some(files_of(kernel)),
@@ -4628,6 +4782,8 @@ mod tests {
         const NOT: Result<(), &str> = Err("wolfos_did_not_start_from_this_disk");
         assert_eq!(files.starts_unsigned_from(Some(id)), Ok(()));
         assert_eq!((files.starts_unsigned_from(None), files.starts_unsigned_from(Some([1; 16])), started().starts_unsigned_from(Some(id))), (NOT, NOT, NOT));
+        // Nor does a measurement of this start mean much: any kernel starts.
+        assert_eq!(files.measured_from(Some(id), true), Err("this disk starts kernels that nobody signed"));
         // From a newer medium.
         let mut files = started();
         files.set_medium(medium(b"\x7fELF two", None));
@@ -4672,6 +4828,10 @@ mod tests {
         // hibernated machine, which nobody signs.
         assert_eq!(with(medium(b"", Some(Slot::A))).starts_unsigned_from(Some(id)), Err("only_signed_kernels_start_here"));
         assert_eq!(with(medium(b"", Some(Slot::B))).starts_unsigned_from(Some(id)), NOT);
+        // And what was measured on the way here tells who started it.
+        let measured = |slot, started, uefi| with(medium(b"", Some(slot))).measured_from(started, uefi);
+        assert_eq!((measured(Slot::A, Some(id), true), measured(Slot::A, None, true), measured(Slot::B, Some(id), true)), (Ok(()), NOT, NOT));
+        assert!(measured(Slot::A, Some(id), false).unwrap_err().contains("BIOS"));
         assert_eq!(with(medium(b"\x7fELF four", None)).update_system(), Err(SystemError::NotSigned));
         assert_eq!(with(keyed(b"\x7fELF four", 8, 1)).update_system(), Err(SystemError::NotSigned));
         assert_eq!(with(keyed(b"\x7fELF four", 7, 1)).update_system().unwrap().active, Slot::B);

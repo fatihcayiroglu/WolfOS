@@ -61,6 +61,11 @@
 .equ SYS_WIN_SIZE, 94      # (window, width << 16 | height) -> 0; EV_RESIZE follows
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
+# Ask the person, in a window of the desktop's own (ADR-0536): 1 the network,
+# 2 to be called, 3 the microphone, 4 the camera, 5 to install the package in
+# this file of the program's own folder, 6 to remove one. No name for 1 to 4.
+.equ SYS_ASK, 96           # (kind, name, length) -> 0, -EAGAIN while unanswered, or why not
+
 // WolfAudio: fixed PCM16 little-endian stereo at 48 kHz. Status low
 // 7 bits = volume 0..100; bit 8 muted; 9/10 admitted output/input;
 // bit 11 = caller has volatile microphone consent.
@@ -129,11 +134,13 @@
                           # RBP, RDI, RSI, RDX, RCX, RBX, RAX, RIP, RFLAGS, RSP, vector, error, address)
                           # and goes on at entry, RDI = record, on the stack below it; entry 0 ends that
 .equ SYS_TRAP_RETURN, 39   # (record) -> goes on with its first 18 words
+.equ SYS_FS_BASE, 97       # (address, or 0) -> 0; where FS begins from now on (ADR-0541)
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0
 .equ SYS_SHM_CREATE, 43    # (count) -> region id (ADR-0357)
-.equ SYS_SHM_GRANT, 44     # (region, pid, prot; 0 takes it back) -> 0
+.equ SYS_SHM_GRANT, 44     # (region, pid, prot; 0 takes it back;
+                              # pid 0: all started from here) -> 0
 .equ SYS_SHM_ATTACH, 45    # (region, prot) -> address
 .equ SYS_SHM_DETACH, 46    # (address) -> 0
 .equ PROT_READ, 1
