@@ -57,7 +57,7 @@ RUNS = [
     ("linux nobody", 1),
     ("apps/linux.elf", 22),
 ]
-TYPED = {"linux typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell}
+TYPED = {"linux typed": terminal_keys.type_in, "mac typed": terminal_keys.type_in, "linux sh": terminal_keys.type_shell}
 EXIT = re.compile(r"^WOLFOS_APP_EXIT name=(?:linux|mac) pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
 CHILD = re.compile(r"^WOLFOS_APP_CHILD pid=(\d+) parent=\d+$", re.M)
 SPAWN = re.compile(r"^WOLFOS_APP_SPAWN name=\S+ pid=(\d+) ", re.M)
@@ -108,7 +108,7 @@ def drive(desktop: Desktop, runs: list[tuple[str, int]], picture: Path, where: s
             opened = words.startswith("open ")
             mark = f"WOLFOS_APP_EXIT name={Path((runs[0][0] if opened else words).split()[0]).stem} pid={pid} "
             if words in TYPED:
-                TYPED[words](desktop, f"run {words}", "linux")
+                TYPED[words](desktop, f"run {words}", words.split()[0])
                 continue
             desktop.enter(words if opened else f"run {words}", mark)
             at = desktop.output.index(mark.encode())

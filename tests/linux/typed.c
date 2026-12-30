@@ -3,6 +3,27 @@
  * (ADR-0551). `scripts/terminal_keys.py` types, on Linux too, so what this expects is
  * what Linux does. Each part begins with "part N" and a child that ends, which
  * whoever types waits for. It ends with 45. */
+#ifdef __APPLE__
+/* tests/mac has it built for macOS, whose numbers these are. */
+#include "../mac/mac.h"
+enum { EINTR = 4, EIO = 5, EPERM = 1, ESRCH = 3, ENOTTY = 25, ESPIPE = 29, SEEK_CUR = 1, O_ACCMODE = 3, O_NOCTTY = 0x20000 };
+enum { SIGINT = 2, SIGALRM = 14, SIGTTIN = 21, SIGTTOU = 22, ITIMER_REAL = 0, POLLIN = 1 };
+enum { ICRNL = 0x100, OPOST = 1, ECHO = 8, ISIG = 0x80, ICANON = 0x100 };
+enum { VEOF = 0, VERASE = 3, VINTR = 8, VMIN = 16, VTIME = 17, TCSADRAIN = 1, TCSAFLUSH = 2, TCIFLUSH = 1 };
+#define TIOCGWINSZ 0x40087468ul
+#define FIONREAD 0x4004667ful
+#define SIG_DFL ((void (*)(int))0)
+#define SIG_IGN ((void (*)(int))1)
+#define sa_sigaction handler
+typedef int sig_atomic_t;
+struct pollfd { int fd; short events, revents; };
+int poll(struct pollfd *, unsigned, int);
+void (*signal(int, void (*)(int)))(int);
+#define WIFEXITED(status) (((status) & 127) == 0)
+#define WEXITSTATUS(status) ((status) >> 8 & 255)
+#define WIFSIGNALED(status) (((status) & 127) != 0 && ((status) & 127) != 127)
+#define WTERMSIG(status) ((status) & 127)
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +37,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 static int asked, wrong;
 #define ASK(what) ask((what) != 0, #what, __LINE__)
@@ -31,8 +53,9 @@ static void ask(int is, const char *what, int line)
 #define FAILS(what, why) (errno = 0, (what) == -1 && errno == (why))
 
 static volatile sig_atomic_t stops;
-static void stop(int signal)
+static void stop(int signal, siginfo_t *about, void *context)
 {
+    (void)about, (void)context;
     if (signal == SIGINT) stops++;
 }
 
@@ -147,7 +170,7 @@ int main(void)
     ASK(tcsetattr(0, TCSAFLUSH, &first) == 0);
 
     /* Ctrl-C ends a read. The clock does too, should it come before that. */
-    struct sigaction action = {.sa_handler = stop};
+    struct sigaction action = {.sa_sigaction = stop, .sa_flags = SA_SIGINFO};
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGALRM, &action, NULL);
     struct itimerval clock = {{1, 0}, {1, 0}}, none = {{0, 0}, {0, 0}};

@@ -228,7 +228,7 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> TerminalWindow<CO
         self.id
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, wolfos_desktop))]
     pub fn terminal(&self) -> &Terminal<COLS, ROWS, NAMES> {
         &self.term
     }
@@ -3154,7 +3154,6 @@ pub mod desk {
             self.desktop.bounds(id).ok()
         }
 
-        #[cfg(test)]
         pub fn terminal(&self) -> &super::terminal::Terminal<MAX_COLS, MAX_ROWS> {
             self.term.terminal()
         }

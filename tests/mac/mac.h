@@ -151,6 +151,15 @@ pthread_t pthread_self(void);
 void *pthread_get_stackaddr_np(pthread_t);
 size_t pthread_get_stacksize_np(pthread_t);
 int pthread_attr_init(pthread_attr_t *), pthread_attr_setstacksize(pthread_attr_t *, size_t);
+struct termios { unsigned long c_iflag, c_oflag, c_cflag, c_lflag; unsigned char c_cc[20]; unsigned long c_ispeed, c_ospeed; };
+struct winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; };
+struct itimerval { struct timeval it_interval, it_value; };
+int tcgetattr(int, struct termios *), tcsetattr(int, int, const struct termios *), tcflush(int, int), ioctl(int, unsigned long, ...), tcsetpgrp(int, pid_t), setpgid(pid_t, pid_t);
+pid_t tcgetpgrp(int), getpgrp(void);
+void cfmakeraw(struct termios *);
+char *ttyname(int);
+int setitimer(int, const struct itimerval *, struct itimerval *), pause(void), usleep(unsigned);
+
 typedef struct dispatch_semaphore_s *dispatch_semaphore_t;
 dispatch_semaphore_t dispatch_semaphore_create(long);
 long dispatch_semaphore_wait(dispatch_semaphore_t, uint64_t), dispatch_semaphore_signal(dispatch_semaphore_t);

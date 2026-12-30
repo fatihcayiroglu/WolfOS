@@ -10,6 +10,7 @@ use crate::{
     socket,
     string::{self, new_text},
     sys::{Answer, fail, sys, told},
+    terminal,
 };
 use wolfos_macho::abi::{self, STAT, errno};
 
@@ -117,7 +118,7 @@ pub extern "C" fn ioctl(file: i32, what: u64, with: u64) -> i32 {
         0x2000_6602 => 0x5450,
         0x4004_667f => 0x541b,
         0x8004_667e => 0x5421,
-        _ => return fail(errno::ENOTTY) as i32,
+        what => return terminal::call(file, what, with).unwrap_or_else(|| fail(errno::ENOTTY) as i32),
     };
     told(sys!(16, file, linux, with)) as i32
 }

@@ -28,6 +28,7 @@ mod ask;
 #[cfg_attr(target_pointer_width = "32", path = "short/catch.rs")]
 mod catch;
 mod common;
+mod console;
 mod control;
 mod crt;
 mod cxx;

@@ -7,7 +7,7 @@ a program when it starts. `throws` throws in C++, and `kit` is a program in Rust
 Rust's own library, whose panics are caught. `net` tries sockets and `kqueue` within
 the machine. ripgrep and fd search the disk, jq
 reformats a file and Ninja builds what is not up to date, as they were published
-for macOS. A program that breaks its memory ends alone, and `linux` does not take
+for macOS. Keys are typed for `typed`. A program that breaks its memory ends alone, and `linux` does not take
 one for its own. On one processor and on two.
 
 The processor has what every Intel Mac's has: the published programs use it
@@ -25,10 +25,11 @@ from linux_programs import POEM
 from mac_programs import PUBLISHED, SOURCE
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_linux_smoke import RECORD, drive
+import terminal_keys
 from wolffs_image import Volume
 
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
-PROGRAMS = ["check", "chained", "throws", "threw", "kit", "net", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "chained", "throws", "threw", "kit", "net", "typed", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
 # What is run and how it ends.
 RUNS = [
     ("mac check", 47),
@@ -47,6 +48,7 @@ RUNS = [
     ("mac into more ninja --version", 0),
     ("mac into third ninja", 0),
     ("mac into failed ninja out/never", 1),
+    ("mac typed", terminal_keys.END),
     ("mac crash", 139),
     ("mac check", 47),
     ("open data/mac/bin/check", 47),

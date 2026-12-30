@@ -336,7 +336,8 @@ static inline i64 wolf_random(void *out, size_t length) { return wolf_call(SYS_R
  * after a Ctrl-C the program said it hears of; a length of 0 only tells how
  * much there is. mode: what the mode then is, columns << 16, rows << 32 and
  * how often Ctrl-C was pressed << 48. write: up to 1024 bytes, also colours
- * and the cursor's movements. */
+ * and the cursor's movements; it says where the cursor then is, its column and
+ * its row << 16, from 0 on. */
 enum { WOLF_TERM_LINES = 1, WOLF_TERM_ECHO = 2, WOLF_TERM_NOTICE = 4, WOLF_TERM_KEY = 8, WOLF_TERM_PLAIN = 16 };
 #define WOLF_TERM_KEEP (~0ull)
 static inline i64 wolf_term_read(void *to, size_t length, u64 ticks) { return wolf_call(SYS_TERM_READ, (u64)to, length, ticks); }

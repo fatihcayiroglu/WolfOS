@@ -10,7 +10,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use crate::Word;
 use crate::global::Global;
 use crate::machine::{self, CLOCK, State, Trap, VECTORS, teb as at};
-use crate::{WORD, fault, load, message, window};
+use crate::{WORD, console, fault, load, message, window};
 use wolfos::sys;
 
 /// Where a thread goes on.
@@ -352,9 +352,11 @@ fn give_way(now: Now) {
             });
             let sleep = first.min().unwrap_or(FOREVER).saturating_sub(ticks);
             if sleep != 0 {
-                let outside = crate::process::outside() || crate::socket::any();
+                let outside = crate::process::outside() || crate::socket::any() || console::is_asked();
+                // A Ctrl-C does not wake it.
+                let most = if console::is_there() { 10 } else { 100 };
                 drop(threads);
-                wolfos::sleep(if outside { 1 } else { sleep.min(100) });
+                wolfos::sleep(if outside { 1 } else { sleep.min(most) });
                 threads = THREADS.get();
             }
             for thread in threads.all.iter_mut() {
@@ -381,6 +383,7 @@ fn give_way(now: Now) {
 pub fn wait<R>(until: u64, mut test: impl FnMut() -> Option<R>) -> Option<R> {
     loop {
         crate::process::pump();
+        console::hear();
         if let Some(answer) = test() {
             return Some(answer);
         }
@@ -438,6 +441,7 @@ pub extern "C" fn trapped(record: *const Trap) -> ! {
 /// what others need, and gives way by itself soon.
 fn clock(state: &State, vectors: *mut u8) -> ! {
     if !load::own_code(state.rip as Word) {
+        console::hear();
         let next = {
             let mut threads = THREADS.get();
             for thread in threads.all.iter_mut() {

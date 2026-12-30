@@ -1268,13 +1268,19 @@ fn console_call(desk: &mut Desk<'_>, request: &user_app::Request, now: u64) -> b
         let value = match args {
             [at, length, 0] if length <= bytes.len() as u64 => {
                 let bytes = &mut bytes[..length as usize];
-                if user_app::user_memory(pid, |memory| u64::from(memory.read(at, bytes))) == 1 {
+                // Nothing to show only asks where the cursor is.
+                if length == 0 || user_app::user_memory(pid, |memory| u64::from(memory.read(at, bytes))) == 1 {
                     let mut done = Ok(());
                     user_app::drain_output(pid, |before, dropped| done = show_output(desk, pid, before, dropped));
                     if let Err(error) = done.and_then(|()| bytes.chunks(256).try_for_each(|part| show_output(desk, pid, part, false))) {
                         serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=terminal reason={error}\n"));
                     }
-                    length
+                    if in_terminal(desk, pid) {
+                        let (row, column) = desk.terminal().cursor();
+                        column as u64 | (row as u64) << 16
+                    } else {
+                        0
+                    }
                 } else {
                     console_input::EFAULT
                 }

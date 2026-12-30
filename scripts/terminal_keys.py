@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What is typed for `tests/linux/typed.c`, part by part (ADR-0551), and a
+"""What is typed for `tests/linux/typed.c` and `tests/windows/typed`, part by part (ADR-0551), and a
 terminal of this machine's Linux to type it in."""
 from __future__ import annotations
 
@@ -25,8 +25,10 @@ NAMED = {
         "$": "shift-4", "*": "shift-8", "(": "shift-9", ")": "shift-0", ">": "shift-dot", "?": "shift-slash", "-": "minus", ".": "dot",
     }.items()},
 }
-# For the parts from 1 on.
-PARTS = ["helpp< wolf\r", "ab\x04", "\x04", "one two\r", "x^\r", "abc", "\x03\r\x04", "lost\x03", "\x03"]
+# What is typed once so many children have ended, a part each.
+PARTS = list(enumerate(["helpp< wolf\r", "ab\x04", "\x04", "one two\r", "x^\r", "abc", "\x03\r\x04", "lost\x03", "\x03"], 1))
+# `tests/windows/typed` has a child more by then, which its Ctrl-C ended.
+WINDOWS = [*PARTS, (11, "\x03"), (12, "x^")]
 END = 45
 # At a shell: what is typed, once so many programs of it have ended.
 SHELL = [
@@ -48,13 +50,13 @@ def keys(part: str) -> list[str]:
     return [NAMED[letter][0] if letter in NAMED else letter for letter in part]
 
 
-def type_in(desktop, start: str, name: str) -> None:
+def type_in(desktop, start: str, name: str, parts=tuple(PARTS)) -> None:
     """Start `typed` so at WolfOS's desktop and type its parts. `name` is how the
     log calls it."""
     at = len(desktop.output)
     pid = begin(desktop, start, name)
-    for number, part in enumerate(PARTS):
-        ended(desktop, at, pid, number + 1)
+    for children_before, part in parts:
+        ended(desktop, at, pid, children_before)
         desktop.qmp.keys(*keys(part))
     finish(desktop, at, name, pid, END)
 
@@ -136,7 +138,7 @@ def on_linux(program: Path, seconds: float = 60) -> tuple[int, str]:
     said, deadline = b"", time.monotonic() + seconds
     try:
         os.set_blocking(terminal, False)
-        left = list(enumerate(PARTS, 1))
+        left = list(PARTS)
         while time.monotonic() < deadline:
             if select.select([terminal], [], [], 0.05)[0]:
                 try:

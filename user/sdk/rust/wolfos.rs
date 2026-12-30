@@ -389,11 +389,15 @@ pub mod terminal {
         Some(core::str::from_utf8(line).unwrap_or("?"))
     }
 
-    /// Show all of it at once: also colours and the cursor's movements.
-    pub fn write(bytes: &[u8]) {
-        for part in bytes.chunks(MOST) {
-            call(sys::TERM_WRITE, part.as_ptr() as u64, part.len() as u64, 0);
-        }
+    /// Show all of it at once: also colours and the cursor's movements. The
+    /// column and row the cursor then is in, from 0 on.
+    pub fn write(bytes: &[u8]) -> (u16, u16) {
+        let place = bytes.chunks(MOST).map(|part| call(sys::TERM_WRITE, part.as_ptr() as u64, part.len() as u64, 0)).last().unwrap_or(0);
+        (place as u16, (place >> 16) as u16)
+    }
+    pub fn place() -> (u16, u16) {
+        let place = call(sys::TERM_WRITE, b"".as_ptr() as u64, 0, 0);
+        (place as u16, (place >> 16) as u16)
     }
 }
 

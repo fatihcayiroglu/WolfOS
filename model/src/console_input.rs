@@ -20,7 +20,8 @@ pub const SYS_TERM_MODE: u64 = 99;
 
 /// `TERM_WRITE(at, length, 0)`: show that much, `MOST` at the most. Whoever may
 /// read may also move the cursor and choose colours; from others such bytes show
-/// as marks. In between, `\n` begins a line.
+/// as marks. In between, `\n` begins a line. The answer is where the cursor then
+/// is, the column with the row from bit 16 on, or 0 for others.
 pub const SYS_TERM_WRITE: u64 = 100;
 
 /// Whole lines, which the person can change until Enter.

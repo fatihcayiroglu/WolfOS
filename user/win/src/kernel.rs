@@ -13,7 +13,7 @@ use crate::process::{self, Start};
 use crate::text::{self, give_narrow, give_wide, maybe_narrow, maybe_wide, narrow, wide};
 use crate::thread::{self, set_error};
 use crate::machine::cpuid;
-use crate::{load, sync};
+use crate::{console, load, sync};
 use wolfos_winpe::pe::Wanted;
 
 // The last error, and pointers that are only passed through.
@@ -372,6 +372,8 @@ fn create_process(asked: Asked, attributes: [*const u32; 2], inherit: u32, flags
         core::array::from_fn(|n| object::get(process::standard(n)))
     };
     let start = Start {
+        // CREATE_NEW_PROCESS_GROUP; else as this one.
+        deaf: flags & 0x200 != 0 || console::is_deaf(),
         program: asked.program.as_deref(),
         command: &command,
         folder: asked.folder.as_deref(),
@@ -836,32 +838,8 @@ pub extern "win64" fn drives() -> u32 {
 
 // The terminal.
 
-fn terminal(handle: Word) -> Result<(), u32> {
-    match object::get(handle).as_deref().map(|o| &o.kind) {
-        Some(Kind::Console) => Ok(()),
-        _ => Err(INVALID_HANDLE),
-    }
-}
-pub extern "win64" fn terminal_mode(handle: Word, to: *mut u32) -> u32 {
-    // SAFETY: the program's: lines are ended and wrapped.
-    answer(terminal(handle).map(|()| unsafe { to.write(3) }))
-}
-pub extern "win64" fn set_terminal_mode(handle: Word, to: u32) -> u32 {
-    // Colours by ENABLE_VIRTUAL_TERMINAL_PROCESSING are not shown.
-    answer(terminal(handle).and_then(|()| if to & 4 != 0 { Err(INVALID_PARAMETER) } else { Ok(()) }))
-}
-/// WolfTerminal shows what is written in the order it comes; a program can't
-/// ask how large it is or write elsewhere in it.
-pub extern "win64" fn terminal_screen(_handle: Word, _to: Word) -> u32 {
-    answer(Err(INVALID_HANDLE))
-}
 pub extern "win64" fn set_terminal_page(page: u32) -> u32 {
     answer(if page == text::UTF8 { Ok(()) } else { Err(INVALID_PARAMETER) })
-}
-pub extern "win64" fn terminal_handler(_handler: Word, _add: u32) -> u32 {
-    // Closing the terminal ends the program without asking, so what is handed
-    // over is never called; that is allowed.
-    1
 }
 pub extern "win64" fn set_title(_title: Word) -> u32 {
     1
