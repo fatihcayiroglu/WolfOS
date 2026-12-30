@@ -299,6 +299,25 @@ struct Chosen {
     cells: Option<((usize, usize), (usize, usize))>,
 }
 
+/// Where to look for a word: from what is chosen on, or beyond it.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seek {
+    /// The same or an older one.
+    Here,
+    Older,
+    Newer,
+}
+
+/// A letter as a word is looked for: small, and with all four Turkish i alike.
+#[cfg(any(test, wolfos_desktop))]
+fn alike(ch: char) -> char {
+    match ch {
+        '\u{131}' | '\u{130}' => 'i',
+        ch => ch.to_lowercase().next().unwrap_or(ch),
+    }
+}
+
 /// `NAMES` is how many different clusters of several characters it shows at
 /// once, at most [`CLUSTERS`].
 pub struct Terminal<const COLS: usize, const ROWS: usize, const NAMES: usize = CLUSTERS> {
@@ -702,14 +721,9 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
     #[cfg(any(test, wolfos_desktop))]
     pub fn chosen_text(&self, put: &mut dyn FnMut(char)) -> bool {
         let Some((first, last)) = self.chosen.cells else { return false };
-        let kept = self.past.as_ref().map_or(0, |past| past.count);
         let mut all = ['\0'; CLUSTER];
-        for line in first.0.max(self.left - kept)..=last.0 {
-            let cell = |col: usize| match line.checked_sub(self.left) {
-                Some(row) if row < self.rows => self.cells[row][col],
-                Some(_) => BLANK,
-                None => self.past.as_ref().map_or(BLANK, |past| past.cell(self.left - line, col)),
-            };
+        for line in first.0.max(self.oldest())..=last.0 {
+            let cell = |col: usize| self.at(line, col);
             let from = if line == first.0 { first.1 } else { 0 };
             let to = if line == last.0 { last.1 + 1 } else { self.cols };
             let blank = |col: &usize| cell(*col).ch() == ' ';
@@ -723,6 +737,86 @@ impl<const COLS: usize, const ROWS: usize, const NAMES: usize> Terminal<COLS, RO
             }
         }
         true
+    }
+
+    /// The first line that is still kept.
+    #[cfg(any(test, wolfos_desktop))]
+    fn oldest(&self) -> usize {
+        self.left - self.past.as_ref().map_or(0, |past| past.count)
+    }
+
+    /// The cell of a line that is kept or in the grid.
+    #[cfg(any(test, wolfos_desktop))]
+    fn at(&self, line: usize, col: usize) -> Cell {
+        match line.checked_sub(self.left) {
+            Some(row) if row < self.rows => self.cells[row][col],
+            Some(_) => BLANK,
+            None => self.past.as_ref().map_or(BLANK, |past| past.cell(self.left - line, col)),
+        }
+    }
+
+    /// The column of the last cell of `word`, if it is in this line from `col` on.
+    #[cfg(any(test, wolfos_desktop))]
+    fn is_word(&self, line: usize, col: usize, word: &[char]) -> Option<usize> {
+        let mut all = ['\0'; CLUSTER];
+        let mut letters = (col..self.cols).filter_map(|col| {
+            let cell = self.at(line, col);
+            // The second half of a wide letter is no letter.
+            let is_one = cell.ch() != WIDE_TAIL || self.is_cluster(cell);
+            is_one.then(|| {
+                self.cluster(cell, &mut all);
+                (col, alike(all[0]))
+            })
+        });
+        // A line does not begin in the middle of a letter.
+        let mut last = letters.next().filter(|&(at, ch)| at == col && ch == alike(word[0]))?.0;
+        for &wanted in &word[1..] {
+            last = letters.next().filter(|&(_, ch)| ch == alike(wanted))?.0;
+        }
+        Some(last)
+    }
+
+    /// Choose the place where a word is, and show it: which one it is, from the
+    /// newest on, and how many there are. After the oldest comes the newest again.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn find(&mut self, word: &[char], look: Seek) -> (usize, usize) {
+        let now = self.chosen.cells.map(|(first, _)| first);
+        self.set_chosen(None);
+        if word.is_empty() {
+            return (0, 0);
+        }
+        type Place = ((usize, usize), (usize, usize));
+        let (mut newest, mut oldest): (Option<Place>, Option<Place>) = (None, None);
+        // The nearest one that is newer than now, and the first that is older.
+        let (mut newer, mut older): (Option<(usize, Place)>, Option<(usize, Place)>) = (None, None);
+        let mut count = 0;
+        for line in (self.oldest()..self.left + self.rows).rev() {
+            for col in (0..self.cols).rev() {
+                let Some(last) = self.is_word(line, col, word) else { continue };
+                let place = ((line, col), (line, last));
+                count += 1;
+                newest = newest.or(Some(place));
+                oldest = Some(place);
+                let beyond = now.is_none_or(|now| place.0 < now || look == Seek::Here && place.0 == now);
+                if !beyond && Some(place.0) != now {
+                    newer = Some((count, place));
+                } else if beyond && older.is_none() {
+                    older = Some((count, place));
+                }
+            }
+        }
+        let found = match look {
+            Seek::Here | Seek::Older => older.or(newest.map(|place| (1, place))),
+            Seek::Newer => newer.or(oldest.map(|place| (count, place))),
+        };
+        let Some((number, place)) = found else { return (0, 0) };
+        let (line, top) = (place.0.0, self.left - self.back);
+        if !(top..top + self.rows).contains(&line) {
+            let back = (self.left + self.rows / 2).saturating_sub(line);
+            self.look_back(back as isize - self.back as isize);
+        }
+        self.set_chosen(Some(place));
+        (number, count)
     }
 
     /// Lossy legacy Latin-5 projection for existing ASCII/Latin-5 fixtures.
@@ -2049,6 +2143,29 @@ mod tests {
         t.choose_word(0, 3);
         assert_eq!(chosen(&t).as_deref(), Some("iki"));
         assert!(t.choose_none() && !t.has_chosen());
+    }
+
+    #[test]
+    fn a_word_is_found_in_all_lines() {
+        let mut t = Box::new(Terminal::<9, 3>::new());
+        t.keep_in(past());
+        t.feed("IŞIK\r\nabab 漢字\r\nx\r\ny\r\nışık ab\r\nz".as_bytes());
+        let find = |t: &mut Terminal<9, 3>, word: &str, look| t.find(&word.chars().collect::<Vec<_>>(), look);
+        assert_eq!(find(&mut t, "ab", Seek::Here), (1, 3));
+        assert_eq!((t.back().0, t.is_chosen(1, 5), t.is_chosen(1, 6), t.is_chosen(1, 4)), (0, true, true, false));
+        // Older ones, of which the last begins again, and back.
+        assert_eq!([Seek::Older, Seek::Older, Seek::Older, Seek::Newer, Seek::Newer].map(|look| find(&mut t, "ab", look).0), [2, 3, 1, 3, 2]);
+        assert_eq!((t.back().0, chosen(&t).as_deref(), t.is_chosen(1, 2)), (3, Some("ab"), true));
+        // The word goes on: the same place, as long as it is there.
+        assert_eq!(find(&mut t, "ab 漢字", Seek::Here), (1, 1));
+        assert_eq!(chosen(&t).as_deref(), Some("ab 漢字"));
+        assert_eq!(find(&mut t, "字", Seek::Here), (1, 1));
+        // Whichever i it is, and however large.
+        assert_eq!((find(&mut t, "ışık", Seek::Here), find(&mut t, "isik", Seek::Here)), ((2, 2), (0, 0)));
+        assert_eq!((find(&mut t, "IŞIK", Seek::Here), find(&mut t, "ışi", Seek::Older)), ((1, 2), (2, 2)));
+        assert_eq!((t.back().0, t.is_chosen(0, 0)), (3, true));
+        assert_eq!((find(&mut t, "", Seek::Here), t.has_chosen()), ((0, 0), false));
+        assert_eq!((find(&mut t, "none", Seek::Older), t.has_chosen()), ((0, 0), false));
     }
 
     #[test]
