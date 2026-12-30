@@ -1,5 +1,16 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (8) — 32 bitlik Windows, PR 705'te kurulum hatası
+
+- PR 704 merge edildi (main `d2bf5bb`). main'in kendi P0'ı sürüyor, henüz doğrulanmadı.
+- PR 705 (0544, head `dab1e04`): `normal-boot` düştü. Neden gerçek: çekirdek, kurulu diskteki 10 MiB'lık yerini aştı, `disk install`
+  reddediliyor. Çözüm 0546: gömülü programlar derlemede paketlenir (`build/pack.rs`), ilk kullanımda açılır (`model/src/packed.rs`).
+- 0545: `win32`, PE32 programları çalıştırır (yerel dal `pe32`, `22421a7`). `make desktop-windows-smoke` 32 ve 64 bit, 1 ve 2 işlemcide geçti.
+  Ses ve ağ sınamaları iki genişliğe uyarlandı, 32 bitte henüz koşmadı. Tam `make test` ve P0 bu commit'te koşmadı.
+- Deneme kolaylığı: kütüphanedeki Windows yapılarının boyutu `as_large!` ile derlemede denetlenir.
+- Sırada: 0546'yı PR 705'e ekle, 705'i merge et, sonra 0545 için PR; ardından donanım ve güvenlik kalemleri.
+- Boş: ADR 0547, sistem çağrısı 98.
+
 ## Güncelleme 2026-12-30 (7) — WolfDarwin, PR 704
 
 - PR 704 (0534..0543) açık; head `05db429`. P0 ve uyarı denetimi bu head'de koşuyor. Yeşil olunca merge, sonra main'in P0'ı doğrulanır.
