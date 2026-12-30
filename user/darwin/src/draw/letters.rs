@@ -405,13 +405,38 @@ extern "C" fn paragraph_new(all: *const Setting, count: usize) -> Id {
 
 // Text in lines.
 
+/// A line under a text.
+#[derive(Clone, Copy)]
+struct Under {
+    /// The text's own, if there is none.
+    colour: Option<Colour>,
+    thick: bool,
+    twice: bool,
+    /// How long its pieces are and how far apart, as many times as it is thick.
+    pieces: Option<(f64, f64)>,
+}
+fn under(looks: Id) -> Option<Under> {
+    let of = |key| table::get_value(looks, key);
+    let how = Some(of("NSUnderline")).filter(|how| !how.is_null()).map(|how| send!(how, "longLongValue"; i64))?;
+    let pieces = match how >> 8 & 7 {
+        0 => None,
+        1 => Some((1., 1.)),
+        _ => Some((3., 2.)),
+    };
+    (how & 15 != 0).then(|| Under {
+        colour: any_colour(of("NSUnderlineColor")).or_else(|| any_colour(of("CTUnderlineColor"))),
+        thick: how & 15 == 2,
+        twice: how & 15 == 9,
+        pieces,
+    })
+}
 /// How a part of a text looks.
 #[derive(Clone, Copy)]
 struct Inked {
     look: Look,
     colour: Option<Colour>,
     behind: Option<Colour>,
-    under: bool,
+    under: Option<Under>,
     through: bool,
     raised: f64,
 }
@@ -442,8 +467,8 @@ fn inked(looks: Id) -> Inked {
     Inked {
         look: look_of(of("NSFont")),
         colour: any_colour(of("NSColor")).or_else(|| any_colour(of("CTForegroundColor"))),
-        behind: any_colour(of("NSBackgroundColor")),
-        under: is("NSUnderline"),
+        behind: any_colour(of("NSBackgroundColor")).or_else(|| any_colour(of("CTBackgroundColor"))),
+        under: under(looks),
         through: is("NSStrikethrough"),
         raised: if raised.is_null() { 0. } else { send!(raised, "doubleValue"; f64) },
     }
@@ -581,13 +606,37 @@ impl Laid {
                 let colour = ink.colour.unwrap_or(usual);
                 let base = at.y + down * (line.base() - ink.raised);
                 context.letter(letter.glyph, ink.look, Point { x: x + letter.x, y: base }, flipped, &Paint::Plain(colour.pixel()));
-                for (is, high) in [(ink.under, -0.12), (ink.through, 0.27)] {
-                    if is {
-                        let mut path = Path::default();
-                        let y = base - down * high * ink.look.em;
-                        path.rect(Rect::new(x + letter.x, y, letter.wide, (ink.look.em * 0.06).max(1.)));
-                        fill(context, &path, colour);
+                let thin = (ink.look.em * 0.06).max(1.);
+                let line = |high: f64, thick: f64, pieces: Option<(f64, f64)>, colour| {
+                    let mut path = Path::default();
+                    let y = base - down * high * ink.look.em - if flipped { 0. } else { thick };
+                    let (from, to) = (x + letter.x, x + letter.x + letter.wide);
+                    match pieces {
+                        None => path.rect(Rect::new(from, y, to - from, thick)),
+                        // They go on from one letter to the next.
+                        Some((long, apart)) => {
+                            let step = (long + apart) * thick;
+                            let mut at = libm::floor(from / step) * step;
+                            while at < to {
+                                let (a, b) = (at.max(from), (at + long * thick).min(to));
+                                if a < b {
+                                    path.rect(Rect::new(a, y, b - a, thick));
+                                }
+                                at += step;
+                            }
+                        }
                     }
+                    fill(context, &path, colour);
+                };
+                if let Some(under) = ink.under {
+                    let (thick, own) = (if under.thick { thin * 2. } else { thin }, under.colour.unwrap_or(colour));
+                    line(-0.12, thick, under.pieces, own);
+                    if under.twice {
+                        line(-0.12 - 2. * thick / ink.look.em, thick, under.pieces, own);
+                    }
+                }
+                if ink.through {
+                    line(0.27, thin, None, colour);
                 }
             }
         }
@@ -758,8 +807,8 @@ extern "C" fn ct_family(object: Id) -> Id {
 extern "C" fn ct_postscript(object: Id) -> Id {
     objc::retain(name(object, core::ptr::null()))
 }
-extern "C" fn ct_table(_: Id, tag: u32, _: u32) -> Id {
-    let bytes = FONTS.take().table(0, tag.to_be_bytes());
+extern "C" fn ct_table(object: Id, tag: u32, _: u32) -> Id {
+    let bytes = FONTS.take().table_as(look_of(object), tag.to_be_bytes());
     bytes.map_or(null_mut(), |bytes| objc::retain(list::data(bytes)))
 }
 /// Its outlines do not vary.
@@ -1014,7 +1063,7 @@ extern "C" fn line_place(object: Id, at: Point) -> isize {
 const NAMES: &[(&str, &str)] = &[
     ("NSFontAttributeName", "NSFont"), ("kCTFontAttributeName", "NSFont"), ("NSForegroundColorAttributeName", "NSColor"), ("kCTForegroundColorAttributeName", "CTForegroundColor"),
     ("NSBackgroundColorAttributeName", "NSBackgroundColor"), ("NSUnderlineStyleAttributeName", "NSUnderline"), ("kCTUnderlineStyleAttributeName", "NSUnderline"),
-    ("kCTUnderlineColorAttributeName", "CTUnderlineColor"), ("NSUnderlineColorAttributeName", "NSUnderlineColor"), ("NSStrikethroughStyleAttributeName", "NSStrikethrough"),
+    ("kCTUnderlineColorAttributeName", "CTUnderlineColor"), ("kCTBackgroundColorAttributeName", "CTBackgroundColor"), ("NSUnderlineColorAttributeName", "NSUnderlineColor"), ("NSStrikethroughStyleAttributeName", "NSStrikethrough"),
     ("NSParagraphStyleAttributeName", "NSParagraphStyle"), ("kCTParagraphStyleAttributeName", "NSParagraphStyle"), ("NSBaselineOffsetAttributeName", "NSBaselineOffset"),
     ("NSKernAttributeName", "NSKern"), ("kCTKernAttributeName", "NSKern"), ("NSLigatureAttributeName", "NSLigature"), ("NSLinkAttributeName", "NSLink"), ("NSAttachmentAttributeName", "NSAttachment"),
     ("NSShadowAttributeName", "NSShadow"), ("NSToolTipAttributeName", "NSToolTip"), ("NSCursorAttributeName", "NSCursor"),

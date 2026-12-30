@@ -36,36 +36,78 @@ impl Name {
 #[derive(Clone, Debug, Default)]
 struct Row {
     sum: f64,
-    parts: BTreeMap<Name, f64>,
+    /// In the order of their names.
+    parts: Vec<(Name, f64)>,
 }
 fn is_none(n: f64) -> bool {
     n.abs() < 1e-8
 }
 impl Row {
+    fn part(&self, name: Name) -> Option<f64> {
+        self.parts.binary_search_by_key(&name, |part| part.0).ok().map(|at| self.parts[at].1)
+    }
+    fn take(&mut self, name: Name) -> Option<f64> {
+        self.parts.binary_search_by_key(&name, |part| part.0).ok().map(|at| self.parts.remove(at).1)
+    }
     fn add(&mut self, name: Name, by: f64) {
-        let now = self.parts.entry(name).or_insert(0.);
-        *now += by;
-        if is_none(*now) {
-            self.parts.remove(&name);
+        match self.parts.binary_search_by_key(&name, |part| part.0) {
+            Ok(at) => {
+                self.parts[at].1 += by;
+                if is_none(self.parts[at].1) {
+                    self.parts.remove(at);
+                }
+            }
+            Err(at) if !is_none(by) => self.parts.insert(at, (name, by)),
+            Err(_) => {}
         }
     }
     fn add_row(&mut self, other: &Self, by: f64) {
         self.sum += other.sum * by;
-        for (&name, &part) in &other.parts {
-            self.add(name, part * by);
+        if other.parts.len() * 8 < self.parts.len() {
+            other.parts.iter().for_each(|&(name, part)| self.add(name, part * by));
+            return;
         }
+        let mut all = Vec::with_capacity(self.parts.len() + other.parts.len());
+        let (mut own, mut new) = (self.parts.iter().copied().peekable(), other.parts.iter().map(|&(name, part)| (name, part * by)).peekable());
+        loop {
+            let next = match (own.peek(), new.peek()) {
+                (Some(a), Some(b)) if a.0 == b.0 => {
+                    let both = (a.0, a.1 + b.1);
+                    (own.next(), new.next());
+                    both
+                }
+                (Some(a), Some(b)) if b.0 < a.0 => {
+                    let one = *b;
+                    new.next();
+                    one
+                }
+                (Some(a), _) => {
+                    let one = *a;
+                    own.next();
+                    one
+                }
+                (None, Some(b)) => {
+                    let one = *b;
+                    new.next();
+                    one
+                }
+                (None, None) => break,
+            };
+            if !is_none(next.1) {
+                all.push(next);
+            }
+        }
+        self.parts = all;
     }
     /// From "0 = this" to "`name` = the rest", in which it is no more.
     fn solve_for(&mut self, name: Name) {
-        let Some(part) = self.parts.remove(&name) else { return };
+        let Some(part) = self.take(name) else { return };
         let by = -1. / part;
         self.sum *= by;
-        for part in self.parts.values_mut() {
-            *part *= by;
-        }
+        self.parts.iter_mut().for_each(|part| part.1 *= by);
     }
     fn put_in(&mut self, name: Name, what: &Self) {
-        if let Some(part) = self.parts.remove(&name) {
+        if let Some(part) = self.take(name) {
             self.add_row(what, part);
         }
     }
@@ -74,7 +116,7 @@ impl Row {
 /// How many asked for, each with its factor, and a sum with them.
 pub type Sum<'a> = &'a [(u32, f64)];
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Solver {
     rows: BTreeMap<Name, Row>,
     /// How much is missing of what is wanted, for each that matters another
@@ -132,35 +174,24 @@ impl Solver {
         }
         if row.sum < 0. {
             row.sum = -row.sum;
-            for part in row.parts.values_mut() {
-                *part = -*part;
-            }
+            row.parts.iter_mut().for_each(|part| part.1 = -part.1);
         }
         // Whose row it can be: one that may be anything, or a new one of its own
         // that is not below 0 then.
-        let whose = row.parts.keys().copied().find(|name| matches!(name, Name::Asked(_)));
-        let whose = whose.or_else(|| ways.iter().chain(&errors).map(|way| way.0).find(|name| name.may_move() && row.parts.get(name).is_some_and(|&part| part < 0.)));
+        let whose = row.parts.iter().map(|part| part.0).find(|name| matches!(name, Name::Asked(_)));
+        let whose = whose.or_else(|| ways.iter().chain(&errors).map(|way| way.0).find(|name| name.may_move() && row.part(*name).is_some_and(|part| part < 0.)));
         let fits = match whose {
             Some(name) => {
                 self.put(name, row);
                 true
             }
-            None if row.parts.keys().all(|name| matches!(name, Name::Nothing(_))) => {
+            None if row.parts.iter().all(|(name, _)| matches!(name, Name::Nothing(_))) => {
                 // Nothing new is said, or something that can not be.
                 return is_none(row.sum);
             }
-            None => {
-                let before = self.clone();
-                let fits = self.add_by_force(row);
-                if !fits {
-                    *self = before;
-                }
-                fits
-            }
+            None => self.add_by_force(row),
         };
-        if fits {
-            self.least();
-        }
+        self.least();
         fits
     }
     fn put(&mut self, name: Name, mut row: Row) {
@@ -170,7 +201,9 @@ impl Solver {
         }
         self.rows.insert(name, row);
     }
-    /// With one more that says how much is missing, which has to become 0.
+    /// With one more that says how much is missing, which has to become 0. If it
+    /// can't, only its own row has anything of what was to be added: the others are
+    /// solved for other names then, but say what they did.
     fn add_by_force(&mut self, row: Row) -> bool {
         let more = Name::Slack(self.next());
         let mut missing = [row.clone()];
@@ -181,15 +214,17 @@ impl Solver {
             }
         }
         let fits = is_none(missing[0].sum);
-        if let Some(row) = self.rows.remove(&more)
-            && let Some(name) = row.parts.keys().copied().find(|name| name.may_move())
+        if !fits {
+            self.rows.remove(&more);
+        } else if let Some(row) = self.rows.remove(&more)
+            && let Some(name) = row.parts.iter().map(|part| part.0).find(|name| name.may_move())
         {
             let mut row = row;
             row.add(more, -1.);
             self.put(name, row);
         }
         for row in self.rows.values_mut().chain(self.missing.values_mut()) {
-            row.parts.remove(&more);
+            row.take(more);
         }
         fits
     }
@@ -212,7 +247,9 @@ impl Solver {
     fn turn(&mut self, name: Name, missing: &mut [Row]) -> bool {
         let mut first: Option<(f64, Name)> = None;
         for (&own, row) in &self.rows {
-            if let Some(&part) = row.parts.get(&name).filter(|&&part| part < 0. && own.may_move()) {
+            if own.may_move()
+                && let Some(part) = row.part(name).filter(|&part| part < 0.)
+            {
                 let far = -row.sum / part;
                 if first.is_none_or(|known| far < known.0) {
                     first = Some((far, own));
@@ -232,14 +269,63 @@ impl Solver {
         self.rows.get(&Name::Asked(asked)).map_or(0., |row| row.sum)
     }
 }
+
+/// One thing that is said: what `Solver::add` takes.
+#[derive(Clone, Debug)]
+pub struct Said {
+    pub parts: Vec<(u32, f64)>,
+    pub plus: f64,
+    pub is: Is,
+    pub matters: u16,
+}
+/// The numbers from 0 to `count` for which all of this is so, as far as it can be.
+///
+/// Those that have nothing to do with each other are solved apart: what goes across
+/// has nothing to do with what goes up. What matters most is said first; then
+/// little of what was found has to be found again.
+pub fn solve(count: usize, all: &[Said]) -> Vec<f64> {
+    let mut group: Vec<usize> = (0..count).collect();
+    fn first(group: &mut [usize], mut n: usize) -> usize {
+        while group[n] != n {
+            group[n] = group[group[n]];
+            n = group[n];
+        }
+        n
+    }
+    for one in all {
+        for pair in one.parts.windows(2) {
+            let (a, b) = (first(&mut group, pair[0].0 as usize), first(&mut group, pair[1].0 as usize));
+            group[a.max(b)] = a.min(b);
+        }
+    }
+    let mut parts: BTreeMap<usize, Vec<&Said>> = BTreeMap::new();
+    for one in all.iter().filter(|one| !one.parts.is_empty()) {
+        parts.entry(first(&mut group, one.parts[0].0 as usize)).or_default().push(one);
+    }
+    let mut values = alloc::vec![0.; count];
+    for (of, mut said) in parts {
+        said.sort_by_key(|one| (core::cmp::Reverse(one.matters), one.is != Is::Equal));
+        let mut solver = Solver::new();
+        for one in said {
+            solver.add(&one.parts, one.plus, one.is, one.matters);
+        }
+        for (n, value) in values.iter_mut().enumerate() {
+            if first(&mut group, n) == of {
+                *value = solver.value(n as u32);
+            }
+        }
+    }
+    values
+}
+
 /// The first that makes less missing if it grows: less of what matters most,
 /// where that is the same for it, of the next. Always the first by its name, so
 /// that it does not go around in circles.
 fn enters(missing: &[Row]) -> Option<Name> {
     let mut found: Option<Name> = None;
     for (n, row) in missing.iter().enumerate() {
-        for (&name, &part) in &row.parts {
-            if part < -1e-8 && name.may_move() && found.is_none_or(|known| name < known) && !missing[..n].iter().any(|before| before.parts.contains_key(&name)) {
+        for &(name, part) in &row.parts {
+            if part < -1e-8 && name.may_move() && found.is_none_or(|known| name < known) && !missing[..n].iter().any(|before| before.part(name).is_some()) {
                 found = Some(name);
             }
         }
@@ -322,6 +408,47 @@ mod tests {
         assert!(s.add(&[(window, 1.)], -100., Is::Equal, 751));
         near(s.value(window), 100.);
         near(s.value(label) + s.value(field), 70.);
+    }
+
+    /// A form of many rows: each a label and a field that takes what is left, all
+    /// labels as wide as the widest.
+    #[test]
+    fn a_large_window() {
+        const ROWS: u32 = 60;
+        let mut all = Vec::new();
+        let mut say = |parts: &[(u32, f64)], plus: f64, is, matters| all.push(Said { parts: parts.to_vec(), plus, is, matters });
+        // Of all: how wide, how high. Then for each row two of left, top, width, height.
+        let of = |row: u32, side: u32, what: u32| 2 + (row * 2 + side) * 4 + what;
+        for row in 0..ROWS {
+            for side in 0..2 {
+                let (own, long) = (|what| of(row, side, what), f64::from(20 + row * 3 % 50));
+                for what in [2, 3] {
+                    say(&[(own(what), 1.)], 0., Is::More, MUST);
+                }
+                say(&[(own(2), 1.)], -long, Is::More, 750);
+                say(&[(own(2), 1.)], -long, Is::Less, 250);
+                say(&[(own(3), 1.)], -20., Is::Equal, 750);
+                match row {
+                    0 => say(&[(own(1), 1.)], -8., Is::Equal, MUST),
+                    _ => say(&[(own(1), 1.), (of(row - 1, side, 1), -1.), (of(row - 1, side, 3), -1.)], -8., Is::Equal, MUST),
+                }
+            }
+            say(&[(of(row, 0, 0), 1.)], -8., Is::Equal, MUST);
+            say(&[(of(row, 1, 0), 1.), (of(row, 0, 0), -1.), (of(row, 0, 2), -1.)], -8., Is::Equal, MUST);
+            say(&[(0, 1.), (of(row, 1, 0), -1.), (of(row, 1, 2), -1.)], -8., Is::Equal, MUST);
+            say(&[(of(row, 0, 2), 1.), (of(0, 0, 2), -1.)], 0., Is::Equal, MUST);
+        }
+        say(&[(1, 1.), (of(ROWS - 1, 0, 1), -1.), (of(ROWS - 1, 0, 3), -1.)], -8., Is::Equal, MUST);
+        say(&[(0, 1.)], -400., Is::Equal, 500);
+        say(&[(1, 1.)], 0., Is::Equal, 50);
+        let values = solve(of(ROWS, 0, 0) as usize, &all);
+        near(values[0], 400.);
+        near(values[1], f64::from(ROWS) * 28. + 8.);
+        for row in 0..ROWS {
+            near(values[of(row, 0, 2) as usize], 69.);
+            near(values[of(row, 1, 2) as usize], 400. - 69. - 24.);
+            near(values[of(row, 1, 1) as usize], 8. + f64::from(row) * 28.);
+        }
     }
 
     /// Whatever is asked, all that was taken holds.

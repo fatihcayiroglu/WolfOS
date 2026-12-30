@@ -250,13 +250,43 @@ impl Fonts {
         self.masks.insert(mark, mask.clone());
         mask
     }
+    /// The table of the first font by its name, as a file of its own would have it
+    /// for letters that look so.
+    pub fn table_as(&mut self, look: Look, name: [u8; 4]) -> Option<Vec<u8>> {
+        let mut table = self.table(Glyph::FIRST_FONT, name)?;
+        dress(&mut table, name, look);
+        Some(table)
+    }
     /// The table of a font by its name, as the file has it.
-    pub fn table(&mut self, font: u16, name: [u8; 4]) -> Option<Vec<u8>> {
+    fn table(&mut self, font: u16, name: [u8; 4]) -> Option<Vec<u8>> {
         let at = self.place(font)?;
         let count = usize::from(Data(&self.bytes(at, 12)?).u16(4)?).min(32);
         let list = self.bytes(at + 12, 16 * count)?;
         let record = list.chunks_exact(16).find(|record| record[..4] == name)?;
         self.bytes(Data(record).u32(8)? as usize, Data(record).u32(12)? as usize)
+    }
+}
+
+/// Say in a font's table that it is bold, slanted or of one width, or none of it.
+fn dress(table: &mut [u8], name: [u8; 4], look: Look) {
+    let mut put = |at: usize, bytes: &[u8]| {
+        if let Some(to) = table.get_mut(at..at + bytes.len()) {
+            to.copy_from_slice(bytes);
+        }
+    };
+    let (bold, slanted) = (u16::from(look.bold), u16::from(look.slanted));
+    match &name {
+        b"OS/2" => {
+            put(4, &(400 + 300 * bold).to_be_bytes());
+            put(62, &(slanted | bold << 5 | u16::from(bold | slanted == 0) << 6).to_be_bytes());
+        }
+        b"head" => put(44, &(bold | slanted << 1).to_be_bytes()),
+        b"post" => {
+            // In 65536th parts of a degree.
+            put(4, &(-12i32 * 65536 * i32::from(slanted)).to_be_bytes());
+            put(12, &u32::from(look.fixed).to_be_bytes());
+        }
+        _ => {}
     }
 }
 
@@ -348,7 +378,23 @@ pub(crate) mod tests {
         assert!(fonts.shape(a, look).is_empty());
         assert!(fonts.mask(a, look, 1).area.is_empty());
         assert!(fonts.advance(a, look) > 0.);
-        assert!(fonts.table(0, *b"head").is_none());
+        assert!(fonts.table_as(look, *b"head").is_none());
+    }
+
+    #[test]
+    fn tables_say_how_letters_look() {
+        let (mut os2, mut head, mut post) = ([9u8; 96], [9u8; 54], [9u8; 32]);
+        let look = Look { em: 1., bold: true, slanted: true, fixed: true };
+        for (table, name) in [(&mut os2[..], *b"OS/2"), (&mut head, *b"head"), (&mut post, *b"post")] {
+            dress(table, name, look);
+        }
+        assert_eq!((&os2[3..7], &os2[61..65], &head[43..47]), (&[9, 2, 188, 9][..], &[9, 0, 33, 9][..], &[9, 0, 3, 9][..]));
+        assert_eq!((&post[4..8], &post[12..16]), (&[0xff, 0xf4, 0, 0][..], &[0, 0, 0, 1][..]));
+        dress(&mut os2, *b"OS/2", Look::default());
+        assert_eq!((&os2[4..6], &os2[62..64]), (&[1, 144][..], &[0, 64][..]));
+        // One that is too short stays.
+        dress(&mut os2[..5], *b"OS/2", look);
+        assert_eq!(os2[4], 1);
     }
 
     #[test]

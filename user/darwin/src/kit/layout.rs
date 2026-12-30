@@ -2,11 +2,15 @@
 //! there (`wolfos_cocoa::solve`).
 
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::{cell::Cell, ptr::null_mut};
+use core::{
+    cell::Cell,
+    ptr::null_mut,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 use wolfos_cocoa::{
     shape::{Rect, Size},
-    solve::{Is, MUST, Solver},
+    solve::{Is, MUST, Said, solve},
 };
 
 use super::{
@@ -164,10 +168,17 @@ pub fn drop_about(object: Id, gone: Id) {
 fn within(object: Id, other: Id) -> bool {
     view::is_in(object, core::ptr::null(), other)
 }
+/// How often something changed in views that are in no window.
+static UNSEEN: AtomicUsize = AtomicUsize::new(0);
+pub fn unseen() -> usize {
+    UNSEEN.load(Relaxed)
+}
 /// The window this is in is to be laid out before it is drawn.
 pub fn wanted(object: Id) {
     let window = view(object).window.get();
-    if !window.is_null() {
+    if window.is_null() {
+        UNSEEN.fetch_add(1, Relaxed);
+    } else {
         window::it(window).unlaid.set(true);
     }
 }
@@ -326,7 +337,8 @@ fn read_picture(form: &str, options: usize, sizes: Id, views: Id) -> Option<Vec<
 /// corner of all.
 #[derive(Default)]
 struct Plan {
-    solver: Solver,
+    said: Vec<Said>,
+    values: Vec<f64>,
     numbers: BTreeMap<usize, u32>,
     all: Vec<Id>,
 }
@@ -352,8 +364,7 @@ impl Plan {
         self.all.iter().any(|&one| !view(one).by_frame.get() || !view(one).rules.borrow().is_empty())
     }
     fn say(&mut self, parts: &[(u32, f64)], plus: f64, is: Is, matters: u16) {
-        // What can't be with the others is left out.
-        self.solver.add(parts, plus, is, matters);
+        self.said.push(Said { parts: parts.to_vec(), plus, is, matters });
     }
     /// What an `NSLayoutAttribute` of a view is, by its numbers.
     fn part(&self, object: Id, of: isize) -> Option<(Parts, f64)> {
@@ -376,10 +387,8 @@ impl Plan {
     fn rule(&mut self, one: Id) {
         let it = rule(one);
         let Some((mut parts, mut plus)) = self.part(it.a.get(), it.of_a.get()) else { return };
-        let mut times = it.times.get();
-        if it.of_b.get() == 0 || it.b.get().is_null() {
-            times = 0.;
-        } else {
+        if it.of_b.get() != 0 && !it.b.get().is_null() {
+            let times = it.times.get();
             let Some((other, more)) = self.part(it.b.get(), it.of_b.get()) else { return };
             for (n, much) in other {
                 match parts.iter_mut().find(|part| part.0 == n) {
@@ -389,7 +398,6 @@ impl Plan {
             }
             plus -= more * times;
         }
-        let _ = times;
         plus -= it.plus.get();
         let is = match it.is.get() {
             -1 => Is::Less,
@@ -410,7 +418,7 @@ impl Plan {
                 self.say(&[(own, 1.)], 0., Is::Equal, MUST);
                 self.say(&[(own + 1, 1.)], 0., Is::Equal, MUST);
             } else {
-                self.by_frame(one, own, it);
+                self.by_frame(own, it);
             }
             if !it.by_frame.get() {
                 self.own_size(one, own, it);
@@ -422,7 +430,7 @@ impl Plan {
             }
         }
     }
-    fn by_frame(&mut self, one: Id, own: u32, it: &View) {
+    fn by_frame(&mut self, own: u32, it: &View) {
         let parent = it.parent.get();
         let Some(&up) = self.numbers.get(&(parent as usize)) else { return };
         if let Some([left, top, right, bottom]) = it.inside.get() {
@@ -460,7 +468,6 @@ impl Plan {
                 }
             }
         }
-        let _ = one;
     }
     fn own_size(&mut self, one: Id, own: u32, it: &View) {
         let size = view::own_size(one);
@@ -472,13 +479,14 @@ impl Plan {
             }
         }
     }
-    /// The outermost is this large, as far as that can be.
+    /// The outermost is this large, as far as that can be; that is all.
     fn sized(&mut self, size: Size, matters: u16) {
         self.say(&[(2, 1.)], -size.width, Is::Equal, matters);
         self.say(&[(3, 1.)], -size.height, Is::Equal, matters);
+        self.values = solve(self.all.len() * 4, &self.said);
     }
     fn place(&self, n: usize) -> [f64; 4] {
-        [0, 1, 2, 3].map(|of| self.solver.value(n as u32 * 4 + of))
+        [0, 1, 2, 3].map(|of| self.values[n * 4 + of])
     }
     /// Put all views where they are to be.
     fn apply(&self) {
@@ -535,17 +543,19 @@ pub fn window(root: Id, size: Size) -> Size {
 }
 /// The same for views that are in no window.
 pub fn alone(root: Id) {
-    let mut plan = Plan::new(root);
-    if plan.is_wanted() {
-        plan.all_rules();
-        plan.sized(view::size(root), NEARLY);
-        plan.apply();
-    }
+    objc::pooled(|| {
+        let mut plan = Plan::new(root);
+        if plan.is_wanted() {
+            plan.all_rules();
+            plan.sized(view::size(root), NEARLY);
+            plan.apply();
+        }
+    });
 }
 /// The smallest a view can be, by what is in it.
 pub fn least(root: Id) -> Size {
     let mut plan = Plan::new(root);
-    plan.all_rules();
+    objc::pooled(|| plan.all_rules());
     if view(root).by_frame.get() {
         plan.own_size(root, 0, view(root));
     }

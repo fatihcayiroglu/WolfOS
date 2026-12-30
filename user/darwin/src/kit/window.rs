@@ -919,7 +919,8 @@ extern "C" fn graphics(object: Id, _: Sel) -> Id {
 pub fn lay_out(object: Id) {
     let own = it(object);
     if own.unlaid.replace(false) && !own.content.get().is_null() {
-        let wanted = layout::window(own.content.get(), own.size.get());
+        // Much is asked and said for it that nobody needs any more then.
+        let wanted = objc::pooled(|| layout::window(own.content.get(), own.size.get()));
         if wanted != own.size.get() {
             resize(object, wanted);
             own.unlaid.set(false);
@@ -974,15 +975,17 @@ pub fn display(object: Id) {
     if let Some(paint) = draw::context(context) {
         paint.save();
         paint.clip_to(&colour::rect(changed), false);
-        draw::within(context, false, || {
-            let behind = its_colour(object, core::ptr::null());
-            colour::fill_with(changed, behind);
+        objc::pooled(|| {
+            draw::within(context, false, || {
+                let behind = its_colour(object, core::ptr::null());
+                colour::fill_with(changed, behind);
+            });
+            let content = own.content.get();
+            if !content.is_null() {
+                view::draw(content, context, changed);
+            }
+            draw::within(context, false, || menu::draw(object, own.size.get(), own.strip.get()));
         });
-        let content = own.content.get();
-        if !content.is_null() {
-            view::draw(content, context, changed);
-        }
-        draw::within(context, false, || menu::draw(object, own.size.get(), own.strip.get()));
         paint.restore();
     }
     let area = Area::new(changed.at.x as i32, height as i32 - changed.top() as i32, changed.right() as i32, height as i32 - changed.at.y as i32);

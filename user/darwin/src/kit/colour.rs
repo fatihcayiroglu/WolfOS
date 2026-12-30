@@ -190,7 +190,11 @@ extern "C" fn from_cg(_: Id, _: Sel, other: Id) -> Id {
     if other.is_null() { other } else { make(draw::colour_of(other)) }
 }
 extern "C" fn pattern(_: Id, _: Sel, image: Id) -> Id {
-    let new = make(Colour::new(1., 1., 1., 1.));
+    // Where only one colour can be, it is that of the whole picture.
+    let all = if image.is_null() { None } else { pixels(image) };
+    let sum = all.map_or([0; 4], |all| all.pixels.iter().fold([0u64; 4], |sum, &one| [0, 1, 2, 3].map(|n| sum[n] + u64::from(one >> (24 - 8 * n) & 255))));
+    let part = |n: usize| if sum[0] == 0 { 1. } else { sum[n] as f64 / sum[0] as f64 };
+    let new = make(Colour::new(part(1), part(2), part(3), 1.));
     kept::<Ink>(new).picture.set(image);
     new
 }
@@ -532,7 +536,24 @@ extern "C" fn image_name(object: Id, _: Sel) -> Id {
     picture(object).name.get()
 }
 /// Out of the program's own folder.
+/// The dots that lines under words are made of.
+fn dot(name: &str) -> Option<Id> {
+    let colour = match name {
+        "NSSpellingDot" => 0xffe0_3a30,
+        "NSGrammarDot" => 0xff2e_a04a,
+        "NSCorrectionDot" => 0xff2f_6fe4,
+        _ => return None,
+    };
+    let mut canvas = Canvas::new(4, 3)?;
+    for row in canvas.pixels.chunks_exact_mut(4) {
+        row[..3].fill(colour);
+    }
+    Some(part(objc::autorelease(objc::create(objc::class("NSImage"), 0)), Rc::new(canvas)))
+}
 extern "C" fn image_named(_: Id, _: Sel, name: Id) -> Id {
+    if let Some(known) = dot(&text::shown(name)) {
+        return known;
+    }
     let bundle = send!(objc::class("NSBundle").cast(), "mainBundle");
     for kind in ["png", "bmp", ""] {
         let path = send!(bundle, "pathForResource:ofType:", name, if kind.is_empty() { null_mut::<u8>() } else { text::make(kind) });

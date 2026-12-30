@@ -75,6 +75,8 @@ struct Tab {
     of: Known,
     first: Known,
     tip: Held,
+    /// How small what is in it can be, and of when that is, while it is not shown.
+    least: Cell<Option<(Id, usize, Size)>>,
 }
 keeps!(Tab);
 #[derive(Default)]
@@ -476,8 +478,13 @@ extern "C" fn tab_least(object: Id, _: Sel) -> Size {
     let now = tab_chosen(object, core::ptr::null());
     for one in tab_items(object) {
         let own = tab(one).inner.get();
-        if one != now && !own.is_null() {
-            let least = layout::least(own);
+        if one == now {
+            // It may be another once it is not shown any more.
+            tab(one).least.set(None);
+        } else if !own.is_null() {
+            let known = tab(one).least.get().filter(|known| (known.0, known.1) == (own, layout::unseen()));
+            let least = known.map_or_else(|| layout::least(own), |known| known.2);
+            tab(one).least.set(Some((own, layout::unseen(), least)));
             size = Size { width: size.width.max(least.width + left + right), height: size.height.max(least.height + top + bottom) };
         }
     }
