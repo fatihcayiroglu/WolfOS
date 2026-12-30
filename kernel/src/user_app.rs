@@ -61,7 +61,7 @@ use crate::{
 /// The programs that may have pages of their heap executable, never writable
 /// at the same time, and say where they are to be: they load Windows' and
 /// Linux' programs (ADR-0515, ADR-0541).
-const LOADERS: [&str; 2] = ["win", "linux"];
+const LOADERS: [&str; 3] = ["win", "linux", "mac"];
 
 /// Whether this is such a program as it came with the kernel; a file is not
 /// for being called the same.
@@ -70,7 +70,7 @@ fn is_loader(name: &str, file: &[u8]) -> bool {
 }
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 37] = [
+pub static PROGRAMS: [(&str, &str); 38] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -108,10 +108,11 @@ pub static PROGRAMS: [(&str, &str); 37] = [
     ("media", "plays sounds: media FILE|FOLDER, with WAV, FLAC or MP3 (Rust)"),
     ("win", "runs a Windows program: win PROGRAM.exe [WORDS] (Rust)"),
     ("linux", "runs a Linux program: linux PROGRAM [WORDS] (Rust)"),
+    ("mac", "runs a program for macOS: mac PROGRAM [WORDS] (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 37] = [
+static IMAGES: [&[u8]; 38] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -149,6 +150,7 @@ static IMAGES: [&[u8]; 37] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-mac.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at

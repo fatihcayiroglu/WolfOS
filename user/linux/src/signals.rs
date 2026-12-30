@@ -32,7 +32,7 @@ impl Linux {
     fn killed(&mut self, signal: u32) -> ! {
         // Else that is for its parent to say.
         if !self.has_parent() {
-            println!("linux: {}", signal::text(signal));
+            println!("{}: {}", crate::kind::name(), signal::text(signal));
         }
         self.end(End::Signal(signal))
     }

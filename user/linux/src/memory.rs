@@ -80,7 +80,7 @@ impl Linux {
     pub fn touch(&mut self, at: u64, length: u64, want: u8) -> Result<(), u64> {
         self.space.touch(at, length, want).map_err(|(_, why)| match why {
             Fault::Full => {
-                println!("linux: there is no memory left");
+                println!("{}: there is no memory left", crate::kind::name());
                 ENOMEM
             }
             _ => EFAULT,

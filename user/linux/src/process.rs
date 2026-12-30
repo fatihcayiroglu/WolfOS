@@ -163,7 +163,7 @@ impl Linux {
         self.table.lend(board, to);
         let words = [alloc::format!("{}", family::region()), alloc::format!("{to}")];
         let started = loop {
-            match Child::start("linux", &["--copy", &words[0], &words[1]]) {
+            match Child::start(crate::kind::name(), &["--copy", &words[0], &words[1]]) {
                 // One that has ended here may not have for WolfOS.
                 Err(EAGAIN) if self.started.iter().any(|&pid| !board.members().any(|m| u64::from(m.pid) == pid && m.stage != Stage::Ended)) => {
                     wolfos::sleep(1);

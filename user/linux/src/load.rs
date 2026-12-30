@@ -4,9 +4,11 @@ use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
 
 use crate::{
     files::{self, Body, How, What},
+    kind,
     linux::Linux,
     thread::Thread,
 };
+use wolfos_macho::image as macho;
 use wolfos_linuxabi::{
     PAGE,
     elf::{self, Image, Wrong},
@@ -27,6 +29,8 @@ pub enum Refused {
     Wrong(Wrong),
     /// This interpreter is not there.
     Interpreter(String),
+    /// It is for macOS, and this is `linux`.
+    Mac,
 }
 impl From<u64> for Refused {
     fn from(errno: u64) -> Self {
@@ -37,7 +41,7 @@ impl Refused {
     pub fn errno(&self) -> u64 {
         match self {
             Self::Errno(errno) => *errno,
-            Self::Wrong(_) => ENOEXEC,
+            Self::Wrong(_) | Self::Mac => ENOEXEC,
             Self::Interpreter(_) => ENOENT,
         }
     }
@@ -48,6 +52,7 @@ impl Refused {
             Self::Errno(ENOMEM) => "there is not enough memory".into(),
             Self::Errno(errno) => format!("it could not be started (error {errno})"),
             Self::Wrong(wrong) => wrong.text().into(),
+            Self::Mac => "that is a program for macOS, which `mac` runs".into(),
             Self::Interpreter(name) => format!("it needs {name}, which is not there"),
         }
     }
@@ -92,6 +97,14 @@ impl Linux {
             full = path::full(&self.here, &interpreter);
             (body, head) = read(&full).map_err(|_| Refused::Interpreter(interpreter))?;
         }
+        if macho::is_one(&head) {
+            // For macOS: what starts those is started, and told its path.
+            if kind::starter().is_empty() {
+                return Err(Refused::Mac);
+            }
+            body = Rc::new(Body::Within(kind::starter()));
+            head = kind::starter()[..elf::HEAD.min(kind::starter().len())].to_vec();
+        }
         let image = elf::parse(&head, body.size()).map_err(Refused::Wrong)?;
         let other = match image.interpreter {
             None => None,
@@ -115,7 +128,7 @@ impl Linux {
         if let Err(why) = &done
             && had
         {
-            println!("linux: {}: {}", full, why.text());
+            println!("{}: {}: {}", crate::kind::name(), full, why.text());
             self.end(crate::process::End::Signal(wolfos_linuxabi::signal::KILL));
         }
         done

@@ -2,12 +2,14 @@
 //! program for x86-64 processors.
 //!
 //!     linux [--missing] PROGRAM [WORDS]
+//!     mac [--missing] PROGRAM [WORDS]
 //!
 //! The program runs in this process, in Ring 3, with what this one may do and
 //! nothing more. The processor doesn't know Linux' `syscall` here and faults;
 //! the kernel hands that to this program (`trap`), which answers as Linux
 //! would, in Rust on WolfOS's own system calls (`calls`). `--missing` says at
-//! the end what was asked for and is not there.
+//! the end what was asked for and is not there. `mac` is the same program with
+//! what starts programs for macOS in it (`kind`).
 #![no_std]
 
 #[macro_use]
@@ -23,6 +25,7 @@ mod family;
 mod files;
 mod folder;
 mod global;
+mod kind;
 mod linux;
 mod load;
 mod memory;
@@ -59,7 +62,7 @@ fn main(args: Args) -> i32 {
         words.remove(0);
     }
     let Some(given) = words.first().cloned() else {
-        println!("usage: linux [--missing] PROGRAM [WORDS]   (programs are in data/linux, which is /)");
+        println!("usage: {} [--missing] PROGRAM [WORDS]   (programs are in {}, which is /)", kind::name(), kind::own().trim_end_matches('/'));
         return 2;
     };
     let mut linux = Linux::new(missing);
@@ -70,13 +73,13 @@ fn main(args: Args) -> i32 {
         ["/", "/bin/", "/usr/bin/"].iter().map(|folder| alloc::format!("{folder}{}", given.trim_start_matches('/'))).find(|path| files::is_file(path))
     };
     let Some(path) = found else {
-        println!("linux: {}: there is no such program", given);
+        println!("{}: {}: there is no such program", crate::kind::name(), given);
         return 1;
     };
     let surroundings = SURROUNDINGS.iter().map(|s| s.as_bytes().to_vec()).collect();
     let words = words.into_iter().map(String::into_bytes).collect();
     if let Err(why) = linux.load(&path, words, surroundings) {
-        println!("linux: {}: {}", given, why.text());
+        println!("{}: {}: {}", crate::kind::name(), given, why.text());
         return 126;
     }
     *LINUX.get() = Some(linux);

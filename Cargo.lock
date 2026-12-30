@@ -878,6 +878,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolfos-darwin"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "wolfos-macho",
+ "wolfos-winpe",
+]
+
+[[package]]
 name = "wolfos-get"
 version = "0.1.0"
 dependencies = [
@@ -915,10 +924,15 @@ version = "0.1.0"
 dependencies = [
  "wolfos",
  "wolfos-linuxabi",
+ "wolfos-macho",
 ]
 
 [[package]]
 name = "wolfos-linuxabi"
+version = "0.1.0"
+
+[[package]]
+name = "wolfos-macho"
 version = "0.1.0"
 
 [[package]]

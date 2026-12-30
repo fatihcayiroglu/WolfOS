@@ -172,7 +172,7 @@ impl Linux {
         let (signal, code) = match self.space.touch(trap.address, 1, want) {
             Ok(()) if !again => return,
             Err((_, Fault::Full)) => {
-                println!("linux: there is no memory left");
+                println!("{}: there is no memory left", crate::kind::name());
                 self.end(End::Signal(signal::KILL))
             }
             Err((_, Fault::File)) => (signal::BUS, 2),
@@ -313,7 +313,7 @@ impl Linux {
             println!();
         }
         if let Err(errno) = files::save_all() {
-            println!("linux: a file was not saved (error {})", errno);
+            println!("{}: a file was not saved (error {})", crate::kind::name(), errno);
         }
         wolfos::exit(self.leave(&end))
     }
