@@ -41,33 +41,58 @@ impl fmt::Write for Serial {
     }
 }
 
-/// A word of a function's configuration space, through ports 0xCF8/0xCFC.
-fn config(bus: u32, device: u32, function: u32, offset: u32) -> u32 {
-    let address = 1 << 31 | bus << 16 | device << 11 | function << 8 | offset;
-    let value;
-    // SAFETY: PCI configuration mechanism 1, only read, on the only CPU
-    // that runs.
-    unsafe {
-        asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") address, options(nomem, nostack, preserves_flags));
-        asm!("in eax, dx", in("dx") 0xcfcu16, out("eax") value, options(nomem, nostack, preserves_flags));
-    }
-    value
+/// About a microsecond, on any machine: a port nothing listens at.
+pub fn pause() {
+    // SAFETY: reading it has no effect.
+    unsafe { asm!("in al, 0x80", out("al") _, options(nomem, nostack, preserves_flags)) };
 }
 
-/// Whether any PCI function has this class, given as class, subclass and
-/// programming interface.
-pub fn any_function(is: impl Fn(u8, u8, u8) -> bool) -> bool {
-    (0..256).any(|bus| {
-        (0..32).any(|device| {
-            if config(bus, device, 0, 0) as u16 == 0xffff {
-                return false;
-            }
-            let functions = if config(bus, device, 0, 12) >> 16 & 0x80 != 0 { 8 } else { 1 };
-            (0..functions).any(|function| {
-                let [_, interface, subclass, class] = config(bus, device, function, 8).to_le_bytes();
-                config(bus, device, function, 0) as u16 != 0xffff && is(class, subclass, interface)
-            })
-        })
+/// A PCI function.
+#[derive(Clone, Copy)]
+pub struct Function(u32);
+
+impl Function {
+    fn select(self, offset: u32) {
+        // SAFETY: PCI configuration mechanism 1, on the only CPU that runs.
+        unsafe { asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") 1 << 31 | self.0 | offset, options(nomem, nostack, preserves_flags)) };
+    }
+
+    /// A word of its configuration space.
+    pub fn read(self, offset: u32) -> u32 {
+        self.select(offset);
+        let value;
+        // SAFETY: as for `select`; only read.
+        unsafe { asm!("in eax, dx", in("dx") 0xcfcu16, out("eax") value, options(nomem, nostack, preserves_flags)) };
+        value
+    }
+
+    /// Set what it may do: answer at its addresses, and reach memory itself.
+    pub fn allow(self, memory: bool, reach: bool) {
+        // The status in the upper half is cleared by ones only.
+        let now = self.read(4) & 0xffff & !6;
+        self.select(4);
+        // SAFETY: as for `select`; the command register of a disk's
+        // controller that nobody else uses now.
+        unsafe { asm!("out dx, eax", in("dx") 0xcfcu16, in("eax") now | u32::from(memory) << 1 | u32::from(reach) << 2, options(nomem, nostack, preserves_flags)) };
+    }
+
+    /// Class, subclass and programming interface.
+    pub fn class(self) -> [u8; 3] {
+        let [_, interface, subclass, class] = self.read(8).to_le_bytes();
+        [class, subclass, interface]
+    }
+}
+
+/// Every PCI function there is.
+pub fn functions() -> impl Iterator<Item = Function> {
+    (0..256u32 * 32).flat_map(|device| {
+        let first = Function(device << 11);
+        let many = match first.read(0) as u16 {
+            0xffff => 0,
+            _ if first.read(12) >> 16 & 0x80 != 0 => 8,
+            _ => 1,
+        };
+        (0..many).map(move |function| Function(device << 11 | function << 8)).filter(|function| function.read(0) as u16 != 0xffff)
     })
 }
 

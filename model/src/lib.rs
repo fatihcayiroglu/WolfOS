@@ -63,6 +63,8 @@ pub mod framebuffer_text;
 pub mod sha256;
 pub mod handoff;
 pub mod gpt;
+/// WolfStart's way to write a sector of an NVMe or a SATA disk (ADR-0540).
+pub mod start_disk;
 pub mod system_disk;
 
 // Display selection: policy, EDID parsing, verified mode catalogs,

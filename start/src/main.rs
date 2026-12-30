@@ -10,6 +10,7 @@
 
 #[path = "../../kernel/src/ata_pio.rs"]
 mod ata_pio;
+mod controllers;
 mod disk;
 mod give;
 mod port;
@@ -95,7 +96,8 @@ fn start() -> Result<core::convert::Infallible, Stop> {
     // file, where a running WolfOS reads it, and no copy in the code.
     let sector = unsafe { (&raw const KEYS.0).read_volatile() };
     let keys = Keys::parse(&sector).ok_or("ITS KEYS ARE DAMAGED")?;
-    let records = REQUESTS.module("SLOTS.BIN").ok_or("BOOT/SLOTS.BIN IS MISSING")?.data();
+    let file = REQUESTS.module("SLOTS.BIN").ok_or("BOOT/SLOTS.BIN IS MISSING")?;
+    let records = file.data();
     let loaded = |kernel, fonts| Some(Loaded { kernel: REQUESTS.module(kernel)?, fonts: REQUESTS.module(fonts) });
     let check = Check {
         keys: &keys,
@@ -104,7 +106,7 @@ fn start() -> Result<core::convert::Infallible, Stop> {
     };
     let (record, _) = system_disk::record_in(records).ok_or("BOTH COPIES OF ITS RECORD ARE DAMAGED")?;
     let previous = REQUESTS.word() == "previous";
-    let choice = boot_slots::choose(&record, &check, previous, |next| match disk::save(records, next) {
+    let choice = boot_slots::choose(&record, &check, previous, |next| match disk::save(file, next) {
         Ok(()) => true,
         Err(why) => {
             say(format_args!("WOLFOS_START_NOT_SAVED reason={why}\n"));
