@@ -443,7 +443,7 @@ impl Document {
     pub fn written(&self, id: Id, itself: bool, out: &mut String) {
         let element = match &self.node(id).what {
             What::Text(text) => {
-                let plain = self.parent(id).is_some_and(|parent| is(self.name(parent), &["script", "style", "xmp", "iframe", "noembed", "noframes"]));
+                let plain = self.parent(id).is_some_and(|parent| is(self.name(parent), &["script", "style", "xmp", "iframe", "noembed", "noframes"]) || (self.live && self.name(parent) == "noscript"));
                 return if plain { out.push_str(text) } else { escape(text, false, out) };
             }
             What::Element(element) => element,
@@ -612,7 +612,8 @@ impl Reader {
                     let (name, len) = name(&rest[1..]);
                     let Some((attributes, end)) = attributes(&rest[1 + len..]) else { return };
                     let rest = &rest[1 + len + end..];
-                    let plain = PLAIN.iter().find(|(plain, _)| *plain == name).copied();
+                    let plain = PLAIN.iter().find(|(plain, _)| *plain == name).copied()
+                        .or((name == "noscript" && self.document.live).then_some(("noscript", false)));
                     self.start(Element { name, attributes });
                     match plain {
                         Some((name, characters)) => self.plain(name, characters, rest),
@@ -639,7 +640,7 @@ impl Reader {
         let mut whole = String::new();
         if characters {
             entities::decode(inner, false, &mut whole);
-        } else if name == "style" || (name == "script" && self.document.live) {
+        } else if name == "style" || (matches!(name, "script" | "noscript") && self.document.live) {
             whole.push_str(inner);
         }
         // Scripts are not kept where nothing runs them.
@@ -750,6 +751,15 @@ impl Reader {
         }
         if self.is_outside() && !is(name, &HEAD) {
             self.begin_body();
+        } else if self.document.live && self.body.is_none() && self.now() == Document::ROOT {
+            // Scripts look for it in the head, wherever it was written.
+            match self.head {
+                Some(head) => self.open.push(head),
+                None => {
+                    self.push(Element { name: Cow::Borrowed("head"), attributes: Vec::new() });
+                    self.head = Some(self.now());
+                }
+            }
         }
         if is(name, &BLOCKS) {
             self.close(&["p"], &WALLS);
@@ -916,6 +926,15 @@ mod tests {
             let read = page.read(text).unwrap();
             assert_eq!(tree(&page, read), wanted);
         }
+    }
+
+    #[test]
+    fn what_is_for_no_scripts_is_only_words() {
+        let page = Document::parse_live("<title>t</title><noscript>no <img src=a></noscript><p>x");
+        assert_eq!(tree(&page, 0), "html(head(title(\"t\") noscript(\"no <img src=a>\")) body(p(\"x\")))");
+        let mut out = String::new();
+        page.written(page.first("noscript").unwrap(), true, &mut out);
+        assert_eq!(out, "<noscript>no <img src=a></noscript>");
     }
 
     #[test]

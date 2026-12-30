@@ -1467,7 +1467,7 @@ impl<'a> Host<'a> {
             found = true;
         }
         if self.listening {
-            self.watch.looked(rings, found);
+            self.watch.looked(rings, false, found);
         }
         // Polls are far apart: a clock that stands still here has stopped.
         self.healthy()?;

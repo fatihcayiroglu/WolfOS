@@ -145,6 +145,9 @@ fn scripts_run_in_their_order() {
         <script src=say-async async></script><script src=say-defer defer></script><script src=say-plain></script><script type=module>console.log('no')</script><script type=application/json>{}</script>
         <script src=none onerror=\"console.log('lost', this.src)\"></script><script>document.write('<p id=w>w<script>console.log(\"written\")<\\/script>'); const s = document.createElement('script'); s.textContent = 'console.log(\"put\", document.currentScript === s)'; document.head.append(s);
         const d = document.createElement('div'); d.innerHTML = '<script>console.log(\"never\")<\\/script>'; document.body.append(d)</script><noscript>none</noscript>");
+    // What the first wrote is seen, and its place is in the body.
+    let (written, body) = (page.id("w"), page.shown.document.first("body").unwrap());
+    assert!(page.shown.document.within(written, body));
     assert_eq!(page.said, "log: 1 loading\nlog: plain\nlog: lost https://a.example/dir/none\nlog: put true\nlog: written\nlog: defer\nlog: ready\nlog: async\nlog: load\n");
 }
 

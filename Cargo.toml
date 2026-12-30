@@ -413,3 +413,7 @@ opt-level = 2
 # Its pictures are drawn by the processor, in the program that asks for them.
 [profile.release.package.wolfos-wolfdx]
 opt-level = 3
+
+# Pages wait for it (ADR-0559).
+[profile.release.package.wolfos-script]
+opt-level = 3

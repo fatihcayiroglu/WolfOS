@@ -207,9 +207,10 @@ struct Port<'a> {
     tx: e1000e::Transmit<TX_DESCRIPTORS>,
     tx_buffer: [usize; TX_DESCRIPTORS],
     tx_free: [bool; TX_BUFFERS],
-    /// Its interrupts, and how many there were before the last look.
+    /// Its interrupts, how many there were before the last look, and whether that
+    /// look took a cause.
     #[cfg(protected_desktop)]
-    watch: (Watch, u64),
+    watch: (Watch, u64, bool),
 }
 
 fn ring_at(frames: &Frames, role: usize, descriptors: usize) -> RingAt {
@@ -225,7 +226,7 @@ impl<'a> Port<'a> {
             tx_buffer: [0; TX_DESCRIPTORS],
             tx_free: [true; TX_BUFFERS],
             #[cfg(protected_desktop)]
-            watch: (Watch::new(device_bell::Of::Network), 0),
+            watch: (Watch::new(device_bell::Of::Network), 0, false),
         }
     }
 
@@ -300,13 +301,13 @@ impl Nic for Port<'_> {
         if device_bell::armed(device_bell::Of::Network) {
             self.watch.1 = self.watch.0.rings();
             // Before the rings: what comes after this interrupts again.
-            e1000e::heard(&mut Regs);
+            self.watch.2 = e1000e::heard(&mut Regs);
         }
     }
 
     #[cfg(protected_desktop)]
     fn looked(&mut self, found: bool) {
-        self.watch.0.looked(self.watch.1, found);
+        self.watch.0.looked(self.watch.1, self.watch.2, found);
     }
 
     #[cfg(protected_desktop)]

@@ -310,10 +310,12 @@ pub fn ring(regs: &mut impl Registers) {
 }
 
 /// What it interrupted for was heard: the next cause, also one from before
-/// the rings are looked at, interrupts again.
-pub fn heard(regs: &mut impl Registers) {
+/// the rings are looked at, interrupts again. Whether there was a cause: one it
+/// held back to keep interrupts apart will not be told of any more.
+pub fn heard(regs: &mut impl Registers) -> bool {
     let causes = regs.read(ICR);
     regs.write(ICR, causes);
+    causes & CAUSES != 0
 }
 
 /// Take the receive ring away from the controller and give it back empty;
@@ -737,7 +739,7 @@ mod tests {
         ring(&mut nic);
         assert_eq!(nic.log, [(ITR, 976), (IMS, 0xd4), (ICS, 0xd4)]);
         nic.values.insert(ICR, 0x8000_0080);
-        heard(&mut nic);
+        assert!(heard(&mut nic));
         assert_eq!(nic.log.last(), Some(&(ICR, 0x8000_0080)));
         nic.log.clear();
         reset(&mut nic).unwrap();

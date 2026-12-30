@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["WolfOS Contributors"]
 publish = false
-description = "WolfBrowser without the machine: HTML, CSS, layout and forms (ADR-0538)"
+description = "WolfBrowser without the machine: HTML, CSS, layout, forms and what scripts see (ADR-0538, ADR-0559)"
 
 [lib]
 doctest = false

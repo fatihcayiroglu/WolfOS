@@ -523,9 +523,17 @@
     set tabIndex(value) { this.setAttribute("tabindex", value); }
     get isContentEditable() { return false; }
     click() { if (!this.disabled) clicked(this, {}); }
-    focus() { ask("focus", part(this)); }
-    blur() { if (document.activeElement === this) ask("focus", -1); }
+    focus() { focused(this); }
+    blur() { if (wrap(ask("focused")) === this) focused(null); }
   }
+  const focused = (to) => {
+    const old = wrap(ask("focused"));
+    if (old === to) return;
+    ask("focus", to ? part(to) : -1);
+    for (const [one, other, kinds] of [[old, to, ["blur", "focusout"]], [to, old, ["focus", "focusin"]]]) {
+      if (one) for (const kind of kinds) send(new kindOf.FocusEvent(kind, { bubbles: kind.length > 5, relatedTarget: other }), one);
+    }
+  };
   const styles = new WeakMap();
   handlers(Element.prototype, handled);
 
@@ -838,7 +846,15 @@
     querySelector(text) { return wrap(selected(-1, text, true)[0]); }
     querySelectorAll(text) { return all(selected(-1, text, false)); }
     elementFromPoint(x, y) { return wrap(ask("at", x + window.scrollX, y + window.scrollY)); }
-    write(...texts) { if (!running) return console.warn("document.write is only for scripts of the page as it loads"); const read = wrap(some(ask("read", texts.join(""), true))); const from = written || running; const parts = [...read.childNodes]; from.after(...parts); if (parts.length) written = parts.at(-1); }
+    write(...texts) { if (!running) return console.warn("document.write is only for scripts of the page as it loads"); const read = wrap(some(ask("read", texts.join(""), true))); 
+      for (const one of [...read.childNodes]) {
+        const from = written || running;
+        // What is seen does not belong in the head.
+        if (from.parentNode === document.head && !(one instanceof HTMLElement ? /^(BASE|LINK|META|TITLE|STYLE|SCRIPT|NOSCRIPT|TEMPLATE)$/.test(one.tagName) : one.nodeType === 8 || !one.data.trim())) document.body.prepend(one);
+        else from.after(one);
+        written = one;
+      }
+    }
     writeln(...texts) { this.write(...texts, "\n"); }
     open() { return this; }
     close() {}
