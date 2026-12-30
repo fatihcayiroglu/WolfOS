@@ -1,5 +1,16 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (21) — ağ sınamaları geçti, WolfDarwin pencereleri (0560) başladı
+
+- `script` `17d9bf9`: sayfanın kendi geçmişi (`pushState`), kendiliğinden indirme reddi, `e1000e-desktop` uyarısı düzeldi.
+- Kesme düzeltmesi `36c22f8` QEMU'da: tarayıcı, betik, mağaza, yük ve HTTPS sınamaları geçti, `BELL_SILENT` satırı yok.
+- PR 707 (`cdea4a4`) P0 `52757976214`: `build-and-boot` ve `desktop-programs` yeşil, `normal-boot` sürüyor.
+- Dal `cocoa` (`script` üstünde): 0560, macOS programları için pencereler. Plan: Objective-C çalışma ortamı
+  `user/darwin/src/objc.rs`; saf çizim ve yerleşim `user/cocoa`; Foundation ve AppKit, Wayland istemcisi olarak.
+  Hedef: libui alpha4.1'in yayımladığı `timer`, `histogram`, `controlgallery` (yalnız WolfOS içinde çalıştırılır).
+- Sırada: `script` için `make test` ve yeni betik sınaması; PR 707 merge ve main P0; 0559 PR'ı; 0560.
+- Boş: ADR 0561, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (20) — WolfBrowser betikleri (0559) çalışıyor
 
 - PR 706 main'de (`9747bf7`), main P0 `52752078641` yeşil. PR 707 (0557 + 0558) açık, baş `cdea4a4`, P0 `52757976214` sürüyor,
