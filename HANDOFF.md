@@ -1,5 +1,13 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (24) — 2026-12-30: WolfDarwin pencereleri (ADR-0560) sürüyor
+
+- main `da3f34e` (#708 birleşti); main P0 `52785437916` sürüyor, yeşil olmadan yeni birleştirme yok. #709 başka oturumundur, dokunulmadı.
+- Dal `cocoa` = `9394d85`: C++ iş parçacıkları/kilitler/`shared_ptr`, olmayan sınıflar, `NSTableView` ve sütun/satır/hücre görünümleri, `NSBitmapImageRep`, aralıklı `NSIndexSet`.
+- WolfOS içinde çalışan libui alpha4.1 örnekleri: timer, histogram, controlgallery, drawtext, datetime, cpp-multithread, test (menüler, bütün sayfalar, tablo).
+- Sırada: tabloda düzenleme/kaydırma, dosya/renk/yazı panellerinin değer döndürmesi, GLFW programı; ADR-0560 metni, yol haritası satırı, `qemu_desktop_mac_smoke.py` sınamaları, tam kapılar, PR.
+- Boş: ADR 0561, sistem çağrısı 103.
+
 ## Güncelleme (23) — 2026-12-30, 15.50 UTC
 
 - **main** `99e1e2f` (#707); P0'ı `52770944848` sürüyor. **#708** head `7d82a19`: warning audit başarılı, P0 `52771850769` sürüyor. İkisi yeşil olmadan merge yok.
