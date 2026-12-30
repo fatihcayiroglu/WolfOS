@@ -1,7 +1,7 @@
 """Tests for the check that no static of zeros is stored in the kernel."""
 import unittest
 
-from kernel_empty_data import LARGE, empty
+from kernel_empty_data import LARGE, empty, room
 
 SECTIONS = """
   [ 1] .text             PROGBITS        ffffffff80000000 000000 000100 00  AX  0   0 16
@@ -23,6 +23,9 @@ class Tests(unittest.TestCase):
         image[0x100 + 7] = 2
         image[0x100 + LARGE:0x100 + 2 * LARGE] = b"\x01" * LARGE
         self.assertEqual(empty(bytes(image), SECTIONS, SYMBOLS), [(LARGE, 1, "MARKED")])
+
+    def test_the_room_on_a_disk_is_read_from_its_layout(self):
+        self.assertEqual(room("const OTHER: u32 = 1;\nconst KERNEL_OWN: u32 = 20_480;\n"), 10 << 20)
 
 
 if __name__ == "__main__":
