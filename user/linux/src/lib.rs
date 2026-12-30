@@ -34,6 +34,7 @@ mod pipe;
 mod process;
 mod signals;
 mod socket;
+mod terminal;
 mod thread;
 mod time;
 mod trap;
@@ -41,7 +42,7 @@ mod trap;
 use linux::{LINUX, Linux};
 
 /// What a program finds around it when the terminal starts it.
-const SURROUNDINGS: [&str; 7] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "USER=wolf", "LANG=C.UTF-8", "TERM=dumb", "TMPDIR=/tmp"];
+const SURROUNDINGS: [&str; 7] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "USER=wolf", "LANG=C.UTF-8", "TERM=linux", "TMPDIR=/tmp"];
 
 fn main(args: Args) -> i32 {
     let mut words: Vec<String> = (1..args.len()).filter_map(|n| args.get(n)).map(String::from).collect();
@@ -88,6 +89,7 @@ fn main(args: Args) -> i32 {
         println!("{}: {}: {}", crate::kind::name(), given, why.text());
         return 126;
     }
+    linux.begin_terminal();
     *LINUX.get() = Some(linux);
     trap::begin(false)
 }

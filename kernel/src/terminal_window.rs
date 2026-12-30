@@ -777,6 +777,7 @@ pub mod desk {
     use super::wolfgfx;
     use super::{Keymap, encode};
     use wolfos_model::civil_time::{local, Civil};
+    use wolfos_model::console_input::{self, Console};
     use wolfos_model::input_method::{self, InputMethod, Lists, Stroke, Taken};
     use wolfos_model::access_tree::{self, Role, Tree};
     use wolfos_model::words::{Reader, Words};
@@ -1156,6 +1157,8 @@ pub mod desk {
         /// The screen reader's voice, which whoever has the sound device asks
         /// for its sound.
         pub speaker: &'a RefCell<Speaker>,
+        /// What is typed for the program in WolfTerminal.
+        pub console: &'a mut Console,
         /// The word lists the input methods choose from; may be none.
         pub words: Words<'static>,
     }
@@ -1298,6 +1301,26 @@ pub mod desk {
         since: u64,
         yes: bool,
         from: Option<u32>,
+    }
+
+    /// WolfTerminal, where the keys for a program are shown.
+    struct OnTerminal<'t, 'a> {
+        window: &'t mut Term,
+        desktop: &'t mut Compositor<'a, WINDOWS>,
+    }
+
+    impl console_input::Screen for OnTerminal<'_, '_> {
+        fn put(&mut self, bytes: &[u8]) {
+            // Refused only for a window that is not there; the letters are in
+            // the terminal then, and drawn with the next ones.
+            let _ = self.window.write(self.desktop, bytes);
+        }
+        fn place(&self) -> (usize, bool, usize) {
+            (self.window.term.cursor().1, self.window.term.wraps_next(), self.window.grid().0)
+        }
+        fn rows(&self) -> usize {
+            self.window.grid().1
+        }
     }
 
     impl Helper {
@@ -1583,6 +1606,7 @@ pub mod desk {
         reader: &'a mut Reader,
         helper: &'a mut Helper,
         speaker: &'a RefCell<Speaker>,
+        console: &'a mut Console,
         alt: bool,
         altgr: bool,
         shift: bool,
@@ -2083,6 +2107,7 @@ pub mod desk {
                 reader,
                 helper,
                 speaker,
+                console,
                 words,
             } = buffers;
             let room = program_depth.len();
@@ -2236,6 +2261,7 @@ pub mod desk {
                 reader,
                 helper,
                 speaker,
+                console,
                 alt: false,
                 altgr: false,
                 caps: false,
@@ -2405,6 +2431,55 @@ pub mod desk {
             self.files.on_disk()
         }
 
+        /// The program WolfTerminal waits for, if any.
+        pub fn foreground(&self) -> Option<u64> {
+            self.shell.foreground()
+        }
+
+        /// Serve a call for WolfTerminal's keys of a program that `may` have
+        /// them, made and served at these ticks (ADR-0551).
+        pub fn console_call(
+            &mut self, may: bool, number: u64, args: [u64; 3], ticks: (u64, u64), memory: &mut (impl console_input::UserMemory + ?Sized),
+        ) -> console_input::Answer {
+            self.console.belongs_to(self.shell.foreground());
+            self.console.call(may, number, args, ticks, &OnTerminal { window: &mut self.term, desktop: &mut self.desktop }, memory)
+        }
+
+        /// Keys for the program WolfTerminal waits for. Whether it is to end.
+        fn console_typed(&mut self, bytes: &[u8]) -> bool {
+            self.console.belongs_to(self.shell.foreground());
+            let mut screen = OnTerminal { window: &mut self.term, desktop: &mut self.desktop };
+            self.console.typed(bytes, self.now, &mut screen) == console_input::Typed::Stop
+        }
+
+        /// Output of the program WolfTerminal waits for, or one it started: it
+        /// may move the cursor and choose colours.
+        pub fn console_output(&mut self, bytes: &[u8]) -> Result<(), DeskError> {
+            self.console.belongs_to(self.shell.foreground());
+            let returns = self.console.returns();
+            for part in bytes.split_inclusive(|&b| b == b'\n') {
+                match part.strip_suffix(b"\n") {
+                    Some(line) if returns => {
+                        self.term.write(&mut self.desktop, line)?;
+                        self.term.write(&mut self.desktop, b"\r\n")?;
+                    }
+                    _ => self.term.write(&mut self.desktop, part)?,
+                }
+                if self.term.term.take_asked() {
+                    let (row, column) = self.term.term.cursor();
+                    let mut told = Line::<24>::new();
+                    told.put(b"\x1b[");
+                    told.number(row as u64 + 1);
+                    told.put(b";");
+                    told.number(column as u64 + 1);
+                    told.put(b"R");
+                    self.console.answered(told.as_bytes());
+                }
+            }
+            self.hear(bytes);
+            Ok(())
+        }
+
         /// Output a process wrote, shown in WolfTerminal.
         pub fn process_output(&mut self, bytes: &[u8], dropped: bool) -> Result<(), DeskError> {
             let reply = self.shell.output(bytes, dropped);
@@ -2422,6 +2497,9 @@ pub mod desk {
                 return Ok(());
             }
             let background = self.shell.foreground() != Some(info.pid);
+            if !background {
+                self.term.term.calm();
+            }
             let reply = self.shell.ended(info);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             self.hear(reply.as_bytes());
@@ -4580,6 +4658,15 @@ pub mod desk {
         /// line that waited: the command it ran, and what the kernel must do.
         #[inline(never)]
         fn terminal_input(&mut self, bytes: Option<&[u8]>, facts: impl FnOnce() -> Facts) -> Result<(Option<&'static str>, Action), DeskError> {
+                        let mut bytes = bytes;
+                        if let (Some(typed), Some(_)) = (bytes, self.shell.foreground()) {
+                            let mut pasted = [0u8; PASTE_BYTES];
+                            if !self.console_typed(paste(typed, self.editor.clipboard(), &mut pasted)) {
+                                return Ok((None, Action::None));
+                            }
+                            // The shell ends it.
+                            bytes = Some(b"\x03");
+                        }
                         let mut seen = None;
                         let own = self.complete(Facts::default());
                         let (before, on_disk) = (self.files.summary(), self.files.on_disk());
@@ -9273,6 +9360,7 @@ pub mod desk {
             reader: Box<Reader>,
             helper: Box<Helper>,
             speaker: RefCell<Speaker>,
+            console: Box<Console>,
         }
 
         fn bufs() -> Bufs {
@@ -9299,6 +9387,7 @@ pub mod desk {
                 reader: Box::new(Reader::new()),
                 helper: Box::new(Helper::new()),
                 speaker: RefCell::new(Speaker::new()),
+                console: Box::new(Console::new()),
             }
         }
 
@@ -9326,6 +9415,7 @@ pub mod desk {
                         reader: &mut $b.reader,
                         helper: &mut $b.helper,
                         speaker: &$b.speaker,
+                        console: &mut $b.console,
                         words: Words::NONE,
                     },
                 )
@@ -15161,6 +15251,81 @@ pub mod desk {
             ticks.set(many(1100, 50));
             desk.after_processes(80, &mut b.screen).unwrap();
             assert_eq!(mon_row(&desk, 0), " CPUs          2  avg 56% max 100%");
+        }
+
+        #[test]
+        fn keys_go_to_the_program_the_terminal_waits_for() {
+            struct Mine(Vec<u8>);
+            impl console_input::UserMemory for Mine {
+                fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+                    false
+                }
+                fn write(&mut self, _: u64, bytes: &[u8]) -> bool {
+                    self.0 = bytes.to_vec();
+                    true
+                }
+            }
+            fn read(desk: &mut Desk<'_>) -> Vec<u8> {
+                let mut mine = Mine(vec![]);
+                let answer = desk.console_call(true, console_input::SYS_TERM_READ, [1, 99, 0], (0, 0), &mut mine);
+                assert_eq!(answer, console_input::Answer::Now(if mine.0.is_empty() { console_input::EAGAIN } else { mine.0.len() as u64 }));
+                mine.0
+            }
+            fn mode(desk: &mut Desk<'_>, mode: u64) -> u64 {
+                match desk.console_call(true, console_input::SYS_TERM_MODE, [mode, 0, 0], (0, 0), &mut Mine(vec![])) {
+                    console_input::Answer::Now(told) => told,
+                    console_input::Answer::Wait => panic!(),
+                }
+            }
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Shared(list.clone());
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            type_us(&mut desk, "run spin\r", &mut b.screen);
+            assert_eq!(desk.foreground(), Some(1));
+            // A line that is changed, seen, and read once it is whole.
+            type_us(&mut desk, "helpp", &mut b.screen);
+            press(&mut desk, 0x2a, &mut b.screen);
+            assert_eq!(read(&mut desk), b"");
+            type_us(&mut desk, "\r", &mut b.screen);
+            assert!(rows(&desk).iter().any(|r| r == "help"));
+            assert_eq!(read(&mut desk), b"help\n");
+            assert!(!rows(&desk).iter().any(|r| r.starts_with("commands:")), "the shell did not hear it");
+            // Each key by itself, unseen; the size is told.
+            let (columns, height) = desk.term.grid();
+            assert_eq!(mode(&mut desk, 0), (columns as u64) << 16 | (height as u64) << 32);
+            type_us(&mut desk, "q", &mut b.screen);
+            press(&mut desk, UP, &mut b.screen);
+            assert_eq!(read(&mut desk), b"q\x1b[A");
+            // It draws, asks where the cursor is, and is told.
+            desk.console_output(b"\x1b[2J\x1b[3;5H\x1b[31mred\nx\x1b[6n").unwrap();
+            assert_eq!((rows(&desk)[2].as_str(), rows(&desk)[3].as_str()), ("    red", "x"));
+            assert_eq!(read(&mut desk), b"\x1b[4;2R");
+            // Ctrl-C ends it all the same, and its colours go with it.
+            let ctrl_c = |desk: &mut Desk<'_>, screen: &mut Vec<u32>| {
+                desk.key(LEFT_CTRL, true, facts, screen).unwrap();
+                press(desk, usage(b'c'), screen);
+                desk.key(LEFT_CTRL, false, facts, screen).unwrap();
+            };
+            mode(&mut desk, console_input::NOTICE);
+            ctrl_c(&mut desk, &mut b.screen);
+            assert_eq!(mode(&mut desk, console_input::KEEP) >> 48, 1);
+            assert!(!matches!(list.borrow()[0].state, ProcState::Ended(_)));
+            mode(&mut desk, 0);
+            type_us(&mut desk, "left", &mut b.screen);
+            ctrl_c(&mut desk, &mut b.screen);
+            let ended = list.borrow()[0];
+            assert!(matches!(ended.state, ProcState::Ended(_)));
+            desk.process_ended(&ended, false).unwrap();
+            let told = rows(&desk).iter().position(|r| r == "[1] spin was killed").unwrap();
+            assert_eq!(desk.terminal().cell(told, 0).fg(), super::super::terminal::DEFAULT_FG);
+            // Nothing that was typed for it is the shell's or the next one's.
+            type_us(&mut desk, "run spin\r", &mut b.screen);
+            assert_eq!((desk.foreground(), read(&mut desk)), (Some(2), vec![]));
+            assert_eq!(mode(&mut desk, console_input::KEEP) & 0xffff, console_input::LINES | console_input::ECHO);
         }
 
         #[test]

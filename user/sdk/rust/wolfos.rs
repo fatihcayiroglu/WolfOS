@@ -84,6 +84,9 @@ pub mod sys {
     pub const TRAPS: u64 = 38;
     pub const TRAP_RETURN: u64 = 39;
     pub const FS_BASE: u64 = 97;
+    pub const TERM_READ: u64 = 98;
+    pub const TERM_MODE: u64 = 99;
+    pub const TERM_WRITE: u64 = 100;
     pub const MEM_MAP: u64 = 40;
     pub const MEM_UNMAP: u64 = 41;
     pub const MEM_PROTECT: u64 = 42;
@@ -318,6 +321,80 @@ macro_rules! print {
 macro_rules! println {
     () => {{ $crate::print!("\n"); }};
     ($($t:tt)*) => {{ $crate::print!($($t)*); $crate::print!("\n"); }};
+}
+
+/// What the user types in WolfTerminal (ADR-0551), for the program it waits for
+/// and those that one started.
+pub mod terminal {
+    use super::{call, check, sys};
+    /// Whole lines, which the user can still change; what is typed is shown.
+    /// Both are so at the start.
+    pub const LINES: u64 = 1;
+    pub const ECHO: u64 = 2;
+    /// Ctrl-C does not end the program but is counted.
+    pub const NOTICE: u64 = 4;
+    /// Ctrl-C is read like any other key.
+    pub const KEY: u64 = 8;
+    /// `\n` goes down only.
+    pub const PLAIN: u64 = 16;
+    const KEEP: u64 = u64::MAX;
+    /// No input came in that time.
+    pub const EAGAIN: u64 = 11;
+    /// Ctrl-C was pressed: `state` says how often.
+    pub const EINTR: u64 = 4;
+    /// Nobody types for this program.
+    pub const ENOTTY: u64 = 25;
+    const MOST: usize = 1024;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct State {
+        pub mode: u64,
+        pub columns: u16,
+        pub rows: u16,
+        /// How often Ctrl-C was pressed, modulo 256.
+        pub stops: u8,
+    }
+
+    fn told(answer: i64) -> Result<State, u64> {
+        check(answer).map(|told| State { mode: told & 0xffff, columns: (told >> 16) as u16, rows: (told >> 32) as u16, stops: (told >> 48) as u8 })
+    }
+
+    pub fn state() -> Result<State, u64> { told(call(sys::TERM_MODE, KEEP, 0, 0)) }
+    pub fn set(mode: u64) -> Result<State, u64> { told(call(sys::TERM_MODE, mode, 0, 0)) }
+
+    /// What was typed, a line at the most where lines are read, waiting up to
+    /// `ticks` of at most 1000; 0 at the end (Ctrl-D).
+    pub fn read(to: &mut [u8], ticks: u64) -> Result<usize, u64> {
+        if to.is_empty() {
+            return Ok(0);
+        }
+        check(call(sys::TERM_READ, to.as_mut_ptr() as u64, to.len() as u64, ticks)).map(|n| n as usize)
+    }
+
+    /// How much can be read, waiting as long.
+    pub fn ready(ticks: u64) -> Result<usize, u64> { check(call(sys::TERM_READ, 0, 0, ticks)).map(|n| n as usize) }
+
+    /// The next line without its end, or None after the last. One longer than
+    /// `to` comes in pieces.
+    pub fn line(to: &mut [u8]) -> Option<&str> {
+        let n = loop {
+            match read(to, 1000) {
+                Ok(0) => return None,
+                Ok(n) => break n,
+                Err(EAGAIN | EINTR) => {}
+                Err(_) => return None,
+            }
+        };
+        let line = to[..n].strip_suffix(b"\n").unwrap_or(&to[..n]);
+        Some(core::str::from_utf8(line).unwrap_or("?"))
+    }
+
+    /// Show all of it at once: also colours and the cursor's movements.
+    pub fn write(bytes: &[u8]) {
+        for part in bytes.chunks(MOST) {
+            call(sys::TERM_WRITE, part.as_ptr() as u64, part.len() as u64, 0);
+        }
+    }
 }
 
 /// Byte streams to a host's TCP port (ADR-0431), once the user typed

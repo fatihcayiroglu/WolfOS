@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import zipfile
 
+import terminal_keys
 from windows_programs import checked, fetch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,7 +58,7 @@ def libraries(program: Path) -> list[str]:
 
 
 def build(out: Path) -> None:
-    for name in (*ENDS, "into", "crash"):
+    for name in (*ENDS, "typed", "into", "crash"):
         compile_(name, out / name, "-static-pie", "-fPIE", "-s")
     for name in ENDS:
         compile_(name, out / f"d{name}", "-pie", "-fPIE", "-s")
@@ -71,6 +72,9 @@ def build(out: Path) -> None:
                 done = subprocess.run([str((out / program).resolve())], cwd=tmp, timeout=120, capture_output=True, text=True)
             if done.returncode != end:
                 raise ValueError(f"{program} ended with {done.returncode} on Linux itself:\n{done.stdout}{done.stderr}")
+    code, said = terminal_keys.on_linux((out / "typed").resolve())
+    if code != terminal_keys.END:
+        raise ValueError(f"typed ended with {code} on Linux itself:\n{said}")
     with tempfile.TemporaryDirectory(prefix="wolfos-linux-") as tmp:
         (Path(tmp) / "poem").write_text(POEM)
         # By the name it has in WolfOS, as it says that before its complaints.
