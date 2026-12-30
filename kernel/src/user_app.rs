@@ -29,10 +29,10 @@
 //! Limits: boot CPU only (no SMP placement yet), output is a byte stream
 //! to the desktop.
 
-use wolfos_model::{civil_time::{self, Wall}, program_trap::{self, Traps}};
+use wolfos_model::{civil_time::{self, Wall}, packed, program_trap::{self, Traps}};
 use core::arch::global_asm;
 use core::cell::{Cell, UnsafeCell};
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use x86_64::{
     instructions::segmentation::{Segment, DS, ES, FS, SS},
     registers::control::Cr3,
@@ -118,48 +118,92 @@ pub static PROGRAMS: [(&str, &str); 39] = [
     ("mac", "runs a program for macOS: mac PROGRAM [WORDS] (Rust)"),
 ];
 
-/// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 39] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-spin.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-reader.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-note.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-paint.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-heap.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-pingd.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ping.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cinfo.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ls.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-plot.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-rinfo.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-board.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-peek.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cube.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-simd.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-gallery.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-audiocheck.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-play.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-get.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-store.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-browse.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-serve.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win32.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.elf")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-mac.elf")),
+/// Their ELF images, in the same order, packed (ADR-0546).
+static PACKED: [&[u8]; PROGRAMS.len()] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-spin.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-reader.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-note.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-paint.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-heap.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-pingd.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ping.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cinfo.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ls.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-plot.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-rinfo.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-board.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-peek.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cube.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-simd.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-gallery.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-audiocheck.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-play.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-record.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fetch.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-get.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-store.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-browse.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ask.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-serve.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-today.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-family.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-disktest.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-calc.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-view.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-camera.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-media.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-win32.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-linux.packed")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-mac.packed")),
 ];
+/// Where each is once it is unpacked, and after the last where they end.
+const PLACES: [usize; PACKED.len() + 1] = {
+    let mut places = [0; PACKED.len() + 1];
+    let mut n = 0;
+    while n < PACKED.len() {
+        places[n + 1] = places[n] + packed::length(PACKED[n]);
+        n += 1;
+    }
+    places
+};
+/// The images, each unpacked when it is first asked for and never changed again.
+struct Images {
+    room: UnsafeCell<[u8; PLACES[PACKED.len()]]>,
+    states: [AtomicU8; PACKED.len()],
+}
+// SAFETY: `get` gives a part of the room to one writer, and to readers only after
+// that one is done.
+unsafe impl Sync for Images {}
+static IMAGES: Images = Images {
+    room: UnsafeCell::new([0; PLACES[PACKED.len()]]),
+    states: [const { AtomicU8::new(Images::PACKED) }; PACKED.len()],
+};
+impl Images {
+    const PACKED: u8 = 0;
+    const BUSY: u8 = 1;
+    const READY: u8 = 2;
+
+    fn get(&'static self, index: usize) -> Option<&'static [u8]> {
+        let count = PLACES[index + 1] - PLACES[index];
+        // SAFETY: inside the room, as `PLACES` ends where it does.
+        let at = unsafe { self.room.get().cast::<u8>().add(PLACES[index]) };
+        match self.states[index].compare_exchange(Self::PACKED, Self::BUSY, Ordering::Acquire, Ordering::Acquire) {
+            Ok(_) => {
+                // SAFETY: only who made it busy has this part, until it is ready.
+                packed::unpack(PACKED[index], unsafe { core::slice::from_raw_parts_mut(at, count) })?;
+                self.states[index].store(Self::READY, Ordering::Release);
+            }
+            Err(Self::READY) => {}
+            Err(_) => return None,
+        }
+        // SAFETY: it is ready, and nobody writes there any more.
+        Some(unsafe { core::slice::from_raw_parts(at, count) })
+    }
+}
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
 /// launch, its heap's window (ADR-0438) as it asks for it.
@@ -762,7 +806,7 @@ fn page<'a, T>(hhdm: u64, physical: u64) -> &'a mut T {
 
 /// A built-in program's ELF image.
 pub fn image(name: &str) -> Option<&'static [u8]> {
-    PROGRAMS.iter().position(|(known, _)| *known == name).map(|index| IMAGES[index])
+    PROGRAMS.iter().position(|(known, _)| *known == name).and_then(|index| IMAGES.get(index))
 }
 
 /// Start `image` (a built-in program's, or an ELF file's bytes) as a new
