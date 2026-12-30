@@ -4,7 +4,7 @@
 
 - main'de (0535'ten beri) ciddi hata: 1 MiB'tan büyük, parça parça yazılan dosya komşu dosyanın bloklarına taşabiliyordu
   (`wolffs_parts.rs` `free_from`). PR 706'nın son commit'i düzeltir; iki yeni sınama eski kodda kırmızıdır.
-- Yerel dal `pieces` (yedekte `backup/vigilant-curie` içinde değil): 0557, dosyalar 64 parçaya kadar. PR 706'dan sonra ayrı PR.
+- Yerel dal `pieces` (yedek dalda da var, `git merge` ile): 0557, dosyalar 64 parçaya kadar. PR 706'dan sonra ayrı PR.
 - Sırada: PR 706 tam P0 ve uyarı denetimi, merge, main P0.
 - Boş: ADR 0558, sistem çağrısı 103.
 
