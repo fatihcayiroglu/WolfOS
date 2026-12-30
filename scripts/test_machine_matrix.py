@@ -44,6 +44,12 @@ class Matrix(unittest.TestCase):
         self.assertEqual(match.group(8), "VMware, Inc.")
         self.assertIsNone(machine_matrix.MACHINE.match(line.replace("keyboard=ps2", "keyboard=")))
 
+    def test_build_line(self):
+        match = machine_matrix.BUILD.match("WOLFOS_BUILD commit=22a874444b14+changes clock=none disks=ram_or_legacy_ide")
+        self.assertEqual(match.groups(), ("22a874444b14+changes", "none", "ram_or_legacy_ide"))
+        self.assertEqual(machine_matrix.BUILD.match("WOLFOS_BUILD commit=unknown clock=hpet disks=live")[2], "hpet")
+        self.assertIsNone(machine_matrix.BUILD.match("WOLFOS_BUILD commit=abc clock= disks=live"))
+
     def test_every_machine_has_a_name_and_a_known_expectation(self):
         names = [m.name for m in machine_matrix.MACHINES]
         self.assertEqual(len(names), len(set(names)))

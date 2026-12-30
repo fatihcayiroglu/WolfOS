@@ -95,6 +95,9 @@ The cases are told apart on the screen and in `WOLFOS_IOMMU_STATUS`:
 
 ## Reporting a machine
 
-Type `hw` in the terminal and copy what it says, or send the `WOLFOS_MACHINE` and
-`WOLFOS_IOMMU_STATUS` lines from the serial log. A row moves from "not tested" only
+Type `hw` in the terminal and copy what it says, or send the `WOLFOS_MACHINE`,
+`WOLFOS_BUILD` and `WOLFOS_IOMMU_STATUS` lines from the serial log. `hw` and
+`WOLFOS_BUILD` also name the commit the kernel was built from (with `+changes` when
+the tree differed from it), whether an HPET answered (`clock`) and what the desktop
+does with disks (`disks=live` writes none). A row moves from "not tested" only
 with such a report from that machine.
