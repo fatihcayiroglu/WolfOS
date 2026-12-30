@@ -36,6 +36,7 @@ enum {
     SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
     SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95, SYS_ASK = 96, SYS_FS_BASE = 97,
     SYS_TERM_READ = 98, SYS_TERM_MODE = 99, SYS_TERM_WRITE = 100, SYS_CLIP_SET = 101, SYS_CLIP_GET = 102,
+    SYS_MEM_LIMIT = 103,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
@@ -196,6 +197,8 @@ static inline i64 wolf_list(const char *path, size_t len, u64 first, char *buf25
 }
 
 /* Memory (ADR-0350). */
+/* How many pages the program may have mapped at once (ADR-0561). */
+static inline i64 wolf_map_limit(void) { return wolf_call(SYS_MEM_LIMIT, 0, 0, 0); }
 static inline i64 wolf_map(u64 pages, u64 prot) { return wolf_call(SYS_MEM_MAP, pages, prot, 0); }
 static inline i64 wolf_unmap(void *at, u64 pages) { return wolf_call(SYS_MEM_UNMAP, (u64)at, pages, 0); }
 static inline i64 wolf_protect(void *at, u64 pages, u64 prot) { return wolf_call(SYS_MEM_PROTECT, (u64)at, pages, prot); }

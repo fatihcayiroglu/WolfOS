@@ -470,7 +470,7 @@ fn relay(object: Id) {
     }
 }
 extern "C" fn reload_some(object: Id, _: Sel, rows: Id, _: Id) {
-    for row in list::places_of(rows) {
+    for row in list::places_of(rows).iter() {
         let old = it(object).rows.borrow_mut().remove(&row);
         if let Some(old) = old {
             drop_row(object, &old);
@@ -489,7 +489,7 @@ extern "C" fn insert(object: Id, name: Sel, rows: Id, _: usize) {
     known(object);
     // What was chosen goes down with its rows.
     let chosen = &it(object).chosen;
-    for row in list::places_of(rows) {
+    for row in list::places_of(rows).iter() {
         let moved = chosen.borrow().iter().map(|&one| if one >= row { one + 1 } else { one }).collect();
         *chosen.borrow_mut() = moved;
     }
@@ -499,7 +499,7 @@ extern "C" fn remove(object: Id, name: Sel, rows: Id, _: usize) {
     known(object);
     let chosen = &it(object).chosen;
     let before = chosen.borrow().len();
-    for row in list::places_of(rows).into_iter().rev() {
+    for row in list::places_of(rows).iter().rev() {
         let moved = chosen.borrow().iter().filter(|&&one| one != row).map(|&one| if one > row { one - 1 } else { one }).collect();
         *chosen.borrow_mut() = moved;
     }
@@ -784,12 +784,12 @@ extern "C" fn is_chosen(object: Id, _: Sel, row: isize) -> bool {
 }
 extern "C" fn choose(object: Id, _: Sel, rows: Id, more: bool) {
     let mut new: BTreeSet<usize> = if more { known(object).chosen.borrow().clone() } else { BTreeSet::new() };
-    new.extend(list::places_of(rows));
+    new.extend(list::places_of(rows).iter());
     it(object).last.set(new.last().copied());
     set_chosen(object, new, false);
 }
 extern "C" fn choose_one(object: Id, name: Sel, row: usize, more: bool) {
-    choose(object, name, list::make_places(alloc::vec![row]), more);
+    choose(object, name, list::make_places([row].into_iter().collect()), more);
 }
 extern "C" fn leave_one(object: Id, _: Sel, row: usize) {
     let mut new = known(object).chosen.borrow().clone();

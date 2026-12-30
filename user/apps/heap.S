@@ -93,7 +93,7 @@ _start:
     cmp rax, EINVAL
     jne fail6
 
-    // Limits: 4096 pages a call, 8192 a process, nothing executable.
+    // Limits: 4096 pages a call, MEM_LIMIT a process, nothing executable.
     mov eax, SYS_MEM_MAP
     mov edi, 4097
     mov esi, PROT_READ | PROT_WRITE
@@ -109,11 +109,29 @@ _start:
     test rax, rax
     jle fail7
     mov r14, rax
+    mov eax, SYS_MEM_LIMIT
+    xor edi, edi
+    xor esi, esi
+    xor edx, edx
+    int 0x80
+    cmp rax, 8192
+    jl fail7
+    mov r15, rax
+    // As many more as fit beside the few that are there already.
+    mov ebx, 4096
+more:
+    add rbx, 4096
     mov eax, SYS_MEM_MAP
     mov edi, 4096
     mov esi, PROT_READ | PROT_WRITE
     xor edx, edx
     int 0x80
+    cmp rbx, r15
+    jge full
+    test rax, rax
+    jg more
+    jmp fail7
+full:
     cmp rax, ENOMEM
     jne fail7
     mov eax, SYS_MEM_PROTECT
@@ -160,7 +178,7 @@ print:
     inc rbx
     jmp print
 done:
-    // The 4097 pages still mapped go back when it ends.
+    // The pages still mapped go back when it ends.
     wolf_exit 0
 
 fail1: wolf_exit 1

@@ -448,12 +448,13 @@ from_caller! {
     t_no_function rdi no_function;
 }
 
-struct Name(&'static str, *const ());
+pub struct Name(pub &'static str, pub *const ());
 // SAFETY: it is only an address.
 unsafe impl Sync for Name {}
 macro_rules! table {
-    ($($name:literal $what:path;)*) => { &[$(Name($name, $what as *const ()),)*] };
+    ($($name:literal $what:path;)*) => { &[$($crate::cxxlib::Name($name, $what as *const ()),)*] };
 }
+pub(crate) use table;
 /// Names of `std::string`'s functions, without what they all have before.
 static TEXTS: &[Name] = table! {
     "C1ERKS5_" t_copy;

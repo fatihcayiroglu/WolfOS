@@ -388,7 +388,7 @@ mod tests {
 
     impl Procs {
         fn new() -> Self {
-            Self((1..=4).map(|pid| (pid, Heap::new(0x1000 * pid, 0x80_0040_1000 + (pid << 30)))).collect())
+            Self((1..=4).map(|pid| (pid, Heap::new(0x1000 * pid, 0x80_0040_1000 + (pid << 30), user_heap::QUOTA))).collect())
         }
         fn take(&mut self, pid: u64) -> Heap {
             self.0.remove(&pid).unwrap()

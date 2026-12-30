@@ -193,6 +193,32 @@ extern Ref CTFontDescriptorCreateWithAttributes(Ref), CTFontDescriptorCreateMatc
 extern Ref CTFontCreateWithFontDescriptor(Ref, CGFloat, const void *);
 extern unsigned CTFontGetSymbolicTraits(Ref);
 extern Ref kCTFontFamilyNameAttribute, kCTFontTraitsAttribute, kCTFontWeightTrait, kCTFontFormatAttribute;
+/* Views placed by their anchors, as programs do that write their windows by hand. */
+static void anchors(void)
+{
+    NSView *all = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 300, 100)], *one = [NSView new], *two = [NSView new];
+    for (NSView *view in @[one, two]) {
+        [view setTranslatesAutoresizingMaskIntoConstraints:NO];
+        [all addSubview:view];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [[one leadingAnchor] constraintEqualToAnchor:[all leadingAnchor] constant:10],
+        [[one topAnchor] constraintEqualToAnchor:[all topAnchor] constant:20],
+        [[one heightAnchor] constraintEqualToConstant:30],
+        [[two leadingAnchor] constraintEqualToAnchor:[one trailingAnchor] constant:8],
+        [[two trailingAnchor] constraintEqualToAnchor:[all trailingAnchor] constant:-10],
+        [[two widthAnchor] constraintEqualToAnchor:[one widthAnchor] multiplier:2 constant:2],
+        [[two centerYAnchor] constraintEqualToAnchor:[one centerYAnchor]],
+        [[two heightAnchor] constraintGreaterThanOrEqualToConstant:10],
+        [[two heightAnchor] constraintLessThanOrEqualToAnchor:[one heightAnchor] constant:-20],
+    ]];
+    [all layoutSubtreeIfNeeded];
+    NSRect a = [one frame], b = [two frame];
+    MUST(a.origin.x == 10 && a.origin.y == 50 && a.size.width == 90 && a.size.height == 30);
+    MUST(b.origin.x == 108 && b.origin.y == 60 && b.size.width == 182 && b.size.height == 10);
+    MUST(SAME([[one topAnchor] name], @"top"));
+}
+
 static void fonts(void)
 {
     NSString *family = [[NSFont systemFontOfSize:12] familyName];
@@ -214,6 +240,7 @@ int main(void)
 {
     @autoreleasepool {
         fonts();
+        anchors();
         NSApplication *app = [NSApplication sharedApplication];
         MUST(app == NSApp);
         [app setActivationPolicy:0];

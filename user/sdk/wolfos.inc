@@ -64,6 +64,7 @@
 # there. At most 4096 bytes at once; -EACCES if they did not.
 .equ SYS_CLIP_SET, 101     # (window, text, at << 32 | length) -> how much is there
 .equ SYS_CLIP_GET, 102     # (window, buffer, at << 32 | room) -> length, 0 at the end
+.equ SYS_MEM_LIMIT, 103    # (0, 0, 0) -> pages this program may have mapped at once
                            # (window, 0, 0) -> 1 if there is a text
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 

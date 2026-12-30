@@ -354,6 +354,20 @@ static void things(void)
     }
 }
 
+static void places(void)
+{
+    @autoreleasepool {
+        /* All there could be is one range, not so many numbers. */
+        NSMutableIndexSet *set = [[NSMutableIndexSet alloc] initWithIndexSet:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, NSNotFound)]];
+        MUST([set count] == NSNotFound && [set lastIndex] == NSNotFound - 1);
+        [set removeIndexesInRange:NSMakeRange(3, NSNotFound - 3)];
+        [set addIndex:9];
+        [set addIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(10, 2)]];
+        MUST([set count] == 6 && [set firstIndex] == 0 && [set indexGreaterThanOrEqualToIndex:3] == 9);
+        MUST([set indexLessThanIndex:9] == 2 && [set indexGreaterThanOrEqualToIndex:12] == NSNotFound);
+    }
+}
+
 static void telling(void)
 {
     @autoreleasepool {
@@ -421,6 +435,7 @@ int main(void)
     MUST(alive == 0);
     exceptions();
     things();
+    places();
     telling();
     MUST(alive == 0);
     int count = 0;

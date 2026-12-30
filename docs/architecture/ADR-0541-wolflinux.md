@@ -22,7 +22,7 @@ kernel should not learn the ones of Linux.
   only; it belongs to the process and is switched with it, as GS is.
 - **Kernel, for the two programs that load others only.** `MEM_MAP` with a third
   argument maps pages where the program says, in a low
-  window from 4 MiB to 68 MiB, as programs that cannot be moved are linked to
+  window from 4 MiB to 68 MiB (516 MiB since ADR-0561), as programs that cannot be moved are linked to
   4 MiB. The window counts against the same limit of 32 MiB, is never writable
   and executable at once, and nothing can be mapped below it. A program from the
   disk that is called `linux` does not get it.
@@ -50,7 +50,7 @@ kernel should not learn the ones of Linux.
 
 - Other processes came with ADR-0542, sockets with ADR-0543,
   terminal input with ADR-0551, windows with ADR-0558.
-- 32 MiB of memory and 64 MiB of addresses. Programs linked to other places, or
+- 32 MiB of memory and 64 MiB of addresses; more since ADR-0561. Programs linked to other places, or
   that need more, are refused or get ENOMEM.
 - Every system call is a fault and costs more than on Linux.
 - `/proc` has `self/exe` only. There are no users: everything belongs to 1000.

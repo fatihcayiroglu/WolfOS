@@ -115,6 +115,7 @@ pub mod sys {
     pub const WIN_SIZE: u64 = 94;
     pub const CLIP_SET: u64 = 101;
     pub const CLIP_GET: u64 = 102;
+    pub const MEM_LIMIT: u64 = 103;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -733,6 +734,10 @@ pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize,
         }
     }
 }
+
+/// How many bytes the program may have mapped at once (ADR-0561): the machine's
+/// memory decides, and it does not change while the program runs.
+pub fn most_memory() -> u64 { call(sys::MEM_LIMIT, 0, 0, 0).max(0) as u64 * 4096 }
 
 /// Pages from MEM_MAP: never executable, freed when the program ends.
 #[cfg(not(target_arch = "x86"))]
