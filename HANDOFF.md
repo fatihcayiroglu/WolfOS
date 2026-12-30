@@ -9,9 +9,12 @@
 - `f808143`: 0544 WolfDarwin. `mac PROGRAM`: `user/linux` ikinci kez bağlanır, içinde `user/darwin` (dyld + libSystem, Rust). Saf kısım
   `user/macho` (13 test). `make desktop-mac-smoke` 1 ve 2 işlemcide geçti: kendi `check`'imiz ve macOS için yayımlanmış rg, fd, jq.
   Tam `make test` ve P0 bu commit'te koşmadı. P0'a `clang lld` paketleri ve yeni adım eklendi.
+- `59ca1c1`: WolfDarwin'de istisnalar (C++ ve Rust panikleri), std::string/cout, getopt, pselect; macOS'un Ninja'sı WolfOS'ta bir proje
+  derliyor, Rust'ın kendi macOS kitaplığıyla `kit` geçiyor. `desktop-mac-smoke` 1 ve 2 işlemcide geçti; macho 19 test. P0'a
+  `x86_64-apple-darwin` hedefi eklendi. Tam `make test` bu commit'te koşmadı.
 - Deneme kolaylığı: `user/darwin` sıradan bir Linux programıdır; kendi derlediğimiz Mach-O'lar bu makinede de denenebilir.
   İndirilmiş programlar yalnızca WolfOS içinde çalıştırılır.
-- Sırada: C++ kitaplığı ve istisnalar (ninja, Rust panikleri), soketler, kqueue.
+- Sırada: WolfDarwin'de soketler ve kqueue.
 - Boş: ADR 0545, sistem çağrısı 98.
 
 ## Güncelleme 2026-12-30 (6) — WolfLinux'ta soketler
