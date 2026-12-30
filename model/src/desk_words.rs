@@ -264,7 +264,6 @@ const TURKISH: &[(&str, &str)] = &[
     ("No TPM", "TPM yok"),
     ("My files", "Dosyalarım"),
     ("Not sealed", "Mühürsüz"),
-    ("Locked", "Kilitli"),
     ("Sealed", "Mühürlü"),
     ("Being sealed", "Mühürleniyor"),
     ("Being opened", "Açılıyor"),

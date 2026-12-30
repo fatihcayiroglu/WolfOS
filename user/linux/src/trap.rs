@@ -3,7 +3,7 @@
 //! (ADR-0514), and one of the program's threads goes on from here.
 
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::linux::LINUX;
 use wolfos::sys;
@@ -37,6 +37,8 @@ static mut TRAPS: Traps = Traps { vectors: [0; VECTORS], stack: [0; STACK], reco
 
 /// The registers XSAVE is asked for; 0 without it, when FXSAVE is used.
 static SAVED: AtomicU64 = AtomicU64::new(0);
+/// What the first trap is for: nothing, a program or a copy.
+static BEGINS: AtomicU8 = AtomicU8::new(0);
 
 global_asm!(
     // The kernel comes here with RDI the record. Before anything else touches
@@ -143,17 +145,26 @@ pub fn begin(copy: bool) -> ! {
         }
     };
     SAVED.store(mask, Ordering::Relaxed);
-    fresh(vectors());
-    if copy && let Some(linux) = LINUX.get().as_mut() {
-        linux.begin_copy();
-    }
+    BEGINS.store(1 + u8::from(copy), Ordering::Relaxed);
     ask(false);
-    go_on()
+    // From inside a trap, where the clock doesn't come: `next` may ask for it,
+    // and one that came before the thread goes on would take this program's own
+    // registers for the thread's.
+    // SAFETY: the kernel hands this fault to `linux_trap`.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
 extern "C" fn trapped(trap: &Trap) -> ! {
+    let begins = BEGINS.swap(0, Ordering::Relaxed);
+    if begins != 0 {
+        fresh(vectors());
+    }
     if let Some(linux) = LINUX.get().as_mut() {
-        linux.trapped(trap);
+        match begins {
+            0 => linux.trapped(trap),
+            1 => {}
+            _ => linux.begin_copy(),
+        }
     }
     go_on()
 }

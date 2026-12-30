@@ -580,7 +580,7 @@ desktop-windows-smoke: windows-programs
 	python3 scripts/qemu_desktop_windows_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/windows
 
 # Linux programs on the desktop: our own, published ones, and a shell, make and
-# linker of this machine (ADR-0541, ADR-0542).
+# linker of this machine (ADR-0541 to ADR-0543).
 .PHONY: desktop-linux-smoke linux-programs
 linux-programs:
 	python3 scripts/linux_programs.py $(OUT)/linux
@@ -1222,12 +1222,13 @@ protected-desktop-smoke: windows-programs
 	python3 scripts/browser_desktop_smoke.py $(OUT)/wolfos-protected-desktop.iso
 
 .PHONY: e1000e-desktop-smoke
-e1000e-desktop-smoke: windows-programs
+e1000e-desktop-smoke: windows-programs linux-programs
 	$(MAKE) iso FLAVOR=e1000e-desktop
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_e1000e_desktop_smoke.py
 	python3 scripts/e1000e_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
 	python3 scripts/https_desktop_smoke.py $(OUT)/wolfos-e1000e-desktop.iso
 	python3 scripts/windows_net_smoke.py $(OUT)/wolfos-e1000e-desktop.iso $(OUT)/windows
+	python3 scripts/linux_net_smoke.py $(OUT)/wolfos-e1000e-desktop.iso $(OUT)/linux
 
 .PHONY: e1000e-smoke
 e1000e-smoke:

@@ -6,6 +6,7 @@ pub const FOLDER: u32 = 0o040_000;
 pub const FILE: u32 = 0o100_000;
 pub const DEVICE: u32 = 0o020_000;
 pub const PIPE: u32 = 0o010_000;
+pub const SOCKET: u32 = 0o140_000;
 
 /// What there is to say about a file.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

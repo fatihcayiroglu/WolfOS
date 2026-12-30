@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Put the Linux programs WolfLinux is tested with into a folder (ADR-0541).
 
-`check`, `family`, `into` and `crash` are built here from tests/linux, by GCC as
-every program for Linux is; the first two twice, with the C library inside them
+`check`, `family`, `net`, `into`, `crash` and `call` are built here from tests/linux,
+by GCC as every program for Linux is; the first three twice, with the C library inside them
 and beside them. They are also run here, on Linux itself, and so is `shell.sh`:
 what is expected of them is what Linux does. The shell, make, the assembler, the
 linker and the like are this machine's own, with the libraries they name.
@@ -41,7 +41,7 @@ LOADER = "/lib64/ld-linux-x86-64.so.2"
 # This machine's own, and what they are called there.
 OWN = {"sh": "dash", "cat": "cat", "wc": "wc", "head": "head", "rm": "rm", "make": "make", "as": "as", "ld": "ld"}
 # Its programs are asked for their ends on Linux.
-ENDS = {"check": 42, "family": 43}
+ENDS = {"check": 42, "family": 43, "net": 44}
 POEM = "one wolf\ntwo dogs\nthree wolves\n"
 
 
@@ -61,6 +61,8 @@ def build(out: Path) -> None:
         compile_(name, out / name, "-static-pie", "-fPIE", "-s")
     for name in ENDS:
         compile_(name, out / f"d{name}", "-pie", "-fPIE", "-s")
+    # It looks for names, which the C library does only beside a program.
+    compile_("call", out / "call", "-pie", "-fPIE", "-s")
     for name, own in OWN.items():
         (out / name).write_bytes(Path(shutil.which(own, path="/usr/bin:/bin") or own).read_bytes())
     for name, end in ENDS.items():

@@ -13,10 +13,10 @@ use wolfos_linuxabi::{
     signal::{self, Action, COUNT, FIRM, RAX, Stack, Why, bit, flag},
 };
 
-/// Calls that begin again after a handler that says so: reading, writing and
-/// waiting for a futex, a child or a lock.
+/// Calls that begin again after a handler that says so: reading, writing,
+/// those of sockets, and waiting for a futex, a child or a lock.
 fn begins_again(number: u64) -> bool {
-    matches!(number, 0 | 1 | 17 | 18 | 19 | 20 | 61 | 72 | 202)
+    matches!(number, 0 | 1 | 17..=20 | 42..=47 | 61 | 72 | 202 | 288)
 }
 
 impl Linux {

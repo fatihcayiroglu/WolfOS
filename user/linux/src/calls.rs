@@ -95,6 +95,37 @@ impl Linux {
             56 => self.clone_thread(args),
             57 => self.fork(0, [0; 4]),
             58 => self.fork(clone::VM | clone::VFORK, [0; 4]),
+            41 => self.socket(a, b, c),
+            42 => self.connect(a, b, c),
+            43 => self.accept(a, b, c, 0),
+            288 => self.accept(a, b, c, d),
+            44 => self.send_to(args),
+            45 => self.receive_from(args),
+            46 => self.send_message(a, b, c),
+            47 => self.receive_message(a, b, c),
+            299 | 307 => self.messages(args, number == 307),
+            48 => self.shut(a, b as u32 as u64),
+            49 => self.bind(a, b, c),
+            50 => self.listen(a),
+            51 | 52 => self.socket_name(a, b, c, number == 52),
+            53 => self.socket_pair(a, b, c, d),
+            54 => self.set_option(args),
+            55 => self.option(args),
+            213 => if a as i32 > 0 { self.watch(0) } else { Err(EINVAL.into()) },
+            291 => self.watch(a),
+            233 => self.watch_change(a, b, c, d),
+            232 | 281 => {
+                self.block_for_now(if number == 281 { e } else { 0 }, args[5])?;
+                self.watch_wait(a, b, c, if (d as i32) < 0 { None } else { Some(d * 1_000_000) })
+            }
+            441 => {
+                self.block_for_now(e, args[5])?;
+                let span = if d == 0 { None } else { Some(self.span(d)?) };
+                self.watch_wait(a, b, c, span)
+            }
+            283 => self.timer_file(a, b),
+            286 => self.timer_set(a, b, Some(c), d),
+            287 => self.timer_set(a, 0, None, b),
             59 => self.become_other(a, b, c),
             60 => self.end_thread(a as u8 as i32),
             61 => self.wait_child(args),
