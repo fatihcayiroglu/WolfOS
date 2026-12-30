@@ -265,7 +265,12 @@ fn by_spare(desk: &mut Desk<'_>, made: &Record, spare: &Spare) -> Result<[u8; KE
 fn ask_chip(desk: &mut Desk<'_>, made: &Record, phrase: &[u8; KEY], part: &mut [u8; KEY]) -> Result<(), &'static str> {
     let mut password = vault::chip_password(phrase).ok_or("the passphrase cannot be used")?;
     let begun = if is_new(desk) {
-        if random(part) { Ok(tpm_desk::seal(&password, part)) } else { Err("this machine has no random numbers") }
+        let start = desk.to_try().is_some_and(|work| work.start);
+        if start && let Err(why) = desk.volume_files().start_is_measured() {
+            vault::wipe(&mut password);
+            return Err(why);
+        }
+        if random(part) { Ok(tpm_desk::seal(&password, part, start)) } else { Err("this machine has no random numbers") }
     } else {
         let mut bytes = [0; SEALED];
         let len = desk.volume_files().read_file(part_name(made).as_str(), &mut bytes);

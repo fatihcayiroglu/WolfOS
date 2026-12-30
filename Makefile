@@ -614,6 +614,13 @@ desktop-hibernate-smoke:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_hibernate_smoke.py
 	python3 scripts/qemu_desktop_hibernate_smoke.py $(OUT)/wolfos-normal.iso
 
+# A passphrase that asks how the machine started, under UEFI with a TPM and
+# a key made for the run (ADR-0539).
+.PHONY: measured-start-smoke
+measured-start-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/measured_start_smoke.py --iso-root $(OUT)/iso-root-normal
+
 # What is left when the kernel stops itself or is reset (ADR-0526).
 .PHONY: desktop-stop-smoke
 desktop-stop-smoke:

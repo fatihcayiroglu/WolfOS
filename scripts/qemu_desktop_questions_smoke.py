@@ -54,7 +54,10 @@ def press(desktop, at: tuple[int, int]) -> None:
 
 def start(desktop, name: str, line: str) -> int:
     begun = len(desktop.output)
-    desktop.enter(line, f"WOLFOS_APP_SPAWN name={name} pid=")
+    marker = f"WOLFOS_APP_SPAWN name={name} pid="
+    desktop.enter(line, marker)
+    # The number may come a moment later.
+    desktop.wait("\r\n", desktop.output.index(marker.encode(), begun))
     return int(desktop.text()[begun:].split(f"WOLFOS_APP_SPAWN name={name} pid=")[1].split()[0])
 
 

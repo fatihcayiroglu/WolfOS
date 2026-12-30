@@ -1,12 +1,13 @@
 //! Writing the record: the one thing WolfStart ever writes, on the disk
-//! Limine read it from. The same port I/O as the desktop's (ADR-0342), so a
-//! disk that WolfOS could be installed on can also be written here.
+//! Limine read it from. By the same port I/O as the desktop's (ADR-0342) or
+//! as `controllers` does (ADR-0540).
 use wolfos_model::boot_slots::Record;
 use wolfos_model::gpt::{BlockDevice, IoError};
 use wolfos_model::system_disk::{self, Error, SECTOR};
 
 use crate::ata_pio::{self, Ata, AtaError, LegacyPorts, PRIMARY, PRIMARY_CONTROL};
-use crate::port;
+use crate::protocol::File;
+use crate::{controllers, port};
 
 struct Disk(Ata<LegacyPorts>);
 
@@ -56,15 +57,59 @@ impl BlockDevice for Disk {
     }
 }
 
-/// Write `next` after the record in `file`, which Limine loaded, unless the
-/// disk here holds another.
-pub fn save(file: &[u8], next: &Record) -> Result<(), &'static str> {
-    if !port::any_function(ata_pio::legacy_primary) {
-        return Err("no_legacy_ide_channel");
+/// A disk behind whichever controller.
+struct Any<'a>(&'a mut dyn BlockDevice);
+
+impl BlockDevice for Any<'_> {
+    fn block_size(&self) -> usize {
+        self.0.block_size()
     }
-    let disk = Ata::probe(LegacyPorts, PRIMARY, PRIMARY_CONTROL).map_err(|_| "no_disk")?;
-    system_disk::follow_record(&mut Disk(disk), file, next).map_err(|why| match why {
-        Error::Io => "disk_error",
-        _ => "not_the_disk_it_started_from",
-    })
+    fn blocks(&self) -> u64 {
+        self.0.blocks()
+    }
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+        self.0.read(lba, block)
+    }
+    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+        self.0.write(lba, block)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.0.flush()
+    }
+}
+
+/// Write `next` after the record in `file`, which Limine loaded, on the disk
+/// it loaded it from.
+pub fn save(file: &File, next: &Record) -> Result<(), &'static str> {
+    let mut why = "no_disk_controller";
+    let mut write = |dev: &mut dyn BlockDevice| {
+        why = match follow(dev, file, next) {
+            Ok(()) => return true,
+            Err(Error::Io) => "disk_error",
+            Err(_) => "not_the_disk_it_started_from",
+        };
+        false
+    };
+    let legacy = port::functions().any(|function| {
+        let [class, subclass, interface] = function.class();
+        ata_pio::legacy_primary(class, subclass, interface)
+    });
+    if legacy
+        && let Ok(disk) = Ata::probe(LegacyPorts, PRIMARY, PRIMARY_CONTROL)
+        && write(&mut Disk(disk))
+    {
+        return Ok(());
+    }
+    if controllers::any_disk(&mut write)? { Ok(()) } else { Err(why) }
+}
+
+fn follow(dev: &mut dyn BlockDevice, file: &File, next: &Record) -> Result<(), Error> {
+    let mut table = [0; SECTOR];
+    dev.read(1, &mut table)?;
+    // Its table's header has the identifier. A copy of the disk may be
+    // beside it, with the same record.
+    if file.disk().is_some_and(|id| table[56..72] != id) {
+        return Err(Error::Changed);
+    }
+    system_disk::follow_record(&mut Any(dev), file.data(), next)
 }

@@ -162,6 +162,8 @@ def browsing(desktop: Seen, root: Path, site: Site, other: Site) -> None:
     desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
     begun = len(desktop.output)
     desktop.enter(f"run browse --ca ca.pem 10.0.2.2:{site.port}/ &", "WOLFOS_APP_SPAWN name=browse pid=")
+    # The number may come a moment later.
+    desktop.wait("\r\n", desktop.output.index(b"WOLFOS_APP_SPAWN name=browse pid=", begun))
     pid = int(desktop.text()[begun:].split("WOLFOS_APP_SPAWN name=browse pid=")[1].split()[0])
     desktop.wait(f"WOLFOS_ASK pid={pid} program=browse kind=Network name=-\r\n", begun)
     if site.seen:

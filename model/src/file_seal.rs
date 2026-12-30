@@ -31,9 +31,10 @@ pub enum Stage {
 }
 
 /// How the files of whoever is here are kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Kind {
     /// Whoever has the disk reads them.
+    #[default]
     Open,
     /// Sealed, and the keys were not given.
     Locked,

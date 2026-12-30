@@ -22,14 +22,15 @@ Then, each on a copy of that disk, through WolfStart (ADR-0459):
   exception handlers in place: each trial restarts the machine itself.
 - No writes: the disk is behind a controller WolfStart cannot write through,
   so the update is not tried; and the menu's second entry starts the previous
-  version.
+  version. Behind AHCI and NVMe controllers it writes (ADR-0540): the tries
+  are counted there and run out.
 - Signed: a key made for this run signs the newer kernel. The disk takes that
   kernel and then a WolfStart with the key; from then on it refuses an
   unsigned update, and a kernel changed together with its record.
 
 With `--bios FILE` (an OVMF image) the disk is also started through UEFI.
 
-The disk is read and written by port I/O; no DMA is enabled. This is emulator
+The desktop reads and writes the disk by port I/O, without DMA. This is emulator
 evidence only: no physical disk or firmware was tried.
 """
 from __future__ import annotations
@@ -106,7 +107,7 @@ def started(rows: list[str], *want: tuple[str, str, str, str, str]) -> None:
 def boot(disk: Path | None, commands: list[str], cd: Path | None = None, bios: Path | None = None,
          menu: bool = False, before_poweroff: str = "",
          after: dict[str, str] | None = None, restarts: bool = False, legacy: bool = True,
-         until: str = "") -> list[str]:
+         until: str = "", drive: str = "ide-hd,drive=disk0,bus=ide.0") -> list[str]:
     """Start, type each command once the one before it has run, and power off,
     after `before_poweroff` was logged. After a command that starts with a word
     of `after`, wait for its line too. With `menu`, choose Limine's second
@@ -119,7 +120,7 @@ def boot(disk: Path | None, commands: list[str], cd: Path | None = None, bios: P
                "-action", "panic=shutdown", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
         if disk:
             cmd += ["-drive", f"if=none,id=disk0,file={disk},format=raw",
-                    "-device", "ide-hd,drive=disk0,bus=ide.0,bootindex=1"]
+                    "-device", f"{drive},bootindex=1"]
         if cd:
             cmd += ["-drive", f"if=none,id=cd0,file={cd},format=raw,media=cdrom,readonly=on",
                     "-device", "ide-cd,drive=cd0,bus=ide.1,bootindex=0"]
@@ -317,13 +318,22 @@ def fault(source: tuple[Path, Path], disk: Path) -> None:
 
 def no_writes(newer: Path, disk: Path) -> None:
     update_disk(newer, disk)
-    rows = boot(disk, [], legacy=False)
+    # WolfStart has no driver for this one.
+    rows = boot(disk, [], legacy=False, drive="virtio-blk-pci,drive=disk0")
     started(rows, ("a", "0", "0", "active", "Some(NotSaved)"))
+    if "WOLFOS_START_NOT_SAVED reason=no_disk_controller" not in rows:
+        raise ValueError("WolfStart did not say why the update was not started")
     print("PASS: without a way to count its tries the update was not started", flush=True)
     rows = boot(disk, [], menu=True)
     check(rows, ["poweroff"], ("b", "1", "a", "0", "0"), 2)
     started(rows, ("a", "0", "0", "previous", "None"))
     print("PASS: the previous version started from the menu, once", flush=True)
+    # No desktop here can say that the kernel works: its tries run out.
+    sata, nvme = "ide-hd,drive=disk0,bus=ide.0", "nvme,drive=disk0,serial=WOLFDISK"
+    tried, given_up = ("b", "1", "0", "active", "None"), ("a", "0", "0", "active", "Some(OutOfTries)")
+    for drive, want in ((sata, tried), (nvme, tried), (sata, tried), (nvme, given_up)):
+        started(boot(disk, [], legacy=False, drive=drive), want)
+    print("PASS: on a SATA and an NVMe disk, without legacy ports, three tries were counted and the previous version came back", flush=True)
 
 
 def signed(isos: tuple[Path, Path], disk: Path) -> None:

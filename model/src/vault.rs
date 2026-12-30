@@ -154,6 +154,16 @@ pub(crate) fn same(one: &[u8; KEY], other: &[u8; KEY]) -> bool {
     core::hint::black_box(one.iter().zip(other).fold(0, |all, (a, b)| all | (a ^ b))) == 0
 }
 
+/// Where the other part of a new passphrase's key goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// There is none.
+    Nowhere,
+    Tpm,
+    /// The TPM, for a machine that starts as this one did (ADR-0539).
+    TpmForThisStart,
+}
+
 /// Why the passphrase is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
@@ -162,9 +172,8 @@ pub enum Purpose {
     /// There is a machine that hibernated; without the passphrase it is lost.
     Resume,
     /// A first passphrase, another one, or none any more.
-    /// With a part of the key in the TPM, if so.
-    Set(bool),
-    Replace(bool),
+    Set(Part),
+    Replace(Part),
     Remove,
     /// A recovery key, in place of the one there may be.
     Spare,
@@ -251,6 +260,8 @@ pub struct Work<'a> {
     pub phrase: &'a [u8],
     pub known: Option<(Cost, [u8; SALT])>,
     pub chip: bool,
+    /// And a new part is bound to how the machine started.
+    pub start: bool,
     /// The recovery key was typed: it is tried in place of a passphrase.
     pub spare: Option<Spare>,
 }
@@ -434,14 +445,15 @@ impl Asking {
     /// What is to be tried now, if anything is.
     pub fn work(&self) -> Option<Work<'_>> {
         let known = self.record.filter(|_| self.stage == Stage::Current).map(|record| (record.cost, record.salt));
-        let chip = match (self.record, self.purpose) {
-            (Some(record), _) if known.is_some() => record.chip,
-            (_, Purpose::Set(chip) | Purpose::Replace(chip)) => chip,
-            _ => false,
+        let part = match (self.record, self.purpose) {
+            (Some(Record { chip: true, .. }), _) if known.is_some() => Part::Tpm,
+            (_, Purpose::Set(part) | Purpose::Replace(part)) if known.is_none() => part,
+            _ => Part::Nowhere,
         };
+        let (chip, start) = (part != Part::Nowhere, part == Part::TpmForThisStart);
         let phrase = &self.typed[..self.len];
         let spare = if known.is_some() && self.spare() { Spare::read(phrase) } else { None };
-        self.waits.then_some(Work { phrase, known, chip, spare })
+        self.waits.then_some(Work { phrase, known, chip, start, spare })
     }
 
     /// It could not be tried: what was typed stays.
@@ -497,8 +509,8 @@ mod tests {
             assert!(one.is_some() && made[n + 1..].iter().all(|other| other != one), "{n}");
         }
         for (purpose, record, chip) in [
-            (Purpose::Set(true), None, true), (Purpose::Set(false), None, false), (Purpose::Unlock, Some(Record { chip: true, ..RECORD }), true),
-            (Purpose::Replace(true), Some(RECORD), false), (Purpose::Replace(false), Some(Record { chip: true, ..RECORD }), true),
+            (Purpose::Set(Part::Tpm), None, true), (Purpose::Set(Part::Nowhere), None, false), (Purpose::Unlock, Some(Record { chip: true, ..RECORD }), true),
+            (Purpose::Replace(Part::Tpm), Some(RECORD), false), (Purpose::Replace(Part::Nowhere), Some(Record { chip: true, ..RECORD }), true),
         ] {
             let mut asking = Asking::new(purpose, record).unwrap();
             let try_it = |asking: &mut Asking| {
@@ -511,7 +523,21 @@ mod tests {
             if let Purpose::Replace(new) = purpose {
                 assert_eq!(asking.answer(record.unwrap(), 0), Verdict::Next);
                 try_it(&mut asking);
-                assert_eq!(try_it(&mut asking), Some(new));
+                assert_eq!(try_it(&mut asking), Some(new != Part::Nowhere));
+            }
+        }
+        // Only a new part is bound: that of the old one is as it is.
+        for (purpose, record) in [(Purpose::Set(Part::TpmForThisStart), None), (Purpose::Replace(Part::TpmForThisStart), Some(Record { chip: true, ..RECORD }))] {
+            let mut asking = Asking::new(purpose, record).unwrap();
+            for known in [true, false].into_iter().filter(|known| !known || record.is_some()) {
+                for _ in 0..1 + usize::from(!known) {
+                    asking.write("long enough");
+                    asking.enter(0);
+                }
+                assert_eq!(asking.work().map(|work| (work.chip, work.start)), Some((true, !known)));
+                if known {
+                    asking.answer(record.unwrap(), 0);
+                }
             }
         }
     }
@@ -552,8 +578,8 @@ mod tests {
 
     #[test]
     fn a_new_one_is_typed_twice() {
-        assert!(Asking::new(Purpose::Set(false), Some(RECORD)).is_none() && Asking::new(Purpose::Unlock, None).is_none());
-        let mut asking = Asking::new(Purpose::Set(true), None).unwrap();
+        assert!(Asking::new(Purpose::Set(Part::Nowhere), Some(RECORD)).is_none() && Asking::new(Purpose::Unlock, None).is_none());
+        let mut asking = Asking::new(Purpose::Set(Part::Tpm), None).unwrap();
         typed(&mut asking, "şşşşşşş");
         assert_eq!((asking.said(), asking.stage(), asking.count()), (Said::TooShort, Stage::New, 0));
         typed(&mut asking, "a long one");
@@ -624,14 +650,14 @@ mod tests {
         assert_eq!(back.answer(RECORD, 0), Verdict::Open);
         assert!(back.busy() && back.work().is_none());
         assert_eq!([back.write("x"), back.escape(), back.enter(0)], [Event::None; 3]);
-        for purpose in [Purpose::Replace(true), Purpose::Remove] {
+        for purpose in [Purpose::Replace(Part::Tpm), Purpose::Remove] {
             assert_eq!(Asking::new(purpose, Some(RECORD)).unwrap().escape(), Event::Left);
         }
     }
 
     #[test]
     fn another_one_or_none_needs_the_present_one() {
-        for (purpose, want) in [(Purpose::Replace(true), Verdict::Next), (Purpose::Remove, Verdict::Remove)] {
+        for (purpose, want) in [(Purpose::Replace(Part::Tpm), Verdict::Next), (Purpose::Remove, Verdict::Remove)] {
             let mut asking = Asking::new(purpose, Some(RECORD)).unwrap();
             asking.write("x");
             asking.enter(0);
@@ -659,7 +685,7 @@ mod tests {
         assert_eq!((asking.write("x"), asking.escape(), asking.enter(100)), (Event::None, Event::None, Event::Left));
         assert_eq!(asking.key(), Some(text));
         let with = Record { spare: true, ..RECORD };
-        for purpose in [Purpose::Unlock, Purpose::Resume, Purpose::Replace(false), Purpose::Remove, Purpose::Spare] {
+        for purpose in [Purpose::Unlock, Purpose::Resume, Purpose::Replace(Part::Nowhere), Purpose::Remove, Purpose::Spare] {
             let mut asking = Asking::new(purpose, Some(with)).unwrap();
             typed(&mut asking, text);
             assert!(asking.work().unwrap().spare == Some(Spare::new([0x5a; recovery_key::KEY])));

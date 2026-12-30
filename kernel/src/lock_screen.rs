@@ -171,7 +171,7 @@ mod tests {
                 assert_eq!(own(word, Language::English), word);
             }
         };
-        for (purpose, known) in [(Purpose::Unlock, true), (Purpose::Resume, true), (Purpose::Set(false), false), (Purpose::Remove, true)] {
+        for (purpose, known) in [(Purpose::Unlock, true), (Purpose::Resume, true), (Purpose::Set(wolfos_model::vault::Part::Nowhere), false), (Purpose::Remove, true)] {
             let mut asking = Asking::new(purpose, known.then_some(record)).unwrap();
             same(&asking);
             asking.escape();

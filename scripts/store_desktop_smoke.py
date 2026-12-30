@@ -128,6 +128,8 @@ def shopping(desktop, shop: Shop, keys: dict[str, Path]) -> None:
     desktop.enter("pkg trust ada", "WOLFOS_DESKTOP_COMMAND name=pkg\r\n")
     begun = len(desktop.output)
     desktop.enter("run store --ca ca.pem &", "WOLFOS_APP_SPAWN name=store pid=")
+    # The number may come a moment later.
+    desktop.wait("\r\n", desktop.output.index(b"WOLFOS_APP_SPAWN name=store pid=", begun))
     pid = int(desktop.text()[begun:].split("WOLFOS_APP_SPAWN name=store pid=")[1].split()[0])
     since(f"WOLFOS_ASK pid={pid} program=store kind=Network name=-\r\n", begun)
     answer(desktop, True)
