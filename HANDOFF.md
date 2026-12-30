@@ -1,5 +1,14 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (18) — 64 parça (0557) bitti, WolfLinux pencereleri başladı
+
+- `pieces` dalı bitti: wolffs 102 sınama, depolama, çok dosya ve 4 dakikalık soak (yeni "büyük dosyalar" bölümüyle) geçti.
+- PR 706 (`376b0a5`) P0 `52740255771` ve uyarı denetimi sürüyor.
+- Yazılıyor (dal `wayland`, `pieces` üstünde): ADR-0558, WolfLinux içinde küçük Wayland sunucusu: memfd, paylaşılan
+  eşlemeler, SCM_RIGHTS, saf protokol `user/linuxabi/src/wayland.rs`, pencereler WolfOS penceresi.
+- Sırada: PR 706 merge ve main P0; sonra 0557 PR'ı.
+- Boş: ADR 0559, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (17) — WolfFS veri hatası düzeltildi; 64 parça (0557) yazılıyor
 
 - main'de (0535'ten beri) ciddi hata: 1 MiB'tan büyük, parça parça yazılan dosya komşu dosyanın bloklarına taşabiliyordu
