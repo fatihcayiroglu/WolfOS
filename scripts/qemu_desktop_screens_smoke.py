@@ -99,12 +99,15 @@ class Guest:
         deadline = time.monotonic() + seconds
         with self.lock:
             while True:
-                bad = next((b for b in BAD + ("QEMU_ENDED",) if b in self.text), None)
+                bad = next((b for b in BAD if b in self.text), None)
                 if bad:
                     raise RuntimeError(f"guest said {bad}")
                 match = re.compile(pattern).search(self.text, start)
                 if match:
                     return match
+                # Only now: it may have said what is waited for and ended at once.
+                if "QEMU_ENDED" in self.text:
+                    raise RuntimeError("QEMU ended")
                 if not self.lock.wait(max(0, deadline - time.monotonic())) and time.monotonic() >= deadline:
                     raise TimeoutError(f"no {pattern!r}")
 
