@@ -83,7 +83,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: does! { "processInfo" process_info; } },
     Own { name: "NSBundle", parent: "NSObject", keeps: None, does: does! {
         "bundlePath" bundle_path; "executablePath" program_path; "bundleIdentifier" none; "infoDictionary" empty_table; "objectForInfoDictionaryKey:" none;
-        "resourcePath" bundle_path; "pathForResource:ofType:" none; "URLForResource:withExtension:" none; "localizedStringForKey:value:table:" localized;
+        "resourcePath" bundle_path; "pathForResource:ofType:" resource; "URLForResource:withExtension:" resource_url; "localizedStringForKey:value:table:" localized;
     }, class_does: does! { "mainBundle" main_bundle; "bundleForClass:" main_bundle; } },
 ];
 
@@ -620,7 +620,8 @@ pub fn find_name(name: &str) -> Option<*const ()> {
                 .or_else(|| run::find_name(name))
                 .or_else(|| styled::find_name(name))
                 .or_else(|| crate::draw::find_name(name))
-                .or_else(|| crate::draw::letters::find_name(name));
+                .or_else(|| crate::draw::letters::find_name(name))
+                .or_else(|| crate::kit::find_name(name));
         }
     })
 }

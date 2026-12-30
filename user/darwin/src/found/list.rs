@@ -61,7 +61,7 @@ pub const CLASSES: &[Own] = &[
         "arrayByAddingObjectsFromArray:" with_all; "isEqual:" is_equal; "isEqualToArray:" is_equal; "hash" count; "copyWithZone:" copy; "mutableCopyWithZone:" mutable_copy;
         "description" description; "countByEnumeratingWithState:objects:count:" go_through; "objectEnumerator" walk; "reverseObjectEnumerator" walk_back;
         "enumerateObjectsUsingBlock:" each; "enumerateObjectsWithOptions:usingBlock:" each_as; "makeObjectsPerformSelector:" tell; "makeObjectsPerformSelector:withObject:" tell;
-        "componentsJoinedByString:" joined; "sortedArrayUsingSelector:" sorted; "sortedArrayUsingComparator:" sorted_by; "sortedArrayUsingFunction:context:" sorted_with;
+        "componentsJoinedByString:" joined; "sortedArrayUsingSelector:" sorted; "sortedArrayUsingComparator:" sorted_by; "sortedArrayUsingDescriptors:" sorted_so; "sortedArrayUsingFunction:context:" sorted_with;
         "subarrayWithRange:" within; "valueForKey:" values; "indexOfObjectPassingTest:" index_passing; "objectsAtIndexes:" at_places; "getObjects:range:" give;
     }, class_does: does! {
         "array" new; "arrayWithObject:" new_one; "arrayWithObjects:" new_these; "arrayWithObjects:count:" new_items; "arrayWithArray:" new_list;
@@ -69,7 +69,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSMutableArray", parent: "NSArray", keeps: None, does: does! {
         "initWithCapacity:" text::init; "addObject:" add; "insertObject:atIndex:" insert; "removeObjectAtIndex:" remove_at; "removeObject:" remove; "removeObjectIdenticalTo:" remove_same;
         "removeLastObject" remove_last; "removeAllObjects" remove_all; "replaceObjectAtIndex:withObject:" replace; "setObject:atIndexedSubscript:" set_at; "addObjectsFromArray:" add_all;
-        "exchangeObjectAtIndex:withObjectAtIndex:" exchange; "removeObjectsInRange:" remove_range; "setArray:" set_list; "sortUsingSelector:" sort; "sortUsingComparator:" sort_by;
+        "exchangeObjectAtIndex:withObjectAtIndex:" exchange; "removeObjectsInRange:" remove_range; "setArray:" set_list; "sortUsingSelector:" sort; "sortUsingComparator:" sort_by; "sortUsingDescriptors:" sort_so;
         "sortUsingFunction:context:" sort_with; "removeObjectsInArray:" remove_these; "removeObjectsAtIndexes:" remove_places;
     }, class_does: does! { "arrayWithCapacity:" new; } },
     Own { name: "NSSet", parent: "NSObject", keeps: keeping::<List>(), does: does! {
@@ -422,6 +422,16 @@ fn reorder(object: Id, all: Vec<Id>) {
     let kept = kept::<List>(object);
     *kept.items.borrow_mut() = all;
     touch(kept);
+}
+extern "C" fn sorted_so(object: Id, _: Sel, by: Id) -> Id {
+    let mut all = items(object);
+    super::files::sort(&mut all, by);
+    make(&all)
+}
+extern "C" fn sort_so(object: Id, _: Sel, by: Id) {
+    let mut all = items(object);
+    super::files::sort(&mut all, by);
+    reorder(object, all);
 }
 extern "C" fn sort(object: Id, _: Sel, name: Sel) {
     reorder(object, in_order(items(object), by_name(name)));

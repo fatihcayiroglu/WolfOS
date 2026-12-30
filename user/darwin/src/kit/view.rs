@@ -388,6 +388,7 @@ fn moved(object: Id) {
     if !view(object).window.get().is_null() {
         layout::wanted(object);
     }
+    super::bars::moved(object);
     crate::found::note::say("NSViewFrameDidChangeNotification", object);
 }
 extern "C" fn bounds(object: Id, _: Sel) -> Rect {

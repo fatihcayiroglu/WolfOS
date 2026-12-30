@@ -29,6 +29,8 @@ pub enum Then {
     Block(usize),
     /// Whom to send what message, with what.
     Message(usize, usize, usize),
+    /// The same, but it is told which alert that was.
+    Alert(usize, usize, usize, usize),
 }
 
 pub struct Window {
@@ -585,6 +587,11 @@ pub fn end_sheet(sheet: Id, answer: isize) {
             // SAFETY: that is what such a message is, as documented.
             let does: extern "C" fn(usize, usize, Id, isize, usize) = unsafe { core::mem::transmute(objc::msg_send as *const ()) };
             does(who, what, sheet, answer, with);
+        }
+        Some(Then::Alert(alert, who, what, with)) if who != 0 && what != 0 => {
+            // SAFETY: as above.
+            let does: extern "C" fn(usize, usize, usize, isize, usize) = unsafe { core::mem::transmute(objc::msg_send as *const ()) };
+            does(who, what, alert, answer, with);
         }
         _ => {}
     }

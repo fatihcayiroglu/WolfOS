@@ -70,8 +70,9 @@ impl Default for Control {
     }
 }
 keeps!(Control);
+/// What a cell stands for: a control that has it, or one of its own.
 #[derive(Default)]
-struct Cell_(Known);
+struct Cell_(Known, Held);
 keeps!(Cell_);
 struct Button {
     title: Held,
@@ -209,8 +210,20 @@ pub const CLASSES: &[Own] = &[
         "controlView" block::same; "setWraps:" set_wraps; "setTruncatesLastVisibleLine:" ignored; "setUsesSingleLineMode:" set_single; "setScrollable:" ignored; "setLineBreakStrategy:" zero_set; "allowsExpansionToolTips" view::no;
         "setAllowsExpansionToolTips:" ignored; "setSendsActionOnEndEditing:" ignored;
     }, class_does: does! { "cellClass" cell_class; "setCellClass:" view::say_no; } },
-    Own { name: "NSCell", parent: "NSObject", keeps: keeping::<Cell_>(), does: does! { "forwardingTargetForSelector:" cell_for; "respondsToSelector:" cell_responds; "controlView" cell_view; "copyWithZone:" found::copy_is_itself; }, class_does: &[] },
+    Own { name: "NSCell", parent: "NSObject", keeps: keeping::<Cell_>(), does: does! {
+        "init" cell_init; "initTextCell:" cell_init_text; "initImageCell:" cell_init_image; "drawWithFrame:inView:" cell_draw; "drawInteriorWithFrame:inView:" cell_draw; "cellSize" cell_size; "forwardingTargetForSelector:" cell_for; "respondsToSelector:" cell_responds; "controlView" cell_view; "copyWithZone:" found::copy_is_itself;
+    }, class_does: &[] },
     Own { name: "NSActionCell", parent: "NSCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSTextFieldCell", parent: "NSActionCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSSecureTextFieldCell", parent: "NSTextFieldCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSSearchFieldCell", parent: "NSTextFieldCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSComboBoxCell", parent: "NSTextFieldCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSButtonCell", parent: "NSActionCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSPopUpButtonCell", parent: "NSButtonCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSSliderCell", parent: "NSActionCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSStepperCell", parent: "NSActionCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSDatePickerCell", parent: "NSActionCell", keeps: None, does: &[], class_does: &[] },
+    Own { name: "NSImageCell", parent: "NSCell", keeps: None, does: &[], class_does: &[] },
     Own { name: "NSButton", parent: "NSControl", keeps: keeping::<Button>(), does: does! {
         "title" title; "setTitle:" set_title; "alternateTitle" other; "setAlternateTitle:" set_other; "attributedTitle" styled_title; "setAttributedTitle:" set_styled_title; "image" image; "setImage:" set_image;
         "alternateImage" other_image; "setAlternateImage:" set_other_image; "imagePosition" place; "setImagePosition:" set_place; "imageScaling" zero; "setImageScaling:" zero_set; "imageHugsTitle" view::no; "setImageHugsTitle:" ignored;
@@ -319,6 +332,10 @@ pub fn ring(object: Id, r: Rect, by: f64) {
 
 pub fn control(object: Id) -> &'static Control {
     kept::<Control>(object)
+}
+/// A view that has no cell of its own does what a cell would.
+pub extern "C" fn same_view(object: Id, _: Sel) -> Id {
+    object
 }
 extern "C" fn init_frame(object: Id, name: Sel, r: Rect) -> Id {
     // They want to be as high as they are, and no more.
@@ -510,18 +527,94 @@ extern "C" fn size_that_fits(object: Id, _: Sel, most: Size) -> Size {
 extern "C" fn cell(object: Id, _: Sel) -> Id {
     let it = control(object);
     if it.cell.get().is_null() {
-        let new = objc::new("NSActionCell");
+        let class = CELLS.iter().find(|one| objc::is_kind(object, objc::class(one.1))).map_or("NSActionCell", |one| one.0);
+        let new = objc::create(objc::class(class), 0);
         kept::<Cell_>(new).0.set(object);
         it.cell.set(new);
         objc::release(new);
     }
     it.cell.get()
 }
+/// Which cells are which controls'. Those that are more than another are first.
+const CELLS: &[(&str, &str)] = &[
+    ("NSSecureTextFieldCell", "NSSecureTextField"), ("NSSearchFieldCell", "NSSearchField"), ("NSComboBoxCell", "NSComboBox"), ("NSTextFieldCell", "NSTextField"), ("NSPopUpButtonCell", "NSPopUpButton"),
+    ("NSButtonCell", "NSButton"), ("NSSliderCell", "NSSlider"), ("NSStepperCell", "NSStepper"), ("NSDatePickerCell", "NSDatePicker"), ("NSImageCell", "NSImageView"),
+];
 extern "C" fn cell_class(_: Id, _: Sel) -> Id {
     objc::class("NSActionCell").cast()
 }
+/// One that no control has is drawn as a control of its own is.
+extern "C" fn cell_init(object: Id, _: Sel) -> Id {
+    let class = CELLS.iter().find(|one| objc::is_kind(object, objc::class(one.0))).map_or("NSTextField", |one| one.1);
+    let new = objc::new(class);
+    if objc::is_kind(new, objc::class("NSTextField")) {
+        send!(new, "setBezeled:", false; ());
+        send!(new, "setDrawsBackground:", false; ());
+        send!(new, "setEditable:", false; ());
+        control(new).ends.set(4);
+    }
+    let it = kept::<Cell_>(object);
+    it.0.set(new);
+    it.1.set(new);
+    objc::release(new);
+    object
+}
+extern "C" fn cell_init_text(object: Id, name: Sel, title: Id) -> Id {
+    cell_init(object, name);
+    let own = control_of(object);
+    if objc::is_kind(own, objc::class("NSButton")) {
+        send!(own, "setTitle:", title; ());
+    } else {
+        send!(own, "setStringValue:", title; ());
+    }
+    object
+}
+extern "C" fn cell_init_image(object: Id, name: Sel, image: Id) -> Id {
+    cell_init(object, name);
+    let own = control_of(object);
+    if objc::responds(own, sel!("setImage:")) {
+        send!(own, "setImage:", image; ());
+    }
+    object
+}
+/// The control a cell stands for.
+pub fn control_of(cell: Id) -> Id {
+    if objc::is_kind(cell, objc::class("NSCell")) { kept::<Cell_>(cell).0.get() } else { cell }
+}
+/// Draw a control that is in no window in an area of what is drawn now.
+pub fn draw_in(object: Id, r: Rect, ink: Option<Colour>) {
+    let Some((context, _)) = draw::current() else { return };
+    view(object).frame.set(Rect { at: Point::default(), size: r.size });
+    let is_field = ink.is_some() && objc::is_kind(object, objc::class("NSTextField"));
+    let old = if is_field { send!(object, "textColor") } else { null_mut() };
+    if let Some(ink) = ink.filter(|_| is_field) {
+        send!(object, "setTextColor:", colour::make(ink); ());
+    }
+    if objc::is_kind(object, objc::class("NSTextField")) {
+        super::writing::relay(object);
+    }
+    context.save();
+    context.go_by(&wolfos_cocoa::shape::Matrix { tx: r.at.x, ty: r.at.y, ..wolfos_cocoa::shape::Matrix::SAME });
+    context.clip_to(&colour::rect(view::area(object)), false);
+    send!(object, "drawRect:", view::area(object); ());
+    context.restore();
+    if is_field {
+        send!(object, "setTextColor:", old; ());
+    }
+}
+extern "C" fn cell_draw(object: Id, _: Sel, r: Rect, _: Id) {
+    let own = control_of(object);
+    if !own.is_null() {
+        draw_in(own, r, None);
+    }
+}
+extern "C" fn cell_size(object: Id, _: Sel) -> Size {
+    let own = control_of(object);
+    if own.is_null() { Size::default() } else { view::own_size(own) }
+}
 extern "C" fn cell_view(object: Id, _: Sel) -> Id {
-    kept::<Cell_>(object).0.get()
+    let it = kept::<Cell_>(object);
+    if it.1.get().is_null() { it.0.get() } else { null_mut() }
 }
 extern "C" fn cell_for(object: Id, _: Sel, _: Sel) -> Id {
     kept::<Cell_>(object).0.get()

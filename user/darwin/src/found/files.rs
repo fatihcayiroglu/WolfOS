@@ -1,0 +1,398 @@
+//! Files as programs name them: `NSURL`, `NSFileManager`; and `NSSortDescriptor`.
+
+use alloc::{format, string::String, vec::Vec};
+use core::{cell::Cell, ptr::null_mut};
+
+use super::{Held, dates, list, number, one_for_all, put_error, table, text};
+use crate::{
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
+    raw::{get, put},
+};
+
+#[derive(Default)]
+struct Url {
+    /// All of it as it is written.
+    written: Held,
+}
+keeps!(Url);
+#[derive(Default)]
+struct Order {
+    key: Held,
+    up: Cell<bool>,
+    by: Cell<usize>,
+}
+keeps!(Order);
+
+pub const CLASSES: &[Own] = &[
+    Own { name: "NSURL", parent: "NSObject", keeps: keeping::<Url>(), does: does! {
+        "initWithString:" init; "initFileURLWithPath:" init_file; "absoluteString" written; "relativeString" written; "description" written; "path" path; "relativePath" path; "scheme" scheme; "host" host; "query" query;
+        "lastPathComponent" last; "pathExtension" ending; "isFileURL" is_file; "fileSystemRepresentation" bytes; "URLByAppendingPathComponent:" with; "URLByAppendingPathComponent:isDirectory:" with_kind;
+        "URLByDeletingLastPathComponent" without; "standardizedURL" crate::block::same; "absoluteURL" crate::block::same; "isEqual:" is_equal; "hash" hash; "copyWithZone:" super::copy_is_itself;
+        "startAccessingSecurityScopedResource" there; "stopAccessingSecurityScopedResource" crate::block::nothing; "getResourceValue:forKey:error:" resource;
+    }, class_does: does! { "URLWithString:" new; "fileURLWithPath:" new_file; "fileURLWithPath:isDirectory:" new_file_kind; } },
+    Own { name: "NSFileManager", parent: "NSObject", keeps: None, does: does! {
+        "fileExistsAtPath:" exists; "fileExistsAtPath:isDirectory:" exists_as; "isReadableFileAtPath:" can::<4>; "isWritableFileAtPath:" can::<2>; "isExecutableFileAtPath:" can::<1>; "contentsOfDirectoryAtPath:error:" inside;
+        "contentsAtPath:" contents; "createFileAtPath:contents:attributes:" create; "createDirectoryAtPath:withIntermediateDirectories:attributes:error:" create_folder; "removeItemAtPath:error:" remove;
+        "moveItemAtPath:toPath:error:" rename; "copyItemAtPath:toPath:error:" copy; "currentDirectoryPath" here; "attributesOfItemAtPath:error:" facts; "homeDirectoryForCurrentUser" home; "displayNameAtPath:" shown;
+        "stringWithFileSystemRepresentation:length:" from_bytes; "URLsForDirectory:inDomains:" places;
+    }, class_does: does! { "defaultManager" manager; } },
+    Own { name: "NSSortDescriptor", parent: "NSObject", keeps: keeping::<Order>(), does: does! {
+        "initWithKey:ascending:" order_init; "initWithKey:ascending:selector:" order_init_by; "key" order_key; "ascending" order_up; "selector" order_by; "compareObject:toObject:" order_compare;
+        "reversedSortDescriptor" order_back; "copyWithZone:" super::copy_is_itself;
+    }, class_does: does! { "sortDescriptorWithKey:ascending:" order_new; "sortDescriptorWithKey:ascending:selector:" order_new_by; } },
+];
+
+fn url(object: Id) -> String {
+    text::shown(kept::<Url>(object).written.get())
+}
+fn is_plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"/-_.~!$&'()*+,;=:@".contains(&byte)
+}
+fn of_path(path: &str) -> String {
+    let whole = if path.starts_with('/') { String::from(path) } else { format!("{}/{path}", current()) };
+    let mut out = String::from("file://");
+    for byte in whole.bytes() {
+        if is_plain(byte) { out.push(byte.into()) } else { out.push_str(&format!("%{byte:02X}")) }
+    }
+    out
+}
+fn current() -> String {
+    let mut room = [0u8; 4096];
+    let count = sys!(79, room.as_mut_ptr(), room.len()).unwrap_or(1) as usize;
+    String::from_utf8_lossy(&room[..count.saturating_sub(1)]).into_owned()
+}
+/// What a URL's path is, without its signs for letters.
+fn path_in(written: &str) -> String {
+    let rest = written.split_once("://").map_or(written, |two| two.1.find('/').map_or("", |at| &two.1[at..]));
+    let rest = rest.split(['?', '#']).next().unwrap_or_default().as_bytes();
+    let mut out = Vec::new();
+    let mut n = 0;
+    while n < rest.len() {
+        let code = (rest[n] == b'%').then(|| rest.get(n + 1..n + 3)).flatten().and_then(|two| u8::from_str_radix(core::str::from_utf8(two).ok()?, 16).ok());
+        out.push(code.unwrap_or(rest[n]));
+        n += if code.is_some() { 3 } else { 1 };
+    }
+    let mut path = String::from_utf8_lossy(&out).into_owned();
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    path
+}
+pub fn path_of(object: Id) -> String {
+    if object.is_null() { String::new() } else { path_in(&url(object)) }
+}
+extern "C" fn init(object: Id, _: Sel, from: Id) -> Id {
+    if from.is_null() || text::shown(from).contains([' ', '\n']) {
+        objc::release(object);
+        return null_mut();
+    }
+    kept::<Url>(object).written.set_copy(from);
+    object
+}
+extern "C" fn init_file(object: Id, _: Sel, path: Id) -> Id {
+    kept::<Url>(object).written.set(text::make(&of_path(&text::shown(path))));
+    object
+}
+extern "C" fn new(_: Id, name: Sel, from: Id) -> Id {
+    objc::autorelease(init(objc::create(objc::class("NSURL"), 0), name, from))
+}
+extern "C" fn new_file(_: Id, name: Sel, path: Id) -> Id {
+    objc::autorelease(init_file(objc::create(objc::class("NSURL"), 0), name, path))
+}
+extern "C" fn new_file_kind(class: Id, name: Sel, path: Id, _: bool) -> Id {
+    new_file(class, name, path)
+}
+pub fn make(path: &str) -> Id {
+    new_file(null_mut(), core::ptr::null(), text::make(path))
+}
+extern "C" fn written(object: Id, _: Sel) -> Id {
+    kept::<Url>(object).written.get()
+}
+extern "C" fn path(object: Id, _: Sel) -> Id {
+    text::make(&path_of(object))
+}
+extern "C" fn scheme(object: Id, _: Sel) -> Id {
+    url(object).split_once(':').map_or(null_mut(), |two| text::make(two.0))
+}
+extern "C" fn host(object: Id, _: Sel) -> Id {
+    let all = url(object);
+    let host = all.split_once("://").map_or("", |two| two.1.split(['/', '?', '#', ':']).next().unwrap_or_default());
+    if host.is_empty() { null_mut() } else { text::make(host) }
+}
+extern "C" fn query(object: Id, _: Sel) -> Id {
+    url(object).split_once('?').map_or(null_mut(), |two| text::make(two.1.split('#').next().unwrap_or_default()))
+}
+extern "C" fn last(object: Id, _: Sel) -> Id {
+    text::make(path_of(object).rsplit('/').next().unwrap_or_default())
+}
+extern "C" fn ending(object: Id, _: Sel) -> Id {
+    let path = path_of(object);
+    let name = path.rsplit('/').next().unwrap_or_default();
+    text::make(name.rsplit_once('.').map_or("", |two| two.1))
+}
+extern "C" fn is_file(object: Id, _: Sel) -> bool {
+    url(object).starts_with("file:")
+}
+extern "C" fn there(_: Id, _: Sel) -> bool {
+    true
+}
+extern "C" fn bytes(object: Id, _: Sel) -> *const u8 {
+    send!(path(object, core::ptr::null()), "UTF8String"; *const u8)
+}
+extern "C" fn with(object: Id, _: Sel, name: Id) -> Id {
+    let all = path_of(object);
+    make(&format!("{}/{}", all.trim_end_matches('/'), text::shown(name)))
+}
+extern "C" fn with_kind(object: Id, name: Sel, part: Id, _: bool) -> Id {
+    with(object, name, part)
+}
+extern "C" fn without(object: Id, _: Sel) -> Id {
+    let all = path_of(object);
+    make(all.rsplit_once('/').map_or("/", |two| if two.0.is_empty() { "/" } else { two.0 }))
+}
+extern "C" fn is_equal(object: Id, _: Sel, other: Id) -> bool {
+    objc::is_kind(other, objc::class("NSURL")) && url(object) == url(other)
+}
+extern "C" fn hash(object: Id, _: Sel) -> usize {
+    send!(kept::<Url>(object).written.get(), "hash"; usize)
+}
+extern "C" fn resource(object: Id, _: Sel, to: *mut Id, key: Id, _: *mut Id) -> bool {
+    let value = match text::shown(key).as_str() {
+        "NSURLIsDirectoryKey" => number::truth(kind(&path_of(object)) == Some(true)),
+        "NSURLNameKey" => last(object, core::ptr::null()),
+        _ => null_mut(),
+    };
+    put(to, value);
+    !value.is_null()
+}
+
+// Files.
+
+fn cut(path: &str) -> Vec<u8> {
+    [path.as_bytes(), b"\0"].concat()
+}
+/// What Linux tells of a file: its kind, size, and when it was changed.
+fn told(path: &str) -> Option<(u32, u64, i64)> {
+    let mut room = [0u64; 18];
+    sys!(4, cut(path).as_ptr(), room.as_mut_ptr()).ok()?;
+    Some((room[3] as u32, room[6], room[11] as i64))
+}
+/// Whether something is a folder, if it is there.
+pub fn kind(path: &str) -> Option<bool> {
+    told(path).map(|told| told.0 & 0xf000 == 0x4000)
+}
+/// The names in a folder, in the order of the alphabet.
+pub fn names(path: &str) -> Option<Vec<String>> {
+    let file = sys!(2, cut(path).as_ptr(), 0x9_0000).ok()?;
+    let (mut all, mut room) = (Vec::new(), alloc::vec![0u8; 16384]);
+    while let Ok(count) = sys!(217, file, room.as_mut_ptr(), room.len()) {
+        if count <= 0 {
+            break;
+        }
+        let mut at = 0;
+        while at + 19 < count as usize {
+            let long = usize::from(u16::from_le_bytes([room[at + 16], room[at + 17]]));
+            let name = room[at + 19..(at + long).min(room.len())].split(|&byte| byte == 0).next().unwrap_or_default();
+            if !matches!(name, b"." | b"..") {
+                all.push(String::from_utf8_lossy(name).into_owned());
+            }
+            at += long.max(20);
+        }
+    }
+    let _ = sys!(3, file);
+    all.sort_by_key(|name| name.to_lowercase());
+    Some(all)
+}
+extern "C" fn manager(_: Id, _: Sel) -> Id {
+    one_for_all!("NSFileManager")
+}
+extern "C" fn exists(_: Id, _: Sel, path: Id) -> bool {
+    kind(&text::shown(path)).is_some()
+}
+extern "C" fn exists_as(_: Id, _: Sel, path: Id, folder: *mut bool) -> bool {
+    let kind = kind(&text::shown(path));
+    if !folder.is_null() {
+        put(folder, kind == Some(true));
+    }
+    kind.is_some()
+}
+extern "C" fn can<const N: i32>(_: Id, _: Sel, path: Id) -> bool {
+    sys!(21, cut(&text::shown(path)).as_ptr(), N).is_ok()
+}
+/// 260: there is no such file; 512: it can't be written.
+fn failed(error: *mut Id, code: i64) {
+    put_error(error, "NSCocoaErrorDomain", code);
+}
+extern "C" fn inside(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
+    let Some(all) = names(&text::shown(path)) else {
+        failed(error, 260);
+        return null_mut();
+    };
+    let all: Vec<Id> = all.iter().map(|name| text::make(name)).collect();
+    list::make(&all)
+}
+extern "C" fn contents(_: Id, _: Sel, path: Id) -> Id {
+    list::read_file(&text::shown(path)).map_or(null_mut(), list::data)
+}
+extern "C" fn create(_: Id, _: Sel, path: Id, data: Id, _: Id) -> bool {
+    let bytes = if data.is_null() { Vec::new() } else { list::bytes_of(data) };
+    list::write_file(&text::shown(path), &bytes)
+}
+extern "C" fn create_folder(_: Id, _: Sel, path: Id, whole: bool, _: Id, error: *mut Id) -> bool {
+    let path = text::shown(path);
+    if whole {
+        for (at, _) in path.match_indices('/').skip(1) {
+            let _ = sys!(83, cut(&path[..at]).as_ptr(), 0o777);
+        }
+    }
+    let done = sys!(83, cut(&path).as_ptr(), 0o777).is_ok() || whole && kind(&path) == Some(true);
+    if !done {
+        failed(error, 512);
+    }
+    done
+}
+/// Remove a file, or a folder and all in it.
+fn drop_all(path: &str) -> bool {
+    // A link is only itself.
+    let mut room = [0u64; 18];
+    if sys!(6, cut(path).as_ptr(), room.as_mut_ptr()).is_err() {
+        return false;
+    }
+    if room[3] as u32 & 0xf000 != 0x4000 {
+        return sys!(87, cut(path).as_ptr()).is_ok();
+    }
+    names(path).unwrap_or_default().iter().all(|name| drop_all(&format!("{path}/{name}"))) && sys!(84, cut(path).as_ptr()).is_ok()
+}
+extern "C" fn remove(_: Id, _: Sel, path: Id, error: *mut Id) -> bool {
+    let done = drop_all(&text::shown(path));
+    if !done {
+        failed(error, 4);
+    }
+    done
+}
+extern "C" fn rename(_: Id, _: Sel, from: Id, to: Id, error: *mut Id) -> bool {
+    let (from, to) = (text::shown(from), text::shown(to));
+    let done = kind(&to).is_none() && sys!(82, cut(&from).as_ptr(), cut(&to).as_ptr()).is_ok();
+    if !done {
+        failed(error, 512);
+    }
+    done
+}
+fn copy_all(from: &str, to: &str) -> bool {
+    if kind(from) == Some(true) {
+        return sys!(83, cut(to).as_ptr(), 0o777).is_ok() && names(from).unwrap_or_default().iter().all(|name| copy_all(&format!("{from}/{name}"), &format!("{to}/{name}")));
+    }
+    list::read_file(from).is_some_and(|bytes| list::write_file(to, &bytes))
+}
+extern "C" fn copy(_: Id, _: Sel, from: Id, to: Id, error: *mut Id) -> bool {
+    let (from, to) = (text::shown(from), text::shown(to));
+    // Not into itself, which would never end.
+    let done = kind(&to).is_none() && !to.starts_with(&format!("{from}/")) && copy_all(&from, &to);
+    if !done {
+        failed(error, 512);
+    }
+    done
+}
+extern "C" fn here(_: Id, _: Sel) -> Id {
+    text::make(&current())
+}
+extern "C" fn facts(_: Id, _: Sel, path: Id, error: *mut Id) -> Id {
+    let Some((mode, size, time)) = told(&text::shown(path)) else {
+        failed(error, 260);
+        return null_mut();
+    };
+    let kind = match mode & 0xf000 {
+        0x4000 => "NSFileTypeDirectory",
+        0xa000 => "NSFileTypeSymbolicLink",
+        _ => "NSFileTypeRegular",
+    };
+    table::make(&[
+        (text::make("NSFileSize"), number::unsigned(size)),
+        (text::make("NSFileType"), text::make(kind)),
+        (text::make("NSFilePosixPermissions"), number::whole((mode & 0o7777).into())),
+        (text::make("NSFileModificationDate"), dates::make(time as f64 - dates::FROM)),
+    ])
+}
+extern "C" fn home(_: Id, _: Sel) -> Id {
+    make(&text::home())
+}
+extern "C" fn shown(_: Id, _: Sel, path: Id) -> Id {
+    text::make(text::shown(path).trim_end_matches('/').rsplit('/').next().unwrap_or_default())
+}
+extern "C" fn from_bytes(_: Id, _: Sel, at: *const u8, count: usize) -> Id {
+    let bytes: Vec<u8> = (0..count).map(|n| get(at.wrapping_add(n))).collect();
+    text::make(&String::from_utf8_lossy(&bytes))
+}
+/// `NSSearchPathDirectory`: all are in the person's own folder.
+extern "C" fn places(_: Id, _: Sel, which: usize, _: usize) -> Id {
+    list::make(&[make(&place(which))])
+}
+pub fn place(which: usize) -> String {
+    let name = match which {
+        5 => "/Library",
+        9 => "/Documents",
+        12 => "/Desktop",
+        13 => "/Library/Caches",
+        14 => "/Library/Application Support",
+        15 => "/Downloads",
+        _ => "",
+    };
+    text::home() + name
+}
+
+// How lists are ordered.
+
+fn order(object: Id) -> &'static Order {
+    kept::<Order>(object)
+}
+extern "C" fn order_init(object: Id, name: Sel, key: Id, up: bool) -> Id {
+    order_init_by(object, name, key, up, objc::name(b"compare:"))
+}
+extern "C" fn order_init_by(object: Id, _: Sel, key: Id, up: bool, by: Sel) -> Id {
+    let it = order(object);
+    it.key.set_copy(key);
+    it.up.set(up);
+    it.by.set(by as usize);
+    object
+}
+extern "C" fn order_new(class: Id, _: Sel, key: Id, up: bool) -> Id {
+    objc::autorelease(send!(send!(class, "alloc"), "initWithKey:ascending:", key, up))
+}
+extern "C" fn order_new_by(class: Id, _: Sel, key: Id, up: bool, by: Sel) -> Id {
+    objc::autorelease(send!(send!(class, "alloc"), "initWithKey:ascending:selector:", key, up, by))
+}
+extern "C" fn order_key(object: Id, _: Sel) -> Id {
+    order(object).key.get()
+}
+extern "C" fn order_up(object: Id, _: Sel) -> bool {
+    order(object).up.get()
+}
+extern "C" fn order_by(object: Id, _: Sel) -> Sel {
+    order(object).by.get() as Sel
+}
+/// What an object says of itself for a key: the message of that name, or what a
+/// table has.
+fn value_of(object: Id, key: Id) -> Id {
+    if key.is_null() || matches!(text::shown(key).as_str(), "" | "self") {
+        return object;
+    }
+    send!(object, "valueForKey:", key)
+}
+extern "C" fn order_compare(object: Id, _: Sel, a: Id, b: Id) -> isize {
+    let it = order(object);
+    let (a, b) = (value_of(a, it.key.get()), value_of(b, it.key.get()));
+    let by = it.by.get() as Sel;
+    let order = if a.is_null() || b.is_null() { isize::from(!a.is_null()) - isize::from(!b.is_null()) } else { super::perform(a, by, by, b, null_mut()) as isize };
+    if it.up.get() { order } else { -order }
+}
+extern "C" fn order_back(object: Id, name: Sel) -> Id {
+    let it = order(object);
+    objc::autorelease(order_init_by(objc::new("NSSortDescriptor"), name, it.key.get(), !it.up.get(), it.by.get() as Sel))
+}
+/// Order a list by one descriptor after the other.
+pub fn sort(all: &mut [Id], by: Id) {
+    let by = list::items(by);
+    all.sort_by(|&a, &b| {
+        by.iter().map(|&one| send!(one, "compareObject:toObject:", a, b; isize)).find(|&order| order != 0).unwrap_or(0).cmp(&0)
+    });
+}

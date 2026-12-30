@@ -4,6 +4,7 @@ use crate::objc::Own;
 
 pub mod app;
 pub mod bars;
+pub mod boxes;
 pub mod colour;
 pub mod control;
 pub mod desk;
@@ -19,7 +20,7 @@ pub mod window;
 pub mod writing;
 
 pub const CLASSES: &[&[Own]] = &[
-    colour::CLASSES, event::CLASSES, app::CLASSES, view::CLASSES, window::CLASSES, layout::CLASSES, menu::CLASSES, control::CLASSES, field::CLASSES, writing::CLASSES, bars::CLASSES, dates::CLASSES,
+    colour::CLASSES, event::CLASSES, app::CLASSES, view::CLASSES, window::CLASSES, layout::CLASSES, menu::CLASSES, control::CLASSES, field::CLASSES, writing::CLASSES, bars::CLASSES, boxes::CLASSES, dates::CLASSES,
     table::CLASSES, panel::CLASSES,
 ];
 
