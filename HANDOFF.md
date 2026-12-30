@@ -1,5 +1,13 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (15) — WASAPI ve DirectSound (0555)
+
+- `pe32` üstünde 0555: Windows programları WASAPI ve DirectSound ile de çalar; ses sınaması 64 ve 32 bitte örnek örnek geçti
+  (SDL2 üç yolun her biriyle). `make test` `8431b48` için uyarısız geçti.
+- `qemu_desktop_screens_smoke.py`: makine beklenen satırı yazıp hemen kapanınca sınama yanlışlıkla kırmızı oluyordu, düzeldi.
+- Sırada: Windows masaüstü sınaması yeni kodla, sonra PR 706'ya tek itiş (0554, 0555, CI düzeltmesi), tam P0 ve uyarı denetimi.
+- Boş: ADR 0556, sistem çağrısı 103.
+
 ## Güncelleme 2026-12-30 (14) — PR 706, Bluetooth sayfası (0554)
 
 - PR 706'nın ilk CI'ında (`defee09`) `desktop-programs` kırmızıydı: `win typed`, 2 işlemci. Kök neden: ebeveyn çocuğunu beklerken
