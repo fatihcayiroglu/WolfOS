@@ -26,6 +26,8 @@ RUNS = [(SCHEMAS, 0), ("linux sh /edit.sh", 0), ("linux gtk3-widget-factory", 0)
 TEXT = "wolves write"
 # A line of the title of a window that is as high as the screen lets it.
 TITLE = 34
+# What GTK's own demonstration needs with the fonts it has here.
+WIDE = 1233
 
 
 def title(desktop, words: str, at: int) -> int:
@@ -98,8 +100,8 @@ def use_controls(desktop, start: str, name: str) -> None:
     title(desktop, "gtk3-widget-factory", at)
     with tempfile.TemporaryDirectory(prefix="wolfos-gtk-") as tmp:
         person = Person(desktop, Path(tmp))
-        # It makes itself wider a few times, as its texts come.
-        left, right = still("the controls", lambda: across(person), lambda ends: ends[1] > 1100, 5)
+        # It makes itself wider a few times, as its texts come: so wide at last.
+        left, right = still("the controls", lambda: across(person), lambda ends: ends[1] - ends[0] == WIDE)
         window = Window(person, right - left, 727, left, 48)
         with window.changes("what is typed", (12, 238, 150, 262)):
             window.click(250, 250)
