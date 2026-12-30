@@ -1,5 +1,19 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme 2026-12-30 (9) — PE32 devri, soak, USB ağı
+
+- main `d2bf5bb`: kendi P0'ı (52687604957) tamamen yeşil.
+- PR 705 head `246dd58` (0544 + 0546): uyarı denetimi yeşil, P0 `52696049857` sürüyor. Yeşil olunca merge edilir, sonra main'in P0'ı.
+- Yerel dal `pe32` (705'in üstünde, bu yedekte): 0545 PE32, `win`/`win32` devri, `.exe` ve ilk baytlarına göre Linux/macOS programı
+  açan WolfFiles; 0547 soak (P0'da üçüncü iş `desktop-programs`); 0548 USB ağları (`1e508c4`).
+- 0547: 20 dakikada 113 tur, 1243 program; bellek ve disk aynı kaldı.
+- 0548: ECM, NCM, RNDIS. Model `model/src/usb_net.rs`, çekirdek `usb_host/network.rs`, yönlendirme `net_route.rs`.
+  `make desktop-usb-network-smoke` dört bölümüyle geçti. Fiziksel aygıt denenmedi. Diğer USB sınamaları koşuyor.
+- Windows (1/2 işlemci × 32/64 bit), Linux, macOS sınamaları `c8efcce`e kadar geçti. `pe32` üzerinde tam `make test` ve P0 koşmadı.
+- Deneme kolaylığı: `scripts/usbredir_network_device.py` yazılım telefonu ve adaptörüdür, çerçeveleri UDP ile QEMU'nun ağına gider.
+- Sırada: 705 merge, pe32'nin yerel kapısı, yeni PR; sonra donanım, uygulama ve güvenlik kalemleri.
+- Boş: ADR 0549, sistem çağrısı 98.
+
 ## Güncelleme 2026-12-30 (8) — 32 bitlik Windows, PR 705'te kurulum hatası
 
 - PR 704 merge edildi (main `d2bf5bb`). main'in kendi P0'ı sürüyor, henüz doğrulanmadı.
