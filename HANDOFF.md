@@ -1,5 +1,17 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (26) — 2026-12-30, 19.20 UTC: GTK programları (ADR-0562, 0563)
+
+- #711 head `9caaa3e6`: `compare`, `desktop-programs` yeşil; `normal-boot`, `build-and-boot` sürüyor. O bitmeden dala yeni commit itilmez;
+  yeni commit'ler yalnızca burada (yedekte) ve yerelde.
+- ADR-0562: çekirdekteki programlar LZMA ile paketli, kalıp 10,45 MB yerine 8,67 MB.
+- ADR-0563: pencere 1920x1080'e dek (çağrı 104), `/proc` dosyaları, `inotify`, birimdeki yer (çağrı 105: `statfs`, `GetDiskFreeSpaceEx`, `NSFileManager`).
+  Ubuntu'nun `l3afpad`i WolfOS'ta yazıyor ve GTK'nın dosya penceresiyle kaydediyor. `gtk3-widget-factory` sonsuz döngüdeydi:
+  KDE çerçeve iletişim kuralında istenen kip geri söylenmeliydi; düzeltildi, QEMU'da denenecek.
+- Sürüyor: `scripts/linux_gtk_programs.py` (70 sabit paket) ve `scripts/qemu_desktop_gtk_smoke.py`; Makefile ve p0.yml'ye eklenecek (`desktop-gtk-smoke`).
+- Sonra: bütün masaüstü smoke'ları, #711 birleşince 0562/0563 için yeni PR.
+- Boş: ADR 0564, sistem çağrısı 106.
+
 ## Güncelleme (25) — 2026-12-30, 18.00 UTC: ana oturum devralındı (dal `claude/sweet-darwin-ihya4k`, yedek `backup/sweet-darwin`)
 
 - main `da3f34e` (#708): üç P0 denetimi yeşil. #709 (A-01) head `964b86d1`: üçü de yeşil, birleştirilmedi (tarayıcı oturumunun payı).
