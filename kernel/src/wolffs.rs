@@ -83,6 +83,10 @@
 //! A file lies in up to 64 runs since ADR-0557. While there may be one in more
 //! than the 16 older kernels read, the volume says `SPLIT`.
 //!
+//! A name has up to 255 bytes since ADR-0564: what is behind its first 32 lies in
+//! name records, which `names` reads and writes, and a path up to 32 names. While
+//! there may be one that older kernels don't read, the volume says `SPELLED`.
+//!
 //! Not yet: concurrent access. No allocation, no unsafe.
 
 #[cfg(any(test, wolfos_desktop))]
@@ -93,6 +97,9 @@ mod parts;
 pub mod seal;
 #[cfg(any(test, wolfos_desktop))]
 pub use seal::Seal;
+#[path = "wolffs_names.rs"]
+mod names;
+use names::MORE_RECORDS;
 #[path = "wolffs_pages.rs"]
 mod pages;
 use pages::{Index, MAX_PAGES, Page};
@@ -104,7 +111,9 @@ pub const ENTRY_BYTES: usize = 64;
 /// Dates count seconds from the start of 2000, which is itself "unknown".
 #[cfg(any(test, wolfos_desktop))]
 const DATES_FROM: u64 = 946_684_800;
-pub const NAME_BYTES: usize = 32;
+/// The longest name, and the part of it that is in the entry itself.
+pub const NAME_BYTES: usize = wolfos_model::vfs_path::WOLF_NAME_BYTES;
+const HEAD: usize = 32;
 /// Entries in the directory, at every block size: two 4096-byte blocks,
 /// or sixteen 512-byte blocks (ADR-0220).
 #[cfg(any(test, feature = "nvme-wolffs-smoke", feature = "ahci-wolffs-smoke"))]
@@ -117,6 +126,8 @@ const NARROW_FILES: usize = 4096 / ENTRY_BYTES;
 #[cfg(any(test, wolffs_writer))]
 const MIDDLE_FILES: usize = 128;
 const SLOTS: u64 = 2;
+/// The bits of an entry's size; the others are its `more`.
+const SIZE_BITS: u32 = 48;
 const SUPER_BYTES: usize = 48;
 
 pub trait Disk {
@@ -200,7 +211,7 @@ pub enum Error {
     #[cfg(any(test, wolffs_writer))]
     AlreadyExists,
     /// The path, or a directory moved there, would nest deeper than
-    /// `MAX_DEPTH` names.
+    /// `MAX_DEPTH` names, or it is longer than `PATH_BYTES`.
     TooDeep,
     /// A directory cannot move into itself or anything below it.
     #[cfg(any(test, wolffs_writer))]
@@ -237,10 +248,14 @@ const FEW_RECORDS: usize = 5;
 #[cfg(any(test, wolffs_writer))]
 pub const MAX_RUNS: usize = 1 + MAX_RECORDS * RUNS_PER_RECORD;
 
-/// The most names a path may hold, its last one included (ADR-0209).
-pub const MAX_DEPTH: usize = 8;
-/// The longest path, with a '/' between names.
-pub const PATH_BYTES: usize = MAX_DEPTH * (NAME_BYTES + 1) - 1;
+/// The most names a path may hold, its last one included (ADR-0209), and those
+/// that kernels from before ADR-0564 read.
+pub const MAX_DEPTH: usize = wolfos_model::vfs_path::WOLF_DEPTH;
+const FEW_NAMES: usize = 8;
+/// The longest path a program or a person can name, with a '/' between names. A
+/// folder may be moved to where what is in it has a longer one: it is reached
+/// again once a folder above it is moved or gets a shorter name.
+pub const PATH_BYTES: usize = wolfos_model::vfs_path::WOLF_PATH_BYTES;
 
 #[path = "recovery_path_contract.rs"]
 mod recovery_path_contract;
@@ -292,7 +307,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
 }
 
-/// A file name: 1 to 32 bytes of text that `may_name` takes (ADR-0453), in
+/// A file name: 1 to 255 bytes of text that `may_name` takes (ADR-0453), in
 /// which a name has one spelling and hides nothing; no `/`. All printable
 /// ASCII still does, so older volumes read as before.
 pub fn valid_name(name: &str) -> bool {
@@ -301,8 +316,12 @@ pub fn valid_name(name: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
-    name: [u8; NAME_BYTES],
-    name_len: u8,
+    /// Zeros behind its end. Of one that is read from its slot alone only the
+    /// first `HEAD` bytes, with `more` saying where the rest is.
+    name: names::Text,
+    name_len: u16,
+    /// The slot of its first name record, and one; 0 if the name has none.
+    more: u16,
     pub size: u64,
     pub first: u64,
     pub count: u64,
@@ -324,8 +343,9 @@ pub struct Entry {
 
 impl Entry {
     const EMPTY: Self = Self {
-        name: [0; NAME_BYTES],
+        name: [0; names::TEXT],
         name_len: 0,
+        more: 0,
         size: 0,
         first: 0,
         count: 0,
@@ -404,8 +424,8 @@ impl Entry {
             out[62] = 2;
             return;
         }
-        out[..NAME_BYTES].copy_from_slice(&self.name);
-        out[32..40].copy_from_slice(&self.size.to_le_bytes());
+        out[..HEAD].copy_from_slice(&self.name[..HEAD]);
+        out[32..40].copy_from_slice(&(self.size | u64::from(self.more) << SIZE_BITS).to_le_bytes());
         out[40..48].copy_from_slice(&self.first.to_le_bytes());
         out[48..56].copy_from_slice(&(self.count | u64::from(self.date) << 32).to_le_bytes());
         out[56..60].copy_from_slice(&self.crc.to_le_bytes());
@@ -415,9 +435,9 @@ impl Entry {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        // The kind is 0 file, 1 directory or 2 extent record.
+        // The kind is 0 file, 1 directory, 2 extent record or 3 name record.
         let (kind, tag) = (Self::kind_of(bytes), Self::tag_of(bytes));
-        if kind > 2 || (tag != 0 && (kind == 2 || !cfg!(any(test, wolfos_desktop)))) {
+        if tag != 0 && (kind >= 2 || !cfg!(any(test, wolfos_desktop))) {
             return Err(Error::Corrupt);
         }
         if tag != 0 {
@@ -438,8 +458,15 @@ impl Entry {
             }
             return Ok(record);
         }
-        let name = &bytes[..NAME_BYTES];
-        let name_len = name.iter().position(|&b| b == 0).unwrap_or(NAME_BYTES);
+        if kind == 3 {
+            // The rest is told by whose it is (`names`).
+            return Ok(Self::parse(bytes));
+        }
+        let name = &bytes[..HEAD];
+        let name_len = name.iter().position(|&b| b == 0).unwrap_or(HEAD);
+        if name_len == HEAD && names::more_of(bytes) != 0 {
+            return Ok(Self::parse(bytes));
+        }
         if name_len == 0 {
             // An empty entry is all zeros.
             return if bytes[..ENTRY_BYTES].iter().all(|&b| b == 0) {
@@ -449,7 +476,7 @@ impl Entry {
             };
         }
         let text = core::str::from_utf8(&name[..name_len]).map_err(|_| Error::Corrupt)?;
-        if !valid_name(text) || name[name_len..].iter().any(|&b| b != 0) {
+        if !valid_name(text) || name[name_len..].iter().any(|&b| b != 0) || names::more_of(bytes) != 0 {
             return Err(Error::Corrupt);
         }
         Ok(Self::parse(bytes))
@@ -472,17 +499,21 @@ impl Entry {
                 ..Self::EMPTY
             };
         }
-        let mut name = [0u8; NAME_BYTES];
-        name.copy_from_slice(&bytes[..NAME_BYTES]);
-        let name_len = name.iter().position(|&b| b == 0).unwrap_or(NAME_BYTES);
+        if Self::kind_of(bytes) == 3 {
+            return Self { record: true, parent: u16::from_le_bytes([bytes[0], bytes[1]]), ..Self::EMPTY };
+        }
+        let mut name = [0u8; names::TEXT];
+        name[..HEAD].copy_from_slice(&bytes[..HEAD]);
+        let name_len = name[..HEAD].iter().position(|&b| b == 0).unwrap_or(HEAD);
         if name_len == 0 && tag == 0 {
             return Self::EMPTY;
         }
         Self {
             name,
-            name_len: if tag == 0 { name_len as u8 } else { NAME_BYTES as u8 },
+            name_len: if tag == 0 { name_len as u16 } else { HEAD as u16 },
+            more: names::more_of(bytes),
             tag,
-            size: u64_at(bytes, 32),
+            size: u64_at(bytes, 32) & ((1 << SIZE_BITS) - 1),
             first: u64_at(bytes, 40),
             count: u64::from(u32_at(bytes, 48)),
             date: u32_at(bytes, 52),
@@ -561,27 +592,33 @@ impl<const FILES: usize> Table<FILES> {
 /// A directory being changed.
 #[cfg(any(test, wolffs_writer))]
 trait Slots {
-    fn get(&self, index: usize) -> Entry;
-    fn set(&mut self, index: usize, entry: &Entry);
+    fn raw_at(&self, index: usize) -> [u8; ENTRY_BYTES];
+    fn put_at(&mut self, index: usize, raw: &[u8; ENTRY_BYTES]);
+    /// All but a name's records.
+    fn set(&mut self, index: usize, entry: &Entry) {
+        let mut raw = [0; ENTRY_BYTES];
+        entry.encode(&mut raw);
+        self.put_at(index, &raw);
+    }
     fn slots(&self) -> usize;
     /// A file gets more records than older kernels read.
     fn split(&mut self) {}
+    /// A name gets a record, or a path more names than older kernels read.
+    fn spelled(&mut self) {}
 
     /// The lowest free slot.
     fn free_slot(&self) -> Result<usize, Error> {
-        (0..self.slots()).find(|&index| !self.get(index).occupied()).ok_or(Error::DirectoryFull)
+        (0..self.slots()).find(|&index| !occupied(&self.raw_at(index))).ok_or(Error::DirectoryFull)
     }
 }
 
 #[cfg(any(test, wolffs_writer))]
 impl<const FILES: usize> Slots for Table<FILES> {
-    fn get(&self, index: usize) -> Entry {
-        Table::get(self, index)
+    fn raw_at(&self, index: usize) -> [u8; ENTRY_BYTES] {
+        self.0[index]
     }
-    fn set(&mut self, index: usize, entry: &Entry) {
-        let mut raw = [0; ENTRY_BYTES];
-        entry.encode(&mut raw);
-        self.put(index, &raw);
+    fn put_at(&mut self, index: usize, raw: &[u8; ENTRY_BYTES]) {
+        self.put(index, raw);
     }
     fn slots(&self) -> usize {
         FILES
@@ -589,9 +626,10 @@ impl<const FILES: usize> Slots for Table<FILES> {
 }
 
 /// The most slots one change sets: the entry, the records it had, the
-/// records it gets, and an entry it replaces.
+/// records it gets, and an entry it replaces, with the names of all; one that
+/// has a long name is set twice.
 #[cfg(any(test, wolffs_writer))]
-const MAX_EDITS: usize = 2 + 2 * MAX_RECORDS;
+const MAX_EDITS: usize = 2 + 2 * MAX_RECORDS + 3 * MORE_RECORDS + 1;
 
 /// What the slots a change set held in the committed state, oldest first.
 #[cfg(any(test, wolffs_writer))]
@@ -634,18 +672,19 @@ struct Edit<'e, const FILES: usize> {
 
 #[cfg(any(test, wolffs_writer))]
 impl<const FILES: usize> Slots for Edit<'_, FILES> {
-    fn get(&self, index: usize) -> Entry {
-        self.volume.entries.get(index)
+    fn raw_at(&self, index: usize) -> [u8; ENTRY_BYTES] {
+        self.volume.entries.0[index]
     }
-    fn set(&mut self, index: usize, entry: &Entry) {
+    fn put_at(&mut self, index: usize, raw: &[u8; ENTRY_BYTES]) {
         self.before.slots[self.before.len] = (index, self.volume.entries.0[index]);
         self.before.len += 1;
-        let mut raw = [0; ENTRY_BYTES];
-        entry.encode(&mut raw);
-        self.volume.put_raw(index, &raw);
+        self.volume.put_raw(index, raw);
     }
     fn split(&mut self) {
         self.volume.split = true;
+    }
+    fn spelled(&mut self) {
+        self.volume.spelled = true;
     }
     fn slots(&self) -> usize {
         FILES
@@ -746,6 +785,9 @@ struct Super {
     paged: bool,
     /// A file may lie in more runs than kernels from before ADR-0557 read.
     split: bool,
+    /// A name may be longer, or a path deeper, than kernels from before ADR-0564
+    /// read.
+    spelled: bool,
 }
 
 /// A look at every file against its checksum, some blocks at a time.
@@ -808,6 +850,9 @@ const PAGED: u32 = 1 << 24;
 /// The bit that seals a volume against kernels that read at most
 /// `FEW_RECORDS` (ADR-0557), as `DATED` does.
 const SPLIT: u32 = 1 << 23;
+/// The same for those that know no name records and `FEW_NAMES` at most
+/// (ADR-0564).
+const SPELLED: u32 = 1 << 22;
 
 impl Super {
     #[cfg(any(test, wolffs_writer))]
@@ -825,7 +870,8 @@ impl Super {
             | if self.sealed { SEALED } else { 0 }
             | if self.many { MANY } else { 0 }
             | if self.paged { PAGED } else { 0 }
-            | if self.split { SPLIT } else { 0 };
+            | if self.split { SPLIT } else { 0 }
+            | if self.spelled { SPELLED } else { 0 };
         out[20..24].copy_from_slice(&extra.to_le_bytes());
         out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
         out[32..40].copy_from_slice(&self.directory.to_le_bytes());
@@ -855,7 +901,7 @@ impl Super {
             block_size: u32_at(bytes, 16),
             blocks: u64_at(bytes, 24),
             directory: u64_at(bytes, 32),
-            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN | DATED | SEALED | MANY | PAGED | SPLIT)) + 1,
+            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE | LONG | CLEAN | DATED | SEALED | MANY | PAGED | SPLIT | SPELLED)) + 1,
             directory_crc: u32_at(bytes, 40),
             files: u32_at(bytes, 44),
             tree: u32_at(bytes, 20) & TREE != 0,
@@ -867,6 +913,7 @@ impl Super {
             many: u32_at(bytes, 20) & MANY != 0,
             paged: u32_at(bytes, 20) & PAGED != 0,
             split: u32_at(bytes, 20) & SPLIT != 0,
+            spelled: u32_at(bytes, 20) & SPELLED != 0,
         };
         let most = match found.paged {
             true if files <= pages::LONG_FILES => return None,
@@ -936,6 +983,12 @@ pub struct VolumeOf<const FILES: usize> {
     /// The committed superblock carries `SPLIT`.
     #[cfg(any(test, wolffs_writer))]
     told_split: bool,
+    /// There is a name or a path that older kernels don't read, or was since the
+    /// volume was mounted.
+    spelled: bool,
+    /// The committed superblock carries `SPELLED`.
+    #[cfg(any(test, wolffs_writer))]
+    told_spelled: bool,
     root: Root,
     /// The committed superblock carries `TREE`.
     #[cfg(any(test, wolffs_writer))]
@@ -1007,7 +1060,7 @@ fn runs_of<const FILES: usize>(entries: &Table<FILES>, index: usize, block_size:
 #[cfg(any(test, wolffs_writer))]
 fn put_file(entries: &mut impl Slots, index: usize, file: Entry, runs: &[(u64, u64)]) -> Result<(), Error> {
     let (first, count) = runs.first().copied().unwrap_or((0, 0));
-    entries.set(index, &Entry { first, count, ..file });
+    names::put(entries, index, &Entry { first, count, ..file })?;
     if runs.len() > 1 + FEW_RECORDS * RUNS_PER_RECORD {
         entries.split();
     }
@@ -1024,12 +1077,12 @@ fn put_file(entries: &mut impl Slots, index: usize, file: Entry, runs: &[(u64, u
     Ok(())
 }
 
-/// Free the extent records of the file at `index`.
+/// Free the extent records of the file at `index`, and those of its name.
 #[cfg(any(test, wolffs_writer))]
 fn clear_records(entries: &mut impl Slots, index: usize) {
     for slot in 0..entries.slots() {
-        let entry = entries.get(slot);
-        if entry.record && usize::from(entry.parent) == index {
+        let raw = entries.raw_at(slot);
+        if Entry::kind_of(&raw) >= 2 && usize::from(u16::from_le_bytes([raw[0], raw[1]])) == index {
             entries.set(slot, &Entry::EMPTY);
         }
     }
@@ -1043,16 +1096,17 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 /// in `root`.
 fn lookup<const FILES: usize>(entries: &Table<FILES>, root: Root, parent: u16, name: &str) -> Option<usize> {
     let sealed = root.sealed_name(parent, name);
+    let plain = names::text(name);
     let parent = parent.to_le_bytes();
     // Told from the bytes: decoding each entry to compare its name would
     // take most of the time a change does.
     entries.raw().iter().position(|raw| {
-        Entry::kind_of(raw) != 2
+        Entry::kind_of(raw) < 2
             && raw[60..62] == parent
             && if Entry::tag_of(raw) != 0 {
-                root.is_called(raw, name, sealed.as_ref())
+                root.is_called(entries, raw, name, sealed.as_ref())
             } else {
-                raw.starts_with(name.as_bytes()) && raw[name.len()..NAME_BYTES].first().is_none_or(|&end| end == 0)
+                names::is(entries, raw, &plain)
             }
     })
 }
@@ -1100,10 +1154,12 @@ fn levels<const FILES: usize>(entries: &Table<FILES>, index: usize) -> usize {
     let Some(id) = entries.get(index).id() else {
         return 1;
     };
+    let id = id.to_le_bytes();
     1 + entries
+        .raw()
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.used() && e.parent == id)
+        .filter(|(_, raw)| Entry::kind_of(*raw) < 2 && occupied(raw) && raw[60..62] == id)
         .map(|(child, _)| levels(entries, child))
         .max()
         .unwrap_or(0)
@@ -1121,10 +1177,10 @@ struct Root {
 
 #[cfg(not(any(test, wolfos_desktop)))]
 impl Root {
-    fn sealed_name(&self, _parent: u16, _name: &str) -> Option<[u8; NAME_BYTES]> {
+    fn sealed_name(&self, _parent: u16, _name: &str) -> Option<names::Text> {
         None
     }
-    fn is_called(&self, _raw: &[u8; ENTRY_BYTES], _name: &str, _sealed: Option<&[u8; NAME_BYTES]>) -> bool {
+    fn is_called<const FILES: usize>(&self, _entries: &Table<FILES>, _raw: &[u8; ENTRY_BYTES], _name: &str, _sealed: Option<&names::Text>) -> bool {
         false
     }
 }
@@ -1140,7 +1196,7 @@ fn resolve<'p, const FILES: usize>(entries: &Table<FILES>, root: Root, path: &'p
     if !path.split('/').all(valid_name) {
         return Err(Error::BadName);
     }
-    if usize::from(root.depth) + path.split('/').count() > MAX_DEPTH {
+    if path.len() > PATH_BYTES || usize::from(root.depth) + path.split('/').count() > MAX_DEPTH {
         return Err(Error::TooDeep);
     }
     let (directories, last) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1154,11 +1210,9 @@ fn resolve<'p, const FILES: usize>(entries: &Table<FILES>, root: Root, path: &'p
 
 #[cfg(any(test, wolffs_writer))]
 fn named(name: &str, parent: u16) -> Entry {
-    let mut bytes = [0u8; NAME_BYTES];
-    bytes[..name.len()].copy_from_slice(name.as_bytes());
     Entry {
-        name: bytes,
-        name_len: name.len() as u8,
+        name: names::text(name),
+        name_len: name.len() as u16,
         parent,
         ..Entry::EMPTY
     }
@@ -1203,6 +1257,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         many: false,
         paged: false,
         split: false,
+        spelled: false,
     }
     .encode(scratch);
     dev.write(0, scratch)?;
@@ -1317,6 +1372,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
             split: false,
             #[cfg(any(test, wolffs_writer))]
             told_split: sb.split,
+            spelled: false,
+            #[cfg(any(test, wolffs_writer))]
+            told_spelled: sb.spelled,
             root: Root::default(),
             #[cfg(any(test, wolffs_writer))]
             tree: sb.tree,
@@ -1341,11 +1399,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let files = if sb.paged { volume.read_pages(dev, scratch, sb.directory_crc)? } else { volume.read_whole(dev, scratch, sb.directory_crc)? };
         // A volume with a directory or an extent record must say so where an
         // older kernel will refuse it. `TREE` without one is a seal (see
-        // `commit`), and so are `DATED`, `SEALED` and `SPLIT`.
+        // `commit`), and so are `DATED`, `SEALED`, `SPLIT` and
+        // `SPELLED`.
         let undated = sb.dated || volume.entries.iter().all(|e| e.date == 0);
         let open = sb.sealed || volume.entries.iter().all(|e| e.tag == 0);
         let sound = volume.consistent();
-        if files != sb.files || !undated || !open || (needs_tree(&volume.entries) && !sb.tree) || !sound || (volume.split && !sb.split) {
+        if files != sb.files || !undated || !open || (needs_tree(&volume.entries) && !sb.tree) || !sound || (volume.split && !sb.split) || (volume.spelled && !sb.spelled) {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -1385,14 +1444,14 @@ impl<const FILES: usize> VolumeOf<FILES> {
 
     #[cfg(not(any(test, wolfos_desktop)))]
     fn opened(&self, entry: Entry) -> Entry {
-        entry
+        names::whole(&self.entries, entry)
     }
 
     /// Extent records in the directory (ADR-0210): one for every
     /// `RUNS_PER_RECORD` runs a split file holds past its first.
     #[cfg(any(test, feature = "nvme-wolffs-smoke"))]
     pub fn extent_records(&self) -> usize {
-        self.entries.iter().filter(|e| e.record).count()
+        self.entries.raw().iter().filter(|raw| Entry::kind_of(*raw) == 2).count()
     }
 
     /// From now on every path begins in the directory at `path` of the whole
@@ -1955,13 +2014,16 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let older_reads_new = !tree && span <= narrow && (count == 1 || self.directory_blocks > 1);
         let wide = narrow_reads_committed && span > narrow;
         // Every kernel before ADR-0516 refuses `DATED`, whatever else is set.
-        let dated = self.entries.iter().any(|e| e.date != 0);
+        let entry = |raw: &&[u8; ENTRY_BYTES]| Entry::kind_of(*raw) < 2;
+        let dated = self.entries.raw().iter().filter(entry).any(|raw| u32_at(raw, 52) != 0);
         // And every one before ADR-0534 `SEALED`.
-        let sealed = self.entries.iter().any(|e| e.tag != 0);
+        let sealed = self.entries.raw().iter().any(|raw| Entry::tag_of(raw) != 0);
         // And every one before ADR-0557 `SPLIT`.
         let split = self.split;
-        let refused = self.dated || self.sealed || self.many || self.paged || self.told_split;
-        if (older_reads_committed && !older_reads_new && !refused) || wide || long || many || (dated && !self.dated) || (sealed && !self.sealed) || (split && !self.told_split) {
+        // And every one before ADR-0564 `SPELLED`.
+        let spelled = self.spelled;
+        let refused = self.dated || self.sealed || self.many || self.paged || self.told_split || self.told_spelled;
+        if (older_reads_committed && !older_reads_new && !refused) || wide || long || many || (dated && !self.dated) || (sealed && !self.sealed) || (split && !self.told_split) || (spelled && !self.told_spelled) {
             if self.generation == u64::MAX - 1 {
                 return Err(Error::GenerationExhausted);
             }
@@ -1982,6 +2044,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 many: many || self.many,
                 paged: self.paged,
                 split: split || self.told_split,
+                spelled: spelled || self.told_spelled,
             }
             .encode(scratch);
             let other = 1 - self.slot;
@@ -1998,6 +2061,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             self.sealed |= sealed;
             self.many |= many;
             self.told_split |= split;
+            self.told_spelled |= spelled;
         }
         let generation = self.generation + 1;
         let mut pages = self.pages;
@@ -2028,6 +2092,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
             many: false,
             paged,
             split,
+            spelled,
         }
         .encode(scratch);
         if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
@@ -2045,7 +2110,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         self.long = false;
         self.dated = dated;
         self.sealed = sealed;
-        (self.many, self.paged, self.pages, self.told_split) = (false, paged, pages, split);
+        (self.many, self.paged, self.pages, self.told_split, self.told_spelled) = (false, paged, pages, split, spelled);
         self.changed = [0; MAX_PAGES / 64];
         #[cfg(any(test, wolfos_desktop))]
         {
@@ -2202,6 +2267,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
         if self.generation == u64::MAX {
             return Err(Error::GenerationExhausted);
         }
+        self.deepens(path);
         let index = match lookup(&self.entries, self.root, parent, name) {
             Some(index) if self.entries.get(index).dir => return Err(Error::IsADirectory),
             Some(index) => index,
@@ -2239,6 +2305,12 @@ impl<const FILES: usize> VolumeOf<FILES> {
             tag: file.tag,
             runs, taken, directory: (directory.ok_or(Error::NoSpace)?, directory_count),
         })
+    }
+
+    /// Something is made at `path`: older kernels may not read as many names.
+    #[cfg(any(test, wolffs_writer))]
+    fn deepens(&mut self, path: &str) {
+        self.spelled |= usize::from(self.root.depth) + path.split('/').count() > FEW_NAMES;
     }
 
     #[cfg(any(test, wolfos_desktop))]
@@ -2367,7 +2439,8 @@ impl<const FILES: usize> VolumeOf<FILES> {
             let index = volume.entries.free_slot()?;
             let id = free_id(&volume.entries).ok_or(Error::DirectoryFull)?;
             let directory = Entry { first: u64::from(id), dir: true, date: volume.date_now(), ..volume.new_entry(name, parent)? };
-            volume.edit(before).set(index, &directory);
+            volume.deepens(path);
+            names::put(&mut volume.edit(before), index, &directory)?;
             Ok(None)
         })
     }
@@ -2461,13 +2534,16 @@ impl<const FILES: usize> VolumeOf<FILES> {
             Some(index) => depth(&self.entries, index).ok_or(Error::Corrupt)?,
             None => 0,
         };
-        if above + levels(&self.entries, source) > MAX_DEPTH {
+        let deepest = above + levels(&self.entries, source);
+        if deepest > MAX_DEPTH {
             return Err(Error::TooDeep);
         }
+        self.spelled |= deepest > FEW_NAMES;
         let entry = self.entries.get(source);
         let moved = self.moved_entry(&entry, name, parent)?;
-        self.edit(before).set(source, &Entry { name: moved.name, name_len: moved.name_len, tag: moved.tag, parent, ..entry });
-        Ok(())
+        let mut edit = self.edit(before);
+        names::clear(&mut edit, source);
+        names::put(&mut edit, source, &Entry { name: moved.name, name_len: moved.name_len, tag: moved.tag, parent, ..entry })
     }
 }
 
@@ -2696,7 +2772,7 @@ mod tests {
 
     /// Every file and its contents, and every directory as its path with a
     /// trailing '/', sorted by path.
-    fn snapshot(dev: &mut Mem) -> Vec<(String, Vec<u8>)> {
+    pub(super) fn snapshot(dev: &mut Mem) -> Vec<(String, Vec<u8>)> {
         let mut scratch = vec![0u8; dev.size];
         let volume = Volume::mount(dev, &mut scratch).expect("mounts");
         snapshot_of(&volume, dev)
@@ -2710,6 +2786,7 @@ mod tests {
             .entries
             .iter()
             .filter(|e| e.used())
+            .map(|e| volume.opened(e))
             .map(|e| (volume.path(&e, &mut buf).expect("path").to_string(), e.dir, e.size))
             .collect::<Vec<_>>()
             .into_iter()
@@ -3048,11 +3125,11 @@ mod tests {
         let (mut dev, mut volume, mut scratch) = fresh(16);
         // A '/' only separates names (ADR-0209): an empty name around it is
         // as bad as any other.
-        for bad in ["", "/a", "a/", "a//b", "/", "tab\t", "c\u{327}", "a\u{202e}", "日本語日本語日本語日本", &"x".repeat(33)] {
+        for bad in ["", "/a", "a/", "a//b", "/", "tab\t", "c\u{327}", "a\u{202e}", &"日本語".repeat(29), &"x".repeat(256)] {
             assert_eq!(volume.write(&mut dev, &mut scratch, bad, b"1"), Err(Error::BadName), "{bad:?}");
         }
         assert_eq!(volume.write(&mut dev, &mut scratch, "a/b", b"1"), Err(Error::NotFound));
-        assert!(valid_name(&"x".repeat(32)) && valid_name("ölçüm.txt") && valid_name("日本語日本語日本語日") && valid_name("مرحبا"));
+        assert!(valid_name(&"x".repeat(255)) && valid_name(&"日本語".repeat(28)) && valid_name("ölçüm.txt") && valid_name("日本語日本語日本語日") && valid_name("مرحبا"));
         // 16 blocks: 2 slots, a directory, and 13 data blocks; a change
         // needs room for its new directory too.
         assert_eq!(
@@ -3281,7 +3358,7 @@ mod tests {
     /// Cut the power at every write of a change that seals the volume
     /// against `older`, a kernel that cannot read the new state: at no cut
     /// may `older` mount a state other than the newest one.
-    fn power_cut_through_a_seal(
+    pub(super) fn power_cut_through_a_seal(
         setup: impl Fn(&mut Mem, &mut Volume, &mut [u8]),
         change: impl Fn(&mut Mem, &mut Volume, &mut [u8]) -> Result<(), Error>,
         older: fn(&mut Mem) -> Option<u64>,
@@ -3962,7 +4039,7 @@ mod tests {
             path = format!("{path}/d{depth}");
             volume.mkdir(&mut dev, &mut scratch, &path).unwrap();
         }
-        // Seven directories deep, a file is the eighth and last name.
+        // A file is the last name there may be.
         let deepest = format!("{path}/f");
         volume.write(&mut dev, &mut scratch, &deepest, b"deep").unwrap();
         assert_eq!(
@@ -3981,10 +4058,11 @@ mod tests {
         volume.mkdir(&mut dev, &mut scratch, "t").unwrap();
         volume.mkdir(&mut dev, &mut scratch, "t/u").unwrap();
         volume.write(&mut dev, &mut scratch, "t/u/v", b"1").unwrap();
-        let six = "d1/d2/d3/d4/d5/d6";
-        assert_eq!(volume.rename(&mut dev, &mut scratch, "t", &format!("{six}/t")), Err(Error::TooDeep));
-        volume.rename(&mut dev, &mut scratch, "t", "d1/d2/d3/d4/d5/t").unwrap();
-        assert!(volume.find("d1/d2/d3/d4/d5/t/u/v").is_some());
+        let up_to = |last: usize| (1..=last).map(|depth| format!("d{depth}")).collect::<Vec<_>>().join("/");
+        let (near, far) = (up_to(MAX_DEPTH - 3), up_to(MAX_DEPTH - 2));
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "t", &format!("{far}/t")), Err(Error::TooDeep));
+        volume.rename(&mut dev, &mut scratch, "t", &format!("{near}/t")).unwrap();
+        assert!(volume.find(&format!("{near}/t/u/v")).is_some());
         assert_eq!(Volume::mount(&mut dev, &mut scratch).unwrap().entries, volume.entries);
     }
 
@@ -5092,7 +5170,7 @@ mod tests {
     #[test]
     fn the_directory_in_memory_is_its_bytes_on_disk() {
         assert_eq!(core::mem::size_of::<Table<MAX_FILES>>(), MAX_FILES * ENTRY_BYTES + size_of::<usize>());
-        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * (ENTRY_BYTES + 6) + MAX_PAGES * 16 + 128 + core::mem::size_of::<Seal>() + core::mem::size_of::<[parts::Hold; parts::HOLDS]>());
+        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * (ENTRY_BYTES + 6) + MAX_PAGES * 16 + 136 + core::mem::size_of::<Seal>() + core::mem::size_of::<[parts::Hold; parts::HOLDS]>());
     }
 
     /// The generation a kernel from ADR-0209 to ADR-0219 would mount: it

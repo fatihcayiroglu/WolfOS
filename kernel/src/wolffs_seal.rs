@@ -10,10 +10,10 @@
 //! `kept_open` says what that is.
 
 use super::{
-    Disk, ENTRY_BYTES, Entry, Error, MAX_DEPTH, NAME_BYTES, Root, SLOTS, Slots as _, Step, Table, VolumeOf, clear_records, directory_index, lookup,
-    named, put_file, valid_name,
+    Disk, ENTRY_BYTES, Entry, Error, HEAD, MAX_DEPTH, Root, SLOTS, Step, Table, VolumeOf, clear_records, directory_index, lookup,
+    named, names, put_file, valid_name,
 };
-use wolfos_model::file_seal::Cipher;
+use wolfos_model::file_seal::{Cipher, PIECE};
 
 /// What becomes of the files of whoever is here.
 #[derive(Clone, Copy, Default)]
@@ -59,19 +59,52 @@ impl Root {
     }
 
     /// How `name` in `parent` stands there if it is sealed.
-    pub(super) fn sealed_name(&self, parent: u16, name: &str) -> Option<[u8; NAME_BYTES]> {
-        let mut bytes = named(name, parent).name;
-        self.cipher()?.name(parent, &mut bytes, true);
-        Some(bytes)
+    pub(super) fn sealed_name(&self, parent: u16, name: &str) -> Option<names::Text> {
+        let mut entry = named(name, parent);
+        turn_name(self.cipher()?, &mut entry, true);
+        Some(entry.name)
     }
 
     /// Whether the entry in `raw`, which is sealed, is the one called `name`;
     /// `sealed` is that name as it would stand there.
-    pub(super) fn is_called(&self, raw: &[u8; ENTRY_BYTES], name: &str, sealed: Option<&[u8; NAME_BYTES]>) -> bool {
+    pub(super) fn is_called<const FILES: usize>(&self, entries: &Table<FILES>, raw: &[u8; ENTRY_BYTES], name: &str, sealed: Option<&names::Text>) -> bool {
         match sealed {
-            Some(sealed) if Entry::tag_of(raw) == self.tag() => raw[..NAME_BYTES] == sealed[..],
+            Some(sealed) if Entry::tag_of(raw) == self.tag() => names::is(entries, raw, sealed),
             _ => name.len() == LOCKED_BYTES && name.as_bytes() == locked(raw),
         }
+    }
+}
+
+/// Seal the name of `entry`, or open it. Of a long one the head is sealed with
+/// a checksum of the rest mixed in, and the rest with what comes of the sealed
+/// head: so all of what stands there depends on all of the name.
+fn turn_name(cipher: &dyn Cipher, entry: &mut Entry, seal: bool) {
+    let parent = entry.parent;
+    let end = HEAD + usize::from(entry.name_len).saturating_sub(HEAD).next_multiple_of(names::PART);
+    let (head, rest) = entry.name[..end].split_at_mut(HEAD);
+    let Ok(head) = <&mut [u8; HEAD]>::try_from(head) else { return };
+    let sum = |head: &mut [u8; HEAD], rest: &[u8]| {
+        for (at, half) in head.as_chunks_mut().0.iter_mut().enumerate().filter(|_| !rest.is_empty()) {
+            cipher.mix_text(parent, at as u8, rest, half);
+        }
+    };
+    let cover = |head: &[u8; HEAD], rest: &mut [u8]| {
+        for (at, piece) in rest.chunks_mut(PIECE).enumerate() {
+            let mut pad = [0; PIECE];
+            cipher.mix_text(parent, 2 + at as u8, head, &mut pad);
+            piece.iter_mut().zip(pad).for_each(|(byte, pad)| *byte ^= pad);
+        }
+    };
+    if seal {
+        sum(head, rest);
+        cipher.name(parent, head, true);
+        cover(head, rest);
+        entry.name_len = end as u16;
+    } else {
+        cover(head, rest);
+        cipher.name(parent, head, false);
+        sum(head, rest);
+        entry.name_len = names::length(&entry.name);
     }
 }
 
@@ -127,8 +160,8 @@ pub(super) fn entry_for<const FILES: usize>(entries: &Table<FILES>, root: Root, 
 fn entry_as(root: Root, tag: u16, name: &str, parent: u16) -> Result<Entry, Error> {
     let mut entry = named(name, parent);
     if let Some(cipher) = root.opens(tag)? {
-        cipher.name(parent, &mut entry.name, true);
-        (entry.name_len, entry.tag) = (NAME_BYTES as u8, tag);
+        turn_name(cipher, &mut entry, true);
+        entry.tag = tag;
     }
     Ok(entry)
 }
@@ -163,22 +196,21 @@ impl<const FILES: usize> VolumeOf<FILES> {
     }
 
     /// `entry` of the table with the name it has for whoever is here.
-    pub(super) fn opened(&self, mut entry: Entry) -> Entry {
+    pub(super) fn opened(&self, entry: Entry) -> Entry {
+        let mut entry = names::whole(&self.entries, entry);
         if entry.tag == 0 {
             return entry;
         }
         let there = entry.name;
-        let len = |name: &[u8]| name.iter().position(|&byte| byte == 0).unwrap_or(NAME_BYTES);
         if let Ok(Some(cipher)) = self.root.opens(entry.tag) {
-            cipher.name(entry.parent, &mut entry.name, false);
-            entry.name_len = len(&entry.name) as u8;
+            turn_name(cipher, &mut entry, false);
             if valid_name(entry.name()) {
                 return entry;
             }
         }
-        entry.name = [0; NAME_BYTES];
+        entry.name.fill(0);
         entry.name[..LOCKED_BYTES].copy_from_slice(&locked(&there));
-        entry.name_len = LOCKED_BYTES as u8;
+        entry.name_len = LOCKED_BYTES as u16;
         entry
     }
 
@@ -271,7 +303,9 @@ impl<const FILES: usize> VolumeOf<FILES> {
         let entry = entry_as(self.root, tag, opened.name(), old.parent)?;
         self.change(dev, scratch, |volume, before, _, _| {
             if old.dir {
-                volume.edit(before).set(slot, &Entry { name: entry.name, name_len: entry.name_len, tag, ..old });
+                let mut edit = volume.edit(before);
+                names::clear(&mut edit, slot);
+                names::put(&mut edit, slot, &Entry { name: entry.name, name_len: entry.name_len, tag, ..old })?;
             } else {
                 let (crc, runs) = volume.drafted(to)?;
                 clear_records(&mut volume.edit(before), slot);
@@ -332,8 +366,12 @@ mod tests {
             assert_eq!(bytes.len(), BS, "a block is turned as a whole");
             bytes.iter_mut().enumerate().for_each(|(at, byte)| *byte ^= self.pad(lba, at));
         }
-        fn name(&self, parent: u16, name: &mut [u8; NAME_BYTES], _seal: bool) {
+        fn name(&self, parent: u16, name: &mut [u8; HEAD], _seal: bool) {
             name.iter_mut().enumerate().for_each(|(at, byte)| *byte ^= self.pad(u64::from(parent) + 1, at));
+        }
+        fn mix_text(&self, parent: u16, place: u8, text: &[u8], into: &mut [u8; PIECE]) {
+            let sum = text.iter().fold(u64::from(parent) + u64::from(place), |sum, &byte| sum * 31 + u64::from(byte));
+            into.iter_mut().enumerate().for_each(|(at, byte)| *byte ^= self.pad(sum >> (at % 8), at));
         }
     }
     static OWNER: Turned = Turned(1);
@@ -531,9 +569,10 @@ mod tests {
             seed ^= seed << 17;
             seed % most
         };
-        let names = ["a", "b", "c", "box", "box/a", "box/d", "box/in", "box/in/a", "exactly-thirty-two-bytes-of-name", "settings.conf"];
+        let names = ["a", "b", "c", "box", "box/a", "box/d", "box/in", "box/in/a", "exactly-thirty-two-bytes-of-name", "settings.conf",
+            "exactly-thirty-two-bytes-of-name and one more", &"n".repeat(255), &std::format!("box/{}", "n".repeat(88)), &std::format!("{}/in it", "n".repeat(255))];
         for step in 0..900 {
-            let (what, from, to, len) = (roll(9), names[roll(10) as usize], names[roll(10) as usize], roll(3000) as usize);
+            let (what, from, to, len) = (roll(9), names[roll(14) as usize], names[roll(14) as usize], roll(3000) as usize);
             let done = volumes.each_mut().map(|(dev, volume, scratch)| match what {
                 0..=2 => volume.write(dev, scratch, from, &pattern(len, step as u8)),
                 3 => volume.mkdir(dev, scratch, from),

@@ -3,9 +3,10 @@
 //! No normalization of dot segments, empty components or characters: a
 //! component is what a WolfFS name may be (`unicode_text::may_name`).
 
-pub const WOLF_NAME_BYTES: usize = 32;
-pub const WOLF_DEPTH: usize = 8;
-pub const WOLF_PATH_BYTES: usize = WOLF_DEPTH * (WOLF_NAME_BYTES + 1) - 1;
+pub const WOLF_NAME_BYTES: usize = 255;
+pub const WOLF_DEPTH: usize = 32;
+/// The longest path: less than so many of the longest names (ADR-0564).
+pub const WOLF_PATH_BYTES: usize = 1023;
 
 pub fn wolf_relative(path: &str) -> Option<&str> {
     if path.is_empty() || path.len() > WOLF_PATH_BYTES { return None; }
