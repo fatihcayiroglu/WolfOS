@@ -67,6 +67,8 @@ not signed by a key the firmware knows, and no key is added to make it so.
 | NVMe and AHCI disks | only behind one usable DMA remapping unit | QEMU with VT-d and AMD-Vi |
 | Several VT-d or AMD-Vi units, RMRR or IVMD regions, bridges on bus 0 | devices stay off and the reason is shown | host |
 | Serial log | COM1 at 0x3f8 | QEMU |
+| A stop before the desktop (tables refused, too little memory) | the stop screen says why, with the last log lines, from just after memory setup (ADR-0602) | QEMU |
+| ACPI tables WolfOS cannot read | stop the boot; whether real firmware's pass is not known | host, QEMU |
 
 ## Input without DMA
 

@@ -1593,6 +1593,18 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     }
     #[cfg(wolfos_desktop)]
     last_log::begin(hhdm.offset);
+    // From here on a stop says why on the screen too, which is all that a
+    // machine without a serial port shows (ADR-0602); the desktop gives its
+    // own screen later.
+    #[cfg(wolfos_desktop)]
+    if let Some(fb) = FRAMEBUFFER_REQUEST.response().and_then(|found| found.framebuffers().first())
+        && fb.bpp == 32
+        && fb.memory_model == limine::framebuffer::FRAMEBUFFER_RGB
+        && (fb.red_mask_size, fb.green_mask_size, fb.blue_mask_size) == (8, 8, 8)
+        && let (Ok(width), Ok(height), Ok(pitch)) = (u32::try_from(fb.width), u32::try_from(fb.height), usize::try_from(fb.pitch))
+    {
+        last_log::screen(Some(desktop_screens::Frame { pixels: fb.address().cast::<u32>(), stride: pitch / 4, width, height }));
+    }
     let stats = pmm::statistics();
     serial::write_fmt(format_args!(
         "WOLFOS_PMM_OK regions={} total_frames={} free_frames={} metadata_frames={} bitmap_bytes={}\n",
