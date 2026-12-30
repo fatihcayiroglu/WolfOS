@@ -3,9 +3,11 @@
 
 `check` looks whether text, files, time, threads, signals and other processes are
 as macOS has them; it is there with both ways to say what has to be put right in
-a program when it starts. ripgrep and fd search the disk and jq reformats a file,
-as they were published for macOS. A program that breaks its memory ends alone,
-and `linux` does not take one for its own. On one processor and on two.
+a program when it starts. `throws` throws in C++, and `kit` is a program in Rust with
+Rust's own library, whose panics are caught. ripgrep and fd search the disk, jq
+reformats a file and Ninja builds what is not up to date, as they were published
+for macOS. A program that breaks its memory ends alone, and `linux` does not take
+one for its own. On one processor and on two.
 
 The processor has what every Intel Mac's has: the published programs use it
 without asking.
@@ -19,21 +21,30 @@ import sys
 import tempfile
 
 from linux_programs import POEM
-from mac_programs import PUBLISHED
+from mac_programs import PUBLISHED, SOURCE
 from protected_desktop_smoke import UNIT_DEVICE, Desktop, nvme
 from qemu_desktop_linux_smoke import RECORD, drive
 from wolffs_image import Volume
 
 PROCESSOR = "qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt,enforce"
-PROGRAMS = ["check", "chained", "into", "crash", *(name for name, *_ in PUBLISHED)]
+PROGRAMS = ["check", "chained", "throws", "threw", "kit", "into", "crash", "sh", *(name for name, *_ in PUBLISHED)]
 # What is run and how it ends.
 RUNS = [
     ("mac check", 47),
     ("mac chained", 47),
-    ("mac into found rg -n wol", 0),
+    ("mac throws", 48),
+    ("mac threw", 48),
+    ("mac kit", 49),
+    ("mac into found rg -n wolves", 0),
     ("mac rg nothing poem", 1),
     ("mac into names fd check", 0),
     ("mac into made jq . record", 0),
+    ("mac into first ninja", 0),
+    ("mac into second ninja", 0),
+    # Another `more`, on which only the last file depends.
+    ("mac into more ninja --version", 0),
+    ("mac into third ninja", 0),
+    ("mac into failed ninja out/never", 1),
     ("mac crash", 139),
     ("mac check", 47),
     ("mac nobody", 1),
@@ -54,19 +65,30 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         for name in PROGRAMS:
             volume.put(f"data/mac/bin/{name}", (programs / name).read_bytes())
         volume.put("data/linux/check", (programs / "check").read_bytes())
+        for path in sorted((SOURCE / "build").iterdir()):
+            volume.put(f"data/mac/{path.name}", path.read_bytes())
         volume.put("data/mac/poem", POEM.encode())
         volume.put("data/mac/record", json.dumps(RECORD).encode())
         # QEMU takes the last count and processor it is given.
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), "-smp", str(cpus), "-cpu", PROCESSOR])
         drive(desktop, RUNS, iso.with_suffix(f".mac-{cpus}.failed.ppm"), where)
         found, names, made = (volume.get(f"data/mac/{name}").decode() for name in ("found", "names", "made"))
-    if found != "poem:1:one wolf\npoem:3:three wolves\n":
+        first, second, third, failed, built = (
+            volume.get(f"data/mac/{name}").decode() for name in ("first", "second", "third", "failed", "out/all")
+        )
+    if found != "poem:3:three wolves\n":
         raise ValueError(f"{where}: ripgrep found {found!r}")
     if names != "bin/check\n":
         raise ValueError(f"{where}: fd found {names!r}")
     if made != json.dumps(RECORD, indent=2) + "\n":
         raise ValueError(f"{where}: jq wrote {made!r}")
-    return f"PASS: {where}: programs for macOS run, start others and end alone; ripgrep, fd and jq as they were published"
+    if sorted(line.split("] ")[1] for line in first.splitlines()) != [f"join out/{name}" for name in ("all", "one", "three", "two")]:
+        raise ValueError(f"{where}: Ninja said {first!r}")
+    if "no work to do" not in second or third != "[1/1] join out/all\n" or "ninja: build stopped" not in failed:
+        raise ValueError(f"{where}: Ninja said {second!r}, {third!r} and {failed!r}")
+    if built != "wolf\nwolf\nfox\nfox\n1.12.1\n":
+        raise ValueError(f"{where}: Ninja built {built!r}")
+    return f"PASS: {where}: programs for macOS run, start others and end alone; ripgrep, fd, jq and Ninja as they were published"
 
 
 def main() -> int:

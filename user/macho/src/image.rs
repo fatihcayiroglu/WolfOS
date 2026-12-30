@@ -63,6 +63,9 @@ pub enum Kind {
     ThreadZeros,
     /// A thread's variables: a function, a key and a distance each.
     ThreadNames,
+    /// How to go back from each function, the short way and DWARF's.
+    Unwind,
+    Frames,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +85,8 @@ pub struct Fixes {
     pub bind: Part,
     pub lazy: Part,
     pub chains: Part,
+    /// The program's own names: see [`crate::fix::own`].
+    pub names: Part,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -200,6 +205,9 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
                     0x11 => Kind::ThreadValues,
                     0x12 => Kind::ThreadZeros,
                     0x13 => Kind::ThreadNames,
+                    // These two are only known by their names.
+                    0 if body.get(section..section + 16) == Some(b"__unwind_info\0\0\0") => Kind::Unwind,
+                    0 | 0xb if body.get(section..section + 11) == Some(b"__eh_frame\0") => Kind::Frames,
                     _ => continue,
                 };
                 image.sections.push(Section { kind, at: word64(body, section + 32)?, size: word64(body, section + 40)? });
@@ -209,7 +217,10 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
         0x8000_0028 => *entry = Some(word64(body, 8)?),
         // Libraries; one that may be missing is no library to ask for.
         0xc | 0x8000_001f => image.libraries.push(text(body, word32(body, 8)? as usize)?.into()),
-        0x22 | 0x8000_0022 => (image.fixes.rebase, image.fixes.bind, image.fixes.lazy) = (part(8)?, part(16)?, part(32)?),
+        0x22 | 0x8000_0022 => {
+            (image.fixes.rebase, image.fixes.bind, image.fixes.lazy, image.fixes.names) = (part(8)?, part(16)?, part(32)?, part(40)?);
+        }
+        0x8000_0033 => image.fixes.names = part(8)?,
         0x8000_0034 => image.fixes.chains = part(8)?,
         _ => {}
     }

@@ -1,0 +1,16 @@
+# Three files from two, and one from those, where only its list of what it read
+# says that it also depends on `more`.
+rule join
+  command = join $out $in $also
+  depfile = $out.d
+  deps = gcc
+  description = join $out
+rule fail
+  command = false > $out
+build out/one: join wolf
+build out/two: join wolf fox
+build out/three: join fox
+build out/all: join out/one out/two out/three
+  also = more
+build out/never: fail wolf
+default out/all

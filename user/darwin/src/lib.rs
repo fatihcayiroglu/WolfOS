@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+mod cxx;
+mod cxxlib;
 mod file;
 mod folder;
 mod load;
@@ -16,12 +18,14 @@ mod lock;
 mod math;
 mod memory;
 mod names;
+mod options;
 mod person;
 mod process;
 mod raw;
 mod signal;
 mod spawn;
 mod stdio;
+mod stream;
 mod string;
 mod sys;
 mod system;

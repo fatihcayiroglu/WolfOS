@@ -13,8 +13,9 @@ pub enum Fix<'a> {
     Moves { at: u64 },
     /// `to` as the file has it belongs there, moved; `high` is its first byte.
     Is { at: u64, to: u64, high: u8 },
-    /// The address of what is called `name`, and `add` more.
-    Named { at: u64, name: &'a str, add: i64, may_miss: bool },
+    /// The address of what is called `name`, and `add` more. If `own` the program
+    /// may have it itself: see [`own`].
+    Named { at: u64, name: &'a str, add: i64, may_miss: bool, own: bool },
 }
 
 struct Words<'a>(&'a [u8]);
@@ -118,16 +119,24 @@ fn moves<'a>(image: &Image, words: &[u8], with: &mut dyn FnMut(Fix<'a>)) -> Opti
 /// Lazy ones end each for itself.
 fn names<'a>(image: &Image, words: &'a [u8], lazy: bool, with: &mut dyn FnMut(Fix<'a>)) -> Option<()> {
     let (mut words, mut at) = (Words(words), 0u64);
-    let (mut name, mut add, mut may_miss) = ("", 0i64, false);
+    let (mut name, mut add, mut may_miss, mut own) = ("", 0i64, false, false);
     while let Some(byte) = words.byte() {
         let low = u64::from(byte & 15);
         let (count, skip) = match byte >> 4 {
             0 if lazy => (0, 0),
             0 => return Some(()),
-            // Whose it is: there is only one here that has all.
-            1 | 3 => (0, 0),
+            // Whose it is: a library's, and there is only one here that has
+            // all, or in the third case whoever's.
+            1 => {
+                own = false;
+                (0, 0)
+            }
             2 => {
-                words.number()?;
+                (own, _) = (false, words.number()?);
+                (0, 0)
+            }
+            3 => {
+                own = true;
                 (0, 0)
             }
             4 => {
@@ -154,7 +163,7 @@ fn names<'a>(image: &Image, words: &'a [u8], lazy: bool, with: &mut dyn FnMut(Fi
             _ => return None,
         };
         for _ in 0..fair(image, count)? {
-            with(Fix::Named { at: fits(image, at)?, name, add, may_miss });
+            with(Fix::Named { at: fits(image, at)?, name, add, may_miss, own });
             at = at.wrapping_add(8).wrapping_add(skip);
         }
     }
@@ -179,14 +188,15 @@ fn chains<'a>(image: &Image, file: &[u8], from: &'a [u8], with: &mut dyn FnMut(F
             _ => return None,
         };
         let at = imports.checked_add((n < count).then_some(n)?.checked_mul(size)?)?;
-        let (may_miss, name, add) = if format == 3 {
+        // The last numbers of libraries are no libraries.
+        let (own, may_miss, name, add) = if format == 3 {
             let word = word64(from, at)?;
-            (word >> 16 & 1 != 0, (word >> 32) as usize, word64(from, at + 8)? as i64)
+            (word as u16 == 0 || word as u16 > 0xfff0, word >> 16 & 1 != 0, (word >> 32) as usize, word64(from, at + 8)? as i64)
         } else {
             let word = word32(from, at)?;
-            (word >> 8 & 1 != 0, (word >> 9) as usize, if format == 2 { i64::from(word32(from, at + 4)? as i32) } else { 0 })
+            (word as u8 == 0 || word as u8 > 0xf0, word >> 8 & 1 != 0, (word >> 9) as usize, if format == 2 { i64::from(word32(from, at + 4)? as i32) } else { 0 })
         };
-        Some((text(from, names.checked_add(name)?)?, add, may_miss))
+        Some((text(from, names.checked_add(name)?)?, add, may_miss, own))
     };
     for n in 0..word(starts)? {
         let segment = word(starts.checked_add(4 + n * 4)?)?;
@@ -210,8 +220,8 @@ fn chains<'a>(image: &Image, file: &[u8], from: &'a [u8], with: &mut dyn FnMut(F
                 let behind = fits(image, at)?.checked_sub(holds.at)?;
                 let value = word64(file, usize::try_from(holds.offset.checked_add(behind)?).ok()?)?;
                 if value >> 63 != 0 {
-                    let (name, add, may_miss) = import(value as usize & 0xff_ffff)?;
-                    with(Fix::Named { at, name, add: add + (value >> 24 & 0xff) as i64, may_miss });
+                    let (name, add, may_miss, own) = import(value as usize & 0xff_ffff)?;
+                    with(Fix::Named { at, name, add: add + (value >> 24 & 0xff) as i64, may_miss, own });
                 } else {
                     let to = value & ((1 << 36) - 1);
                     with(Fix::Is { at, to: if kind == 6 { image.base.checked_add(to)? } else { to }, high: (value >> 36) as u8 });
@@ -224,6 +234,32 @@ fn chains<'a>(image: &Image, file: &[u8], from: &'a [u8], with: &mut dyn FnMut(F
         }
     }
     Some(())
+}
+
+/// Where the program itself has something called `name`, as the file has it: a
+/// distance from its begin. `from` is a tree: each branch has some of a name's
+/// letters.
+pub fn own(from: &[u8], name: &str) -> Option<u64> {
+    let (mut at, mut left) = (0, name.as_bytes());
+    // Every branch has a letter at least, but a damaged file may say otherwise.
+    for _ in 0..=name.len() {
+        let mut words = Words(from.get(at..)?);
+        let size = usize::try_from(words.number()?).ok()?;
+        if left.is_empty() {
+            let mut words = Words(words.0.get(..size)?);
+            // 8: another library's by another name.
+            let flags = words.number()?;
+            return if flags & 8 == 0 { words.number() } else { None };
+        }
+        words.0 = words.0.get(size..)?;
+        let count = words.byte()?;
+        at = (0..count).find_map(|_| {
+            let (letters, next) = (words.text()?, words.number()?);
+            left = left.strip_prefix(letters.as_bytes())?;
+            usize::try_from(next).ok()
+        })?;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -243,7 +279,9 @@ mod tests {
             found.push(match fix {
                 Fix::Moves { at } => format!("{:x} moves", at - BASE),
                 Fix::Is { at, to, high } => format!("{:x} is {:x} {high:x}", at - BASE, to - BASE),
-                Fix::Named { at, name, add, may_miss } => format!("{:x} {name}{add:+}{}", at - BASE, if may_miss { "?" } else { "" }),
+                Fix::Named { at, name, add, may_miss, own } => {
+                    format!("{:x} {name}{add:+}{}{}", at - BASE, if may_miss { "?" } else { "" }, if own { "!" } else { "" })
+                }
             })
         })?;
         Some(found)
@@ -253,7 +291,7 @@ mod tests {
     fn commands_are_followed() {
         let moves = [0x11, 0x22, 0x08, 0x52, 0x41, 0x71, 0x10, 0x80, 0x02, 0x08, 0x00];
         let mut names = vec![0x11, 0x40];
-        names.extend(b"_one\0\x51\x72\x80\x01\x90\x41_two\0\x60\x7f\xa0\x08\xb1\xc0\x02\x08\x00");
+        names.extend(b"_one\0\x51\x72\x80\x01\x3e\x90\x20\x01\x41_two\0\x60\x7f\xa0\x08\xb1\xc0\x02\x08\x00");
         let lazy = b"\x72\x20\x11\x40_three\0\x90\0\x72\x28\x11\x40_four\0\x90\0\0";
         // Segment 2 is the data: 1 is the code, 0 what nothing may touch. An
         // unknown low half of 7 is of no matter.
@@ -261,7 +299,7 @@ mod tests {
         assert_eq!(
             found,
             [
-                "1008 moves", "1010 moves", "1020 moves", "1038 moves", "1048 moves", "1080 _one+0", "1088 _two-1?", "1098 _two-1?", "10a8 _two-1?", "10b8 _two-1?", "1020 _three+0",
+                "1008 moves", "1010 moves", "1020 moves", "1038 moves", "1048 moves", "1080 _one+0!", "1088 _two-1?", "1098 _two-1?", "10a8 _two-1?", "10b8 _two-1?", "1020 _three+0",
                 "1028 _four+0"
             ]
         );
@@ -285,7 +323,7 @@ mod tests {
         from.extend(0u32.to_le_bytes());
         [2u16, 8, 0xffff].iter().for_each(|w| from.extend(w.to_le_bytes()));
         from.resize(80, 0);
-        [1u32 | 1 << 9, 1 | 1 << 8 | 6 << 9].iter().for_each(|w| from.extend(w.to_le_bytes()));
+        [0xfdu32 | 1 << 9, 1 | 1 << 8 | 6 << 9].iter().for_each(|w| from.extend(w.to_le_bytes()));
         from.extend(b"\0_one\0_two\0");
         let target = if kind == 6 { 0x123 } else { BASE + 0x123 };
         let words = [0, target | 0x7f << 36 | 4 << 51, 0, 1 << 63 | 1 | 5 << 24 | 2 << 51, 1 << 63];
@@ -293,10 +331,31 @@ mod tests {
     }
 
     #[test]
+    fn the_programs_own_names_are_found() {
+        // "_ab" at 0x90, "_abc" of another library, "_b" at 5.
+        let tree = b"\0\x01_\0\x05\0\x02ab\0\x0eb\0\x19\x03\0\x90\x01\x01c\0\x16\x01\x08\0\x02\0\x05\0";
+        assert_eq!(own(tree, "_ab"), Some(0x90));
+        assert_eq!(own(tree, "_b"), Some(5));
+        for none in ["", "_", "_a", "_abc", "_abd", "_bb", "x"] {
+            assert_eq!(own(tree, none), None, "{none}");
+        }
+        assert_eq!(own(b"", "_a"), None);
+        for at in 0..tree.len() {
+            for value in [0, 1, 5, 0x7f, 0xff] {
+                let mut tree = *tree;
+                tree[at] = value;
+                for name in ["_ab", "_abc", "_b"] {
+                    let _ = own(&tree, name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn chains_are_followed() {
         for kind in [2, 6] {
             let (from, data) = chained(kind);
-            assert_eq!(all(&program(None, &from, &data)).unwrap(), ["1008 is 123 7f", "1018 _two+5?", "1020 _one+0"]);
+            assert_eq!(all(&program(None, &from, &data)).unwrap(), ["1008 is 123 7f", "1018 _two+5?", "1020 _one+0!"]);
         }
         assert_eq!(DATA, BASE + 4096);
         let (from, data) = chained(1);

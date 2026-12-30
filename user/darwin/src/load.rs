@@ -12,6 +12,7 @@ use crate::{
 use wolfos_macho::{
     fix::{self, Fix},
     image::{self, Image, Kind},
+    unwind::Tables,
 };
 
 /// The program that runs, as it is asked about.
@@ -23,6 +24,10 @@ pub struct Program {
     pub end: usize,
     /// What each thread's variables are at first, and how many zeros follow.
     pub values: (&'static [u8], usize),
+    /// How to go back from its functions.
+    pub tables: Tables,
+    /// The tree of its own names.
+    pub names: &'static [u8],
 }
 pub static PROGRAM: Once<Program> = Once::new();
 
@@ -69,6 +74,9 @@ pub extern "C" fn begin(at: *const u64) -> ! {
         stop(&format!("{name}: it needs {}, and libraries of its own can not be loaded yet", other.map_or("a library", |l| l)));
     }
     string::begin();
+    // They stay: the program may ask for one of them later.
+    let own_names: &'static [u8] = Vec::from(&part[image.fixes.names.0..][..image.fixes.names.1]).leak();
+    let own_place = |name: &str| fix::own(own_names, name).map(|by| base as u64 + by);
     let mut missing: Vec<String> = Vec::new();
     let done = fix::each(&image, part, &mut |fix| match fix {
         Fix::Moves { at } => {
@@ -76,9 +84,10 @@ pub extern "C" fn begin(at: *const u64) -> ! {
             raw::put(at, raw::get(at).wrapping_add(moved));
         }
         Fix::Is { at, to, high } => raw::put(at.wrapping_add(moved) as *mut u64, to.wrapping_add(moved) | u64::from(high) << 56),
-        Fix::Named { at, name, add, may_miss } => {
-            let value = match names::find(name) {
-                Some(at) => (at as u64).wrapping_add_signed(add),
+        Fix::Named { at, name, add, may_miss, own } => {
+            let known = own.then(|| own_place(name)).flatten().or_else(|| names::find(name).map(|at| at as u64));
+            let value = match known {
+                Some(at) => at.wrapping_add_signed(add),
                 None if may_miss => 0,
                 None => {
                     let known = missing.iter().position(|n| n == name).unwrap_or_else(|| {
@@ -130,6 +139,8 @@ pub extern "C" fn begin(at: *const u64) -> ! {
         let _ = sys!(10, part.at.wrapping_add(moved), part.size, part.prot);
     }
     let main = image.entry.wrapping_add(moved);
+    let place_of = |kind| of_kind(kind).next().map_or((0, 0), |s| (s.at.wrapping_add(moved), s.size));
+    let tables = Tables { base: base as u64, short: place_of(Kind::Unwind), dwarf: place_of(Kind::Frames) };
     let mut begins: Vec<u64> = Vec::new();
     for section in &image.sections {
         let (at, size) = within(section);
@@ -142,7 +153,7 @@ pub extern "C" fn begin(at: *const u64) -> ! {
     sys::unmap(file.as_ptr().cast_mut(), file.len());
     let mut own = Vec::from(path);
     own.push(0);
-    PROGRAM.set(Program { path: own, base, moved, end: base + (image.end - image.base) as usize, values });
+    PROGRAM.set(Program { path: own, base, moved, end: base + (image.end - image.base) as usize, values, tables, names: own_names });
     process::begin(count as i32, words, around);
     // What Apple tells besides: only this.
     let apple = [b"executable_path=".as_slice(), path, b"\0"].concat().leak();
@@ -258,10 +269,11 @@ pub extern "C" fn dladdr(at: usize, to: *mut [*const u8; 4]) -> i32 {
     raw::put(to, [program.path.as_ptr(), program.base as *const u8, null(), null()]);
     1
 }
-/// Only what is here can be asked for.
+/// What the program has itself comes first.
 pub extern "C" fn dlsym(_: *const u8, name: *const u8) -> *const u8 {
     let name = String::from_utf8_lossy(raw::text(name));
-    names::find(&format!("_{name}")).map_or(null(), |at| at as *const u8)
+    let (name, program) = (format!("_{name}"), PROGRAM.get());
+    fix::own(program.names, &name).map(|by| (program.base as u64 + by) as *const u8).or_else(|| names::find(&name).map(<*const ()>::cast)).unwrap_or(null())
 }
 pub extern "C" fn dlopen(name: *const u8, _: i32) -> *const u8 {
     if name.is_null() { PROGRAM.get().base as *const u8 } else { null() }

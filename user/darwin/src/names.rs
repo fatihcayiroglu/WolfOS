@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use crate::{file, folder, load, math, memory, person, process, signal, spawn, stdio, string, system, thread, time, unwind};
+use crate::{cxx, cxxlib, file, folder, load, math, memory, options, person, process, signal, spawn, stdio, stream, string, system, thread, time, unwind};
 
 /// Something at an address of this program.
 struct Place(*const ());
@@ -28,9 +28,9 @@ macro_rules! names {
 }
 names! {
     [file
-        access basename chdir chmod chown close confstr creat dirname dup dup2 faccessat fchdir fchmod fchmodat fchown fcntl flock fpathconf
+        chroot copyfile_state_alloc copyfile_state_free copyfile_state_get fcopyfile access basename chdir chmod chown close confstr creat dirname dup dup2 faccessat fchdir fchmod fchmodat fchown fcntl flock fpathconf
         fsync ftruncate futimens futimes getcwd ioctl isatty lchown link lseek madvise mkdir mkdirat mkdtemp mkstemp mmap mprotect msync munmap
-        open openat pathconf pipe poll posix_madvise pread pwrite read readlink readlinkat readv realpath renameat rmdir select symlink truncate
+        open openat pathconf pipe poll posix_madvise pread pselect pwrite read readlink readlinkat readv realpath renameat rmdir select symlink truncate
         umask unlink unlinkat utimensat utimes write writev]
     [load dladdr dlclose dlerror dlopen dlsym]
     [math
@@ -40,6 +40,7 @@ names! {
         lround modf modff nearbyint nextafter nextafterf nexttoward pow powf remainder remainderf rint rintf round roundf scalb scalbln sin
         sinf sinh sinhf sqrt sqrtf tan tanf tanh tanhf tgamma tgammaf trunc truncf y0 y1 yn]
     [memory aligned_alloc calloc free malloc malloc_size posix_memalign realloc reallocf valloc]
+    [options getopt getopt_long]
     [person
         getegid geteuid getgid getgrgid getgrgid_r getgrnam getgrnam_r getgroups getpwnam getpwnam_r getpwuid getpwuid_r getuid setgid
         setgroups setuid]
@@ -48,7 +49,7 @@ names! {
         setenv setpgid setprogname setrlimit setsid unsetenv wait waitpid]
     [signal
         kill killpg pthread_sigmask raise sigaction sigaddset sigaltstack sigdelset sigemptyset sigfillset sigismember signal sigpending
-        sigprocmask sigsuspend]
+        sigprocmask sigsuspend pause]
     [spawn posix_spawn posix_spawnp system]
     [stdio
         asprintf clearerr dprintf fclose fdopen feof ferror fflush fgetc fgets fileno flockfile fopen fprintf fputc fputs fread freopen fscanf
@@ -105,6 +106,7 @@ names! {
     "_strtoq" string::strtol;
     "_strtouq" string::strtoul;
     "_srandom" string::srand;
+    "_CCRandomGenerateBytes" string::random_bytes;
     "_heapsort" string::mergesort;
     "___maskrune" string::maskrune;
     "___tolower" string::tolower;
@@ -118,6 +120,10 @@ names! {
     "_scalbn" math::ldexp;
     "_scalbnf" math::ldexpf;
     "_drem" math::remainder;
+    "_clonefile" file::no_clone;
+    "_clonefileat" file::no_clone;
+    "_fclonefileat" file::no_clone;
+    "___darwin_check_fd_set_overflow" file::set_overflow;
     "_getc" stdio::fgetc;
     "_getc_unlocked" stdio::fgetc;
     "_getchar_unlocked" stdio::getchar;
@@ -181,18 +187,21 @@ names! {
     "_CFStringGetCStringPtr" time::string_pointer;
     "_CFStringGetBytes" time::string_bytes;
     "__Unwind_RaiseException" unwind::raise;
+    "__Unwind_Resume_or_Rethrow" unwind::raise;
     "__Unwind_DeleteException" unwind::delete;
     "__Unwind_Backtrace" unwind::backtrace;
     "__Unwind_Resume" unwind::resume;
-    "__Unwind_GetCFA" unwind::nothing;
-    "__Unwind_GetDataRelBase" unwind::nothing;
-    "__Unwind_GetIP" unwind::nothing;
-    "__Unwind_GetIPInfo" unwind::nothing;
-    "__Unwind_GetLanguageSpecificData" unwind::nothing;
-    "__Unwind_GetRegionStart" unwind::nothing;
-    "__Unwind_GetTextRelBase" unwind::nothing;
-    "__Unwind_SetGR" unwind::nothing;
-    "__Unwind_SetIP" unwind::nothing;
+    "__Unwind_FindEnclosingFunction" unwind::enclosing;
+    "__Unwind_GetCFA" unwind::get_stack;
+    "__Unwind_GetDataRelBase" unwind::no_base;
+    "__Unwind_GetGR" unwind::get;
+    "__Unwind_GetIP" unwind::get_ip;
+    "__Unwind_GetIPInfo" unwind::get_ip_info;
+    "__Unwind_GetLanguageSpecificData" unwind::get_language;
+    "__Unwind_GetRegionStart" unwind::get_start;
+    "__Unwind_GetTextRelBase" unwind::no_base;
+    "__Unwind_SetGR" unwind::set;
+    "__Unwind_SetIP" unwind::set_ip;
     "____chkstk_darwin" chkstk;
 }
 
@@ -212,6 +221,11 @@ fn thing(name: &str) -> Option<*const ()> {
         "___stdinp" => stdio::named(0),
         "___stdoutp" => stdio::named(1),
         "___stderrp" => stdio::named(2),
+        "_optarg" => options::WORD.at().cast(),
+        "_optind" => options::NEXT.at().cast(),
+        "_opterr" => options::SAY.at().cast(),
+        "_optopt" => options::WHICH.at().cast(),
+        "_optreset" => options::AGAIN.at().cast(),
         "_environ" => process::environ(),
         "___stack_chk_guard" => (&raw const process::GUARD).cast(),
         "__DefaultRuneLocale" => string::runes(),
@@ -221,7 +235,7 @@ fn thing(name: &str) -> Option<*const ()> {
 
 /// Where it is; None for what is not there.
 pub fn find(name: &str) -> Option<*const ()> {
-    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name));
+    let known = |name: &str| NAMES.iter().find(|n| n.0 == name).map(|n| n.1.0).or_else(|| thing(name)).or_else(|| cxx::find(name)).or_else(|| cxxlib::find(name)).or_else(|| stream::find(name));
     // What is behind `$` says which of its kinds is meant. Here is only the
     // newest, but for those whose older records are others: these have it in
     // their name above.
