@@ -1372,11 +1372,11 @@ fn pump(desk: &mut Desk<'_>, services: &RefCell<Services<'_>>) -> bool {
         let mut primary = DeskFiles(desk);
         let mut store = app_files::mount::MountedStore::new(&mut primary, &boot, mounted);
         let mut memory = user_app::WaitingMemory(request.pid);
-        if !files.ready(request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store) {
+        if !files.ready(request.pid, request.folder.as_str(), request.number, request.args, &mut memory, &mut store) {
             continue;
         }
         let value = files.call(
-            request.pid, request.name.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
+            request.pid, request.folder.as_str(), request.number, request.args, &mut memory, &mut store, scratch,
         );
         if let Some(saved) = files.take_saved() {
             let (pid, path) = (saved.pid, saved.path());

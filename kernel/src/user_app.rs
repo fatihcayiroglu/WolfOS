@@ -69,6 +69,12 @@ fn is_loader(name: &str, file: &[u8]) -> bool {
     LOADERS.contains(&name) && image(name) == Some(file)
 }
 
+/// Whose folder in `data` a program has as its own: its own name's, only that
+/// the kernel's `win32` has the drive of `win`, whose programs start each other.
+fn folder_of(name: ProcName, loader: bool) -> ProcName {
+    if loader && name.as_str() == "win32" { ProcName::new("win") } else { name }
+}
+
 /// The programs the shell can start: name and a few words about it.
 pub static PROGRAMS: [(&str, &str); 39] = [
     ("hello", "prints a greeting from Ring 3"),
@@ -190,8 +196,10 @@ const MAX_SLEEP: u64 = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub pid: u64,
-    /// The program, whose own folder it may write in (ADR-0345).
+    /// The program.
     pub name: ProcName,
+    /// Whose folder is its own, in which it may write (ADR-0345): `folder_of`.
+    pub folder: ProcName,
     pub number: u64,
     /// RDI, RSI, RDX.
     pub args: [u64; 3],
@@ -1785,7 +1793,7 @@ fn user_frame(t: &Table, index: usize, frame: &UserSyscallFrame) -> bool {
     let valid = code_fits(t.user_cs, hardware.cs, loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
-        && user_syscall_abi::desktop_rflags(hardware.rflags)
+        && user_syscall_abi::program_rflags(hardware.rflags, loader)
         && hardware.rflags & 0x200 != 0;
     if !valid { log_bad_frame("ap-trap", frame); }
     valid
@@ -2664,7 +2672,7 @@ fn running(frame: &UserSyscallFrame) -> Option<&'static mut Proc> {
         && code_fits(t.user_cs, hardware.cs, proc.loader)
         && hardware.ss == t.user_ss
         && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
-        && user_syscall_abi::desktop_rflags(hardware.rflags)
+        && user_syscall_abi::program_rflags(hardware.rflags, proc.loader)
         && hardware.rflags & 0x200 != 0;
     if !valid { log_bad_frame("bsp-trap", frame); }
     valid.then_some(proc)
@@ -2729,6 +2737,7 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             let request = Request {
                 pid: proc.info.pid,
                 name: proc.info.name,
+                folder: folder_of(proc.info.name, proc.loader),
                 number,
                 args: [arg0, arg1, registers.rdx],
                 since: ticks(),
@@ -2842,7 +2851,9 @@ pub extern "C" fn wolfos_app_irq0_dispatch(raw: *mut UserSyscallFrame) -> *mut U
     if frame.hardware.cs & 3 == 3 && RUNNING.load(Ordering::Acquire) {
         // This is the CPU's real asynchronous interrupt frame, not an
         // INT80 frame. Never return to CPL3 with a transient RF set.
-        let Some(flags) = user_syscall_abi::desktop_irq_rflags(frame.hardware.rflags) else {
+        let t = table();
+        let loader = t.slots[t.current].as_ref().is_some_and(|proc| proc.loader);
+        let Some(flags) = user_syscall_abi::program_irq_rflags(frame.hardware.rflags, loader) else {
             log_bad_frame("bsp-irq-flags", frame);
             leave(Leave::Exit(Exit::BadFrame))
         };
