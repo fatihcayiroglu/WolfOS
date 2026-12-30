@@ -1,4 +1,5 @@
-//! `printf` and its many sisters, as Microsoft's C library writes.
+//! `printf` and its many sisters, as Microsoft's C library writes, and as those
+//! of Unix do (ADR-0544).
 
 use alloc::{format, string::String, vec::Vec};
 
@@ -6,6 +7,10 @@ use alloc::{format, string::String, vec::Vec};
 pub trait Arguments {
     /// The next word; a floating point number is its bits.
     fn next(&mut self) -> u64;
+    /// The next floating point number; `long` if it is a `long double`.
+    fn real(&mut self, _long: bool) -> f64 {
+        f64::from_bits(self.next())
+    }
     /// The text at an address, up to its zero or `most` characters: as UTF-8.
     fn text(&mut self, at: u64, wide: bool, most: Option<usize>) -> Vec<u8>;
 }
@@ -16,6 +21,8 @@ pub struct Style {
     pub wide: bool,
     /// As before 2015: three digits for an exponent, and `1.#INF`.
     pub old: bool,
+    /// As on Unix: `long` has eight bytes, and an address begins with 0x.
+    pub unix: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -163,7 +170,7 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
             }
         }
         // How many bytes an integer has; what kind of text.
-        let (mut bytes, mut wide) = (4, None);
+        let (mut bytes, mut wide, mut long) = (4, None, false);
         loop {
             let (skip, size, is) = match rest {
                 [b'I', b'6', b'4', ..] => (3, 8, None),
@@ -172,13 +179,13 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
                 [b'h', b'h', ..] => (2, 1, Some(false)),
                 [b'h', ..] => (1, 2, Some(false)),
                 [b'l', b'l', ..] => (2, 8, Some(true)),
-                [b'l', ..] => (1, 4, Some(true)),
+                [b'l', ..] => (1, if style.unix { 8 } else { 4 }, Some(true)),
                 [b'w', ..] => (1, 4, Some(true)),
                 [b'z' | b't' | b'j', ..] => (1, 8, None),
                 [b'L', ..] => (1, 8, None),
                 _ => break,
             };
-            (bytes, wide) = (size, is.or(wide));
+            (bytes, wide, long) = (size, is.or(wide), rest[0] == b'L');
             rest = &rest[skip..];
         }
         let (&kind, after) = rest.split_first()?;
@@ -212,6 +219,7 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
                 };
                 whole(&mut out, flags, width, precision, sign, integer(value, base, large));
             }
+            b'p' if style.unix => number(&mut out, flags, width, "", &format!("{:#x}", arguments.next()), false),
             b'p' => number(&mut out, flags, width, "", &format!("{:016X}", arguments.next()), false),
             b'c' | b'C' => {
                 let value = arguments.next();
@@ -233,10 +241,11 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
                 padded(&mut out, flags, width, &text, characters);
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {
-                let value = f64::from_bits(arguments.next());
+                let value = arguments.real(long);
                 let large = kind.is_ascii_uppercase();
                 let sign = if value.is_sign_negative() { "-" } else if flags.plus { "+" } else if flags.space { " " } else { "" };
                 if !value.is_finite() {
+                    let sign = if style.unix && value.is_nan() { "" } else { sign };
                     let word = match (style.old, value.is_nan(), large) {
                         (true, true, _) => "1.#QNAN",
                         (true, false, _) => "1.#INF",
@@ -252,6 +261,12 @@ pub fn format(text: &[u8], style: Style, arguments: &mut dyn Arguments) -> Optio
                 let mut text = digits(value.abs(), small, precision, flags.other, style, large);
                 let mut sign = String::from(sign);
                 if small == b'a' {
+                    if style.unix && precision.is_none()
+                        && let Some((shown, power)) = text.split_once('p')
+                        && shown.contains('.')
+                    {
+                        text = format!("{}p{power}", shown.trim_end_matches('0').trim_end_matches('.'));
+                    }
                     sign += if large { "0X" } else { "0x" };
                     if large {
                         text.make_ascii_uppercase();
@@ -319,7 +334,7 @@ mod tests {
     }
     fn said(text: &str, old: bool, arguments: Vec<A>) -> String {
         let mut list = List(arguments.into(), Vec::new());
-        let out = format(text.as_bytes(), Style { wide: false, old }, &mut list).expect("a format");
+        let out = format(text.as_bytes(), Style { old, ..Style::default() }, &mut list).expect("a format");
         assert!(list.0.is_empty(), "{text}");
         String::from_utf8(out).unwrap()
     }
@@ -352,6 +367,19 @@ mod tests {
         ] {
             assert_eq!(said(text, false, vec![F(value)]), want, "{text} {value}");
             assert_eq!(said(text, true, vec![F(value)]), old, "{text} {value}, old");
+        }
+    }
+
+    #[test]
+    fn as_unix_writes_them() {
+        for (text, value, want) in [
+            ("%ld", W(-5i64 as u64), "-5"), ("%lu", W(1 << 40), "1099511627776"), ("%d", W(1 << 40 | 7), "7"), ("[%6p]", W(0xabc), "[ 0xabc]"),
+            ("%p", W(0), "0x0"), ("%a", F(1.0), "0x1p+0"), ("%a", F(-1.5), "-0x1.8p+0"), ("%.2a", F(1.0), "0x1.00p+0"), ("%f", F(-f64::NAN), "nan"),
+            ("%5.1Lf", F(2.25), "  2.2"),
+        ] {
+            let mut list = List([value].into(), Vec::new());
+            let out = format(text.as_bytes(), Style { unix: true, ..Style::default() }, &mut list).expect("a format");
+            assert_eq!(String::from_utf8(out).unwrap(), want, "{text}");
         }
     }
 

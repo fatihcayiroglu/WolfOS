@@ -17,6 +17,7 @@ use core::cell::{Cell, RefCell};
 use crate::{
     family,
     global::Global,
+    kind,
     process::{Out, Way},
     time,
 };
@@ -28,8 +29,6 @@ use wolfos_linuxabi::{
     record::{self, About},
 };
 
-/// The folder this program may write in.
-const OWN: &str = "data/linux/";
 /// A file up to this size is read whole when it is opened: WolfOS has few open
 /// files for all programs.
 const SMALL: u64 = 256 * 1024;
@@ -39,6 +38,8 @@ const MOST: u64 = 16 * 1024 * 1024;
 pub enum Body {
     Kept(Kept),
     Held(Held),
+    /// In this program itself.
+    Within(&'static [u8]),
 }
 
 /// Contents in memory, the same for all who have the file open.
@@ -106,12 +107,14 @@ impl Body {
                 kept.bytes.borrow().len() as u64
             }
             Self::Held(held) => held.size,
+            Self::Within(bytes) => bytes.len() as u64,
         }
     }
     pub fn date(&self) -> u64 {
         match self {
             Self::Kept(kept) => kept.date.get(),
             Self::Held(held) => held.date,
+            Self::Within(_) => 0,
         }
     }
 
@@ -121,6 +124,12 @@ impl Body {
             Self::Kept(kept) => {
                 kept.look_again();
                 let bytes = kept.bytes.borrow();
+                let from = bytes.get(usize::try_from(at).unwrap_or(usize::MAX)..).unwrap_or(&[]);
+                let count = from.len().min(to.len());
+                to[..count].copy_from_slice(&from[..count]);
+                Ok(count)
+            }
+            Self::Within(bytes) => {
                 let from = bytes.get(usize::try_from(at).unwrap_or(usize::MAX)..).unwrap_or(&[]);
                 let count = from.len().min(to.len());
                 to[..count].copy_from_slice(&from[..count]);
@@ -166,7 +175,7 @@ impl Body {
     fn kept(&self) -> Result<&Kept, u64> {
         match self {
             Self::Kept(kept) => Ok(kept),
-            Self::Held(_) => Err(EBADF),
+            Self::Held(_) | Self::Within(_) => Err(EBADF),
         }
     }
 
@@ -203,7 +212,7 @@ impl Body {
     pub fn save(&self) -> Result<(), u64> {
         match self {
             Self::Kept(kept) => kept.save(),
-            Self::Held(_) => Ok(()),
+            Self::Held(_) | Self::Within(_) => Ok(()),
         }
     }
 
@@ -216,7 +225,7 @@ impl Body {
                 kept.look_again();
                 Ok(())
             }
-            Self::Held(_) => Ok(()),
+            Self::Held(_) | Self::Within(_) => Ok(()),
         }
     }
 
@@ -243,14 +252,20 @@ impl Body {
                 out.number(held.size)?;
                 out.number(held.date)?;
             }
+            Self::Within(_) => {
+                out.number(3)?;
+                out.text("")?;
+                out.number(0)?;
+                out.number(0)?;
+            }
         }
         Ok(())
     }
     pub fn shown(way: &mut impl Way) -> Result<Rc<Self>, u64> {
-        let (kind, native) = (way.number(0)?, way.text("")?);
+        let (which, native) = (way.number(0)?, way.text("")?);
         let (size, date) = (way.number(0)?, way.number(0)?);
         let on_volume = |native| Held { native, file: RefCell::new(None), used: Cell::new(0), size, date };
-        match kind {
+        match which {
             0 => {
                 if size > MOST {
                     return Err(EINVAL);
@@ -261,6 +276,8 @@ impl Body {
             }
             // The other one may not know yet what a third one did to it.
             1 => whole(native),
+            // It is the same program.
+            3 => Ok(Rc::new(Body::Within(kind::starter()))),
             _ => Ok(held(on_volume(native))),
         }
     }
@@ -369,14 +386,14 @@ impl Kept {
 impl Drop for Kept {
     fn drop(&mut self) {
         if let Err(errno) = self.save() {
-            println!("linux: {} was not saved (error {})", self.native.borrow().as_deref().unwrap_or(""), errno);
+            println!("{}: {} was not saved (error {})", crate::kind::name(), self.native.borrow().as_deref().unwrap_or(""), errno);
         }
     }
 }
 
 /// The name of a file of ours as the calls that change one take it.
 fn own(native: &str) -> &str {
-    native.strip_prefix(OWN).unwrap_or(native)
+    native.strip_prefix(kind::own()).unwrap_or(native)
 }
 
 fn write(native: &str, bytes: &[u8]) -> Result<(), u64> {
@@ -433,7 +450,7 @@ pub enum What {
 /// Where a path is on the volume, without a `/` at its end.
 fn native(full: &str) -> Result<String, u64> {
     let found = match path::place(full).ok_or(ENOENT)? {
-        Place::Own(rest) => format!("{OWN}{rest}"),
+        Place::Own(rest) => format!("{}{rest}", kind::own()),
         Place::Whole(rest) => rest,
         Place::Program => native(&program())?,
         Place::Device(_) | Place::Devices => return Err(EACCES),
@@ -461,7 +478,7 @@ pub fn set_program(full: &str) {
 }
 
 fn look(native: &str) -> Result<wolfos::Info, u64> {
-    if native.is_empty() || native == OWN.trim_end_matches('/') {
+    if native.is_empty() || native == kind::own().trim_end_matches('/') {
         // Nothing may ever have been written there; it is there all the same.
         return Ok(wolfos::Info { size: 0, folder: true, own: true, date: 0 });
     }
@@ -478,7 +495,7 @@ pub fn about(full: &str) -> Result<About, u64> {
         _ => {
             let native = native(full).map_err(|errno| if errno == EACCES { ENOENT } else { errno })?;
             match opened(&native) {
-                Some(body) => wolfos::Info { size: body.size(), folder: false, own: native.starts_with(OWN), date: body.date() },
+                Some(body) => wolfos::Info { size: body.size(), folder: false, own: native.starts_with(kind::own()), date: body.date() },
                 None => look(&native)?,
             }
         }
@@ -682,7 +699,7 @@ pub fn rename(from: &str, to: &str, over: bool) -> Result<(), u64> {
 
 /// A path of WolfOS's own for the program.
 pub fn from_native(path: &str) -> String {
-    path::from_native(path, OWN)
+    path::from_native(path, kind::own())
 }
 
 /// What is in a folder: name, and whether it is a folder.

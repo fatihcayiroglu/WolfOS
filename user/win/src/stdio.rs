@@ -868,8 +868,8 @@ impl Arguments for Words {
     }
 }
 
-const OLD: Style = Style { wide: false, old: true };
-const OLD_WIDE: Style = Style { wide: true, old: true };
+const OLD: Style = Style { wide: false, old: true, unix: false };
+const OLD_WIDE: Style = Style { wide: true, old: true, unix: false };
 
 fn said(format: *const u8, style: Style, arguments: *const u64) -> Vec<u8> {
     let format = if style.wide { text::wide(format.cast()).into_bytes() } else { text::bytes(format) };
@@ -1069,18 +1069,18 @@ fn scan_text(from: *const u8, most: usize, format: *const u8, wide: bool, words:
         (raw::list(from, most), text::bytes(format))
     };
     let mut words = Words(words);
-    scan(&mut from.as_slice(), &format, wide, &mut |found| store(&mut words, &found, with_room))
+    scan(&mut from.as_slice(), &format, wide, 4, &mut |found| store(&mut words, &found, with_room))
 }
 fn scan_file(file: *mut u8, format: *const u8, words: *const u64, with_room: bool) -> i32 {
     let (format, mut words) = (text::bytes(format), Words(words));
-    with(file, -1, |stream| scan(stream, &format, false, &mut |found| store(&mut words, &found, with_room)))
+    with(file, -1, |stream| scan(stream, &format, false, 4, &mut |found| store(&mut words, &found, with_room)))
 }
 
 // The new library's: options first, of which a few matter.
 
 /// Exponents of three digits; `%s` in wide formats as before.
 fn style(options: u64, wide: bool) -> Style {
-    Style { wide, old: options & 0x10 != 0 }
+    Style { wide, old: options & 0x10 != 0, unix: false }
 }
 /// Bit 0 cuts as `_snprintf`; bit 1 counts as C's `snprintf`.
 fn fullness(options: u64) -> Full {

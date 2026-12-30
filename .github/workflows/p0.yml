@@ -33,7 +33,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm ovmf 7zip
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm ovmf 7zip clang lld
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
@@ -45,7 +45,7 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: x86_64-unknown-none, x86_64-pc-windows-msvc
+          targets: x86_64-unknown-none, x86_64-pc-windows-msvc, x86_64-apple-darwin
           components: rust-src
       - name: Offline source contract checks
         run: make test
@@ -450,7 +450,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm 7zip
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm 7zip clang lld
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
@@ -462,8 +462,9 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
-          # The second for the Windows programs WolfBridge is tested with.
-          targets: x86_64-unknown-none, x86_64-pc-windows-msvc
+          # The second for the Windows programs WolfBridge is tested with, the
+          # third for one of those for macOS.
+          targets: x86_64-unknown-none, x86_64-pc-windows-msvc, x86_64-apple-darwin
           components: rust-src
       - name: Normal boot ends in the desktop; QEMU PS/2 keyboard and mouse type, click and drag a window, screendump, poweroff
         run: make desktop-session-smoke
@@ -483,6 +484,8 @@ jobs:
         run: make desktop-windows-smoke
       - name: Linux programs on the desktop, on one processor and on two, with the C library in them and beside them
         run: make desktop-linux-smoke
+      - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
+        run: make desktop-mac-smoke
       - name: A USB camera's pictures and microphone on the desktop, only with the user's consent; broken pictures, a second program, pulled out meanwhile
         run: make desktop-camera-smoke
       - name: A Bluetooth keyboard paired by the passkey on the screen and a mouse, on the desktop; out of reach, unplugged and forgotten

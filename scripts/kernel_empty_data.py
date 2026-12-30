@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Fail when a kernel image stores a large static that is nearly all zeros.
+"""Fail when a kernel image stores a large static that is nearly all zeros, or
+is larger than an installed disk has room for.
 
 Statics that are all zeros take no room in the file (.bss). One byte that
 isn't, such as an enum's or an Option's mark for "nothing", puts all of a
 static's zeros in the file and makes every boot read them.
+
+A disk WolfOS is installed on has a fixed place for each kernel
+(model/src/system_disk.rs); a larger one could be neither installed nor updated to.
 """
 from __future__ import annotations
 
@@ -35,6 +39,11 @@ def empty(image: bytes, sections: str, symbols: str) -> list[tuple[int, int, str
     return sorted(found, reverse=True)
 
 
+def room(source: str) -> int:
+    """How many bytes a kernel's place on a disk has."""
+    return int(re.search(r"^const KERNEL_OWN: u32 = ([\d_]+);", source, re.M)[1]) * 512
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: kernel_empty_data.py IMAGE")
@@ -47,8 +56,12 @@ def main() -> int:
     bad = empty(image, *read)
     for size, used, name in bad:
         print(f"FAIL: {name} stores {size} bytes for {used} that are not zero")
+    most = room((Path(__file__).resolve().parent.parent / "model/src/system_disk.rs").read_text())
+    if len(image) > most:
+        print(f"FAIL: the image has {len(image)} bytes, and an installed disk room for {most}")
+        return 1
     if not bad:
-        print(f"PASS: no large static of zeros is stored; the image has {len(image)} bytes")
+        print(f"PASS: no large static of zeros is stored; the image has {len(image)} bytes of at most {most}")
     return int(bool(bad))
 
 

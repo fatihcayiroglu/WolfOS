@@ -116,8 +116,8 @@ fn holds(set: &[u8], byte: u8) -> bool {
 
 /// Read as `format` says, and hand over each thing found in turn: how many were
 /// stored, or -1 if the text ended before the first. `store` says false when
-/// there is no room.
-pub fn scan(input: &mut dyn Input, format: &[u8], wide_format: bool, store: &mut dyn FnMut(Found) -> bool) -> i32 {
+/// there is no room. `long` is how many bytes a `long` has.
+pub fn scan(input: &mut dyn Input, format: &[u8], wide_format: bool, long: usize, store: &mut dyn FnMut(Found) -> bool) -> i32 {
     let (mut stored, mut taken) = (0, 0u64);
     let mut rest = format;
     let mut early = true;
@@ -159,7 +159,7 @@ pub fn scan(input: &mut dyn Input, format: &[u8], wide_format: bool, store: &mut
                 [b'h', b'h', ..] => (2, 1, Some(false)),
                 [b'h', ..] => (1, 2, Some(false)),
                 [b'l', b'l', ..] => (2, 8, Some(true)),
-                [b'l' | b'w', ..] => (1, 4, Some(true)),
+                [b'l' | b'w', ..] => (1, long, Some(true)),
                 [b'z' | b't' | b'j' | b'L', ..] => (1, 8, None),
                 _ => break,
             };
@@ -281,7 +281,7 @@ mod tests {
     fn all(text: &str, format: &str) -> (i32, Vec<Found>) {
         let mut found = Vec::new();
         let mut input = text.as_bytes();
-        let count = scan(&mut input, format.as_bytes(), false, &mut |f| {
+        let count = scan(&mut input, format.as_bytes(), false, 4, &mut |f| {
             found.push(f);
             true
         });

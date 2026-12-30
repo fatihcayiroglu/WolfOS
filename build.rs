@@ -7,6 +7,11 @@
 //! are checked again by the real WolfOS ELF preflight at runtime.
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "build/pack.rs"]
+mod pack;
+#[path = "model/src/packed.rs"]
+mod packed;
+
 fn checked(program: &str, args: &[&str]) {
     let status = Command::new(program).args(args).status()
         .unwrap_or_else(|e| panic!("unable to invoke {program}: {e}"));
@@ -97,10 +102,32 @@ fn windows_app(path: &std::path::Path) {
     link_library(path, "win", &cargo_app("win"), &[]);
 }
 
-/// `linux`, the desktop's program that runs Linux programs (ADR-0541).
+/// `linux`, the desktop's program that runs Linux programs (ADR-0541), and `mac`.
 fn linux_app(path: &std::path::Path) {
-    println!("cargo:rerun-if-changed=user/linuxabi");
-    link_library(path, "linux", &cargo_app("linux"), &[]);
+    for part in ["user/linuxabi", "user/macho", "user/winpe"] {
+        println!("cargo:rerun-if-changed={part}");
+    }
+    let library = cargo_app("linux");
+    let nothing = path.join("no-darwin");
+    fs::write(&nothing, []).expect("write an empty file");
+    link_library(path, "linux", &library, &[within(path, "linux", &nothing)]);
+    // `mac` is the same with what starts programs for macOS in it (ADR-0544):
+    // a program for Linux itself, where such a program has its place.
+    let starter = path.join("darwin.elf");
+    checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static", "--gc-sections", "-z", "noexecstack", "-Ttext-segment=0x400000", "-e", "_start",
+        "--strip-all", "-o", starter.to_str().unwrap(), cargo_app("darwin").to_str().unwrap()]);
+    link_library(path, "mac", &library, &[within(path, "mac", &starter)]);
+}
+
+/// An object with the bytes of `file` in it, between two names the program
+/// `name` knows.
+fn within(path: &std::path::Path, name: &str, file: &std::path::Path) -> PathBuf {
+    let (source, object) = (path.join(format!("darwin-in-{name}.S")), path.join(format!("darwin-in-{name}.o")));
+    let text = format!(".section .rodata.darwin, \"a\"\n.balign 16\n.global wolfos_darwin_start, wolfos_darwin_end\nwolfos_darwin_start:\n    \
+        .incbin \"{}\"\nwolfos_darwin_end:\n.section .note.GNU-stack, \"\", @progbits\n", file.display());
+    fs::write(&source, text).expect("write what a program has in it");
+    checked("as", &["--64", "-o", object.to_str().unwrap(), source.to_str().unwrap()]);
+    object
 }
 
 /// Build the crate in `user/NAME` as a static library for our own target.
@@ -413,6 +440,25 @@ fn nm_symbol(output: &str, name: &str) -> u64 {
     matches[0]
 }
 
+/// Pack every application for the kernel, and look that it comes back (ADR-0546).
+fn pack_apps() {
+    for source in ["build/pack.rs", "model/src/packed.rs"] {
+        println!("cargo:rerun-if-changed={source}");
+    }
+    for entry in fs::read_dir(env::var_os("OUT_DIR").unwrap()).expect("OUT_DIR") {
+        let elf = entry.expect("a file of OUT_DIR").path();
+        let name = elf.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if !name.starts_with("wolfos-app-") || !name.ends_with(".elf") {
+            continue;
+        }
+        let whole = fs::read(&elf).expect("an application");
+        let small = pack::pack(&whole);
+        let mut back = vec![0; packed::length(&small)];
+        assert!(packed::unpack(&small, &mut back).is_some() && back == whole, "{name} does not come back");
+        fs::write(elf.with_extension("packed"), small).expect("a packed application");
+    }
+}
+
 fn main() {
     // The normal flavor, built without features, ends its boot in the
     // desktop; every feature flavor keeps its own ending.
@@ -453,6 +499,7 @@ fn main() {
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");
         desktop_apps();
+        pack_apps();
     }
     // WolfFS's write path: the desktop's volume and the disk proofs that
     // format and change a volume.
