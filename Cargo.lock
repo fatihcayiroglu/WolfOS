@@ -944,6 +944,13 @@ name = "wolfos-page"
 version = "0.1.0"
 
 [[package]]
+name = "wolfos-script"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "wolfos-start"
 version = "0.1.0"
 dependencies = [
