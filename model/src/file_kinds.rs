@@ -12,6 +12,25 @@ pub fn shown_by(name: &str) -> Option<&'static str> {
     }
 }
 
+/// How many of a file's first bytes `run_by` wants.
+pub const BEGIN: usize = 20;
+
+/// The program that runs a program for another system (ADR-0541, ADR-0544).
+/// Those have no ending: a name with one that `kind` knows is not asked about,
+/// and a WolfOS program is an ELF file too, but ends in `.elf`.
+pub fn run_by(name: &str, begin: &[u8]) -> Option<&'static str> {
+    if kind(name) != "file" {
+        return None;
+    }
+    match begin.get(..BEGIN)? {
+        // 64 bits, little endian, version 1; a program, placed anywhere or not; x86-64.
+        [0x7f, b'E', b'L', b'F', 2, 1, 1, _, _, _, _, _, _, _, _, _, 2 | 3, 0, 62, 0] => Some("linux"),
+        // 64 bits, x86-64, any processor of that kind; a program.
+        [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, _, _, _, _, 2, 0, 0, 0, ..] => Some("mac"),
+        _ => None,
+    }
+}
+
 fn ends(name: &str, with: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ending)| ending.eq_ignore_ascii_case(with))
 }
@@ -34,6 +53,30 @@ pub const KIND: usize = 7;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_bytes_tell_what_runs_a_program_without_an_ending() {
+        let mut elf = [0; BEGIN];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..].copy_from_slice(&[3, 0, 62, 0]);
+        let mut mac = [0; 64];
+        mac[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
+        mac[12] = 2;
+        assert_eq!([run_by("rg", &elf), run_by("jq-1.7", &elf), run_by("rg", &mac)], [Some("linux"), Some("linux"), Some("mac")]);
+        // WolfOS's own, a text that looks like one, and a file that is too short.
+        assert_eq!([run_by("a.elf", &elf), run_by("a.txt", &mac), run_by("rg", &elf[..19]), run_by("rg", b""), run_by("rg", &[b'#'; 64])], [None; 5]);
+        // A library's object, another processor, 32 bits.
+        for (at, to) in [(16, 1), (18, 183), (4, 1)] {
+            let mut other = elf;
+            other[at] = to;
+            assert_eq!(run_by("rg", &other), None, "{at}");
+        }
+        for (at, to) in [(12, 6), (4, 12)] {
+            let mut other = mac;
+            other[at] = to;
+            assert_eq!(run_by("rg", &other), None, "{at}");
+        }
+    }
 
     #[test]
     fn a_name_tells_the_kind() {

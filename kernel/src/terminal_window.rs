@@ -1867,6 +1867,9 @@ pub mod desk {
             }
             self.0.entry(path).map(|entry| entry.is_dir())
         }
+        fn program_for(&mut self, path: &str) -> Option<&'static str> {
+            if self.system(path) { wolfos_model::file_kinds::shown_by(path) } else { self.0.program_for(path) }
+        }
         fn writable(&mut self, path: &str) -> bool {
             !self.system(path)
         }

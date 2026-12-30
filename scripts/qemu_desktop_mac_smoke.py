@@ -49,6 +49,7 @@ RUNS = [
     ("mac into failed ninja out/never", 1),
     ("mac crash", 139),
     ("mac check", 47),
+    ("open data/mac/bin/check", 47),
     ("mac nobody", 1),
     ("linux check", 126),
 ]

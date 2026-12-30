@@ -1569,6 +1569,10 @@ pub trait Volume {
     fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]>;
     /// `Some(true)` for a folder, `Some(false)` for a file.
     fn kind(&mut self, path: &str) -> Option<bool>;
+    /// The program that shows or runs the file `path`.
+    fn program_for(&mut self, path: &str) -> Option<&'static str> {
+        shown_by(path.rsplit('/').next().unwrap_or(path))
+    }
     /// Whether the editor may create or replace this path.
     fn writable(&mut self, _path: &str) -> bool { true }
     fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]>;
@@ -3398,7 +3402,7 @@ impl Shell {
             (Some(false), Some(App::Files)) => refused(reply, b"not_a_folder"),
             (None, Some(App::Editor)) if volume.writable(path.as_str()) => reply.action = Action::Edit,
             (None, _) => refused(reply, b"not_found"),
-            (Some(false), None) if let Some(program) = shown_by(path.name()) => reply.action = Action::Show(program),
+            (Some(false), None) if let Some(program) = volume.program_for(path.as_str()) => reply.action = Action::Show(program),
             (Some(false), _) if !volume.writable(path.as_str()) => refused(reply, b"read_only; cat shows it"),
             (Some(false), _) => reply.action = Action::Edit,
         }
