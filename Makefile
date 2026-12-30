@@ -579,6 +579,15 @@ desktop-windows-smoke: windows-programs
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_windows_smoke.py
 	python3 scripts/qemu_desktop_windows_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/windows
 
+# Linux programs on the desktop: our own, ripgrep, fd and jq (ADR-0541).
+.PHONY: desktop-linux-smoke linux-programs
+linux-programs:
+	python3 scripts/linux_programs.py $(OUT)/linux
+desktop-linux-smoke: linux-programs
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_linux_smoke.py
+	python3 scripts/qemu_desktop_linux_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux
+
 # A USB camera's pictures and microphone on the desktop (ADR-0486).
 .PHONY: desktop-camera-smoke
 desktop-camera-smoke:
@@ -1682,7 +1691,7 @@ test:
 	$(OUT)/vtd_ir_layout_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test -p wolfos-image --target $$(rustc -vV | sed -n 's/^host: //p')
-	cargo test -p wolfos-page -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test -p wolfos-page -p wolfos-web -p wolfos-wlan -p wolfos-winpe -p wolfos-wolfdx -p wolfos-linuxabi --target $$(rustc -vV | sed -n 's/^host: //p')
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfos_sign.py
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_wolfpkg.py
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')

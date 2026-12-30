@@ -36,6 +36,7 @@ fn desktop_apps() {
     rust_apps(&path);
     web_app(&path);
     windows_app(&path);
+    linux_app(&path);
 }
 
 /// `ring`'s assembly for x86-64 ELF: its build script assembles none for a
@@ -94,6 +95,12 @@ fn windows_app(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=model/src/font.rs");
     println!("cargo:rerun-if-changed=model/src/fit.rs");
     link_library(path, "win", &cargo_app("win"), &[]);
+}
+
+/// `linux`, the desktop's program that runs Linux programs (ADR-0541).
+fn linux_app(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed=user/linuxabi");
+    link_library(path, "linux", &cargo_app("linux"), &[]);
 }
 
 /// Build the crate in `user/NAME` as a static library for our own target.
