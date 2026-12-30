@@ -333,6 +333,21 @@ static void surroundings(void)
     MUST(lgamma_r(-0.5, &sign) > 1.26 && sign == -1 && nexttoward(1, 1 + 1e-19L) > 1 && nexttoward(1, 1) == 1 && nexttoward(1, 0) < 1);
 }
 
+static void options(void)
+{
+    char *words[] = {"check", "-ab", "-ofile", "-o", "two", "--long", "--with=x", "--wit", "y", "-z", "--", "rest", NULL};
+    int flag = 0, which = -1;
+    struct option list[] = {{"long", 0, &flag, 5}, {"with", 1, NULL, 'w'}, {"without", 0, NULL, 'n'}, {NULL, 0, NULL, 0}};
+    opterr = 0;
+#define NEXT getopt_long(12, words, "abo:", list, &which)
+    MUST(NEXT == 'a' && NEXT == 'b' && NEXT == 'o' && same(optarg, "file") && NEXT == 'o' && same(optarg, "two"));
+    MUST(NEXT == 0 && flag == 5 && which == 0 && NEXT == 'w' && same(optarg, "x") && which == 1);
+    /* Part of a name that two begin with is neither. */
+    MUST(NEXT == '?' && optind == 8);
+    optind = 9;
+    MUST(NEXT == '?' && optopt == 'z' && NEXT == -1 && optind == 11 && same(words[optind], "rest"));
+}
+
 static void last(void) { puts("check: the end"); }
 
 int main(int count, char **words, char **around, char **apple)
@@ -345,6 +360,7 @@ int main(int count, char **words, char **around, char **apple)
     }
     MUST(begun && words[1] == NULL && strncmp(apple[0], "executable_path=", 16) == 0);
     texts();
+    options();
     formats();
     memory();
     files();

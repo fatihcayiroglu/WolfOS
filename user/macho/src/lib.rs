@@ -13,6 +13,7 @@ pub mod abi;
 pub mod date;
 pub mod fix;
 pub mod image;
+pub mod unwind;
 
 /// A number of N bytes, little end first.
 macro_rules! word {

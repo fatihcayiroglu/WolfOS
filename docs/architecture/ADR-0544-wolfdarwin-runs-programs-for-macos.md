@@ -26,6 +26,15 @@ sockets behind Linux' system calls, is all such a library stands on.
   is used. There are nearly 600 of them: text and memory, streams with `printf` and
   `scanf`, files and folders, time, threads with their variables, locks and
   semaphores, signals, processes with `posix_spawn`, mathematics.
+- What is thrown goes back through the program's functions by the tables every
+  program has for that, the short one and DWARF's. With that panics in Rust are
+  caught, and so is what C++ throws: how it is held, whose type takes it, and
+  `dynamic_cast` are here too.
+- Of the C++ library most is in the programs themselves. Here is what is not:
+  `std::string`, the errors, numbers as text, and `std::cout` with its like, laid out
+  as libc++ is published.
+- A name can also be the program's own, if the file says that anybody may have
+  it. Then the program's is meant.
 - A name that is not there is no reason not to start: the program ends when it
   calls it, and says which. What a program can do without, by asking for it
   weakly or with `dlsym`, it is told is not there.
@@ -39,7 +48,11 @@ sockets behind Linux' system calls, is all such a library stands on.
 - `make desktop-mac-smoke`: on one processor and on two, `check` tries the
   functions in nine groups, once put right the older way and once the newer. ripgrep
   14.1.1, fd 10.2.0 and jq 1.7.1, as their projects published them for macOS and
-  pinned by SHA-256, search the disk and reformat a file. A program that
+  pinned by SHA-256, search the disk and reformat a file. Ninja 1.12.1, in C++,
+  builds four files, nothing when asked again, and only the one that is not up
+  to date after a change to what it alone has read. `throws` tries what C++ throws, again
+  in both ways, and `kit` Rust's own library for macOS: panics, threads, files,
+  processes. A program that
   breaks its memory ends alone, and `linux` says that it is not for it.
 - `wolfos-macho`'s tests, also with files changed at every byte.
 - `scripts/mac_programs.py` builds the test programs with clang and LLVM's linker
@@ -49,9 +62,10 @@ sockets behind Linux' system calls, is all such a library stands on.
 
 - Only for x86-64, not for Apple's own processors, and only for programs in the
   terminal: there is no Cocoa and nothing to draw with. Libraries a program
-  brings along are not loaded, and there is no C++ library.
-- Nothing can be thrown: a program is told that nobody would take it. A panic in
-  Rust ends a program and is not caught.
+  brings along are not loaded.
+- Of the C++ library there are no streams but those three, and only for what
+  goes out, no `std::thread`, no file system and no locale but C's. Nothing can be
+  thrown out of a function that the library itself calls, as `qsort` does.
 - What is expected of the functions is what is published about them. There was
   no Mac to ask.
 - Published programs use what every Intel Mac's processor has, SSSE3 and SSE4.1

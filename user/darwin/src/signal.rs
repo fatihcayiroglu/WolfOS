@@ -212,6 +212,12 @@ pub extern "C" fn sigsuspend(set: *const u32) -> i32 {
     let linux = abi::set_to_linux(get(set));
     told(sys!(130, &raw const linux, 8)) as i32
 }
+/// Until a signal comes that is let through already.
+pub extern "C" fn pause() -> i32 {
+    let mut now = 0u64;
+    let _ = sys!(14, 0, 0, &raw mut now, 8);
+    told(sys!(130, &raw const now, 8)) as i32
+}
 pub fn block_all() {
     let all = u64::MAX;
     let _ = sys!(14, 2, &raw const all, 0, 8);

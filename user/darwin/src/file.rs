@@ -46,6 +46,7 @@ same! {
     truncate 76 (path: *const u8, size: i64) -> i32;
     chdir 80 (path: *const u8) -> i32;
     fchdir 81 (file: i32) -> i32;
+    chroot 161 (path: *const u8) -> i32;
     mkdir 83 (path: *const u8, mode: u32) -> i32;
     rmdir 84 (path: *const u8) -> i32;
     link 86 (from: *const u8, to: *const u8) -> i32;
@@ -373,6 +374,18 @@ pub extern "C" fn select(count: i32, reads: *mut u8, writes: *mut u8, others: *m
     let time = (!most.is_null()).then(|| get(most)).map(|[seconds, part]| [seconds, i64::from(part as i32) * 1000]);
     told(sys!(270, count, reads, writes, others, time.as_ref().map_or(core::ptr::null(), |t| t.as_ptr()), 0)) as i32
 }
+/// As `select`, but with a time in nanoseconds and signals that wait meanwhile.
+pub extern "C" fn pselect(count: i32, reads: *mut u8, writes: *mut u8, others: *mut u8, most: *const [i64; 2], block: *const u32) -> i32 {
+    let set = (!block.is_null()).then(|| abi::set_to_linux(get(block)));
+    let at = [set.as_ref().map_or(0, |s| &raw const *s as u64), 8];
+    // Linux writes there how much is left.
+    let mut time = (!most.is_null()).then(|| get(most));
+    told(sys!(270, count, reads, writes, others, time.as_mut().map_or(null_mut(), |t| t.as_mut_ptr()), if set.is_some() { at.as_ptr() } else { core::ptr::null() })) as i32
+}
+/// Whether a file's number has a place in a set, or else whether that is allowed.
+pub extern "C" fn set_overflow(file: i32, _: *const u8, more: i32) -> i32 {
+    i32::from(more != 0 || (0..1024).contains(&file))
+}
 pub extern "C" fn confstr(what: i32, to: *mut u8, size: usize) -> usize {
     // Where the programs are
     if what != 1 {
@@ -381,4 +394,59 @@ pub extern "C" fn confstr(what: i32, to: *mut u8, size: usize) -> usize {
     }
     raw::give(to, size, b"/usr/bin:/bin");
     14
+}
+
+/// `clonefile` and those like it: a file that shares what another has. No disk
+/// here can, and programs copy then.
+pub extern "C" fn no_clone() -> i32 {
+    fail(errno::ENOTSUP) as i32
+}
+/// `copyfile_state_t`: how many bytes were copied.
+pub extern "C" fn copyfile_state_alloc() -> *mut i64 {
+    crate::memory::calloc(1, 8).cast()
+}
+pub extern "C" fn copyfile_state_free(at: *mut i64) -> i32 {
+    crate::memory::free(at.cast());
+    0
+}
+pub extern "C" fn copyfile_state_get(at: *const i64, what: u32, to: *mut i64) -> i32 {
+    const COPIED: u32 = 8;
+    if what != COPIED || at.is_null() {
+        return fail(errno::EINVAL) as i32;
+    }
+    put(to, get(at));
+    0
+}
+/// All of one file into another, both open; of what is known about it, who may
+/// do what.
+pub extern "C" fn fcopyfile(from: i32, to: i32, state: *mut i64, what: u32) -> i32 {
+    const STAT: u32 = 2;
+    const DATA: u32 = 8;
+    let copied = || {
+        let mut all = 0;
+        if what & DATA != 0 {
+            let mut room = alloc::vec![0u8; 16 << 10];
+            loop {
+                let count = sys!(0, from, room.as_mut_ptr(), room.len())?;
+                if count == 0 {
+                    break;
+                }
+                crate::sys::write_all(to, &room[..count as usize])?;
+                all += count as i64;
+            }
+        }
+        if what & STAT != 0 {
+            let mut about = [0u64; 18];
+            sys!(5, from, about.as_mut_ptr())?;
+            sys!(91, to, about[3] & 0o7777)?;
+        }
+        Ok(all)
+    };
+    match copied() {
+        Ok(all) => {
+            raw::maybe(state, all);
+            0
+        }
+        Err(errno) => fail(errno) as i32,
+    }
 }

@@ -49,6 +49,9 @@ pub struct Thread {
     keys: RefCell<[*mut u8; KEYS]>,
     ends: RefCell<Vec<(End, *mut u8)>>,
     name: RefCell<[u8; 64]>,
+    /// What it holds that was thrown, the last first, and how many are on their way.
+    pub caught: Cell<*mut u8>,
+    pub thrown: Cell<u32>,
 }
 
 impl Thread {
@@ -70,6 +73,8 @@ impl Thread {
             keys: RefCell::new([null_mut(); KEYS]),
             ends: RefCell::new(Vec::new()),
             name: RefCell::new([0; 64]),
+            caught: Cell::new(null_mut()),
+            thrown: Cell::new(0),
         }
     }
 }

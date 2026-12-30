@@ -87,9 +87,14 @@ int munmap(void *, size_t), mprotect(void *, size_t, int);
 /* The process and others */
 extern char **environ;
 void exit(int) __attribute__((noreturn)), _exit(int) __attribute__((noreturn)), abort(void) __attribute__((noreturn));
+int dup(int);
 int atexit(void (*)(void)), setenv(const char *, const char *, int), unsetenv(const char *);
 char *getenv(const char *);
 pid_t fork(void), getpid(void), getppid(void), waitpid(pid_t, int *, int);
+struct option { const char *name; int has_arg, *flag, val; };
+extern char *optarg;
+extern int optind, opterr, optopt;
+int getopt_long(int, char *const *, const char *, const struct option *, int *);
 int execv(const char *, char *const *), execvp(const char *, char *const *);
 typedef void *posix_spawnattr_t, *posix_spawn_file_actions_t;
 int posix_spawnp(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *, char *const *, char *const *);

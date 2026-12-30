@@ -492,6 +492,11 @@ pub extern "C" fn arc4random_uniform(below: u32) -> u32 {
         }
     }
 }
+/// Common Crypto's: 0 always, as there are always enough.
+pub extern "C" fn random_bytes(to: *mut u8, count: usize) -> i32 {
+    arc4random_buf(to, count);
+    0
+}
 pub extern "C" fn getentropy(to: *mut u8, count: usize) -> i32 {
     if count > 256 {
         return fail(errno::EIO) as i32;
