@@ -2,13 +2,13 @@
 
 ## Güncelleme 2026-12-30 (13) — programlar için pano (0553)
 
-- Dal `pe32` `2152fbf`: 0553. Program panoyu yalnızca kişi kendi penceresinde yapıştırınca okur, yalnızca kişi orada bir şey yapınca
+- Dal `pe32` `defee09`: 0553. Program panoyu yalnızca kişi kendi penceresinde yapıştırınca okur, yalnızca kişi orada bir şey yapınca
   yazar (`model/src/clipboard.rs`; sistem çağrıları 101 CLIP_SET, 102 CLIP_GET). C ve Rust SDK, WolfBridge, WolfBrowser (sayfada
   fareyle seçme) ve WolfTerminal (çıktıda fareyle seçme, Ctrl+C) kullanır.
 - Bu dalın getirdiği ve main'den kalan ana makine sınaması uyarıları dar cfg'lerle giderildi.
-- Geçenler: model 991, terminal_window 142, sayfa 41, C SDK, tarayıcı sınaması. Koşan: tam Windows sınaması.
-  `make test` ve kapı bu head'de henüz koşmadı.
-- Sırada: kapı, PR (0545, 0547–0553), tam P0 ve uyarı denetimi, merge, main P0.
+- Geçenler: model 991, terminal_window 142, sayfa 41, C SDK, tarayıcı sınaması. tam Windows (`defee09`, dört tür).
+  `make test` `2152fbf`'de uyarısız geçti. Shift+Home'un Windows alanına "[1;" yazması düzeltildi.
+- PR 706 açık (0545, 0547–0553), head `defee09`. Sırada: tam P0 ve uyarı denetimi, merge, main P0.
 - Sonraki paket: aygıt yöneticisi penceresi, Bluetooth ayar sayfası, Wi-Fi/WPA3.
 - Boş: ADR 0554, sistem çağrısı 103.
 
