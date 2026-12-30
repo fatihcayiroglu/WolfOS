@@ -63,6 +63,27 @@ impl Mask {
         Self { area, covers }
     }
 }
+/// Where a picture may be painted: in an area, and there only as much as a
+/// mask has.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Clip {
+    pub area: Area,
+    pub mask: Option<Rc<Mask>>,
+}
+impl Clip {
+    pub const fn new(area: Area) -> Self {
+        Self { area, mask: None }
+    }
+    /// Only where that is too. Whole pixels need no mask.
+    pub fn and(&self, mask: Mask) -> Self {
+        let area = self.area.common(&mask.area);
+        if self.mask.is_none() && (area.top..area.bottom).all(|y| (area.left..area.right).all(|x| mask.at(x, y) == 255)) {
+            return Self::new(area);
+        }
+        let mask = if let Some(old) = &self.mask { old.and(&mask) } else { mask };
+        Self { area: area.common(&mask.area), mask: Some(Rc::new(mask)) }
+    }
+}
 /// `a` times `b`, where 255 is 1.
 const fn part(a: u32, b: u32) -> u32 {
     let n = a * b + 128;
@@ -282,9 +303,9 @@ impl Canvas {
         Area::new(0, 0, self.width as i32, self.height as i32)
     }
     /// Put a paint where a mask is, and where the clip lets it, `alpha` of 255.
-    pub fn fill(&mut self, mask: &Mask, clip: Option<&Rc<Mask>>, paint: &Paint, alpha: u32) {
-        let mut area = mask.area.common(&self.area());
-        if let Some(clip) = clip {
+    pub fn fill(&mut self, mask: &Mask, clip: &Clip, paint: &Paint, alpha: u32) {
+        let mut area = mask.area.common(&self.area()).common(&clip.area);
+        if let Some(clip) = &clip.mask {
             area = area.common(&clip.area);
         }
         if area.is_empty() || alpha == 0 {
@@ -295,7 +316,7 @@ impl Canvas {
         for y in area.top..area.bottom {
             let from = (y - mask.area.top) as usize * mask.area.width() + (area.left - mask.area.left) as usize;
             let covers = &mask.covers[from..from + width];
-            let clip = clip.map(|clip| {
+            let clip = clip.mask.as_ref().map(|clip| {
                 let from = (y - clip.area.top) as usize * clip.area.width() + (area.left - clip.area.left) as usize;
                 &clip.covers[from..from + width]
             });
@@ -406,10 +427,13 @@ mod tests {
         assert_eq!(over(0, 0x1234_5678, 255), 0x1234_5678);
         let mut canvas = Canvas::new(8, 8).unwrap();
         canvas.set(WHOLE, 0xffff_ffff);
-        let clip = Rc::new(cover(&rect(0., 0., 4., 8.), false, WHOLE));
-        canvas.fill(&cover(&rect(2., 2., 4., 4.), false, WHOLE), Some(&clip), &Paint::Plain(0xff00_0000), 255);
+        let clip = Clip::new(WHOLE).and(cover(&rect(0., 0., 4., 8.), false, WHOLE));
+        assert!(clip.mask.is_none() && clip.area == Area::new(0, 0, 4, 8), "{clip:?}");
+        let half = clip.and(cover(&rect(0., 0., 3.5, 8.), false, WHOLE));
+        assert_eq!(half.mask.unwrap().at(3, 3), 128);
+        canvas.fill(&cover(&rect(2., 2., 4., 4.), false, WHOLE), &clip, &Paint::Plain(0xff00_0000), 255);
         assert_eq!([canvas.pixels[2 * 8 + 2], canvas.pixels[2 * 8 + 3], canvas.pixels[2 * 8 + 4], canvas.pixels[0]], [0xff00_0000, 0xff00_0000, u32::MAX, u32::MAX]);
-        assert_eq!(clip.and(&Mask::all(Area::new(3, 0, 9, 1))).covers, [255]);
+        assert_eq!(Mask::all(clip.area).and(&Mask::all(Area::new(3, 0, 9, 1))).covers, [255]);
         assert!(Canvas::new(1 << 20, 1 << 20).is_none());
     }
 
@@ -419,7 +443,7 @@ mod tests {
         let p = |x, y| Point { x, y };
         let draw = |way, on| {
             let mut canvas = Canvas::new(8, 8).unwrap();
-            canvas.fill(&Mask::all(WHOLE), None, &Paint::Colours { colours: &colours, way, on, back: Matrix::SAME }, 255);
+            canvas.fill(&Mask::all(WHOLE), &Clip::new(WHOLE), &Paint::Colours { colours: &colours, way, on, back: Matrix::SAME }, 255);
             canvas
         };
         let line = draw(Way::Line(p(2., 0.), p(6., 0.)), (false, true));
@@ -440,7 +464,7 @@ mod tests {
         let mut canvas = Canvas::new(8, 8).unwrap();
         // Twice as large, two to the right.
         let to = Matrix::scale(2., 2.).then(&Matrix::move_by(2., 0.));
-        canvas.fill(&cover(&rect(2., 0., 4., 2.), false, WHOLE), None, &Paint::Picture { from: &from, back: to.back().unwrap() }, 255);
+        canvas.fill(&cover(&rect(2., 0., 4., 2.), false, WHOLE), &Clip::new(WHOLE), &Paint::Picture { from: &from, back: to.back().unwrap() }, 255);
         assert_eq!(canvas.pixels[1], 0);
         assert!(canvas.pixels[3] >> 16 & 255 > 0xb0 && canvas.pixels[4] & 255 > 0xb0);
         assert_eq!(from.near(Point { x: 0.5, y: 0.5 }), 0xffff_0000);

@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod edit;
 pub mod keys;
 pub mod letters;
 pub mod lines;

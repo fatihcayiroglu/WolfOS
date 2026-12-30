@@ -618,7 +618,9 @@ pub fn find_name(name: &str) -> Option<*const ()> {
                 .or_else(|| number::find_name(name))
                 .or_else(|| dates::find_name(name))
                 .or_else(|| run::find_name(name))
-                .or_else(|| styled::find_name(name));
+                .or_else(|| styled::find_name(name))
+                .or_else(|| crate::draw::find_name(name))
+                .or_else(|| crate::draw::letters::find_name(name));
         }
     })
 }

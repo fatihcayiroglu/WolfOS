@@ -14,6 +14,7 @@ mod classes;
 mod cxx;
 mod cxxlib;
 mod dispatch;
+mod draw;
 mod file;
 mod folder;
 mod found;

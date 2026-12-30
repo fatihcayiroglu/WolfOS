@@ -699,6 +699,9 @@ fn begin() {
         put_methods(get(class).meta, own_methods(own.class_does), true);
         RUNTIME.take().classes.insert(own.name.as_bytes().to_vec(), class as usize);
     }
+    for (name, does) in crate::classes::added() {
+        put_methods(listed(name.as_bytes()), own_methods(does), true);
+    }
 }
 fn listed(name: &[u8]) -> *mut Class {
     RUNTIME.take().classes.get(name).map_or(null_mut(), |&at| at as *mut Class)
