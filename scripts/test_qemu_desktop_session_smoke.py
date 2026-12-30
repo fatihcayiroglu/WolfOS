@@ -106,7 +106,7 @@ GALLERY_EXIT = ("WOLFOS_APP_EXIT name=gallery pid=21 exit=0 cpl3=1 own_cr3=1 pre
                 "frames_freed=10 pmm_no_leak=1")
 CINFO_EXIT = ("WOLFOS_APP_EXIT name=cinfo pid=14 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=120 ticks=0 "
               "frames_freed=7 pmm_no_leak=1")
-HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=23 ticks=0 "
+HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=29 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
 
 

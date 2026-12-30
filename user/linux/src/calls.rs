@@ -205,7 +205,7 @@ impl Linux {
                 let mut out = [0u8; 112];
                 out[..8].copy_from_slice(&(wolfos::ticks() / 100).to_le_bytes());
                 // What this process may have: the machine's own is not told.
-                out[32..40].copy_from_slice(&(32u64 << 20).to_le_bytes());
+                out[32..40].copy_from_slice(&wolfos::most_memory().to_le_bytes());
                 out[80] = 1;
                 out[104] = 1;
                 self.answer(a, &out)

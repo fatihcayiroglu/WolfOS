@@ -227,11 +227,11 @@ PAINT_COMMANDS = (
     ("k", "i", "l", "l", "spc", "1", "0", "ret"),
 )
 # `run heap` (ADR-0350, ADR-0438): MAP, MAP, PROTECT, OPEN, two READs, two
-# UNMAPs, three MAPs, PROTECT, READ, CLOSE, a PUTC per byte of "heap ok\n",
-# EXIT. It leaves 1025 pages mapped; with their three tables and each one's
-# record, 4115 frames go back.
+# UNMAPs, two MAPs, MEM_LIMIT, a MAP of 16 MiB until none fits (a quarter of 512
+# MiB, ADR-0561: five more and the one refused), PROTECT, READ, CLOSE, a PUTC per
+# byte of "heap ok\n", EXIT.
 HEAP_COMMAND = ("r", "u", "n", "spc", "h", "e", "a", "p", "ret")
-HEAP_RUN = ("heap", 11, 0, 14 + len("heap ok\n") + 1)
+HEAP_RUN = ("heap", 11, 0, 20 + len("heap ok\n") + 1)
 C_AND_RUST = ("14", "15", "16", "17", "18", "19", "20", "21")
 MEMORY = re.compile(r"WOLFOS_DESKTOP_MEMORY free_frames=(\d+) volume_free_kib=(\d+)")
 HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=4115"

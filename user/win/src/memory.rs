@@ -330,10 +330,10 @@ pub extern "win64" fn old_status(to: *mut Word) {
 /// How much of a program's memory is used, in hundredths, and how much there is
 /// and is free.
 fn shares() -> (u64, [u64; 2]) {
-    const ALL: u64 = 32 << 20;
+    let all = wolfos::most_memory();
     let used = REGIONS.get().iter().map(|r| r.pages.len() as u64 * u64::from(PAGE)).sum();
-    let free = ALL.saturating_sub(used);
-    ((used * 100 / ALL).min(100), [ALL, free])
+    let free = all.saturating_sub(used);
+    ((used * 100 / all.max(1)).min(100), [all, free])
 }
 
 // Another process' memory is its own; a program may only ask for its own.
