@@ -66,16 +66,22 @@ fn main(args: Args) -> i32 {
         return 2;
     };
     let mut linux = Linux::new(missing);
-    // Only a name is one in the root or on the path; a path is WolfOS's own.
+    // Only a name is one in the root or on the path; a path is WolfOS's own, as
+    // WolfFiles gives it.
     let found = if given.starts_with("data/") || given.starts_with("documents/") {
         Some(files::from_native(&given))
     } else {
         ["/", "/bin/", "/usr/bin/"].iter().map(|folder| alloc::format!("{folder}{}", given.trim_start_matches('/'))).find(|path| files::is_file(path))
+            .or_else(|| Some(files::from_native(&given)).filter(|path| given.starts_with('/') && files::is_file(path)))
     };
     let Some(path) = found else {
         println!("{}: {}: there is no such program", crate::kind::name(), given);
         return 1;
     };
+    // What a program starts itself by has to be there for it.
+    if path == files::from_native(&given) {
+        words[0] = path.clone();
+    }
     let surroundings = SURROUNDINGS.iter().map(|s| s.as_bytes().to_vec()).collect();
     let words = words.into_iter().map(String::into_bytes).collect();
     if let Err(why) = linux.load(&path, words, surroundings) {

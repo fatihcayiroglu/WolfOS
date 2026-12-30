@@ -399,6 +399,12 @@ mod tests {
         let mut out = [0; 2000];
         assert_eq!(volume.read(&mut dev, &mut scratch, "private/diary.txt", &mut out), Ok(1510));
         assert!(out[..1510] == data);
+        let mut begin = [0; 20];
+        for (path, begins) in [("private/diary.txt", &data[..20]), ("settings.conf", b"layout=us")] {
+            let len = volume.begins(&mut dev, &mut scratch, path, &mut begin).unwrap();
+            assert_eq!(&begin[..len], begins);
+        }
+        assert_eq!(volume.begins(&mut dev, &mut scratch, "private", &mut begin), Err(Error::IsADirectory));
 
         // Without the keys it is there, but not what it is.
         let mut locked = Volume::mount(&mut dev, &mut scratch).unwrap();

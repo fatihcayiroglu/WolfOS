@@ -55,8 +55,8 @@ RUNS = [
 # There is no other Ninja, and what it builds is for 64 bits.
 SHORT_RUNS = [(words if words in ("win ninja", "win hello") else words.replace("win ", "win32 ", 1), *rest) for words, *rest in RUNS]
 # Each of the two gives the other what is for that one, and ends as it does.
-RUNS.append(("win32 throw", 0, [0]))
-SHORT_RUNS.append(("win throw", 0, [0]))
+RUNS += [("win32 throw", 0, [0]), ("open data/win/throw.exe", 0, [])]
+SHORT_RUNS += [("win throw", 0, [0]), ("open data/win/throw.exe", 0, [0])]
 # What gui.exe says by itself, and then of what is done in its window.
 GROUPS = ["drawing", "windows", "menus", "controls", "dialogs", "system", "common", "failed=0", "ready"]
 WRITTEN = "int wolf = 7;"
@@ -319,7 +319,7 @@ def run(iso: Path, programs: Path, cpus: int, short: bool) -> str:
                     said = use(person) or said
                     desktop.wait(f"WOLFOS_APP_EXIT name={name} pid={pid} ", begun)
                 else:
-                    desktop.enter(f"run {words}", f"WOLFOS_APP_EXIT name={name} pid={pid} ")
+                    desktop.enter(words if words.startswith("open ") else f"run {words}", f"WOLFOS_APP_EXIT name={name} pid={pid} ")
                 desktop.wait("pmm_no_leak", begun)
                 pid += 1 + len(started)
             desktop.deadline = time.monotonic() + 30

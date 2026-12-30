@@ -2213,6 +2213,10 @@ fn ran(
         if name == "gpu" {
             log_gpu();
         }
+        if name == "mem" {
+            let disk = desk.files_summary().map_or(0, |(_, _, free)| free * wolf_files::BLOCK as u64 / 1024);
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_MEMORY free_frames={} volume_free_kib={disk}\n", crate::pmm::statistics().free_frames()));
+        }
         if desk.leaving() && matches!(name, "halt" | "poweroff" | "reboot") {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_STAYS until=saved\n"));
         }

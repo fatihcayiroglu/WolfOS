@@ -1450,6 +1450,34 @@ impl<const FILES: usize> VolumeOf<FILES> {
         core::str::from_utf8(&out[..len]).ok()
     }
 
+    /// A file's first bytes, as many as there are of `out`: how many. They are
+    /// not checked against the file's checksum: they say what a file seems to
+    /// be, and whoever then uses it reads all of it with `read`.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn begins(&self, dev: &mut impl Disk, scratch: &mut [u8], name: &str, out: &mut [u8]) -> Result<usize, Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        let (parent, last) = resolve(&self.entries, self.root, name)?;
+        let index = lookup(&self.entries, self.root, parent, last).ok_or(Error::NotFound)?;
+        let entry = self.entries.get(index);
+        if entry.dir {
+            return Err(Error::IsADirectory);
+        }
+        let len = out.len().min(self.block_size).min(usize::try_from(entry.size).unwrap_or(usize::MAX));
+        if let Some((first, _)) = runs_of(&self.entries, index, self.block_size).next().filter(|_| len > 0) {
+            dev.read(first, scratch)?;
+            if let Some(cipher) = self.root.opens(entry.tag)? {
+                cipher.block(first, scratch, false);
+            }
+            out[..len].copy_from_slice(&scratch[..len]);
+        }
+        Ok(len)
+    }
+
     /// Blocks not used by the committed state.
     #[cfg(any(test, wolffs_writer))]
     pub fn free_blocks(&self) -> u64 {

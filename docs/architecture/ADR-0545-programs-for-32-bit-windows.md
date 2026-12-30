@@ -35,6 +35,8 @@ exceptions go another way.
   `open`, is run by `win`, whichever kind it is.
 - How large Windows' structures are is checked when the library is built, for both
   kinds of programs. One had been four bytes too long and damaged a caller.
+- WolfFiles and `open` run a program for Linux or macOS too. Those have no ending, so
+  the file's first bytes are looked at; what ends in `.elf` is WolfOS's own.
 
 ## Evidence
 

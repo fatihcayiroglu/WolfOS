@@ -47,6 +47,8 @@ RUNS = [
     ("linux sh build.sh", 0),
     ("linux crash", 139),
     ("linux check", 42),
+    # As from WolfFiles: its first bytes say what runs it.
+    ("open data/linux/bin/check", 42),
     ("linux nobody", 1),
     ("apps/linux.elf", 22),
 ]
@@ -97,8 +99,9 @@ def drive(desktop: Desktop, runs: list[tuple[str, int]], picture: Path, where: s
             # The next number: those it starts come after it.
             pid = max(map(int, SPAWN.findall(desktop.text().replace("\r", ""))), default=0) + 1
             # Called as its file is.
-            mark = f"WOLFOS_APP_EXIT name={Path(words.split()[0]).stem} pid={pid} "
-            desktop.enter(f"run {words}", mark)
+            opened = words.startswith("open ")
+            mark = f"WOLFOS_APP_EXIT name={Path((runs[0][0] if opened else words).split()[0]).stem} pid={pid} "
+            desktop.enter(words if opened else f"run {words}", mark)
             at = desktop.output.index(mark.encode())
             desktop.wait("\r\n", at)
             if f" exit={code} " not in (row := desktop.output[at:].split(b"\r\n")[0].decode()):

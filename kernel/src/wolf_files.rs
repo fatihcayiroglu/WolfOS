@@ -49,7 +49,7 @@ use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
 use wolfos_model::desk_words as words;
-use wolfos_model::file_kinds::{KIND, kind, shown_by};
+use wolfos_model::file_kinds::{BEGIN, KIND, kind, run_by, shown_by};
 use wolfos_model::gpt::{self, Extent};
 use wolfos_model::boot_slots::Manifest;
 #[cfg(any(test, wolfos_desktop))]
@@ -1201,6 +1201,20 @@ impl<'a> Files<'a> {
         }
         let volume = self.volume.as_ref().ok_or(Error::NotFormatted)?;
         volume.read(&mut self.disk, &mut self.scratch, path, out)
+    }
+
+    /// The program that shows or runs the user's file at `path`, if there is
+    /// one for it.
+    pub fn program_for(&mut self, path: &str) -> Option<&'static str> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if self.archive_path(path) {
+            return None;
+        }
+        shown_by(name).or_else(|| {
+            let mut begin = [0; BEGIN];
+            let len = self.volume.as_ref()?.begins(&mut self.disk, &mut self.scratch, path, &mut begin).ok()?;
+            run_by(name, &begin[..len])
+        })
     }
 
     /// Whether reading `path`, or with `copies` copying it, would not wait for
@@ -2390,7 +2404,7 @@ impl<'a> Files<'a> {
     /// file larger than the viewer is refused (`BufferTooSmall`), never cut.
     fn open(&mut self, entry: BrowserEntry) -> Event {
         let Some(path) = self.selected_path() else { return self.refused(Error::NotFound); };
-        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, shown_by(entry.name())) {
+        if let (BrowserEntry::Primary(_), Some(program)) = (&entry, self.program_for(path.as_str())) {
             return Event::Show(program);
         }
         let result = match entry {
@@ -3249,6 +3263,24 @@ mod tests {
         assert_eq!([shown_by("a.bmp"), shown_by("A.BMP"), shown_by(".wav"), shown_by("bmp"), shown_by("a.bmp.txt"), shown_by("ağ.x"), shown_by("")],
             [Some("view"), Some("view"), Some("media"), None, None, None, None]);
         assert_eq!([shown_by("a.png"), shown_by("a.b.JPG"), shown_by("ğ.jpeg"), shown_by("a.jpgs")], [Some("view"), Some("view"), Some("view"), None]);
+    }
+
+    #[test]
+    fn a_program_for_another_system_is_run_by_what_runs_those() {
+        let mut files = started();
+        let mut elf = vec![7u8; 300_000];
+        elf[..20].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0");
+        files.write_file("notes/rg", &elf).unwrap();
+        files.write_file("notes/own.elf", &elf).unwrap();
+        files.write_file("notes/empty", b"").unwrap();
+        assert_eq!(["notes/rg", "notes/own.elf", "notes/empty", "notes", "notes/none", "hello.txt", "notes/a.png"].map(|path| files.program_for(path)),
+            [Some("linux"), None, None, None, None, None, Some("view")]);
+        // Larger than what the viewer holds.
+        assert_eq!((files.key(DOWN, true, b""), files.key(ENTER, true, b"")), (Event::Changed, Event::Changed));
+        while files.selected_path().unwrap().as_str() != "notes/rg" { files.key(DOWN, true, b""); }
+        assert_eq!(files.key(ENTER, true, b""), Event::Show("linux"));
+        let mut path = [0; PATH_BYTES];
+        assert_eq!(files.shown_path(&mut path), Some("notes/rg"));
     }
 
     #[test]
