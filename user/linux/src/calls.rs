@@ -372,9 +372,21 @@ impl Linux {
                 1 | 2 => Ok(if number == 146 { 99 } else { 1 }),
                 _ => Err(EINVAL.into()),
             },
-            // The list a thread's locks are in, for when it dies holding one:
-            // kept nowhere, as none is taken from it here.
-            273 => if b == 24 { Ok(0) } else { Err(EINVAL.into()) },
+            // set_robust_list, get_robust_list: the locks a thread has, for when it ends.
+            273 => {
+                if b != 24 {
+                    return Err(EINVAL.into());
+                }
+                self.me().locks = a;
+                Ok(0)
+            }
+            274 => {
+                let id = if a == 0 { self.running } else { a as u32 };
+                let locks = self.thread(id).ok_or(ESRCH)?.locks;
+                self.put(b, locks)?;
+                self.put(c, 24u64)?;
+                Ok(0)
+            }
             280 => self.set_date(a, b, c),
             285 => {
                 let size = self.about(a)?.size;

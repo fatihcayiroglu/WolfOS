@@ -47,6 +47,10 @@ pub struct Thread {
     /// The word it waits for to be woken, for which bits, and whether it was.
     pub futex: Option<(u64, u32)>,
     pub woken: bool,
+    /// Who waits longest is woken first: when it began, as a number that only grows.
+    pub began: u64,
+    /// The list of the locks it has that somebody is to be told of if it ends (`robust`).
+    pub locks: u64,
     /// The signals it blocks, and those it did before a call that changed them
     /// while it waits.
     pub mask: u64,
@@ -61,7 +65,7 @@ impl Thread {
     pub fn new(id: u32, state: State) -> Self {
         let mut vectors = Box::new([0; VECTORS]);
         trap::fresh(&mut vectors);
-        Self { id, state, vectors, fs: 0, call: None, wait: None, futex: None, woken: false, mask: 0, before: None, pending: Vec::new(), stack: Stack::default(), clear: 0 }
+        Self { id, state, vectors, fs: 0, call: None, wait: None, futex: None, woken: false, began: 0, locks: 0, mask: 0, before: None, pending: Vec::new(), stack: Stack::default(), clear: 0 }
     }
 }
 
@@ -72,6 +76,14 @@ mod clone {
     pub const PARENT_SETTID: u64 = 0x10_0000;
     pub const CHILD_CLEARTID: u64 = 0x20_0000;
     pub const CHILD_SETTID: u64 = 0x100_0000;
+}
+
+/// The word of a lock whose owner is known (`LOCK_PI`, `robust`).
+mod lock {
+    pub const OWNER: u32 = 0x3fff_ffff;
+    /// Its owner ended without leaving it.
+    pub const LEFT: u32 = 0x4000_0000;
+    pub const WAITED: u32 = 0x8000_0000;
 }
 
 /// More than any program needs with this much memory.
@@ -118,6 +130,7 @@ impl Linux {
         if self.threads.len() == 1 {
             self.end(End::Exit(status as u8));
         }
+        self.leave_locks();
         if clear != 0 && self.put(clear, 0u32).is_ok() {
             self.wake(clear, 1, u32::MAX);
         }
@@ -145,15 +158,132 @@ impl Linux {
         if id as u32 == 0 || self.thread(id as u32).is_some() { Ok(0) } else { Err(ESRCH.into()) }
     }
 
+    /// The thread that waits longest for the word, for one of the bits.
+    fn first(&mut self, at: u64, bits: u32) -> Option<&mut Thread> {
+        let waits = |t: &&mut Box<Thread>| !t.woken && t.futex.is_some_and(|(word, for_bits)| word == at && for_bits & bits != 0);
+        self.threads.iter_mut().filter(waits).min_by_key(|t| t.began).map(|t| &mut **t)
+    }
+
     pub fn wake(&mut self, at: u64, most: u64, bits: u32) -> u64 {
         let mut count = 0;
-        for thread in &mut self.threads {
-            if count < most && !thread.woken && thread.futex.is_some_and(|(word, for_bits)| word == at && for_bits & bits != 0) {
-                thread.woken = true;
-                count += 1;
-            }
+        while count < most
+            && let Some(thread) = self.first(at, bits)
+        {
+            thread.woken = true;
+            count += 1;
         }
         count
+    }
+
+    /// The running thread waits for the word from now on.
+    fn wait_for(&mut self, at: u64, bits: u32, span: Option<u64>) -> Answer {
+        let began = self.threads.iter().map(|t| t.began).max().unwrap_or(0) + 1;
+        let thread = self.me();
+        (thread.futex, thread.woken, thread.began) = (Some((at, bits)), false, began);
+        Err(Stop::Wait(Wait { until: span.map_or(FOREVER, time::after), looks: FOREVER }))
+    }
+
+    /// What the running thread waits for: whether it was woken, not just late.
+    fn waited(&mut self) -> Result<bool, Stop> {
+        let thread = self.me();
+        let woken = thread.woken;
+        if let Some(wait) = thread.wait.filter(|w| !woken && wolfos::ticks() < w.until) {
+            return Err(Stop::Wait(wait));
+        }
+        thread.futex = None;
+        Ok(woken)
+    }
+
+    /// The word of a lock says whose it is: the kernel gives it on, so that nobody
+    /// comes in between (`LOCK_PI`). The rest of its bits stay for who has it next.
+    fn give_lock(&mut self, at: u64, bits: u32) -> Answer {
+        let next = self.first(at, u32::MAX).map(|thread| {
+            thread.woken = true;
+            thread.id
+        });
+        let more = if self.first(at, u32::MAX).is_some() { lock::WAITED } else { 0 };
+        self.put(at, next.map_or(0, |id| id | more) | bits)?;
+        Ok(0)
+    }
+
+    fn take_lock(&mut self, at: u64, timeout: u64, day: bool, waits: bool) -> Answer {
+        if self.me().wait.is_some() {
+            return if self.waited()? { Ok(0) } else { Err(ETIMEDOUT.into()) };
+        }
+        let (word, own) = (self.get::<u32>(at)?, self.running);
+        let owner = word & lock::OWNER;
+        if owner == 0 {
+            self.put(at, own | word & lock::LEFT)?;
+            return Ok(0);
+        }
+        if owner == own {
+            return Err(EDEADLK.into());
+        }
+        if !waits {
+            return Err(EAGAIN.into());
+        }
+        if self.thread(owner).is_none() {
+            return Err(ESRCH.into());
+        }
+        let span = if timeout == 0 {
+            None
+        } else {
+            let then = self.span(timeout)?;
+            Some(then.saturating_sub(if day { time::day() } else { time::running() }))
+        };
+        self.put(at, word | lock::WAITED)?;
+        self.wait_for(at, u32::MAX, span)
+    }
+
+    /// The running thread ends, and who waits for a lock it has is told that it did:
+    /// they find it in the state it left it in.
+    fn leave_locks(&mut self) {
+        let head = core::mem::take(&mut self.me().locks);
+        if head == 0 {
+            return;
+        }
+        // Whatever is wrong with the list is the program's own affair.
+        let _ = self.leave_each(head);
+    }
+    fn leave_each(&mut self, head: u64) -> Result<(), Stop> {
+        // More are not looked at, as on Linux; it may go round in a circle.
+        const MOST: usize = 2048;
+        let [first, offset, pending] = self.get::<[u64; 3]>(head)?;
+        let mut entry = first;
+        for _ in 0..MOST {
+            if entry & !1 == head {
+                break;
+            }
+            // Its lock is over once this one is left.
+            let next = self.get::<u64>(entry & !1);
+            if entry & !1 != pending & !1 {
+                self.leave_lock(entry, offset, false)?;
+            }
+            entry = next?;
+        }
+        if pending & !1 != 0 { self.leave_lock(pending, offset, true) } else { Ok(()) }
+    }
+    fn leave_lock(&mut self, entry: u64, offset: u64, pending: bool) -> Result<(), Stop> {
+        let (at, gives) = ((entry & !1).wrapping_add(offset), entry & 1 != 0);
+        if at % 4 != 0 {
+            return Err(EINVAL.into());
+        }
+        let word = self.get::<u32>(at)?;
+        if word & lock::OWNER != self.running {
+            // It was about to take or to leave it, and may have left it untold.
+            if pending && !gives && word & lock::OWNER == 0 {
+                self.wake(at, 1, u32::MAX);
+            }
+            return Ok(());
+        }
+        if gives {
+            return self.give_lock(at, lock::LEFT).map(|_| ());
+        }
+        self.put(at, word & lock::WAITED | lock::LEFT)?;
+        if word & lock::WAITED != 0 {
+            self.wake(at, 1, u32::MAX);
+        }
+        Ok(())
     }
 
     pub fn futex(&mut self, [at, what, value, timeout, second, third]: [u64; 6]) -> Answer {
@@ -170,14 +300,7 @@ impl Linux {
                     return Err(Stop::Errno(EINVAL));
                 }
                 if self.me().wait.is_some() {
-                    let thread = self.me();
-                    let woken = thread.woken;
-                    if !woken && thread.wait.is_some_and(|w| wolfos::ticks() < w.until) {
-                        let wait = thread.wait.unwrap_or(Wait { until: 0, looks: FOREVER });
-                        return Err(Stop::Wait(wait));
-                    }
-                    thread.futex = None;
-                    return if woken { Ok(0) } else { Err(Stop::Errno(ETIMEDOUT)) };
+                    return if self.waited()? { Ok(0) } else { Err(Stop::Errno(ETIMEDOUT)) };
                 }
                 if self.get::<u32>(at)? != value as u32 {
                     return Err(Stop::Errno(EAGAIN));
@@ -190,9 +313,19 @@ impl Linux {
                     // The one takes how long, the other until when.
                     Some(if kind == 0 { then } else { then.saturating_sub(now) })
                 };
-                let thread = self.me();
-                (thread.futex, thread.woken) = (Some((at, bits)), false);
-                Err(Stop::Wait(Wait { until: span.map_or(FOREVER, time::after), looks: FOREVER }))
+                self.wait_for(at, bits, span)
+            }
+            // LOCK_PI, LOCK_PI2 and TRYLOCK_PI. All threads have the same place in the
+            // order, so there is none to lend.
+            6 => self.take_lock(at, timeout, true, true),
+            13 => self.take_lock(at, timeout, what & REALTIME != 0, true),
+            8 => self.take_lock(at, 0, false, false),
+            // UNLOCK_PI
+            7 => {
+                if self.get::<u32>(at)? & lock::OWNER != self.running {
+                    return Err(EPERM.into());
+                }
+                self.give_lock(at, 0)
             }
             // WAKE, WAKE_BITSET
             1 | 10 => Ok(self.wake(at, value as u32 as u64, if kind == 10 { third as u32 } else { u32::MAX })),
@@ -204,14 +337,12 @@ impl Linux {
                 let woken = self.wake(at, value as u32 as u64, u32::MAX);
                 // `timeout` is how many go over to the second word.
                 let mut moved = 0;
-                for thread in self.threads.iter_mut().filter(|t| !t.woken) {
-                    if let Some((word, _)) = &mut thread.futex
-                        && *word == at
-                        && moved < timeout as u32 as u64
-                    {
-                        *word = second;
-                        moved += 1;
-                    }
+                while at != second
+                    && moved < timeout as u32 as u64
+                    && let Some(thread) = self.first(at, u32::MAX)
+                {
+                    thread.futex = thread.futex.map(|(_, bits)| (second, bits));
+                    moved += 1;
                 }
                 Ok(woken + if kind == 4 { moved } else { 0 })
             }

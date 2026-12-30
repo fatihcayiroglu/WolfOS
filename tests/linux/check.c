@@ -10,6 +10,8 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -223,6 +225,115 @@ static void *spin(void *arg)
     while (!stop) {}
     return NULL;
 }
+/* Signals that come all the time neither lose who was woken nor make a wait longer. */
+static pthread_mutex_t told_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t told = PTHREAD_COND_INITIALIZER;
+static sem_t to, fro;
+static atomic_int calm, rings;
+static void ring(int number) { (void)number; rings++; }
+static void *answers(void *arg)
+{
+    for (int i = 0; i < 300; i++) {
+        while (sem_wait(&to) != 0) {}
+        sem_post(&fro);
+    }
+    return arg;
+}
+static void *shakes(void *who)
+{
+    while (!calm) {
+        pthread_kill(*(pthread_t *)who, SIGUSR2);
+        sched_yield();
+    }
+    return NULL;
+}
+static void shaken(void)
+{
+    struct sigaction act = {.sa_handler = ring, .sa_flags = SA_RESTART};
+    pthread_t other, shaker, me = pthread_self();
+    struct timespec from, now, until;
+    sigaction(SIGUSR2, &act, NULL);
+    sem_init(&to, 0, 0);
+    sem_init(&fro, 0, 0);
+    pthread_create(&other, NULL, answers, NULL);
+    pthread_create(&shaker, NULL, shakes, &other);
+    int rounds = 0;
+    while (rings == 0) sched_yield();
+    for (; rounds < 300; rounds++) {
+        sem_post(&to);
+        while (sem_wait(&fro) != 0) {}
+    }
+    calm = 1;
+    pthread_join(shaker, NULL);
+    pthread_join(other, NULL);
+    ASK(rounds == 300);
+    calm = 0;
+    pthread_create(&shaker, NULL, shakes, &me);
+    clock_gettime(CLOCK_REALTIME, &from);
+    until = from;
+    until.tv_nsec += 200000000;
+    if (until.tv_nsec >= 1000000000) until.tv_sec++, until.tv_nsec -= 1000000000;
+    pthread_mutex_lock(&told_lock);
+    ASK(pthread_cond_timedwait(&told, &told_lock, &until) == ETIMEDOUT);
+    pthread_mutex_unlock(&told_lock);
+    clock_gettime(CLOCK_REALTIME, &now);
+    calm = 1;
+    pthread_join(shaker, NULL);
+    long took = (now.tv_sec - from.tv_sec) * 1000 + (now.tv_nsec - from.tv_nsec) / 1000000;
+    ASK(took >= 190 && took < 2000);
+}
+
+/* Locks that outlive who has them, and such that the kernel gives on. */
+static pthread_mutex_t left, given;
+static void *leaves(void *arg)
+{
+    pthread_mutex_lock(&left);
+    pthread_mutex_lock(&given);
+    usleep(100000);
+    return arg;
+}
+static int turns[4], next_turn;
+static void *in_turn(void *arg)
+{
+    pthread_mutex_lock(&given);
+    turns[next_turn++] = (int)(size_t)arg;
+    pthread_mutex_unlock(&given);
+    return NULL;
+}
+static void locks(void)
+{
+    pthread_mutexattr_t kind;
+    pthread_t one, all[4];
+    struct timespec soon;
+    pthread_mutexattr_init(&kind);
+    ASK(pthread_mutexattr_setrobust(&kind, PTHREAD_MUTEX_ROBUST) == 0 && pthread_mutex_init(&left, &kind) == 0);
+    ASK(pthread_mutexattr_setprotocol(&kind, PTHREAD_PRIO_INHERIT) == 0 && pthread_mutex_init(&given, &kind) == 0);
+    pthread_create(&one, NULL, leaves, NULL);
+    usleep(30000);
+    ASK(pthread_mutex_trylock(&given) == EBUSY && pthread_mutex_trylock(&left) == EBUSY);
+    clock_gettime(CLOCK_REALTIME, &soon);
+    soon.tv_nsec += 10000000;
+    if (soon.tv_nsec >= 1000000000) soon.tv_sec++, soon.tv_nsec -= 1000000000;
+    ASK(pthread_mutex_timedlock(&given, &soon) == ETIMEDOUT);
+    /* Its owner ends while this one waits, and before. */
+    ASK(pthread_mutex_lock(&left) == EOWNERDEAD && pthread_mutex_consistent(&left) == 0);
+    pthread_join(one, NULL);
+    ASK(pthread_mutex_lock(&given) == EOWNERDEAD && pthread_mutex_consistent(&given) == 0);
+    ASK(pthread_mutex_unlock(&left) == 0 && pthread_mutex_lock(&left) == 0 && pthread_mutex_unlock(&left) == 0);
+    /* Who waits longest is next. */
+    for (int i = 0; i < 4; i++) {
+        pthread_create(&all[i], NULL, in_turn, (void *)(size_t)(i + 1));
+        usleep(30000);
+    }
+    ASK(next_turn == 0 && pthread_mutex_unlock(&given) == 0);
+    for (int i = 0; i < 4; i++) pthread_join(all[i], NULL);
+    ASK(turns[0] == 1 && turns[1] == 2 && turns[2] == 3 && turns[3] == 4);
+    ASK(pthread_mutex_lock(&given) == 0 && pthread_mutex_unlock(&given) == 0 && pthread_mutex_unlock(&given) == EPERM);
+    pthread_mutexattr_settype(&kind, PTHREAD_MUTEX_ERRORCHECK);
+    pthread_mutex_init(&given, &kind);
+    ASK(pthread_mutex_lock(&given) == 0 && pthread_mutex_lock(&given) == EDEADLK && pthread_mutex_unlock(&given) == 0);
+}
+
 static void *sleeper(void *arg)
 {
     usleep(20000);
@@ -515,6 +626,8 @@ int main(int count, char **words)
     shared_memory();
     signals();
     threads();
+    locks();
+    shaken();
     pipes();
     files();
     rest();

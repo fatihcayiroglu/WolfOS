@@ -27,6 +27,7 @@ pub const ESPIPE: u64 = 29;
 pub const EROFS: u64 = 30;
 pub const EPIPE: u64 = 32;
 pub const ERANGE: u64 = 34;
+pub const EDEADLK: u64 = 35;
 pub const ENAMETOOLONG: u64 = 36;
 pub const ENOSYS: u64 = 38;
 pub const ENOTEMPTY: u64 = 39;
