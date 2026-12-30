@@ -97,10 +97,32 @@ fn windows_app(path: &std::path::Path) {
     link_library(path, "win", &cargo_app("win"), &[]);
 }
 
-/// `linux`, the desktop's program that runs Linux programs (ADR-0541).
+/// `linux`, the desktop's program that runs Linux programs (ADR-0541), and `mac`.
 fn linux_app(path: &std::path::Path) {
-    println!("cargo:rerun-if-changed=user/linuxabi");
-    link_library(path, "linux", &cargo_app("linux"), &[]);
+    for part in ["user/linuxabi", "user/macho", "user/winpe"] {
+        println!("cargo:rerun-if-changed={part}");
+    }
+    let library = cargo_app("linux");
+    let nothing = path.join("no-darwin");
+    fs::write(&nothing, []).expect("write an empty file");
+    link_library(path, "linux", &library, &[within(path, "linux", &nothing)]);
+    // `mac` is the same with what starts programs for macOS in it (ADR-0544):
+    // a program for Linux itself, where such a program has its place.
+    let starter = path.join("darwin.elf");
+    checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static", "--gc-sections", "-z", "noexecstack", "-Ttext-segment=0x400000", "-e", "_start",
+        "--strip-all", "-o", starter.to_str().unwrap(), cargo_app("darwin").to_str().unwrap()]);
+    link_library(path, "mac", &library, &[within(path, "mac", &starter)]);
+}
+
+/// An object with the bytes of `file` in it, between two names the program
+/// `name` knows.
+fn within(path: &std::path::Path, name: &str, file: &std::path::Path) -> PathBuf {
+    let (source, object) = (path.join(format!("darwin-in-{name}.S")), path.join(format!("darwin-in-{name}.o")));
+    let text = format!(".section .rodata.darwin, \"a\"\n.balign 16\n.global wolfos_darwin_start, wolfos_darwin_end\nwolfos_darwin_start:\n    \
+        .incbin \"{}\"\nwolfos_darwin_end:\n.section .note.GNU-stack, \"\", @progbits\n", file.display());
+    fs::write(&source, text).expect("write what a program has in it");
+    checked("as", &["--64", "-o", object.to_str().unwrap(), source.to_str().unwrap()]);
+    object
 }
 
 /// Build the crate in `user/NAME` as a static library for our own target.

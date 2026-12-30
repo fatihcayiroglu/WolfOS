@@ -126,7 +126,7 @@ pub fn fresh(to: &mut [u8; VECTORS]) {
 pub fn ask(clock: bool) {
     let record = (&raw const TRAPS).wrapping_byte_add(core::mem::offset_of!(Traps, record)) as u64;
     if wolfos::call(sys::TRAPS, linux_trap as *const () as u64 | u64::from(clock), record, 0) < 0 {
-        println!("linux: WolfOS does not hand over its faults");
+        println!("{}: WolfOS does not hand over its faults", crate::kind::name());
         wolfos::exit(1);
     }
 }

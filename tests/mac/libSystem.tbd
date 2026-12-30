@@ -1,0 +1,10 @@
+--- !tapi-tbd
+# For the linker: that there is a libSystem, with the two names it looks for
+# itself. What else a program names it looks for when it starts.
+tbd-version: 4
+targets: [ x86_64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ x86_64-macos ]
+    symbols: [ dyld_stub_binder, __tlv_bootstrap ]
+...

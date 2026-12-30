@@ -1,0 +1,19 @@
+[package]
+name = "wolfos-darwin"
+version = "0.1.0"
+edition = "2024"
+authors = ["WolfOS Contributors"]
+publish = false
+description = "What starts a program for macOS and is its system library, over Linux' calls (WolfDarwin, ADR-0544)"
+
+# build.rs builds it for user/x86_64-wolfos.json and links it as a program for
+# Linux, which `mac` has in it.
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+libm = "0.2.16"
+wolfos-macho = { path = "../macho" }
+wolfos-winpe = { path = "../winpe" }

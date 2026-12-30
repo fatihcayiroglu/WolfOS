@@ -50,7 +50,7 @@ RUNS = [
     ("linux nobody", 1),
     ("apps/linux.elf", 22),
 ]
-EXIT = re.compile(r"^WOLFOS_APP_EXIT name=linux pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
+EXIT = re.compile(r"^WOLFOS_APP_EXIT name=(?:linux|mac) pid=(\d+) exit=(-?\d+) .*\bframes_freed=[1-9]\d* pmm_no_leak=(\d)$", re.M)
 CHILD = re.compile(r"^WOLFOS_APP_CHILD pid=(\d+) parent=\d+$", re.M)
 SPAWN = re.compile(r"^WOLFOS_APP_SPAWN name=\S+ pid=(\d+) ", re.M)
 
@@ -88,6 +88,38 @@ def stranger() -> bytes:
     return head.ljust(4096, b"\0") + code
 
 
+def drive(desktop: Desktop, runs: list[tuple[str, int]], picture: Path, where: str) -> None:
+    """Run each at the desktop's terminal and see to it that it ends as it should."""
+    try:
+        desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
+        for words, code in runs:
+            desktop.deadline = time.monotonic() + 120
+            # The next number: those it starts come after it.
+            pid = max(map(int, SPAWN.findall(desktop.text().replace("\r", ""))), default=0) + 1
+            # Called as its file is.
+            mark = f"WOLFOS_APP_EXIT name={Path(words.split()[0]).stem} pid={pid} "
+            desktop.enter(f"run {words}", mark)
+            at = desktop.output.index(mark.encode())
+            desktop.wait("\r\n", at)
+            if f" exit={code} " not in (row := desktop.output[at:].split(b"\r\n")[0].decode()):
+                raise ValueError(f"{where}: {words}: want {code}: {row}")
+        desktop.deadline = time.monotonic() + 30
+        desktop.enter("halt", "WOLFOS_DESKTOP_HALT\r\n")
+        text = desktop.text()
+    except Exception:
+        print(desktop.text()[-4000:], file=sys.stderr)
+        # What a program said is only on the screen.
+        if desktop.proc.poll() is None:
+            desktop.qmp.execute("screendump", filename=str(picture.resolve()))
+        raise
+    finally:
+        desktop.stop()
+    # First: a program that failed left files out.
+    if problem := check(text, runs):
+        print(text[-6000:], file=sys.stderr)
+        raise ValueError(f"{where}: {problem}")
+
+
 def run(iso: Path, programs: Path, cpus: int) -> str:
     with tempfile.TemporaryDirectory(prefix="wolfos-linux-") as tmp:
         image = Path(tmp) / "disk.img"
@@ -111,33 +143,7 @@ def run(iso: Path, programs: Path, cpus: int) -> str:
         volume.put("data/linux/record", json.dumps(RECORD).encode())
         # QEMU takes the last count it is given.
         desktop = Desktop(iso, Path(tmp), [*UNIT_DEVICE, *nvme(image), "-smp", str(cpus)])
-        try:
-            desktop.enter("layout us", "WOLFOS_DESKTOP_LAYOUT name=us\r\n")
-            for words, code in RUNS:
-                desktop.deadline = time.monotonic() + 120
-                # The next number: those it starts come after it.
-                pid = max(map(int, SPAWN.findall(desktop.text().replace("\r", ""))), default=0) + 1
-                mark = f"WOLFOS_APP_EXIT name=linux pid={pid} "
-                desktop.enter(f"run {words}", mark)
-                at = desktop.output.index(mark.encode())
-                desktop.wait("\r\n", at)
-                if f" exit={code} " not in (row := desktop.output[at:].split(b"\r\n")[0].decode()):
-                    raise ValueError(f"{cpus} processors: {words}: want {code}: {row}")
-            desktop.deadline = time.monotonic() + 30
-            desktop.enter("halt", "WOLFOS_DESKTOP_HALT\r\n")
-            text = desktop.text()
-        except Exception:
-            print(desktop.text()[-4000:], file=sys.stderr)
-            # What a program said is only on the screen.
-            if desktop.proc.poll() is None:
-                desktop.qmp.execute("screendump", filename=str(iso.with_suffix(f".linux-{cpus}.failed.ppm").resolve()))
-            raise
-        finally:
-            desktop.stop()
-        # First: a program that failed left files out.
-        if problem := check(text, RUNS):
-            print(text[-6000:], file=sys.stderr)
-            raise ValueError(f"{cpus} processors: {problem}")
+        drive(desktop, RUNS, iso.with_suffix(f".linux-{cpus}.failed.ppm"), f"{cpus} processors")
         found, names, made, shell, by_make, by_ninja = (
             volume.get(f"data/linux/{name}").decode() for name in ("found", "names", "made", "shell.said", "build/make.said", "build/ninja.said")
         )
