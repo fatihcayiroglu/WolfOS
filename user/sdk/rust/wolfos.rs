@@ -1173,7 +1173,9 @@ pub fn start(argc: usize, argv: *const *const u8, main: fn(Args) -> i32) -> ! {
 #[cfg(not(target_arch = "x86"))]
 #[macro_export]
 macro_rules! entry {
-    ($main:path) => {
+    ($main:path) => { $crate::entry!($main, 16); };
+    // `pages` of stack for a program that needs more.
+    ($main:path, $pages:literal) => {
         core::arch::global_asm!(
             ".section .text.start, \"ax\"",
             ".global _start",
@@ -1197,17 +1199,17 @@ macro_rules! entry {
             "2:",
             // A stack of 16 pages with a guard page below it (ADR-0438)
             // in place of the one page a program starts on, if there is
-            // memory for it: MEM_MAP(16, read-write).
+            // memory for it: MEM_MAP(pages, read-write).
             "    mov r12, rdi",
             "    mov r13, rsi",
             "    mov eax, 40",
-            "    mov edi, 16",
+            "    mov edi, {pages}",
             "    mov esi, 3",
             "    xor edx, edx",
             "    int 0x80",
             "    test rax, rax",
             "    jle 3f",
-            "    lea rsp, [rax + 16 * 4096]",
+            "    lea rsp, [rax + {pages} * 4096]",
             "3:",
             "    mov rdi, r12",
             "    mov rsi, r13",
@@ -1216,6 +1218,7 @@ macro_rules! entry {
             "    call {start}",
             "    ud2",
             start = sym __wolfos_start,
+            pages = const $pages,
         );
         extern "C" fn __wolfos_start(argc: usize, argv: *const *const u8) -> ! {
             $crate::start(argc, argv, $main)

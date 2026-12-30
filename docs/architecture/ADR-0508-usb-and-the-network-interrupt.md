@@ -51,6 +51,11 @@ device interrupt. A laptop with a USB mouse would never have slept.
   tables with its refusals and a unit that does not answer, what of the network
   stack cannot wait.
 
+Later: the network controller keeps its interrupts apart. A look in between took the
+cause of one it still held back, so none came, and a busy controller was taken for
+one that does not ring and polled from then on. Such a look now says nothing against
+it, unless sixteen follow each other without a ring. Host test.
+
 ## Limits
 
 **QEMU only; no physical unit, controller or machine's power was tried**, and

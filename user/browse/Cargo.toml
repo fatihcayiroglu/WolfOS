@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["WolfOS Contributors"]
 publish = false
-description = "WolfOS desktop program: WolfBrowser, pages of the web without scripts (ADR-0538)"
+description = "WolfOS desktop program: WolfBrowser, pages of the web, and scripts of sites the person allows (ADR-0538, ADR-0559)"
 
 # build.rs builds it for user/wolfos.json and links it like every program.
 [lib]

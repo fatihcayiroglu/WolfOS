@@ -7,13 +7,17 @@ use wolfos::net::{self, State, Stream};
 use wolfos::{Event, File, NewFile, Window, EV_BUTTON, EV_CLOSE, EV_KEY};
 use wolfos_web::ClientConfig;
 use wolfos_web::cookies::{same_site, Asked, Jar};
-use wolfos_web::http::{Address, Answer, Error, Link};
+use wolfos_page::policy;
+use wolfos_page::scripts;
+use wolfos_web::http::{Address, Answer, Error, Link, Request};
 use wolfos_web::tls::{Secure, Wire};
 
 /// How often a page may say that it moved.
 const MOVES: usize = 8;
 /// How long a server may say nothing, in ticks.
 const PATIENCE: u64 = 3000;
+/// The same for what a script asks for: the window waits meanwhile.
+const LITTLE_PATIENCE: u64 = 1000;
 /// The largest file that is saved.
 const MOST_SAVED: u64 = 64 << 20;
 /// Folder of what is saved.
@@ -32,11 +36,12 @@ pub struct Waits {
     pub button: (i16, i16, i16, i16),
     pub loading: Cell<bool>,
     stop: Cell<bool>,
+    patience: Cell<u64>,
 }
 
 impl Waits {
     pub fn new(window: Window, button: (i16, i16, i16, i16)) -> Self {
-        Self { window, events: RefCell::new(VecDeque::new()), button, loading: Cell::new(false), stop: Cell::new(false) }
+        Self { window, events: RefCell::new(VecDeque::new()), button, loading: Cell::new(false), stop: Cell::new(false), patience: Cell::new(PATIENCE) }
     }
 
     pub fn begin(&self) {
@@ -48,8 +53,13 @@ impl Waits {
         self.loading.set(false);
     }
 
+    /// What was to be stopped has ended.
+    pub fn fresh(&self) {
+        self.stop.set(false);
+    }
+
     /// See what the person does, waiting up to `ticks`.
-    fn wait(&self, ticks: u64) -> Result<(), u64> {
+    pub fn wait(&self, ticks: u64) -> Result<(), u64> {
         if self.stop.get() {
             return Err(ECANCELED);
         }
@@ -85,7 +95,7 @@ pub struct Pipe {
 impl Pipe {
     fn open(host: &str, port: u16, waits: &Rc<Waits>) -> Result<Self, u64> {
         let stream = Stream::connect(host, port)?;
-        let until = wolfos::ticks() + PATIENCE;
+        let until = wolfos::ticks() + waits.patience.get();
         while stream.state()? == State::Connecting {
             waits.wait(1)?;
             if wolfos::ticks() > until {
@@ -98,7 +108,7 @@ impl Pipe {
 
 impl Wire for Pipe {
     fn read(&mut self, into: &mut [u8]) -> Result<usize, u64> {
-        let until = wolfos::ticks() + PATIENCE;
+        let until = wolfos::ticks() + self.waits.patience.get();
         loop {
             if let Some(read) = self.stream.try_read(into)? {
                 return Ok(read);
@@ -152,11 +162,17 @@ impl For<'_> {
     }
 }
 
+/// An answer for a script: status, address, headers and body.
+pub type Told = (u16, String, Vec<(String, String)>, Vec<u8>);
+
+/// The longest answer a script gets.
+const MOST_ANSWER: usize = 2 << 20;
+
 pub struct Net {
     pub waits: Rc<Waits>,
     pub config: Arc<ClientConfig>,
     /// All tabs' cookies, until the window closes.
-    pub jar: RefCell<Jar>,
+    pub jar: Rc<RefCell<Jar>>,
 }
 
 impl Net {
@@ -165,12 +181,7 @@ impl Net {
     pub fn ask(&self, address: &Address, form: Option<&str>, mut what: For<'_>) -> Result<(Address, Answer<Pipe>), &'static str> {
         let (first, mut address, mut form) = (address, address.clone(), form);
         for _ in 0..=MOVES {
-            let pipe = Pipe::open(&address.host, address.port, &self.waits).map_err(wire)?;
-            let link = if address.secure {
-                Link::Secure(Secure::open(pipe, &address.host, self.config.clone()).map_err(|why| short(why.into()))?)
-            } else {
-                Link::Plain(pipe)
-            };
+            let link = self.link(&address)?;
             let (asked, now) = (what.cookies(first, &address), wolfos::time().unwrap_or(0));
             let cookies = asked.and_then(|asked| self.jar.borrow().give(&address, asked, now));
             let answer = Answer::ask(link, &address, form, cookies.as_deref()).map_err(short)?;
@@ -195,6 +206,100 @@ impl Net {
             }
             answer.close();
             address = next;
+        }
+        Err("moved too often")
+    }
+
+    fn link(&self, address: &Address) -> Result<Link<Pipe>, &'static str> {
+        let pipe = Pipe::open(&address.host, address.port, &self.waits).map_err(wire)?;
+        Ok(if address.secure {
+            Link::Secure(Secure::open(pipe, &address.host, self.config.clone()).map_err(|why| short(why.into()))?)
+        } else {
+            Link::Plain(pipe)
+        })
+    }
+
+    /// What a script of the page at `page` asks for. Another site gets neither
+    /// cookies nor anything it did not say it takes, and its answer is only given
+    /// if it says so. `may` is what the page's own site allows.
+    pub fn script(&self, page: &str, asked: &scripts::Request, may: &dyn Fn(&str) -> bool) -> Result<Told, &'static str> {
+        self.waits.patience.set(LITTLE_PATIENCE);
+        let told = self.script_asks(page, asked, may);
+        self.waits.patience.set(PATIENCE);
+        told
+    }
+
+    fn script_asks(&self, page: &str, asked: &scripts::Request, may: &dyn Fn(&str) -> bool) -> Result<Told, &'static str> {
+        const REFUSED: &str = "the other site does not allow it";
+        let own = policy::origin(page);
+        // What a file of the disk is from no server knows.
+        let origin = if own.is_empty() { "null" } else { own };
+        let mut address = Address::parse(&asked.to).ok_or("the address is not one")?;
+        let (mut method, mut body, mut sent, mut left) = (&*asked.method, asked.body.as_deref(), asked.headers.clone(), false);
+        for _ in 0..=MOVES {
+            let to = format!("{address}");
+            let other = policy::origin(&to) != own;
+            if !may(&to) {
+                return Err("the site does not allow this address");
+            }
+            // Who comes back from elsewhere may have been sent by them.
+            if left && !other {
+                return Err("moved to where this will not follow");
+            }
+            left |= other;
+            if other && !policy::is_simple(method, &sent) {
+                let mut names: Vec<String> = sent.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+                names.sort_unstable();
+                let names = names.join(",");
+                let mut headers = vec![("Origin", origin), ("Access-Control-Request-Method", method)];
+                if !names.is_empty() {
+                    headers.push(("Access-Control-Request-Headers", &names));
+                }
+                let answer = Answer::request(self.link(&address)?, &address, &Request { method: "OPTIONS", headers: &headers, body: None, cookies: None }).map_err(short)?;
+                let list = |name: &str| answer.headers(name).collect::<Vec<_>>().join(",");
+                let allowed = (200..300).contains(&answer.status) && policy::may_read(origin, answer.header("access-control-allow-origin"))
+                    && policy::is_allowed(method, &sent, &list("access-control-allow-methods"), &list("access-control-allow-headers"));
+                answer.close();
+                if !allowed {
+                    return Err(REFUSED);
+                }
+            }
+            let mut headers: Vec<(&str, &str)> = sent.iter().map(|(name, value)| (&**name, &**value)).collect();
+            if other || !matches!(method, "GET" | "HEAD") {
+                headers.push(("Origin", origin));
+            }
+            let (keeps, now) = (asked.cookies && !other, wolfos::time().unwrap_or(0));
+            let cookies = if keeps { self.jar.borrow().give(&address, Asked::Own, now) } else { None };
+            let mut answer = Answer::request(self.link(&address)?, &address, &Request { method, headers: &headers, body, cookies: cookies.as_deref() }).map_err(short)?;
+            if keeps {
+                let mut jar = self.jar.borrow_mut();
+                answer.headers("set-cookie").for_each(|told| jar.take(told, &address, now));
+            }
+            if other && !policy::may_read(origin, answer.header("access-control-allow-origin")) {
+                return Err(REFUSED);
+            }
+            if matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
+                let next = answer.header("location").map(wolfos_web::http::clean).and_then(|to| address.follow(&to)).ok_or("moved to where this will not follow")?;
+                if answer.status == 303 && method != "HEAD" || answer.status < 303 && method == "POST" {
+                    (method, body) = ("GET", None);
+                    sent.retain(|(name, _)| !name.to_ascii_lowercase().starts_with("content-"));
+                }
+                if policy::origin(&format!("{next}")) != policy::origin(&to) {
+                    sent.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                }
+                answer.close();
+                address = next;
+                continue;
+            }
+            // What another site did not name is not shown.
+            let named: Vec<String> = answer.headers("access-control-expose-headers").flat_map(|list| list.split(',')).map(|name| name.trim().to_ascii_lowercase()).collect();
+            let shown = |name: &str| !other || named.iter().any(|one| *one == name || one == "*")
+                || matches!(name, "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma");
+            let headers: Vec<(String, String)> = answer.all_headers().map(|(name, value)| (name.to_ascii_lowercase(), String::from(value))).filter(|(name, _)| shown(name)).collect();
+            let status = answer.status;
+            let (bytes, over) = self.body(&mut answer, MOST_ANSWER)?;
+            answer.close();
+            return if over { Err("it is larger than it may be") } else { Ok((status, to, headers, bytes)) };
         }
         Err("moved too often")
     }

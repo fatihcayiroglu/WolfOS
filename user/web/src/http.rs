@@ -215,6 +215,15 @@ enum Length {
     Over,
 }
 
+/// What is asked of a server.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub method: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: Option<&'a str>,
+    pub cookies: Option<&'a str>,
+}
+
 /// An answer whose head has come. `read` gives its body.
 pub struct Answer<W: Wire> {
     link: Link<W>,
@@ -253,34 +262,49 @@ impl<W: Wire> Answer<W> {
 
     /// The same, or send it `form`, fields as `application/x-www-form-urlencoded`,
     /// and with what a [`crate::cookies::Jar`] gives for it.
-    pub fn ask(mut link: Link<W>, address: &Address, form: Option<&str>, cookies: Option<&str>) -> Result<Self, Error> {
+    pub fn ask(link: Link<W>, address: &Address, form: Option<&str>, cookies: Option<&str>) -> Result<Self, Error> {
+        let kind = [("Content-Type", "application/x-www-form-urlencoded")];
+        let headers = if form.is_some() { &kind[..] } else { &[] };
+        Self::request(link, address, &Request { method: if form.is_some() { "POST" } else { "GET" }, headers, body: form, cookies })
+    }
+
+    /// Ask in any way.
+    pub fn request(mut link: Link<W>, address: &Address, asked: &Request<'_>) -> Result<Self, Error> {
+        let token = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+        if !token(asked.method) {
+            return Err(Error::Address);
+        }
         let mut request = String::new();
         let port = address.port != if address.secure { 443 } else { 80 };
-        fmt::Write::write_fmt(&mut request, format_args!("{} {} HTTP/1.1\r\nHost: {}", if form.is_some() { "POST" } else { "GET" }, address.path, address.host))
+        fmt::Write::write_fmt(&mut request, format_args!("{} {} HTTP/1.1\r\nHost: {}", asked.method, address.path, address.host))
             .and_then(|()| if port { fmt::Write::write_fmt(&mut request, format_args!(":{}", address.port)) } else { Ok(()) })
             .map_err(|_| Error::Address)?;
-        request.push_str("\r\nUser-Agent: WolfOS\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
-        if let Some(cookies) = cookies {
+        request.push_str("\r\nUser-Agent: WolfOS\r\n");
+        if !asked.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) {
+            request.push_str("Accept: */*\r\n");
+        }
+        request.push_str("Accept-Encoding: identity\r\nConnection: close\r\n");
+        let cookies = asked.cookies.map(|cookies| ("Cookie", cookies));
+        for (name, value) in cookies.into_iter().chain(asked.headers.iter().copied()) {
             // Nothing in it may begin another header.
-            if cookies.bytes().any(|b| b < b' ' && b != b'\t' || b == 0x7f) {
+            if !token(name) || value.bytes().any(|b| b < b' ' && b != b'\t' || b == 0x7f) {
                 return Err(Error::Address);
             }
-            request.push_str("Cookie: ");
-            request.push_str(cookies);
-            request.push_str("\r\n");
+            fmt::Write::write_fmt(&mut request, format_args!("{name}: {value}\r\n")).map_err(|_| Error::Address)?;
         }
-        if let Some(form) = form {
-            fmt::Write::write_fmt(&mut request, format_args!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len())).map_err(|_| Error::Address)?;
+        if let Some(body) = asked.body {
+            fmt::Write::write_fmt(&mut request, format_args!("Content-Length: {}\r\n", body.len())).map_err(|_| Error::Address)?;
         }
         request.push_str("\r\n");
-        request.push_str(form.unwrap_or(""));
+        request.push_str(asked.body.unwrap_or(""));
         link.write(request.as_bytes())?;
         let mut answer = Self { link, status: 0, head: Vec::new(), ahead: Vec::new(), at: 0, length: Length::Over };
         // 1xx answers are told before the real one.
         for _ in 0..8 {
             answer.take_head()?;
             if !(100..200).contains(&answer.status) {
-                answer.length = answer.measure()?;
+                // Only its head was asked for.
+                answer.length = if asked.method == "HEAD" { Length::Over } else { answer.measure()? };
                 return Ok(answer);
             }
         }
@@ -328,6 +352,11 @@ impl<W: Wire> Answer<W> {
             return Err(Error::NotHttp);
         }
         Ok(())
+    }
+
+    /// All headers but cookies, which are nobody's business but the jar's.
+    pub fn all_headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        headers(&self.head).flatten().filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie") && !name.eq_ignore_ascii_case("set-cookie2"))
     }
 
     /// The first header `name`'s value.
