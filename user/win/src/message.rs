@@ -957,8 +957,9 @@ fn key(top: Word, event: Event) {
 fn writes(key: u16, event: &Event) -> Vec<u16> {
     let (control, alt) = (down(vk::CONTROL), down(vk::MENU));
     let text = core::str::from_utf8(&event.text[..usize::from(event.text_len).min(4)]).unwrap_or("");
-    // With Alt it comes as terminals want it.
-    let text = text.strip_prefix('\u{1b}').unwrap_or(text);
+    // It comes as terminals want it: a letter with Alt after an escape, and
+    // the keys that write nothing, such as Shift+Home, as a sequence.
+    let text = text.strip_prefix('\u{1b}').filter(|rest| rest.chars().count() == 1).unwrap_or(text);
     match key {
         vk::BACK => return vec![if control { 0x7f } else { 8 }],
         vk::TAB if !control => return vec![9],
