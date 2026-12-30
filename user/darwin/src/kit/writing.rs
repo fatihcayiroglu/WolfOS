@@ -17,7 +17,7 @@ use super::{
     Known, app,
     colour::{self, look},
     control, desk,
-    event::{self, event},
+    event,
     field, menu,
     view::{self, redraw, view},
     window,
@@ -85,7 +85,7 @@ commands! {
     left_too "moveLeftAndModifySelection:" Do::Go(Go::Back, true); right_too "moveRightAndModifySelection:" Do::Go(Go::On, true); back_too "moveBackwardAndModifySelection:" Do::Go(Go::Back, true);
     on_too "moveForwardAndModifySelection:" Do::Go(Go::On, true); word_left "moveWordLeft:" Do::Go(Go::WordBack, false); word_right "moveWordRight:" Do::Go(Go::WordOn, false);
     word_back "moveWordBackward:" Do::Go(Go::WordBack, false); word_on "moveWordForward:" Do::Go(Go::WordOn, false); word_left_too "moveWordLeftAndModifySelection:" Do::Go(Go::WordBack, true);
-    word_right_too "moveWordRightAndModifySelection:" Do::Go(Go::WordOn, true); begin "moveToBeginningOfLine:" Do::Line(false, false); end "moveToEndOfLine:" Do::Line(true, false);
+    word_right_too "moveWordRightAndModifySelection:" Do::Go(Go::WordOn, true); line_begin "moveToBeginningOfLine:" Do::Line(false, false); line_end "moveToEndOfLine:" Do::Line(true, false);
     begin_too "moveToBeginningOfLineAndModifySelection:" Do::Line(false, true); end_too "moveToEndOfLineAndModifySelection:" Do::Line(true, true); line_left "moveToLeftEndOfLine:" Do::Line(false, false);
     line_right "moveToRightEndOfLine:" Do::Line(true, false); paragraph_begin "moveToBeginningOfParagraph:" Do::Go(Go::Begin, false); paragraph_end "moveToEndOfParagraph:" Do::Go(Go::End, false);
     first "moveToBeginningOfDocument:" Do::Go(Go::First, false); last "moveToEndOfDocument:" Do::Go(Go::Last, false); first_too "moveToBeginningOfDocumentAndModifySelection:" Do::Go(Go::First, true);

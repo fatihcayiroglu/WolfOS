@@ -65,7 +65,6 @@ struct Tabs {
     delegate: Known,
     font: Held,
     kind: Cell<usize>,
-    plain: Cell<bool>,
 }
 keeps!(Tabs);
 #[derive(Default)]
@@ -120,7 +119,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSTabViewItem", parent: "NSObject", keeps: keeping::<Tab>(), does: does! {
         "initWithIdentifier:" item_init; "label" item_label; "setLabel:" item_set_label; "identifier" item_name; "setIdentifier:" item_set_name; "view" item_view; "setView:" item_set_view; "tabView" item_of; "tabState" item_state;
         "initialFirstResponder" item_first; "setInitialFirstResponder:" item_set_first; "toolTip" item_tip; "setToolTip:" item_set_tip; "setColor:" view::say_no;
-    }, class_does: does! { "tabViewItemWithViewController:" found::none_with; } },
+    }, class_does: does! { "tabViewItemWithViewController:" found::none; } },
     Own { name: "NSSplitView", parent: "NSView", keeps: keeping::<Split>(), does: does! {
         "isFlipped" view::yes; "isVertical" split_down; "setVertical:" split_set_down; "delegate" split_delegate; "setDelegate:" split_set_delegate; "dividerThickness" split_wide; "dividerStyle" split_style; "setDividerStyle:" split_set_style;
         "adjustSubviews" split_fit; "didAddSubview:" split_added; "resizeSubviewsWithOldSize:" split_sized; "setPosition:ofDividerAtIndex:" split_go; "drawRect:" split_draw; "mouseDown:" split_pressed; "arrangedSubviews" split_all;
@@ -296,7 +295,8 @@ fn tab_inside(object: Id) -> [f64; 4] {
     if has_tabs(object) { [7., TABS + 7., 7., 7.] } else { [0.; 4] }
 }
 extern "C" fn tab_add(object: Id, name: Sel, new: Id) {
-    tab_insert(object, name, new, tabs(object).items.borrow().len());
+    let count = tabs(object).items.borrow().len();
+    tab_insert(object, name, new, count);
 }
 extern "C" fn tab_insert(object: Id, name: Sel, new: Id, at: usize) {
     let it = tabs(object);
@@ -757,7 +757,8 @@ extern "C" fn stack_all(object: Id, _: Sel) -> Id {
     list::make(&all)
 }
 extern "C" fn stack_add(object: Id, name: Sel, new: Id) {
-    stack_insert(object, name, new, stack(object).all.borrow().len() as isize);
+    let count = stack(object).all.borrow().len();
+    stack_insert(object, name, new, count as isize);
 }
 extern "C" fn stack_add_in(object: Id, name: Sel, new: Id, _: isize) {
     stack_add(object, name, new);

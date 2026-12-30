@@ -122,10 +122,16 @@ pub fn current_id() -> (Id, bool) {
     NOW.take().last().map_or((null_mut(), false), |one| (one.0 as Id, one.1))
 }
 /// Draw in this one until it is done.
-pub fn within<T>(object: Id, flipped: bool, what: impl FnOnce() -> T) -> T {
+pub fn push_current(object: Id, flipped: bool) {
     NOW.take().push((object as usize, flipped));
-    let done = what();
+}
+pub fn pop_current() {
     NOW.take().pop();
+}
+pub fn within<T>(object: Id, flipped: bool, what: impl FnOnce() -> T) -> T {
+    push_current(object, flipped);
+    let done = what();
+    pop_current();
     done
 }
 pub fn set_current(object: Id, flipped: bool) {
@@ -694,9 +700,6 @@ impl Context {
     pub fn go_by(&self, by: &Matrix) {
         let mut now = self.now.borrow_mut();
         now.by = by.then(&now.by);
-    }
-    pub fn set_matrix(&self, by: Matrix) {
-        self.now.borrow_mut().by = by;
     }
     pub fn set_fill(&self, colour: Colour) {
         self.now.borrow_mut().fill = colour;

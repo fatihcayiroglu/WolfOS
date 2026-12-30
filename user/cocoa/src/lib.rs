@@ -12,6 +12,7 @@ pub mod letters;
 pub mod lines;
 pub mod paint;
 pub mod path;
+pub mod picture;
 pub mod shape;
 pub mod solve;
 pub mod wire;

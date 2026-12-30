@@ -22,6 +22,7 @@ use crate::{
     draw::letters,
     found::{self, Held, files, list, note, text},
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
+    sys::sys,
 };
 
 #[derive(Default)]
@@ -220,7 +221,7 @@ extern "C" fn buttons(object: Id, _: Sel) -> Id {
 extern "C" fn never(object: Id, _: Sel) -> Id {
     let it = alert(object);
     if it.never.get().is_null() {
-        it.never.set(send!(objc::class("NSButton").cast(), "checkboxWithTitle:target:action:", text::make("Do not show this message again"), null_mut(), core::ptr::null::<u8>()));
+        it.never.set(send!(objc::class("NSButton").cast(), "checkboxWithTitle:target:action:", text::make("Do not show this message again"), null_mut::<u8>(), core::ptr::null::<u8>()));
         send!(it.never.get(), "setHidden:", true; ());
     }
     it.never.get()
@@ -331,14 +332,14 @@ extern "C" fn run(object: Id, name: Sel) -> isize {
     lay(object, name);
     let window = its_window(object, name);
     let answer = app::modal(window);
-    send!(window, "orderOut:", null_mut(); ());
+    send!(window, "orderOut:", null_mut::<u8>(); ());
     objc::autorelease(object);
     answer
 }
 extern "C" fn begin(object: Id, name: Sel, parent: Id, then: Id) {
     lay(object, name);
     // It is there as long as its sheet.
-    objc::set_bound(its_window(object, name), pressed as usize, object, 1);
+    objc::set_bound(its_window(object, name), pressed as *const () as usize, object, 1);
     window::begin_sheet(parent, its_window(object, name), window::Then::Block(then as usize));
 }
 extern "C" fn begin_so(object: Id, name: Sel, parent: Id, who: Id, what: Sel, with: usize) {
@@ -394,7 +395,7 @@ fn files_build(object: Id) {
         send!(column, "setWidth:", 480.0f64; ());
         send!(column, "setEditable:", false; ());
         send!(table, "addTableColumn:", column; ());
-        send!(table, "setHeaderView:", null_mut(); ());
+        send!(table, "setHeaderView:", null_mut::<u8>(); ());
         send!(table, "setUsesAlternatingRowBackgroundColors:", true; ());
         send!(table, "setAllowsMultipleSelection:", it.many.get(); ());
         send!(table, "setDataSource:", object; ());
@@ -456,7 +457,7 @@ fn files_read(object: Id) {
     all.sort_by_key(|one| !one.1);
     *it.all.borrow_mut() = all;
     send!(it.place.get(), "setStringValue:", text::make(&folder); ());
-    send!(it.table.get(), "deselectAll:", null_mut(); ());
+    send!(it.table.get(), "deselectAll:", null_mut::<u8>(); ());
     send!(it.table.get(), "reloadData"; ());
     files_check(object);
 }
@@ -586,7 +587,7 @@ extern "C" fn files_run(object: Id, _: Sel) -> isize {
     objc::retain(object);
     files_build(object);
     let answer = app::modal(object);
-    send!(object, "orderOut:", null_mut(); ());
+    send!(object, "orderOut:", null_mut::<u8>(); ());
     objc::autorelease(object);
     // One whose window was closed chose nothing.
     answer.max(0)
@@ -918,7 +919,7 @@ extern "C" fn set_panel_font(object: Id, _: Sel, font: Id, _: bool) {
     it.font.set(font);
     let look = letters::look_of(font);
     send!(it.families.get(), "selectItemWithTitle:", send!(font, "familyName"); ());
-    send!(it.styles.get(), "selectItemAtIndex:", isize::from(look.bold) + 2 * isize::from(look.slant); ());
+    send!(it.styles.get(), "selectItemAtIndex:", isize::from(look.bold) + 2 * isize::from(look.slanted); ());
     send!(it.size.get(), "setDoubleValue:", look.em; ());
     send!(it.sample.get(), "setFont:", font; ());
 }
@@ -927,7 +928,7 @@ extern "C" fn font_chosen(object: Id, name: Sel, _: Id) {
     let style = send!(it.styles.get(), "indexOfSelectedItem"; isize).max(0);
     let size = send!(it.size.get(), "doubleValue"; f64);
     let old = letters::look_of(it.font.get());
-    let look = wolfos_cocoa::letters::Look { em: if size > 0. { size.clamp(1., 512.) } else { old.em }, bold: style & 1 != 0, slant: style & 2 != 0, fixed: send!(it.families.get(), "indexOfSelectedItem"; isize) == 1, ..old };
+    let look = wolfos_cocoa::letters::Look { em: if size > 0. { size.clamp(1., 512.) } else { old.em }, bold: style & 1 != 0, slanted: style & 2 != 0, fixed: send!(it.families.get(), "indexOfSelectedItem"; isize) == 1, ..old };
     let new = letters::font(look);
     set_panel_font(object, name, new, false);
     let manager = shared_manager(null_mut(), name);
@@ -1026,7 +1027,7 @@ fn with_traits(font: Id, bits: usize, on: bool) -> Id {
     let mut look = letters::look_of(font);
     // `NSFontTraitMask`: 1 italic, 2 bold, 0x400 all letters as wide.
     if bits & 1 != 0 {
-        look.slant = on;
+        look.slanted = on;
     }
     if bits & 2 != 0 {
         look.bold = on;
@@ -1035,7 +1036,7 @@ fn with_traits(font: Id, bits: usize, on: bool) -> Id {
         look.bold = false;
     }
     if on && bits & 0x0100_0000 != 0 {
-        look.slant = false;
+        look.slanted = false;
     }
     if bits & 0x400 != 0 {
         look.fixed = on;
@@ -1045,7 +1046,7 @@ fn with_traits(font: Id, bits: usize, on: bool) -> Id {
 extern "C" fn convert(object: Id, name: Sel, font: Id) -> Id {
     let em = letters::look_of(font).em;
     match manager(object).how.get() {
-        Change::Panel => send!(shared_fonts(null_mut(), name), "panelConvertFont:", font),
+        Change::Panel => send!(shared_fonts(null_mut::<u8>(), name), "panelConvertFont:", font),
         Change::Larger => to_size(object, name, font, em + 1.),
         Change::Smaller => to_size(object, name, font, (em - 1.).max(1.)),
         Change::With(bits) => with_traits(font, bits, true),
@@ -1058,20 +1059,20 @@ extern "C" fn all_families(_: Id, _: Sel) -> Id {
 extern "C" fn members(_: Id, _: Sel, family: Id) -> Id {
     let fixed = text::shown(family).contains("Mono");
     let all: Vec<Id> = [("Regular", false, false), ("Bold", true, false), ("Italic", false, true), ("Bold Italic", true, true)].into_iter().map(|(name, bold, slant)| {
-        let font = letters::font(wolfos_cocoa::letters::Look { em: 12., bold, slant, fixed, ..Default::default() });
+        let font = letters::font(wolfos_cocoa::letters::Look { em: 12., bold, slanted: slant, fixed, ..Default::default() });
         list::make(&[send!(font, "fontName"), text::make(name), found::number::whole(if bold { 9 } else { 5 }), found::number::whole(i64::from(slant) | i64::from(bold) << 1)])
     }).collect();
     list::make(&all)
 }
 extern "C" fn traits(_: Id, _: Sel, font: Id) -> usize {
     let look = letters::look_of(font);
-    usize::from(look.slant) | if look.bold { 2 } else { 4 } | if look.fixed { 0x400 } else { 0 }
+    usize::from(look.slanted) | if look.bold { 2 } else { 4 } | if look.fixed { 0x400 } else { 0 }
 }
 extern "C" fn weight(_: Id, _: Sel, font: Id) -> isize {
     if letters::look_of(font).bold { 9 } else { 5 }
 }
 extern "C" fn font_with(_: Id, _: Sel, family: Id, bits: usize, weight: isize, size: f64) -> Id {
-    letters::font(wolfos_cocoa::letters::Look { em: size, bold: bits & 2 != 0 || weight >= 8, slant: bits & 1 != 0, fixed: text::shown(family).contains("Mono"), ..Default::default() })
+    letters::font(wolfos_cocoa::letters::Look { em: size, bold: bits & 2 != 0 || weight >= 8, slanted: bits & 1 != 0, fixed: text::shown(family).contains("Mono"), ..Default::default() })
 }
 extern "C" fn to_size(_: Id, _: Sel, font: Id, size: f64) -> Id {
     letters::font(wolfos_cocoa::letters::Look { em: size, ..letters::look_of(font) })

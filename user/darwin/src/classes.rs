@@ -3,20 +3,22 @@
 use crate::{
     block, dispatch,
     draw::{self, letters},
-    found::{self, dates, list, note, number, run, styled, table, text},
+    found::{self, dates, files, list, note, number, run, styled, table, text},
+    kit::{self, writing},
     objc::{Does, Own},
 };
 
 const ALL: &[&[Own]] = &[
     found::CLASSES, block::CLASSES, dispatch::CLASSES, text::CLASSES, list::CLASSES, table::CLASSES, number::CLASSES, dates::CLASSES, note::CLASSES, run::CLASSES, styled::CLASSES,
+    files::CLASSES,
     draw::CLASSES, letters::CLASSES,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static Own> {
-    ALL.iter().copied().flatten()
+    ALL.iter().chain(kit::CLASSES).copied().flatten()
 }
 
 /// What classes can do besides, once all of them are there.
 pub fn added() -> impl Iterator<Item = &'static (&'static str, &'static [Does])> {
-    letters::ADDED.iter()
+    letters::ADDED.iter().chain(&[("NSTextField", writing::COMMANDS), ("NSText", writing::COMMANDS)])
 }

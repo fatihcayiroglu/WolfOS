@@ -11,7 +11,7 @@ use wolfos_cocoa::{
 
 use super::app;
 use crate::{
-    found::{list, run},
+    found::run,
     lock::Shared,
     objc::Id,
     raw::room,
@@ -77,6 +77,8 @@ struct Desk {
     /// What the clipboard has: an offer, and what we gave ourselves.
     offer: Option<u32>,
     source: Option<(u32, String)>,
+    /// How often it got something else.
+    changes: isize,
     /// A key that is held, when it is written again, and what it is.
     again: Option<(f64, u16)>,
 }
@@ -210,7 +212,10 @@ impl Desk {
             (POINTER, code) => self.pointer_told(code, told),
             (BOARD, code) => self.board_told(code, told, files),
             (DEVICE, 0) => {}
-            (DEVICE, 5) => self.offer = Some(told.number(0)).filter(|&id| id != 0),
+            (DEVICE, 5) => {
+                self.offer = Some(told.number(0)).filter(|&id| id != 0);
+                self.changes += 1;
+            }
             // Somebody wants what was copied; or it is no longer what is there.
             (id, code) if self.source.as_ref().is_some_and(|source| source.0 == id) => {
                 if code == 1 && !files.is_empty() {
@@ -348,11 +353,14 @@ impl Desk {
     }
 }
 
+fn around(name: &[u8]) -> Option<String> {
+    crate::process::variable(name).map(|value| String::from_utf8_lossy(value).into_owned())
+}
 /// Reach the server, once.
 fn connect() -> Option<Desk> {
     let file = sys!(41, 1, 0x8_0001, 0).ok()? as i32;
-    let display = crate::process::from_around("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
-    let folder = crate::process::from_around("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+    let display = around(b"WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+    let folder = around(b"XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
     let path = if display.starts_with('/') { display } else { alloc::format!("{folder}/{display}") };
     let mut name = vec![1u8, 0];
     name.extend(path.bytes());
@@ -376,7 +384,7 @@ fn connect() -> Option<Desk> {
     desk.out.ask(SEAT, 0).number(POINTER);
     desk.out.ask(SEAT, 1).number(BOARD);
     desk.out.ask(CLIPS, 1).number(DEVICE).number(SEAT);
-    run::listen(run::Source { file, take });
+    run::listen(run::Source { file, take, next: next_time });
     Some(desk)
 }
 /// With the server, if there is one.
@@ -462,7 +470,7 @@ pub fn close(of: Id) {
     });
 }
 impl News {
-    fn window(&self) -> Id {
+    pub fn window(&self) -> Id {
         match self {
             Self::Moved { window, .. } | Self::Left { window } | Self::Button { window, .. } | Self::Wheel { window, .. } | Self::Key { window, .. } | Self::Held { window, .. }
             | Self::Focus { window, .. } | Self::Size { window, .. } | Self::Close { window } => *window,
@@ -570,6 +578,13 @@ pub fn copy(text: &str) {
         desk.source = Some((id, text.into()));
     });
 }
+pub fn has_text() -> bool {
+    with(|desk| desk.source.is_some() || desk.offer.is_some()).unwrap_or(false)
+}
+/// How often the clipboard got something else.
+pub fn copied() -> isize {
+    with(|desk| desk.changes).unwrap_or(0)
+}
 pub fn paste() -> Option<String> {
     let file = with(|desk| {
         if let Some((_, text)) = &desk.source {
@@ -604,11 +619,4 @@ pub fn paste() -> Option<String> {
 /// A key's number as a Mac has it.
 pub fn number_of(key: u16) -> u16 {
     keys::mac(key)
-}
-/// Windows that are open, the oldest first.
-pub fn all() -> Vec<Id> {
-    DESK.take().as_ref().map(|desk| desk.windows.iter().map(|window| window.of).collect()).unwrap_or_default()
-}
-pub fn as_list(all: Vec<Id>) -> Id {
-    list::make(&all)
 }

@@ -14,6 +14,7 @@ use crate::{
 };
 
 pub mod dates;
+pub mod files;
 pub mod list;
 pub mod note;
 pub mod number;
@@ -466,6 +467,10 @@ extern "C" fn surroundings(_: Id, _: Sel) -> Id {
     table::make(&all)
 }
 extern "C" fn uptime(_: Id, _: Sel) -> f64 {
+    up_time()
+}
+/// Seconds since the machine was started.
+pub fn up_time() -> f64 {
     crate::time::now(1) as f64 / 1e9
 }
 extern "C" fn processors(_: Id, _: Sel) -> usize {
@@ -499,6 +504,16 @@ extern "C" fn program_path(_: Id, _: Sel) -> Id {
 }
 extern "C" fn bundle_path(_: Id, _: Sel) -> Id {
     text_id(path().rsplit_once('/').map_or("/", |(folder, _)| folder))
+}
+/// A file next to the program, if there is one.
+extern "C" fn resource(object: Id, name: Sel, wanted: Id, kind: Id) -> Id {
+    let kind = if kind.is_null() { String::new() } else { text::shown(kind) };
+    let path = format!("{}/{}{}{kind}", text::shown(bundle_path(object, name)).trim_end_matches('/'), text::shown(wanted), if kind.is_empty() { "" } else { "." });
+    if files::kind(&path).is_some() { text_id(&path) } else { null_mut() }
+}
+extern "C" fn resource_url(object: Id, name: Sel, wanted: Id, kind: Id) -> Id {
+    let path = resource(object, name, wanted, kind);
+    if path.is_null() { path } else { files::make(&text::shown(path)) }
 }
 extern "C" fn localized(_: Id, _: Sel, key: Id, value: Id) -> Id {
     if value.is_null() || text::units(value).is_empty() { key } else { value }

@@ -20,7 +20,7 @@ pub mod window;
 pub mod writing;
 
 pub const CLASSES: &[&[Own]] = &[
-    colour::CLASSES, event::CLASSES, app::CLASSES, view::CLASSES, window::CLASSES, layout::CLASSES, menu::CLASSES, control::CLASSES, field::CLASSES, writing::CLASSES, bars::CLASSES, boxes::CLASSES, dates::CLASSES,
+    colour::CLASSES, event::CLASSES, view::CLASSES, app::CLASSES, window::CLASSES, layout::CLASSES, menu::CLASSES, control::CLASSES, field::CLASSES, writing::CLASSES, bars::CLASSES, boxes::CLASSES, dates::CLASSES,
     table::CLASSES, panel::CLASSES,
 ];
 

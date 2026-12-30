@@ -562,9 +562,6 @@ fn single(all: Vec<Id>) -> Vec<Id> {
     }
     out
 }
-pub fn make_set(all: Vec<Id>) -> Id {
-    objc::autorelease(filled("NSSet", &single(all)))
-}
 extern "C" fn all(object: Id, _: Sel) -> Id {
     make(&items(object))
 }

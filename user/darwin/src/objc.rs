@@ -309,21 +309,6 @@ macro_rules! send {
     ($object:expr, $name:literal $(, $arg:expr)*) => { $crate::objc::send!($object, $name $(, $arg)*; $crate::objc::Id) };
 }
 pub(crate) use send;
-/// The same for what comes back in memory.
-macro_rules! send_struct {
-    ($object:expr, $name:literal $(, $arg:expr)*; $back:ty) => {{
-        let object: $crate::objc::Id = $object;
-        if object.is_null() {
-            <$back>::default()
-        } else {
-            let does: extern "C" fn($crate::objc::Id, $crate::objc::Sel $(, $crate::objc::any!($arg))*) -> $back =
-                // SAFETY: as in `send`; what is this large comes back in memory.
-                unsafe { core::mem::transmute($crate::objc::msg_send_struct as *const ()) };
-            does(object, $crate::objc::sel!($name) $(, $arg)*)
-        }
-    }};
-}
-pub(crate) use send_struct;
 /// A name as messages have it.
 macro_rules! sel {
     ($name:literal) => {{
@@ -850,11 +835,6 @@ pub fn is_kind(object: Id, wanted: *mut Class) -> bool {
 }
 pub fn responds(object: Id, name: Sel) -> bool {
     !object.is_null() && method_of(class_of(object), name).is_some()
-}
-/// Whether an object has more than what a class of ours does for a message.
-pub fn overrides(object: Id, name: Sel, own: &str) -> bool {
-    let does = |class| method_of(class, name).map(|method| method.does.load(Relaxed));
-    does(class_of(object)) != does(class(own))
 }
 
 /// One more needs it.

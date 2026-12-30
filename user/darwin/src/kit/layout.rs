@@ -29,7 +29,6 @@ struct Rule {
     times: Cell<f64>,
     plus: Cell<f64>,
     matters: Cell<f32>,
-    active: Cell<bool>,
     /// The view that has it.
     at: Known,
     name: Held,
@@ -45,7 +44,6 @@ impl Default for Rule {
             times: Cell::new(1.),
             plus: Cell::default(),
             matters: Cell::new(1000.),
-            active: Cell::default(),
             at: Known::default(),
             name: Held::default(),
         }

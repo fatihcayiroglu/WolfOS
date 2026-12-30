@@ -145,11 +145,26 @@ pub fn take_news() -> bool {
     let any = !all.is_empty();
     objc::pooled(|| {
         for one in all {
+            // The one before may have been what closed its window.
+            if !window::is_known(one.window()) {
+                continue;
+            }
             take_one(one);
         }
         window::display_all();
     });
     any || !QUEUE.take().is_empty()
+}
+/// What was still to come for a window that is gone comes for none.
+pub fn forget(window: Id) {
+    let mut queue = QUEUE.take();
+    let now = it().map_or(0, |it| it.event.get() as usize);
+    let gone: Vec<usize> = queue.extract_if(.., |one| event(*one as Id).window.get() == window).collect();
+    drop(queue);
+    if now != 0 && event(now as Id).window.get() == window {
+        event(now as Id).window.set(null_mut());
+    }
+    gone.into_iter().for_each(|one| objc::release(one as Id));
 }
 fn take_one(news: News) {
     let place = |window: Id, at: (f64, f64)| {

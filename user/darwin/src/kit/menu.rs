@@ -163,7 +163,8 @@ fn changed() {
     }
 }
 extern "C" fn add(object: Id, name: Sel, new: Id) {
-    insert(object, name, new, menu(object).items.borrow().len());
+    let count = count(object, name);
+    insert(object, name, new, count);
 }
 extern "C" fn insert(object: Id, _: Sel, new: Id, at: usize) {
     if new.is_null() {
@@ -181,7 +182,8 @@ extern "C" fn insert(object: Id, _: Sel, new: Id, at: usize) {
     changed();
 }
 extern "C" fn add_new(object: Id, name: Sel, title: Id, action: Sel, key: Id) -> Id {
-    insert_new(object, name, title, action, key, menu(object).items.borrow().len())
+    let count = count(object, name);
+    insert_new(object, name, title, action, key, count)
 }
 extern "C" fn insert_new(object: Id, name: Sel, title: Id, action: Sel, key: Id, at: usize) -> Id {
     let new = objc::autorelease(send!(send!(objc::class("NSMenuItem").cast(), "alloc"), "initWithTitle:action:keyEquivalent:", title, action, key));
@@ -283,10 +285,12 @@ extern "C" fn copy_menu(object: Id, _: Sel, _: usize) -> Id {
 extern "C" fn update(object: Id, _: Sel) {
     let it = menu(object);
     app::tell(it.delegate.get(), "menuNeedsUpdate:", object);
+    // A pop-up button does what its items without an action are for.
+    let has_owner = !objc::get_bound(object, choose as *const () as usize).is_null();
     for one in items(object) {
         let its = item(one);
         let mut good = its.enabled.get();
-        if !it.by_hand.get() && its.sub.get().is_null() && !its.is_line.get() {
+        if !it.by_hand.get() && !(has_owner && its.action.get() == 0) && its.sub.get().is_null() && !its.is_line.get() {
             let who = who_does(one);
             good = !who.is_null() && [("validateMenuItem:", true), ("validateUserInterfaceItem:", true)].iter().all(|ask| app::ask(who, ask.0, one, ask.1));
         }
@@ -302,7 +306,7 @@ fn who_does(one: Id) -> Id {
 fn choose(object: Id, one: Id) {
     objc::retain(one);
     let its = item(one);
-    let owner = objc::get_bound(object, choose as usize);
+    let owner = objc::get_bound(object, choose as *const () as usize);
     if its.action.get() != 0 {
         app::act(its.action.get() as Sel, its.target.get(), one);
     }
@@ -314,7 +318,7 @@ fn choose(object: Id, one: Id) {
 /// A control whose menu this is hears what was chosen.
 pub fn set_owner(object: Id, owner: Id) {
     // Only known, as the control has the menu.
-    objc::set_bound(object, choose as usize, owner, 0);
+    objc::set_bound(object, choose as *const () as usize, owner, 0);
 }
 extern "C" fn act_at(object: Id, name: Sel, n: usize) {
     choose(object, at(object, name, n));

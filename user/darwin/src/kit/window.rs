@@ -14,7 +14,7 @@ use wolfos_cocoa::{
 
 use super::{
     Known, app, colour, desk,
-    event::{self, event},
+    event,
     holds, layout, menu, props, view,
 };
 use crate::{
@@ -226,6 +226,7 @@ extern "C" fn dealloc(object: Id, name: Sel) {
     hide(object);
     let own = it(object);
     ALL.take().retain(|&one| one != object as usize);
+    app::forget(object);
     let content = own.content.get();
     if !content.is_null() {
         view::enter(content, null_mut());
@@ -488,7 +489,11 @@ extern "C" fn order(object: Id, _: Sel, how: isize, _: isize) {
 extern "C" fn order_out(object: Id, _: Sel, _: Id) {
     hide(object);
 }
-fn hide(object: Id) {
+/// Whether there still is such a window.
+pub fn is_known(object: Id) -> bool {
+    ALL.take().contains(&(object as usize))
+}
+pub fn hide(object: Id) {
     let own = it(object);
     if !own.shown.replace(false) {
         return;
@@ -497,7 +502,7 @@ fn hide(object: Id) {
     set_key(object, false);
     desk::close(object);
 }
-extern "C" fn close(object: Id, _: Sel) {
+pub extern "C" fn close(object: Id, _: Sel) {
     say(object, "windowWillClose:", "NSWindowWillCloseNotification");
     let was = it(object).shown.get();
     if is_sheet(object, core::ptr::null()) {
@@ -702,7 +707,7 @@ fn keys_of(object: Id) -> Vec<Id> {
 fn go_on(object: Id, back: bool) {
     let all = keys_of(object);
     let now = it(object).first.get();
-    let next = if now.is_null() || back { null_mut() } else { view::view(now).window.get().is_null().then_some(null_mut()).unwrap_or_else(|| send!(now, "nextKeyView")) };
+    let next = if now.is_null() || back { null_mut::<u8>() } else { view::view(now).window.get().is_null().then_some(null_mut::<u8>()).unwrap_or_else(|| send!(now, "nextKeyView")) };
     let next = if !next.is_null() && all.contains(&next) {
         next
     } else {
@@ -868,7 +873,7 @@ extern "C" fn post_event(_: Id, _: Sel, event: Id, first: bool) {
     app::put(event, first);
 }
 extern "C" fn this_event(_: Id, _: Sel) -> Id {
-    if app::app().is_null() { null_mut() } else { send!(app::app(), "currentEvent") }
+    if app::app().is_null() { null_mut::<u8>() } else { send!(app::app(), "currentEvent") }
 }
 
 // Drawing.

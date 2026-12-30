@@ -288,6 +288,8 @@ pub fn wake_main() {
 pub struct Source {
     pub file: i32,
     pub take: fn() -> bool,
+    /// When it has something even if nothing comes.
+    pub next: fn() -> f64,
 }
 static SOURCE: AtomicPtr<Source> = AtomicPtr::new(null_mut());
 pub fn listen(source: Source) {
@@ -319,7 +321,8 @@ pub fn turn(until: f64) -> bool {
         if any {
             return true;
         }
-        let next = own_timers().into_iter().map(at).fold(until, f64::min);
+        let known = source().map_or(f64::INFINITY, |source| (source.next)());
+        let next = own_timers().into_iter().map(at).fold(until.min(known), f64::min);
         let left = next - dates::right_now();
         if left <= 0. {
             if next < until {

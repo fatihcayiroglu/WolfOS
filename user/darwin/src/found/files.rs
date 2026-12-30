@@ -7,6 +7,7 @@ use super::{Held, dates, list, number, one_for_all, put_error, table, text};
 use crate::{
     objc::{self, Id, Own, Sel, does, keeping, keeps, kept, send},
     raw::{get, put},
+    sys::sys,
 };
 
 #[derive(Default)]
@@ -171,10 +172,15 @@ extern "C" fn resource(object: Id, _: Sel, to: *mut Id, key: Id, _: *mut Id) -> 
 fn cut(path: &str) -> Vec<u8> {
     [path.as_bytes(), b"\0"].concat()
 }
+/// Ask Linux something of the file that has this path.
+fn ask(number: u64, path: &str, with: usize, more: usize) -> crate::sys::Answer {
+    let path = cut(path);
+    sys!(number, path.as_ptr(), with, more)
+}
 /// What Linux tells of a file: its kind, size, and when it was changed.
 fn told(path: &str) -> Option<(u32, u64, i64)> {
     let mut room = [0u64; 18];
-    sys!(4, cut(path).as_ptr(), room.as_mut_ptr()).ok()?;
+    ask(4, path, room.as_mut_ptr() as usize, 0).ok()?;
     Some((room[3] as u32, room[6], room[11] as i64))
 }
 /// Whether something is a folder, if it is there.
@@ -183,7 +189,7 @@ pub fn kind(path: &str) -> Option<bool> {
 }
 /// The names in a folder, in the order of the alphabet.
 pub fn names(path: &str) -> Option<Vec<String>> {
-    let file = sys!(2, cut(path).as_ptr(), 0x9_0000).ok()?;
+    let file = ask(2, path, 0x9_0000, 0).ok()?;
     let (mut all, mut room) = (Vec::new(), alloc::vec![0u8; 16384]);
     while let Ok(count) = sys!(217, file, room.as_mut_ptr(), room.len()) {
         if count <= 0 {
@@ -216,8 +222,8 @@ extern "C" fn exists_as(_: Id, _: Sel, path: Id, folder: *mut bool) -> bool {
     }
     kind.is_some()
 }
-extern "C" fn can<const N: i32>(_: Id, _: Sel, path: Id) -> bool {
-    sys!(21, cut(&text::shown(path)).as_ptr(), N).is_ok()
+extern "C" fn can<const N: usize>(_: Id, _: Sel, path: Id) -> bool {
+    ask(21, &text::shown(path), N, 0).is_ok()
 }
 /// 260: there is no such file; 512: it can't be written.
 fn failed(error: *mut Id, code: i64) {
@@ -242,10 +248,10 @@ extern "C" fn create_folder(_: Id, _: Sel, path: Id, whole: bool, _: Id, error: 
     let path = text::shown(path);
     if whole {
         for (at, _) in path.match_indices('/').skip(1) {
-            let _ = sys!(83, cut(&path[..at]).as_ptr(), 0o777);
+            let _ = ask(83, &path[..at], 0o777, 0);
         }
     }
-    let done = sys!(83, cut(&path).as_ptr(), 0o777).is_ok() || whole && kind(&path) == Some(true);
+    let done = ask(83, &path, 0o777, 0).is_ok() || whole && kind(&path) == Some(true);
     if !done {
         failed(error, 512);
     }
@@ -255,13 +261,13 @@ extern "C" fn create_folder(_: Id, _: Sel, path: Id, whole: bool, _: Id, error: 
 fn drop_all(path: &str) -> bool {
     // A link is only itself.
     let mut room = [0u64; 18];
-    if sys!(6, cut(path).as_ptr(), room.as_mut_ptr()).is_err() {
+    if ask(6, path, room.as_mut_ptr() as usize, 0).is_err() {
         return false;
     }
     if room[3] as u32 & 0xf000 != 0x4000 {
-        return sys!(87, cut(path).as_ptr()).is_ok();
+        return ask(87, path, 0, 0).is_ok();
     }
-    names(path).unwrap_or_default().iter().all(|name| drop_all(&format!("{path}/{name}"))) && sys!(84, cut(path).as_ptr()).is_ok()
+    names(path).unwrap_or_default().iter().all(|name| drop_all(&format!("{path}/{name}"))) && ask(84, path, 0, 0).is_ok()
 }
 extern "C" fn remove(_: Id, _: Sel, path: Id, error: *mut Id) -> bool {
     let done = drop_all(&text::shown(path));
@@ -272,7 +278,10 @@ extern "C" fn remove(_: Id, _: Sel, path: Id, error: *mut Id) -> bool {
 }
 extern "C" fn rename(_: Id, _: Sel, from: Id, to: Id, error: *mut Id) -> bool {
     let (from, to) = (text::shown(from), text::shown(to));
-    let done = kind(&to).is_none() && sys!(82, cut(&from).as_ptr(), cut(&to).as_ptr()).is_ok();
+    let done = kind(&to).is_none() && {
+        let to = cut(&to);
+        ask(82, &from, to.as_ptr() as usize, 0).is_ok()
+    };
     if !done {
         failed(error, 512);
     }
@@ -280,7 +289,7 @@ extern "C" fn rename(_: Id, _: Sel, from: Id, to: Id, error: *mut Id) -> bool {
 }
 fn copy_all(from: &str, to: &str) -> bool {
     if kind(from) == Some(true) {
-        return sys!(83, cut(to).as_ptr(), 0o777).is_ok() && names(from).unwrap_or_default().iter().all(|name| copy_all(&format!("{from}/{name}"), &format!("{to}/{name}")));
+        return ask(83, to, 0o777, 0).is_ok() && names(from).unwrap_or_default().iter().all(|name| copy_all(&format!("{from}/{name}"), &format!("{to}/{name}")));
     }
     list::read_file(from).is_some_and(|bytes| list::write_file(to, &bytes))
 }

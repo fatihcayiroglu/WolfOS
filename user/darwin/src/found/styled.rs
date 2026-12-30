@@ -56,8 +56,12 @@ fn set_parts(object: Id, units: Vec<u16>, parts: Vec<(usize, Id)>) {
         }
     }
     *kept.text.borrow_mut() = units;
-    for (_, looks) in kept.parts.replace(own) {
+    let old = kept.parts.replace(own);
+    for (_, looks) in old {
         objc::release(looks);
+    }
+    if objc::is_kind(object, objc::class("NSTextStorage")) {
+        crate::kit::writing::stored(object);
     }
 }
 fn all(object: Id) -> (Vec<u16>, Vec<(usize, Id)>) {

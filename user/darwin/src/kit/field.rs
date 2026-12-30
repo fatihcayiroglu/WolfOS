@@ -470,7 +470,7 @@ fn take(object: Id) -> bool {
             None => {
                 let who = it.delegate.get();
                 let ask = sel!("control:didFailToFormatString:errorDescription:");
-                if !who.is_null() && objc::responds(who, ask) && send!(who, "control:didFailToFormatString:errorDescription:", object, typed, null_mut(); bool) {
+                if !who.is_null() && objc::responds(who, ask) && send!(who, "control:didFailToFormatString:errorDescription:", object, typed, null_mut::<u8>(); bool) {
                     it.typed.set(false);
                 } else {
                     set_value(object, core::ptr::null(), control(object).value.get());

@@ -535,7 +535,7 @@ extern "C" fn image_name(object: Id, _: Sel) -> Id {
 extern "C" fn image_named(_: Id, _: Sel, name: Id) -> Id {
     let bundle = send!(objc::class("NSBundle").cast(), "mainBundle");
     for kind in ["png", "bmp", ""] {
-        let path = send!(bundle, "pathForResource:ofType:", name, if kind.is_empty() { null_mut() } else { text::make(kind) });
+        let path = send!(bundle, "pathForResource:ofType:", name, if kind.is_empty() { null_mut::<u8>() } else { text::make(kind) });
         if !path.is_null() {
             let new = send!(send!(objc::class("NSImage").cast(), "alloc"), "initWithContentsOfFile:", path);
             if !new.is_null() {
@@ -938,7 +938,7 @@ fn run_in(object: Id, path: &Path, r: Rect, angle: f64) {
     context.save();
     context.clip_to(path, false);
     let (from, to) = (Point { x: x - cos * half, y: y - sin * half }, Point { x: x + cos * half, y: y + sin * half });
-    context.colours(&kept::<Run>(object).0.borrow(), Way::Line { from, to }, (true, true));
+    context.colours(&kept::<Run>(object).0.borrow(), Way::Line(from, to), (true, true));
     context.restore();
 }
 extern "C" fn run_rect(object: Id, _: Sel, r: Rect, angle: f64) {
@@ -950,7 +950,7 @@ extern "C" fn run_path(object: Id, _: Sel, path: Id, angle: f64) {
 }
 extern "C" fn run_line(object: Id, _: Sel, from: Point, to: Point, options: usize) {
     if let Some((context, _)) = draw::current() {
-        context.colours(&kept::<Run>(object).0.borrow(), Way::Line { from, to }, (options & 1 != 0, options & 2 != 0));
+        context.colours(&kept::<Run>(object).0.borrow(), Way::Line(from, to), (options & 1 != 0, options & 2 != 0));
     }
 }
 

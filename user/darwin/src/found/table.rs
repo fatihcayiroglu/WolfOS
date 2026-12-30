@@ -390,9 +390,9 @@ extern "C" fn map_next(walk: *mut Enumerator, key: *mut Id, value: *mut Id) -> b
     true
 }
 extern "C" fn map_end(walk: *mut Enumerator) {
-    let [all, ..] = get(walk);
+    let all = get(walk).all;
     objc::release(all as Id);
-    put(walk, [0; 3]);
+    put(walk, Enumerator { all: 0, at: 0, count: 0 });
 }
 
 // What the person chose, as long as the program runs.

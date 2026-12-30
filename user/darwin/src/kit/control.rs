@@ -15,7 +15,7 @@ use wolfos_cocoa::{
 use super::{
     Known, app,
     colour::{self, look},
-    event::{self, event},
+    event,
     holds, menu, props,
     view::{self, changed, redraw, view},
     window,
@@ -238,7 +238,7 @@ pub const CLASSES: &[Own] = &[
         "buttonWithTitle:image:target:action:" new_both;
     } },
     Own { name: "NSPopUpButton", parent: "NSButton", keeps: keeping::<PopUp>(), does: does! {
-        "initWithFrame:" pop_init_plain; "initWithFrame:pullsDown:" pop_init; "menu" pop_menu; "setMenu:" pop_set_menu; "pullsDown" pop_pulls; "setPullsDown:" pop_set_pulls; "addItemWithTitle:" pop_add; "addItemsWithTitles:" pop_add_all;
+        "initWithFrame:" pop_init_plain; "initWithFrame:pullsDown:" pop_init; "menu" pop_menu; "setMenu:" pop_set_menu; "dealloc" pop_end; "pullsDown" pop_pulls; "setPullsDown:" pop_set_pulls; "addItemWithTitle:" pop_add; "addItemsWithTitles:" pop_add_all;
         "insertItemWithTitle:atIndex:" pop_insert; "removeItemAtIndex:" pop_remove_at; "removeItemWithTitle:" pop_remove; "removeAllItems" pop_remove_all; "itemArray" pop_items; "numberOfItems" pop_count; "itemAtIndex:" pop_at;
         "itemWithTitle:" pop_titled; "lastItem" pop_last; "itemTitles" pop_titles; "itemTitleAtIndex:" pop_title_at; "indexOfItem:" pop_index; "indexOfItemWithTitle:" pop_index_titled; "indexOfItemWithTag:" pop_index_tagged;
         "indexOfItemWithRepresentedObject:" pop_index_object; "selectItem:" pop_choose; "selectItemAtIndex:" pop_choose_at; "selectItemWithTitle:" pop_choose_titled; "selectItemWithTag:" pop_choose_tagged; "selectedItem" pop_chosen;
@@ -471,7 +471,7 @@ extern "C" fn styled_value(object: Id, _: Sel) -> Id {
     if objc::is_kind(value, objc::class("NSAttributedString")) {
         return value;
     }
-    styled::make(text::units(send!(object, "stringValue")), letters::looks(font_of(object, core::ptr::null()), null_mut(), null_mut()))
+    styled::make(text::units(send!(object, "stringValue")), letters::looks(font_of(object, core::ptr::null()), null_mut::<u8>(), null_mut::<u8>()))
 }
 extern "C" fn set_styled_value(object: Id, _: Sel, new: Id) {
     send!(object, "setObjectValue:", new; ());
@@ -586,7 +586,7 @@ pub fn draw_in(object: Id, r: Rect, ink: Option<Colour>) {
     let Some((context, _)) = draw::current() else { return };
     view(object).frame.set(Rect { at: Point::default(), size: r.size });
     let is_field = ink.is_some() && objc::is_kind(object, objc::class("NSTextField"));
-    let old = if is_field { send!(object, "textColor") } else { null_mut() };
+    let old = if is_field { send!(object, "textColor") } else { null_mut::<u8>() };
     if let Some(ink) = ink.filter(|_| is_field) {
         send!(object, "setTextColor:", colour::make(ink); ());
     }
@@ -660,7 +660,6 @@ props! { Button;
     clear set_clear clear bool;
     keys set_keys keys usize;
     place set_place place usize;
-    kind_ set_kind_only kind usize;
 }
 holds! { Button;
     title_or_none set_title title set_copy;
@@ -725,8 +724,9 @@ extern "C" fn next_state(object: Id, name: Sel) {
 }
 const CHECK: usize = 3;
 const RADIO: usize = 4;
-extern "C" fn set_kind(object: Id, name: Sel, kind: usize) {
-    set_kind_only(object, name, kind);
+extern "C" fn set_kind(object: Id, _: Sel, kind: usize) {
+    button(object).kind.set(kind);
+    view::changed(object);
 }
 fn is_marked(object: Id) -> bool {
     matches!(button(object).kind.get(), CHECK | RADIO)
@@ -1001,12 +1001,22 @@ extern "C" fn pop_menu(object: Id, _: Sel) -> Id {
 }
 extern "C" fn pop_set_menu(object: Id, name: Sel, new: Id) {
     let it = pop(object);
+    if !it.menu.get().is_null() {
+        menu::set_owner(it.menu.get(), null_mut());
+    }
     it.menu.set(new);
     if !new.is_null() {
         menu::set_owner(new, object);
     }
     it.chosen.set(null_mut());
     pop_begin(object, name);
+}
+extern "C" fn pop_end(object: Id, name: Sel) {
+    // Others may have its menu still.
+    if !pop(object).menu.get().is_null() {
+        menu::set_owner(pop(object).menu.get(), null_mut());
+    }
+    objc::plain_dealloc(object, name);
 }
 /// Something is always chosen, if there is anything.
 fn pop_begin(object: Id, name: Sel) {
@@ -1230,7 +1240,7 @@ fn pop_fill(object: Id, of: Id) {
     let all = kept::<Objects>(of).all.borrow().clone();
     for one in &all {
         let title = if objc::is_kind(*one, objc::class("NSString")) { *one } else { send!(*one, "description") };
-        send!(own, "addItem:", menu::new_item(title, core::ptr::null(), null_mut()); ());
+        send!(own, "addItem:", menu::new_item(title, core::ptr::null(), null_mut::<u8>()); ());
     }
     pop(object).chosen.set(null_mut());
     pop_choose_at(object, name, now.min(all.len() as isize - 1));
@@ -1596,7 +1606,7 @@ extern "C" fn bar_start(object: Id, _: Sel, _: Id) {
     bar_run(object);
 }
 fn bar_run(object: Id) {
-    let timer = send!(objc::class("NSTimer").cast(), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", 0.05f64, object, sel!("wolfStep:"), null_mut(), true);
+    let timer = send!(objc::class("NSTimer").cast(), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", 0.05f64, object, sel!("wolfStep:"), null_mut::<u8>(), true);
     bar(object).timer.set(timer);
     // A timer keeps whom it tells; this one ends with its window instead.
     redraw(object);

@@ -18,6 +18,7 @@ mod draw;
 mod file;
 mod folder;
 mod found;
+mod kit;
 mod load;
 mod lookup;
 mod lock;

@@ -13,7 +13,7 @@ use super::{Known, colour, holds, layout, props, window};
 use crate::{
     block, draw,
     found::{Held, list},
-    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send, send_struct},
+    objc::{self, Id, Own, Sel, does, keeping, keeps, kept, sel, send},
 };
 
 #[derive(Default)]
@@ -514,7 +514,7 @@ extern "C" fn remove(object: Id, _: Sel) {
         return;
     }
     send!(parent, "willRemoveSubview:", object; ());
-    send!(object, "viewWillMoveToSuperview:", null_mut(); ());
+    send!(object, "viewWillMoveToSuperview:", null_mut::<u8>(); ());
     redraw_place(object);
     layout::wanted(parent);
     view(parent).children.borrow_mut().retain(|&child| child != object);
@@ -869,10 +869,10 @@ extern "C" fn key_goes_in(object: Id, _: Sel, event: Id) -> bool {
     children_of(object).into_iter().any(|child| send!(child, "performKeyEquivalent:", event; bool))
 }
 extern "C" fn its_menu(object: Id, _: Sel) -> Id {
-    objc::get_bound(object, its_menu as usize)
+    objc::get_bound(object, its_menu as *const () as usize)
 }
 extern "C" fn set_its_menu(object: Id, _: Sel, menu: Id) {
-    objc::set_bound(object, its_menu as usize, menu, 1);
+    objc::set_bound(object, its_menu as *const () as usize, menu, 1);
 }
 extern "C" fn menu_for(object: Id, _: Sel, _: Id) -> Id {
     send!(object, "menu")
@@ -889,8 +889,4 @@ extern "C" fn show_menu(object: Id, name: Sel, event: Id) {
 /// What a view says it is as large as.
 pub fn own_size(object: Id) -> Size {
     send!(object, "intrinsicContentSize"; Size)
-}
-/// A view's frame, as programs that have their own see it.
-pub fn asked_frame(object: Id) -> Rect {
-    send_struct!(object, "frame"; Rect)
 }

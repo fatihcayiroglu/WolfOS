@@ -48,7 +48,6 @@ struct Table {
     spare: RefCell<Vec<Held>>,
     clicked: Cell<(isize, isize)>,
     twice: Cell<usize>,
-    plain: Cell<bool>,
     behind: Held,
     name: Held,
     sort: Held,
@@ -81,7 +80,6 @@ impl Default for Table {
             spare: RefCell::default(),
             clicked: Cell::new((-1, -1)),
             twice: Cell::default(),
-            plain: Cell::default(),
             behind: Held::default(),
             name: Held::default(),
             sort: Held::default(),
@@ -550,7 +548,7 @@ fn row_view_of(object: Id, n: usize) -> Id {
     if let Some(row) = it(object).rows.borrow().get(&n) {
         return row.get();
     }
-    let given = told(object, sel!("tableView:rowViewForRow:")).map_or(null_mut(), |who| send!(who, "tableView:rowViewForRow:", object, n as isize));
+    let given = told(object, sel!("tableView:rowViewForRow:")).map_or(null_mut::<u8>(), |who| send!(who, "tableView:rowViewForRow:", object, n as isize));
     let row = if given.is_null() { objc::autorelease(objc::new("NSTableRowView")) } else { given };
     let own = kept::<Row>(row);
     own.at.set(n);
@@ -909,7 +907,7 @@ extern "C" fn typed(object: Id, name: Sel, event: Id) {
 
 fn value(object: Id, column: Id, row: usize) -> Id {
     let from = it(object).source.get();
-    if !from.is_null() && objc::responds(from, sel!("tableView:objectValueForTableColumn:row:")) { send!(from, "tableView:objectValueForTableColumn:row:", object, column, row as isize) } else { null_mut() }
+    if !from.is_null() && objc::responds(from, sel!("tableView:objectValueForTableColumn:row:")) { send!(from, "tableView:objectValueForTableColumn:row:", object, column, row as isize) } else { null_mut::<u8>() }
 }
 fn may_set(object: Id) -> Option<Id> {
     let from = it(object).source.get();
@@ -917,7 +915,7 @@ fn may_set(object: Id) -> Option<Id> {
 }
 /// A cell's control, as it is for a row.
 fn ready(object: Id, column: Id, row: usize) -> Id {
-    let given = told(object, sel!("tableView:dataCellForTableColumn:row:")).map_or(null_mut(), |who| send!(who, "tableView:dataCellForTableColumn:row:", object, column, row as isize));
+    let given = told(object, sel!("tableView:dataCellForTableColumn:row:")).map_or(null_mut::<u8>(), |who| send!(who, "tableView:dataCellForTableColumn:row:", object, column, row as isize));
     let cell = if given.is_null() { column_cell(column, core::ptr::null()) } else { given };
     let own = control::control_of(cell);
     if !own.is_null() {
