@@ -157,37 +157,6 @@ pub extern "C" fn ctime(time: *const i64) -> *mut u8 {
     ctime_r(time, TEXT.take().as_mut_ptr())
 }
 
-/// `CFTimeZone`, of which there is one: programs ask for its name.
-static SYSTEM: [u64; 2] = [0; 2];
-pub extern "C" fn zone_of_system() -> *const u64 {
-    SYSTEM.as_ptr()
-}
-pub extern "C" fn zone_name(_: *const u64) -> *const u8 {
-    c"UTC".as_ptr().cast()
-}
-/// `CFString`: the only one is that name.
-pub extern "C" fn string_length(_: *const u8) -> i64 {
-    3
-}
-/// In every encoding that has ASCII it is the same.
-pub extern "C" fn string_pointer(text: *const u8, encoding: u32) -> *const u8 {
-    if matches!(encoding, 0 | 0x600 | 0x201 | 0x800_0100) { text } else { core::ptr::null() }
-}
-/// The bytes of a part: how many characters there was room for.
-#[allow(clippy::too_many_arguments)] // Apple's function has as many.
-pub extern "C" fn string_bytes(text: *const u8, from: i64, count: i64, encoding: u32, _: u8, _: bool, to: *mut u8, most: i64, used: *mut i64) -> i64 {
-    if string_pointer(text, encoding).is_null() || from < 0 || count < 0 || from + count > 3 {
-        return 0;
-    }
-    let count = if to.is_null() { count } else { count.min(most.max(0)) };
-    if !to.is_null() {
-        raw::room(to, count as usize).copy_from_slice(raw::bytes(text.wrapping_add(from as usize), count as usize));
-    }
-    maybe(used, count);
-    count
-}
-pub extern "C" fn release(_: *const u8) {}
-
 /// `setitimer` and `alarm` are Linux' own.
 pub extern "C" fn setitimer(which: i32, new: *const u8, old: *mut u8) -> i32 {
     told(sys!(38, which, new, old)) as i32

@@ -178,7 +178,7 @@ fn linux_app(path: &std::path::Path) {
     // a program for Linux itself, where such a program has its place.
     let starter = path.join("darwin.elf");
     checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static", "--gc-sections", "-z", "noexecstack", "-Ttext-segment=0x400000", "-e", "_start",
-        "--strip-all", "-o", starter.to_str().unwrap(), cargo_app("darwin").to_str().unwrap()]);
+        "--strip-all", "--eh-frame-hdr", "-o", starter.to_str().unwrap(), cargo_app_for("darwin", "x86_64-wolfdarwin").to_str().unwrap()]);
     link_library(path, "mac", &library, &[within(path, "mac", &starter)]);
 }
 

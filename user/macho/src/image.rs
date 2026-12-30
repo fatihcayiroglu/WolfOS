@@ -66,6 +66,12 @@ pub enum Kind {
     /// How to go back from each function, the short way and DWARF's.
     Unwind,
     Frames,
+    /// Objective-C's lists of addresses: classes, what is added to others,
+    /// protocols, and the names of messages.
+    Classes,
+    Categories,
+    Protocols,
+    Messages,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +80,10 @@ pub struct Section {
     pub at: u64,
     pub size: u64,
 }
+
+/// These too are known by their names alone.
+const LISTS: [(&[u8], Kind); 4] =
+    [(b"__objc_classlist", Kind::Classes), (b"__objc_catlist\0", Kind::Categories), (b"__objc_protolist", Kind::Protocols), (b"__objc_selrefs\0", Kind::Messages)];
 
 /// A part of the file, from its begin on.
 pub type Part = (usize, usize);
@@ -207,6 +217,7 @@ fn command_in(image: &mut Image, command: u32, body: &[u8], length: usize, entry
                     0x13 => Kind::ThreadNames,
                     // These two are only known by their names.
                     0 if body.get(section..section + 16) == Some(b"__unwind_info\0\0\0") => Kind::Unwind,
+                    _ if let Some(&(_, kind)) = LISTS.iter().find(|(name, _)| body.get(section..section + name.len()) == Some(*name)) => kind,
                     0 | 0xb if body.get(section..section + 11) == Some(b"__eh_frame\0") => Kind::Frames,
                     _ => continue,
                 };

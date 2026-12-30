@@ -5,7 +5,9 @@ use core::ptr::null;
 
 use crate::{
     lock::Once,
-    names, process, raw, say, stop, string,
+    names,
+    objc::{self, Lists},
+    process, raw, say, stop, string,
     sys::{self, PAGE, sys},
     thread,
 };
@@ -26,12 +28,27 @@ pub struct Program {
     pub values: (&'static [u8], usize),
     /// How to go back from its functions.
     pub tables: Tables,
+    /// The same of this library.
+    pub own_tables: Tables,
     /// The tree of its own names.
     pub names: &'static [u8],
 }
 pub static PROGRAM: Once<Program> = Once::new();
 
 const PATH_OF_IT: u64 = 31;
+/// Where this library's own parts are listed, and how many there are.
+const PARTS: u64 = 3;
+const PARTS_COUNT: u64 = 5;
+
+/// Where the linker put the tables of this library's functions.
+fn own_tables(parts: (u64, u64)) -> Tables {
+    let list = (0..parts.1).map(|n| raw::get((parts.0 as *const [u64; 7]).wrapping_add(n as usize))).find(|part| part[0] as u32 == 0x6474_e550);
+    list.map_or(Tables::default(), |part| {
+        let at = part[2];
+        let word = |by: u64| raw::get((at + by) as *const i32);
+        Tables { dwarf: ((at + 4).wrapping_add_signed(word(4).into()), 1 << 30), sorted: (at, word(8) as u64), ..Tables::default() }
+    })
+}
 
 /// The words of a list that ends with 0.
 fn list(at: *const *const u8) -> usize {
@@ -47,10 +64,13 @@ pub extern "C" fn begin(at: *const u64) -> ! {
     let around = words.wrapping_add(count + 1);
     let mut known = around.wrapping_add(list(around) + 1).cast::<[u64; 2]>();
     let mut path: &[u8] = b"";
+    let mut parts = (0, 0);
     loop {
         match raw::get(known) {
             [0, _] => break,
             [PATH_OF_IT, at] => path = raw::text(at as *const u8),
+            [PARTS, at] => parts.0 = at,
+            [PARTS_COUNT, count] => parts.1 = count,
             _ => {}
         }
         known = known.wrapping_add(1);
@@ -140,7 +160,9 @@ pub extern "C" fn begin(at: *const u64) -> ! {
     }
     let main = image.entry.wrapping_add(moved);
     let place_of = |kind| of_kind(kind).next().map_or((0, 0), |s| (s.at.wrapping_add(moved), s.size));
-    let tables = Tables { base: base as u64, short: place_of(Kind::Unwind), dwarf: place_of(Kind::Frames) };
+    let tables = Tables { base: base as u64, short: place_of(Kind::Unwind), dwarf: place_of(Kind::Frames), sorted: (0, 0) };
+    let list = |kind| of_kind(kind).next().map_or((0, 0), |s| (s.at.wrapping_add(moved) as usize, s.size as usize));
+    let lists = Lists { classes: list(Kind::Classes), categories: list(Kind::Categories), names: list(Kind::Messages), protocols: list(Kind::Protocols) };
     let mut begins: Vec<u64> = Vec::new();
     for section in &image.sections {
         let (at, size) = within(section);
@@ -153,8 +175,9 @@ pub extern "C" fn begin(at: *const u64) -> ! {
     sys::unmap(file.as_ptr().cast_mut(), file.len());
     let mut own = Vec::from(path);
     own.push(0);
-    PROGRAM.set(Program { path: own, base, moved, end: base + (image.end - image.base) as usize, values, tables, names: own_names });
+    PROGRAM.set(Program { path: own, base, moved, end: base + (image.end - image.base) as usize, values, tables, own_tables: own_tables(parts), names: own_names });
     process::begin(count as i32, words, around);
+    objc::take_in(lists);
     // What Apple tells besides: only this.
     let apple = [b"executable_path=".as_slice(), path, b"\0"].concat().leak();
     let apple = [apple.as_ptr(), null()].leak_it();

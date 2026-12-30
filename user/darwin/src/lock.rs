@@ -106,6 +106,17 @@ impl Again {
         }
         self.count.fetch_add(1, Relaxed);
     }
+    pub fn attempt(&self) -> bool {
+        let me = thread::me().number();
+        if self.owner.load(Relaxed) != me {
+            if !self.lock.attempt() {
+                return false;
+            }
+            self.owner.store(me, Relaxed);
+        }
+        self.count.fetch_add(1, Relaxed);
+        true
+    }
     pub fn open(&self) {
         if self.count.fetch_sub(1, Relaxed) == 1 {
             self.owner.store(0, Relaxed);
