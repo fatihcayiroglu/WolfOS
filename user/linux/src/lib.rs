@@ -78,6 +78,10 @@ fn main(args: Args) -> i32 {
         println!("{}: {}: there is no such program", crate::kind::name(), given);
         return 1;
     };
+    // What a program starts itself by has to be there for it.
+    if path == files::from_native(&given) {
+        words[0] = path.clone();
+    }
     let surroundings = SURROUNDINGS.iter().map(|s| s.as_bytes().to_vec()).collect();
     let words = words.into_iter().map(String::into_bytes).collect();
     if let Err(why) = linux.load(&path, words, surroundings) {
