@@ -47,6 +47,25 @@ use linux::{LINUX, Linux};
 /// What a program finds around it when the terminal starts it.
 const SURROUNDINGS: [&str; 9] = ["PATH=/bin:/usr/bin", "HOME=/home", "PWD=/", "USER=wolf", "LANG=C.UTF-8", "TERM=linux", "TMPDIR=/tmp", "XDG_RUNTIME_DIR=/tmp", "WAYLAND_DISPLAY=wayland-0"];
 
+/// All of a small file.
+fn said(full: &str) -> Option<Vec<u8>> {
+    const MOST: u64 = 1 << 20;
+    let files::What::File(body) = files::open(full, files::How::default()).ok()? else { return None };
+    let size = Some(body.size()).filter(|&size| size <= MOST)?;
+    let mut bytes = alloc::vec![0; size as usize];
+    body.read_all(0, &mut bytes).ok()?;
+    Some(bytes)
+}
+/// The program that starts the application for macOS in this folder (ADR-0569): the one
+/// `Info.plist` names, or the one with the folder's own name.
+fn application(folder: &str) -> String {
+    let folder = folder.trim_end_matches('/');
+    let info = said(&alloc::format!("{folder}/Contents/Info.plist")).and_then(|bytes| wolfos_macho::plist::starts(&bytes));
+    let own = folder.rsplit('/').next().unwrap_or_default();
+    let name = info.unwrap_or_else(|| own.strip_suffix(".app").unwrap_or(own).into());
+    alloc::format!("{folder}/Contents/MacOS/{name}")
+}
+
 fn main(args: Args) -> i32 {
     let mut words: Vec<String> = (1..args.len()).filter_map(|n| args.get(n)).map(String::from).collect();
     // Started by one of the same kind, as a copy of it.
@@ -72,18 +91,21 @@ fn main(args: Args) -> i32 {
     let mut linux = Linux::new(missing);
     // Only a name is one in the root or on the path; a path is WolfOS's own, as
     // WolfFiles gives it.
+    let own = files::from_native(&given);
     let found = if given.starts_with("data/") || given.starts_with("documents/") {
-        Some(files::from_native(&given))
+        Some(own.clone())
     } else {
         ["/", "/bin/", "/usr/bin/"].iter().map(|folder| alloc::format!("{folder}{}", given.trim_start_matches('/'))).find(|path| files::is_file(path))
-            .or_else(|| Some(files::from_native(&given)).filter(|path| given.starts_with('/') && files::is_file(path)))
+            .or_else(|| Some(own.clone()).filter(|path| given.starts_with('/') && (files::is_file(path) || files::is_folder(path))))
     };
-    let Some(path) = found else {
+    let application = found.as_ref().filter(|path| !kind::starter().is_empty() && files::is_folder(path)).map(|path| application(path));
+    let is_own = application.is_some() || found.as_ref() == Some(&own);
+    let Some(path) = application.or(found) else {
         println!("{}: {}: there is no such program", crate::kind::name(), given);
         return 1;
     };
     // What a program starts itself by has to be there for it.
-    if path == files::from_native(&given) {
+    if is_own {
         words[0] = path.clone();
     }
     let surroundings = SURROUNDINGS.iter().map(|s| s.as_bytes().to_vec()).collect();

@@ -14,6 +14,7 @@ pub mod date;
 pub mod fix;
 pub mod image;
 pub mod net;
+pub mod plist;
 pub mod unwind;
 
 /// A number of N bytes, little end first.

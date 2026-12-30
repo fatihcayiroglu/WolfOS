@@ -2843,7 +2843,8 @@ impl Shell {
                 reply.put(b"\r\n");
             }
             reply.put(b"run NAME starts one in Ring 3; run NAME & in the background;\r\n");
-            reply.put(b"install NAME copies it to /apps, where run FILE.elf loads it\r\n");
+            reply.put(b"install NAME copies it to /apps, where run FILE.elf loads it;\r\n");
+            reply.put(b"run FILE starts a program for Linux, Windows or macOS\r\n");
             return true;
         };
         let background = name.ends_with(b"&");
@@ -2863,7 +2864,19 @@ impl Shell {
         let args = &args[..len];
         // An ELF file on the volume: its name without folder or ".elf".
         let file = name.ends_with(b".elf");
-        let started = if file {
+        let known = self.programs.iter().find(|(known, _)| known.as_bytes() == name);
+        // Any other file: by what it is, one for Linux, Windows or macOS (ADR-0569).
+        let other = if file || known.is_some() { None } else { self.resolve(name) };
+        let other = other.filter(|path| volume.kind(path.as_str()).is_some()).and_then(|path| Some((volume.program_for(path.as_str())?, path)));
+        let started = if let Some((program, path)) = other {
+            // Its own path is its first word.
+            let mut all = [0u8; PATH + 2 + LINE];
+            let own = path.as_str().as_bytes();
+            all[0] = b'/';
+            all[1..1 + own.len()].copy_from_slice(own);
+            all[own.len() + 2..own.len() + 2 + args.len()].copy_from_slice(args);
+            procs.spawn(program, &all[..own.len() + 2 + args.len()]).map(|pid| (pid, ProcName::new(program)))
+        } else if file {
             match self.resolve(name) {
                 Some(path) => {
                     let stem = path.name().strip_suffix(".elf").unwrap_or(path.name());
@@ -2872,7 +2885,7 @@ impl Shell {
                 }
                 None => Err("path too long"),
             }
-        } else if let Some((known, _)) = self.programs.iter().find(|(known, _)| known.as_bytes() == name) {
+        } else if let Some((known, _)) = known {
             procs.spawn(known, args).map(|pid| (pid, ProcName::new(known)))
         } else {
             reply.put(b"no program named ");
@@ -3441,6 +3454,7 @@ impl Shell {
         let kind = if path.len == 0 { Some(true) } else { volume.kind(path.as_str()) };
         self.edit = path;
         match (kind, app) {
+            (Some(true), None) if let Some(program) = volume.program_for(path.as_str()) => reply.action = Action::Show(program),
             (Some(true), None | Some(App::Files)) => reply.action = Action::Open(App::Files),
             (Some(true), _) => refused(reply, b"is_a_folder"),
             (Some(false), Some(App::Files)) => refused(reply, b"not_a_folder"),
@@ -5765,6 +5779,36 @@ mod tests {
         assert!(reply.as_bytes().ends_with(PROMPT));
         assert_eq!(shell.foreground(), None);
         assert_eq!(line(&mut shell, &mut procs, "runner").ran, Some("unknown"));
+    }
+
+    #[test]
+    fn run_starts_a_file_for_another_system_with_what_runs_those() {
+        let mut shell = Shell::new();
+        shell.set_programs(PROGRAMS);
+        let (mut mem, mut procs) = (Mem::seeded(), Fake::new());
+        mem.0.push(("notes".into(), None));
+        for file in ["notes/Setup.exe", "notes/hello", "notes/plain"] {
+            mem.0.push((file.into(), Some(b"MZ".to_vec())));
+        }
+        let mut run = |line: &str, procs: &mut Fake| {
+            let reply = shell.input_with(format!("{line}\r").as_bytes(), facts, &mut mem, procs);
+            (String::from_utf8(reply.as_bytes().to_vec()).unwrap(), reply.action)
+        };
+        let (said, action) = run("run notes/Setup.exe /S two &", &mut procs);
+        assert!(said.contains("[1] win started"), "{said}");
+        assert_eq!((action, procs.args.pop().unwrap().as_slice()), (Action::None, &b"/notes/Setup.exe\0/S\0two\0"[..]));
+        run("cd notes", &mut procs);
+        run("run ./Setup.exe &", &mut procs);
+        assert_eq!(procs.args.pop().unwrap(), b"/notes/Setup.exe\0");
+        // A file nothing runs, a folder and one that is not there start nothing.
+        for name in ["plain", "/notes", "none.exe"] {
+            assert!(run(&format!("run {name}"), &mut procs).0.contains("no program named"), "{name}");
+        }
+        // What WolfOS brings is not hidden by a file of its name.
+        assert!(run("run hello &", &mut procs).0.contains("] hello started"));
+        assert_eq!(procs.list.len(), 3);
+        // `open` does the same.
+        assert_eq!(run("open Setup.exe", &mut procs).1, Action::Show("win"));
     }
 
     #[test]

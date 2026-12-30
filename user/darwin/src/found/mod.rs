@@ -13,6 +13,7 @@ use crate::{
     say, thread,
 };
 
+pub mod bundle;
 pub mod dates;
 pub mod files;
 pub mod list;
@@ -82,10 +83,6 @@ pub const CLASSES: &[Own] = &[
         "processorCount" processors; "activeProcessorCount" processors; "operatingSystemVersionString" system_name; "globallyUniqueString" unique;
         "operatingSystemVersion" system_version; "isOperatingSystemAtLeastVersion:" system_at_least;
     }, class_does: does! { "processInfo" process_info; } },
-    Own { name: "NSBundle", parent: "NSObject", keeps: None, does: does! {
-        "bundlePath" bundle_path; "executablePath" program_path; "bundleIdentifier" none; "infoDictionary" empty_table; "objectForInfoDictionaryKey:" none;
-        "resourcePath" bundle_path; "pathForResource:ofType:" resource; "URLForResource:withExtension:" resource_url; "localizedStringForKey:value:table:" localized;
-    }, class_does: does! { "mainBundle" main_bundle; "bundleForClass:" main_bundle; } },
 ];
 
 // Objects.
@@ -113,9 +110,6 @@ pub extern "C" fn none(_: Id, _: Sel) -> Id {
 }
 extern "C" fn empty_list(_: Id, _: Sel) -> Id {
     list::make(&[])
-}
-extern "C" fn empty_table(_: Id, _: Sel) -> Id {
-    table::make(&[])
 }
 extern "C" fn alloc(class: *mut Class, _: Sel) -> Id {
     objc::create(class, 0)
@@ -496,29 +490,6 @@ extern "C" fn unique(_: Id, _: Sel) -> Id {
     text_id(&bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
 }
 
-extern "C" fn main_bundle(_: Id, _: Sel) -> Id {
-    one_for_all!("NSBundle")
-}
-extern "C" fn program_path(_: Id, _: Sel) -> Id {
-    text_id(&path())
-}
-extern "C" fn bundle_path(_: Id, _: Sel) -> Id {
-    text_id(path().rsplit_once('/').map_or("/", |(folder, _)| folder))
-}
-/// A file next to the program, if there is one.
-extern "C" fn resource(object: Id, name: Sel, wanted: Id, kind: Id) -> Id {
-    let kind = if kind.is_null() { String::new() } else { text::shown(kind) };
-    let path = format!("{}/{}{}{kind}", text::shown(bundle_path(object, name)).trim_end_matches('/'), text::shown(wanted), if kind.is_empty() { "" } else { "." });
-    if files::kind(&path).is_some() { text_id(&path) } else { null_mut() }
-}
-extern "C" fn resource_url(object: Id, name: Sel, wanted: Id, kind: Id) -> Id {
-    let path = resource(object, name, wanted, kind);
-    if path.is_null() { path } else { files::make(&text::shown(path)) }
-}
-extern "C" fn localized(_: Id, _: Sel, key: Id, value: Id) -> Id {
-    if value.is_null() || text::units(value).is_empty() { key } else { value }
-}
-
 // Functions.
 
 text::with_words! { log log_words 1 "rsi"; }
@@ -629,6 +600,7 @@ pub fn find_name(name: &str) -> Option<*const ()> {
                 return Some(constant(own));
             }
             return text::find_name(name)
+                .or_else(|| bundle::find_name(name))
                 .or_else(|| list::find_name(name))
                 .or_else(|| table::find_name(name))
                 .or_else(|| number::find_name(name))

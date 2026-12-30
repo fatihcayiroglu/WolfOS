@@ -188,6 +188,11 @@ pub fn kind(path: &str) -> Option<bool> {
     told(path).map(|told| told.0 & 0xf000 == 0x4000)
 }
 /// The names in a folder, in the order of the alphabet.
+/// The new file is there instead of the old one.
+pub fn put_in_place(new: &str, path: &str) -> bool {
+    let [new, path] = [new, path].map(|path| [path.as_bytes(), b"\0"].concat());
+    sys!(82, new.as_ptr(), path.as_ptr()).is_ok()
+}
 pub fn names(path: &str) -> Option<Vec<String>> {
     let file = ask(2, path, 0x9_0000, 0).ok()?;
     let (mut all, mut room) = (Vec::new(), alloc::vec![0u8; 16384]);

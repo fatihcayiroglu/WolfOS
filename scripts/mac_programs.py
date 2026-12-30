@@ -7,7 +7,8 @@ tests/mac by clang and LLVM's linker, with a header of our own: there is nothing
 them. `check` and `throws` are there twice, with what is to be put right when they
 start said in the older way and in the newer. `objects`, in Objective-C with a
 header of our own too, keeps count of who holds what itself, `counted` is the same
-with the compiler doing it. `windows` has a window. `kit` is in Rust, with Rust's own
+with the compiler doing it. `bundle` is an application's, with a folder of its own
+(ADR-0569). `windows` has a window. `kit` is in Rust, with Rust's own
 library for macOS. ripgrep, fd, jq and Ninja are the files their projects
 published for macOS, taken only if every byte is as it was when they were first
 looked at. So are two of libui's examples, which have windows.
@@ -90,6 +91,7 @@ def main() -> int:
         build(out, "threw", "throws.cc", "11.0", "-fixup_chains")
         build(out, "objects", "objects.m", "10.15")
         build(out, "counted", "objects.m", "11.0", "-fixup_chains", kind=["-fobjc-arc", "-fobjc-arc-exceptions", "-Wno-arc-performSelector-leaks"])
+        build(out, "bundle", "bundle.m", "10.15")
         build(out, "windows", "windows.m", "10.15")
         build_kit(out)
         url, sha256 = LIBUI

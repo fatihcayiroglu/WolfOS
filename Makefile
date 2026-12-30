@@ -614,6 +614,14 @@ desktop-cost-smoke: mac-programs
 	$(MAKE) iso FLAVOR=normal
 	python3 scripts/qemu_desktop_cost_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/qt $(OUT)/gtk $(OUT)/windows $(OUT)/mac
 
+# Programs for other systems are opened as any file is, by two clicks (ADR-0569).
+.PHONY: desktop-open-smoke
+desktop-open-smoke: mac-programs
+	python3 scripts/linux_programs.py $(OUT)/linux
+	python3 scripts/windows_programs.py $(OUT)/windows
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_open_smoke.py $(OUT)/wolfos-normal.iso $(OUT)/linux $(OUT)/windows $(OUT)/mac
+
 # Programs for macOS on the desktop (WolfDarwin, ADR-0544): own ones, made here
 # with clang and LLVM's linker, and ripgrep, fd and jq as they were published.
 .PHONY: desktop-mac-smoke mac-programs
