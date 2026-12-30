@@ -116,6 +116,8 @@ pub mod sys {
     pub const CLIP_SET: u64 = 101;
     pub const CLIP_GET: u64 = 102;
     pub const MEM_LIMIT: u64 = 103;
+    pub const WIN_MOST: u64 = 104;
+    pub const VOLUME_ROOM: u64 = 105;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -717,6 +719,11 @@ pub fn sync(ticks: u64) -> Result<(), u64> {
     check(call(sys::SYNC, ticks, 0, 0)).map(|_| ())
 }
 
+/// KiB of the volume programs write on: all, and free.
+pub fn volume_room() -> Result<(u64, u64), u64> {
+    Ok((check(call(sys::VOLUME_ROOM, 0, 0, 0))?, check(call(sys::VOLUME_ROOM, 1, 0, 0))?))
+}
+
 /// Each entry of a folder: its name and whether it is a folder.
 pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize, u64> {
     let mut buf = [0u8; 256];
@@ -927,6 +934,11 @@ impl Window {
     /// an EV_RESIZE says how large it became (ADR-0517).
     pub fn size(&self, width: u32, height: u32) -> Result<(), u64> {
         check(call(sys::WIN_SIZE, self.0, ((width as u64) << 16) | height as u64, 0)).map(|_| ())
+    }
+    /// The largest a window can be now, as wide and high (ADR-0563).
+    pub fn most() -> (u32, u32) {
+        let most = check(call(sys::WIN_MOST, 0, 0, 0)).unwrap_or((1024 << 16) | 768);
+        ((most >> 16) as u32, (most & 0xffff) as u32)
     }
     /// Put `text` on the desktop's clipboard, at most 32 KiB, after the person
     /// did something in this window; EACCES (13) if they did not (ADR-0553).

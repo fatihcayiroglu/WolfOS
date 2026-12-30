@@ -123,7 +123,7 @@ fn make(module: Word, template: *const u8, owner: Word, call: Word, with_: Long,
         }
         if d.style & 0x800 != 0 || owner == 0 {
             // DS_CENTER
-            (x, y) = ((gdi::SCREEN.0 - area.width()) / 2, (gdi::SCREEN.1 - area.height()) / 2);
+            (x, y) = ((gdi::screen().0 - area.width()) / 2, (gdi::screen().1 - area.height()) / 2);
         }
     }
     let class = match &d.class {
@@ -688,7 +688,7 @@ pub fn frame(owner: Word, title: &str, size: Point, call: Call) -> (Word, Word) 
         class: "#32770",
         text: &title,
         style: frame,
-        place: ((gdi::SCREEN.0 - area.width()) / 2, (gdi::SCREEN.1 - area.height()) / 2, area.width(), area.height()),
+        place: ((gdi::screen().0 - area.width()) / 2, (gdi::screen().1 - area.height()) / 2, area.width(), area.height()),
         parent: owner,
         menu: 0,
         instance: 0,

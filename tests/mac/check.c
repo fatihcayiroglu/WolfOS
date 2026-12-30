@@ -128,6 +128,13 @@ static void files(void)
     MUST(fopen("none", "r") == NULL && errno == ENOENT);
     MUST((two = tmpfile()) != NULL && fwrite("wolf", 2, 2, two) == 2 && fclose(two) == 0);
 
+    struct statfs volume, again;
+    struct statvfs short_one;
+    _Static_assert(sizeof volume == 2168 && sizeof short_one == 64, "as macOS has them");
+    MUST(statfs(".", &volume) == 0 && volume.f_bsize != 0 && 0 < volume.f_bavail && volume.f_bavail < volume.f_blocks && same(volume.f_mntonname, "/"));
+    MUST(fstatfs(0, &again) == 0 && statfs("none", &again) == -1 && errno == ENOENT);
+    MUST(statvfs(".", &short_one) == 0 && short_one.f_blocks * short_one.f_frsize == volume.f_blocks * volume.f_bsize);
+
     int seen = 0;
     struct dirent *entry, own, *found;
     DIR *here = opendir(".");

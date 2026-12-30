@@ -1,0 +1,45 @@
+# ADR-0563: Windows as large as the screen, and what GTK programs ask for
+
+## Context
+
+A program's window had at most 1024x768 pixels (ADR-0443), whatever screen there was: a
+maximised program left most of a larger one empty. Published GTK 3 programs, the first
+large Linux programs with windows, drew a title bar inside WolfOS's own, said that there
+is no `/proc/mounts`, and could not learn when a file changed.
+
+## Decision
+
+- **A window may be as large as 1920x1080, if there is memory for it.** 1024x768 is sure
+  for each of the four windows, as before. More comes from memory that is free when a
+  window is made or its size changed; if there is none, it is as large as is sure.
+- Programs ask how large a window can be now: call 104, `Window::most()` in Rust,
+  `wolf_win_most` in C. WolfWin and WolfDarwin tell their programs a screen of that size,
+  and WolfLinux's Wayland server a display of that size.
+- **The desktop has the frames.** The Wayland server says so in `xdg-decoration`, as
+  before, and also as KDE's older `org_kde_kwin_server_decoration_manager`, the one that
+  GTK 3 knows. A program then draws no title bar of its own.
+- **`/proc` says what is known**: mounts, processor, memory, uptime, version, and of the
+  program itself its words, name, state, memory and regions. A file there is written when
+  it is opened. What is not known is 0, or the file is not there. A program is told of its
+  own process only, and of the memory it may have, as `sysinfo` does.
+- **`inotify` compares.** WolfOS tells nobody of changes, so while a program watches, what
+  is there is looked at twice a second, and what is different is told: also what another
+  program did. In a folder of more than 64 files some are looked at closely each time.
+
+## Evidence
+
+- Host tests: sizes with and without memory for them; the server's answer to who asks for
+  frames; each file of `/proc`, one of them against Linux' own; what `inotify` tells for
+  each kind of change, and that events nobody reads don't pile up.
+- `tests/linux/net.c` asks for both on Linux itself and in WolfOS.
+- In QEMU two GTK 3 programs run as Ubuntu published them: an editor, `l3afpad`, and
+  `gtk3-widget-factory`, which shows all of GTK's controls.
+
+## Limits
+
+- Four program windows at a time, none larger than 1920x1080.
+- `inotify` misses what is made and removed again within half a second, and a change that
+  keeps both size and second. Moves are told as a removal and a new file. Who reads a
+  file or opens it is not told, nor changes of who may use it.
+- `/proc` has no other processes, and no `task` or `fd` folder to list.
+- QEMU evidence only; no screen of a real machine was tried.

@@ -81,13 +81,11 @@ pub struct Models {
     pub letters: [[u16; 768]; 8],
 }
 impl Models {
-    /// Zeros, which take no room in a file. `unpack` makes them new.
-    pub const NONE: Self = Self::all(0);
-
     pub const fn new() -> Self {
         Self::all(EVEN)
     }
-    const fn all(value: u16) -> Self {
+    /// `unpack` makes them new, whatever they are. Zeros take no room in a file.
+    pub const fn all(value: u16) -> Self {
         Self {
             is_repeat: [value; 12],
             is_old: [value; 12],

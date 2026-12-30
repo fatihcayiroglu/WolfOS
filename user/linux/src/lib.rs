@@ -39,6 +39,7 @@ mod socket;
 mod terminal;
 mod thread;
 mod time;
+mod told;
 mod trap;
 
 use linux::{LINUX, Linux};

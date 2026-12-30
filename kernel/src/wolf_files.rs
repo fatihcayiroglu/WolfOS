@@ -1597,6 +1597,13 @@ impl<'a> Files<'a> {
         (self.disk.blocks() * BLOCK as u64) / 1024
     }
 
+    /// KiB of the volume: all, and free.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn room_kib(&self) -> Option<(u64, u64)> {
+        let (_, _, free) = self.summary()?;
+        Some((self.capacity_kib(), free * BLOCK as u64 / 1024))
+    }
+
     /// `name` joined to the folder shown.
     fn here(&self, name: &str) -> Option<Held> {
         let mut path = [0u8; PATH_BYTES];

@@ -1251,7 +1251,7 @@ pub const fn unpair(l: Long) -> Point {
     (l as i16 as i32, (l >> 16) as i16 as i32)
 }
 fn limits() -> [Point; 5] {
-    let whole = gdi::SCREEN;
+    let whole = gdi::screen();
     [(0, 0), whole, (0, 0), (120, 38), whole]
 }
 
@@ -1606,7 +1606,7 @@ pub fn show_window_as(window: Word, how: i32) -> bool {
             w.before.get_or_insert(place);
         });
         let _ = place;
-        set_place(window, 0, 0, 0, gdi::SCREEN.0, gdi::SCREEN.1, NOZORDER | NOACTIVATE | FRAMECHANGED);
+        set_place(window, 0, 0, 0, gdi::screen().0, gdi::screen().1, NOZORDER | NOACTIVATE | FRAMECHANGED);
     } else if how == 9 || how == 1 {
         let before = with(window, |w| {
             w.style &= !(ws::MAXIMIZE | ws::MINIMIZE);
@@ -2067,7 +2067,7 @@ pub extern "win64" fn enable_window(window: Word, on: u32) -> u32 {
 }
 pub extern "win64" fn get_window_rect(window: Word, to: *mut Place) -> u32 {
     if window == DESKTOP {
-        put(to, Place::new(0, 0, gdi::SCREEN.0, gdi::SCREEN.1));
+        put(to, Place::new(0, 0, gdi::screen().0, gdi::screen().1));
         return 1;
     }
     if asked(window, |_| ()).is_none() {

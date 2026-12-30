@@ -68,6 +68,11 @@ struct stat {
     struct timespec st_atimespec, st_mtimespec, st_ctimespec, st_birthtimespec;
     off_t st_size, st_blocks; int st_blksize; uint32_t st_flags, st_gen; int st_lspare; int64_t st_qspare[2];
 };
+struct statfs {
+    uint32_t f_bsize; int32_t f_iosize; uint64_t f_blocks, f_bfree, f_bavail, f_files, f_ffree; int32_t f_fsid[2]; uid_t f_owner; uint32_t f_type, f_flags, f_fssubtype;
+    char f_fstypename[16], f_mntonname[1024], f_mntfromname[1024]; uint32_t f_flags_ext, f_reserved[7];
+};
+struct statvfs { unsigned long f_bsize, f_frsize; uint32_t f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_favail; unsigned long f_fsid, f_flag, f_namemax; };
 struct dirent { uint64_t d_ino, d_seekoff; uint16_t d_reclen, d_namlen; uint8_t d_type; char d_name[1024]; };
 typedef struct DIR DIR;
 int open(const char *, int, ...), close(int), pipe(int *), dup2(int, int), unlink(const char *), mkdir(const char *, mode_t), rmdir(const char *);
@@ -76,6 +81,7 @@ ssize_t read(int, void *, size_t), write(int, const void *, size_t), pread(int, 
 off_t lseek(int, off_t, int);
 char *getcwd(char *, size_t), *realpath(const char *, char *) __asm("_realpath$DARWIN_EXTSN"), *dirname(char *), *basename(char *);
 int stat(const char *, struct stat *) __asm("_stat$INODE64"), fstat(int, struct stat *) __asm("_fstat$INODE64");
+int statfs(const char *, struct statfs *) __asm("_statfs$INODE64"), fstatfs(int, struct statfs *) __asm("_fstatfs$INODE64"), statvfs(const char *, struct statvfs *);
 DIR *opendir(const char *) __asm("_opendir$INODE64");
 struct dirent *readdir(DIR *) __asm("_readdir$INODE64");
 int readdir_r(DIR *, struct dirent *, struct dirent **) __asm("_readdir_r$INODE64"), closedir(DIR *), mkstemp(char *);

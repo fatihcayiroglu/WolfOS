@@ -608,7 +608,7 @@ extern "C" fn screens(_: Id, _: Sel) -> Id {
     list::make(&[one_for_all!("NSScreen")])
 }
 extern "C" fn screen(_: Id, _: Sel) -> wolfos_cocoa::shape::Rect {
-    wolfos_cocoa::shape::Rect::new(0., 0., desk::MOST.0.into(), desk::MOST.1.into())
+    wolfos_cocoa::shape::Rect::new(0., 0., desk::most().0.into(), desk::most().1.into())
 }
 extern "C" fn one(_: Id, _: Sel) -> f64 {
     1.

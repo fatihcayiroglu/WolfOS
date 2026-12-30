@@ -459,10 +459,10 @@ pub extern "win64" fn equal(a: *const Place, b: *const Place) -> u32 {
 
 pub extern "win64" fn system_metrics(which: i32) -> i32 {
     match which {
-        0 | 16 | 61 | 78 => gdi::SCREEN.0,
-        1 | 62 | 79 => gdi::SCREEN.1,
+        0 | 16 | 61 | 78 => gdi::screen().0,
+        1 | 62 | 79 => gdi::screen().1,
         // A maximized window's client area.
-        17 => gdi::SCREEN.1 - CAPTION,
+        17 => gdi::screen().1 - CAPTION,
         2 | 3 | 9 | 10 | 20 | 21 => scroll::WIDTH,
         4 | 30 | 31 => CAPTION,
         51..=53 => 19,
@@ -479,8 +479,8 @@ pub extern "win64" fn system_metrics(which: i32) -> i32 {
         28 | 34 => 80,
         29 | 35 => 48,
         57 | 58 => 160,
-        59 => gdi::SCREEN.0 + 8,
-        60 => gdi::SCREEN.1 + 8,
+        59 => gdi::screen().0 + 8,
+        60 => gdi::screen().1 + 8,
         36 | 37 | 68 | 69 | 83 | 84 => 4,
         38 | 39 => 75,
         // A mouse with three buttons and a wheel; one monitor in colour.
@@ -658,7 +658,7 @@ fn display_mode(mode: u32, to: *mut u8, texts: usize) -> u32 {
     let fields = to.wrapping_add(texts + 8);
     put(fields.cast(), 0x5c_0000u32);
     let at = 2 * texts + 40;
-    [32, gdi::SCREEN.0 as u32, gdi::SCREEN.1 as u32, 0, 60].iter().enumerate().for_each(|(n, v)| put(to.wrapping_add(at + 4 * n).cast(), *v));
+    [32, gdi::screen().0 as u32, gdi::screen().1 as u32, 0, 60].iter().enumerate().for_each(|(n, v)| put(to.wrapping_add(at + 4 * n).cast(), *v));
     1
 }
 pub extern "win64" fn display_mode_a(_device: Word, mode: u32, to: *mut u8) -> u32 {

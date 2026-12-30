@@ -213,6 +213,11 @@ impl Linux {
         out.number(MAGIC)?;
         out.text(&self.here.clone())?;
         out.text(&crate::files::program())?;
+        out.number(self.words.len() as u64)?;
+        for word in &self.words {
+            out.number(word.len() as u64)?;
+            out.give(word)?;
+        }
         let me = self.me();
         let (mask, stack) = (me.mask, me.stack);
         let known = [self.mask.into(), self.brk.0, self.brk.1, self.missing.is_some().into(), mask, stack.at, stack.size, state.rip, state.flags, state.rsp];
@@ -268,6 +273,12 @@ impl Linux {
         }
         let here = way.text("")?;
         crate::files::set_program(&way.text("")?);
+        let mut words = Vec::new();
+        for _ in 0..way.number(0)? {
+            let mut word = vec![0; way.number(0)? as usize];
+            way.bytes(&mut word)?;
+            words.push(word);
+        }
         let mut known = [0; 10 + 4 + 15];
         for number in &mut known {
             *number = way.number(0)?;
@@ -275,6 +286,7 @@ impl Linux {
         let [mask, brk, brk_end, missing, blocked, stack_at, stack_size, rip, flags, rsp, fs, clear, tell, borrows, ..] = known;
         let mut linux = Self::new(missing != 0);
         (linux.here, linux.mask, linux.brk, linux.borrows) = (here, mask as u32, (brk, brk_end), borrows != 0);
+        linux.words = words;
         let mut state = State { rip, flags, rsp, ..State::default() };
         state.r.copy_from_slice(&known[14..]);
         for action in &mut linux.actions {

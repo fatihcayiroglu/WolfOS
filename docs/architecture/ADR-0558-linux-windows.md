@@ -48,8 +48,9 @@ pictures over in memory both sides see, whose file is sent over the socket.
 ## Limits
 
 - QEMU only. No X11, no OpenGL or Vulkan surfaces.
-- Four windows for all programs, of 64x48 to 1024x768; programs are told of one screen of
-  1024x768 and not of its scale.
+- Four windows for all programs, of 64x48 to 1024x768, and since ADR-0563 as large as
+  1920x1080 if there is memory for it; programs are told of one screen of that size and
+  not of its scale.
 - A menu ends where its window does. Moving or resizing by a frame the program drew does
   nothing; WolfOS's own frame does both.
 - No drag and drop, touch, or text input with an input method.

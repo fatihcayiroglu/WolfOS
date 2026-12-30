@@ -220,7 +220,7 @@ extern "C" fn init(object: Id, _: Sel, r: Rect, style: usize, _: usize, _: bool)
     object
 }
 fn whole(size: Size) -> Size {
-    Size { width: libm::round(size.width).clamp(1., desk::MOST.0.into()), height: libm::round(size.height).clamp(1., desk::MOST.1.into()) }
+    Size { width: libm::round(size.width).clamp(1., desk::most().0.into()), height: libm::round(size.height).clamp(1., desk::most().1.into()) }
 }
 extern "C" fn dealloc(object: Id, name: Sel) {
     hide(object);
@@ -377,7 +377,7 @@ extern "C" fn cascade(object: Id, name: Sel, at: Point) -> Point {
 }
 extern "C" fn center(object: Id, name: Sel) {
     let size = frame(object, name).size;
-    set_place(object, name, Point { x: libm::floor((f64::from(desk::MOST.0) - size.width) / 2.), y: libm::floor((f64::from(desk::MOST.1) - size.height) / 1.5) });
+    set_place(object, name, Point { x: libm::floor((f64::from(desk::most().0) - size.width) / 2.), y: libm::floor((f64::from(desk::most().1) - size.height) / 1.5) });
 }
 extern "C" fn set_frame(object: Id, name: Sel, r: Rect, _: bool) {
     let r = inner(object, name, r);

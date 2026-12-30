@@ -15,7 +15,7 @@ use wolfos_linuxabi::{
     PAGE,
     errno::*,
     path,
-    record,
+    record::{self, Volume},
     signal::Why,
 };
 
@@ -128,6 +128,23 @@ impl Linux {
                 let span = if d == 0 { None } else { Some(self.span(d)?) };
                 self.watch_wait(a, b, c, span)
             }
+            137 => {
+                let full = self.path(HERE, a)?;
+                self.answer(b, &record::statfs(&files::volume(&full)?))
+            }
+            138 => {
+                let full = self.table.get(a)?.full.clone();
+                // What has no name is in memory.
+                let volume = if full.is_empty() { Volume { kind: Volume::MEMORY, writes: true, ..Volume::default() } } else { files::volume(&full)? };
+                self.answer(b, &record::statfs(&volume))
+            }
+            253 => self.notes(0),
+            294 => self.notes(a),
+            254 => {
+                let full = self.path(HERE, b)?;
+                self.note(a, Some(&full), c)
+            }
+            255 => self.note(a, None, b),
             283 => self.timer_file(a, b),
             286 => self.timer_set(a, b, Some(c), d),
             287 => self.timer_set(a, 0, None, b),

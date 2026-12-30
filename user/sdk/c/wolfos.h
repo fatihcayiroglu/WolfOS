@@ -36,7 +36,7 @@ enum {
     SYS_TRAPS = 38, SYS_TRAP_RETURN = 39, SYS_REMOVE = 77, SYS_RENAME = 78, SYS_MAKE_FOLDER = 79, SYS_FILE_INFO = 80, SYS_SYNC = 88, SYS_WIN_ACCESS = 81,
     SYS_RANDOM = 82, SYS_WIN_TITLE = 93, SYS_WIN_SIZE = 94, SYS_FONTS = 95, SYS_ASK = 96, SYS_FS_BASE = 97,
     SYS_TERM_READ = 98, SYS_TERM_MODE = 99, SYS_TERM_WRITE = 100, SYS_CLIP_SET = 101, SYS_CLIP_GET = 102,
-    SYS_MEM_LIMIT = 103,
+    SYS_MEM_LIMIT = 103, SYS_WIN_MOST = 104, SYS_VOLUME_ROOM = 105,
     SYS_CAMERA_STATUS = 89, SYS_CAMERA_OPEN = 90, SYS_CAMERA_READ = 91, SYS_CAMERA_CLOSE = 92,
     SYS_NET_DATAGRAM = 83, SYS_NET_LISTEN = 84, SYS_NET_ACCEPT = 85, SYS_NET_SEND_TO = 86, SYS_NET_RECEIVE_FROM = 87,
 };
@@ -189,6 +189,8 @@ i64 wolf_dated_file_info(const char *path, struct wolf_dated_info *out);
  * -EAGAIN if that takes over `ticks` (0 to 1000, 100 a second), -EIO if the
  * disk failed, -ENODEV if files are only in memory (ADR-0482). */
 static inline i64 wolf_sync(u64 ticks) { return wolf_call(SYS_SYNC, ticks, 0, 0); }
+/* KiB of the volume programs write on: all, or only what is free (ADR-0563). */
+static inline i64 wolf_volume_room(int only_free) { return wolf_call(SYS_VOLUME_ROOM, only_free != 0, 0, 0); }
 /* A folder's entries from the `first`-th on, a line each, a folder's
  * ending in '/', whole lines into a 256-byte buffer: the bytes written.
  * "/" is the volume's root (ADR-0354). */
@@ -223,6 +225,8 @@ static inline i64 wolf_win_notice(i64 win, const char *text, size_t len) { retur
  * an EV_RESIZE says how large it became (ADR-0517). */
 static inline i64 wolf_win_title(i64 win, const char *title, size_t len) { return wolf_call(SYS_WIN_TITLE, (u64)win, (u64)title, len); }
 static inline i64 wolf_win_size(i64 win, u32 w, u32 h) { return wolf_call(SYS_WIN_SIZE, (u64)win, ((u64)w << 16) | h, 0); }
+/* The largest a window can be now, width << 16 | height (ADR-0563). */
+static inline i64 wolf_win_most(void) { return wolf_call(SYS_WIN_MOST, 0, 0, 0); }
 /* The desktop's clipboard (ADR-0553). Copy a text after the person did something
  * in the window: 0. Paste, once they pressed Ctrl+V or Shift+Insert there: the
  * text, ended by a zero, in `room` bytes, cut at a whole letter; its length.

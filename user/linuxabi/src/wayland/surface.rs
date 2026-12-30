@@ -521,7 +521,7 @@ impl<D: Desk> Server<D> {
     /// Everything in the window of a surface is to be drawn again.
     pub(super) fn mark(&mut self, id: u32) {
         if let Some(top) = self.root(id) {
-            self.mark_place(top, Place::new(0, 0, super::SCREEN.0, super::SCREEN.1));
+            self.mark_place(top, Place::new(0, 0, self.screen.0, self.screen.1));
         }
     }
     fn mark_place(&mut self, top: u32, place: Place) {
