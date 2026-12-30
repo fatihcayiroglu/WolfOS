@@ -569,7 +569,7 @@ fn main() {
         name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT" && name != "CARGO_FEATURE_DESKTOP_AP_STALL"
             && name != "CARGO_FEATURE_WOLFAUDIO_DESKTOP_SMOKE" && name != "CARGO_FEATURE_E1000E_DESKTOP_SMOKE"
             && name != "CARGO_FEATURE_NVME_DESKTOP_SMOKE" && name != "CARGO_FEATURE_AHCI_DESKTOP_SMOKE"
-            && name != "CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE"
+            && name != "CARGO_FEATURE_PROTECTED_DESKTOP_SMOKE" && name != "CARGO_FEATURE_X2APIC_HANDOVER"
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");

@@ -1240,6 +1240,8 @@ mod kernel_threads;
 mod context_batch;
 mod percpu_context;
 mod lapic_layout;
+#[cfg(any(test, wolfos_desktop))]
+mod x2apic_layout;
 mod lapic_probe;
 mod lapic_mmio_layout;
 #[cfg(any(test, feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke",
@@ -1447,9 +1449,16 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 #[unsafe(link_section = ".requests")]
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
+#[cfg(not(feature = "x2apic-handover"))]
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP_REQUEST: MpRequest = MpRequest::new(0);
+/// Every processor in x2APIC mode, as newer firmware hands them over
+/// (ADR-0601): the bootloader stands in for such firmware.
+#[cfg(feature = "x2apic-handover")]
+#[used]
+#[unsafe(link_section = ".requests")]
+static MP_REQUEST: MpRequest = MpRequest::new(limine::mp::MP_FLAG_X2APIC);
 
 /// Its entry points are physical addresses in this base revision.
 #[cfg(wolfos_desktop)]
@@ -1587,6 +1596,18 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     }
     #[cfg(wolfos_desktop)]
     last_log::begin(hhdm.offset);
+    // From here on a stop says why on the screen too, which is all that a
+    // machine without a serial port shows (ADR-0602); the desktop gives its
+    // own screen later.
+    #[cfg(wolfos_desktop)]
+    if let Some(fb) = FRAMEBUFFER_REQUEST.response().and_then(|found| found.framebuffers().first())
+        && fb.bpp == 32
+        && fb.memory_model == limine::framebuffer::FRAMEBUFFER_RGB
+        && (fb.red_mask_size, fb.green_mask_size, fb.blue_mask_size) == (8, 8, 8)
+        && let (Ok(width), Ok(height), Ok(pitch)) = (u32::try_from(fb.width), u32::try_from(fb.height), usize::try_from(fb.pitch))
+    {
+        last_log::screen(Some(desktop_screens::Frame { pixels: fb.address().cast::<u32>(), stride: pitch / 4, width, height }));
+    }
     let stats = pmm::statistics();
     serial::write_fmt(format_args!(
         "WOLFOS_PMM_OK regions={} total_frames={} free_frames={} metadata_frames={} bitmap_bytes={}\n",
@@ -2204,7 +2225,12 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_AP_RING3_ERROR prepare_failed");
         halt_forever();
     }
-    if !lapic_mmio::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries) {
+    // Firmware may hand the desktop over in x2APIC mode (ADR-0601).
+    #[cfg(wolfos_desktop)]
+    let local_apic = lapic_mmio::verify_bsp_x2apic(mp.bsp_lapic_id);
+    #[cfg(not(wolfos_desktop))]
+    let local_apic = None;
+    if !local_apic.unwrap_or_else(|| lapic_mmio::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries)) {
         serial::write_line("WOLFOS_LAPIC_MMIO_TEST_FAILED");
         halt_forever();
     }

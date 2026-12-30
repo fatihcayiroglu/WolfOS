@@ -1292,15 +1292,25 @@ def main() -> int:
     options = sys.argv[2:]
     no_adapter = "--no-network-adapter" in options
     connected = "--connected-qmp" in options
+    # --x2apic: the x2apic-handover ISO, whose processors the bootloader puts
+    # in x2APIC mode, on a QEMU whose TCG emulates it (ADR-0601): the one in
+    # WOLFOS_QEMU_X2APIC, as QEMU 8.2's does not.
+    x2apic = "--x2apic" in options
     if (len(sys.argv) < 2 or len(set(options)) != len(options)
-            or any(option not in ("--no-network-adapter", "--connected-qmp") for option in options)
+            or any(option not in ("--no-network-adapter", "--connected-qmp", "--x2apic") for option in options)
             or not Path(sys.argv[1]).is_file()):
-        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO [--no-network-adapter] [--connected-qmp]")
+        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO [--no-network-adapter] [--connected-qmp] [--x2apic]")
         return 2
+    qemu = "qemu-system-x86_64"
+    if x2apic:
+        qemu = os.environ.get("WOLFOS_QEMU_X2APIC", "")
+        if not qemu or not Path(qemu).is_file():
+            print("FAIL: --x2apic needs WOLFOS_QEMU_X2APIC, a qemu-system-x86_64 whose TCG emulates x2APIC (9.0 or later)")
+            return 2
     with tempfile.TemporaryDirectory(prefix="wolfos-desktop-session-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
         shot = Path(tmp) / "screen.ppm"
-        cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std",
+        cmd = [qemu, "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std",
                "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
                "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
                "-action", "panic=shutdown"]
@@ -1314,6 +1324,9 @@ def main() -> int:
             cmd += ["-qmp", f"unix:{qmp_path},server=on,wait=off"]
         if no_adapter:
             cmd += ["-nic", "none"]
+        if x2apic:
+            # QEMU's firmware files live with the distribution's QEMU.
+            cmd += ["-cpu", "max", "-L", "/usr/share/seabios", "-L", "/usr/share/qemu"]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, bufsize=0,
@@ -1331,6 +1344,13 @@ def main() -> int:
             qmp = Qmp(host if host else qmp_path, deadline)
             wait_for(proc, output, b"WOLFOS_DESKTOP_READY ", deadline)
             wait_for(proc, output, b"focus=terminal\r\n", deadline)
+            if x2apic:
+                text = bytes(output).decode(errors="replace")
+                if ("WOLFOS_LAPIC_X2APIC_OK id=0 " not in text
+                        or "WOLFOS_LAPIC_ID_OK cpus=2 verified=2 base=0xfee00000 x2apic=2 " not in text
+                        or "WOLFOS_SMP_DESKTOP_PREPARED ok=1 cpus=2 aps=1" not in text):
+                    raise RuntimeError("the processors were not in x2APIC mode, or the desktop did not use the AP")
+                print("PASS: both processors in x2APIC mode, through MSRs; the desktop uses the AP")
             r = ready(bytes(output).decode(errors="replace"))
             qmp.keys("m", "e", "m", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=mem\r\n", deadline)
