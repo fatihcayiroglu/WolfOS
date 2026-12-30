@@ -494,12 +494,13 @@ impl Entry {
 /// encoded entries, each decoded when it is read (ADR-0219). An entry
 /// takes `ENTRY_BYTES` here, where a decoded `Entry` takes about twice
 /// that, so a mounted volume is half the size it would be as an array of
-/// `Entry`.
+/// `Entry`. Beside them stands how many slots there are up to the last
+/// occupied one: what is looked for is not looked for behind that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Table<const FILES: usize>([[u8; ENTRY_BYTES]; FILES]);
+struct Table<const FILES: usize>([[u8; ENTRY_BYTES]; FILES], usize);
 
 impl<const FILES: usize> Table<FILES> {
-    const EMPTY: Self = Self([[0; ENTRY_BYTES]; FILES]);
+    const EMPTY: Self = Self([[0; ENTRY_BYTES]; FILES], 0);
 
     /// Every slot holds bytes that `Entry::decode` accepted at mount or
     /// that `Entry::encode` wrote from an entry a change made, and those
@@ -510,8 +511,29 @@ impl<const FILES: usize> Table<FILES> {
         Entry::parse(&self.0[index])
     }
 
+    /// The slots up to the last occupied one.
+    fn raw(&self) -> &[[u8; ENTRY_BYTES]] {
+        self.0.get(..self.1).unwrap_or(&self.0)
+    }
+
+    /// Set the bytes of a slot.
+    #[cfg(any(test, wolffs_writer))]
+    fn put(&mut self, index: usize, raw: &[u8; ENTRY_BYTES]) {
+        self.0[index] = *raw;
+        if occupied(raw) {
+            self.1 = self.1.max(index + 1);
+        } else if index + 1 == self.1 {
+            self.measure();
+        }
+    }
+
+    /// Find the last occupied slot, of those up to where it was at most.
+    fn measure(&mut self) {
+        self.1 = self.raw().iter().rposition(occupied).map_or(0, |last| last + 1);
+    }
+
     fn iter(&self) -> impl DoubleEndedIterator<Item = Entry> + ExactSizeIterator + Clone + '_ {
-        self.0.iter().map(|raw| Entry::parse(raw))
+        self.raw().iter().map(|raw| Entry::parse(raw))
     }
 
     /// Every slot decoded, for tests that edit entries by field.
@@ -551,7 +573,9 @@ impl<const FILES: usize> Slots for Table<FILES> {
         Table::get(self, index)
     }
     fn set(&mut self, index: usize, entry: &Entry) {
-        entry.encode(&mut self.0[index]);
+        let mut raw = [0; ENTRY_BYTES];
+        entry.encode(&mut raw);
+        self.put(index, &raw);
     }
     fn slots(&self) -> usize {
         FILES
@@ -674,7 +698,7 @@ fn directory_blocks<const FILES: usize>(entries: &Table<FILES>, block_size: usiz
 
 /// Slots up to the last used one; at least one.
 fn reach<const FILES: usize>(entries: &Table<FILES>) -> usize {
-    entries.0.iter().rposition(occupied).map_or(1, |last| last + 1)
+    entries.1.max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -942,7 +966,7 @@ fn occupied(raw: &[u8; ENTRY_BYTES]) -> bool {
 fn runs_of<const FILES: usize>(entries: &Table<FILES>, index: usize, block_size: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
     let file = entries.get(index);
     // One that is in one piece has none, and need not be looked for.
-    let records = if file.count == blocks_for(file.size, block_size) { &[][..] } else { &entries.0[..] };
+    let records = if file.count == blocks_for(file.size, block_size) { &[][..] } else { entries.raw() };
     core::iter::once((file.first, file.count))
         .filter(|run| run.1 != 0)
         .chain(
@@ -997,7 +1021,7 @@ fn lookup<const FILES: usize>(entries: &Table<FILES>, root: Root, parent: u16, n
     let parent = parent.to_le_bytes();
     // Told from the bytes: decoding each entry to compare its name would
     // take most of the time a change does.
-    entries.0.iter().position(|raw| {
+    entries.raw().iter().position(|raw| {
         Entry::kind_of(raw) != 2
             && raw[60..62] == parent
             && if Entry::tag_of(raw) != 0 {
@@ -1010,7 +1034,7 @@ fn lookup<const FILES: usize>(entries: &Table<FILES>, root: Root, parent: u16, n
 
 /// The index of directory `id`.
 fn directory_index<const FILES: usize>(entries: &Table<FILES>, id: u16) -> Option<usize> {
-    entries.0.iter().position(|raw| Entry::kind_of(raw) == 1 && u64_at(raw, 40) == u64::from(id))
+    entries.raw().iter().position(|raw| Entry::kind_of(raw) == 1 && u64_at(raw, 40) == u64::from(id))
 }
 
 /// The lowest id no directory has. At most `FILES - 1` are taken, so one is
@@ -1019,7 +1043,7 @@ fn directory_index<const FILES: usize>(entries: &Table<FILES>, id: u16) -> Optio
 #[inline(never)]
 fn free_id<const FILES: usize>(entries: &Table<FILES>) -> Option<u16> {
     let mut taken = [0u64; pages::MOST_FILES / 64 + 1];
-    for raw in entries.0.iter().filter(|raw| Entry::kind_of(*raw) == 1) {
+    for raw in entries.raw().iter().filter(|raw| Entry::kind_of(*raw) == 1) {
         let id = u64_at(raw, 40) as usize;
         if let Some(word) = taken.get_mut(id / 64) {
             *word |= 1 << (id % 64);
@@ -1300,6 +1324,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
     /// Read a directory in one piece; the used entries are returned.
     fn read_whole(&mut self, dev: &mut impl Disk, scratch: &mut [u8], sum: u32) -> Result<u32, Error> {
         let (mut files, mut crc) = (0, !0);
+        self.entries.1 = FILES;
         for (block, chunk) in self.entries.0.chunks_mut(per_block(self.block_size)).take(self.directory_blocks as usize).enumerate() {
             dev.read(self.directory + block as u64, scratch)?;
             crc = crc32_update(crc, scratch);
@@ -1309,6 +1334,7 @@ impl<const FILES: usize> VolumeOf<FILES> {
                 files += u32::from(Entry::decode(raw)?.occupied());
             }
         }
+        self.entries.measure();
         // The checksum covers every block before any entry is trusted, and
         // a directory longer than its last used entry is not one a commit
         // writes.
@@ -4887,7 +4913,7 @@ mod tests {
 
     #[test]
     fn the_directory_in_memory_is_its_bytes_on_disk() {
-        assert_eq!(core::mem::size_of::<Table<MAX_FILES>>(), MAX_FILES * ENTRY_BYTES);
+        assert_eq!(core::mem::size_of::<Table<MAX_FILES>>(), MAX_FILES * ENTRY_BYTES + size_of::<usize>());
         assert!(core::mem::size_of::<Volume>() <= MAX_FILES * (ENTRY_BYTES + 6) + MAX_PAGES * 16 + 128 + core::mem::size_of::<Seal>() + core::mem::size_of::<[parts::Hold; parts::HOLDS]>());
     }
 
