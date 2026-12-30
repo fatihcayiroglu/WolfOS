@@ -2710,7 +2710,7 @@ impl<'a> Files<'a> {
             Note::Reading => (b" Reading ", self.waits.map(|waits| waits.1), b" from the disk..."),
             Note::Created => (b" Created.", None, kept),
             Note::Renamed => (b" Renamed.", None, kept),
-            Note::Refused(Error::BadName) => (b" Not done: names are 1 to 32 characters, no '/'.", None, b""),
+            Note::Refused(Error::BadName) => (b" Not done: the name is empty, too long or has '/' in it.", None, b""),
             Note::Refused(Error::IsADirectory) => (b" Not done: a folder of the archive can't be copied.", None, b""),
             Note::Refused(Error::BufferTooSmall) => (b" Not done: file exceeds the operation buffer.", None, b""),
             Note::Refused(Error::ReadOnly) => (b" Not done: the mount is read-only.", None, b""),
@@ -3479,7 +3479,7 @@ mod tests {
         // Slashes are not typed; an empty name is refused; Escape cancels.
         files.key(KEY_N, true, b"n");
         assert_eq!(answer(&mut files, "///"), Event::Failed(Error::BadName));
-        assert!(note_row(&files).contains("no '/'"));
+        assert!(note_row(&files).contains("the name is empty"));
         files.key(KEY_N, true, b"n");
         files.key(0x04, true, b"x");
         assert_eq!(files.key(ESCAPE, true, b"\x1b"), Event::Changed);
@@ -3507,9 +3507,9 @@ mod tests {
         assert!(names(&files).contains(&"atxt/".to_string()));
         // More than a name holds is not taken, and never cut in a letter.
         files.key(KEY_N, true, b"");
-        files.key(0x04, true, "日".repeat(20).as_bytes());
+        files.key(0x04, true, "日".repeat(100).as_bytes());
         assert_eq!(files.key(ENTER, true, b"\r"), Event::Committed);
-        assert!(names(&files).contains(&format!("{}/", "日".repeat(10))));
+        assert!(names(&files).contains(&format!("{}/", "日".repeat(85))));
     }
 
     #[test]

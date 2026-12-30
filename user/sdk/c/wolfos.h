@@ -193,9 +193,13 @@ static inline i64 wolf_sync(u64 ticks) { return wolf_call(SYS_SYNC, ticks, 0, 0)
 static inline i64 wolf_volume_room(int only_free) { return wolf_call(SYS_VOLUME_ROOM, only_free != 0, 0, 0); }
 /* A folder's entries from the `first`-th on, a line each, a folder's
  * ending in '/', whole lines into a 256-byte buffer: the bytes written.
- * "/" is the volume's root (ADR-0354). */
+ * "/" is the volume's root (ADR-0354). A name with no room there is -EFBIG:
+ * `wolf_list_wide` takes 1024 bytes, enough for any (ADR-0564). */
 static inline i64 wolf_list(const char *path, size_t len, u64 first, char *buf256) {
     return wolf_call(SYS_LIST, (u64)path, len | (first << 16), (u64)buf256);
+}
+static inline i64 wolf_list_wide(const char *path, size_t len, u64 first, char *buf1024) {
+    return wolf_call(SYS_LIST, (u64)path, len | (first << 16) | 1ull << 32, (u64)buf1024);
 }
 
 /* Memory (ADR-0350). */

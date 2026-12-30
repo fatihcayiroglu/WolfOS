@@ -1136,6 +1136,62 @@ pub fn dmar_units<'a>(table: &Sdt<'a>) -> Result<DmarUnitIter<'a>, TableError> {
     })
 }
 
+/// Memory the firmware keeps for devices' own DMA (a DMAR RMRR: VT-d
+/// specification 8.4), and which devices use it (ADR-0603).
+#[derive(Clone, Copy)]
+pub struct DmarReserved<'a> {
+    pub segment: u16,
+    pub base: u64,
+    /// The last byte.
+    pub end: u64,
+    scope_bytes: &'a [u8],
+}
+
+impl DmarReserved<'_> {
+    pub fn scopes(&self) -> DmarScopeIter<'_> {
+        DmarScopeIter { bytes: self.scope_bytes, cursor: 0 }
+    }
+}
+
+pub struct DmarReservedIter<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> Iterator for DmarReservedIter<'a> {
+    type Item = DmarReserved<'a>;
+
+    /// The table was read whole by `parse_dmar` first: every structure's
+    /// bounds and scopes are known to hold.
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cursor + 4 <= self.bytes.len() {
+            let structure = &self.bytes[self.cursor..];
+            let kind = u16::from_le_bytes([structure[0], structure[1]]);
+            let length = usize::from(u16::from_le_bytes([structure[2], structure[3]]));
+            if length < 4 || length > structure.len() {
+                return None;
+            }
+            self.cursor += length;
+            if kind != 1 || length < 24 {
+                continue;
+            }
+            return Some(DmarReserved {
+                segment: u16::from_le_bytes([structure[6], structure[7]]),
+                base: u64::from_le_bytes(structure[8..16].try_into().unwrap()),
+                end: u64::from_le_bytes(structure[16..24].try_into().unwrap()),
+                scope_bytes: &structure[24..length],
+            });
+        }
+        None
+    }
+}
+
+/// The reserved memory regions of one DMAR, after the whole table is read.
+pub fn dmar_reserved<'a>(table: &Sdt<'a>) -> Result<DmarReservedIter<'a>, TableError> {
+    parse_dmar(table)?;
+    Ok(DmarReservedIter { bytes: &table.bytes[IOMMU_TABLE_FIXED_LEN..], cursor: 0 })
+}
+
 /// I/O APIC device scopes kept from one DMAR.
 #[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const MAX_DMAR_IOAPIC_SCOPES: usize = 16;
@@ -3363,6 +3419,46 @@ mod tests {
             }
         );
         assert!(units.next().is_none());
+    }
+
+    #[test]
+    fn dmar_reserved_regions_say_where_and_for_which_devices() {
+        // A unit, then two RMRRs: one for a USB controller at 00:14.0, one
+        // for the graphics device at 00:02.0 and another endpoint.
+        let mut bytes = vec![0_u8; 48 + 16 + 32 + 40];
+        bytes[0..4].copy_from_slice(b"DMAR");
+        bytes[4..8].copy_from_slice(&136_u32.to_le_bytes());
+        bytes[36] = 38;
+        bytes[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bytes[50..52].copy_from_slice(&16u16.to_le_bytes());
+        bytes[52] = 1;
+        bytes[56..64].copy_from_slice(&0xfed9_1000u64.to_le_bytes());
+        let first = 64;
+        bytes[first..first + 2].copy_from_slice(&1u16.to_le_bytes());
+        bytes[first + 2..first + 4].copy_from_slice(&32u16.to_le_bytes());
+        bytes[first + 8..first + 16].copy_from_slice(&0x3c00_0000u64.to_le_bytes());
+        bytes[first + 16..first + 24].copy_from_slice(&0x3c01_ffffu64.to_le_bytes());
+        bytes[first + 24..first + 32].copy_from_slice(&[1, 8, 0, 0, 0, 0, 0x14, 0]);
+        let second = 96;
+        bytes[second..second + 2].copy_from_slice(&1u16.to_le_bytes());
+        bytes[second + 2..second + 4].copy_from_slice(&40u16.to_le_bytes());
+        bytes[second + 6..second + 8].copy_from_slice(&0u16.to_le_bytes());
+        bytes[second + 8..second + 16].copy_from_slice(&0x7b80_0000u64.to_le_bytes());
+        bytes[second + 16..second + 24].copy_from_slice(&0x7fff_ffffu64.to_le_bytes());
+        bytes[second + 24..second + 32].copy_from_slice(&[1, 8, 0, 0, 0, 0, 2, 0]);
+        bytes[second + 32..second + 40].copy_from_slice(&[1, 8, 0, 0, 0, 0, 0x1f, 3]);
+        checksum(&mut bytes);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(parse_dmar(&table).unwrap().reserved_regions, 2);
+        let regions: Vec<_> = dmar_reserved(&table).unwrap().collect();
+        assert_eq!(regions.len(), 2);
+        assert_eq!((regions[0].segment, regions[0].base, regions[0].end), (0, 0x3c00_0000, 0x3c01_ffff));
+        let usb: Vec<_> = regions[0].scopes().map(|scope| scope.unwrap().path[0]).collect();
+        assert_eq!(usb, [DmarPathEntry { device: 0x14, function: 0 }]);
+        let graphics: Vec<_> = regions[1].scopes().map(|scope| scope.unwrap().path[0]).collect();
+        assert_eq!(graphics, [DmarPathEntry { device: 2, function: 0 }, DmarPathEntry { device: 0x1f, function: 3 }]);
+        // The unit is not a region.
+        assert_eq!(dmar_units(&table).unwrap().count(), 1);
     }
 
     fn dmar_bytes(units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])]) -> Vec<u8> {

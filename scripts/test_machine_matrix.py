@@ -53,6 +53,17 @@ class Matrix(unittest.TestCase):
             # Only a machine with a unit may expect controllers to be driven.
             self.assertTrue(machine.iommu == "usable" or not machine.attached)
 
+    def test_laptop_dmar_structures_fill_the_body(self):
+        body = machine_matrix.laptop_dmar()
+        at, kinds = 12, []
+        while at < len(body):
+            kind, length = struct.unpack_from("<HH", body, at)
+            kinds.append(kind)
+            self.assertGreaterEqual(length, 16)
+            at += length
+        self.assertEqual(at, len(body))
+        self.assertEqual(kinds, [0, 0, 1, 1])
+
     def test_table_says_what_it_is_not(self):
         row = {"stands_for": "VMware", "firmware": "bios", "display": "1024x768", "keyboard": "ps2",
                "pointer": "ps2", "iommu": "none_in_virtual_machine", "iommu_detail": "qemu-tcg",

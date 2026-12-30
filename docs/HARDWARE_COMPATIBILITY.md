@@ -27,6 +27,7 @@ No physical computer, VMware or VirtualBox has run WolfOS yet. Every such cell b
 | VirtualBox's devices, EFI firmware | uefi | 1280x800 | ps2 | ps2 | none_in_virtual_machine (qemu-tcg) | none | yes | yes |
 | A newer PC: UEFI, no 8042, USB keyboard and mouse, no IOMMU | uefi | 1280x800 | none | none | none_in_virtual_machine (qemu-tcg) | none | no keyboard | not tried |
 | A newer PC with VT-d: UEFI, no 8042, USB keyboard and mouse | uefi | 1280x800 | usb | usb | usable (one_unit) | ahci, xhci | yes | yes |
+| An Intel laptop's DMAR: two VT-d units, memory reserved for USB and graphics | uefi | 1280x800 | ps2 | ps2 | not_supported (several_vtd_units) | none | yes | yes |
 
 The hypervisor column says `qemu-tcg` because QEMU's CPUID names itself, as the real
 products do; in VMware the same boot would say `vmware` and advise "Virtualize IOMMU".
@@ -65,7 +66,7 @@ not signed by a key the firmware knows, and no key is added to make it so.
 | PS/2 keyboard and mouse, also firmware USB legacy emulation | in QEMU; the emulation case is untested | QEMU |
 | USB keyboard and mouse (xHCI) | only behind one usable DMA remapping unit | QEMU with VT-d |
 | NVMe and AHCI disks | only behind one usable DMA remapping unit | QEMU with VT-d and AMD-Vi |
-| Several VT-d or AMD-Vi units, RMRR or IVMD regions, bridges on bus 0 | devices stay off and the reason is shown | host |
+| Several VT-d or AMD-Vi units, RMRR or IVMD regions, bridges on bus 0 | devices stay off and the reason is shown; each RMRR and its devices are logged (ADR-0603) | host, QEMU |
 | Serial log | COM1 at 0x3f8 | QEMU |
 | A stop before the desktop (tables refused, too little memory) | the stop screen says why, with the last log lines, from just after memory setup (ADR-0602) | QEMU |
 | ACPI tables WolfOS cannot read | stop the boot; whether real firmware's pass is not known | host, QEMU |

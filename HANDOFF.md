@@ -1,5 +1,15 @@
 # Devir notu (yalnızca yedek dalda)
 
+## Güncelleme (28) — 2026-12-30, 21.15 UTC: #711 birleşti, uzun adlar (ADR-0564)
+
+- **#711 main'de** (`3d833124`); main P0 sürüyor, yeni birleştirmeden önce yeşil olmalı. #712 (donanım oturumu) ondan önce birleşti.
+- Dal `names` = `claude/sweet-darwin-ihya4k` (0562/0563, main'in üstünde) + ADR-0564: WolfFS'te 255 baytlık ad, 32 kademe; mühürlü adlar,
+  LIST için geniş tampon (bayrak), kurtarma, WolfFiles, SDK'lar, üç uyumluluk sınaması. Host sınamaları geçti; ISO 0 uyarı, yığın 29 928; QEMU sınamaları sürüyor.
+- **Açık hata:** `l3afpad`'in kayıt penceresi ender olarak donuyor (yük altında 10-20 açılışta bir; liste boş kalır, yazılan görünmez).
+  İş parçacığı dökümü yapan geçici sürümle aranıyor. Çözülmeden `desktop-gtk-smoke` P0'a girmemeli.
+- Sonra: 0562-0564 için tek PR.
+- Boş: ADR 0565, sistem çağrısı 106.
+
 ## Güncelleme (27) — 2026-12-30, 20.40 UTC: main'in kırmızısı, GTK sınaması bitti
 
 - main `08d81e4` (#710, donanım oturumu): `desktop-programs` **kırmızı**. Neden #710 değil: `tests/linux/window.c` iki `configure` üst üste gelince

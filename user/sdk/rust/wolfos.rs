@@ -726,10 +726,12 @@ pub fn volume_room() -> Result<(u64, u64), u64> {
 
 /// Each entry of a folder: its name and whether it is a folder.
 pub fn each_entry(path: &str, mut each: impl FnMut(&str, bool)) -> Result<usize, u64> {
-    let mut buf = [0u8; 256];
+    /// The buffer has room for any name (ADR-0564).
+    const WIDE: u64 = 1 << 32;
+    let mut buf = [0u8; 1024];
     let mut count = 0usize;
     loop {
-        let n = check(call(sys::LIST, path.as_ptr() as u64, path.len() as u64 | ((count as u64) << 16), buf.as_mut_ptr() as u64))? as usize;
+        let n = check(call(sys::LIST, path.as_ptr() as u64, path.len() as u64 | ((count as u64) << 16) | WIDE, buf.as_mut_ptr() as u64))? as usize;
         if n == 0 {
             return Ok(count);
         }

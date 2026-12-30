@@ -10,6 +10,8 @@ use crate::vault::{self, KEY, wipe};
 
 /// The unit a name is turned in, as WolfFS keeps it.
 pub const NAME: usize = 32;
+/// The bytes ciphers turn at once.
+pub const PIECE: usize = 16;
 
 /// Turns blocks and names, there and back, with one person's keys.
 pub trait Cipher {
@@ -17,6 +19,10 @@ pub trait Cipher {
     fn block(&self, lba: u64, bytes: &mut [u8], seal: bool);
     /// A name in the folder with the number `parent`, in place.
     fn name(&self, parent: u16, name: &mut [u8; NAME], seal: bool);
+    /// Mix into a piece what comes of all of `text` in the folder `parent`, for
+    /// the use with the number `place`: each has another, and nobody without the
+    /// keys can tell it (ADR-0564).
+    fn mix_text(&self, parent: u16, place: u8, text: &[u8], into: &mut [u8; PIECE]);
 }
 
 /// Where the work of turning what is there already has come to.

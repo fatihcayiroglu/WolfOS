@@ -147,6 +147,13 @@ static void files(void)
     char path[] = "/a/b/", plain[] = "x";
     MUST(same(dirname(path), "/a") && same(dirname(plain), "."));
     MUST(chdir("..") == 0 && rmdir("check.dir") == -1 && errno == ENOTEMPTY && unlink("check.dir/one") == 0 && rmdir("check.dir") == 0);
+    char longest[257] = "";
+    memset(longest, 'n', 255);
+    MUST(close(open(longest, O_CREAT | O_WRONLY, 0644)) == 0 && stat(longest, &about) == 0 && pathconf(".", 4) == 255 && (here = opendir(".")) != NULL);
+    for (seen = 0; (entry = readdir(here)) != NULL;) seen += same(entry->d_name, longest) && entry->d_namlen == 255;
+    MUST(seen == 1 && closedir(here) == 0 && unlink(longest) == 0);
+    longest[255] = 'n';
+    MUST(open(longest, O_CREAT | O_WRONLY, 0644) == -1 && errno == ENAMETOOLONG);
     char name[] = "check.XXXXXX";
     MUST((one = mkstemp(name)) >= 0 && !same(name, "check.XXXXXX") && close(one) == 0 && unlink(name) == 0);
 }
