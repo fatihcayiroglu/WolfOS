@@ -240,6 +240,19 @@ static void threads(void)
         fine &= pthread_join(all[n], &answer) == 0 && answer == (void *)1;
     }
     ASK(fine && shared == 8000 && turn == 4 && mine == 11);
+    ASK(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_OTHER) == 0);
+    ASK(sched_get_priority_min(SCHED_FIFO) == 1 && sched_get_priority_max(SCHED_RR) == 99);
+    errno = 0;
+    ASK(sched_get_priority_min(77) == -1 && errno == EINVAL);
+    struct sched_param common = { 0 }, first = { 10 };
+    ASK(sched_getscheduler(0) == SCHED_OTHER && sched_getparam(0, &first) == 0 && first.sched_priority == 0);
+    ASK(sched_setscheduler(0, SCHED_OTHER, &common) == 0 && sched_setparam(0, &common) == 0);
+    pthread_attr_t kind;
+    pthread_attr_init(&kind);
+    pthread_attr_setschedpolicy(&kind, SCHED_OTHER);
+    pthread_attr_setschedparam(&kind, &common);
+    pthread_attr_setinheritsched(&kind, PTHREAD_EXPLICIT_SCHED);
+    ASK(pthread_create(&all[0], &kind, sleeper, &fine) == 0 && pthread_join(all[0], NULL) == 0);
     /* One that never waits does not keep the others from running. */
     pthread_t one;
     pthread_create(&one, NULL, spin, NULL);

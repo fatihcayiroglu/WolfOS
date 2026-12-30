@@ -186,6 +186,8 @@ struct Slot {
     head: usize,
     len: usize,
     dropped: u64,
+    /// How many events came.
+    news: u64,
 }
 
 /// Every program window's record.
@@ -220,6 +222,7 @@ impl AppWindows {
             head: 0,
             len: 0,
             dropped: 0,
+            news: 0,
         };
         record.title[..title.len()].copy_from_slice(title);
         self.slots[slot] = Some(record);
@@ -284,9 +287,15 @@ impl AppWindows {
         Ok(true)
     }
 
+    /// It changes when an event came for a window of `pid`'s (`rest.rs` of the model).
+    pub fn news(&self, pid: u64) -> u64 {
+        self.slots.iter().flatten().filter(|s| s.pid == pid).map(|s| s.news.wrapping_add(s.generation << 40)).fold(0, u64::wrapping_add)
+    }
+
     /// Queue `event` for the window; false if it was dropped.
     pub fn push(&mut self, slot: usize, event: Event) -> bool {
         let Some(Some(record)) = self.slots.get_mut(slot) else { return false };
+        record.news += 1;
         if record.len == QUEUE {
             record.dropped += 1;
             return false;
@@ -309,6 +318,7 @@ impl AppWindows {
                     event.set_steps(event.steps() + record.queue[last].steps());
                 }
                 record.queue[last] = event;
+                record.news += 1;
                 return true;
             }
         }
@@ -395,6 +405,25 @@ mod tests {
         assert_eq!(windows.owned(2).collect::<Vec<_>>(), [b]);
         assert_eq!(windows.owned(3).collect::<Vec<_>>(), rest);
         assert_eq!(windows.set_size(a, 10_000, 1), Some((MAX_W, MIN_H)));
+    }
+
+    #[test]
+    fn an_event_is_news_for_its_owner_only() {
+        let mut windows = AppWindows::new();
+        let (slot, _) = windows.create(1, 100, 100, b"a").unwrap();
+        windows.create(2, 100, 100, b"b").unwrap();
+        let before = [windows.news(1), windows.news(2)];
+        windows.push(slot, Event::key(0x04, true, 0, b"a"));
+        let told = windows.news(1);
+        assert!(told != before[0] && windows.news(2) == before[1]);
+        windows.pop(slot);
+        assert_eq!(windows.news(1), told);
+        // Even one the queue has no room for.
+        for _ in 0..2 * QUEUE {
+            let known = windows.news(1);
+            windows.push(slot, Event::key(0x04, true, 0, b"a"));
+            assert_ne!(windows.news(1), known);
+        }
     }
 
     #[test]

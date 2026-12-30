@@ -246,6 +246,11 @@ impl<D: Desk> Server<D> {
         }
     }
 
+    /// Something is to be shown, told or carried on with at a later `turn`.
+    pub fn is_busy(&self) -> bool {
+        !self.over && (!self.frames.is_empty() || self.pulls.is_some() || !self.pushes.is_empty() || self.is_changed())
+    }
+
     /// Do what is due at `now`, in milliseconds.
     pub fn turn(&mut self, now: u32) {
         self.now = now;

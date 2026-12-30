@@ -65,8 +65,9 @@ impl Watched {
 pub struct Watch(RefCell<Vec<Watched>>);
 
 impl Watch {
-    pub fn is_outside(&self) -> bool {
-        self.0.borrow().iter().filter_map(|w| w.open.upgrade()).any(|open| open.is_outside())
+    /// When it is looked at again (`Wait`).
+    pub fn looks(&self) -> u64 {
+        self.0.borrow().iter().filter_map(|w| w.open.upgrade()).map(|open| open.looks()).min().unwrap_or(FOREVER)
     }
     pub fn is_ready(&self) -> bool {
         self.0.borrow().iter().any(|w| w.news().is_some())
@@ -123,6 +124,16 @@ impl Timer {
         let (now, next, every) = (time::running(), self.next.get(), self.every.get());
         if next == 0 || now < next { 0 } else { 1 + (now - next).checked_div(every).unwrap_or(0) }
     }
+    /// The tick it rings next.
+    pub fn rings(&self) -> u64 {
+        let (now, next, every) = (time::running(), self.next.get(), self.every.get());
+        match self.rung() {
+            _ if next == 0 => FOREVER,
+            0 => time::after(next - now),
+            _ if every == 0 => FOREVER,
+            count => time::after((next + count * every).saturating_sub(now)),
+        }
+    }
     pub fn take(&self) -> u64 {
         let count = self.rung();
         if count != 0 {
@@ -144,8 +155,12 @@ pub struct Noted {
 }
 
 impl Noted {
-    pub fn is_watching(&self) -> bool {
+    fn is_watching(&self) -> bool {
         self.notes.borrow().is_watching()
+    }
+    /// When it is looked at again (`Wait`).
+    pub fn looks(&self) -> u64 {
+        if self.is_watching() { self.next.get() } else { FOREVER }
     }
     fn look(&self) {
         let now = wolfos::ticks();
@@ -288,8 +303,8 @@ impl Linux {
         }
         drop(list);
         if found.is_empty() {
-            let outside = watch.is_outside();
-            return self.waits_for_files(span, outside);
+            let looks = watch.looks();
+            return self.waits_for_files(span, looks);
         }
         for (n, (is, data)) in (0u64..).zip(&found) {
             self.put(at + n * 12, *is)?;

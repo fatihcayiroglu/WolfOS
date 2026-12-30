@@ -537,8 +537,12 @@ jobs:
         run: make desktop-linux-smoke
       - name: GTK programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved
         run: make desktop-gtk-smoke
+      - name: Qt programs on the desktop, on one processor and on two, as Ubuntu published them; a text is typed and saved, a sum is found
+        run: make desktop-qt-smoke
       - name: Programs for macOS on the desktop, on one processor and on two; ripgrep, fd and jq as they were published
         run: make desktop-mac-smoke
+      - name: What programs for Linux, Windows and macOS use of the processor and of memory to open, and while nobody uses them (QEMU)
+        run: make desktop-cost-smoke
       - name: Programs, windows and files again and again on the desktop give back all memory and disk space, and the last round is as quick (QEMU)
         run: make desktop-soak-smoke
       - name: The desktop hibernates on its disk and another QEMU goes on with it, with devices and 1, 2, 4, 8 and 16 CPUs; damaged, foreign and outdated states are refused (QEMU)

@@ -469,6 +469,10 @@ pub fn set_surface(window: Word, width: i32, height: i32) -> bool {
 pub fn drop_surface(window: Word) {
     GDI.get().surfaces.remove(&window);
 }
+/// Something was drawn there that is not shown.
+pub fn is_changed(window: Word) -> bool {
+    with_surface(window, |surface| !surface.changed.is_empty()).unwrap_or(false)
+}
 pub fn with_surface<R>(window: Word, f: impl FnOnce(&mut Surface) -> R) -> Option<R> {
     GDI.get().surfaces.get_mut(&window).map(f)
 }

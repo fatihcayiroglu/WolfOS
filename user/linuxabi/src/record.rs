@@ -128,7 +128,7 @@ mod tests {
     fn a_volume_is_told_as_linux_does() {
         let ours = statfs(&Volume { kind: Volume::WOLFFS, all: 4000, free: 1000, writes: false });
         let word = |at: usize| u64::from_le_bytes(ours[at..at + 8].try_into().unwrap());
-        assert_eq!([0, 8, 16, 24, 32, 64, 72, 80].map(word), [0x574f_4c46, 4096, 1000, 250, 250, 32, 4096, 0x21]);
+        assert_eq!([0, 8, 16, 24, 32, 64, 72, 80].map(word), [0x574f_4c46, 4096, 1000, 250, 250, 255, 4096, 0x21]);
     }
 
     /// On Linux itself: the same file, told by it and by this.

@@ -2504,6 +2504,14 @@ pub mod desk {
             self.console.call(may, number, args, ticks, &OnTerminal { window: &mut self.term, desktop: &mut self.desktop }, memory)
         }
 
+        /// It changes when there is something new for `pid` in its windows or in
+        /// WolfTerminal, if it `may` have its keys (ADR-0567).
+        pub fn news(&mut self, pid: u64, may: bool) -> [u64; 2] {
+            self.console.belongs_to(self.shell.foreground());
+            let keys = if may { self.console.news(&OnTerminal { window: &mut self.term, desktop: &mut self.desktop }) } else { 0 };
+            [self.windows.news(pid), keys]
+        }
+
         /// Keys for the program WolfTerminal waits for. Whether it is to end.
         fn console_typed(&mut self, bytes: &[u8]) -> bool {
             self.console.belongs_to(self.shell.foreground());

@@ -8,7 +8,7 @@ use crate::{
     linux::{Answer, Linux, Stop},
     open::flag,
     process::{End, clone},
-    thread::Wait,
+    thread::{FOREVER, Wait},
     time::{self, SECOND, TICK},
 };
 use wolfos_linuxabi::{
@@ -84,7 +84,7 @@ impl Linux {
             33 => self.copy_to(a, b, false),
             34 => {
                 let until = self.until(None);
-                Err(Stop::Wait(Wait { until, outside: false }))
+                Err(Stop::Wait(Wait { until, looks: FOREVER }))
             }
             35 => self.sleep(1, 0, a),
             36 | 38 => self.timer(number == 38, args),
@@ -260,7 +260,7 @@ impl Linux {
             130 => {
                 self.block_for_now(a, b)?;
                 let until = self.until(None);
-                Err(Stop::Wait(Wait { until, outside: false }))
+                Err(Stop::Wait(Wait { until, looks: FOREVER }))
             }
             131 => self.signal_stack(a, b),
             157 => self.process(a, b),
@@ -348,6 +348,30 @@ impl Linux {
                 let span = if c == 0 { None } else { Some(self.span(c)?) };
                 self.poll(a, b, span)
             }
+            // sched_setparam, _getparam, _setscheduler and _getscheduler: a thread's own
+            // order is no more than told, and only the common ones are allowed.
+            142 | 144 => {
+                let (policy, at) = if number == 142 { (0, b) } else { (b as i32 & !0x4000_0000, c) };
+                let level: i32 = self.get(at)?;
+                match policy {
+                    0 | 3 | 5 if level == 0 => self.is_here(a),
+                    1 | 2 if (1..=99).contains(&level) => Err(EPERM.into()),
+                    _ => Err(EINVAL.into()),
+                }
+            }
+            143 => {
+                self.is_here(a)?;
+                self.put(b, 0i32)?;
+                Ok(0)
+            }
+            145 => self.is_here(a),
+            // sched_get_priority_max and _min: there is only the kernel's own order,
+            // but a program may ask what the others' would be.
+            146 | 147 => match a as i32 {
+                0 | 3 | 5 | 6 => Ok(0),
+                1 | 2 => Ok(if number == 146 { 99 } else { 1 }),
+                _ => Err(EINVAL.into()),
+            },
             // The list a thread's locks are in, for when it dies holding one:
             // kept nowhere, as none is taken from it here.
             273 => if b == 24 { Ok(0) } else { Err(EINVAL.into()) },
@@ -439,7 +463,7 @@ impl Linux {
         let span = self.span(at)?;
         let span = if flags & 1 != 0 { span.saturating_sub(self.clock(clock)?) } else { span };
         let until = self.until(Some(span));
-        if wolfos::ticks() >= until { Ok(0) } else { Err(Stop::Wait(Wait { until, outside: false })) }
+        if wolfos::ticks() >= until { Ok(0) } else { Err(Stop::Wait(Wait { until, looks: FOREVER })) }
     }
 
     /// `getitimer`, and `setitimer` with `sets`: the one of real time.

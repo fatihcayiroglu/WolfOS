@@ -118,6 +118,7 @@ pub mod sys {
     pub const MEM_LIMIT: u64 = 103;
     pub const WIN_MOST: u64 = 104;
     pub const VOLUME_ROOM: u64 = 105;
+    pub const REST: u64 = 106;
     pub const FONTS: u64 = 95;
     pub const ASK: u64 = 96;
     pub const AUDIO_STATUS: u64 = 63;
@@ -187,6 +188,12 @@ pub fn random(bytes: &mut [u8]) -> Result<(), u64> {
 }
 
 pub fn sleep(ticks: u64) { call(sys::SLEEP, ticks.clamp(1, 1000), 0, 0); }
+
+/// Rest until something happens: input for a window or the terminal, a message, the
+/// end of a program this one started, something from the network; or for so many ticks.
+/// Gives a number, which is `known` for the next call, 0 for the first. Look at everything
+/// after each: what happened since then ends the next one at once.
+pub fn rest(ticks: u64, known: u64) -> u64 { call(sys::REST, ticks.min(1000), known, 0) as u64 }
 
 /// The CPUs this program may run on, bit per CPU, bit 0 the boot processor
 /// (ADR-0365).

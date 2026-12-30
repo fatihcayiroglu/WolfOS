@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(handed.map(|state| state.rip), Some(ENTRY));
         assert_eq!(own.hand(&state(), (VECTOR_CLOCK, 0, 0), |_, _| true), None);
         // It asks for the time, says where FS begins and goes on.
-        let mut ask = |own: &mut Own, number, args| {
+        let ask = |own: &mut Own, number, args| {
             own.answer(number, args, 77, |at, bytes| {
                 bytes.copy_from_slice(&memory[..bytes.len()]);
                 at == RECORD_AT

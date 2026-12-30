@@ -24,9 +24,16 @@ pub struct Call {
 #[derive(Clone, Copy)]
 pub struct Wait {
     pub until: u64,
-    pub outside: bool,
+    /// For something outside: when it is looked at again, though nothing was told.
+    /// FOREVER if only this process can change it.
+    pub looks: u64,
 }
 pub const FOREVER: u64 = u64::MAX;
+/// What is outside mostly tells when it changes, and is looked at so often anyway.
+const SOON: u64 = 10;
+pub fn soon() -> u64 {
+    wolfos::ticks() + SOON
+}
 
 pub struct Thread {
     pub id: u32,
@@ -133,6 +140,11 @@ impl Linux {
         }
     }
 
+    /// 0 if there is such a thread, or it is the one that asks.
+    pub fn is_here(&mut self, id: u64) -> Answer {
+        if id as u32 == 0 || self.thread(id as u32).is_some() { Ok(0) } else { Err(ESRCH.into()) }
+    }
+
     pub fn wake(&mut self, at: u64, most: u64, bits: u32) -> u64 {
         let mut count = 0;
         for thread in &mut self.threads {
@@ -161,7 +173,7 @@ impl Linux {
                     let thread = self.me();
                     let woken = thread.woken;
                     if !woken && thread.wait.is_some_and(|w| wolfos::ticks() < w.until) {
-                        let wait = thread.wait.unwrap_or(Wait { until: 0, outside: false });
+                        let wait = thread.wait.unwrap_or(Wait { until: 0, looks: FOREVER });
                         return Err(Stop::Wait(wait));
                     }
                     thread.futex = None;
@@ -180,7 +192,7 @@ impl Linux {
                 };
                 let thread = self.me();
                 (thread.futex, thread.woken) = (Some((at, bits)), false);
-                Err(Stop::Wait(Wait { until: span.map_or(FOREVER, time::after), outside: false }))
+                Err(Stop::Wait(Wait { until: span.map_or(FOREVER, time::after), looks: FOREVER }))
             }
             // WAKE, WAKE_BITSET
             1 | 10 => Ok(self.wake(at, value as u32 as u64, if kind == 10 { third as u32 } else { u32::MAX })),

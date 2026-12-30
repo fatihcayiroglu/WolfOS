@@ -68,6 +68,7 @@
 .equ SYS_MEM_LIMIT, 103    # (0, 0, 0) -> pages this program may have mapped at once
 .equ SYS_WIN_MOST, 104     # (0, 0, 0) -> the largest a window can be now, width << 16 | height
 .equ SYS_VOLUME_ROOM, 105  # (0 for all or 1 for what is free, 0, 0) -> KiB of the volume programs write on
+.equ SYS_REST, 106         # (ticks, known, 0) -> a number, once it is not `known` or the ticks are over
 .equ SYS_FONTS, 95         # (offset, buffer, length) -> length; (0, 0, 0) -> the size
 
 # Ask the person, in a window of the desktop's own (ADR-0536): 1 the network,

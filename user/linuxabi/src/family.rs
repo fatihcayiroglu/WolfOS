@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{
     AtomicU8, AtomicU32,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 
 use crate::tty;
@@ -39,6 +39,8 @@ const SEQUENCE: usize = 1;
 const SENDER: usize = 2;
 const SENT: usize = 3;
 const TAKEN: usize = 4;
+/// How often somebody was told of a change.
+const NEWS: usize = 5;
 const MEMBER: usize = 16;
 const PIPE_AT: usize = MEMBER + MEMBERS * 16;
 const PLACE: usize = PIPE_AT + PIPES * 8;
@@ -284,13 +286,23 @@ impl<'a> Board<'a> {
     pub fn set_port(&self, port: u64) {
         self.set_wide(self.member_at(self.me) + PORT, port);
     }
-    pub fn sleeps(&self, now: bool) {
-        self.set(self.member_at(self.me) + SLEEPS, now.into());
+    /// From then on it is told of changes; it looks at `news` once more before it
+    /// sleeps, and one of the two has what comes in between. Whether it was told.
+    pub fn sleeps(&self, now: bool) -> bool {
+        self.words[self.member_at(self.me) + SLEEPS].swap(now.into(), SeqCst) == 0 && !now
+    }
+    /// It is another number after each change.
+    pub fn news(&self) -> u32 {
+        self.words[NEWS].load(SeqCst)
+    }
+    /// Something changed that others may wait for: to be said before they are told.
+    pub fn tells(&self) {
+        self.words[NEWS].fetch_add(1, SeqCst);
     }
     /// Where those are woken that sleep: each is told once.
     pub fn sleepers(&self) -> impl Iterator<Item = u64> + '_ {
         (0..MEMBERS).filter(|&at| at != self.me).map(|at| self.member_at(at)).filter_map(|w| {
-            (self.get(w + SLEEPS) != 0 && self.words[w + SLEEPS].swap(0, Acquire) != 0).then(|| self.wide(w + PORT)).filter(|&port| port != 0)
+            (self.words[w + SLEEPS].load(SeqCst) != 0 && self.words[w + SLEEPS].swap(0, SeqCst) != 0).then(|| self.wide(w + PORT)).filter(|&port| port != 0)
         })
     }
 
@@ -792,6 +804,25 @@ mod tests {
         assert_eq!(all[0].sleepers().count(), 0);
         all[1].sleeps(true);
         assert_eq!(all[1].sleepers().count(), 0, "not itself");
+    }
+
+    #[test]
+    fn no_change_is_lost_between_the_look_and_the_sleep() {
+        let memory = Memory::new();
+        let all = memory.family(2);
+        all[1].set_port(9);
+        let known = all[1].news();
+        // Before it says that it sleeps: nobody wakes it, but it sees the number.
+        all[0].tells();
+        assert_eq!(all[0].sleepers().count(), 0);
+        all[1].sleeps(true);
+        assert_ne!(all[1].news(), known);
+        assert!(!all[1].sleeps(false), "nobody sent it a word");
+        // After: the word comes, once.
+        all[1].sleeps(true);
+        all[0].tells();
+        assert_eq!((all[0].sleepers().count(), all[0].sleepers().count()), (1, 0));
+        assert!(all[1].sleeps(false));
     }
 
     #[test]

@@ -180,6 +180,10 @@ impl Called {
         }
         core::mem::take(&mut self.server.desk.stirred) || any
     }
+    /// It has something to do at the next tick, though nothing happens.
+    pub fn is_busy(&self) -> bool {
+        self.server.is_busy() || !self.server.output.is_empty()
+    }
     fn is_over(&self) -> bool {
         // Whoever is told what it did wrong can still read that.
         self.server.is_over() && self.server.output.is_empty() || matches!(self.reads.state(), (0, _, false))
