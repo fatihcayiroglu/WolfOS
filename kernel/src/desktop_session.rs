@@ -1504,9 +1504,9 @@ static mut FILES_WINDOW: MaybeUninit<desk::FilesWindow> = MaybeUninit::uninit();
 static mut EDITOR_WINDOW: MaybeUninit<desk::EditorWindow> = MaybeUninit::uninit();
 static mut WOLF_EDITOR: Editor = Editor::new();
 
-/// WolfFiles, started on the RAM disk once the desktop opens. Built at
-/// compile time and started in place: it is tens of KiB.
-static mut WOLF_FILES: Files<'static> = Files::closed();
+/// WolfFiles, built and started in place on the RAM disk once the desktop
+/// opens.
+static mut WOLF_FILES: MaybeUninit<Files<'static>> = MaybeUninit::uninit();
 
 fn archive_error(error: app_files::Fail) -> wolf_files::Error {
     use app_files::Fail;
@@ -1547,7 +1547,7 @@ fn archive_list(path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(),
 fn start_files(ram: &'static mut [u8]) -> &'static mut Files<'static> {
     // SAFETY: boot CPU only, called once from `run`; nothing else refers
     // to WOLF_FILES.
-    let files = unsafe { &mut *(&raw mut WOLF_FILES) };
+    let files = Files::closed_at(unsafe { &mut *(&raw mut WOLF_FILES) });
     files.start_in_place(ram);
     files.clock = user_app::wall;
     files.attach_archive(wolf_files::Archive::new(archive_read, archive_list));
@@ -2855,8 +2855,9 @@ fn desktop(
     // One desktop after the other, for as long as somebody comes (ADR-0531).
     let mut next = Some(wolf_files.read_people());
     while let Some(person) = next {
-        // SAFETY: boot CPU only; the desktop before has ended.
-        come(unsafe { &mut *(&raw mut WOLF_FILES) }, person);
+        // SAFETY: boot CPU only; `start_files` built it, and the desktop
+        // before has ended.
+        come(unsafe { (*(&raw mut WOLF_FILES)).assume_init_mut() }, person);
         next = session(&boot, adapters, &services, (&mut shown, found == Ok(true)), words, &mut spare, begun.take());
     }
 }
@@ -2923,7 +2924,7 @@ fn session(
         // SAFETY: boot CPU only, once; nothing else refers to these.
         terminal_window: desk::Term::closed(unsafe { &mut *(&raw mut TERMINAL_WINDOW) }, Layout::TurkishQ),
         // SAFETY: as for the windows above; `desktop` is done with it.
-        wolf_files: unsafe { &mut *(&raw mut WOLF_FILES) },
+        wolf_files: unsafe { (*(&raw mut WOLF_FILES)).assume_init_mut() },
         files_window: desk::FilesWindow::closed(unsafe { &mut *(&raw mut FILES_WINDOW) }, Layout::Us),
         editor_window: desk::EditorWindow::closed(unsafe { &mut *(&raw mut EDITOR_WINDOW) }, Layout::TurkishQ),
         wolf_editor: unsafe { anew(&raw mut WOLF_EDITOR, const { &Editor::new() }) },

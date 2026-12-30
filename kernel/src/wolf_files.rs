@@ -44,6 +44,7 @@ const fn is_key(_path: &str) -> bool {
     false
 }
 use core::cell::{Ref, RefCell};
+use core::mem::MaybeUninit;
 use wolfos_model::line_edit::{Did, Line};
 use wolfos_model::unicode_text;
 use wolfos_model::speech::Language;
@@ -535,6 +536,70 @@ fn dated(clock: fn() -> Option<u64>, path: &str) -> Option<u64> {
     path.starts_with(DATED).then(clock).flatten()
 }
 
+/// Each field of `Files` with no disk yet, given to macro `$put`.
+macro_rules! closed {
+    ($put:ident) => {
+        $put! {
+            clock: || None,
+            disk: Store::Ram(RamDisk { bytes: &mut [] }),
+            scratch: [0; BLOCK],
+            volume: None,
+            next: None,
+            error: Some(Error::NotFormatted),
+            words: Language::English,
+            dir: 0,
+            medium: None,
+            archive: None,
+            archive_dir: ArchiveDir::Primary,
+            selected: 0,
+            view: [0; VIEW_BYTES],
+            viewing: None,
+            top: 0,
+            grid: (50, 16),
+            confirm: None,
+            first: 0,
+            carried: None,
+            marks: Marks::NEW,
+            tabs: Tabs::NEW,
+            col: 0,
+            shift: false,
+            ctrl: false,
+            cut: None,
+            copying: false,
+            cut_archive: false,
+            note: Note::None,
+            prompt: None,
+            copied: None,
+            search: None,
+            by_size: false,
+            rows: RefCell::new((None, Rows::new())),
+            other_rows: RefCell::new(Rows::new()),
+            edit: None,
+            waits: None,
+            mark: None,
+            check: None,
+            undo: None,
+            last: None,
+            work: None,
+            origins: [0; ORIGINS_BYTES],
+            #[cfg(any(test, wolfos_desktop))]
+            people: People::new(),
+            #[cfg(any(test, wolfos_desktop))]
+            sealed: None,
+            #[cfg(any(test, wolfos_desktop))]
+            sealing: None,
+            #[cfg(any(test, wolfos_desktop))]
+            let_in: false,
+            #[cfg(any(test, wolfos_desktop))]
+            holds: 0,
+            #[cfg(any(test, wolfos_desktop))]
+            copy: None,
+            #[cfg(any(test, wolfos_desktop))]
+            copy_went: false,
+        }
+    };
+}
+
 pub struct Files<'a> {
     /// The language it writes (ADR-0533).
     pub words: Language,
@@ -724,69 +789,31 @@ impl<'a> Files<'a> {
         files
     }
 
-    /// WolfFiles with no disk yet, built at compile time: it is tens of
-    /// KiB, so the kernel keeps it in a static and starts it there with
-    /// [`start_in_place`](Self::start_in_place), never passing it through
-    /// the stack.
-    pub const fn closed() -> Self {
-        Self {
-            clock: || None,
-            disk: Store::Ram(RamDisk { bytes: &mut [] }),
-            scratch: [0; BLOCK],
-            volume: None,
-            next: None,
-            error: Some(Error::NotFormatted),
-            words: Language::English,
-            dir: 0,
-            medium: None,
-            archive: None,
-            archive_dir: ArchiveDir::Primary,
-            selected: 0,
-            view: [0; VIEW_BYTES],
-            viewing: None,
-            top: 0,
-            grid: (50, 16),
-            confirm: None,
-            first: 0,
-            carried: None,
-            marks: Marks::NEW,
-            tabs: Tabs::NEW,
-            col: 0,
-            shift: false,
-            ctrl: false,
-            cut: None,
-            copying: false,
-            cut_archive: false,
-            note: Note::None,
-            prompt: None,
-            copied: None,
-            search: None,
-            by_size: false,
-            rows: RefCell::new((None, Rows::new())),
-            other_rows: RefCell::new(Rows::new()),
-            edit: None,
-            waits: None,
-            mark: None,
-            check: None,
-            undo: None,
-            last: None,
-            work: None,
-            origins: [0; ORIGINS_BYTES],
-            #[cfg(any(test, wolfos_desktop))]
-            people: People::new(),
-            #[cfg(any(test, wolfos_desktop))]
-            sealed: None,
-            #[cfg(any(test, wolfos_desktop))]
-            sealing: None,
-            #[cfg(any(test, wolfos_desktop))]
-            let_in: false,
-            #[cfg(any(test, wolfos_desktop))]
-            holds: 0,
-            #[cfg(any(test, wolfos_desktop))]
-            copy: None,
-            #[cfg(any(test, wolfos_desktop))]
-            copy_went: false,
+    /// WolfFiles with no disk yet, built in place: its tables are MiB of
+    /// zeros, which are neither for the stack nor for the kernel's file. Start
+    /// it with [`start_in_place`](Self::start_in_place).
+    #[cfg_attr(test, allow(dead_code, reason = "only the desktop session has a static of it"))]
+    pub fn closed_at(place: &mut MaybeUninit<Self>) -> &mut Self {
+        let at = place.as_mut_ptr();
+        macro_rules! write {
+            ($($(#[$when:meta])* $field:ident: $value:expr,)*) => {
+                // SAFETY: `at` is room for all of it that only this refers
+                // to, and no value is dropped by writing.
+                $($(#[$when])* unsafe { (&raw mut (*at).$field).write($value) };)*
+            };
         }
+        closed!(write);
+        // SAFETY: every field was just written: `closed` makes a whole one
+        // of the same list.
+        unsafe { &mut *at }
+    }
+
+    #[cfg(test)]
+    pub fn closed() -> Self {
+        macro_rules! whole {
+            ($($(#[$when:meta])* $field:ident: $value:expr,)*) => { Self { $($(#[$when])* $field: $value,)* } };
+        }
+        closed!(whole)
     }
 
     /// [`start`](Self::start), in place: whatever was shown is dropped.
