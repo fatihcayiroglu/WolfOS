@@ -13,6 +13,7 @@ use crate::{
     say, thread,
 };
 
+pub mod address;
 pub mod dates;
 pub mod list;
 pub mod note;
@@ -320,11 +321,6 @@ impl Held {
     pub fn set_copy(&self, new: Id) {
         let new = if new.is_null() { new } else { send!(new, "copy") };
         objc::release(self.0.replace(new));
-    }
-    pub fn with(object: Id) -> Self {
-        let one = Self::default();
-        one.set(object);
-        one
     }
 }
 impl Drop for Held {

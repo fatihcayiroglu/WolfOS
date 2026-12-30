@@ -16,5 +16,7 @@ doctest = false
 [dependencies]
 libm = "0.2.16"
 wolfos-macho = { path = "../macho" }
+wolfos-model = { path = "../../model" }
+wolfos-linuxabi = { path = "../linuxabi" }
 wolfos-cocoa = { path = "../cocoa" }
 wolfos-winpe = { path = "../winpe" }

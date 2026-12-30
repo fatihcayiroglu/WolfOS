@@ -22,3 +22,6 @@ impl<T> Global<T> {
         self.0.try_borrow_mut().unwrap_or_else(|_| panic!("in use at {}:{}", place.file(), place.line()))
     }
 }
+
+/// WolfOS's fonts, for `font`.
+pub use wolfos::fonts;

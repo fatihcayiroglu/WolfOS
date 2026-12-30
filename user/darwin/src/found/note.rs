@@ -117,9 +117,6 @@ extern "C" fn post_name(object: Id, sel: Sel, name: Id, about: Id) {
 pub fn say(name: &str, about: Id) {
     objc::pooled(|| post_name(center(null_mut(), core::ptr::null()), core::ptr::null(), text::make(name), about));
 }
-pub fn say_with(name: &str, about: Id, info: Id) {
-    post_with(center(null_mut(), core::ptr::null()), core::ptr::null(), text::make(name), about, info);
-}
 
 // Watching a value.
 

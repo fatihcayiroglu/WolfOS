@@ -41,6 +41,8 @@ pub enum Body {
     Held(Held),
     /// In this program itself.
     Within(&'static [u8]),
+    /// WolfOS's fonts, and how large they are.
+    Fonts(u64),
     /// It is nowhere but in memory, where others may see it change.
     Memory(Memory),
 }
@@ -111,6 +113,7 @@ impl Body {
             }
             Self::Held(held) => held.size,
             Self::Within(bytes) => bytes.len() as u64,
+            Self::Fonts(size) => *size,
             Self::Memory(memory) => memory.size(),
         }
     }
@@ -118,7 +121,7 @@ impl Body {
         match self {
             Self::Kept(kept) => kept.date.get(),
             Self::Held(held) => held.date,
-            Self::Within(_) => 0,
+            Self::Within(_) | Self::Fonts(_) => 0,
             Self::Memory(memory) => memory.date.get(),
         }
     }
@@ -140,6 +143,17 @@ impl Body {
                 let count = from.len().min(to.len());
                 to[..count].copy_from_slice(&from[..count]);
                 Ok(count)
+            }
+            Self::Fonts(size) => {
+                let most = size.saturating_sub(at).min(to.len() as u64) as usize;
+                let mut done = 0;
+                while done < most {
+                    match wolfos::fonts(at + done as u64, &mut to[done..most])? {
+                        0 => break,
+                        n => done += n,
+                    }
+                }
+                Ok(done)
             }
             Self::Held(held) => {
                 if at >= held.size || to.is_empty() {
@@ -181,7 +195,7 @@ impl Body {
     fn kept(&self) -> Result<&Kept, u64> {
         match self {
             Self::Kept(kept) => Ok(kept),
-            Self::Held(_) | Self::Within(_) | Self::Memory(_) => Err(EBADF),
+            Self::Held(_) | Self::Within(_) | Self::Fonts(_) | Self::Memory(_) => Err(EBADF),
         }
     }
 
@@ -224,7 +238,7 @@ impl Body {
     pub fn save(&self) -> Result<(), u64> {
         match self {
             Self::Kept(kept) => kept.save(),
-            Self::Held(_) | Self::Within(_) | Self::Memory(_) => Ok(()),
+            Self::Held(_) | Self::Within(_) | Self::Fonts(_) | Self::Memory(_) => Ok(()),
         }
     }
 
@@ -237,7 +251,7 @@ impl Body {
                 kept.look_again();
                 Ok(())
             }
-            Self::Held(_) | Self::Within(_) | Self::Memory(_) => Ok(()),
+            Self::Held(_) | Self::Within(_) | Self::Fonts(_) | Self::Memory(_) => Ok(()),
         }
     }
 
@@ -268,10 +282,10 @@ impl Body {
                 out.number(4)?;
                 memory.show(out)?;
             }
-            Self::Within(_) => {
-                out.number(3)?;
+            Self::Within(_) | Self::Fonts(_) => {
+                out.number(if matches!(self, Self::Fonts(_)) { 5 } else { 3 })?;
                 out.text("")?;
-                out.number(0)?;
+                out.number(self.size())?;
                 out.number(0)?;
             }
         }
@@ -298,6 +312,7 @@ impl Body {
             1 => whole(native),
             // It is the same program.
             3 => Ok(Rc::new(Body::Within(kind::starter()))),
+            5 => Ok(Rc::new(Body::Fonts(size))),
             _ => Ok(held(on_volume(native))),
         }
     }
@@ -478,7 +493,7 @@ fn native(full: &str) -> Result<String, u64> {
         Place::Own(rest) => format!("{}{rest}", kind::own()),
         Place::Whole(rest) => rest,
         Place::Program => native(&program())?,
-        Place::Device(_) | Place::Devices => return Err(EACCES),
+        Place::Device(_) | Place::Devices | Place::Fonts => return Err(EACCES),
     };
     if path::split(full).1.len() > path::NAME { Err(ENAMETOOLONG) } else { Ok(found.trim_end_matches('/').into()) }
 }
@@ -517,6 +532,8 @@ pub fn about(full: &str) -> Result<About, u64> {
     let info = match path::place(full).ok_or(ENOENT)? {
         Place::Device(_) => return Ok(About { number, mode: record::DEVICE | 0o666, ..About::default() }),
         Place::Devices => wolfos::Info { size: 0, folder: true, own: false, date: 0 },
+        // None were started with.
+        Place::Fonts => wolfos::Info { size: wolfos::fonts_size().map_err(|_| ENOENT)?, folder: false, own: false, date: 0 },
         _ => {
             let native = native(full).map_err(|errno| if errno == EACCES { ENOENT } else { errno })?;
             match opened(&native) {
@@ -552,6 +569,7 @@ pub fn open(full: &str, how: How) -> Result<What, u64> {
     match path::place(full) {
         Some(Place::Device(device)) => return Ok(What::Device(device)),
         Some(Place::Devices) => return if how.writes { Err(EISDIR) } else { Ok(What::Folder) },
+        Some(Place::Fonts) => return if how.writes || how.empties { Err(EROFS) } else { wolfos::fonts_size().map(|size| What::File(Rc::new(Body::Fonts(size)))).map_err(|_| ENOENT) },
         // Nothing can be made there.
         None => return Err(if how.makes { EACCES } else { ENOENT }),
         _ => {}

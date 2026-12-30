@@ -152,6 +152,10 @@ extern "C" fn hash(date: Id, _: Sel) -> usize {
 pub fn split(date: f64) -> Tm {
     date::split(libm::floor(date + FROM) as i64).unwrap_or_default()
 }
+/// The date some parts make.
+pub fn join(tm: &Tm) -> f64 {
+    date::join(tm) as f64 - FROM
+}
 fn said(date: f64, form: &str) -> String {
     String::from_utf8_lossy(&date::write(form.as_bytes(), &split(date), "UTC")).into_owned()
 }
@@ -183,7 +187,7 @@ extern "C" fn parts_of(_: Id, _: Sel, which: usize, date: Id) -> Id {
 extern "C" fn date_of(_: Id, _: Sel, parts: Id) -> Id {
     let part = |n: usize, otherwise: i64| kept::<Parts>(parts).0[n].get().unwrap_or(otherwise).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
     let tm = Tm { year: part(0, 1).saturating_sub(1900), mon: part(1, 1).saturating_sub(1), mday: part(2, 1), hour: part(3, 0), min: part(4, 0), sec: part(5, 0), ..Tm::default() };
-    make(date::join(&tm) as f64 - FROM + f64::from(part(6, 0)) / 1e9)
+    make(join(&tm) + f64::from(part(6, 0)) / 1e9)
 }
 extern "C" fn calendar(_: Id, _: Sel) -> Id {
     one_for_all!("NSCalendar")

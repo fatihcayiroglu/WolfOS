@@ -424,7 +424,7 @@ impl Dc {
         let em = match font.height {
             0 => 12,
             ..0 => asked,
-            _ => font::em_for_line(asked.min(2000)),
+            _ => em_for_line(asked.min(2000)),
         };
         let name: alloc::string::String = char::decode_utf16(font.face.iter().copied().take_while(|&u| u != 0)).map(|c| c.unwrap_or(' ').to_ascii_lowercase()).collect();
         let fixed = font.pitch & 3 == 1
@@ -2263,7 +2263,7 @@ pub extern "win64" fn text_extent_ex_w(hdc: Word, from: *const u16, count: i32, 
 pub fn metrics(hdc: Word) -> Option<([i32; 11], Font)> {
     let (dc, font, look) = dc_look(hdc)?;
     let (up, down) = font::height(look);
-    let (average, widest) = font::widths(look);
+    let (average, widest) = widths(look);
     let tall = |v: i32| dc.map.back_size((0, v)).1;
     let wide = |v: i32| dc.map.back_size((v, 0)).0;
     let weight = if look.bold { 700 } else { 400 };
@@ -2388,4 +2388,19 @@ pub extern "win64" fn no_batch(_count: u32) -> u32 {
 }
 pub extern "win64" fn system_palette(_hdc: Word, first: u32, count: u32, to: *mut u32) -> u32 {
     palette_entries(STOCK_PALETTE, first, count, to)
+}
+/// Pixels to an em for a line of `height`.
+fn em_for_line(height: i32) -> i32 {
+    (1..=height).rev().find(|&em| {
+        let (up, down) = font::height(font::Look { em: em.min(i32::from(u16::MAX)) as u16, ..font::Look::default() });
+        up + down <= height
+    }).unwrap_or(1)
+}
+/// How wide small letters are on average, and the widest one is.
+fn widths(look: font::Look) -> (i32, i32) {
+    if look.fixed {
+        return (font::cell(look), font::cell(look));
+    }
+    let letters = || ('A'..='Z').chain('a'..='z');
+    ((letters().map(|ch| font::advance(look, ch)).sum::<i32>() / 26 + 1) / 2, font::advance(look, 'W').max(font::advance(look, '@')))
 }

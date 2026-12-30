@@ -44,7 +44,12 @@ pub enum Place {
     Devices,
     /// `/proc/self/exe`
     Program,
+    /// [`FONTS`]
+    Fonts,
 }
+
+/// The fonts WolfOS starts with, all in one file to read.
+pub const FONTS: &str = "/usr/share/fonts/wolfos.ttc";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Device {
@@ -66,6 +71,9 @@ pub const DEVICES: [(&str, Device); 6] = [
 
 /// Where a path from the root on is; None where there can be nothing.
 pub fn place(full: &str) -> Option<Place> {
+    if full == FONTS {
+        return Some(Place::Fonts);
+    }
     let path = full.trim_start_matches('/');
     let under = |folder: &str| path.strip_prefix(folder).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| rest.trim_start_matches('/'));
     if let Some(name) = under("dev") {
@@ -127,6 +135,7 @@ mod tests {
         assert_eq!(place("/dev/sda"), None);
         assert_eq!(place("/proc/self/exe"), Some(Place::Program));
         assert_eq!(place("/proc/1/mem"), None);
+        assert_eq!([place(FONTS), place("/usr/share/fonts")], [Some(Place::Fonts), Some(Place::Own("usr/share/fonts".into()))]);
         assert_eq!(place("/wolfos/documents/a.txt"), Some(Place::Whole("documents/a.txt".into())));
         assert_eq!(from_native("data/linux/bin/rg", "data/linux/"), "/bin/rg");
         assert_eq!(from_native("/documents/a", "data/linux/"), "/wolfos/documents/a");

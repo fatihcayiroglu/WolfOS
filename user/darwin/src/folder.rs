@@ -1,6 +1,6 @@
 //! What is in a folder.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ptr::{null, null_mut};
 
 use crate::{
@@ -137,4 +137,26 @@ pub extern "C" fn closedir(at: *mut Folder) -> i32 {
     // SAFETY: it was made by `of_file`, and the program is done with it.
     drop(unsafe { Box::from_raw(at) });
     told(sys!(3, file)) as i32
+}
+/// All that is in a folder but itself and what it is in, and what of it are
+/// folders.
+pub fn names(path: &str) -> Option<Vec<(String, bool)>> {
+    let path: Vec<u8> = path.bytes().chain([0]).collect();
+    let at = opendir(path.as_ptr());
+    if at.is_null() {
+        return None;
+    }
+    let mut all = Vec::new();
+    {
+        let mut state = folder(at).0.take();
+        while state.next() == Ok(true) {
+            let entry = &state.entry;
+            let name = String::from_utf8_lossy(&entry.name[..entry.name_length.into()]).into_owned();
+            if name != "." && name != ".." {
+                all.push((name, entry.kind == 4));
+            }
+        }
+    }
+    closedir(at.cast_mut());
+    Some(all)
 }

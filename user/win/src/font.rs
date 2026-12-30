@@ -10,7 +10,7 @@ use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 use wolfos_model::fit::{self, Fit};
 use wolfos_model::font::{Data, Filler, Font, Pen, Scale, cells};
 
-use crate::global::Global;
+use crate::global::{self, Global};
 
 /// How letters look, whatever they say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,7 +32,7 @@ pub struct Letter {
     pub mask: Vec<u8>,
 }
 
-struct Fonts {
+pub(crate) struct Fonts {
     /// Where the fonts are in the collection; none until asked.
     places: Option<Vec<u32>>,
     /// What characters they have, and whole once drawn from.
@@ -42,7 +42,7 @@ struct Fonts {
     letters: BTreeMap<(Look, char), Rc<Letter>>,
     bytes: usize,
 }
-static FONTS: Global<Fonts> = Global::new(Fonts {
+pub(crate) static FONTS: Global<Fonts> = Global::new(Fonts {
     places: None,
     maps: BTreeMap::new(),
     whole: BTreeMap::new(),
@@ -61,7 +61,7 @@ fn read(offset: usize, bytes: usize) -> Option<Vec<u8>> {
     all.resize(bytes, 0);
     let mut at = 0;
     while at < bytes {
-        match wolfos::fonts((offset + at) as u64, &mut all[at..]) {
+        match global::fonts((offset + at) as u64, &mut all[at..]) {
             Ok(0) | Err(_) => return None,
             Ok(n) => at += n,
         }
@@ -109,7 +109,7 @@ impl Fonts {
     }
     /// The first font with a character, and its glyph; the box that stands for
     /// what is not known if there is none.
-    fn find(&mut self, ch: char) -> (usize, u16) {
+    pub(crate) fn find(&mut self, ch: char) -> (usize, u16) {
         if let Some(&found) = self.found.get(&ch) {
             return found;
         }
@@ -126,7 +126,7 @@ impl Fonts {
         self.found.insert(ch, found);
         found
     }
-    fn font(&mut self, n: usize) -> Option<Font<'static>> {
+    pub(crate) fn font(&mut self, n: usize) -> Option<Font<'static>> {
         let at = self.place(n)?;
         *self.whole.entry(n).or_insert_with(|| single(at, true))
     }
@@ -159,11 +159,11 @@ impl Fonts {
 }
 
 /// How wide a cell of a font of one width is.
-fn cell(look: Look) -> i32 {
+pub(crate) fn cell(look: Look) -> i32 {
     (i32::from(look.em) * 11 / 20).max(1)
 }
 /// How much wider bold strokes are.
-fn thick(look: Look) -> i32 {
+pub(crate) fn thick(look: Look) -> i32 {
     (i32::from(look.em) / 18).max(1)
 }
 
@@ -247,19 +247,4 @@ pub fn letter(look: Look, ch: char) -> Rc<Letter> {
 pub fn height(look: Look) -> (i32, i32) {
     let em = i32::from(look.em);
     ((em * 93 + 50) / 100, (em * 24 + 50) / 100)
-}
-/// Pixels to an em for a line of `height`.
-pub fn em_for_line(height: i32) -> i32 {
-    (1..=height).rev().find(|&em| {
-        let (up, down) = self::height(Look { em: em.min(i32::from(u16::MAX)) as u16, ..Look::default() });
-        up + down <= height
-    }).unwrap_or(1)
-}
-/// How wide small letters are on average, and the widest one is.
-pub fn widths(look: Look) -> (i32, i32) {
-    if look.fixed {
-        return (cell(look), cell(look));
-    }
-    let letters = || ('A'..='Z').chain('a'..='z');
-    ((letters().map(|ch| advance(look, ch)).sum::<i32>() / 26 + 1) / 2, advance(look, 'W').max(advance(look, '@')))
 }

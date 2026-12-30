@@ -8,5 +8,7 @@ extern crate alloc;
 
 pub mod path;
 pub mod shape;
+pub mod keys;
 pub mod paint;
 pub mod solve;
+pub mod text;

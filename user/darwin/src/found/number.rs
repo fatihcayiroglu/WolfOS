@@ -111,7 +111,7 @@ pub const CLASSES: &[Own] = &[
     Own { name: "NSNumberFormatter", parent: "NSFormatter", keeps: keeping::<Form>(), does: does! {
         "setFormatterBehavior:" ignored; "setNumberStyle:" set_style; "numberStyle" style; "setLocalizesFormat:" ignored; "setAllowsFloats:" set_decimals; "allowsFloats" decimals;
         "setHasThousandSeparators:" set_groups; "setUsesGroupingSeparator:" set_groups; "usesGroupingSeparator" groups; "setMinimumFractionDigits:" set_least; "setMaximumFractionDigits:" set_most;
-        "setMinimumIntegerDigits:" set_whole_least; "setMinimum:" set_lowest; "setMaximum:" set_highest; "minimum" lowest; "maximum" highest;
+        "setMinimumIntegerDigits:" set_whole_least; "minimumFractionDigits" least; "maximumFractionDigits" most; "minimumIntegerDigits" whole_least; "setMinimum:" set_lowest; "setMaximum:" set_highest; "minimum" lowest; "maximum" highest;
         "stringFromNumber:" write; "stringForObjectValue:" write; "numberFromString:" read; "getObjectValue:forString:errorDescription:" read_into;
     }, class_does: does! { "localizedStringFromNumber:numberStyle:" write_as; } },
 ];

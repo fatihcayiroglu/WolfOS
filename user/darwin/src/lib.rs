@@ -16,7 +16,14 @@ mod cxxlib;
 mod dispatch;
 mod file;
 mod folder;
+#[path = "../../win/src/font.rs"]
+mod font;
+mod fonts;
 mod found;
+mod global;
+mod graph;
+mod kit;
+mod lines;
 mod load;
 mod lookup;
 mod lock;
@@ -29,7 +36,6 @@ mod person;
 mod process;
 mod queue;
 mod raw;
-
 mod signal;
 mod socket;
 mod spawn;
@@ -42,6 +48,7 @@ mod terminal;
 mod thread;
 mod time;
 mod unwind;
+mod way;
 
 /// Where Linux starts a program: all it is told is on its stack.
 #[unsafe(naked)]
