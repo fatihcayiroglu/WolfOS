@@ -105,7 +105,7 @@ pub extern "C" fn begin(at: *const u64) -> ! {
         }
         Fix::Is { at, to, high } => raw::put(at.wrapping_add(moved) as *mut u64, to.wrapping_add(moved) | u64::from(high) << 56),
         Fix::Named { at, name, add, may_miss, own } => {
-            let known = own.then(|| own_place(name)).flatten().or_else(|| names::find(name).map(|at| at as u64));
+            let known = own.then(|| own_place(name)).flatten().or_else(|| names::find(name).map(|at| at as u64)).or_else(|| if may_miss { None } else { objc::absent(name).map(|at| at as u64) });
             let value = match known {
                 Some(at) => at.wrapping_add_signed(add),
                 None if may_miss => 0,

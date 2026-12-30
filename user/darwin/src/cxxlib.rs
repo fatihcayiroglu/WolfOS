@@ -16,6 +16,10 @@ use crate::{
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Text([u64; 3]);
+impl Text {
+    /// An empty one.
+    pub const NONE: Self = Self([0; 3]);
+}
 const SHORT: usize = 22;
 const NOWHERE: usize = usize::MAX;
 /// No text is longer.
@@ -64,12 +68,12 @@ fn block(least: usize, caller: *const Caller) -> (*mut u8, usize) {
     (at, size)
 }
 /// A new one with these bytes, where none was.
-fn begin(at: *mut Text, from: &[u8], caller: *const Caller) {
+pub fn begin(at: *mut Text, from: &[u8], caller: *const Caller) {
     if from.len() > SHORT {
         let (to, size) = block(from.len(), caller);
         put(at, Text([size as u64 | 1, 0, to as u64]));
     } else {
-        put(at, Text([0; 3]));
+        put(at, Text::NONE);
     }
     raw::room(start(at), from.len()).copy_from_slice(from);
     ends(at, from.len());
@@ -133,7 +137,7 @@ fn part<'a>(of: *const Text, from: usize, count: usize, caller: *const Caller) -
 extern "C" fn copy_part(at: *mut Text, of: *const Text, from: usize, count: usize, _: *const u8, caller: *const Caller) {
     begin(at, part(of, from, count, caller), caller);
 }
-extern "C" fn end(at: *mut Text) {
+pub extern "C" fn end(at: *mut Text) {
     if is_long(at) {
         memory::free(start(at));
     }
@@ -235,7 +239,7 @@ extern "C" fn shrink(at: *mut Text) {
     let had = length(at);
     if is_long(at) && had <= SHORT {
         let old = start(at);
-        put(at, Text([0; 3]));
+        put(at, Text::NONE);
         raw::room(start(at), had).copy_from_slice(raw::bytes(old, had));
         ends(at, had);
         memory::free(old);
@@ -444,12 +448,13 @@ from_caller! {
     t_no_function rdi no_function;
 }
 
-struct Name(&'static str, *const ());
+pub struct Name(pub &'static str, pub *const ());
 // SAFETY: it is only an address.
 unsafe impl Sync for Name {}
 macro_rules! table {
     ($($name:literal $what:path;)*) => { &[$(Name($name, $what as *const ()),)*] };
 }
+pub(crate) use table;
 /// Names of `std::string`'s functions, without what they all have before.
 static TEXTS: &[Name] = table! {
     "C1ERKS5_" t_copy;

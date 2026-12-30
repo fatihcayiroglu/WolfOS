@@ -526,7 +526,7 @@ extern "C" fn combo_end(object: Id, name: Sel) {
     for one in several(object).all.take() {
         objc::release(one);
     }
-    objc::plain_dealloc(object, name);
+    view::end(object, name);
 }
 fn all_of(object: Id) -> Vec<Id> {
     let kept = several(object);

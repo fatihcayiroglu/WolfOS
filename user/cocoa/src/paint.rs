@@ -254,6 +254,82 @@ pub struct Canvas {
     pub height: usize,
     pub pixels: Vec<u32>,
 }
+/// How a program has the pixels of a picture in bytes, eight bits each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Samples {
+    pub width: usize,
+    pub height: usize,
+    /// How many there are for a pixel: gray or three colours, and alpha.
+    pub count: usize,
+    /// How many bytes each row and each pixel has.
+    pub row: usize,
+    pub pixel: usize,
+    pub alpha: bool,
+    /// Alpha is before the colours, and not behind them.
+    pub first: bool,
+    /// The colours are not made less by alpha.
+    pub plain: bool,
+}
+impl Samples {
+    /// How many bytes all of it needs, if there can be such a picture.
+    pub fn bytes(&self) -> Option<usize> {
+        let colours = self.count.checked_sub(self.alpha as usize)?;
+        let pixels = self.width.checked_mul(self.height)?;
+        let fits = matches!(colours, 1 | 3) && self.pixel >= self.count && self.width.checked_mul(self.pixel)? <= self.row;
+        (fits && pixels > 0 && pixels <= 1 << 26).then_some(())?;
+        self.row.checked_mul(self.height)
+    }
+    /// The places of red, green and blue, and that of alpha.
+    fn places(&self) -> ([usize; 3], Option<usize>) {
+        let from = usize::from(self.alpha && self.first);
+        let gray = self.count - usize::from(self.alpha) == 1;
+        (if gray { [from; 3] } else { [from, from + 1, from + 2] }, self.alpha.then(|| if self.first { 0 } else { self.count - 1 }))
+    }
+    /// Red, green, blue and alpha of a pixel, not made less by it.
+    pub fn pixel_at(&self, bytes: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let (colours, alpha) = self.places();
+        let at = &bytes[y * self.row + x * self.pixel..];
+        let alpha = alpha.map_or(255, |place| at[place]);
+        let [red, green, blue] = colours.map(|place| match alpha {
+            _ if self.plain || alpha == 255 => at[place],
+            0 => 0,
+            _ => ((u32::from(at[place]) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8,
+        });
+        [red, green, blue, alpha]
+    }
+    pub fn set_pixel(&self, bytes: &mut [u8], x: usize, y: usize, new: [u8; 4]) {
+        let (colours, alpha) = self.places();
+        let at = &mut bytes[y * self.row + x * self.pixel..];
+        let less = |part: u8| if self.plain || !self.alpha { part } else { ((u32::from(part) * u32::from(new[3]) + 127) / 255) as u8 };
+        if self.count - usize::from(self.alpha) == 1 {
+            let sum = u32::from(new[0]) * 77 + u32::from(new[1]) * 151 + u32::from(new[2]) * 28;
+            at[colours[0]] = less((sum >> 8) as u8);
+        } else {
+            for (place, part) in colours.into_iter().zip(new) {
+                at[place] = less(part);
+            }
+        }
+        if let Some(place) = alpha {
+            at[place] = new[3];
+        }
+    }
+    pub fn canvas(&self, bytes: &[u8]) -> Option<Canvas> {
+        if bytes.len() < self.bytes()? {
+            return None;
+        }
+        let mut canvas = Canvas::new(self.width, self.height)?;
+        let (colours, alpha) = self.places();
+        for (to, row) in canvas.pixels.chunks_exact_mut(self.width).zip(bytes.chunks(self.row)) {
+            for (to, at) in to.iter_mut().zip(row.chunks(self.pixel)) {
+                let alpha = alpha.map_or(255, |place| at[place]);
+                // More colour than alpha lets there be is none that could be drawn.
+                let [red, green, blue] = colours.map(|place| if self.plain { ((u32::from(at[place]) * u32::from(alpha) + 127) / 255) as u8 } else { at[place].min(alpha) });
+                *to = u32::from_be_bytes([alpha, red, green, blue]);
+            }
+        }
+        Some(canvas)
+    }
+}
 /// One over another, both made less by their own alpha.
 fn over(new: u32, old: u32, covers: u32) -> u32 {
     let new = if covers == 255 { new } else { times(new, covers) };
@@ -434,6 +510,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bytes_of_a_program() {
+        let form = Samples { width: 2, height: 2, count: 4, row: 12, pixel: 4, alpha: true, ..Samples::default() };
+        assert_eq!(form.bytes(), Some(24));
+        let mut bytes = [0u8; 24];
+        form.set_pixel(&mut bytes, 1, 0, [255, 128, 0, 128]);
+        assert_eq!(bytes[4..8], [128, 64, 0, 128]);
+        assert_eq!(form.pixel_at(&bytes, 1, 0), [255, 128, 0, 128]);
+        bytes[12..16].copy_from_slice(&[9, 200, 9, 100]);
+        assert_eq!(form.canvas(&bytes).unwrap().pixels, [0, 0x8080_4000, 0x6409_6409, 0]);
+        // Alpha first and colours as they are.
+        let other = Samples { first: true, plain: true, row: 8, ..form };
+        let mut bytes = [0u8; 16];
+        other.set_pixel(&mut bytes, 0, 1, [255, 128, 0, 128]);
+        assert_eq!(bytes[8..12], [128, 255, 128, 0]);
+        assert_eq!(other.canvas(&bytes).unwrap().pixels[2], 0x8080_4000);
+        // Gray, and three colours that take four bytes.
+        let gray = Samples { count: 1, pixel: 1, row: 2, alpha: false, ..form };
+        assert_eq!(gray.canvas(&[1, 2, 3, 4]).unwrap().pixels, [0xff01_0101, 0xff02_0202, 0xff03_0303, 0xff04_0404]);
+        let three = Samples { count: 3, row: 8, alpha: false, ..form };
+        assert_eq!(three.canvas(&[1, 2, 3, 99, 4, 5, 6, 99, 7, 8, 9, 99, 10, 11, 12, 99]).unwrap().pixels[3], 0xff0a_0b0c);
+        assert_eq!(three.canvas(&[0; 15]), None);
+        for wrong in [Samples { row: 7, ..form }, Samples { count: 5, ..form }, Samples { pixel: 3, ..form }, Samples { width: usize::MAX, ..form }, Samples { height: 0, ..form }] {
+            assert_eq!(wrong.bytes(), None);
+        }
+    }
     #[test]
     fn pictures_are_put_anywhere() {
         let from = Canvas { width: 2, height: 1, pixels: vec![0xffff_0000, 0xff00_00ff] };

@@ -13,6 +13,7 @@ use super::{
     things::Side,
     view,
     view::{bounds_of, flipped, place_of, redraw},
+    window,
 };
 use crate::{
     found::{Held, alike, list, text},
@@ -27,6 +28,8 @@ use wolfos_cocoa::{
 #[derive(Default)]
 struct Scroll {
     clip: Cell<usize>,
+    /// What the heads of a table's columns are seen in.
+    head: Cell<usize>,
     across: Cell<bool>,
     down: Cell<bool>,
     hides: Cell<bool>,
@@ -223,8 +226,12 @@ pub fn scroll(clip: Id, to: Point) -> bool {
     }
     view::set_from(clip, sel!("setBoundsOrigin:"), to);
     let outer = view::of(clip).parent.get();
+    window::needs_layout(view::of(clip).window.get());
     if !outer.is_null() {
         redraw(outer);
+        if objc::is_kind(outer, objc::class("NSScrollView")) && scroller(outer).clip.get() == clip as usize && scroller(outer).head.get() != 0 {
+            view::set_from(scroller(outer).head.get() as Id, sel!("setBoundsOrigin:"), Point { x: to.x, y: 0. });
+        }
         if objc::responds(outer, sel!("reflectScrolledClipView:")) {
             send!(outer, "reflectScrolledClipView:", clip; ());
         }
@@ -276,6 +283,24 @@ extern "C" fn scroll_set_size(object: Id, name: Sel, to: Size) {
 extern "C" fn scroll_tile(object: Id, _: Sel) {
     tile(object);
 }
+/// The clip of the heads, if what is seen is a table that has some.
+fn head_in(object: Id) -> Id {
+    let kept = scroller(object);
+    let document = document_of(kept.clip.get() as Id);
+    let wanted = if !document.is_null() && objc::is_kind(document, objc::class("NSTableView")) { send!(document, "headerView") } else { null_mut() };
+    let mut clip = kept.head.get() as Id;
+    if clip.is_null() && !wanted.is_null() {
+        clip = objc::autorelease(objc::new("NSClipView"));
+        kept.head.set(clip as usize);
+        send!(object, "addSubview:", clip; ());
+    }
+    if clip.is_null() {
+        return clip;
+    }
+    send!(clip, "setDocumentView:", wanted; ());
+    send!(clip, "setHidden:", wanted.is_null(); ());
+    if wanted.is_null() { null_mut() } else { clip }
+}
 /// Where the bars and what is seen go. A bar takes room, for which what is in
 /// it may then need another bar, or another size.
 fn tile(object: Id) {
@@ -285,7 +310,10 @@ fn tile(object: Id) {
         return;
     }
     let edge = if kept.edge.get() == 0 { 0. } else { 1. };
-    let room = bounds_of(object).within(edge, edge);
+    let whole = bounds_of(object).within(edge, edge);
+    let head = head_in(object);
+    let high = if head.is_null() { 0. } else { view::of(document_of(head)).frame.get().size.height.min(whole.size.height) };
+    let room = Rect::new(whole.at.x, whole.at.y + high, whole.size.width, whole.size.height - high);
     let mut seen = (kept.across.get() && !kept.hides.get(), kept.down.get() && !kept.hides.get());
     for _ in 0..3 {
         let place = Rect::new(room.at.x, room.at.y, (room.size.width - if seen.1 { BAR } else { 0. }).max(0.), (room.size.height - if seen.0 { BAR } else { 0. }).max(0.));
@@ -296,6 +324,8 @@ fn tile(object: Id) {
         }
         if objc::is_kind(document, objc::class("NSTextView")) {
             send!(document, "sizeToFit"; ());
+        } else if objc::is_kind(document, objc::class("NSTableView")) {
+            send!(document, "tile"; ());
         }
         let size = view::of(document).frame.get().size;
         let needs = (seen.0 || (kept.across.get() && size.width > place.size.width), seen.1 || (kept.down.get() && size.height > place.size.height));
@@ -303,6 +333,9 @@ fn tile(object: Id) {
             break;
         }
         seen = needs;
+    }
+    if !head.is_null() {
+        send!(head, "setFrame:", Rect::new(whole.at.x, whole.at.y, whole.size.width, high); ());
     }
     kept.seen.set(seen);
     kept.tiles.set(false);
@@ -464,7 +497,7 @@ extern "C" fn tabs_end(object: Id, name: Sel) {
         kept::<Page>(page).of.set(0);
         objc::release(page);
     }
-    objc::plain_dealloc(object, name);
+    view::end(object, name);
 }
 extern "C" fn tabs_set_size(object: Id, name: Sel, to: Size) {
     view::set_size(object, name, to);

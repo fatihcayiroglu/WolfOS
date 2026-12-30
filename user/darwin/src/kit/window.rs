@@ -7,7 +7,7 @@ use core::{
     ptr::null_mut,
 };
 
-use super::{app, event, event::kind, layout, look, menu, view};
+use super::{app, event, event::kind, layout, look, menu, table, view};
 use crate::{
     found::{Held, note, number, text},
     graph,
@@ -78,6 +78,9 @@ pub const CLASSES: &[Own] = &[
         "isSheet" super::no; "invalidateCursorRectsForView:" super::ignored; "setRestorable:" super::ignored; "setTabbingMode:" super::ignored; "fieldEditor:forObject:" no_editor;
         "endEditingFor:" super::ignored; "minFrameWidth" no_width; "inLiveResize" super::no; "isMovable" super::yes; "convertRectToBacking:" view::same_rect; "convertRectFromBacking:" view::same_rect;
         "recalculateKeyViewLoop" crate::block::nothing; "setAutorecalculatesKeyViewLoop:" super::ignored; "childWindows" super::nil; "parentWindow" super::nil;
+        // The person moves windows and makes them large, at the frame that WolfOS gives them.
+        "toggleFullScreen:" super::ignored; "zoom:" super::ignored; "performZoom:" super::ignored; "miniaturize:" super::ignored; "performMiniaturize:" super::ignored;
+        "deminiaturize:" super::ignored; "performWindowDragWithEvent:" super::ignored;
     }, class_does: does! {
         "contentRectForFrameRect:styleMask:" class_content; "frameRectForContentRect:styleMask:" class_content;
     } },
@@ -372,6 +375,8 @@ pub fn lay_out(window: Id) {
         {
             resize(window, Size { width: size.width, height: size.height + bar(window) });
             kept.needs_layout.set(true);
+        } else {
+            objc::pooled(|| table::fill_all(window));
         }
     }
     kept.needs_layout.set(false);

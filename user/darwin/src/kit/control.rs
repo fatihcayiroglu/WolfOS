@@ -89,6 +89,10 @@ impl Default for Range {
     }
 }
 keeps!(Range);
+/// A bar is no control, and so has a place of its own for it.
+#[derive(Default)]
+struct Bar(Range);
+keeps!(Bar);
 #[derive(Default)]
 struct Choice {
     menu: Held,
@@ -150,7 +154,7 @@ pub const CLASSES: &[Own] = &[
         "valueWraps" wraps; "setValueWraps:" set_wraps; "autorepeat" super::yes; "setAutorepeat:" super::ignored; "objectValue" range_value; "setObjectValue:" range_set_value;
         "drawRect:" stepper_draw; "mouseDown:" stepper_down; "intrinsicContentSize" stepper_size;
     }, class_does: &[] },
-    Own { name: "NSProgressIndicator", parent: "NSView", keeps: keeping::<Range>(), does: does! {
+    Own { name: "NSProgressIndicator", parent: "NSView", keeps: keeping::<Bar>(), does: does! {
         "initWithFrame:" bar_init; "minValue" least; "setMinValue:" set_least; "maxValue" most; "setMaxValue:" set_most; "doubleValue" bar_now; "setDoubleValue:" bar_set; "incrementBy:" bar_more;
         "isIndeterminate" bar_endless; "setIndeterminate:" bar_set_endless; "startAnimation:" bar_start; "stopAnimation:" bar_stop; "style" bar_style; "setStyle:" bar_set_style;
         "setControlSize:" super::ignored; "controlSize" bar_style_none; "setBezeled:" super::ignored; "isBezeled" super::yes; "setDisplayedWhenStopped:" super::ignored; "setUsesThreadedAnimation:" super::ignored;
@@ -173,7 +177,7 @@ pub const CLASSES: &[Own] = &[
     }, class_does: &[] },
     Own { name: "NSImageView", parent: "NSControl", keeps: keeping::<Picture>(), does: does! {
         "image" picture; "setImage:" set_picture; "drawRect:" picture_draw; "intrinsicContentSize" picture_size; "setImageScaling:" super::ignored; "setImageAlignment:" super::ignored;
-        "setImageFrameStyle:" super::ignored; "setEditable:" super::ignored;
+        "setImageFrameStyle:" super::ignored; "setEditable:" super::ignored; "setAnimates:" super::ignored; "animates" super::no;
     }, class_does: does! { "imageViewWithImage:" picture_new; } },
     Own { name: "NSArrayController", parent: "NSObject", keeps: keeping::<Several>(), does: does! {
         "initWithContent:" several_init; "content" several_all; "setContent:" several_set; "arrangedObjects" several_all; "addObject:" several_add; "addObjects:" several_add_all;
@@ -252,11 +256,15 @@ extern "C" fn set_goes_on(object: Id, _: Sel, on: bool) {
 extern "C" fn cell(object: Id, _: Sel) -> Id {
     let kept = of(object);
     if kept.cell.get().is_null() {
-        let new = objc::create(objc::class("NSCell"), 0);
-        self::kept::<Cellular>(new).0.set(object as usize);
-        kept.cell.set(objc::autorelease(new));
+        kept.cell.set(cell_for(object));
     }
     kept.cell.get()
+}
+/// A cell of which everything is asked of `object`.
+pub fn cell_for(object: Id) -> Id {
+    let new = objc::create(objc::class("NSCell"), 0);
+    kept::<Cellular>(new).0.set(object as usize);
+    objc::autorelease(new)
 }
 extern "C" fn cell_control(object: Id, _: Sel) -> Id {
     kept::<Cellular>(object).0.get() as Id
@@ -660,7 +668,7 @@ extern "C" fn button_draw(object: Id, _: Sel, _: Rect) {
 // What has a least and a most.
 
 fn range(object: Id) -> &'static Range {
-    kept::<Range>(object)
+    if objc::is_kind(object, objc::class("NSProgressIndicator")) { &kept::<Bar>(object).0 } else { kept::<Range>(object) }
 }
 extern "C" fn least(object: Id, _: Sel) -> f64 {
     range(object).least.get()
@@ -977,7 +985,7 @@ extern "C" fn choice_init_pulls(object: Id, _: Sel, frame: Rect, pulls: bool) ->
 }
 extern "C" fn choice_end(object: Id, name: Sel) {
     choice_unbind(object, name, null_mut());
-    objc::plain_dealloc(object, name);
+    view::end(object, name);
 }
 extern "C" fn choice_pulls(object: Id, _: Sel) -> bool {
     choice(object).pulls.get()
@@ -1319,7 +1327,7 @@ extern "C" fn well_init(object: Id, _: Sel, frame: Rect) -> Id {
 }
 extern "C" fn well_end(object: Id, name: Sel) {
     super::panels::forget_well(object);
-    objc::plain_dealloc(object, name);
+    view::end(object, name);
 }
 extern "C" fn well_colour(object: Id, _: Sel) -> Id {
     kept::<Well>(object).colour.get()
