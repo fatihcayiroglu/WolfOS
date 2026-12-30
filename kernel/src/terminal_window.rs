@@ -823,7 +823,7 @@ pub mod desk {
     use wolfos_model::device_manager::Dma;
     use wolfos_model::device_profile::Profile;
     use wolfos_model::theme::Theme;
-    use wolfos_model::usb_ledger;
+    use wolfos_model::{bluetooth_page, usb_ledger};
     use wolfos_model::comfort::{Edges, Filter, Ink, Patience};
     use wolfos_model::ease::{Ease, Sticky};
     use wolfos_model::icons::Icon;
@@ -1053,8 +1053,9 @@ pub mod desk {
     const LEFT: u16 = 0x50;
     const RIGHT: u16 = 0x4f;
     /// WolfMonitor's pages.
-    const MONITOR_PAGES: u8 = 5;
+    const MONITOR_PAGES: u8 = 6;
     const DEVICE_PAGE: u8 = 3;
+    const RADIO_PAGE: u8 = 5;
     /// Devices shown at once, between a head of two rows and the last row.
     const DEVICE_ROWS: usize = MONITOR_ROWS - 3;
 
@@ -1667,6 +1668,7 @@ pub mod desk {
         /// The chosen row of its list, and what came of the last wish.
         device_row: usize,
         device_said: &'static str,
+        radio_page: bluetooth_page::Page,
         /// The batteries' charge as the status bar shows it.
         charge: Option<(u8, Flow)>,
         /// The program that sees through the camera.
@@ -2311,6 +2313,7 @@ pub mod desk {
                 device_view: DeviceView::List,
                 device_row: 0,
                 device_said: "",
+                radio_page: bluetooth_page::Page::new(),
                 charge: None,
                 watching: None,
                 cpu: CpuSample::new(),
@@ -2594,7 +2597,7 @@ pub mod desk {
                 self.watch_windows();
             }
             self.show_monitor()?;
-            if self.network_now() != self.settings.net {
+            if self.network_now() != self.settings.net || self.radio().map(|now| now.counts()) != self.settings.radio {
                 self.show_settings()?;
             }
             self.caption_follows()?;
@@ -2617,6 +2620,10 @@ pub mod desk {
                     return self.show_monitor();
                 }
                 _ if self.monitor_page == DEVICE_PAGE => return self.device_key(code),
+                _ if self.monitor_page == RADIO_PAGE => {
+                    let ask = self.radio().and_then(|now| self.radio_page.key(code, &now));
+                    return self.ask_radio(ask);
+                }
                 _ if self.monitor_page != 0 => return Ok(()),
                 _ => {}
             }
@@ -4397,6 +4404,11 @@ pub mod desk {
                 Change::Power(step) => self.change_setup(Setup { power: self.setup.power.step(step), ..self.setup })?,
                 Change::Bright(step) => self.brighten(step)?,
                 Change::Vault(guard) => self.guard(guard)?,
+                Change::Radio => {
+                    self.monitor_page = RADIO_PAGE;
+                    self.launch(MONITOR_ID)?;
+                    self.show_monitor()?;
+                }
                 Change::Lid(step) => self.change_setup(Setup { lid: self.setup.lid.step(step), ..self.setup })?,
                 Change::Device(step) => self.change_setup(Setup { device: Profile::step(self.setup.device, step), ..self.setup })?,
                 Change::Ease(ease) => self.change_setup(Setup { ease, ..self.setup })?,
@@ -4520,8 +4532,26 @@ pub mod desk {
             if row == 0 {
                 return self.monitor_key(if back { LEFT } else { RIGHT });
             }
-            if self.monitor_page != 0 || back {
-                return Ok(());
+            match (self.monitor_page, self.device_view) {
+                (RADIO_PAGE, _) if !back => {
+                    let ask = self.radio().and_then(|now| self.radio_page.press(row.max(0) as usize, &now));
+                    return self.ask_radio(ask);
+                }
+                // A press on the one that is chosen opens it; the other
+                // button goes back to the list.
+                (DEVICE_PAGE, DeviceView::List) if !back && (2..2 + DEVICE_ROWS as i32).contains(&row) => {
+                    let pressed = (self.device_row + 1).saturating_sub(DEVICE_ROWS) + row as usize - 2;
+                    if pressed == self.device_row {
+                        return self.device_key(ENTER);
+                    }
+                    if self.device_at(pressed).0.is_some() {
+                        self.device_row = pressed;
+                    }
+                    return self.show_devices();
+                }
+                (DEVICE_PAGE, _) if back => return self.device_key(ESCAPE),
+                (0, _) if !back => {}
+                _ => return Ok(()),
             }
             let (_, rows) = self.monitor.term.size();
             // The one that is chosen tells where they begin.
@@ -8457,6 +8487,7 @@ pub mod desk {
                 2 => return self.show_placement(),
                 DEVICE_PAGE => return self.show_devices(),
                 4 => return self.show_sensors(),
+                RADIO_PAGE => return self.show_radio(),
                 _ => {}
             }
             let facts = self.facts;
@@ -8706,7 +8737,7 @@ pub mod desk {
             Ok(())
         }
 
-        /// WolfMonitor's last page: the machine and its devices, without
+        /// WolfMonitor's page of the machine and its devices, without
         /// what is part of the board (ADR-0470).
         fn show_devices(&mut self) -> Result<(), DeskError> {
             match self.device_view {
@@ -8878,6 +8909,37 @@ pub mod desk {
                 _ => return Ok(()),
             }
             self.show_devices()
+        }
+
+        #[inline(never)]
+        fn radio(&mut self) -> Option<bluetooth_page::Now> {
+            self.procs.as_deref_mut()?.radio()
+        }
+
+        /// WolfMonitor's last page: Bluetooth's keyboards and mice (ADR-0554).
+        #[inline(never)]
+        fn show_radio(&mut self) -> Result<(), DeskError> {
+            let (now, mut text) = (self.radio(), Line::<1536>::new());
+            self.radio_page.text(now.as_ref(), self.setup.words, &mut |part| text.put(part));
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// Do what the page asked for, and show how it is then.
+        #[inline(never)]
+        fn ask_radio(&mut self, ask: Option<bluetooth_page::Ask>) -> Result<(), DeskError> {
+            use super::desktop_shell::BluetoothAsk;
+            if let (Some(ask), Some(procs)) = (ask, self.procs.as_deref_mut()) {
+                let ask = match ask {
+                    bluetooth_page::Ask::Find => BluetoothAsk::Find,
+                    bluetooth_page::Ask::Pair(number) => BluetoothAsk::Pair(number),
+                    bluetooth_page::Ask::Forget(number) => BluetoothAsk::Forget(number),
+                };
+                if let Err(why) = procs.bluetooth(ask, &mut |_| {}) {
+                    self.radio_page.refused(why);
+                }
+            }
+            self.show_radio()
         }
 
         /// WolfMonitor's sensors: power and temperature (ADR-0478).
@@ -9124,6 +9186,7 @@ pub mod desk {
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let (names, screens) = ((self.layout.name().as_bytes(), self.other.name().as_bytes()), self.infos());
             self.settings.net = self.network_now();
+            self.settings.radio = self.radio().map(|now| now.counts());
             self.settings.device = self.facts.device.decision;
             self.settings.panel = self.facts.panel.map(|now| now.level);
             self.settings.files = super::desktop_shell::Volume::sealing(&mut ShellVolume(&mut *self.files, &mut self.spare));
@@ -13928,7 +13991,7 @@ pub mod desk {
                 let mut all = Vec::new();
                 desk.settings.all((b"US", b"US"), 1, desk.audio, Setup { words: Language::English, ..desk.setup }, desk.infos(), &mut |part: &[u8]| all.extend_from_slice(part));
                 let all = String::from_utf8(all).unwrap();
-                all.lines().skip(47).map(|line| line.trim_end().rsplit("  ").next().unwrap().trim().to_string()).collect::<Vec<_>>()
+                all.lines().skip(48).map(|line| line.trim_end().rsplit("  ").next().unwrap().trim().to_string()).collect::<Vec<_>>()
             };
             assert_eq!(shown(&mut desk), ["None", "None", "No TPM", "Not sealed", "Off"]);
             for guard in [Guard::Recovery, Guard::Chip, Guard::Files, Guard::Locks] {
@@ -15219,6 +15282,24 @@ pub mod desk {
                 }
                 16
             }
+            fn radio(&mut self) -> Option<bluetooth_page::Now> {
+                use wolfos_model::bluetooth::{Address, Name};
+                use bluetooth_page::{Row, Use};
+                let row = |number, name: &str, now| Row { number, address: Address { bytes: [now as u8; 6], random: false }, name: Name::new(name.as_bytes()), now };
+                let mut now = bluetooth_page::Now::default();
+                now.ready = true;
+                now.add(row(2, "Wolf Keys", Use::InUse));
+                now.add(row(1, "Wolf Mouse", Use::Found));
+                (self.1 == 4).then_some(now)
+            }
+            fn bluetooth(&mut self, ask: super::super::desktop_shell::BluetoothAsk, _: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
+                use super::super::desktop_shell::BluetoothAsk;
+                match ask {
+                    BluetoothAsk::Pair(1) => Err("another device is being paired"),
+                    BluetoothAsk::Forget(2) | BluetoothAsk::Find => Ok(()),
+                    _ => panic!("{ask:?}"),
+                }
+            }
             fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
                 assert_eq!(at, DevicePlace::Pci((0, 14, 0)));
                 if reset { Err("other devices depend on it") } else { Ok(()) }
@@ -15336,11 +15417,59 @@ pub mod desk {
             assert!(status.contains("  battery 4% charging"), "{status}");
             assert!(status.contains("  camera: PID 5 "), "{status}");
             desk.monitor_key(RIGHT).unwrap();
+            assert!(mon_row(&desk, 0).starts_with(" Bluetooth"));
+            desk.monitor_key(RIGHT).unwrap();
             assert!(mon_row(&desk, 0).starts_with(" CPUs"));
-            for _ in 0..3 {
+            for _ in 0..4 {
                 desk.monitor_key(LEFT).unwrap();
             }
             assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
+        }
+
+        #[test]
+        fn devices_are_opened_and_bluetooth_is_paired_with_the_mouse() {
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Reported(Shared(list), 4);
+            let mut b = bufs();
+            let mut desk = open!(1024, 768, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            let row = |desk: &Desk<'_>, row: usize| mon_row(desk, row).trim_end().to_string();
+            // WolfSettings tells how it is and leads there.
+            desk.open_app(App::Settings).unwrap();
+            for _ in 0..wolf_settings::above(wolf_settings::Row::Radio) { press(&mut desk, DOWN_KEY, &mut b.screen); }
+            let settings = desk.settings_window.terminal();
+            assert!((0..settings.size().1).any(|n| latin5(&settings.row_text(n)).contains("> Bluetooth        1 of 1 in use")));
+            press(&mut desk, ENTER, &mut b.screen);
+            assert_eq!((desk.focused(), row(&desk, 0)), (Some(MONITOR_ID), " Bluetooth".to_string()));
+            assert_eq!([3, 4, 5].map(|n| row(&desk, n)), [" Look for keyboards and mice", " Wolf Keys            in use", " Wolf Mouse           found"]);
+            let at = |desk: &Desk<'_>, line: i32| {
+                let ((x, y, _, _), (w, h)) = (desk.window(MONITOR_ID).unwrap(), desk.monitor.cell());
+                (x + 3 * w as i32, y + line * h as i32 + 2)
+            };
+            let mut press_row = |desk: &mut Desk<'_>, line: i32, button: u8| {
+                let ((x, y), mut held) = (at(desk, line), 0);
+                to(desk, x, y, &mut held, &mut b.screen);
+                desk.pointer(0, 0, button, &mut held, &mut b.screen).unwrap();
+                desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            };
+            press_row(&mut desk, 5, 1);
+            assert_eq!((chosen_row(&desk.monitor), row(&desk, 15), row(&desk, 16)), (Some(5), "".to_string(), " Enter: pair".to_string()));
+            press_row(&mut desk, 5, 1);
+            assert_eq!(row(&desk, 15), " another device is being paired");
+            press_row(&mut desk, 4, 1);
+            press_row(&mut desk, 4, 1);
+            assert_eq!((row(&desk, 15), row(&desk, 16)), ("".to_string(), " Enter once more forgets it".to_string()));
+            press_row(&mut desk, 4, 1);
+            assert_eq!(row(&desk, 16), " Enter: forget");
+            // The page of devices: one is chosen, opened, and left again.
+            for _ in 0..2 { desk.monitor_key(LEFT).unwrap(); }
+            press_row(&mut desk, 6, 1);
+            assert_eq!((chosen_row(&desk.monitor), desk.device_view), (Some(6), DeviceView::List));
+            press_row(&mut desk, 6, 1);
+            assert!(matches!(desk.device_view, DeviceView::One(_)));
+            press_row(&mut desk, 6, 2);
+            assert_eq!(desk.device_view, DeviceView::List);
         }
 
         #[test]

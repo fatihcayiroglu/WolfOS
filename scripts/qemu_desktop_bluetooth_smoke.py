@@ -190,9 +190,23 @@ def session(desktop: Desktop, radio: Radio, root: Path) -> str:
     time.sleep(3)
     if keyboard.host is not None or any(opcode == CONNECT for opcode, _ in radio.commands[-1][calls:]):
         raise ValueError("a keyboard that was forgotten was called again")
+    # Once more without a command: WolfMonitor's last page looks, and the row
+    # below the mouse, which is still known, is the keyboard.
+    click(taskbar_point(r, 1), "WOLFOS_DESKTOP_FOCUS window=3\r\n")
+    desktop.qmp.keys("left")
+    after(lambda: desktop.qmp.keys("ret"), "WOLFOS_BLUETOOTH_LOOKED found=")
+    for key in ("down", "down", "ret"):
+        time.sleep(0.5)
+        desktop.qmp.keys(key)
+    again = passkey()
+    after(lambda: radio.type_passkey(again), "keys=1 pointer=0 proven=1 name=Wolf Keys\r\n")
+    if (keyboard.pairings, mouse.pairings) != (2, 1):
+        raise ValueError(f"from the page the keyboard paired {keyboard.pairings} and the mouse {mouse.pairings} times")
+    print("PASS: WolfMonitor's page found the keyboard and paired it again", flush=True)
+    click(taskbar_point(r, 0), "WOLFOS_DESKTOP_FOCUS window=2\r\n")
     output = desktop.halt()
     # The passkeys are the screen's alone.
-    if any(f"{value:06}" in output for value in (wrong, right)):
+    if any(f"{value:06}" in output for value in (wrong, right, again)):
         raise ValueError("a passkey is on the serial port")
     print("PASS: the forgotten keyboard was let go for good", flush=True)
     return output

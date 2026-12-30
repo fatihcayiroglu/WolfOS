@@ -872,6 +872,13 @@ impl Processes for KernelProcs<'_, '_> {
     fn bluetooth(&mut self, ask: BluetoothAsk, out: &mut dyn FnMut(core::fmt::Arguments<'_>)) -> Result<(), &'static str> {
         bluetooth(ask, out)
     }
+    #[cfg(protected_desktop)]
+    fn radio(&mut self) -> Option<wolfos_model::bluetooth_page::Now> {
+        use crate::usb_host::bluetooth::{ask_devices, passkey};
+        let mut now = ask_devices(|devices| wolfos_model::bluetooth_page::Now::of(devices))?;
+        (now.kept, now.passkey) = (crate::bond_keys::keeps(), passkey());
+        Some(now)
+    }
     fn stop_device(&mut self, at: DevicePlace, reset: bool) -> Result<(), &'static str> {
         let at = match at {
             DevicePlace::Pci(at) => at,
@@ -1844,7 +1851,7 @@ fn hear_bluetooth(told: &mut dyn FnMut(&str)) {
             Notice::Gone(name) => Text::of(format_args!("{} went away", name.shown())),
             Notice::Failed(name, why) => Text::of(format_args!("{}: {why}", name.shown())),
             Notice::Looked(0) => Text::of(format_args!("No Bluetooth keyboard or mouse was found")),
-            Notice::Looked(count) => Text::of(format_args!("Bluetooth found {count}: see the bluetooth command")),
+            Notice::Looked(count) => Text::of(format_args!("Bluetooth found {count}: pair them in WolfMonitor")),
         };
         told(text.as_str());
     }
