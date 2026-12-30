@@ -8,11 +8,17 @@
 //! record. It goes on from any record by `TRAP_RETURN`. Nothing in here can
 //! give it more than Ring 3 has: segments are the kernel's to say, and of
 //! the flags only those any program can change are taken.
+//!
+//! All of it, and the time, is answered on the processor the program runs on
+//! (`Own`, ADR-0565): it is what a program that runs another system's programs
+//! asks at each of their calls.
 
 pub const SYS_TRAPS: u64 = 38;
 pub const SYS_TRAP_RETURN: u64 = 39;
 /// `FS_BASE(address)`: where the running code's FS begins (ADR-0541).
 pub const SYS_FS_BASE: u64 = 97;
+/// `TICKS()`: how often the clock ticked since the start.
+pub const SYS_TICKS: u64 = 22;
 
 /// `TRAPS(entry, record, gs)`: bit 0 of the entry asks for the clock too.
 pub const CLOCK: u64 = 1;
@@ -102,6 +108,70 @@ impl Traps {
     }
 }
 
+/// An address a program's FS or GS may begin at.
+pub fn base_fits(at: u64) -> bool {
+    at == 0 || user(at)
+}
+
+/// What a processor knows of the program it runs, to answer by itself.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Own {
+    pub traps: Traps,
+    /// Where FS and GS begin, 0 for nowhere.
+    pub fs: u64,
+    pub gs: u64,
+    /// Whether it may have 32-bit code (ADR-0545).
+    pub short: bool,
+    /// The calls answered here.
+    pub calls: u64,
+}
+
+/// How a call that is answered at once ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Answer {
+    /// RAX.
+    Value(u64),
+    GoOn(State),
+    Invalid,
+}
+
+impl Own {
+    pub const NONE: Self = Self { traps: Traps::NONE, fs: 0, gs: 0, short: false, calls: 0 };
+
+    /// A trap with `vector`: what the program goes on with, if it is handled
+    /// and `write` could put the record in its memory.
+    pub fn hand(&mut self, state: &State, (vector, error, address): (u64, u64, u64), write: impl FnOnce(u64, &[u8]) -> bool) -> Option<State> {
+        let at = self.traps.takes(vector)?;
+        write(at, &record(state, vector, error, address)).then(|| self.traps.enter())
+    }
+
+    /// Call `number`, if it is one that needs no more than this and the
+    /// program's memory, which `read` reads.
+    pub fn answer(&mut self, number: u64, args: [u64; 3], ticks: u64, read: impl FnOnce(u64, &mut [u8]) -> bool) -> Option<Answer> {
+        let answer = match number {
+            SYS_TICKS if args[0] == 0 && args[1] == 0 => Answer::Value(ticks),
+            SYS_FS_BASE if base_fits(args[0]) && args[1] == 0 && args[2] == 0 => {
+                self.fs = args[0];
+                Answer::Value(0)
+            }
+            SYS_TRAP_RETURN => {
+                let mut bytes = [0; STATE * 8];
+                match read(args[0], &mut bytes).then(|| resumed(&bytes, self.short)).flatten() {
+                    Some(state) => {
+                        self.traps.done();
+                        Answer::GoOn(state)
+                    }
+                    None => Answer::Invalid,
+                }
+            }
+            SYS_TICKS | SYS_FS_BASE => Answer::Invalid,
+            _ => return None,
+        };
+        self.calls += 1;
+        Some(answer)
+    }
+}
+
 /// RDI's place among the registers.
 const RDI: usize = 9;
 
@@ -188,6 +258,40 @@ mod tests {
         assert_eq!((traps.takes(14), traps.takes(VECTOR_CLOCK)), (Some(RECORD_AT), None));
         traps.replace(Traps::NONE);
         assert_eq!(traps.takes(14), None);
+    }
+
+    #[test]
+    fn a_processor_answers_what_needs_nobody_else() {
+        let mut own = Own { traps: Traps::ask(ENTRY | CLOCK, RECORD_AT).unwrap(), ..Own::NONE };
+        let mut memory = [0u8; RECORD_BYTES];
+        // The program is handed a fault; the clock then leaves it alone.
+        let handed = own.hand(&state(), (6, 0, 0), |at, bytes| {
+            memory.copy_from_slice(bytes);
+            at == RECORD_AT
+        });
+        assert_eq!(handed.map(|state| state.rip), Some(ENTRY));
+        assert_eq!(own.hand(&state(), (VECTOR_CLOCK, 0, 0), |_, _| true), None);
+        // It asks for the time, says where FS begins and goes on.
+        let mut ask = |own: &mut Own, number, args| {
+            own.answer(number, args, 77, |at, bytes| {
+                bytes.copy_from_slice(&memory[..bytes.len()]);
+                at == RECORD_AT
+            })
+        };
+        assert_eq!(ask(&mut own, SYS_TICKS, [0; 3]), Some(Answer::Value(77)));
+        assert_eq!(ask(&mut own, SYS_TICKS, [1, 0, 0]), Some(Answer::Invalid));
+        assert_eq!(ask(&mut own, SYS_FS_BASE, [ENTRY, 0, 0]), Some(Answer::Value(0)));
+        assert_eq!(ask(&mut own, SYS_FS_BASE, [USER_END, 0, 0]), Some(Answer::Invalid));
+        assert_eq!((own.fs, ask(&mut own, SYS_FS_BASE, [0, 0, 1])), (ENTRY, Some(Answer::Invalid)));
+        assert_eq!(ask(&mut own, SYS_TRAP_RETURN, [RECORD_AT + 8, 0, 0]), Some(Answer::Invalid));
+        assert_eq!(own.traps.takes(6), None);
+        assert_eq!(ask(&mut own, SYS_TRAP_RETURN, [RECORD_AT, 0, 0]), Some(Answer::GoOn(state())));
+        assert_eq!((own.traps.takes(6), own.calls), (Some(RECORD_AT), 7));
+        // Another call is for the first processor.
+        assert_eq!((ask(&mut own, SYS_TRAPS, [0; 3]), own.calls), (None, 7));
+        // Without room for the record nothing has changed.
+        let before = own;
+        assert_eq!((own.hand(&state(), (14, 0, 0), |_, _| false), own), (None, before));
     }
 
     #[test]
