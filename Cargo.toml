@@ -63,6 +63,9 @@ desktop-ap-stall = []
 # The normal desktop, with the bootloader asked to put every processor's local
 # APIC in x2APIC mode, as much newer firmware hands them over (ADR-0601).
 x2apic-handover = []
+# The normal desktop as a live start from a USB stick: it never mounts,
+# probes or formats a disk of the machine's (ADR-0604).
+live-usb = []
 # Isolated QEMU-only Intel VT-d + EDU fault test. Transient test DMA only;
 # production translation, bus mastering, and native driver binding stay off.
 qemu-iommu-smoke = ["smoke-exit"]
